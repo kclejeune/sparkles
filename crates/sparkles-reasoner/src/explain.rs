@@ -1199,6 +1199,65 @@ impl Builder<'_, '_> {
     }
 }
 
+/// Follow only the retained instances. A missing or cyclic branch gives no
+/// answer, so a caller can use the bounded rule search instead. Check every
+/// leaf against the explicit tier before attributing an input quad to it.
+pub(crate) fn recorded_witness(
+    c: &crate::incremental::Closure,
+    t: Triple,
+    opts: &ExplainOptions,
+) -> anyhow::Result<Option<sparkles_incremental::prov::Witness>> {
+    use crate::incremental::{insert_set_charged, push_charged};
+    use sparkles_incremental::prov::{Atom, Witness};
+
+    let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
+    let mut held = Held::new(&budget);
+    let mut stack = Vec::new();
+    let mut done = FxHashSet::default();
+    let mut pending = FxHashSet::default();
+    let mut atoms = Vec::new();
+    let mut instances = 0;
+    push_charged(&mut stack, (t, false), &mut held)?;
+    while let Some((fact, expanded)) = stack.pop() {
+        check_controls(opts)?;
+        if expanded {
+            pending.remove(&fact);
+            insert_set_charged(&mut done, fact, &mut held)?;
+        } else if done.contains(&fact) {
+            continue;
+        } else if c.graph.position(&fact).is_none() {
+            if !c.graph.try_contains(&fact)? {
+                return Ok(None);
+            }
+            insert_set_charged(&mut done, fact, &mut held)?;
+            push_charged(
+                &mut atoms,
+                Atom::Fact(crate::witness::fact_key(c, &fact)),
+                &mut held,
+            )?;
+        } else {
+            let Some((schema, bindings)) = c.graph.record(&fact) else {
+                return Ok(None);
+            };
+            if !insert_set_charged(&mut pending, fact, &mut held)? {
+                return Ok(None);
+            }
+            if instances >= opts.max_instances {
+                return Err(
+                    ExplainBudgetExceeded("recorded proof exceeds instance bound".into()).into(),
+                );
+            }
+            instances += 1;
+            push_charged(&mut stack, (fact, true), &mut held)?;
+            for parent in crate::tier::records::premises(schema, bindings) {
+                push_charged(&mut stack, (parent, false), &mut held)?;
+            }
+        }
+    }
+    held.try_grow(atoms.len() * size_of::<Atom>())?;
+    Ok(Some(Witness::new(atoms)))
+}
+
 /// Explain why the closure holds `triple`: up to `opts.max_trees` derivations from the
 /// facts of `input.inputs`, whose top rules differ. Fails with [`ExplainBudgetExceeded`]
 /// when the search passes its limits before it reaches a rule instance of the triple, and

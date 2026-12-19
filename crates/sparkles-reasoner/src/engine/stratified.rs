@@ -129,6 +129,7 @@ pub(crate) fn update(
                 continue;
             }
             let origin = Origin {
+                record_base: ends[i] - stratum(i).len(),
                 base_len: Some(out.added_from),
                 iterations: out.iterations,
                 lists: Some((c.terms.rdf_first, c.terms.rdf_rest)),

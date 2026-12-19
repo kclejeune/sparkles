@@ -29,6 +29,7 @@
 pub(crate) mod compact;
 pub(crate) mod join;
 pub(crate) mod order;
+pub(crate) mod records;
 pub(crate) mod run;
 
 use crate::budget::{BudgetFailure, Held, Meter, table_bytes};
@@ -496,6 +497,7 @@ impl Rel {
 }
 
 pub(crate) struct Tier {
+    pub(crate) records: Option<records::Records>,
     /// the first id: ids before it are the base tier's
     offset: u32,
     /// the facts by id, each with the index of its relation in `rels`
@@ -522,6 +524,7 @@ pub(crate) struct Tier {
 impl Tier {
     pub fn new(offset: u32) -> Tier {
         Tier {
+            records: None,
             offset,
             rows: Vec::new(),
             rels: Vec::new(),
@@ -959,6 +962,7 @@ impl Tier {
     /// tier and the bitmaps, by capacity.
     pub fn heap_bytes(&self) -> usize {
         let mut n = self.rows.capacity() * ROW;
+        n += self.records.as_ref().map_or(0, records::Records::bytes);
         n += self.rels.capacity() * size_of::<Rel>();
         n += self.preds.capacity() * size_of::<u64>();
         n += self

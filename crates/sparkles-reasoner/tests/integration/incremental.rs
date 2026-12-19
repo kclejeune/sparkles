@@ -2333,3 +2333,157 @@ fn list_replay_deduplicates_across_rules_at_exact_max_inferred() {
     assert_eq!(r1.inferred, 1_200);
     check(&s, &rules, &r1, "exact max_inferred list replay");
 }
+
+#[test]
+fn first_derivation_survives_unrelated_deletes_and_new_rows_get_records() {
+    let s = Store::in_memory(StoreOptions::default());
+    ttl(&s, "ex:a ex:p ex:b ; ex:q ex:b .");
+    let rules = Profile::Rules(
+        "@prefix ex: <http://ex.org/> .
+         [first: (?x ex:p ?y) -> (?x ex:result ?y)]
+         [second: (?x ex:q ?y) -> (?x ex:result ?y)]
+         [child: (?x ex:result ?y) -> (?x ex:next ?y)]"
+            .into(),
+    );
+    let cache = Cache::default();
+    let a = t("ex:a", "ex:result", "ex:b");
+    let premise = t("ex:a", "ex:p", "ex:b");
+    let mut since = run(&s, &rules, None, Some(&cache))
+        .receipt
+        .unwrap()
+        .commit
+        .seq;
+    let proof = cache.derivation(&a).unwrap();
+    assert_eq!(proof.commit, since);
+    assert_eq!(proof.rule, "first");
+    assert_eq!(proof.bindings.len(), 2);
+    assert_eq!(proof.premises, [premise.clone()]);
+    assert_eq!(
+        cache
+            .derivation(&t("ex:a", "ex:next", "ex:b"))
+            .unwrap()
+            .premises,
+        [a.clone()]
+    );
+    let new = t("ex:c", "ex:p", "ex:d");
+    change(&s, std::slice::from_ref(&new), &[t("ex:a", "ex:q", "ex:b")]);
+    let rep = run(&s, &rules, Some(since), Some(&cache));
+    check(&s, &rules, &rep, "unrelated deletion");
+    // The removed explicit fact alone is searched. The result still has
+    // its original premise, so no search of that head is needed.
+    assert_eq!(rep.changes.as_ref().unwrap().checked, 1);
+    assert_eq!(rep.method, Method::Incremental);
+    since = rep.receipt.unwrap().commit.seq;
+    assert_eq!(cache.derivation(&a).unwrap().premises, [premise.clone()]);
+    assert_eq!(
+        cache
+            .derivation(&t("ex:c", "ex:result", "ex:d"))
+            .unwrap()
+            .premises,
+        [new]
+    );
+    change(&s, &[], &[premise]);
+    let rep = run(&s, &rules, Some(since), Some(&cache));
+    check(&s, &rules, &rep, "broken proof");
+    assert!(cache.derivation(&a).is_none());
+    assert!(cache.derivation(&t("ex:a", "ex:next", "ex:b")).is_none());
+}
+
+#[test]
+fn closure_records_give_grounded_transitive_and_symmetric_paths() {
+    for symmetric in [false, true] {
+        let s = Store::in_memory(StoreOptions::default());
+        ttl(&s, "ex:a ex:p ex:b . ex:b ex:p ex:c . ex:c ex:p ex:d .");
+        let sym = if symmetric {
+            "[reverse: (?x ex:p ?y) -> (?y ex:p ?x)]"
+        } else {
+            ""
+        };
+        let p = Profile::Rules(format!(
+            "@prefix ex: <{EX}> .
+            [trans: (?x ex:p ?y), (?y ex:p ?z) -> (?x ex:p ?z)]
+            {sym}"
+        ));
+        let cache = Cache::default();
+        let report = run(&s, &p, None, Some(&cache));
+        let since = report.receipt.unwrap().commit.seq;
+        let target = if symmetric {
+            t("ex:d", "ex:p", "ex:a")
+        } else {
+            t("ex:a", "ex:p", "ex:d")
+        };
+        let step = cache.derivation(&target).unwrap();
+        assert_eq!(step.rule, "trans");
+        assert_eq!(step.premises.len(), 2);
+        let (commit, witness) = cache.why(&target, &Default::default()).unwrap().unwrap();
+        assert_eq!(commit, since);
+        assert_eq!(witness.len(), 3);
+        let limited = sparkles_reasoner::explain::ExplainOptions {
+            max_instances: 1,
+            ..Default::default()
+        };
+        assert!(cache.why(&target, &limited).is_err());
+        if symmetric {
+            assert_eq!(
+                cache.derivation(&t("ex:b", "ex:p", "ex:a")).unwrap().rule,
+                "reverse"
+            );
+            assert_eq!(
+                cache
+                    .why(&t("ex:a", "ex:p", "ex:a"), &Default::default())
+                    .unwrap()
+                    .unwrap()
+                    .1
+                    .len(),
+                1
+            );
+        }
+        change(&s, &[], &[t("ex:b", "ex:p", "ex:c")]);
+        let report = run(&s, &p, Some(since), Some(&cache));
+        check(&s, &p, &report, "split path");
+        assert!(cache.why(&target, &Default::default()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_broken_record_uses_a_grounded_alternative_instead_of_a_cycle() {
+    let s = Store::in_memory(StoreOptions::default());
+    ttl(&s, "ex:a ex:p ex:b ; ex:q ex:b .");
+    let rules = Profile::Rules(format!(
+        "@prefix ex: <{EX}> .
+        [first: (?x ex:p ?y) -> (?x ex:r ?y)]
+        [cycle: (?x ex:s ?y) -> (?x ex:r ?y)]
+        [alternative: (?x ex:q ?y) -> (?x ex:r ?y)]
+        [child: (?x ex:r ?y) -> (?x ex:s ?y)]"
+    ));
+    let cache = Cache::default();
+    let target = t("ex:a", "ex:r", "ex:b");
+    let since = run(&s, &rules, None, Some(&cache))
+        .receipt
+        .unwrap()
+        .commit
+        .seq;
+    assert_eq!(cache.derivation(&target).unwrap().rule, "first");
+    change(&s, &[], &[t("ex:a", "ex:p", "ex:b")]);
+    let r = run(&s, &rules, Some(since), Some(&cache));
+    check(&s, &rules, &r, "surviving alternate");
+    assert_eq!(cache.derivation(&target).unwrap().rule, "alternative");
+    assert_eq!(
+        cache
+            .why(&target, &Default::default())
+            .unwrap()
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
+    change(&s, &[], &[t("ex:a", "ex:q", "ex:b")]);
+    let r = run(
+        &s,
+        &rules,
+        Some(r.receipt.unwrap().commit.seq),
+        Some(&cache),
+    );
+    check(&s, &rules, &r, "ungrounded cycle");
+    assert!(cache.derivation(&target).is_none());
+}

@@ -1178,6 +1178,9 @@ pub(crate) struct Eval<'a> {
     /// last non-`sameAs` head triple processed in [`Mode::New`]: already known in `g` or
     /// already in `seen`, so an identical consecutive head is a no-op
     last_head: Option<Triple>,
+    /// In emission order, a head and its bindings. Kept only for runs that
+    /// retain derivations and only until the merge resolves duplicate heads.
+    capture: Option<Vec<u64>>,
     /// predicates already symmetrically closed through `end` for this guarded symmetric
     /// rule, whose variable-predicate edge scans can be skipped
     skip_sym: Option<&'a FxHashSet<u64>>,
@@ -1244,6 +1247,7 @@ impl<'a> Eval<'a> {
             ahead_known: 0,
             ahead_eligible: 0,
             last_head: None,
+            capture: None,
             skip_sym: None,
             g,
             terms,
@@ -2321,8 +2325,19 @@ impl<'a> Eval<'a> {
                             None => return,
                         }
                     };
-                    if emit && !self.push_out(t) {
-                        return;
+                    if emit {
+                        if !self.push_out(t) {
+                            return;
+                        }
+                        if let Some(mut buf) = self.capture.take() {
+                            if let Err(e) =
+                                crate::tier::records::capture(&mut buf, t, b, self.held())
+                            {
+                                self.fail(e);
+                                return;
+                            }
+                            self.capture = Some(buf);
+                        }
                     }
                 }
                 CHead::Action(action, args) => {
@@ -2735,7 +2750,13 @@ fn many_at(g: &Graph, r: &CRule, steps: &[Step], k: usize, b: &[u64]) -> bool {
 }
 
 /// What a work item gave: its rule, its candidates with their charge, and its error.
-type Done = (usize, Vec<Triple>, Held, Option<anyhow::Error>);
+type Done = (
+    usize,
+    Vec<Triple>,
+    Held,
+    Option<anyhow::Error>,
+    crate::tier::records::Captured,
+);
 
 /// Run the rules to a fixpoint. Derived triples are appended to `g`.
 ///
@@ -3059,10 +3080,31 @@ pub(crate) fn run_program(
     limits: &Limits,
     warnings: &mut crate::budget::WorkingWarnings,
 ) -> anyhow::Result<Outcome> {
+    run_program_retained(g, program, terms, limits, warnings, false)
+}
+
+pub(crate) fn run_program_retained(
+    g: &mut Graph,
+    program: &crate::ir::Program,
+    terms: &Terms,
+    limits: &Limits,
+    warnings: &mut crate::budget::WorkingWarnings,
+    keep_records: bool,
+) -> anyhow::Result<Outcome> {
     use crate::ir::lower::Shape;
     let lowered = program
         .lower(&limits.budget)
         .map_err(crate::ir::lower::LowerError::into_anyhow)?;
+    if keep_records
+        && !lowered.has_existentials()
+        && lowered
+            .strata
+            .iter()
+            .flatten()
+            .all(|r| maintenance_blocker(r, terms, lowered.shape == Shape::Strata).is_none())
+    {
+        g.enable_records(lowered.strata.iter().flatten())?;
+    }
     if !program.relations.is_empty() {
         g.set_relations();
     }
@@ -3099,6 +3141,7 @@ pub(crate) fn run_program(
                     lists,
                     same_as_compression: None,
                     compact_sym_trans: None,
+                    record_base: 0,
                 };
                 iterations = run_from(g, datalog, terms, limits, None, None, origin)?.iterations;
             } else {
@@ -3129,6 +3172,7 @@ pub(crate) fn run_program(
         Shape::Strata => {
             let base_len = g.len();
             let mut iterations = 0;
+            let mut record_base = 0;
             for rules in &lowered.strata {
                 if rules.is_empty() {
                     continue;
@@ -3142,7 +3186,9 @@ pub(crate) fn run_program(
                     lists,
                     same_as_compression: None,
                     compact_sym_trans: None,
+                    record_base,
                 };
+                record_base += rules.len();
                 iterations = run_from(g, rules, terms, limits, None, None, origin)?.iterations;
             }
             Ok(Outcome {
@@ -3181,6 +3227,8 @@ pub(crate) struct CompactSymTrans<'a> {
 /// that read lists are replayed when list cells arrive ([`plan_iteration_with`]).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Origin<'a> {
+    /// Index of the first rule of this stratum in the retained schema.
+    pub record_base: usize,
     pub base_len: Option<u32>,
     pub iterations: usize,
     pub lists: Option<(u64, u64)>,
@@ -3661,7 +3709,7 @@ pub(crate) fn run_from_with_dirty(
             // an item that starts after another failed or the run was cancelled
             // does nothing
             if abort.load(Ordering::Relaxed) || cancelled() {
-                return (ri, Vec::new(), Held::new(&limits.budget), None);
+                return (ri, Vec::new(), Held::new(&limits.budget), None, None);
             }
             let t_item = timed.then(std::time::Instant::now);
             match work_item {
@@ -3684,10 +3732,10 @@ pub(crate) fn run_from_with_dirty(
                         item_time[ri]
                             .fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
                     }
-                    (ri, out, held, err)
+                    (ri, out, held, err, None)
                 }
                 WorkItem::BinaryJoin { spec, slice, .. } => {
-                    let (out, held, err) = spec.execute_slice(
+                    let (out, held, err, captured) = spec.execute_slice(
                         gr,
                         terms,
                         *slice,
@@ -3705,7 +3753,7 @@ pub(crate) fn run_from_with_dirty(
                         item_time[ri]
                             .fetch_add(t.elapsed().as_micros() as usize, Ordering::Relaxed);
                     }
-                    (ri, out, held, err)
+                    (ri, out, held, err, captured)
                 }
                 WorkItem::Eval(item) => {
                     let r = &rules[ri];
@@ -3721,6 +3769,9 @@ pub(crate) fn run_from_with_dirty(
                         Mode::New,
                         &limits.budget,
                     );
+                    if gr.tier().records.is_some() && crate::tier::records::recordable(r) {
+                        ev.capture = Some(Vec::new());
+                    }
                     ev.set_deadline(limits.deadline);
                     ev.swrl_cancel = limits.cancel.as_ref();
                     ev.skip_sym = sym_skip.and_then(|m| m.get(&ri)).filter(|s| !s.is_empty());
@@ -3745,7 +3796,13 @@ pub(crate) fn run_from_with_dirty(
                             Ok(held) => Some(held),
                             Err(e) => {
                                 abort.store(true, Ordering::Relaxed);
-                                return (ri, Vec::new(), Held::new(&limits.budget), Some(e.into()));
+                                return (
+                                    ri,
+                                    Vec::new(),
+                                    Held::new(&limits.budget),
+                                    Some(e.into()),
+                                    None,
+                                );
                             }
                         }
                     } else {
@@ -3774,7 +3831,11 @@ pub(crate) fn run_from_with_dirty(
                         }
                     }
                     let (out, held) = ev.take_out();
-                    (ri, out, held, ev.err.take())
+                    let captured = ev.capture.take().filter(|v| !v.is_empty()).map(|buf| {
+                        let h = ev.held().split(buf.capacity() * 8);
+                        (buf, h)
+                    });
+                    (ri, out, held, ev.err.take(), captured)
                 }
             }
         };
@@ -3825,9 +3886,11 @@ pub(crate) fn run_from_with_dirty(
         // Preserve each worker's diagnostic. Only memory errors need the
         // iteration number added here.
         let mut outs_held = Held::new(&limits.budget);
+        let mut instances = Vec::new();
+        let mut instance_held = Held::new(&limits.budget);
         let mut results: Vec<(usize, Vec<Triple>)> = {
             let mut ok = Vec::with_capacity(results.len());
-            for (ri, out, held, err) in results {
+            for (ri, out, held, err, captured) in results {
                 if let Some(e) = err {
                     return Err(match BudgetFailure::from_anyhow(&e) {
                         Some(m) => memory(m, iteration),
@@ -3835,6 +3898,10 @@ pub(crate) fn run_from_with_dirty(
                     });
                 }
                 outs_held.absorb(held);
+                if let Some((buf, h)) = captured {
+                    instance_held.absorb(h);
+                    push_charged(&mut instances, &mut instance_held, (ri, buf))?;
+                }
                 ok.push((ri, out));
             }
             ok
@@ -3942,6 +4009,23 @@ pub(crate) fn run_from_with_dirty(
             Some(m) => memory(m.with_context(overflow.clone()), iteration),
             None => e,
         })?;
+        // The evaluator reads the previous frontier. The first candidate
+        // for a new id therefore supplies a well-founded proof, even when
+        // a later work item independently produced the same head.
+        for (ri, buf) in instances {
+            for (i, instance) in buf.chunks_exact(3 + rules[ri].nvars).enumerate() {
+                if i.is_multiple_of(1024) && cancelled() {
+                    return Err(limits.stop_error());
+                }
+                let t = [instance[0], instance[1], instance[2]];
+                if let Some(row) = g.position(&t)
+                    && row >= before
+                {
+                    g.record_instance(row, origin.record_base + ri, &instance[3..])?;
+                }
+            }
+        }
+        drop(instance_held);
         if let Some(comps) = &compact_comps {
             comps.check_same_as_edges(&same_as_batch.edges)?;
         }

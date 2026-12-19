@@ -69,6 +69,16 @@ pub struct FactWitnesses {
     pub annotation: sparkles_incremental::Annotation,
 }
 
+/// One rule instance for a fact of a retained materialization. Variables
+/// follow the compiled rule's slot order. Premises may themselves be derived.
+#[derive(Debug, Clone)]
+pub struct FactDerivation {
+    pub commit: u64,
+    pub rule: String,
+    pub bindings: Vec<Term>,
+    pub premises: Vec<oxrdf::Triple>,
+}
+
 impl Default for Cache {
     fn default() -> Cache {
         Cache::new(DEFAULT_CACHE_TRIPLES)
@@ -167,6 +177,78 @@ impl Cache {
             ShaclState::Kept(k) => Some((k.inferred_len(), e.commit)),
             ShaclState::Blocked(_) => None,
         }
+    }
+
+    /// Return the commit and one support from the cached rule instances.
+    /// No rule search or witness antichain is required. Only callers allowed
+    /// to read the whole input may use this. Missing records return `None`.
+    /// The instance, memory and cancellation limits apply to the traversal.
+    pub fn why(
+        &self,
+        t: &oxrdf::Triple,
+        opts: &crate::explain::ExplainOptions,
+    ) -> anyhow::Result<Option<(u64, sparkles_incremental::prov::Witness)>> {
+        let slot = self.kept.lock();
+        let Some(k) = slot.kept.as_ref() else {
+            return Ok(None);
+        };
+        let c = &k.closure;
+        let id = |term: &Term| c.terms.lookup_id(term);
+        let (Some(s), Some(p), Some(o)) = (
+            id(&t.subject.clone().into()),
+            id(&t.predicate.clone().into()),
+            id(&t.object),
+        ) else {
+            return Ok(None);
+        };
+        crate::explain::budget_errors(crate::explain::recorded_witness(c, [s, p, o], opts))
+            .map(|w| w.map(|w| (k.commit, w)))
+    }
+
+    /// Read a recorded derivation without searching. Returns `None` for
+    /// explicit facts, missing records and non-RDF premises. Like `witnesses`,
+    /// this requires access to the whole cached input, including its schema.
+    pub fn derivation(&self, t: &oxrdf::Triple) -> Option<FactDerivation> {
+        let slot = self.kept.lock();
+        let k = slot.kept.as_ref()?;
+        let c = &k.closure;
+        let id = |term: &Term| c.terms.lookup_id(term);
+        let row = c.graph.position(&[
+            id(&t.subject.clone().into())?,
+            id(&t.predicate.clone().into())?,
+            id(&t.object)?,
+        ])?;
+        if c.flagged(row) {
+            return None;
+        }
+        let (schema, bindings) = c
+            .graph
+            .tier()
+            .records
+            .as_ref()?
+            .get((row - c.graph.offset()) as usize)?;
+        let premises = crate::tier::records::premises(schema, bindings)
+            .map(|[s, p, o]| {
+                let subject = match c.terms.term(s)? {
+                    Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
+                    Term::BlankNode(n) => oxrdf::NamedOrBlankNode::BlankNode(n),
+                    _ => return None,
+                };
+                let Term::NamedNode(predicate) = c.terms.term(p)? else {
+                    return None;
+                };
+                Some(oxrdf::Triple::new(subject, predicate, c.terms.term(o)?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(FactDerivation {
+            commit: k.commit,
+            rule: schema.name.to_string(),
+            bindings: bindings
+                .iter()
+                .map(|&v| c.terms.term(v))
+                .collect::<Option<_>>()?,
+            premises,
+        })
     }
 
     /// The witnesses of `t` in the kept closure: `None` when no closure with witnesses
@@ -1882,6 +1964,7 @@ pub(crate) fn keep(
     closure.try_settle()?;
     budget.check_peak()?;
     closure.compact_if_needed(true)?;
+    closure.graph.pack_records()?;
     // the searches for other proofs look facts up by subject and by object: build those
     // indexes now, after the commit, rather than in the next run
     closure.graph.ensure_index(true, true)?;

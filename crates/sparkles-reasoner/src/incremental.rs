@@ -399,6 +399,7 @@ impl Closure {
                 next += 1;
             }
         }
+        graph.copy_records(&self.graph)?;
         let flags_held = Held::try_new_exact(budget, self.own_bytes())?;
         let defaults = if let Some(old) = &self.defaults {
             let mut of = FxHashMap::with_capacity_and_hasher(old.phys_cap(), Default::default());
@@ -678,9 +679,10 @@ impl Closure {
         }
         let m = |x: u64| moved.get(&x).copied().unwrap_or(x);
         // the facts that move, in a buffer charged before each growth
-        let fact = size_of::<(Triple, bool)>();
+        self.graph.remap_records(moved);
+        let fact = size_of::<(Triple, bool, u32)>();
         let mut held = Held::new(&budget);
-        let mut hit: Vec<(Triple, bool)> = Vec::new();
+        let mut hit: Vec<(Triple, bool, u32)> = Vec::new();
         for x in self
             .live()
             .filter(|(t, _)| t.iter().any(|x| moved.contains_key(x)))
@@ -696,15 +698,15 @@ impl Closure {
                 hit.reserve_exact(new - hit.len());
                 held.shrink(cap * fact);
             }
-            hit.push(x);
+            hit.push((x.0, x.1, self.graph.position(&x.0).expect("live row")));
         }
-        for (t, _) in &hit {
+        for (t, _, _) in &hit {
             if let Some(r) = self.graph.position(t) {
                 self.set_flag(r, false);
             }
             self.graph.kill(t)?;
         }
-        for (t, flag) in hit {
+        for (t, flag, src) in hit {
             let n = [m(t[0]), m(t[1]), m(t[2])];
             match self.graph.position(&n) {
                 Some(r) => {
@@ -720,6 +722,7 @@ impl Closure {
                     }
                     let r = self.graph.len() - 1;
                     self.set_flag_with(r, flag, strict)?;
+                    self.graph.move_record(src, r)?;
                 }
             }
         }
@@ -757,6 +760,7 @@ impl Closure {
                 graph.set_flag_with(first + r as u32, true, strict)?;
             }
         }
+        graph.copy_records(g)?;
         self.graph = graph;
         drop(live);
         drop(held);
@@ -1167,6 +1171,9 @@ pub(crate) struct TierProgram<'a> {
     /// the deletion's state, made by `prepare` when facts were removed and dropped when
     /// the pass ends
     del: Option<Deletion>,
+    /// Records whose heads survived exact reproof. They must no longer
+    /// be used to skip a broken premise on the next deletion.
+    invalidated: Vec<u32>,
     /// the first row the insertion added
     start: u32,
     /// the first row of the rebuilt relation facts, from which the insertion evaluates,
@@ -1325,6 +1332,32 @@ impl<'a> Program for TierProgram<'a> {
         let Some(bound) = d.bound.as_ref() else {
             anyhow::bail!("the consequences of facts that no round decided");
         };
+        // A second instance of a recorded head can lose a premise without
+        // invalidating the chosen proof. Only the lost facts of this round
+        // matter. A later break reaches the same head in its own round.
+        let mut removed_held = Held::new(&cx.limits.budget);
+        let mut removed = FxHashSet::default();
+        if c.graph.tier().records.is_some() && facts.len() > 8 {
+            removed_held.try_grow(table_bytes(
+                table_capacity(facts.len()),
+                size_of::<Triple>(),
+            ))?;
+            removed.reserve(facts.len());
+            removed.extend(facts.iter().copied());
+            bound.add(0)?;
+        }
+        let broken = |t: &Triple| {
+            let Some((schema, bindings)) = c.graph.record(t) else {
+                return true;
+            };
+            crate::tier::records::premises(schema, bindings).any(|u| {
+                if removed.is_empty() {
+                    facts.contains(&u)
+                } else {
+                    removed.contains(&u)
+                }
+            })
+        };
         consequences_into(
             c,
             cx.rules,
@@ -1333,7 +1366,13 @@ impl<'a> Program for TierProgram<'a> {
             facts,
             cx.limits,
             Some(bound),
-            &mut |t| out.push((t, ())),
+            &mut |t| {
+                if broken(&t) {
+                    out.push((t, ()))
+                } else {
+                    Ok(())
+                }
+            },
         )?;
         if let Some(ops) = d.ops.as_mut() {
             let mut visit = |n: u64| bound.add(n).map_err(anyhow::Error::from);
@@ -1469,6 +1508,13 @@ impl<'a> Program for TierProgram<'a> {
             search.memo = Memo::default();
         }
         for (&t, v) in facts.iter().zip(&out[out_start..]) {
+            if v.is_some()
+                && c.graph.tier().records.is_some()
+                && let Some(row) = c.graph.position(&t)
+            {
+                push_charged(&mut self.invalidated, row, overdeleted_held)?;
+                bound.add(0)?;
+            }
             if v.is_none() && search.unprovable_touched_op.contains(&t) {
                 push_charged(overdeleted, t, overdeleted_held)?;
                 bound.add(0)?;
@@ -1732,6 +1778,11 @@ impl<'a> Program for TierProgram<'a> {
         let (rules, budget) = (cx.rules, &limits.budget);
         let mut dirty_preds: Option<(FxHashSet<u64>, Held)> = None;
         let mut saved_plans: Option<(Plans, Held)> = None;
+        if let Some(d) = self.del.as_ref()
+            && !self.invalidated.is_empty()
+        {
+            repair_records(c, &std::mem::take(&mut self.invalidated), rules, d, limits)?;
+        }
         if let Some(d) = self.del.take() {
             cx.out.checked = d.search.checked;
             if let Some(b) = &d.bound {
@@ -1850,6 +1901,7 @@ impl<'a> Program for TierProgram<'a> {
                     lists: None,
                     same_as_compression: None,
                     compact_sym_trans: None,
+                    record_base: 0,
                 },
                 dirty_preds.take(),
             );
@@ -1999,6 +2051,123 @@ impl<'a> Program for TierProgram<'a> {
     fn load(&self, r: &mut Reader) -> sparkles_core::Result<(Triple, ())> {
         Ok(([r.u64()?, r.u64()?, r.u64()?], ()))
     }
+}
+
+/// Refill broken instances from grounded alternatives after the deletion
+/// rounds. Clear every broken record first. Accepting an instance merely
+/// because its immediate premises survive could create a cycle of records.
+fn repair_records(
+    c: &mut Closure,
+    rows: &[u32],
+    rules: &[CRule],
+    d: &Deletion,
+    limits: &Limits,
+) -> anyhow::Result<()> {
+    let Some(bound) = d.bound.as_ref() else {
+        return Ok(());
+    };
+    for &row in rows {
+        c.graph.forget_record(row);
+    }
+    let mut memo = Memo::default();
+    for &row in rows {
+        check_dispatch(limits)?;
+        if !c.graph.alive(row) || c.flagged(row) {
+            continue;
+        }
+        let t = c.graph.triple(row);
+        for (ri, hi) in d.plans.heads(t[1]) {
+            let rule = &rules[ri];
+            let Some((steps, pre)) = &d.plans.back[ri][hi] else {
+                continue;
+            };
+            if !crate::tier::records::recordable(rule) {
+                continue;
+            }
+            let _held = Held::try_new(&limits.budget, rule.nvars * 16)?;
+            let Some(mut b) = bind_head(rule, hi, pre, t) else {
+                continue;
+            };
+            let mut found = None;
+            let mut failure = None;
+            {
+                let mut sink = |body: &[Triple], implicit: &[Triple], vals: &[u64]| {
+                    if !implicit.is_empty() {
+                        return true;
+                    }
+                    match grounded(c, body, limits, bound) {
+                        Ok(true) => found = Some(vals.to_vec()),
+                        Ok(false) => return true,
+                        Err(e) => failure = Some(e),
+                    }
+                    false
+                };
+                let mut ev = Eval::new(
+                    &c.graph,
+                    &c.terms,
+                    rule,
+                    steps,
+                    c.graph.len(),
+                    &d.abort,
+                    limits.cancel.as_deref(),
+                    usize::MAX,
+                    Mode::Instances {
+                        head: hi,
+                        target: t,
+                        sink: &mut sink,
+                    },
+                    &limits.budget,
+                );
+                ev.lend_memo(memo);
+                ev.run(0, &mut b, None);
+                memo = ev.take_memo();
+                if let Some(e) = ev.err.take() {
+                    return Err(e);
+                }
+            }
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            if let Some(vals) = found {
+                c.graph.record_instance(row, ri, &vals)?;
+                bound.add(0)?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Existing records are acyclic by construction. Every path of a replacement
+/// must end at an explicit input or an axiom, without crossing a missing row.
+fn grounded(c: &Closure, body: &[Triple], limits: &Limits, bound: &Bound) -> anyhow::Result<bool> {
+    bound.add(1)?;
+    let mut held = Held::new(&limits.budget);
+    let mut seen = FxHashSet::default();
+    let mut pending = Vec::new();
+    for &t in body {
+        if c.graph.position(&t).is_some() {
+            push_charged(&mut pending, t, &mut held)?;
+        }
+    }
+    while let Some(t) = pending.pop() {
+        check_dispatch(limits)?;
+        if !insert_set_charged(&mut seen, t, &mut held)? {
+            continue;
+        }
+        bound.add(1)?;
+        let Some((schema, vals)) = c.graph.record(&t) else {
+            return Ok(false);
+        };
+        for parent in crate::tier::records::premises(schema, vals) {
+            if c.graph.position(&parent).is_some() {
+                push_charged(&mut pending, parent, &mut held)?;
+            } else if !c.graph.try_contains(&parent)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// How many facts DRed would delete before deriving the survivors again: every fact with
@@ -4550,6 +4719,7 @@ fn revive_overdeleted(
                 lists: None,
                 same_as_compression: None,
                 compact_sym_trans: None,
+                record_base: 0,
             },
         ) {
             Ok(o) => o,

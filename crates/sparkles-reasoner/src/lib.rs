@@ -65,8 +65,8 @@ pub use inputs::{
     Fetched, GraphRef, Import, ImportMode, Inputs, LocationMapping, Resolved, fetch_imports,
 };
 pub use maintain::{
-    Cache, DEFAULT_CACHE_TRIPLES, FactWitnesses, literal_typings, literal_typings_controlled,
-    literal_typings_controlled_guarded,
+    Cache, DEFAULT_CACHE_TRIPLES, FactDerivation, FactWitnesses, literal_typings,
+    literal_typings_controlled, literal_typings_controlled_guarded,
 };
 pub use parser::{
     BuiltinCall, Clause, Direction, Node, RelationAtom, Rule, RuleParseError, TriplePattern,
@@ -638,7 +638,7 @@ fn derive_with_budget(
     opts: &ReasonOptions,
     budget: Arc<Budget>,
 ) -> anyhow::Result<Derivation> {
-    exec.install(|| derive_here(snap, profile, extras, graphs, opts, budget))
+    exec.install(|| derive_here(snap, profile, extras, graphs, opts, budget, false))
 }
 
 fn derive_here(
@@ -648,6 +648,7 @@ fn derive_here(
     graphs: &[Id],
     opts: &ReasonOptions,
     budget: Arc<Budget>,
+    keep_records: bool,
 ) -> anyhow::Result<Derivation> {
     let mut rules = profile_rules(profile, extras)?;
     progress(opts, 0.0, "reading the input graphs");
@@ -701,7 +702,14 @@ fn derive_here(
             chase_mode: opts.chase_mode,
         };
         progress(opts, 0.1, "reasoning");
-        let out = engine::run_program(&mut g, &info.program, &terms, &limits, &mut warnings)?;
+        let out = engine::run_program_retained(
+            &mut g,
+            &info.program,
+            &terms,
+            &limits,
+            &mut warnings,
+            keep_records,
+        )?;
         budget.check_peak()?;
         return Ok(Derivation {
             graph: g,
@@ -720,6 +728,7 @@ fn derive_here(
     // as Jena rules do: one stratum, with the closure operators, `owl:sameAs`
     // compression and the restarts they need
     let compiled = RunRules::new(&rules, &terms, &mut warnings)?;
+    let keep_records = keep_records && compiled.blocker(&terms).is_none();
     let relations = matches!(compiled, RunRules::Program { .. });
     if relations {
         g.set_relations();
@@ -752,6 +761,9 @@ fn derive_here(
     let mut compact_restart_held = Held::new(&budget);
     progress(opts, 0.1, "reasoning");
     let out = loop {
+        if keep_records {
+            g.enable_records(compiled.iter())?;
+        }
         let origin = engine::Origin {
             same_as_compression: Some(same_as_compression),
             compact_sym_trans: compact_sym_trans.then_some(engine::CompactSymTrans {
@@ -3612,14 +3624,17 @@ fn materialize_admitted(
     // Return the detached entry to its retained budget before a full
     // fallback starts with a fresh work budget.
     drop(cache_guard);
-    let d = derive(
-        exec,
-        snap.clone(),
-        profile,
-        extras,
-        &resolved.ids(&snap),
-        opts,
-    )?;
+    let d = exec.install(|| {
+        derive_here(
+            snap.clone(),
+            profile,
+            extras,
+            &resolved.ids(&snap),
+            opts,
+            Budget::for_run(opts.max_memory, opts.memory_parent.clone()),
+            inc.cache.is_some_and(|cache| cache.limit() > 0),
+        )
+    })?;
     laps.lap("derive");
     // Validate witness options before staging or interning any terms into `txn`.
     let wanted_witness_cap = wanted_witnesses(opts)?;

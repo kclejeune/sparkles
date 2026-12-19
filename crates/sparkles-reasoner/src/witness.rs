@@ -637,6 +637,16 @@ impl<'a> Cx<'a> {
     ) -> anyhow::Result<Found> {
         let g = &self.c.graph;
         let mut f = Found::default();
+        // Start with the grounded merge instance, even if the enumeration
+        // reaches its cap before it would encounter that instance.
+        if let Some((schema, bindings)) = self.c.graph.record(&t) {
+            let mut body: Vec<_> = crate::tier::records::premises(schema, bindings).collect();
+            body.sort_unstable();
+            body.dedup();
+            charge(body_bytes(body.len()) as isize)?;
+            f.bodies.push(body.into());
+        }
+        let recorded = !f.bodies.is_empty();
         let mut lmemo = Memo::default();
         let mut refused: Option<BudgetFailure> = None;
         for (ri, hi) in self.plans.heads(t[1]) {
@@ -671,6 +681,9 @@ impl<'a> Cx<'a> {
                     }
                     all.sort_unstable();
                     all.dedup();
+                    if recorded && f.bodies[0].as_ref() == all.as_slice() {
+                        return true;
+                    }
                     // charged before it is kept, list cells included
                     if let Err(e) = charge(body_bytes(all.len()) as isize) {
                         refused = Some(e);

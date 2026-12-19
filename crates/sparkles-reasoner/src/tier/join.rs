@@ -118,6 +118,8 @@ enum Filter {
 /// Compiled specification for a 2-atom columnar semi-naive join.
 #[derive(Clone, Debug)]
 pub(crate) struct BinaryJoinSpec {
+    /// Sources of rule variables in slot order for a retained merge.
+    bindings: smallvec::SmallVec<[ValSrc; 3]>,
     pub outer_p: u64,
     pub outer_col: KeyCol,
     pub outer_lo: u32,
@@ -152,6 +154,13 @@ pub(crate) struct JoinSlice {
     pub start: usize,
     pub end: usize,
 }
+
+type Joined = (
+    Vec<Triple>,
+    Held,
+    Option<anyhow::Error>,
+    super::records::Captured,
+);
 
 impl BinaryJoinSpec {
     /// If the inner value reaches neither a filter nor the head, a
@@ -339,7 +348,14 @@ impl BinaryJoinSpec {
         let head_allows_self_same_as =
             !head_has_ne && !matches!((*hs, *ho), (Slot::Const(a), Slot::Const(b)) if a != b);
 
+        let mut bindings = smallvec::SmallVec::new();
+        if g.tier().records.is_some() && super::records::recordable(rule) {
+            for v in 0..rule.nvars {
+                bindings.push(map_slot(Slot::Var(v))?);
+            }
+        }
         Some(BinaryJoinSpec {
+            bindings,
             outer_p,
             outer_col,
             outer_lo,
@@ -437,7 +453,7 @@ impl BinaryJoinSpec {
         deadline: Option<Instant>,
         max_out: usize,
         budget: &Arc<Budget>,
-    ) -> (Vec<Triple>, Held, Option<anyhow::Error>) {
+    ) -> Joined {
         let mut ctx = JoinExec::new(g, terms, self, abort, cancel, deadline, max_out, budget);
         if ctx.stopped_now() {
             return ctx.finish();
@@ -543,6 +559,7 @@ struct JoinExec<'a> {
     /// Batched head-probe buffer.
     batch: [Triple; PROBE_BATCH],
     batch_len: usize,
+    instances: Vec<u64>,
     /// True when the head predicate can be `owl:sameAs` under active compression.
     same_as_head_possible: bool,
     same_as_id: u64,
@@ -585,6 +602,7 @@ impl<'a> JoinExec<'a> {
             memo: Memo::default(),
             batch: [[0; 3]; PROBE_BATCH],
             batch_len: 0,
+            instances: Vec::new(),
             same_as_head_possible,
             same_as_id,
         }
@@ -677,6 +695,29 @@ impl<'a> JoinExec<'a> {
                 return;
             }
             h = eq.canonical(h);
+        }
+        // Retained joins keep the key and both non-join columns until
+        // admission. Only the first occurrence needs a binding slice.
+        if !self.spec.bindings.is_empty() {
+            if !self.g.known(&h) {
+                let before = self.out.len();
+                self.emit_unchecked(h);
+                if self.out.len() > before {
+                    let mut b = [0; 3];
+                    for (v, src) in b.iter_mut().zip(&self.spec.bindings) {
+                        *v = src.eval(k, o0, o1);
+                    }
+                    if let Err(e) = super::records::capture(
+                        &mut self.instances,
+                        h,
+                        &b[..self.spec.bindings.len()],
+                        &mut self.held,
+                    ) {
+                        self.fail(e);
+                    }
+                }
+            }
+            return;
         }
         self.batch[self.batch_len] = h;
         self.batch_len += 1;
@@ -1044,7 +1085,7 @@ impl<'a> JoinExec<'a> {
         }
     }
 
-    fn finish(mut self) -> (Vec<Triple>, Held, Option<anyhow::Error>) {
+    fn finish(mut self) -> Joined {
         if !self.stop {
             self.flush_batch();
         }
@@ -1053,7 +1094,11 @@ impl<'a> JoinExec<'a> {
         }
         let out = std::mem::take(&mut self.out);
         let held = self.held.split(out.capacity() * size_of::<Triple>());
-        (out, held, self.err.take())
+        let captured = (!self.instances.is_empty()).then(|| {
+            let charge = self.held.split(self.instances.capacity() * 8);
+            (self.instances, charge)
+        });
+        (out, held, self.err.take(), captured)
     }
 }
 
@@ -1178,7 +1223,7 @@ mod tests {
                 let mut got: Vec<Triple> = Vec::new();
                 let (slices, _slices_held) = spec.slices(&g, &budget, &|| false).unwrap();
                 for slice in slices {
-                    let (out, _held, err) = spec.execute_slice(
+                    let (out, _held, err, _) = spec.execute_slice(
                         &g,
                         &terms,
                         slice,

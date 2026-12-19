@@ -172,6 +172,7 @@ pub(super) fn run_chase_stratum(
                 lists,
                 same_as_compression: None,
                 compact_sym_trans: None,
+                record_base: 0,
             };
             iterations =
                 run_from(g, datalog, terms, limits, datalog_start, None, origin)?.iterations;
