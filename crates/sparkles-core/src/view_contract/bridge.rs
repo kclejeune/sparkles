@@ -39,6 +39,18 @@ pub fn snapshot_evidence_projection_config(
     snap.evidence_projection_config()
 }
 
+/// Prepare an independent read mask for a view or its containment proof.
+/// Fixed and snapshot-bound guards with identical exemptions share a legacy
+/// mask key, but may accept different earlier stored-fact support. Session
+/// preparation neither reads nor populates that cache.
+pub fn prepare_view_read(
+    original: &crate::access::GraphAccess,
+    snap: &Arc<Snapshot>,
+    preparation: &crate::access::Preparation,
+) -> crate::Result<crate::access::PreparedView> {
+    crate::access::triples::controlled::Input::Session { original, snap }.prepare(preparation)
+}
+
 pub fn store_has_evidence_visibility_for_access(
     store: &Store,
     access: &crate::access::GraphAccess,

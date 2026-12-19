@@ -293,6 +293,8 @@ pub struct Circuit {
     pub applied: u64,
     /// the snapshot of the latest pass
     pub snap: Option<Arc<Snapshot>>,
+    /// The mask that produced the result, including the reservation for its lifetime.
+    pub(crate) evidence_mask: Option<Arc<crate::runtime::support::BuildMask>>,
     /// evidence projection visibility key of the latest pass
     evidence_key: Option<String>,
     /// managed publication generation paired with `evidence_key` on the latest pass
@@ -557,6 +559,7 @@ impl Circuit {
             result: ZSet::new(),
             applied: 0,
             snap: None,
+            evidence_mask: None,
             evidence_key: None,
             managed_generation: 0,
             access,
@@ -658,6 +661,7 @@ impl Circuit {
         self.terms = Terms::default();
         self.ann = AnnMap::default();
         self.facts.clear();
+        self.evidence_mask = None;
         self.resolved = None;
         self.schema_resolved = None;
         self.snap = None;
@@ -980,9 +984,10 @@ impl Circuit {
             .map_or(0, |version| version.published_bytes())
     }
 
-    /// The circuit's charge excludes allocations with independent publication credit.
+    /// The mask is already charged through its preparation parent, and
+    /// detached publications own their credit independently.
     fn accounted_bytes(&self) -> u64 {
-        self.bytes().saturating_sub(self.detached_bytes())
+        (self.root.bytes() + self.non_operator_bytes()).saturating_sub(self.detached_bytes())
     }
 
     fn detached_bytes(&self) -> u64 {
@@ -1003,7 +1008,9 @@ impl Circuit {
 
     /// The approximate memory of the state and the result.
     pub fn bytes(&self) -> u64 {
-        self.root.bytes() + self.non_operator_bytes()
+        self.root.bytes()
+            + self.non_operator_bytes()
+            + self.evidence_mask.as_ref().map_or(0, |m| m.bytes)
     }
 
     fn non_operator_bytes(&self) -> u64 {
@@ -1734,6 +1741,7 @@ impl Circuit {
         self.terms = Terms::default();
         self.ann = AnnMap::default();
         self.facts.clear();
+        self.evidence_mask = None;
         self.version = None;
         self.slots = None;
         self.publication_installed();
@@ -1762,7 +1770,7 @@ impl Circuit {
         // `Pass::evaluate` recomputes on the no-policy path) observe the exact same
         // `ManagedVersion`. Unrestricted circuits skip pinning so they add zero overhead.
         // Keep the original unpinned `snap` in `self.snap` for subsequent drift detection.
-        let mut _prepared_mask: Option<sparkles_core::access::PreparedView> = None;
+        let mut prepared_mask = None;
         let (ev_gen, ev_key, eval_snap) =
             match self.access.as_ref().filter(|a| !a.reads_everything()) {
                 Some(a) => {
@@ -1797,9 +1805,20 @@ impl Circuit {
                         } else {
                             prep
                         };
-                        let prepared = a.masked_controlled(&frozen_snap, &prep)?;
+                        let prepared = if crate::runtime::support::patterned(a) {
+                            sparkles_core::view_contract::bridge::prepare_view_read(
+                                a,
+                                &frozen_snap,
+                                &prep,
+                            )?
+                        } else {
+                            a.masked_controlled(&frozen_snap, &prep)?
+                        };
                         let masked = prepared.snapshot_arc();
-                        _prepared_mask = Some(prepared);
+                        prepared_mask = Some(crate::runtime::support::BuildMask {
+                            view: prepared,
+                            bytes: prep.limit() - prep.available_bytes(),
+                        });
                         masked
                     } else {
                         frozen_snap
@@ -1831,7 +1850,16 @@ impl Circuit {
         #[cfg(test)]
         let (scanned, estimated) = (p.scanned.get(), p.estimated.get());
         drop(p);
-        drop(_prepared_mask);
+        if self.keep_result
+            && read_checks.is_none()
+            && self
+                .access
+                .as_deref()
+                .is_some_and(crate::runtime::support::patterned)
+        {
+            self.evidence_mask = prepared_mask.take().map(Arc::new);
+        }
+        drop(prepared_mask);
         let (out, mut out_lease, ann) = match res {
             Ok(v) => v,
             Err(e) => {
@@ -1950,6 +1978,7 @@ impl Circuit {
         self.terms = Terms::default();
         self.ann = AnnMap::default();
         self.facts.clear();
+        self.evidence_mask = None;
         self.version = None;
         self.slots = None;
         self.rebuild_pending = false;
@@ -2591,7 +2620,17 @@ impl Circuit {
             .as_ref()
             .expect("resolved above")
             .touches(added.iter().chain(removed.iter()));
-        if !touched {
+        // Constant ends of `*` depend on whether the union exists, even
+        // when no named quad from this commit passed the reader's filter.
+        let check_union = !touched
+            && snap.union_default_graph
+            && !vis.everything()
+            && self.root.depends_on_default_existence()
+            && d.added
+                .iter()
+                .chain(&d.removed)
+                .any(|q| q[3] != Id::DEFAULT_GRAPH);
+        if !touched && !check_union {
             return self.skip_to(snap);
         }
         let old = d.old()?;

@@ -782,12 +782,7 @@ fn zero_length_rows_follow_access_and_the_union_graph() {
                     want.sort();
                     let mut fresh = Circuit::new(compile(&parsed, None).unwrap(), access.clone());
                     fresh.build(s.snapshot(), &Control::none()).unwrap();
-                    // A reader of the union default graph who reads none of the named
-                    // graphs that hold quads sees an empty default graph, and a circuit
-                    // does not see the commits to graphs its reader cannot read, so it
-                    // keeps a constant end's zero-length row until a commit it sees.
-                    let hidden = union && matches!(*who, "default and g1" | "g2" | "nothing");
-                    let got = if hidden { result(&fresh) } else { result(&c) };
+                    let got = result(&c);
                     if result(&fresh) != want {
                         wrong.push(format!(
                             "union {union}, {who}, step {i}, a build: {q}\n  circuit {:?}\n  engine  {want:?}",
@@ -806,4 +801,30 @@ fn zero_length_rows_follow_access_and_the_union_graph() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn recomputed_star_observes_hidden_graph_creation_and_removal() {
+    use sparkles_core::access::{GraphAccess, GraphRule, Graphs};
+    let s = Store::in_memory(StoreOptions {
+        union_default_graph: true,
+        ..Default::default()
+    });
+    let access = std::sync::Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(["default"], &[])),
+        Graphs::none(),
+    ));
+    let text = format!("{PREFIX}SELECT ?y WHERE {{ :n0 :p* ?y }} LIMIT 1");
+    let parsed = sparql::parse_query(&text, None, &[]).unwrap();
+    let mut c = Circuit::new(compile(&parsed, None).unwrap(), Some(access));
+    assert!(c.root.has_recompute());
+    c.build(s.snapshot(), &Control::none()).unwrap();
+    assert_eq!(c.result.total(), 1);
+    let hidden = [(1, 1, 2, 1)];
+    apply(&s, &[], &hidden);
+    step(&s, &mut c);
+    assert_eq!(c.result.total(), 0);
+    apply(&s, &hidden, &[]);
+    step(&s, &mut c);
+    assert_eq!(c.result.total(), 1);
 }

@@ -18,6 +18,7 @@ pub(super) enum Status {
 #[derive(Clone, Debug)]
 pub(super) struct Info {
     pub(super) status: Status,
+    pub(super) publication: Option<support::Publication>,
     /// the runtime mode generation this circuit has been compiled for
     pub(super) mode_gen: u64,
     pub(super) applied: u64,
@@ -198,9 +199,16 @@ impl Slot {
     /// The fingerprint of the circuit's checkpoints: the cell's key, the inference its
     /// state was built with, the reading of errors in aggregates its results follow, and
     /// for restricted circuits the active support-aware evidence visibility key.
-    pub(super) fn fingerprint(&self, key: u64, ev_key: Option<&str>) -> u64 {
+    pub(super) fn fingerprint(
+        &self,
+        key: u64,
+        union_default_graph: bool,
+        ev_key: Option<&str>,
+    ) -> u64 {
         let mut h = Sha256::new();
         h.update(key.to_le_bytes());
+        h.update(b"\0union-default-graph\0");
+        h.update([u8::from(union_default_graph)]);
         if let Some(i) = &self.circuit.inference {
             h.update(i.key().as_bytes());
         }

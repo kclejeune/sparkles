@@ -230,11 +230,18 @@ impl Runtime {
         let (view, generation) = {
             let reg = self.reg.lock();
             match reg.views.get(name) {
-                Some(e) => self.view_grants(e),
+                Some(e) => {
+                    let info = e
+                        .cell
+                        .as_ref()
+                        .filter(|_| caller.is_some_and(|c| c.binds_guards()))
+                        .and_then(|cell| cell.info.try_lock());
+                    self.view_grants(e, info.as_deref())
+                }
                 None => return false,
             }
         };
-        self.decide_cached(name, caller, view.as_ref(), generation)
+        self.decide_cached(name, caller, &view, generation, None, &|| Ok(()))
             .0
             .allowed()
     }
@@ -263,19 +270,27 @@ impl Runtime {
         let _operation = Operation::enter();
         let head = store.snapshot().commit;
         self.sync_mode_nonblocking();
-        let (info, (view, generation)) = {
+        let (mut info, (view, generation)) = {
             let reg = self.reg.lock();
             let e = reg.view(name)?;
-            (self.info(name, e, head, &reg), self.view_grants(e))
+            {
+                let snapshot = e.cell.as_ref().map(|c| c.info.lock().clone());
+                let grants = self.view_grants(e, snapshot.as_ref());
+                (
+                    self.info_from_snapshot(name, e, head, &reg, snapshot),
+                    grants,
+                )
+            }
         };
         #[cfg(test)]
         if let Some(hook) = self.after_info_hook.lock().clone() {
             hook();
         }
         let readable = self
-            .decide_cached(name, caller, view.as_ref(), generation)
+            .decide_cached(name, caller, &view, generation, None, &|| Ok(()))
             .0
             .allowed();
+        view.redact(&mut info, caller);
         Ok((info, readable))
     }
 
@@ -293,7 +308,11 @@ impl Runtime {
             let reg = self.reg.lock();
             reg.views
                 .iter()
-                .map(|(n, e)| (self.info(n, e, head, &reg), self.view_grants(e)))
+                .map(|(n, e)| {
+                    let snapshot = e.cell.as_ref().map(|c| c.info.lock().clone());
+                    let grants = self.view_grants(e, snapshot.as_ref());
+                    (self.info_from_snapshot(n, e, head, &reg, snapshot), grants)
+                })
                 .collect()
         };
         #[cfg(test)]
@@ -302,9 +321,10 @@ impl Runtime {
         }
         captured
             .into_iter()
-            .map(|(info, (view, generation))| {
+            .map(|(mut info, (view, generation))| {
+                view.redact(&mut info, caller);
                 let readable = self
-                    .decide_cached(&info.name, caller, view.as_ref(), generation)
+                    .decide_cached(&info.name, caller, &view, generation, None, &|| Ok(()))
                     .0
                     .allowed();
                 (info, readable)

@@ -221,36 +221,13 @@ impl Runtime {
 
     /// Count a new live query against the limits (`too-many-live-queries`).
     fn admit(&self, o: &LiveOptions) -> Result<Count> {
-        if self.live_total.fetch_add(1, Ordering::AcqRel) >= self.opts.read().max_live {
-            self.live_total.fetch_sub(1, Ordering::AcqRel);
-            return Err(crate::error(
-                "too-many-live-queries",
-                format!(
-                    "the server runs its limit of {} live queries",
-                    self.opts.read().max_live
-                ),
-            ));
-        }
-        let mut count = Count {
-            total: self.live_total.clone(),
-            principal: None,
-        };
-        if let Some(p) = &o.principal {
-            let mut m = self.live_by.lock();
-            let n = m.entry(p.clone()).or_insert(0);
-            if *n >= self.opts.read().max_live_per_principal {
-                return Err(crate::error(
-                    "too-many-live-queries",
-                    format!(
-                        "{p} runs its limit of {} live queries",
-                        self.opts.read().max_live_per_principal
-                    ),
-                ));
-            }
-            *n += 1;
-            count.principal = Some((self.live_by.clone(), p.clone()));
-        }
-        Ok(count)
+        let opts = self.opts.read();
+        opts.live_admission.admit(
+            &self.live_total,
+            o.principal.as_deref(),
+            opts.max_live,
+            opts.max_live_per_principal,
+        )
     }
 
     /// Evaluate the circuit a live query joins when it is not ready or its evidence view

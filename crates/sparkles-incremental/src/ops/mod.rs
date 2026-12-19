@@ -373,6 +373,15 @@ impl Node {
         Ok(())
     }
 
+    pub(crate) fn depends_on_default_existence(&self) -> bool {
+        matches!(&self.op, Op::Path(o) if o.depends_on_default_existence())
+            || matches!(&self.op, Op::Recompute(o) if o.depends_on_default_existence())
+            || self
+                .children()
+                .iter()
+                .any(|c| c.depends_on_default_existence())
+    }
+
     /// Whether the node or a node under it is a fixed-point operator, whose state
     /// needs format 2 of a view's checkpoint (spec F13 §8.4).
     pub fn has_fixpoint(&self) -> bool {

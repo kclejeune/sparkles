@@ -293,6 +293,7 @@ impl Runtime {
         }
         let mut info = cell.info.lock();
         info.applied = st.circuit.applied;
+        info.publication = support::Publication::capture(&st.circuit);
         info.rows = rows;
         info.bytes = bytes;
         info.published_bytes = published_bytes;
@@ -1060,7 +1061,11 @@ impl Runtime {
                     &persist::Header {
                         dataset: self.dataset,
                         commit: applied,
-                        fingerprint: st.fingerprint(cell.key, circuit_ev.as_deref()),
+                        fingerprint: st.fingerprint(
+                            cell.key,
+                            snap.union_default_graph,
+                            circuit_ev.as_deref(),
+                        ),
                     },
                     &body,
                     || store.failpoint("view-checkpoint-written"),

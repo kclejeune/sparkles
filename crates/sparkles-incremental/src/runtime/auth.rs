@@ -7,6 +7,7 @@
 //! declassifies it. Everything else is refused, including a containment that the
 //! comparison of grant sets cannot prove.
 
+use super::contain::Search;
 use super::*;
 use sparkles_core::access::Gap;
 use std::hash::{Hash, Hasher};
@@ -114,10 +115,11 @@ fn decide_restricted(
     caller: &Arc<GraphAccess>,
     binds: bool,
     view: Option<&Arc<GraphAccess>>,
+    search: &mut Search<'_>,
 ) -> ViewDecision {
     let contained = match view {
-        Some(v) => caller.read_contains_binding(v, binds),
-        None => caller.read_contains_binding(&Arc::new(GraphAccess::all()), binds),
+        Some(v) => super::contain::contains(caller, v, binds, search),
+        None => super::contain::contains(caller, &Arc::new(GraphAccess::all()), binds, search),
     };
     match contained {
         Ok(()) => ViewDecision::Allow(ViewAllow::Contained),
@@ -154,7 +156,13 @@ pub(super) fn decide_named(
 ) -> ViewDecision {
     match caller {
         _ if unrestricted(caller) => ViewDecision::Allow(ViewAllow::Unrestricted),
-        Some(c) => decide_restricted(name, &c.guards_closed(), c.binds_guards(), view),
+        Some(c) => decide_restricted(
+            name,
+            &c.guards_closed(),
+            c.binds_guards(),
+            view,
+            &mut Search::new(&|| true),
+        ),
         None => unreachable!("an absent caller is unrestricted"),
     }
 }
@@ -243,6 +251,7 @@ impl AuthCache {
         binds: bool,
         view: Option<&Arc<GraphAccess>>,
         generation: u64,
+        search: &mut Search<'_>,
     ) -> (ViewDecision, bool) {
         let key = Self::key(name, caller, binds, view.map(|v| &**v));
         {
@@ -262,7 +271,10 @@ impl AuthCache {
         if let Some(hook) = self.before_insert.lock().clone() {
             hook();
         }
-        let decision = decide_restricted(Some(name), caller, binds, view);
+        let decision = decide_restricted(Some(name), caller, binds, view, search);
+        if search.interrupted {
+            return (decision, false);
+        }
         let mut map = self.map.lock();
         // the cache was emptied after the entry was read: keep nothing for it
         if self.generation() != generation {
@@ -315,6 +327,62 @@ pub(super) fn refused(name: &str) -> Error {
     )
 }
 
+/// Capture this with the registry entry. Resolve a detached definition outside
+/// the lock, and never use its previous grants to decide on a new attachment.
+pub(super) enum ViewPrincipal {
+    Attached(Option<Arc<GraphAccess>>, Option<support::Publication>),
+    Detached {
+        id: Option<String>,
+        // Only a budget suspension has known producing grants. For an
+        // attachment failure or a restored definition require full access.
+        previous: Option<Arc<GraphAccess>>,
+    },
+}
+
+impl ViewPrincipal {
+    pub(super) fn details_visible(
+        &self,
+        caller: Option<&Arc<GraphAccess>>,
+        running: &dyn Fn() -> bool,
+    ) -> bool {
+        let Self::Detached { previous, .. } = self else {
+            return true;
+        };
+        if unrestricted(caller) {
+            return true;
+        }
+        let caller = caller.expect("restricted caller");
+        previous.as_ref().is_some_and(|old| {
+            super::contain::contains(
+                &caller.guards_closed(),
+                old,
+                caller.binds_guards(),
+                &mut Search::new(running),
+            )
+            .is_ok()
+        })
+    }
+
+    pub(super) fn redact(&self, info: &mut ViewInfo, caller: Option<&Arc<GraphAccess>>) {
+        match &mut info.state {
+            ViewState::Suspended { reason } if !self.details_visible(caller, &|| true) => {
+                *reason = "rebuild required".into();
+            }
+            ViewState::Failed { error } if !self.details_visible(caller, &|| true) => {
+                *error = "attachment failed".into();
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn publication(&self) -> Option<&support::Publication> {
+        match self {
+            Self::Attached(_, publication) => publication.as_ref(),
+            Self::Detached { .. } => None,
+        }
+    }
+}
+
 impl Runtime {
     /// Decide whether `caller` may read view `name`, whose principal reads `view`,
     /// through the cache, and whether the cache held the decision. `generation` is the
@@ -324,27 +392,74 @@ impl Runtime {
         &self,
         name: &str,
         caller: Option<&Arc<GraphAccess>>,
-        view: Option<&Arc<GraphAccess>>,
+        principal: &ViewPrincipal,
         generation: u64,
+        deadline: Option<Instant>,
+        check: &dyn Fn() -> Result<()>,
     ) -> (ViewDecision, bool) {
-        match caller {
-            Some(c) if !unrestricted(caller) => {
-                self.auth
-                    .decide(name, &c.guards_closed(), c.binds_guards(), view, generation)
-            }
-            _ => (ViewDecision::Allow(ViewAllow::Unrestricted), false),
+        if unrestricted(caller) {
+            return (ViewDecision::Allow(ViewAllow::Unrestricted), false);
         }
+        let caller = caller.expect("restricted caller");
+        let view = match principal {
+            ViewPrincipal::Attached(grants, _) => grants.clone(),
+            // No host or a missing principal leaves only unrestricted access
+            // and explicit declassification, as for an unrestricted view.
+            ViewPrincipal::Detached { id, .. } => self
+                .current_host()
+                .1
+                .and_then(|host| host.access(id.as_deref()).ok())
+                .flatten(),
+        };
+        let closed = caller.guards_closed();
+        let binds = caller.binds_guards();
+        let mut control = self.control();
+        if let Some(d) = deadline {
+            control.deadline = Some(control.deadline.map_or(d, |limit| limit.min(d)));
+        }
+        let running = || control.check().is_ok() && check().is_ok();
+        let mut search = Search::new(&running);
+        let decided =
+            self.auth
+                .decide(name, &closed, binds, view.as_ref(), generation, &mut search);
+        // Only the structural decision is cached. An allowance which depends
+        // on the actual visible supports belongs to this publication alone.
+        if binds
+            && decided.0 == ViewDecision::Deny(Gap::Evaluation)
+            && let Some(publication) = principal.publication()
+            && let Some(view) = view.as_ref()
+        {
+            // Give the second comparison the same bound on a cache hit
+            // and a miss, while sharing the request's deadline.
+            match super::contain::contains(&closed, view, false, &mut Search::new(&running)) {
+                Err(Gap::Graphs) => return (ViewDecision::Deny(Gap::Graphs), false),
+                Ok(())
+                    if publication
+                        .covers(self, caller, view, control)
+                        .unwrap_or(false) =>
+                {
+                    return (ViewDecision::Allow(ViewAllow::Contained), false);
+                }
+                _ => {}
+            }
+        }
+        decided
     }
 
-    /// The grants of view `name`'s principal as decisions compare them, and the cache
-    /// generation they were read in, from the registry entry `e` read with the registry
-    /// locked. A view that is not attached is compared as one that reads every quad,
-    /// since its principal is not resolved under the current policy.
-    pub(super) fn view_grants(&self, e: &ViewEntry) -> (Option<Arc<GraphAccess>>, u64) {
-        (
-            e.cell.as_ref().and(e.access.clone()),
-            self.auth.generation(),
-        )
+    pub(super) fn view_grants(&self, e: &ViewEntry, info: Option<&Info>) -> (ViewPrincipal, u64) {
+        let principal = if e.cell.is_some() {
+            ViewPrincipal::Attached(
+                e.access.clone(),
+                info.filter(|i| i.status_ready())
+                    .and_then(|i| i.publication.clone()),
+            )
+        } else {
+            ViewPrincipal::Detached {
+                id: e.def.principal.clone(),
+                previous: e.suspended.as_ref().and(e.access.clone()),
+            }
+        };
+        (principal, self.auth.generation())
     }
 
     /// Write `decision` to the audit log when it is a refusal, a declassified read, or
@@ -376,9 +491,8 @@ impl Runtime {
     }
 
     /// Whether `caller` may `op` view `name` (spec F13 §6.1), with an audit record as
-    /// [`ViewAccessEvent`] describes. A view that is not attached yet is decided as
-    /// one that reads every quad, which only an unrestricted caller or a grant that
-    /// names the view reads. Surfaces that read or watch a view on a caller's behalf,
+    /// [`ViewAccessEvent`] describes. An unattached view uses the current policy
+    /// until the next attachment supplies the grants that produced its rows. Surfaces that read or watch a view on a caller's behalf,
     /// such as MCP tools and the web UI, ask this before they read.
     ///
     /// `caller: None` is a reader of every quad and is always allowed. A surface that
@@ -392,9 +506,17 @@ impl Runtime {
     ) -> Result<ViewDecision> {
         let (view, generation) = {
             let reg = self.reg.lock();
-            self.view_grants(reg.view(name)?)
+            let e = reg.view(name)?;
+            // A watch can cross commits, so a single publication cannot
+            // establish that its future events are safe.
+            let info = e
+                .cell
+                .as_ref()
+                .filter(|_| op == ViewOp::Read && caller.is_some_and(|c| c.binds_guards()))
+                .and_then(|cell| cell.info.try_lock());
+            self.view_grants(e, info.as_deref())
         };
-        let decided = self.decide_cached(name, caller, view.as_ref(), generation);
+        let decided = self.decide_cached(name, caller, &view, generation, None, &|| Ok(()));
         self.audit(name, caller, op, decided);
         Ok(decided.0)
     }
@@ -426,5 +548,56 @@ impl Runtime {
     #[cfg(test)]
     pub(crate) fn mark_round_complete(&self) {
         self.complete_round();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkles_core::access::{GraphRule, Graphs};
+
+    #[test]
+    fn an_interrupted_glob_search_does_not_poison_the_cache() {
+        let access = |pattern: &str| {
+            Arc::new(GraphAccess::graphs(
+                Graphs::Only(GraphRule::new([pattern], &[])),
+                Graphs::none(),
+            ))
+        };
+        let caller = access("urn:*a*z");
+        let view = access("urn:*a*b*z");
+        let cache = AuthCache::default();
+        let expired = Control {
+            deadline: Some(Instant::now()),
+            ..Control::none()
+        };
+        let decide = |check: &dyn Fn() -> bool| {
+            cache.decide(
+                "view",
+                &caller,
+                false,
+                Some(&view),
+                cache.generation(),
+                &mut Search::new(check),
+            )
+        };
+        assert_eq!(
+            decide(&|| expired.check().is_ok()),
+            (ViewDecision::Deny(Gap::Graphs), false)
+        );
+        assert_eq!(cache.stats().entries, 0);
+        let polls = std::cell::Cell::new(0);
+        let cancelled = || {
+            polls.set(polls.get() + 1);
+            polls.get() < 10
+        };
+        assert_eq!(decide(&cancelled), (ViewDecision::Deny(Gap::Graphs), false));
+        assert_eq!(polls.get(), 10);
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(
+            decide(&|| true),
+            (ViewDecision::Allow(ViewAllow::Contained), false)
+        );
+        assert_eq!(cache.stats().entries, 1);
     }
 }

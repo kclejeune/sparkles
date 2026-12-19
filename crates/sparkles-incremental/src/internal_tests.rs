@@ -1401,3 +1401,54 @@ fn named_view_waiters_exit_promptly_on_close() {
         started.elapsed()
     );
 }
+
+/// A persistent store can replay the WAL even without a change log. Observe
+/// entry into Store::changes to distinguish replay from a ring hit.
+#[test]
+fn change_ring_follows_view_live_and_internal_consumers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let s = persistent(dir.path(), false);
+    let rt = runtime(&s, None);
+    let commit = |i: usize, subscribed: bool| {
+        let at = s.snapshot().commit;
+        upd(
+            &s,
+            &format!("INSERT DATA {{ :w{i} :age 30 . :w{i} org:memberOf :team }}"),
+        );
+        let replayed = Arc::new(AtomicBool::new(false));
+        let observed = replayed.clone();
+        s.set_failpoint(
+            "changes-after-head",
+            Some(Arc::new(move |_: &Store| {
+                observed.store(true, Ordering::Release)
+            })),
+        );
+        let page = s.commit_deltas(at, &ChangesOptions::default()).unwrap();
+        s.set_failpoint("changes-after-head", None);
+        assert_eq!(replayed.load(Ordering::Acquire), !subscribed, "write {i}");
+        assert_eq!(page.commits.len(), 1);
+        let d = &page.commits[0];
+        assert!(d.complete);
+        assert_eq!(d.seq, at + 1);
+        assert_eq!(d.added.len(), 2);
+        assert!(d.removed.is_empty());
+        rt.round(&s);
+    };
+    commit(0, false);
+    rt.put(&s, "facts", ViewDef::table(FACTS)).unwrap();
+    rt.round(&s);
+    commit(1, true);
+    let live = rt.live(&s, FACTS, None, &Default::default()).unwrap();
+    rt.delete("facts").unwrap();
+    commit(2, true);
+    let internal = attach(&rt, &s, "facts", FACTS, "s");
+    drop(live);
+    rt.round(&s);
+    commit(3, true);
+    assert_eq!(internal.commit(), s.snapshot().commit);
+    drop(internal);
+    rt.round(&s);
+    commit(4, false);
+}

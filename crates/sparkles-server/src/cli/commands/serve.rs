@@ -682,7 +682,7 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub stream_transfer_timeout: Option<Duration>,
-    /// The most live queries (`GET /{ds}/live`) running at once on one dataset
+    /// The most live queries (`GET /{ds}/live`) running at once across all datasets
     #[arg(
         long,
         value_name = "N",
@@ -691,7 +691,7 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub max_live_queries: usize,
-    /// The most live queries one principal runs on a dataset at once
+    /// The most live queries one principal runs at once across all datasets
     #[arg(
         long,
         value_name = "N",

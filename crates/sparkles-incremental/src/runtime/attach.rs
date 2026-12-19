@@ -63,6 +63,7 @@ impl Runtime {
         circuit.inference = inference;
         circuit.aggregate_errors = Some(reg.aggregate_errors);
         let info = Info {
+            publication: None,
             status: Status::Building,
             mode_gen: reg.mode_gen,
             applied: 0,
@@ -168,6 +169,7 @@ impl Runtime {
                 st.recompute_local_limit();
             } else if was_empty {
                 let mut info = cell.info.lock();
+                info.publication = support::Publication::capture(&st.circuit);
                 info.bytes = st.circuit.bytes();
                 info.published_bytes = st.circuit.published_bytes();
             }
@@ -259,13 +261,16 @@ impl Runtime {
                     (snap.managed_generation(), None)
                 };
                 let commit_ok = if restricted && snap_ev.is_some() {
+                    // Checkpoints do not store the build-time evidence mask.
                     commit == snap.commit
+                        && !st.circuit.access.as_deref().is_some_and(support::patterned)
                 } else {
                     commit <= snap.commit
                 };
                 if snap_ev.as_deref() != Some("unavailable")
                     && h.dataset == self.dataset
-                    && h.fingerprint == st.fingerprint(cell.key, snap_ev.as_deref())
+                    && h.fingerprint
+                        == st.fingerprint(cell.key, snap.union_default_graph, snap_ev.as_deref())
                     && commit_ok
                 {
                     match st
@@ -283,6 +288,7 @@ impl Runtime {
                             let mut info = cell.info.lock();
                             info.status = Status::Ready;
                             info.applied = h.commit;
+                            info.publication = support::Publication::capture(&st.circuit);
                             info.rows = st.circuit.result.total().max(0) as u64;
                             info.bytes = st.circuit.bytes();
                             info.published_bytes = st.circuit.published_bytes();

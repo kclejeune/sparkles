@@ -130,7 +130,7 @@ fn build_rewound(
     Ok(rewound)
 }
 
-fn columns_bytes(columns: &[String]) -> u64 {
+pub(super) fn columns_bytes(columns: &[String]) -> u64 {
     (std::mem::size_of_val(columns) + columns.iter().map(String::len).sum::<usize>()) as u64
 }
 
@@ -142,60 +142,10 @@ pub(super) struct ChargedRows {
     pub(super) rows: Vec<WeightedRow>,
     pub(super) lease: crate::budget::ScratchLease,
 }
-type HistoryOverlay<'a> = (&'a mut FxHashMap<Vec<Option<Term>>, i64>, &'a [WeightedRow]);
 
-fn decode_rows(
-    budget: &crate::budget::ViewBudget,
-    version: &ViewVersion,
-    commit: u64,
-    mut rewind: Option<HistoryOverlay<'_>>,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<ViewRows> {
-    let mut lease = budget.scratch_lease();
-    let removed = rewind.as_ref().map_or(&[][..], |(_, removed)| *removed);
-    let slots = version.table.len().saturating_add(removed.len());
-    lease.try_reserve(
-        columns_bytes(&version.columns)
-            .saturating_add(slots.saturating_mul(std::mem::size_of::<WeightedRow>()) as u64),
-    )?;
-    let columns = version.columns.to_vec();
-    let mut rows = Vec::with_capacity(slots);
-    for (ids, weight) in version.table.iter() {
-        check()?;
-        let before = lease.bytes();
-        lease.try_reserve((ids.len() * std::mem::size_of::<Option<Term>>()) as u64)?;
-        let mut terms = Vec::with_capacity(ids.len());
-        for &id in ids {
-            terms.push(version.terms.term_budgeted(&version.snap, id, &mut lease)?);
-        }
-        let weight = rewind
-            .as_mut()
-            .and_then(|(added, _)| added.get_mut(&terms))
-            .map_or(weight, |added| {
-                let consumed = weight.min(*added);
-                *added -= consumed;
-                weight - consumed
-            });
-        if weight > 0 {
-            rows.push((terms, weight));
-        } else {
-            drop(terms);
-            lease.try_set(before)?;
-        }
-    }
-    for (terms, weight) in removed {
-        check()?;
-        lease.try_reserve(row_retained_bytes(terms))?;
-        rows.push((terms.clone(), *weight));
-    }
-    let lease = budget.detach_scratch_lease(&mut lease);
-    Ok(ViewRows {
-        columns,
-        rows,
-        commit,
-        evaluated_under: version.evaluated_under,
-        lease,
-    })
+enum ReadSource {
+    Snapshot(ViewChunks),
+    Decoded(ViewRows),
 }
 
 fn history_weight_overflow() -> Error {
@@ -226,6 +176,40 @@ impl Runtime {
         check: &dyn Fn() -> Result<()>,
         cancellation: &dyn Fn() -> sparkles_core::task::Cancellation,
     ) -> Result<ViewRows> {
+        match self.read_source(r, check, cancellation, None)? {
+            ReadSource::Decoded(rows) => Ok(rows),
+            ReadSource::Snapshot(mut chunks) => chunks.decode(&|| {
+                if r.deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(Error::Timeout);
+                }
+                check()
+            }),
+        }
+    }
+
+    /// Open a stable, lazy view read. A zero chunk size is invalid.
+    pub fn read_chunks(&self, r: &ViewRead<'_>, chunk_rows: usize) -> Result<ViewChunks> {
+        if chunk_rows == 0 {
+            return Err(Error::invalid("a view chunk must hold at least one row"));
+        }
+        match self.read_source(
+            r,
+            &|| Ok(()),
+            &sparkles_core::task::Cancellation::default,
+            Some(chunk_rows),
+        )? {
+            ReadSource::Snapshot(chunks) => Ok(chunks),
+            ReadSource::Decoded(_) => Err(crate::error("view-failed", "expected a view snapshot")),
+        }
+    }
+
+    fn read_source(
+        &self,
+        r: &ViewRead<'_>,
+        check: &dyn Fn() -> Result<()>,
+        cancellation: &dyn Fn() -> sparkles_core::task::Cancellation,
+        chunk_rows: Option<usize>,
+    ) -> Result<ReadSource> {
         let open = ViewOpen {
             read: ViewRead {
                 name: r.name,
@@ -257,21 +241,15 @@ impl Runtime {
         })?;
         self.fallback_memory(r, &mut memory)?;
         let (pool, parent, budget, mut scratch) = memory.expect("set up above");
-        match opened {
-            OpenedView::Shared(version) | OpenedView::Owned(version) => {
-                decode_rows(&budget, &version, version.commit, None, &combined)
-            }
-            OpenedView::Rows(rows) => Ok(rows),
-            OpenedView::Rewound(mut rewound) => {
-                scratch.try_set(rewound.retained_bytes())?;
-                decode_rows(
-                    &budget,
-                    &rewound.version,
-                    rewound.commit,
-                    Some((&mut rewound.added, &rewound.removed)),
-                    &combined,
-                )
-            }
+        let snapshot = match opened {
+            OpenedView::Shared(version) | OpenedView::Owned(version) => RewoundView {
+                commit: version.commit,
+                version,
+                added: Default::default(),
+                removed: Vec::new(),
+            },
+            OpenedView::Rows(rows) => return Ok(ReadSource::Decoded(rows)),
+            OpenedView::Rewound(rewound) => rewound,
             OpenedView::Rebuild(rebuild) => {
                 let cancellation = cancellation();
                 let check_fallback = || {
@@ -288,7 +266,7 @@ impl Runtime {
                 );
                 c.inference = rebuild.inference.clone();
                 c.aggregate_errors = Some(rebuild.aggregate_errors);
-                c.set_runtime_pool(pool, parent);
+                c.set_runtime_pool(pool.clone(), parent);
                 let limit = match (rebuild.max_memory_bytes, r.max_memory_bytes) {
                     (Some(view), Some(request)) => Some(view.min(request)),
                     (view, request) => view.or(request),
@@ -317,28 +295,64 @@ impl Runtime {
                 )?;
                 #[cfg(test)]
                 fire_fallback_hook(FallbackEvent::Built);
-                // The decoded rows stay with the scratch credit that covers them in an
-                // owner that frees the rows first, and the detached credit goes straight
-                // into the returned rows, so no error return releases the credit while
-                // the rows are still allocated.
-                let mut charged = c
-                    .rows_charged_checked(&check_fallback)
-                    .map(|(rows, lease)| ChargedRows { rows, lease })?;
-                #[cfg(test)]
-                fire_fallback_hook(FallbackEvent::Decoded(&charged.rows));
-                charged.lease.try_reserve(columns_bytes(&rebuild.columns))?;
-                let mut out = ViewRows {
-                    columns: rebuild.columns.to_vec(),
-                    rows: charged.rows,
-                    commit: rebuild.commit,
-                    evaluated_under: rebuild.evaluated_under,
-                    lease: None,
-                };
-                out.lease = c.detach_scratch_lease(&mut charged.lease);
-                check_fallback()?;
-                Ok(out)
+                if chunk_rows.is_some() {
+                    // A transient circuit has no published version. Freeze its id
+                    // pages with their own credit, then release the operators.
+                    c.set_version_pool(Some(Arc::new(AtomicU64::new(0))))?;
+                    let mut version = c.version.take().expect("table was published");
+                    Arc::make_mut(&mut version).evaluated_under = rebuild.evaluated_under;
+                    // The temporary circuit goes away, but its frozen pages
+                    // and every outstanding chunk still share its local cap.
+                    budget.set_local_limit(limit);
+                    budget.set_publication_local(version.retained_bytes());
+                    check_fallback()?;
+                    RewoundView {
+                        version,
+                        commit: rebuild.commit,
+                        added: Default::default(),
+                        removed: Vec::new(),
+                    }
+                } else {
+                    // The decoded rows stay with the scratch credit that covers them in an
+                    // owner that frees the rows first, and the detached credit goes straight
+                    // into the returned rows, so no error return releases the credit while
+                    // the rows are still allocated.
+                    let mut charged = c
+                        .rows_charged_checked(&check_fallback)
+                        .map(|(rows, lease)| ChargedRows { rows, lease })?;
+                    #[cfg(test)]
+                    fire_fallback_hook(FallbackEvent::Decoded(&charged.rows));
+                    charged.lease.try_reserve(columns_bytes(&rebuild.columns))?;
+                    let mut out = ViewRows {
+                        columns: rebuild.columns.to_vec(),
+                        rows: charged.rows,
+                        commit: rebuild.commit,
+                        evaluated_under: rebuild.evaluated_under,
+                        lease: None,
+                    };
+                    out.lease = c.detach_scratch_lease(&mut charged.lease);
+                    check_fallback()?;
+                    return Ok(ReadSource::Decoded(out));
+                }
             }
-        }
+        };
+        scratch.try_set(snapshot.retained_bytes())?;
+        // Splitting a chunk out of the decoder transfers its parent credit.
+        // Make the read itself that parent so all retained chunks and the
+        // rewind remain charged together, even without a query pool.
+        let budget = if chunk_rows.is_some() {
+            let (parent, _) = budget.handle().preparation_parent(pool.as_ref())?;
+            crate::budget::ViewBudget::new(None, Some(parent))
+        } else {
+            budget
+        };
+        Ok(ReadSource::Snapshot(ViewChunks::new(
+            snapshot,
+            scratch,
+            budget,
+            chunk_rows.unwrap_or(usize::MAX),
+            r.deadline,
+        )))
     }
 
     /// Open view `open.read.name` for streaming reads without holding the circuit lock
@@ -381,7 +395,24 @@ impl Runtime {
                     return Err(crate::error("views-unavailable", "the dataset is closing"));
                 }
                 let e = reg.view(r.name)?;
-                let (grants, generation) = self.view_grants(e);
+                let info = e
+                    .cell
+                    .as_ref()
+                    .filter(|_| {
+                        r.caller
+                            .is_some_and(|c| c.binds_guards() && support::patterned(c))
+                    })
+                    .and_then(|cell| cell.info.try_lock());
+                // A snapshot proof must not authorize a historical rewind or
+                // a rebuild under different aggregate semantics.
+                let (grants, generation) = self.view_grants(
+                    e,
+                    info.as_deref().filter(|i| {
+                        (r.at == i.applied || r.allow_stale)
+                            && r.aggregate_errors.is_none_or(|m| m == reg.aggregate_errors)
+                    }),
+                );
+                drop(info);
                 Some((
                     e.cell.clone(),
                     grants,
@@ -399,10 +430,13 @@ impl Runtime {
                 entry
             {
                 // Decided on the entry just read, before its state is reported and
-                // before any wait, evaluation or allocation for the read. An entry
-                // without a circuit, which is not attached, suspended or failed to
-                // attach, is decided as a view that reads every quad.
-                let decided = self.decide_cached(r.name, r.caller, grants.as_ref(), generation);
+                // before any wait, evaluation or allocation for the read. After a wait, decide again on the
+                // attachment whose rows this iteration may return.
+                let decided =
+                    self.decide_cached(r.name, r.caller, &grants, generation, r.deadline, check);
+                let proof = grants
+                    .publication()
+                    .filter(|_| decided.0 == ViewDecision::Allow(ViewAllow::Contained));
                 if last != Some((decided.0, generation)) {
                     self.audit(r.name, r.caller, ViewOp::Read, decided);
                 }
@@ -410,13 +444,28 @@ impl Runtime {
                 if !decided.0.allowed() {
                     return Err(super::auth::refused(r.name));
                 }
+                let details_visible = || {
+                    grants.details_visible(r.caller, &|| {
+                        r.deadline.is_none_or(|d| Instant::now() < d) && check().is_ok()
+                    })
+                };
                 if let Some(why) = suspended {
+                    let why = if details_visible() {
+                        &why
+                    } else {
+                        "rebuild required"
+                    };
                     return Err(crate::error(
                         "view-suspended",
                         format!("the view {:?} is suspended ({why}); rebuild it", r.name),
                     ));
                 }
                 if let Some(err) = error {
+                    let err = if details_visible() {
+                        &err
+                    } else {
+                        "attachment failed"
+                    };
                     return Err(crate::error(
                         "view-failed",
                         format!("the view {:?} failed: {err}", r.name),
@@ -459,6 +508,15 @@ impl Runtime {
                             return Err(Error::Timeout);
                         }
                         if !self.mode_is_current(mode_gen, host_seq) || st.mode_gen != mode_gen {
+                            break 'observe;
+                        }
+                        if let Some(proof) = proof
+                            && st
+                                .circuit
+                                .version
+                                .as_ref()
+                                .is_none_or(|v| !proof.version.ptr_eq(&Arc::downgrade(v)))
+                        {
                             break 'observe;
                         }
                         let held = st.circuit.aggregate_errors.unwrap_or(errors);
@@ -507,6 +565,9 @@ impl Runtime {
                                 } else {
                                     false
                                 };
+                                if ev_mismatch && proof.is_some() {
+                                    break 'observe;
+                                }
                                 if ev_mismatch {
                                     // A pinned historical snapshot with a distinct evidence
                                     // configuration evaluates directly rather than waiting
@@ -842,6 +903,110 @@ mod tests {
         .unwrap();
         rt.round(&s);
         (s, rt)
+    }
+
+    #[test]
+    fn chunks_bound_decoding_and_pin_history_and_fallback() {
+        let (s, rt) = fixture();
+        let snap = s.snapshot();
+        let mut read = ViewRead {
+            name: "v",
+            at: snap.commit,
+            snap: Some(&snap),
+            allow_stale: false,
+            caller: None,
+            deadline: None,
+            aggregate_errors: None,
+            memory_parent: None,
+            memory_pool: None,
+            max_memory_bytes: Some(4096),
+        };
+        assert!(rt.read(&read).is_err());
+        assert!(rt.read_chunks(&read, 0).is_err());
+        let mut held = Vec::new();
+        let mut tight = rt.read_chunks(&read, 7).unwrap();
+        loop {
+            match tight.next().expect("retained chunks must hit the read cap") {
+                Ok(chunk) => held.push(chunk),
+                Err(Error::BudgetExceeded(b)) => {
+                    assert_eq!(b.limit, 4096);
+                    break;
+                }
+                Err(e) => panic!("unexpected read error: {e}"),
+            }
+        }
+        assert!(held.len() >= 2);
+        assert!(tight.next().is_none());
+        drop(held);
+        let chunks = rt.read_chunks(&read, 7).unwrap();
+        let check = |chunks: ViewChunks| {
+            let mut seen = std::collections::BTreeSet::new();
+            for page in chunks {
+                let page = page.unwrap();
+                assert_eq!(page.commit, snap.commit);
+                assert!((1..=7).contains(&page.rows.len()));
+                for (terms, w) in page.rows {
+                    assert_eq!(w, 1);
+                    assert!(seen.insert(terms[0].as_ref().unwrap().to_string()));
+                }
+            }
+            assert_eq!(seen, (0..512).map(|i| format!("<urn:s{i}>")).collect());
+        };
+        sparkles_core::sparql::update::update(
+            &s,
+            "DELETE DATA { <urn:s0> <urn:p> 1 }; INSERT DATA { <urn:new> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+        rt.round(&s);
+        check(chunks);
+        check(rt.read_chunks(&read, 7).unwrap());
+        read.max_memory_bytes = None;
+        read.aggregate_errors = Some(sparkles_core::sparql::AggregateErrors::Sparkles);
+        check(rt.read_chunks(&read, 7).unwrap());
+        read.aggregate_errors = None;
+        read.max_memory_bytes = Some(1);
+        read.allow_stale = true;
+        let mut chunks = rt.read_chunks(&read, 1).unwrap();
+        assert!(chunks.next().unwrap().is_err());
+        assert!(chunks.next().is_none());
+    }
+
+    #[test]
+    fn fallback_chunk_decode_inherits_the_view_limit() {
+        let s = Store::in_memory(StoreOptions::default());
+        let rt = Runtime::open(None, s.dataset_id(), RuntimeOptions::default());
+        rt.set_host(Arc::new(OpenHost));
+        let mut def = ViewDef::table("SELECT ?o WHERE { ?s <urn:p> ?o }");
+        def.memory_bytes = 64 << 10;
+        rt.put(&s, "v", def).unwrap();
+        sparkles_core::sparql::update::update(
+            &s,
+            &format!(
+                r#"INSERT DATA {{ <urn:s> <urn:p> "{}" }}"#,
+                "x".repeat(128 << 10)
+            ),
+            &Default::default(),
+        )
+        .unwrap();
+        rt.round(&s);
+        let snap = s.snapshot();
+        let read = ViewRead {
+            name: "v",
+            at: snap.commit,
+            snap: Some(&snap),
+            allow_stale: false,
+            caller: None,
+            deadline: None,
+            aggregate_errors: Some(sparkles_core::sparql::AggregateErrors::Sparkles),
+            memory_parent: None,
+            memory_pool: None,
+            max_memory_bytes: None,
+        };
+        let mut chunks = rt.read_chunks(&read, 1).unwrap();
+        assert!(
+            matches!(chunks.next(), Some(Err(Error::BudgetExceeded(b))) if b.limit == 64 << 10)
+        );
     }
 
     #[test]

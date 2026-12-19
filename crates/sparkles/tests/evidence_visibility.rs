@@ -3882,4 +3882,56 @@ fn view_containment_follows_earlier_stored_fact_support_under_bound_guards() {
             assert_eq!(views.readable_by(name, Some(c)), d.allowed(), "{name}");
         }
     }
+
+    // Releasing the source hold and trimming history loses the support
+    // without publishing another RDF commit or changing the evidence policy.
+    let before = ds.store().snapshot();
+    let holds = evidence::holds(&ds).unwrap();
+    let hold = holds
+        .iter()
+        .find(|h| h.commits.iter().any(|c| c.seq == c1))
+        .unwrap();
+    assert!(evidence::release_hold(&ds, hold.id).unwrap());
+    ds.store()
+        .set_retention(sparkles::history::Retention {
+            keep_commits: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let after = ds.store().snapshot();
+    assert_eq!(before.commit, after.commit);
+    assert_eq!(before.managed_generation(), after.managed_generation());
+    assert!(
+        ds.store()
+            .snapshot_at(&At::Commit(c1), &HistoryOptions::default())
+            .is_err()
+    );
+    for name in ["first-fixed", "first-deciding"] {
+        assert_eq!(views.read(name).unwrap().rows.len(), 1);
+        for caller in [&deciding, &bound] {
+            assert!(
+                !views
+                    .authorize(name, Some(caller), sparkles::incr::ViewOp::Read)
+                    .unwrap()
+                    .allowed()
+            );
+            assert!(!views.readable_by(name, Some(caller)));
+            let query = format!(
+                r#"PREFIX view: <urn:x-sparkles:view#>
+                   SELECT ?o WHERE {{ SERVICE view:read {{ [] view:name "{name}" ; view:bind ?o }} }}"#
+            );
+            let err = ds
+                .query_with(
+                    &query,
+                    &QueryOptions {
+                        graphs: Some(caller.clone()),
+                        no_cache: true,
+                        ..Default::default()
+                    },
+                )
+                .err()
+                .expect("the published evidence must stay protected");
+            assert_eq!(err.code(), "view-access", "{err}");
+        }
+    }
 }
