@@ -3932,6 +3932,10 @@ precondition is evaluated. A preview report has an object-valued `commit`. An or
 budget error or a preview of a budget refusal can carry `budget`. A storage-full
 response can carry `code: "storage-full"` without `budget`.
 
+`sparkles backup create --loc DIR --dataset NAME` still records one database
+under the supplied name. With `--data` or `--server` in place of `--loc`, the
+command accepts repeated `--dataset` flags to select several databases.
+
 The CLI contract of `scripts/api-compat.py` records a hidden flag or command with
 `hidden: true` instead of leaving it out. A flag that becomes hidden still parses, so it
 is not reported as removed, and its later removal is.

@@ -758,9 +758,34 @@ fn the_legacy_dump_is_unchanged() {
 }
 
 #[test]
+fn local_backup_create_records_the_supplied_dataset_name() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let db = database(h);
+    let url = file_url(&h.join("r"));
+    let backup = json_of(&expect(
+        h,
+        &[
+            "backup",
+            "create",
+            "--dataset",
+            "renamed",
+            "--loc",
+            &db,
+            "--repo",
+            &url,
+            "--json",
+        ],
+        0,
+    ));
+    assert_eq!(backup["dataset"]["name"], "renamed");
+}
+
+#[test]
 fn bad_combinations_are_usage_errors() {
     // clap refuses them before anything runs
     for args in [
+        vec!["backup", "create", "--repo", "r", "--dataset", "db"],
         vec!["backup", "restore", "--repo", "r", "b1"],
         vec![
             "backup", "restore", "--repo", "r", "b1", "--to", "x", "--data", "y",
