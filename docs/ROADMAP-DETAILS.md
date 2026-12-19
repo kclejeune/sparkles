@@ -1126,7 +1126,7 @@ spec sections.
 | 1605 | **Counting-default Intel confirmation and cost recovery** (absorbs 1415, 1606, 1608, 1665, 1666). Classify the 207 ORE 2015 DL development files on `atlas` with the counting default against runs without counting on one and four threads, and compare `ore_ont_6485`, `ore_ont_6952` and `ore_ont_10140` with Konclude 0.7.0. Verify and recover the Boat-flagged costs: `ore_ont_6485` (49–50 ms vs 12 ms without counting, exceeding the 2× bound), `ore_ont_6952`, `ore_ont_541`, `ore_ont_14817` and `ore_ont_9663` (including multi-thread fallback bounds after a failed counting attempt), the 17 development files tracked under the counting-overhead list, data attempts that count (`ore_ont_1445`, `ore_ont_3231`, `ore_ont_7584`, `ore_ont_12536`, `ore_ont_15273`), and data attempts that exceed the counting bound and fall back (`ore_ont_8273`, `ore_ont_15993`). | [F24](specs/F24-owl-classification/SPEC.md#outcome), [EL classification results](benchmarks/el-classification/RESULTS.md#counting-by-default-on-ore-2015-dl-development-files) | M |
 | 1690 | **Rooted-default Intel confirmation and fallback recovery** (absorbs 1691). Recover the three confirmed rooted-default costs by sharing the EL scan and checking code layout, and confirm Boat-flagged slowdowns on ORE 2015 DL development files whose rooted attempt fails or spends heavy setup time before falling back (including `ore_ont_16462`, `ore_ont_1673`, `ore_ont_10754` and `ore_ont_15288`) via earlier refusal or cheaper normalization. Repeat the one- and four-thread ORE comparisons on `atlas` against the pre-consolidation baseline. | [Acceptance and evidence](specs/F24-owl-classification/SPEC.md#rooted-classification-on-intel), [F24](specs/F24-owl-classification/SPEC.md#outcome), [EL classification results](benchmarks/el-classification/RESULTS.md#rooted-classification-by-default) | M |
 | 1225 | **The products of a one-thread disjunctive attempt.** On one thread the attempt of `ore_ont_9663` makes a product of 999 million choices and its products' steps make 355 million choices, against 1.3 million and 71 million on two threads and 22,707 and 24 million on four, and its attempt takes about 94 s against 10 to 15 s on four threads on the laptop. A single worker delivers a context's messages only at the end of its activation, which may let one context gather far more premises before its partners answer. Find the cause, and give one thread an order that keeps the products as narrow as several threads do, with the counts of every finishing attempt kept or explained. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | M |
-| 1621 | **Horn-with-individuals Intel confirmation (realness and subsumer reductions)** (absorbs 1025, 1720). On a Boat worker, the realness rules cut instructions by 4.5–4.7% and ran the four assertion-heavy ORE 2015 DL files (`ore_ont_9151`, `ore_ont_11367`, `ore_ont_13608`, `ore_ont_13825`) in 0.95–0.97× on one thread (with build-directory state sensitivity between arms), while `SPARKLES_HORN_RULES` levels 5–8 cut instructions by 7.6–9.3% and ran them in 0.885–0.924× on one thread and 0.911–0.963× on four (and six further affected files in 0.764–0.921× on one thread). Build both arms in the same state on `atlas` and run two separate one- and four-thread Intel checks with matched taxonomies: (1) compare base and levels 2 and 4 on the four assertion-heavy files beside controls `ore_ont_9855`, `ore_ont_4755`, `ore_ont_16444` and `ore_ont_5566`, and (2) compare base and levels 4 to 8 on the four assertion-heavy files beside `ore_ont_10621`, `ore_ont_9855`, `go.ofn`, `chebi_lite.ofn` and the unchanged control files (retaining unchanged-input parity against item 1028). | [F24](specs/F24-owl-classification/SPEC.md#outcome), [EL classification results](benchmarks/el-classification/RESULTS.md#horn-individuals) | S |
+| 1621 | **Horn-with-individuals Intel confirmation (realness and subsumer reductions)** (absorbs 1025, 1720). On a Boat worker, the realness rules cut instructions by 4.5–4.7% and ran the four assertion-heavy ORE 2015 DL files (`ore_ont_4510`, `ore_ont_12901`, `ore_ont_14375` and `ore_ont_10951`) in 0.95–0.97× on one thread (with build-directory state sensitivity between arms), while `SPARKLES_HORN_RULES` levels 5–8 cut instructions by 7.6–9.3% and ran them in 0.885–0.924× on one thread and 0.911–0.963× on four (and six further affected files in 0.764–0.921× on one thread). Build both arms in the same state on `atlas` and run two separate one- and four-thread Intel checks with matched taxonomies: (1) compare base and levels 2 and 4 on the four assertion-heavy files beside controls `ore_ont_9855`, `ore_ont_4755`, `ore_ont_16444` and `ore_ont_5566`, and (2) compare base and levels 4 to 8 on the four assertion-heavy files beside `ore_ont_10621`, `ore_ont_9855`, `go.ofn`, `chebi_lite.ofn` and the unchanged control files (retaining unchanged-input parity against item 1028). | [F24](specs/F24-owl-classification/SPEC.md#outcome), [EL classification results](benchmarks/el-classification/RESULTS.md#horn-individuals) | S |
 | 1744 | **The cost of the meter on the DL clause store's insertion scans.** The forward and backward subsumption searches of an insertion count each entry they read on a meter through a callback, so that a long scan answers a stop. On `forge`, the first build of `3985bc189` without the charge for these reads classifies `ore_ont_5303` of the ORE 2015 DL set in 1.42 times the time of `166174038`, whose store scanned without a meter, on one thread, 1,090 ms against 766 ms with equal work, and in 1.09 times on four threads, slower in each of five interleaved rounds. `ore_ont_1853` takes 1.12 times on one and four threads, which the measurement does not attribute to a stage. Count a posting's entries in spans as `Meter::span` does, or keep the count in the scan and pass it to the meter in batches, so that the checks keep their cadence, and time both files by stage. A forward search that is generic over its callback is [recorded as not kept](PERFORMANCE-EXPERIMENTS.md#reasoning). | [F24](specs/F24-owl-classification/SPEC.md#outcome) | S |
 | 1028 | **F24 Intel EL and Horn layout and timing ledger** (absorbs 819, 890, 968, 991, 1012, 1027, 1090, 1224, 1234, 1695). Consolidates the quiet Intel EL and Horn timing and code-layout checks across `ore_ont_13482` (one-thread `.text.sparkles_sat` DSB conflict and four-thread drift across matched `MBX_LEARNED_INCREMENTAL=false` builds), `ore_ont_9855` one thread, `ore_ont_10140`, `ore_ont_6952`, `ore_ont_11460`, GO, `ore_ont_10951`, ChEBI lite, `ore_ont_1370`, `ore_ont_16744`, `ore_ont_10073`, `ore_ont_3836`, disjunctive-attempt time outside final Horn saturation on `ore_ont_9663`, `ore_ont_14817` and `ore_ont_8737`, and warm runs of small ORE 2015 DL files. Time each cohort on matched `MBX_LEARNED_INCREMENTAL=false` builds on one quiet Intel host without pooling across hosts, attribute code-layout versus algorithm work by stage, and recover confirmed regressions by Wave E classification qualification (2026-12-31). See the [item 1028 ledger](#classification-costs-in-item-1028). | [F24](specs/F24-owl-classification/SPEC.md#outcome), [EL classification results](benchmarks/el-classification/RESULTS.md#classification-time-and-memory) | M |
 | 954 | **The comparison of a kept classification.** A classification that keeps its contexts normalizes every axiom, builds its index, compares it with the last one and invalidates on one thread. On the Gene Ontology with one thread the build takes about 80% of a kept Horn run's index stage, as in a full run, the table and index comparison with the measurement of the new index 17 to 24 ms, the invalidation's scan of 77,754 contexts 13 to 16 ms and its last pass 8 to 32 ms. Compare, scan and drop the links of cleared contexts in parallel and time it on an Intel host, and once an edit's closure reaches most contexts, clear every context in place, since starting again builds the index a second time. Measure both on the benchmark host. The sort of one expression's disjointness-set numbers runs between two asks of the deadline, so make it interruptible if a class in many disjointness axioms stretches that time. | [F24](specs/F24-owl-classification/SPEC.md#incremental-native-dl-classification) | M |
@@ -1461,15 +1461,17 @@ pre-Wave-D X14 and C31 commits (each kept with its host, commit pair, named
 recovery and Wave D deadline of 2026-12-31, never pooled across hosts):
 
 - Eager `SUM(?s * 2)` (`SELECT (SUM(?s * 2) AS ?c) WHERE { ?p a ex:Researcher ;
-  ex:salary ?s }`) on `forge` (`92371f0f` vs fix of 1098 / `main`, 10.5M
-  triples, 1t; formerly item 1099): `57.9` vs `49.7 ms` (`1.16–1.17×` in 3/3
-  rounds; streamed `1.013×`, and streamed `group-avg` on `forge` 10.5M 12t
-  `eda22fce..bccc5f7b` `1.022×` in 8/8 rounds). Named recovery: bisect items
-  826 and 678, profile the grouping accumulator and recover by 2026-12-31.
-- Streaming `str-pair-colleague` on `forge` (before vs after item 1069, 1.05M
-  triples; formerly item 1088): `+4.2%` 1t and `+6.5%` 12t. Named recovery:
-  bypass floor lookups when hit rates are low using the stored predecessor
-  prefix and checked single-key walk, verified with the
+  ex:salary ?s }`) on `forge` (`59d29b40` against `92371f0f`, 10.5M triples,
+  1t; formerly item 1099): `57.9` vs `49.7 ms` (`1.16–1.17×` in 3/3 rounds,
+  with `main` matching `59d29b40`; streamed `1.013×`, and streamed `group-avg`
+  on `forge` 10.5M 12t `eda22fce..bccc5f7b` `1.022×` in 8/8 rounds). Named
+  recovery: bisect items 826 and 678, profile the grouping accumulator and
+  recover by 2026-12-31.
+- Streaming `str-pair-colleague` on `forge` (`3a8b7adb` against `c0948014`,
+  1.05M triples; formerly item 1088): `+4.2%` (`1.042×`) 1t and `+6.5%`
+  (`1.065×`) 12t. Named recovery: bypass floor lookups when hit rates are low
+  using the stored predecessor prefix and checked single-key walk, verified
+  with the
   [forge commands](specs/X14-unified-executor/SPEC.md#forge-confirmation-for-item-1088)
   by 2026-12-31 before changing this query path further.
 - Checked-admission small costs (item 1136; formerly item 1255), named recovery:
@@ -1485,8 +1487,8 @@ recovery and Wave D deadline of 2026-12-31, never pooled across hosts):
     (`13.07` vs `12.03 µs`, 16/16 rounds).
   - `predicate-subjects` on `forge` (`b47b582b` vs `6dbf2a08`, 1.05M, 1t):
     `1.096×` (`7.70` vs `7.02 µs`, 16/16 rounds).
-  - Streaming `order-by-full` on `forge` (`b47b582b` vs `6dbf2a08`, 10.5M, 12t):
-    `1.010×` execution in 4/4 rounds (wall `0.983`).
+  - Streaming `order-by-full` on `forge` (`6dbf2a08` against `b47b582b`, 10.5M,
+    12t): `1.010×` execution in 4/4 rounds (wall `0.983`).
   - `class-predicate-list` and `class-predicates` on `forge` (`b47b582b` vs
     `6dbf2a08`, 10.5M, 12t): `1.025–1.034×` (`10.41–10.90 ms`) in both modes,
     slower in every paired epoch.
@@ -1511,16 +1513,33 @@ recovery and Wave D deadline of 2026-12-31, never pooled across hosts):
     `1.006×` (`+21 µs`, 95% CI `1.003–1.010`).
   - Streamed `export-500k` on `atlas` (`a9a237b7` vs `6dbf2a08`, 1.05M, 12t):
     `1.017×` (`+6 µs`, 95% CI `1.004–1.033`).
-- Stage 5 sub-0.3 ms and history timestamp-lookup costs (formerly item 1074;
-  cap of at most `2%` or `0.5 µs` per sub-0.3 ms query across Stage 5):
-  `forge` `9df856f3` vs `bccc5f7b` leaf-cursor lines and `forge`
-  `2233637a..01b46ba1` history lookup lines (`+0.46%` to `+1.13%` across
-  `commit-warm`, `time-warm-first-one`, `time-warm-first-two`,
-  `time-warm-cross-one`, `time-warm-cross-two`, `time-uncached-one` and
-  `time-uncached-two`, listed per query in the
-  [X14 Outcome](specs/X14-unified-executor/SPEC.md#streamed-service-text-and-history-readers)).
-  Named recovery: profile checked history cursor control polls and
-  timestamp-index lookups and recover by 2026-12-31.
+- Stage 5 sub-0.3 ms, leaf-cursor and history timestamp-lookup costs (formerly
+  item 1074; governed by the X14 Stage 5 rules in
+  [X14 SPEC](specs/X14-unified-executor/SPEC.md#acceptance-gates): cumulative
+  costs per sub-0.3 ms query stay at most `2%` or `0.5 µs` across Stage 5 and a
+  query at that cap accepts no further cost until recovered; costs are classed
+  by profile into coexistence vs kept-path, unprofiled costs count as
+  kept-path, kept-path costs must be recovered within two batches or block
+  further changes to that query path, and drift from `cc94ac7f` beyond recorded
+  lines is bisected and fixed forward at once):
+  - Leaf-cursor vector confirmations on `forge` (`9df856f3` against `bccc5f7b`,
+    [vector-eager.md](benchmarks/synthetic/runs/2026-11-18-leaf-cursors-ab-forge-9df856f3/confirm/combined/vector-eager.md)
+    and
+    [vector-streaming.md](benchmarks/synthetic/runs/2026-11-18-leaf-cursors-ab-forge-9df856f3/confirm/combined/vector-streaming.md)):
+    `q-ef-128` (`1.0060×`, `+1.33 µs` eager; `1.0069×`, `+1.58 µs` streaming),
+    `q-ef-64` (`1.0118×`, `+1.29 µs` eager; `1.0114×`, `+1.27 µs` streaming),
+    `q-ef-32` (`1.0092×`, `+0.65 µs` eager FAIL; `1.0132×`, `+0.99 µs`
+    streaming FAIL), `q-ef-16` (`1.0117×`, `+0.61 µs` eager; `1.0162×`,
+    `+0.91 µs` streaming FAIL), `q-ef-256` (`1.0056×`, `+3.19 µs` streaming)
+    and `q-exact-true` (`1.0012×`, `+12.95 µs` eager). Named recovery: profile
+    the cursor vector leaf wrapper and recover by 2026-12-31.
+  - History timestamp-lookup lines on `forge` (`2233637a..01b46ba1`): `+0.46%`
+    to `+1.13%` across `commit-warm`, `time-warm-first-one`,
+    `time-warm-first-two`, `time-warm-cross-one`, `time-warm-cross-two`,
+    `time-uncached-one` and `time-uncached-two` (listed per query in the
+    [X14 Outcome](specs/X14-unified-executor/SPEC.md#streamed-service-text-and-history-readers)).
+    Named recovery: profile checked history cursor control polls and
+    timestamp-index lookups and recover by 2026-12-31.
 - Streamed join and string-filter drift on `forge` (`71c277b0` vs `cc94ac7f`,
   1.05M triples, 1t, slower in 12/12 rounds; formerly items 1202–1204; each
   blocks changes to its query path until recovered by 2026-12-31):
@@ -1530,6 +1549,85 @@ recovery and Wave D deadline of 2026-12-31, never pooled across hosts):
     and bounds kernels (item 825 range).
   - Streamed `regex-iri` (`1.034×`) and `lang-filter` (`1.029×`): count and
     profile both filters across `9d640e9c..3668db16` (checked vocabulary decode).
+- Expression order-key and serialization costs on `atlas` (`e4c89483` against
+  `e98fbbe1`, 1.05M triples; formerly item 1318): `expr-order-key` (`1.703` vs
+  `1.129 ms` exec 1t; `1.816` vs `1.218 ms` exec and `1.308×` wall 12t),
+  `export-500k` (`1.067×` wall 1t and `1.076×` wall 12t, flat exec) and
+  `expr-agg-arg` (`1.087×` wall 12t). Named recovery: profile `expr-order-key`
+  and `expr-agg-arg` against item 1308 strict-decode accounting and recover
+  before the item 453 merge (2026-12-31).
+- Eager `minus` and streamed `optional-chain` drift on `forge` (`23626cdc`
+  against `cc94ac7f`; formerly item 1252): eager `minus` `1.17–1.20×` exec in
+  all four cells (`0.31–3.9 ms`, flat against `bccc5f7b` so the change lies in
+  `cc94ac7f..bccc5f7b`) and streamed `optional-chain` `1.10–1.35×`. Named
+  recovery: count both queries merge by merge in `cc94ac7f..bccc5f7b` with
+  `mise run bench:request-insn`, time the culprit on one Intel host if flat,
+  and recover by 2026-12-31.
+- Hashed streamed conditional OPTIONAL and `distinct-join` on `atlas` (join
+  kernels; formerly item 873): hashed streamed `optional-cond.rq` (with
+  `merge_left_join` off) at 1M people (`47.3` vs `43.4 ms`, `+9.0%`) and
+  `distinct-join` at 100k people (`0.24 ms`, `+7.0%`). Named recovery: profile
+  both against the shared join kernels and restore earlier times by 2026-12-31.
+- Fixed join-kernel cost on tiny queries on `forge` (`8baa5686` against
+  `321508fe`, pre-item-825 `main`, 22–24/24 rounds slower; formerly item 856):
+  `count-all`, `distinct-obj`, `predicate-counts` and `predicate-subjects`
+  `+0.26–0.35 µs` (`+7–17%`; `distinct-obj` `+0.50 µs` vs `f854145b`). Named
+  recovery: profile per-operator cursor state and code layout on Intel and
+  recover or attribute by 2026-12-31.
+- Spill work cost on `expr-order-key` on `forge` (`c88c5969` against
+  `5453f9d0`, 10.5M triples, 16/16 rounds; formerly item 499): `expr-order-key`
+  `1.035×` server time (`distinct-join` `1.004×`). Named recovery: capture
+  plans, profile shared cursor buffer accounting and bisect item 85 commits by
+  2026-12-31.
+- Mode-neutral sort-key cost on streamed `expr-order-key` on `forge` (Stage 4
+  at 10.5M triples, 12t, 4 rounds each order; formerly item 680): `1.045×`
+  (`+0.49 ms` of `10.8 ms`; `1.019×` at 1.05M). Named recovery: profile cursor
+  sort over dense integer slots and per-distinct key evaluation and recover by
+  2026-12-31.
+- Dependency-refresh `expr-order-key` cost on `forge` (matched-build control;
+  formerly item 748): `1.104797` to `1.120524 ms` execution (`+1.4%`, HTTP wall
+  unchanged). Named recovery: attribute and recover on the combined source
+  while preserving parser and numeric repairs by 2026-12-31.
+- Batch 30–32 `path-plus` and `subquery-agg` costs on `atlas` (against
+  `9acd6d74`; formerly item 1201): automatic `path-plus` `+14.5%` and
+  `subquery-agg` `+0.6–1.3%` ([Atlas run](benchmarks/engine/runs/2026-11-19-shared-scan-atlas/README.md)).
+  Named recovery: bisect merges across batches 30–32 (including items 1039 and
+  1063) and recover by 2026-12-31.
+- Equal-instruction leaf-cursor costs on `forge` (`9df856f3` against
+  `bccc5f7b`, 1t; formerly item 1161): `lang-filter`, `regex-iri`, `contains`
+  and eager `distinct-join`, `star-join`, `minus` and `star-lookup` `+0.6–2.8%`,
+  plus streamed `predicate-counts` `+16%` curl wall time. Named recovery:
+  profile on `forge`, move join-loop alignment lines to item 696, and recover
+  remaining costs by 2026-12-31.
+- Text, geo and vector leaf-cursor costs on `forge` (`9df856f3` against
+  `bccc5f7b`; formerly item 1162): vector searches `+0.1–1.6%` server time in
+  12 ABBA rounds, eager `q6-touching-counties` 1t `+1.2%` and eager `q-ef-64`
+  1t `+8.0%` client wall time. Named recovery: profile leaf-cursor operator
+  overhead and recover by 2026-12-31.
+- Unplaced filter and join costs from items 678, 1069 and 1140 (formerly item
+  1089): on `forge`, `+0.2–2.9%` 1t costs and `+1.4%` 12t `str-filter-two` plus
+  sub-0.3 ms `employee-docs`, `star-lookup` and `minus` leads; on `atlas`
+  (`a643de75..329f82f9`), six 1t observations at unchanged or lower instruction
+  counts with eager `str-pair-colleague` awaiting confirmation (full per-query
+  list in [X14 Outcome](specs/X14-unified-executor/SPEC.md#outcome)). Named
+  recovery: profile on Intel, move join-loop alignment lines to item 696, and
+  recover kept-path costs by 2026-12-31.
+- Stage 4 eager filter and aggregate costs on `forge` (`005df56d` base, 12t;
+  formerly item 682; listed in
+  [X14 Outcome](specs/X14-unified-executor/SPEC.md#per-query-costs-after-stage-4)):
+  at 10.5M, eager `subquery-agg` `1.040×`, `lang-filter` `1.026×`, `regex-iri`
+  `1.021×` and `expr-bind-group` `1.020×`; at 1.05M, eager `regex-iri`
+  `1.055×`, `lang-filter` `1.048×`, `contains` `1.036×` and `expr-bind-group`
+  `1.029×`. Named recovery: count instructions for eager parallel-map
+  collector, decoded-column and per-piece key-filter charges and remove
+  unneeded eager work by 2026-12-31.
+- Tiny-query server-time rise on `forge` (`142cd28f..8798c2db`, 16 pinned
+  rounds; formerly item 306;
+  [serialization results](benchmarks/engine/RESULTS.md#the-cost-of-result-serialization)):
+  `count-all` `5.3` to `6.0 µs` and `distinct-obj` `3.6` to `4.2 µs` (client
+  wall within `1.2%`, `-11%` total HTTP instructions). Named recovery: measure
+  execution and plan bookkeeping separately from serialization, distinguish
+  instruction cost from code placement, and recover by 2026-12-31.
 
 ### Graph-interaction UI
 

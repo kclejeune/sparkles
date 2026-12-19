@@ -1933,10 +1933,11 @@ join meets it in one job that reads every probe file against it in chunks, and t
 output spooler of an ordered join ends a run at each change of probe file. The other
 joins decide a probe row from all its candidates at once, so each of their jobs reads
 the file as further chunks after its own build rows. OPTIONAL, semi, anti and MINUS
-joins now share a probe-row match bitmap (`shared_matches` in `joinspill.rs`) to read
-the unbound build file once in a single final job whenever the bitmap fits within
+joins share a probe-row match bitmap (`shared_matches` in `joinspill.rs`) to read the
+unbound build file once in a single final job whenever the bitmap fits within
 one-eighth of available query memory, falling back to per-partition reads otherwise.
-The regression test runs every join mode with one build row in two and one in ten unbound under 768 KiB and 192 KiB, with ordered and unordered probe input.
+The regression test runs every join mode with one build row in two and one in ten
+unbound under 768 KiB and 192 KiB, with ordered and unordered probe input.
 Before the fix both of its larger configurations failed their budget. Now every
 configuration stays at one level, matches eager execution and keeps the probe order. A
 second test checks that one-row input batches write at most 1.5 times what batches of
