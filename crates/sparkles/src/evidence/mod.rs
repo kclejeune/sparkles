@@ -128,6 +128,8 @@ pub use review::dependents::{
     self, Dependence, Dependent, Dependents, MAX_CHANGED, ReportDependent,
     dependents as find_dependents, dependents_at as find_dependents_at,
 };
+#[cfg(feature = "shacl")]
+pub use review::identity::representation;
 pub use review::identity::{
     self, EntityResolution, MAX_MEMBERS, MAX_RESOLVE, RESOLVES_TO, RebuiltMap, ResolvedEntity,
     rebuild as rebuild_resolution_map, resolve as resolve_entities,

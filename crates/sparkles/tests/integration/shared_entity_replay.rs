@@ -2041,3 +2041,25 @@ fn software_inventory_corpus_matches_its_manifest() {
     let listed: std::collections::BTreeSet<_> = listed.keys().cloned().collect();
     assert_eq!(found, listed);
 }
+
+#[test]
+fn decoded_padding_is_charged_once_and_does_not_inflate_replay_workspace() {
+    let control = Control::none();
+    let bytes = vec![b' '; 1024 * 1024];
+    let operation = Operation::new(
+        &control,
+        Limits {
+            memory: bytes.len() + 8192,
+            decoded: bytes.len(),
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let graph =
+        Graph::load_documents(&[(&bytes, oxrdfio::RdfFormat::NTriples)], &operation).unwrap();
+    assert!(graph.workspace_bytes().unwrap() < 8192);
+    assert!(matches!(
+        Graph::load_documents(&[(b" ", oxrdfio::RdfFormat::NTriples)], &operation),
+        Err(Failure::ReplayLimit)
+    ));
+}

@@ -655,3 +655,75 @@ fn phase_two_restore_holds_outbox_and_schedules_and_clones_start_empty() {
     assert!(clone.deliveries(None, 100, &admin()).unwrap().is_empty());
     assert!(clone.recurring(&admin()).unwrap().is_empty());
 }
+
+#[test]
+fn restored_analysis_needs_a_new_local_pin_before_it_can_be_current() {
+    use sparkles::jobs::analysis::{Executor, Freshness, Plan};
+    use sparkles::task::Control;
+    let (_dir, cat, source, _copy, _runs, _) = restored();
+    let owner = admin();
+    let jobs = source.jobs();
+    let mut settings = jobs.settings().unwrap().settings;
+    settings.definitions.insert(
+        "inventory".into(),
+        Definition::analysis(owner.principal.as_str().into(), vec!["urn:g".into()]),
+    );
+    jobs.configure(&settings).unwrap();
+    let plan = Plan {
+        executor: Executor::Count { predicate: None },
+        automatic: true,
+        valid_for_ms: None,
+        destination: None,
+    };
+    let publish = |ds: &Dataset, key| {
+        let jobs = ds.jobs();
+        jobs.submit_analysis("inventory", &plan, key, &owner)
+            .unwrap();
+        let c = jobs.claim(&["inventory".into()], &owner).unwrap().unwrap();
+        let result = jobs.compute_analysis(&c, &owner, &Control::none()).unwrap();
+        jobs.publish_analysis(&c, uuid::Uuid::new_v4(), &result, &owner)
+            .unwrap();
+        let status = jobs.analysis("inventory", &owner).unwrap().unwrap();
+        assert_eq!(status.freshness, Freshness::Current);
+        status.manifest.run
+    };
+    let origin = publish(&source, "origin");
+    let repo = cat.repositories().unwrap().open("local").unwrap();
+    source
+        .backups(&repo)
+        .create_with(
+            &CreateOptions {
+                name: "analysis".into(),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    let target = cat
+        .restore(
+            &repo,
+            "analysis",
+            &RestoreRequest {
+                target: Some("restored".into()),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    target.jobs().recover().unwrap();
+    assert!(
+        target
+            .jobs()
+            .analysis_status(origin, &owner)
+            .unwrap()
+            .is_none_or(|s| s.freshness == Freshness::Unknown)
+    );
+    assert!(
+        target
+            .jobs()
+            .reconcile_analysis("inventory", &owner)
+            .unwrap()
+            .is_none()
+    );
+    assert_ne!(origin, publish(&target, "local"));
+}

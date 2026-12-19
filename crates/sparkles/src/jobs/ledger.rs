@@ -632,6 +632,12 @@ impl<'a> Ledger<'a> {
             state_key(run.state, run.id),
             operation_key(run.operation),
         ];
+        if run.kind == super::KIND_ANALYSIS {
+            let Some(extra) = super::analysis::collectible(self.state, run)? else {
+                return Ok(None);
+            };
+            keys.extend(extra);
+        }
         if self
             .operation(run.operation)?
             .is_none_or(|(id, _)| id != run.id)

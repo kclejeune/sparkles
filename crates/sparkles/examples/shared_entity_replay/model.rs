@@ -236,6 +236,33 @@ pub(crate) struct Statement {
     pub predicate: String,
     pub object: oxrdf::Term,
 }
+// RDF 1.2 triple terms retain their own subject and predicate as well as
+// their possibly nested object. Walk that chain without allocating a rendering.
+fn term_bytes(mut term: &oxrdf::Term) -> usize {
+    let mut bytes = 0;
+    loop {
+        match term {
+            oxrdf::Term::NamedNode(n) => return bytes + n.as_str().len(),
+            oxrdf::Term::BlankNode(n) => return bytes + n.as_str().len(),
+            oxrdf::Term::Literal(l) => {
+                return bytes
+                    + l.value().len()
+                    + l.datatype().as_str().len()
+                    + l.language().map_or(0, str::len);
+            }
+            oxrdf::Term::Triple(t) => {
+                bytes += size_of::<oxrdf::Triple>()
+                    + t.predicate.as_str().len()
+                    + match &t.subject {
+                        oxrdf::NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                        oxrdf::NamedOrBlankNode::BlankNode(n) => n.as_str().len(),
+                    };
+                term = &t.object;
+            }
+        }
+    }
+}
+
 impl Graph {
     /// Conservative retained registry size also bounds copies made by temporary
     /// semantic indexes. This includes full term bytes rather than just row count.
@@ -252,22 +279,28 @@ impl Graph {
         let total = documents.iter().try_fold(0usize, |sum, (bytes, _)| {
             sum.checked_add(bytes.len()).ok_or(Failure::ReplayLimit)
         })?;
-        operation.consume_decoded(total)?;
+        let _input = operation.charge(total)?;
+        Self::parse_charged(documents, operation)
+    }
+
+    /// The caller owns and charges the borrowed slices. Retain only the
+    /// statement allocations in the graph's semantic workspace estimate.
+    pub(super) fn parse_charged(
+        documents: &[(&[u8], oxrdfio::RdfFormat)],
+        operation: &Operation<'_>,
+    ) -> ReplayResult<Self> {
+        operation.check()?;
+        for (bytes, _) in documents {
+            operation.consume_decoded(bytes.len())?;
+        }
         let mut result = Self::default();
-        result
-            .charges
-            .push(operation.charge(total.checked_add(256).ok_or(Failure::ReplayLimit)?)?);
+        result.charges.push(operation.charge(256)?);
         let mut category_counts = [0usize; 5];
         for (bytes, format) in documents {
             operation.check()?;
-            // Charge parser/transient owned terms before the parser can allocate.
-            let _parser = operation.charge(
-                bytes
-                    .len()
-                    .checked_mul(3)
-                    .and_then(|n| n.checked_add(4096))
-                    .ok_or(Failure::ReplayLimit)?,
-            )?;
+            // The slice parser borrows the delivery. Owned terms are
+            // accounted below, independently of comments and whitespace.
+            let _parser = operation.charge(4096)?;
             for quad in oxrdfio::RdfParser::from_format(*format).for_slice(bytes) {
                 operation.check()?;
                 let quad = quad.map_err(|_| Failure::InvalidDomainRecord)?;
@@ -317,13 +350,22 @@ impl Graph {
                     }
                 }
 
-                let estimate = subject
-                    .len()
+                // Each record owns one subject key. Account for the decoded
+                // values, hash buckets and charge handles independently of
+                // the borrowed input and the serialized spelling of a term.
+                let key = if result.records.contains_key(subject) {
+                    0
+                } else {
+                    subject.len() + 256
+                };
+                let object = term_bytes(&quad.object);
+                let estimate = key
                     .checked_add(graph.len())
                     .and_then(|n| n.checked_add(predicate.len()))
-                    .and_then(|n| n.checked_add(quad.object.to_string().len()))
-                    .and_then(|n| n.checked_mul(4))
-                    .and_then(|n| n.checked_add(512))
+                    .and_then(|n| n.checked_add(object))
+                    .and_then(|n| {
+                        n.checked_add(4 * size_of::<Statement>() + 2 * size_of::<Charge>())
+                    })
                     .ok_or(Failure::ReplayLimit)?;
                 let charge = operation.charge(estimate)?;
                 let statement = Statement {
@@ -501,8 +543,8 @@ pub(crate) struct ComputedComparison {
 }
 
 impl Graph {
-    /// Version-1 typed input checks. This is not a general SHACL implementation;
-    /// the separately shipped shapes remain the normative profile resource.
+    /// Preserve precise replay diagnostics for unknown versions, unsupported
+    /// extensions and missing dependencies before checking the shipped shapes.
     pub fn validate_domain(&self, operation: &Operation<'_>) -> ReplayResult<()> {
         for id in self.records.keys() {
             operation.check()?;
@@ -515,6 +557,55 @@ impl Graph {
                 }
                 self.validate_control(id, kind, operation)?;
             }
+        }
+        Ok(())
+    }
+    #[cfg(feature = "shacl")]
+    pub fn validate_shapes(&self, operation: &Operation<'_>) -> ReplayResult<()> {
+        let ds = sparkles::Dataset::memory();
+        ds.transaction(|tx| {
+            for (id, statements) in &self.records {
+                operation.control.check()?;
+                let subject = oxrdf::NamedNodeRef::new_unchecked(id);
+                for row in statements {
+                    tx.insert(oxrdf::QuadRef::new(
+                        subject,
+                        oxrdf::NamedNodeRef::new_unchecked(&row.predicate),
+                        row.object.as_ref(),
+                        oxrdf::GraphNameRef::DefaultGraph,
+                    ))?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|_| {
+            operation
+                .check()
+                .err()
+                .unwrap_or(Failure::InvalidDomainRecord)
+        })?;
+        let shapes = sparkles_shacl::Shapes::parse(
+            sparkles::shared_entity::profile(1).unwrap().shapes,
+            oxrdfio::RdfFormat::Turtle,
+            None,
+        )
+        .map_err(|_| Failure::UnsupportedProfile)?;
+        let options = sparkles_shacl::ValidateOptions {
+            deadline: operation.control.deadline,
+            cancel: Some(operation.control.cancel.flag()),
+            query_memory: Some((operation.limits.memory - operation.used()) as u64),
+            parallel: false,
+            max_results: Some(1),
+            ..Default::default()
+        };
+        let report = ds.validation().shacl(&shapes, &options).map_err(|_| {
+            operation
+                .check()
+                .err()
+                .unwrap_or(Failure::InvalidDomainRecord)
+        })?;
+        if !report.conforms {
+            return Err(Failure::InvalidDomainRecord);
         }
         Ok(())
     }
@@ -1024,14 +1115,10 @@ impl RetainedSources {
             if bytes.len().checked_add(n).ok_or(Failure::ReplayLimit)? > operation.limits.source {
                 return Err(Failure::ReplayLimit);
             }
-            // Reserve conservative Vec growth before retaining input bytes.
-            charges.push(
-                operation.charge(
-                    n.checked_mul(3)
-                        .and_then(|v| v.checked_add(64))
-                        .ok_or(Failure::ReplayLimit)?,
-                )?,
-            );
+            charges.push(operation.charge(n + 64)?);
+            bytes
+                .try_reserve_exact(n)
+                .map_err(|_| Failure::ReplayLimit)?;
             bytes.extend_from_slice(&block[..n]);
         }
         let digest = sparkles_core::evidence::Sha256Digest::of_bytes(&bytes, operation.control)

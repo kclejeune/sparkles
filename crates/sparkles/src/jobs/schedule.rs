@@ -273,6 +273,11 @@ impl Jobs {
                     definition.definition
                 ))
             })?;
+        if def.kind == super::KIND_ANALYSIS {
+            return Err(Error::invalid(
+                "an analysis uses its own pinned refresh policy",
+            ));
+        }
         if def.kind == crate::jobs::KIND_GIT_IMPORT {
             return Err(Error::invalid(
                 "runs of kind git-import are submitted only by Git sync, not by a schedule",

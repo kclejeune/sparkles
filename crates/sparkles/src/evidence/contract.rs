@@ -235,7 +235,7 @@ pub struct PreparedReadContract {
     // Payloads are declared ahead of their reservations and the shared Preparation so
     // Rust drops retained allocations before releasing their budget credits.
     prepared_view: PreparedView,
-    recorded_settings: Option<Arc<Settings>>,
+    pub(super) recorded_settings: Option<Arc<Settings>>,
     evidence_view: Option<BoundEvidenceView>,
     _settings_reservation: Option<Reservation>,
     preparation: Preparation,
@@ -537,7 +537,7 @@ fn read_single_literal(
     })
 }
 
-fn verify_authenticated_receipt_time(
+pub(super) fn verify_authenticated_receipt_time(
     reads: &mut Reads<'_>,
     subject: &str,
     expected_type: &str,

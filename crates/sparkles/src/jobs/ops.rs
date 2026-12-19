@@ -264,6 +264,7 @@ pub struct Publication {
     /// included. Only a built-in kind's worker sets it, and the definition's output
     /// bound counts the quads that change.
     pub(crate) replace: Vec<String>,
+    pub(super) analysis: Option<Box<super::analysis::Candidate>>,
     /// The worker's stop, set at a shutdown. The wait for the writer, the replacement's
     /// staging, the validation and the commit's last check before it publishes read it,
     /// so a publication that a stop interrupts writes nothing and a worker that is asked
@@ -282,6 +283,7 @@ impl Publication {
             message: None,
             deliveries: Vec::new(),
             replace: Vec::new(),
+            analysis: None,
             stop: None,
         }
     }
@@ -298,6 +300,10 @@ impl Publication {
             .collect();
         lines.sort();
         let mut bytes = b"sparkles-jobs-publication-v1\0".to_vec();
+        if let Some(candidate) = &self.analysis {
+            frame(&mut bytes, b"analysis-v1");
+            frame(&mut bytes, candidate.digest().as_bytes());
+        }
         frame(&mut bytes, lines.join("\n").as_bytes());
         optional(
             &mut bytes,
@@ -1106,7 +1112,7 @@ impl Jobs {
             )));
         }
         let payload = String::from_utf8(payload).expect("JSON is UTF-8");
-        let inputs = s.normalized_inputs();
+        let mut inputs = s.normalized_inputs();
         if inputs.len() > MAX_INPUTS {
             return Err(Error::invalid(format!(
                 "a submission pins at most {MAX_INPUTS} input commits"
@@ -1131,6 +1137,19 @@ impl Jobs {
             if let Some(found) = l.operation(op)? {
                 return self.replay(&mut l, found, &digest, state.follows);
             }
+        }
+        // Resolve the implicit pin only after the idempotency lookup. A retry of
+        // the same request after a write still returns its original manifest.
+        if def.kind == super::KIND_ANALYSIS {
+            if !durable_submitter || !inputs.is_empty() || s.checkpoint.is_some() {
+                return Err(Error::invalid(
+                    "an analysis requires a durable principal and owns its pin and checkpoint",
+                ));
+            }
+            inputs.push(CommitRef {
+                branch_id: store.branch_id(),
+                seq: ds.head_commit().seq,
+            });
         }
         self.collect_at(now_ms(), s.retry_of)?;
         let run = Uuid::new_v4();
@@ -1241,6 +1260,9 @@ impl Jobs {
                 name
             )));
         }
+        if def.kind == super::KIND_ANALYSIS {
+            super::analysis::authorize(caller)?;
+        }
         // A built-in run that reads the dataset reads it with the server's authority, so
         // its submitter reads every graph (spec F24, item 589).
         if def.kind == sparkles_core::jobs::KIND_CLASSIFY && caller.read.is_some() {
@@ -1277,6 +1299,9 @@ impl Jobs {
     /// and read no definition graph, and needs a build with the `ontology` feature.
     /// Submissions, recurring jobs and their occurrences all make them.
     pub(super) fn check_kind(def: &Definition, payload: &serde_json::Value) -> Result<()> {
+        if def.kind == super::KIND_ANALYSIS {
+            super::analysis::Plan::parse(payload, def)?;
+        }
         if def.kind == sparkles_core::jobs::KIND_CLASSIFY {
             #[cfg(feature = "ontology")]
             super::ClassifyPayload::parse(payload)?.check_graphs(def)?;
@@ -1380,6 +1405,9 @@ impl Jobs {
             State::Queued
         };
         let stamp = t.control_stamp()?;
+        if st.def.kind == super::KIND_ANALYSIS {
+            self.stage_analysis(t, l.state, &st)?;
+        }
         ch.operation(
             st.op,
             &Operation {
@@ -1589,6 +1617,29 @@ impl Jobs {
         builtin: bool,
         authorize: impl Fn(&NamedNode, &[String]) -> Result<Option<G>>,
     ) -> Result<Option<Claimed>> {
+        self.claim_filtered(definitions, caller, builtin, None, authorize)
+    }
+
+    /// Check a dedicated worker's kind against the definition under the writer.
+    /// A settings change after the dispatch probe cannot redirect its claim.
+    pub fn claim_kind_with_fence<G>(
+        &self,
+        definitions: &[String],
+        caller: &Caller,
+        kind: &str,
+        authorize: impl Fn(&NamedNode, &[String]) -> Result<Option<G>>,
+    ) -> Result<Option<Claimed>> {
+        self.claim_filtered(definitions, caller, false, Some(kind), authorize)
+    }
+
+    fn claim_filtered<G>(
+        &self,
+        definitions: &[String],
+        caller: &Caller,
+        builtin: bool,
+        kind: Option<&str>,
+        authorize: impl Fn(&NamedNode, &[String]) -> Result<Option<G>>,
+    ) -> Result<Option<Claimed>> {
         // only the server's own worker runs a built-in kind
         if builtin && caller.principal.as_str() != sparkles_core::jobs::BUILTIN_WORKER {
             return Ok(None);
@@ -1653,9 +1704,11 @@ impl Jobs {
         for (name, def) in &settings.definitions {
             if !def.enabled
                 || sparkles_core::jobs::builtin_kind(&def.kind) != builtin
+                || kind.is_some_and(|k| k != def.kind)
                 || (!definitions.is_empty() && !definitions.contains(name))
                 || (!def.workers.is_empty()
                     && !def.workers.iter().any(|w| w == caller.principal.as_str()))
+                || (def.kind == super::KIND_ANALYSIS && super::analysis::authorize(caller).is_err())
                 || !writes(caller, &def.graphs)
             {
                 continue;
@@ -2011,6 +2064,18 @@ impl Jobs {
                 "the submission or publisher cannot authorize the delivery footprint".into(),
             ));
         }
+        let analysis_hold = match (&p.analysis, def.kind.as_str()) {
+            (Some(candidate), super::KIND_ANALYSIS) => {
+                super::analysis::authorize(caller)?;
+                Some(self.stage_assessment(&mut t, &base, &run, candidate)?)
+            }
+            (None, super::KIND_ANALYSIS) | (Some(_), _) => {
+                return Err(Error::invalid(
+                    "analysis publication requires the typed recomputation result",
+                ));
+            }
+            _ => None,
+        };
         let bound = def.max_output_quads;
         let past_bound = |count: u64| {
             Error::invalid(format!(
@@ -2126,7 +2191,20 @@ impl Jobs {
         ds.store().failpoint("jobs-before-publish-commit");
         let footprint = Some((&run.principal, def.graphs.as_slice()));
         let authority = authorize(footprint)?;
+        if let Some(candidate) = &p.analysis {
+            if self.runtime().lease_expired(run.id, run.version) {
+                return Err(lease_lost("the analysis lease expired before publication"));
+            }
+            candidate.check_clock()?;
+            if t.control_bytes()? > settings.max_control_bytes {
+                return Err(managed(
+                    ManagedErrorKind::JobsOverloaded,
+                    "analysis exceeds the control budget",
+                ));
+            }
+        }
         let receipt = t.commit()?;
+        drop(analysis_hold);
         drop(authority);
         ds.store().failpoint("jobs-published");
         self.runtime().revoke_through(run.id, run.version + 1);
@@ -2435,7 +2513,11 @@ impl Jobs {
                 payload,
                 idempotency_key: idempotency_key.into(),
                 checkpoint: view.checkpoint,
-                inputs: view.inputs,
+                inputs: if view.kind == super::KIND_ANALYSIS {
+                    Vec::new()
+                } else {
+                    view.inputs
+                },
                 message: Some(format!("jobs: retry of {run_id}")),
                 retry_of: Some(run_id),
             },

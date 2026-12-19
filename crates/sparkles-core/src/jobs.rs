@@ -122,6 +122,9 @@ pub const MAX_INPUTS: usize = 4096;
 /// external collector.
 pub const KIND_QUADS: &str = "quads";
 
+/// A private full recomputation under one durable principal (F22).
+pub const KIND_ANALYSIS: &str = "analysis";
+
 /// The registered built-in kind that classifies the dataset's OWL ontology (spec F24,
 /// roadmap item 589). Its payload names the ontology read and the classifier's options,
 /// and the server's own worker claims, runs and publishes it. Its publication replaces
@@ -147,6 +150,7 @@ pub const GIT_IMPORT_LEASE_MS: u64 = 10 * 60 * 1000;
 /// The kinds this build registers, with the versions it accepts.
 pub const KINDS: &[(&str, &[u32])] = &[
     (KIND_QUADS, &[1]),
+    (KIND_ANALYSIS, &[1]),
     (KIND_CLASSIFY, &[1]),
     (KIND_GIT_IMPORT, &[1]),
 ];
@@ -332,6 +336,17 @@ impl Definition {
         }
     }
 
+    /// One principal submits and evaluates the analysis. Its graph list
+    /// declares inputs for delivery authorization. No business RDF is writable.
+    pub fn analysis(principal: String, graphs: Vec<String>) -> Definition {
+        Definition {
+            kind: KIND_ANALYSIS.into(),
+            workers: vec![principal.clone()],
+            submitters: vec![principal],
+            ..Definition::quads(graphs)
+        }
+    }
+
     /// A definition of the `classify` kind that writes its taxonomy into `graph`, or
     /// writes none and keeps the classification in memory, with the default policy.
     pub fn classify(graph: Option<String>) -> Definition {
@@ -394,6 +409,14 @@ impl Definition {
             )));
         }
         crate::managed::check_graphs(&self.graphs).map_err(|e| invalid(format!("graphs: {e}")))?;
+        if self.kind == KIND_ANALYSIS
+            && (self.workers.len() != 1
+                || self.workers != self.submitters
+                || self.concurrency != 1
+                || self.graphs.is_empty())
+        {
+            return Err(invalid("an analysis requires input graphs, concurrency 1 and a single shared submitter and worker".into()));
+        }
         if self.kind == KIND_CLASSIFY {
             // One graph holds the taxonomy, and one run at a time replaces it, so a
             // publication's removal of the previous taxonomy sees everything it removes.

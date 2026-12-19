@@ -165,14 +165,21 @@ pub(crate) fn resolve(
     operation: &Operation<'_>,
 ) -> ReplayResult<ComputedComparison> {
     operation.check()?;
-    // One conservative workspace admission covers temporary indexes and property
-    // copies. Per-assignment output support lists are charged separately below.
-    let _workspace = operation.charge(
-        graph
-            .workspace_bytes()?
-            .checked_mul(2)
-            .ok_or(Failure::ReplayLimit)?,
-    )?;
+    // Store validation and the replay indexes run sequentially and reuse
+    // the same workspace. Output support lists have their own lifetime.
+    let _workspace = operation.charge(graph.workspace_bytes()?)?;
+    // The store's profile is authoritative. Recover the replay's more
+    // specific failure codes when validation rejects a document. Preserve
+    // the cross-record checks below, including input closure and provenance.
+    #[cfg(feature = "shacl")]
+    let validation = graph.validate_shapes(operation);
+    #[cfg(feature = "shacl")]
+    if validation == Err(Failure::InvalidDomainRecord) {
+        graph.validate_domain(operation)?;
+    } else {
+        validation?;
+    }
+    #[cfg(not(feature = "shacl"))]
     graph.validate_domain(operation)?;
     if !graph.has_type(view, &format!("{SR}ResolutionView")) {
         return Err(Failure::UnresolvedReference);
@@ -426,6 +433,8 @@ pub(crate) fn resolve(
             + 256,
     )?);
     operation.check()?;
+    #[cfg(feature = "shacl")]
+    validation?;
     Ok(ComputedComparison {
         comparison: Comparison {
             profile_version: 1,

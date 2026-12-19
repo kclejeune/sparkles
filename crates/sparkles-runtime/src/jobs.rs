@@ -96,7 +96,7 @@ fn reserved_kind() -> crate::http::ApiError {
     err_code(
         StatusCode::FORBIDDEN,
         "reserved-job-kind",
-        "runs of kind git-import are submitted through /$/git-sync and run by the server",
+        "the server reserves this job operation for a dedicated worker",
     )
 }
 
@@ -120,10 +120,12 @@ fn generic_claim_definitions(
 ) -> ApiResult<Option<Vec<String>>> {
     let settings = jobs.settings()?.settings;
     let reserved = |name: &String| {
-        settings
-            .definitions
-            .get(name)
-            .is_some_and(|d| d.kind == sparkles::jobs::KIND_GIT_IMPORT)
+        settings.definitions.get(name).is_some_and(|d| {
+            matches!(
+                d.kind.as_str(),
+                sparkles::jobs::KIND_GIT_IMPORT | sparkles::jobs::KIND_ANALYSIS
+            )
+        })
     };
     if asked.iter().any(reserved) {
         return Err(reserved_kind());
@@ -363,9 +365,27 @@ async fn get_run(
     let id = run_id(&id)?;
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
-    let run = blocking(move || Ok(ds.dataset.jobs().get(id, &c)?)).await?;
+    let run = blocking(move || {
+        let jobs = ds.dataset.jobs();
+        let Some(run) = jobs.get(id, &c)? else {
+            return Ok(None);
+        };
+        let mut response = json!(run);
+        if run.kind == sparkles::jobs::KIND_ANALYSIS
+            && p.can_at(&name, Endpoint::Query, Level::Read)
+            && let Some(status) = jobs.analysis_status(id, &c)?
+        {
+            let _hold = authority_hold(&st);
+            if !st.access_current(&p) {
+                return Ok(None);
+            }
+            response["analysis"] = json!(status);
+        }
+        Ok(Some(response))
+    })
+    .await?;
     match run {
-        Some(run) => Ok(Json(json!(run))),
+        Some(run) => Ok(Json(run)),
         None => Err(err(StatusCode::NOT_FOUND, "no such run")),
     }
 }
@@ -401,13 +421,18 @@ async fn claim(
         if st.phase() == crate::obs::Phase::Draining {
             return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server draining"));
         }
-        let result = jobs.claim_with_fence(&definitions, &c, false, |id, graphs| {
-            let hold = publication_authority(&st, &name, &p, false, None)?;
-            if st.phase() == crate::obs::Phase::Draining {
-                return Err(sparkles::Error::Cancelled);
-            }
-            Ok(submitter_writes(&st, &name, id, graphs).then_some(hold))
-        });
+        let result = jobs.claim_kind_with_fence(
+            &definitions,
+            &c,
+            sparkles::jobs::KIND_QUADS,
+            |id, graphs| {
+                let hold = publication_authority(&st, &name, &p, false, None)?;
+                if st.phase() == crate::obs::Phase::Draining {
+                    return Err(sparkles::Error::Cancelled);
+                }
+                Ok(submitter_writes(&st, &name, id, graphs).then_some(hold))
+            },
+        );
         if matches!(result, Err(sparkles::Error::Cancelled)) {
             return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server draining"));
         }
@@ -1022,12 +1047,15 @@ fn dispatch_batch(st: &Arc<AppState>, name: &str, jobs: &sparkles::jobs::Jobs) {
     }
 }
 
+mod analysis;
+
 pub fn spawn(st: &Arc<AppState>) {
     if st.read_only {
         return;
     }
     #[cfg(feature = "ontology")]
     classify::spawn(st);
+    analysis::spawn(st);
     let weak = Arc::downgrade(st);
     // Keep potentially expensive retained-history reads off the jobs ticker.
     // Each pass finishes before another starts and releases its worker on drain.
@@ -1207,6 +1235,55 @@ mod tests {
                 .any(|p| p["name"] == "cursor"
                     && p["in"] == "query"
                     && p["schema"]["type"] == "integer")
+        );
+    }
+
+    #[test]
+    fn analysis_kind_is_private_and_its_run_matches_the_wire_contract() {
+        use sparkles::jobs::{Definition, KIND_ANALYSIS};
+        let ds = sparkles::Dataset::memory();
+        let jobs = ds.jobs();
+        let owner = Caller::admin(crate::evidence::principal_iri(&Principal::local()));
+        let mut settings = Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        settings.definitions.insert(
+            "count".into(),
+            Definition::analysis(owner.principal.as_str().into(), vec!["urn:scope".into()]),
+        );
+        let status = settings_json(jobs.configure(&settings).unwrap());
+        let doc = crate::openapi::build("test");
+        assert_eq!(
+            sparkles_openapi::mismatch(
+                &doc,
+                &doc["components"]["schemas"]["JobsSettingsStatus"],
+                &status,
+                "$"
+            ),
+            None
+        );
+        assert!(matches!(generic_claim_definitions(&jobs, &[]), Ok(None)));
+        assert!(generic_claim_definitions(&jobs, &["count".into()]).is_err());
+        jobs.submit(
+            &Submission::new("count", json!({"executor":{"kind":"count"}}), "start"),
+            &owner,
+        )
+        .unwrap();
+        let c = jobs
+            .claim_kind_with_fence(&[], &owner, KIND_ANALYSIS, |_, _| Ok(Some(())))
+            .unwrap()
+            .unwrap();
+        let candidate = jobs
+            .compute_analysis(&c, &owner, &sparkles::task::Control::none())
+            .unwrap();
+        jobs.publish_analysis(&c, Uuid::new_v4(), &candidate, &owner)
+            .unwrap();
+        let mut run = json!(jobs.get(c.run, &owner).unwrap().unwrap());
+        run["analysis"] = json!(jobs.analysis_status(c.run, &owner).unwrap().unwrap());
+        assert_eq!(
+            sparkles_openapi::mismatch(&doc, &doc["components"]["schemas"]["JobRun"], &run, "$"),
+            None
         );
     }
 }

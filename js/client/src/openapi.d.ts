@@ -9955,6 +9955,10 @@ export interface components {
         };
         /** @description The redacted state of a run. */
         JobRun: {
+            /** @description Only the defining administrator with unrestricted input access receives the private manifest, assessment and checked freshness on a single run read. */
+            analysis?: {
+                [key: string]: unknown;
+            };
             attempt?: components["schemas"]["JobAttempt"];
             attempts: number;
             checkpoint?: string;
@@ -10061,13 +10065,13 @@ export interface components {
                     concurrency?: number;
                     /** @description A disabled definition takes no claims. Default true. */
                     enabled?: boolean;
-                    /** @description The named graphs a publication may change. */
+                    /** @description These graphs declare analysis inputs or bound the graphs a quad publication may change. */
                     graphs?: string[];
                     /**
-                     * @description The registered kind. `quads` publishes bounded insert and delete quads into the definition's graphs.
+                     * @description The `analysis` kind publishes private full recomputations. The `quads` kind publishes bounded inserts and deletes.
                      * @enum {string}
                      */
-                    kind: "quads";
+                    kind: "quads" | "analysis";
                     /** @description Default 60000. */
                     leaseMs?: number;
                     /** @description The largest canonical payload. Default 1 MiB. */
