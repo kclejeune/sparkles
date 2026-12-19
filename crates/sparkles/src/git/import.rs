@@ -176,6 +176,9 @@ pub struct GitImportOptions {
     pub require_configured_remote: bool,
     /// Run right before each dataset change.
     pub before_effect: Option<GitEffectHook>,
+    /// Order the hook's live job lease check and each local publication
+    /// against revocation and takeover in the main dataset's ledger.
+    pub fence_job_lease: bool,
     /// The longest time between two calls of `before_effect` while the import probes the
     /// repository, fetches, extracts and reads the tree (default 60 s). Past it a
     /// [`GitImportStage::Prepare`] call is made from a second thread.
@@ -202,6 +205,7 @@ impl Default for GitImportOptions {
             git_timeout: DEFAULT_GIT_TIMEOUT,
             require_configured_remote: false,
             before_effect: None,
+            fence_job_lease: false,
             renew_every: DEFAULT_RENEW_EVERY,
             author: None,
             message: None,
@@ -447,6 +451,10 @@ pub fn import_git_ref(
         Err(crate::Error::Branch(ref b)) if b.code == "no-such-branch" => {
             require_empty_base(dataset, target_branch, &tracking_branch)?;
             hook(options, GitImportStage::TrackingBranch)?;
+            let _effect = effect_gate(dataset, options);
+            if _effect.is_some() {
+                hook(options, GitImportStage::Publish)?;
+            }
             let info = dataset
                 .create_git_tracking_branch(
                     &tracking_branch,
@@ -542,6 +550,7 @@ pub fn import_git_ref(
             }
         }));
         let (del, ins) = (to_delete.len() as u64, to_insert.len() as u64);
+        let _effect = effect_gate(dataset, options);
         match tracking_ds.transaction_receipt_with(opts, |tx| {
             for q in &to_delete {
                 tx.remove(q.as_ref())?;
@@ -583,7 +592,9 @@ pub fn import_git_ref(
         }
         prefixes_updated =
             replace_prefixes(&tracking_ds, &current_prefixes, &tree.prefixes, || {
-                hook(options, GitImportStage::Publish)
+                let effect = effect_gate(dataset, options);
+                hook(options, GitImportStage::Publish)?;
+                Ok(effect)
             })?;
     }
     let already_imported = same_quads && same_prefixes;
@@ -652,6 +663,19 @@ fn require_empty_base(dataset: &Dataset, target: &str, tracking: &str) -> GitRes
         )));
     }
     Ok(())
+}
+
+// Lock before any branch or main writer. The last Publish check remains
+// inside the commit, so time spent waiting or preparing cannot revive a
+// lease. Once that check succeeds the effect precedes any later takeover.
+// No repository work or network call runs under this gate.
+fn effect_gate<'a>(
+    dataset: &'a Dataset,
+    options: &GitImportOptions,
+) -> Option<parking_lot::RwLockWriteGuard<'a, ()>> {
+    options
+        .fence_job_lease
+        .then(|| dataset.state().jobs.effect_gate.write())
 }
 
 fn hook(options: &GitImportOptions, stage: GitImportStage) -> GitResult<()> {
@@ -761,16 +785,16 @@ fn snapshot_quads(snap: &crate::store::Snapshot) -> GitResult<Vec<Quad>> {
 
 /// Replace the prefixes `current` of `ds` with `target`, calling `check` before each
 /// operation, since each one publishes on its own. A rebind is two operations.
-fn replace_prefixes(
+fn replace_prefixes<G>(
     ds: &Dataset,
     current: &BTreeMap<String, String>,
     target: &BTreeMap<String, String>,
-    check: impl Fn() -> GitResult<()>,
+    check: impl Fn() -> GitResult<G>,
 ) -> GitResult<usize> {
     let mut changed = 0usize;
     for k in current.keys() {
         if !target.contains_key(k) {
-            check()?;
+            let _effect = check()?;
             if ds.remove_prefix(k)? {
                 changed += 1;
             }
@@ -781,14 +805,15 @@ fn replace_prefixes(
             Some(old) if old == v => {}
             Some(_) => {
                 // adding keeps an existing binding, so a rebind removes it first
-                check()?;
+                let _effect = check()?;
                 ds.remove_prefix(k)?;
-                check()?;
+                drop(_effect);
+                let _effect = check()?;
                 ds.set_prefix(k, v)?;
                 changed += 1;
             }
             None => {
-                check()?;
+                let _effect = check()?;
                 ds.set_prefix(k, v)?;
                 changed += 1;
             }
@@ -859,6 +884,7 @@ fn merge_tracking(
     let refusal = PublishCheck::new(options);
     merge_opts.write.before_publish = refusal.hook();
     hook(options, GitImportStage::Merge)?;
+    let _effect = effect_gate(dataset, options);
     let outcome = match dataset.merge(tracking, target, &merge_opts) {
         Ok(outcome) => outcome,
         Err(e) => {
@@ -4023,6 +4049,46 @@ mod tests {
                 .contains("holds 51 quads and the merge base 1"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn git_job_effects_hold_the_ledger_fence_at_each_publication() {
+        let (_s, src) = open_temp_dataset();
+        insert_all(
+            &src,
+            &[ground("http://example.org/a", "http://example.org/1")],
+        );
+        src.set_prefix("example", "http://example.org/").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let (_d, dst) = open_temp_dataset();
+        let observed = dst.clone();
+        let publications = Arc::new(Mutex::new(0));
+        let seen = Arc::clone(&publications);
+        let opts = GitImportOptions {
+            fence_job_lease: true,
+            before_effect: Some(GitEffectHook(Arc::new(move |stage| {
+                let gate = &observed.state().jobs.effect_gate;
+                if stage == GitImportStage::Publish {
+                    assert!(gate.try_read().is_none());
+                    *seen.lock() += 1;
+                } else {
+                    assert!(
+                        gate.try_read().is_some(),
+                        "renewals must acquire the ledger"
+                    );
+                }
+                Ok(())
+            }))),
+            ..ff_opts()
+        };
+        let report = dst.import_git_ref(repo.path(), &opts).unwrap();
+        assert!(report.prefixes_updated > 0);
+        assert!(
+            *publications.lock() >= 4,
+            "creation, tracking, prefixes and merge"
+        );
+        assert!(dst.state().jobs.effect_gate.try_read().is_some());
     }
 
     /// Astra r3 3: a stop that arrives after the merge's own checks, right before it

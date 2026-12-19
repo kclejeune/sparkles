@@ -361,6 +361,15 @@ pub struct ListFilter {
     pub limit: Option<usize>,
 }
 
+/// A page of visible runs and the exclusive submission cursor for its next page.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunPage {
+    pub runs: Vec<RunView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<u64>,
+}
+
 /// What a boot-epoch recovery did.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -415,6 +424,19 @@ fn claimable(def: &Definition, run: &Run, builtin: bool) -> bool {
     def.enabled
         && sparkles_core::jobs::builtin_kind(&def.kind) == builtin
         && def.revision() == run.revision
+}
+
+fn writes(caller: &Caller, graphs: &[String]) -> bool {
+    caller
+        .write
+        .as_ref()
+        .is_none_or(|view| view.triples.is_none() && graphs.iter().all(|g| view.writable_iri(g)))
+}
+
+fn recorded_scope(run: &Run, def: &Definition) -> bool {
+    run.granted_graphs
+        .as_ref()
+        .is_none_or(|grants| grants == &def.graphs)
 }
 
 fn retry_horizon(run: &Run) -> i64 {
@@ -609,6 +631,8 @@ impl Jobs {
         t.set_control(capability)?;
         let _ = operation;
         let base = t.control_base()?;
+        // Advance by one committed delta even on renewals and outbox-only frames.
+        drop(self.index(&base)?);
         Ok(Begun { t, settings, base })
     }
 
@@ -625,6 +649,7 @@ impl Jobs {
             });
         }
         let _installing = rt.installing.lock();
+        let _effects = rt.effect_gate.read();
         if rt.installed() {
             return Ok(Recovered {
                 epoch: rt.epoch(),
@@ -661,7 +686,9 @@ impl Jobs {
             let mut full = false;
             // A leased run beyond a cut scan keeps its old epoch, which every leased
             // transition and the next claim refuse, so recovery stays possible.
-            for id in l.runs_in(State::Leased)?.ids {
+            let scan = l.runs_in(State::Leased)?;
+            full |= scan.truncated;
+            for id in scan.ids {
                 if bytes >= FRAME_BUDGET {
                     full = true;
                     break;
@@ -703,6 +730,7 @@ impl Jobs {
                 break;
             }
         }
+        drop(self.index(self.published()?.as_ref())?);
         rt.mark_installed();
         // A run that waits to retry still needs its pinned inputs.
         self.release_holds_of(&ended);
@@ -980,6 +1008,9 @@ impl Jobs {
     ) {
         let r = ch.run(run);
         r.state = state;
+        if state.terminal() {
+            r.terminal_ms = Some(now_ms());
+        }
         r.version = run.version + 1;
         r.next_eligible_ms = next_eligible_ms;
         if let Some(reason) = reason {
@@ -1014,23 +1045,6 @@ impl Jobs {
             }
         }
         Ok(false)
-    }
-
-    /// The number of runs in `state`, or `jobs-overloaded` when the ledger holds more
-    /// than one scan reads, since an undercount must not admit work past the bound.
-    fn exact_count(l: &mut Ledger<'_>, state: State) -> Result<usize> {
-        let scan = l.runs_in(state)?;
-        if scan.truncated {
-            return Err(managed(
-                ManagedErrorKind::JobsOverloaded,
-                format!(
-                    "more than {} runs are {}; no run was stored",
-                    ledger::MAX_SCAN,
-                    state.as_str()
-                ),
-            ));
-        }
-        Ok(scan.ids.len())
     }
 
     /// Submit a run. The same key with the same normalized request returns the existing
@@ -1137,6 +1151,7 @@ impl Jobs {
                 return self.replay(&mut l, found, &digest, state.follows);
             }
         }
+        self.collect_at(now_ms(), s.retry_of)?;
         let run = Uuid::new_v4();
         let held = !inputs.is_empty();
         if held {
@@ -1257,9 +1272,7 @@ impl Jobs {
         // The server's worker publishes a built-in run's result with the server's
         // authority, so the submitter's own write view must protect no triple, as a
         // publication under such a view is refused.
-        if sparkles_core::jobs::builtin_kind(&def.kind)
-            && caller.write.as_ref().is_some_and(|a| a.triples.is_some())
-        {
+        if caller.write.as_ref().is_some_and(|a| a.triples.is_some()) {
             return Err(Error::NotPermitted(format!(
                 "{} writes under a view that protects triples, so it may not submit runs of {:?}",
                 caller.principal.as_str(),
@@ -1324,6 +1337,11 @@ impl Jobs {
                 .replay(&mut l, found, st.digest, base.follows)
                 .map(Staged::Replayed);
         }
+        if let Some(id) = st.s.retry_of
+            && l.run_header(id)?.is_none()
+        {
+            return Err(not_found(id));
+        }
         let state = self.stage_new_run(&mut t, &settings, &mut l, st)?;
         Ok(Staged::Ready(Box::new(t), state))
     }
@@ -1338,16 +1356,24 @@ impl Jobs {
         let ds = self.main()?;
         let store = ds.store();
         self.refuse_while_recovering(l, "a submission")?;
-        let waiting =
-            Self::exact_count(l, State::Queued)? + Self::exact_count(l, State::RetryWait)?;
-        if waiting >= settings.max_queued as usize {
-            return Err(managed(
-                ManagedErrorKind::JobsOverloaded,
-                format!(
-                    "{waiting} runs are waiting, the dataset's bound of {}; no run was stored",
-                    settings.max_queued
-                ),
-            ));
+        {
+            let index = self.index(l.state)?;
+            let counts = index.counts.get(&st.caller.principal);
+            if index.waiting >= settings.max_queued as usize
+                || counts.is_some_and(|c| {
+                    settings
+                        .max_queued_per_principal
+                        .is_some_and(|n| c.waiting >= n as usize)
+                        || settings
+                            .max_retained_per_principal
+                            .is_some_and(|n| c.retained >= n as usize)
+                })
+            {
+                return Err(managed(
+                    ManagedErrorKind::JobsOverloaded,
+                    "the dataset or submitting principal reached its job limit; no run was stored",
+                ));
+            }
         }
         let input = RunInput {
             payload: st.payload.to_string(),
@@ -1399,6 +1425,8 @@ impl Jobs {
                 submitted_ms: stamp.time_ms,
                 submitted_commit: stamp.head,
                 submitted_seq: stamp.seq,
+                granted_graphs: Some(st.def.graphs.clone()),
+                terminal_ms: None,
                 delivery_authority: st.durable_submitter
                     && settings.profile == sparkles_core::jobs::DELIVERY_PROFILE,
                 state,
@@ -1475,7 +1503,7 @@ impl Jobs {
     /// [`claim_builtin`](Self::claim_builtin), so no external worker can publish their
     /// result.
     pub fn claim(&self, definitions: &[String], caller: &Caller) -> Result<Option<Claimed>> {
-        self.claim_as(definitions, caller, false)
+        self.claim_with_fence(definitions, caller, false, |_, _| Ok(Some(())))
     }
 
     /// Claim one eligible run of a built-in kind for the server's own worker, `caller`,
@@ -1485,7 +1513,7 @@ impl Jobs {
         definitions: &[String],
         caller: &Caller,
     ) -> Result<Option<Claimed>> {
-        self.claim_as(definitions, caller, true)
+        self.claim_with_fence(definitions, caller, true, |_, _| Ok(Some(())))
     }
 
     /// Whether [`claim_builtin`](Self::claim_builtin) could change a run at `now_ms`
@@ -1500,71 +1528,25 @@ impl Jobs {
         if !settings.definitions.values().any(builtin) {
             return Ok(false);
         }
-        let rt = self.runtime();
         let state = self.published()?;
         let mut l = Ledger::new(&state);
-        let mut takeable: Vec<String> = Vec::new();
-        let mut leased: std::collections::HashMap<String, u32> = Default::default();
-        for st in [State::Queued, State::RetryWait, State::Leased] {
-            let scan = l.runs_in(st)?;
-            // a claim answers an overloaded ledger, which the worker logs
-            if scan.truncated {
+        let mut index = self.index(&state)?;
+        index.promote(now_ms);
+        let mut leased = index.concurrency.clone();
+        for (id, name) in index.expired() {
+            if l.run_header(id)?
+                .is_some_and(|r| sparkles_core::jobs::builtin_kind(&r.kind))
+            {
                 return Ok(true);
             }
-            for id in scan.ids {
-                let Some(run) = l.run_header(id)? else {
-                    continue;
-                };
-                let builtin = sparkles_core::jobs::builtin_kind(&run.kind);
-                match run.state {
-                    // a live lease counts against the definition's concurrency whatever
-                    // its kind, as the claim counts it
-                    State::Leased if !rt.lease_expired(run.id, run.version) => {
-                        *leased.entry(run.definition.clone()).or_default() += 1;
-                        continue;
-                    }
-                    _ if !builtin => continue,
-                    State::Queued => {}
-                    State::RetryWait => {
-                        if run.next_eligible_ms.is_some_and(|n| n > now_ms) {
-                            continue;
-                        }
-                        if now_ms > retry_horizon(&run) {
-                            return Ok(true);
-                        }
-                    }
-                    State::Leased => return Ok(true),
-                    _ => continue,
-                }
-                if settings
-                    .definitions
-                    .get(&run.definition)
-                    .is_some_and(|def| claimable(def, &run, true))
-                {
-                    takeable.push(run.definition);
-                }
-            }
+            *leased.get_mut(name).unwrap() -= 1;
         }
-        Ok(takeable.iter().any(|name| {
-            leased.get(name).copied().unwrap_or(0) < settings.definitions[name].concurrency
-        }))
-    }
-
-    /// Whether a run of `definition` at its revision `revision` is queued, leased or
-    /// waiting to retry. The scan reads every waiting run header before it filters, so
-    /// runs of other revisions do not hide an older one of `revision`, and a ledger too
-    /// large to scan answers true.
-    pub fn waiting_at_revision(&self, definition: &str, revision: &str) -> Result<bool> {
-        let state = self.published()?;
-        let mut l = Ledger::new(&state);
-        for st in [State::Queued, State::RetryWait, State::Leased] {
-            let scan = l.runs_in(st)?;
-            if scan.truncated {
-                return Ok(true);
-            }
-            for id in scan.ids {
-                if l.run_header(id)?
-                    .is_some_and(|run| run.definition == definition && run.revision == revision)
+        for (name, def) in settings.definitions.iter().filter(|(_, d)| builtin(d)) {
+            for (_, id) in index.ready(name, now_ms) {
+                if let Some(run) = l.run_header(id)?
+                    && ((run.state == State::RetryWait && now_ms > retry_horizon(&run))
+                        || (claimable(def, &run, true)
+                            && leased.get(name.as_str()).copied().unwrap_or(0) < def.concurrency))
                 {
                     return Ok(true);
                 }
@@ -1573,11 +1555,26 @@ impl Jobs {
         Ok(false)
     }
 
-    fn claim_as(
+    /// Whether a run of this revision is queued, leased or waiting to retry.
+    pub fn waiting_at_revision(&self, definition: &str, revision: &str) -> Result<bool> {
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        for id in self.index(&state)?.active(definition) {
+            if l.run_header(id)?.is_some_and(|r| r.revision == revision) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Check shutdown and current authority under the writer. A denied principal
+    /// returns None. The last successful guard lives through the claim commit.
+    pub fn claim_with_fence<G>(
         &self,
         definitions: &[String],
         caller: &Caller,
         builtin: bool,
+        authorize: impl Fn(&NamedNode, &[String]) -> Result<Option<G>>,
     ) -> Result<Option<Claimed>> {
         // only the server's own worker runs a built-in kind
         if builtin && caller.principal.as_str() != sparkles_core::jobs::BUILTIN_WORKER {
@@ -1585,6 +1582,7 @@ impl Jobs {
         }
         let ds = self.main()?;
         self.ensure_epoch()?;
+        let _effects = self.runtime().effect_gate.read();
         let rt = self.runtime();
         let Begun {
             mut t,
@@ -1594,121 +1592,91 @@ impl Jobs {
         let mut l = Ledger::new(&base);
         self.refuse_while_recovering(&mut l, "a claim")?;
         let now = now_ms();
-        let permitted = |def: &Definition, run: &Run| {
-            let name = run.definition.as_str();
-            claimable(def, run, builtin)
-                && (definitions.is_empty() || definitions.iter().any(|d| d == name))
-                && (def.workers.is_empty()
-                    || def.workers.iter().any(|w| w == caller.principal.as_str()))
-        };
-        // The scan reads each run's scheduling members only; the chosen run's payload
-        // and inputs are read once below, so a claim retains no payload it does not
-        // return.
+        let mut index = self.index(&base)?;
+        index.promote(now);
         let mut ch = Changes::default();
-        let mut candidates: Vec<Run> = Vec::new();
-        let mut ended: Vec<Uuid> = Vec::new();
-        let mut leased_by_definition: std::collections::HashMap<String, u32> = Default::default();
-        for st in [State::Queued, State::RetryWait, State::Leased] {
-            let scan = l.runs_in(st)?;
-            if scan.truncated {
-                return Err(managed(
-                    ManagedErrorKind::JobsOverloaded,
-                    format!(
-                        "more than {} runs are {}; dispatch is refused until runs are cancelled",
-                        ledger::MAX_SCAN,
-                        st.as_str()
-                    ),
-                ));
+        let mut ended = Vec::new();
+        let mut bytes = 0;
+        let mut leased = index.concurrency.clone();
+        for (id, name) in index.expired() {
+            if bytes >= FRAME_BUDGET {
+                break;
             }
-            for id in scan.ids {
+            *leased.get_mut(name).unwrap() -= 1;
+            let run = l
+                .run_header(id)?
+                .ok_or_else(|| Error::Corrupt("missing leased run".into()))?;
+            let attempt = run
+                .current_attempt
+                .map(|a| l.attempt(a))
+                .transpose()?
+                .flatten();
+            if let Some(a) = &attempt
+                && a.state == AttemptState::Active
+            {
+                ch.attempt(a).state = AttemptState::Expired;
+            }
+            let (state, next, reason) = after_failure(&run, now, true, None);
+            let reason = reason.map_or_else(
+                || "the lease expired".into(),
+                |why| format!("the lease expired ({why})"),
+            );
+            self.transition(&mut ch, &run, state, next, Some(reason));
+            bytes += staged_bytes(&mut ch, &run, attempt.as_ref());
+            rt.revoke_through(id, run.version);
+            if state.terminal() {
+                ended.push(id);
+            }
+        }
+
+        // Each queue is ordered by submission sequence, including promoted retries.
+        // Compare just the first eligible run of each permitted definition.
+        let mut chosen = None;
+        for (name, def) in &settings.definitions {
+            if !def.enabled
+                || sparkles_core::jobs::builtin_kind(&def.kind) != builtin
+                || (!definitions.is_empty() && !definitions.contains(name))
+                || (!def.workers.is_empty()
+                    && !def.workers.iter().any(|w| w == caller.principal.as_str()))
+                || !writes(caller, &def.graphs)
+            {
+                continue;
+            }
+            let full = leased.get(name.as_str()).copied().unwrap_or(0) >= def.concurrency;
+            let revision = def.revision();
+            for (seq, id) in index.ready(name, now) {
+                if bytes >= FRAME_BUDGET || chosen.is_some_and(|(best, _, _)| best <= seq) {
+                    break;
+                }
                 let Some(run) = l.run_header(id)? else {
                     continue;
                 };
-                let def = settings.definitions.get(&run.definition);
-                match run.state {
-                    State::Queued => {}
-                    State::RetryWait => {
-                        if run.next_eligible_ms.is_some_and(|n| n > now) {
-                            continue;
-                        }
-                        // a retry that comes due after its horizon is over
-                        if now > retry_horizon(&run) {
-                            self.transition(
-                                &mut ch,
-                                &run,
-                                State::Failed,
-                                None,
-                                Some("the retry horizon passed".into()),
-                            );
-                            ended.push(run.id);
-                            continue;
-                        }
-                    }
-                    State::Leased => {
-                        if !rt.lease_expired(run.id, run.version) {
-                            *leased_by_definition
-                                .entry(run.definition.clone())
-                                .or_default() += 1;
-                            continue;
-                        }
-                        // An expired attempt may have had an external effect, so the
-                        // run follows the retry policy instead of being taken at once.
-                        if let Some(a) = run.current_attempt
-                            && let Some(a) = l.attempt(a)?
-                            && a.state == AttemptState::Active
-                        {
-                            ch.attempt(&a).state = AttemptState::Expired;
-                        }
-                        let (state, next, reason) = after_failure(&run, now, true, None);
-                        let reason = Some(match reason {
-                            Some(why) => format!("the lease expired ({why})"),
-                            None => "the lease expired".into(),
-                        });
-                        self.transition(&mut ch, &run, state, next, reason);
-                        rt.revoke_through(run.id, run.version + 1);
-                        if state.terminal() {
-                            ended.push(run.id);
-                        }
+                let reason = if run.state == State::RetryWait && now > retry_horizon(&run) {
+                    Some("the retry horizon passed".into())
+                } else if run.revision != revision {
+                    continue;
+                } else if run.attempts >= run.attempts_allowed {
+                    Some(format!("{} attempts were exhausted", run.attempts_allowed))
+                } else if full {
+                    break;
+                } else if !recorded_scope(&run, def)
+                    || authorize(&run.principal, &def.graphs)?.is_none()
+                {
+                    if !builtin {
                         continue;
                     }
-                    _ => continue,
-                }
-                let Some(def) = def else {
-                    continue;
+                    Some("the submitter no longer reads every graph and writes the definition's graph".into())
+                } else {
+                    chosen = Some((seq, id, def));
+                    break;
                 };
-                if !permitted(def, &run) {
-                    continue;
-                }
-                candidates.push(run);
+                self.transition(&mut ch, &run, State::Failed, None, reason);
+                bytes += staged_bytes(&mut ch, &run, None);
+                ended.push(id);
             }
         }
-        candidates.sort_by_key(|r| r.submitted_seq);
-        let mut chosen = None;
-        for run in candidates {
-            let def = &settings.definitions[&run.definition];
-            if run.attempts >= run.attempts_allowed {
-                // a waiting run that was recorded with its attempts used up ends here
-                self.transition(
-                    &mut ch,
-                    &run,
-                    State::Failed,
-                    None,
-                    Some(format!("{} attempts were exhausted", run.attempts_allowed)),
-                );
-                ended.push(run.id);
-                continue;
-            }
-            let leased = leased_by_definition
-                .get(&run.definition)
-                .copied()
-                .unwrap_or(0);
-            if leased >= def.concurrency {
-                continue;
-            }
-            chosen = Some((run.id, def.clone()));
-            break;
-        }
-        let Some((chosen, def)) = chosen else {
+        drop(index);
+        let Some((_, chosen, def)) = chosen else {
             if !ch.is_empty() {
                 ch.apply(&mut t)?;
                 t.commit()?;
@@ -1749,9 +1717,13 @@ impl Jobs {
         // The monotonic deadline exists before the commit publishes, while this
         // transaction still holds the writer, so no claim can read the new attempt
         // without its deadline and take it over as expired.
+        let Some(authority) = authorize(&run.principal, &def.graphs)? else {
+            return Ok(None);
+        };
         let grant = rt.grant(run.id, run.version + 1, def.lease_ms);
         t.commit()?;
         grant.keep();
+        drop(authority);
         ds.store().failpoint("jobs-claim-committed");
         self.release_holds_of(&ended);
         let payload: serde_json::Value = serde_json::from_str(&run.payload).map_err(|e| {
@@ -1771,7 +1743,7 @@ impl Jobs {
             payload,
             checkpoint: run.checkpoint,
             inputs: run.inputs,
-            graphs: def.graphs,
+            graphs: def.graphs.clone(),
         }))
     }
 
@@ -1876,6 +1848,7 @@ impl Jobs {
         caller: &Caller,
     ) -> Result<Renewed> {
         self.ensure_epoch()?;
+        let _effects = self.runtime().effect_gate.read();
         let Begun {
             mut t,
             settings,
@@ -1956,7 +1929,7 @@ impl Jobs {
 
     /// Recheck the request's authority before answering a replay or, under the
     /// writer, before committing. The returned guard is held through commit.
-    /// For a new outbox publication, the fence also receives the recorded
+    /// For every new publication, the fence also receives the recorded
     /// submitter and the graph footprint to authorize. The check must resolve
     /// grants in process and must not take the dataset writer or perform I/O.
     pub fn publish_with_delivery_fence<G>(
@@ -1970,6 +1943,7 @@ impl Jobs {
     ) -> Result<Published> {
         let ds = self.main()?;
         self.ensure_epoch()?;
+        let _effects = self.runtime().effect_gate.read();
         let digest = p.digest();
         {
             let state = self.published()?;
@@ -1999,6 +1973,11 @@ impl Jobs {
         self.refuse_while_recovering(&mut l, "a publication")?;
         let (run, attempt, def) = self.check_lease(&mut l, &settings, run_id, token, caller)?;
         Self::expect_version(&run, p.expected_version)?;
+        if !recorded_scope(&run, &def) || !writes(caller, &def.graphs) {
+            return Err(Error::NotPermitted(
+                "the worker and submitter must both write the definition graphs".into(),
+            ));
+        }
         if !p.deliveries.is_empty()
             && (!run.delivery_authority
                 || !read.allows(&def.graphs)
@@ -2124,8 +2103,7 @@ impl Jobs {
             &p.deliveries,
         )?;
         ds.store().failpoint("jobs-before-publish-commit");
-        let footprint =
-            (!p.deliveries.is_empty()).then_some((&run.principal, def.graphs.as_slice()));
+        let footprint = Some((&run.principal, def.graphs.as_slice()));
         let authority = authorize(footprint)?;
         let receipt = t.commit()?;
         drop(authority);
@@ -2294,6 +2272,7 @@ impl Jobs {
         caller: &Caller,
     ) -> Result<RunView> {
         self.ensure_epoch()?;
+        let _effects = self.runtime().effect_gate.read();
         let Begun {
             mut t,
             settings,
@@ -2333,6 +2312,7 @@ impl Jobs {
     /// effect. The submitter or an administrator may cancel.
     pub fn cancel(&self, run_id: Uuid, caller: &Caller) -> Result<RunView> {
         self.ensure_epoch()?;
+        let _effects = self.runtime().effect_gate.read();
         let Begun {
             mut t,
             settings: _,
@@ -2500,50 +2480,75 @@ impl Jobs {
             .map_err(|e| Error::Corrupt(format!("the payload of run {run_id} is not JSON: {e}")))
     }
 
-    /// The visible runs matching `filter`, newest first, at most the filter's limit
-    /// (default 100, at most 1000). The scan reads at most 4096 runs per state.
+    /// The first page of visible runs, newest submission first.
     pub fn list(&self, filter: &ListFilter, caller: &Caller) -> Result<Vec<RunView>> {
+        Ok(self.list_page(filter, caller, None)?.runs)
+    }
+
+    /// Continue below the last visible submission. The cursor survives deletion
+    /// of that run. Every page rechecks visibility against its committed state.
+    pub fn list_page(
+        &self,
+        filter: &ListFilter,
+        caller: &Caller,
+        cursor: Option<u64>,
+    ) -> Result<RunPage> {
         let state = self.published()?;
         let mut l = Ledger::new(&state);
-        let states: Vec<State> = match filter.state {
-            Some(s) => vec![s],
-            None => State::ALL.to_vec(),
-        };
         let limit = filter
             .limit
             .unwrap_or(DEFAULT_LIST_LIMIT)
             .clamp(1, MAX_LIST_LIMIT);
-        let mut out = Vec::new();
-        for st in states {
-            for id in l.runs_in(st)?.ids {
-                let Some(run) = l.run(id)? else { continue };
-                if let Some(d) = &filter.definition
-                    && &run.definition != d
-                {
-                    continue;
-                }
-                let attempt = match run.current_attempt {
-                    Some(a) => l.attempt(a)?,
-                    None => None,
-                };
-                if !visible(&run, attempt.as_ref(), caller) {
-                    continue;
-                }
-                let publication = match run.publication {
-                    Some(p) => l.publication(p)?,
-                    None => None,
-                };
-                out.push(run.view(attempt.as_ref(), publication.as_ref()));
+        let mut page = RunPage {
+            runs: Vec::new(),
+            next_cursor: None,
+        };
+        let mut previous = None;
+        let index = self.index(&state)?;
+        for &(seq, id) in index
+            .newest
+            .range(..(cursor.unwrap_or(u64::MAX), Uuid::nil()))
+            .rev()
+        {
+            let Some(header) = l.run_header(id)? else {
+                continue;
+            };
+            if filter.state.is_some_and(|s| s != header.state)
+                || filter
+                    .definition
+                    .as_ref()
+                    .is_some_and(|d| d != &header.definition)
+            {
+                continue;
             }
+            let attempt = header
+                .current_attempt
+                .map(|a| l.attempt(a))
+                .transpose()?
+                .flatten();
+            if !visible(&header, attempt.as_ref(), caller) {
+                continue;
+            }
+            if page.runs.len() == limit {
+                page.next_cursor = previous;
+                break;
+            }
+            let run = l.run(id)?.ok_or_else(|| not_found(id))?;
+            let publication = run
+                .publication
+                .map(|p| l.publication(p))
+                .transpose()?
+                .flatten();
+            page.runs
+                .push(run.view(attempt.as_ref(), publication.as_ref()));
+            previous = Some(seq);
         }
-        out.sort_by_key(|a| std::cmp::Reverse((a.submitted_commit, a.submitted_ms)));
-        out.truncate(limit);
-        Ok(out)
+        Ok(page)
     }
 
     /// Whether a run of `definitions` is ready for `caller` to claim: queued, due to
     /// retry, or holding an expired lease, under a current revision of a definition the
-    /// caller may work. It reads run headers only, under a claim's scan bounds, and
+    /// caller may work. It reads run headers only, from the index and
     /// writes nothing, so a dispatcher can ask it often.
     pub fn has_due(&self, definitions: &[String], caller: &Caller) -> Result<bool> {
         let settings = self.settings()?.settings;
@@ -2563,30 +2568,19 @@ impl Jobs {
         }
         let state = self.published()?;
         let mut l = Ledger::new(&state);
-        let rt = self.runtime();
         let now = now_ms();
-        for st in [State::Queued, State::RetryWait, State::Leased] {
-            let scan = l.runs_in(st)?;
-            // an overloaded ledger is the claim's to report
-            if scan.truncated {
+        let mut index = self.index(&state)?;
+        index.promote(now);
+        for (_, name) in index.expired() {
+            if revisions.contains_key(name) {
                 return Ok(true);
             }
-            for id in scan.ids {
-                let Some(run) = l.run_header(id)? else {
-                    continue;
-                };
-                let Some(revision) = revisions.get(run.definition.as_str()) else {
-                    continue;
-                };
-                let due = match run.state {
-                    State::Queued => *revision == run.revision,
-                    State::RetryWait => {
-                        *revision == run.revision && run.next_eligible_ms.is_none_or(|n| n <= now)
-                    }
-                    State::Leased => rt.lease_expired(run.id, run.version),
-                    _ => false,
-                };
-                if due {
+        }
+        for (name, revision) in revisions {
+            for (_, id) in index.ready(name, now) {
+                if l.run_header(id)?
+                    .is_some_and(|run| run.revision == revision)
+                {
                     return Ok(true);
                 }
             }

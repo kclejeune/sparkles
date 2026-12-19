@@ -33,9 +33,11 @@
 
 #[cfg(feature = "ontology")]
 mod classify;
+mod index;
 mod ledger;
 mod ops;
 mod outbox;
+mod retention;
 mod schedule;
 
 #[cfg(feature = "ontology")]
@@ -43,12 +45,13 @@ pub use classify::{Checkpoint as ClassifyCheckpoint, ClassifyPayload, ClassifyRu
 pub use ledger::{AttemptView, PublicationView, RecoveryPhase, RunView, State};
 pub use ops::{
     Claimed, Failure, ListFilter, Publication, Published, Recovered, RecoveryStatus, RecoveryView,
-    Renewed, Submission, Submitted,
+    Renewed, RunPage, Submission, Submitted,
 };
 pub use outbox::{
     Delivery, DeliveryClaim, DeliveryEvent, DeliveryInput, DeliveryOutcome, DeliveryReadAccess,
     DeliveryState,
 };
+pub use retention::{RETENTION_MS, Retention};
 pub use schedule::{Overlap, RecurringDefinition, RecurringJob, Schedule};
 pub use sparkles_core::jobs::{
     BUILTIN_WORKER, DELIVERY_PROFILE, Definition, Destination, GIT_IMPORT_LEASE_MS,
@@ -72,6 +75,10 @@ pub struct Runtime {
     epoch: uuid::Uuid,
     installed: AtomicBool,
     installing: parking_lot::Mutex<()>,
+    index: parking_lot::Mutex<index::Index>,
+    // Take this before any store writer. A Git effect takes the exclusive
+    // side, then checks the live token under it and keeps it through publish.
+    pub(crate) effect_gate: parking_lot::RwLock<()>,
     leases: parking_lot::Mutex<HashMap<uuid::Uuid, Vec<Lease>>>,
     grants: std::sync::atomic::AtomicU64,
     /// Run once by the next renewal or failure after its commit returns and before its
@@ -100,6 +107,8 @@ impl Default for Runtime {
             epoch: uuid::Uuid::new_v4(),
             installed: AtomicBool::new(false),
             installing: parking_lot::Mutex::new(()),
+            index: Default::default(),
+            effect_gate: Default::default(),
             leases: parking_lot::Mutex::new(HashMap::new()),
             grants: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -404,6 +413,7 @@ impl Jobs {
     pub fn configure(&self, settings: &Settings) -> Result<SettingsStatus> {
         let ds = self.main()?;
         let store = ds.store();
+        let _effects = self.runtime().effect_gate.read();
         settings.validate()?;
         let canonical = settings.canonical();
         let snapshot = store.managed_snapshot()?;

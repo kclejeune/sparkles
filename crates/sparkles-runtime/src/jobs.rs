@@ -220,6 +220,7 @@ fn settings_json(status: sparkles::jobs::SettingsStatus) -> J {
         "revision": status.revision,
         "control": status.control,
         "revisions": status.revisions,
+        "terminalRetentionMs": sparkles::jobs::RETENTION_MS,
     })
 }
 
@@ -324,6 +325,7 @@ async fn submit(
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct ListQuery {
+    cursor: Option<u64>,
     state: Option<RunState>,
     definition: Option<String>,
     limit: Option<usize>,
@@ -342,8 +344,8 @@ async fn list(
         definition: q.definition,
         limit: q.limit,
     };
-    let runs = blocking(move || Ok(ds.dataset.jobs().list(&filter, &c)?)).await?;
-    Ok(Json(json!({ "runs": runs })))
+    let page = blocking(move || Ok(ds.dataset.jobs().list_page(&filter, &c, q.cursor)?)).await?;
+    Ok(Json(json!(page)))
 }
 
 async fn get_run(
@@ -392,7 +394,17 @@ async fn claim(
         if st.phase() == crate::obs::Phase::Draining {
             return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server draining"));
         }
-        Ok(jobs.claim(&definitions, &c)?)
+        let result = jobs.claim_with_fence(&definitions, &c, false, |id, graphs| {
+            let hold = publication_authority(&st, &name, &p, false, None)?;
+            if st.phase() == crate::obs::Phase::Draining {
+                return Err(sparkles::Error::Cancelled);
+            }
+            Ok(submitter_writes(&st, &name, id, graphs).then_some(hold))
+        });
+        if matches!(result, Err(sparkles::Error::Cancelled)) {
+            return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server draining"));
+        }
+        Ok(result?)
     })
     .await?;
     match claimed {
@@ -531,6 +543,24 @@ async fn publish(
     Ok(Json(json!(published)))
 }
 
+fn authority_hold(st: &AppState) -> Option<sparkles::access::authority::AuthorityHold> {
+    #[cfg(feature = "auth")]
+    let hold = st
+        .auth
+        .as_ref()
+        .map(|auth| auth.authority_registry().begin_hold());
+    #[cfg(not(feature = "auth"))]
+    let hold = {
+        let _ = st;
+        None
+    };
+    hold
+}
+
+fn submitter_writes(st: &AppState, name: &str, id: &oxrdf::NamedNode, graphs: &[String]) -> bool {
+    durable_principal(st, id.as_str()).is_some_and(|p| delivery_write_access(&p, name, graphs))
+}
+
 /// Order revocation and policy reload against the commit, without holding the
 /// registry while waiting for the dataset writer.
 #[doc(hidden)]
@@ -541,30 +571,24 @@ pub fn publication_authority(
     with_deliveries: bool,
     submitter: Option<(&oxrdf::NamedNode, &[String])>,
 ) -> sparkles::Result<Option<sparkles::access::authority::AuthorityHold>> {
-    #[cfg(feature = "auth")]
-    let hold = st
-        .auth
-        .as_ref()
-        .map(|auth| auth.authority_registry().begin_hold());
-    #[cfg(not(feature = "auth"))]
-    let hold = None;
+    let hold = authority_hold(st);
     if !st.access_current(p) {
         return Err(sparkles::managed::ManagedError::error(
             sparkles::managed::ManagedErrorKind::AuthorityChanged,
             "authorization changed before the job published",
         ));
     }
+    if submitter.is_some_and(|(id, graphs)| !submitter_writes(st, name, id, graphs)) {
+        return Err(sparkles::Error::NotPermitted(
+            "the submitter no longer has the definition's current write grants".into(),
+        ));
+    }
     if with_deliveries
         && (!has_durable_identity(p)
-            || durable_principal(st, crate::evidence::principal_iri(p).as_str()).is_none()
-            || submitter.is_some_and(|(id, graphs)| {
-                durable_principal(st, id.as_str())
-                    .is_none_or(|principal| !delivery_write_access(&principal, name, graphs))
-            }))
+            || durable_principal(st, crate::evidence::principal_iri(p).as_str()).is_none())
     {
         return Err(sparkles::Error::NotPermitted(
-            "outbox publication requires a durable publisher and submitter with current grants"
-                .into(),
+            "outbox publication requires a durable publisher with current grants".into(),
         ));
     }
     Ok(hold)
@@ -918,7 +942,9 @@ pub fn dispatch_delivery(
     let dispatcher = Caller::admin(oxrdf::NamedNode::new_unchecked(
         "urn:x-sparkles:jobs:dispatcher",
     ));
-    let Some(claim) = jobs.claim_delivery(&dispatcher)? else {
+    let Some(claim) =
+        jobs.claim_delivery_with_fence(&dispatcher, || st.phase() != crate::obs::Phase::Draining)?
+    else {
         return Ok(false);
     };
     let Some(event) = jobs.delivery_event(&claim, &dispatcher)? else {
@@ -940,13 +966,21 @@ fn ready(st: &AppState) -> bool {
     crate::lifecycle::background_ready(st)
 }
 
-fn tick_schedules(st: &AppState) {
+fn tick_schedules(st: &AppState, sweep: bool) {
     for (name, ds) in st.datasets() {
         if !ready(st) {
             break;
         }
         let epoch = st.access_epoch();
-        let result = ds.dataset.jobs().schedule_due_with_fence(
+        let jobs = ds.dataset.jobs();
+        if sweep
+            && ds.dataset.store().control_enabled()
+            && let Err(error) = jobs.collect_terminal()
+            && jobs.settings().is_ok_and(|s| s.settings.enabled)
+        {
+            tracing::warn!(target: "sparkles::jobs", dataset = %name, %error, "job retention failed");
+        }
+        let result = jobs.schedule_due_with_fence(
             |id| {
                 let p = durable_principal(st, id.as_str())?;
                 p.can_at(&name, Endpoint::Update, Level::Write)
@@ -989,8 +1023,13 @@ pub fn spawn(st: &Arc<AppState>) {
     let scheduler = weak.clone();
     tokio::spawn(async move {
         let mut ticker = ticker();
+        let mut next_sweep = tokio::time::Instant::now();
         loop {
             ticker.tick().await;
+            let sweep = tokio::time::Instant::now() >= next_sweep;
+            if sweep {
+                next_sweep = tokio::time::Instant::now() + Duration::from_secs(60);
+            }
             let Some(st) = scheduler.upgrade() else { break };
             if st.phase() == crate::obs::Phase::Draining {
                 break;
@@ -999,7 +1038,7 @@ pub fn spawn(st: &Arc<AppState>) {
                 && let Some(permit) = st.workers.enter()
                 && let Err(error) = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    tick_schedules(&st);
+                    tick_schedules(&st, sweep);
                     drop(st);
                 })
                 .await

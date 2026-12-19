@@ -373,15 +373,7 @@ pub(super) fn stage(
         if payload.len() > MAX_PAYLOAD {
             return Err(Error::invalid("a delivery payload exceeds 64 KiB"));
         }
-        let id = operation_id(
-            run.dataset_id,
-            run.branch_id,
-            "delivery",
-            "",
-            "",
-            &operation.to_string(),
-            &ordinal.to_string(),
-        );
+        let id = delivery_id(run, operation, ordinal);
         let payload_digest = digest_hex(&payload);
         let payload = String::from_utf8(payload).expect("JSON is UTF-8");
         t.control_put(
@@ -534,13 +526,32 @@ impl Jobs {
     /// Claim the oldest eligible delivery. A send must begin before the lease
     /// expires, and a process restart invalidates its token.
     pub fn claim_delivery(&self, worker: &Caller) -> Result<Option<DeliveryClaim>> {
-        self.claim_delivery_at(worker, now_ms())
+        self.claim_delivery_with_fence(worker, || true)
     }
 
+    /// Check for shutdown under the writer, immediately before granting a lease.
+    pub fn claim_delivery_with_fence(
+        &self,
+        worker: &Caller,
+        running: impl Fn() -> bool,
+    ) -> Result<Option<DeliveryClaim>> {
+        self.claim_delivery_inner(worker, now_ms(), running)
+    }
+
+    #[cfg(test)]
     pub(super) fn claim_delivery_at(
         &self,
         worker: &Caller,
         now: i64,
+    ) -> Result<Option<DeliveryClaim>> {
+        self.claim_delivery_inner(worker, now, || true)
+    }
+
+    fn claim_delivery_inner(
+        &self,
+        worker: &Caller,
+        now: i64,
+        running: impl Fn() -> bool,
     ) -> Result<Option<DeliveryClaim>> {
         admin(worker)?;
         if worker.principal.as_str().len() > 512 {
@@ -650,6 +661,9 @@ impl Jobs {
         });
         let grant = rt.grant(id, record.view.attempts, LEASE_MS);
         put(&mut t, &record, true)?;
+        if !running() {
+            return Ok(None);
+        }
         t.commit()?;
         grant.keep();
         for (id, attempts) in interrupted {
@@ -818,4 +832,44 @@ impl Jobs {
         t.commit()?;
         Ok(r.view)
     }
+}
+
+/// Delivery ids are deterministic and the publication has at most MAX_EVENTS
+/// slots. Dead letters without a stream have no active index but still pin a run.
+pub(super) fn resolved_keys(
+    base: &ControlState,
+    run: &Run,
+    publication: Uuid,
+) -> Result<Option<Vec<Vec<u8>>>> {
+    let mut keys = Vec::new();
+    for ordinal in 0..MAX_EVENTS {
+        let id = delivery_id(run, publication, ordinal);
+        let Some(record) = get(base, id)? else {
+            continue;
+        };
+        if record.view.run != run.id || record.ordinal != ordinal {
+            return Err(Error::Corrupt(
+                "a delivery names a different publication".into(),
+            ));
+        }
+        if record.needs_payload() {
+            return Ok(None);
+        }
+        keys.push(key(DELIVERY_PREFIX, id));
+        keys.push(key(PAYLOAD_PREFIX, id));
+        keys.push(key(ACTIVE_PREFIX, id));
+    }
+    Ok(Some(keys))
+}
+
+fn delivery_id(run: &Run, operation: Uuid, ordinal: usize) -> Uuid {
+    operation_id(
+        run.dataset_id,
+        run.branch_id,
+        "delivery",
+        "",
+        "",
+        &operation.to_string(),
+        &ordinal.to_string(),
+    )
 }

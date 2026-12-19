@@ -17,20 +17,18 @@ use oxrdf::NamedNode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sparkles_core::control::ControlState;
-use sparkles_core::jobs::{MAX_INPUTS, MAX_RUNS_PER_STATE};
+use sparkles_core::jobs::MAX_INPUTS;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// The most runs one scan of a state reads. Settings validation bounds the waiting runs
-/// and the leases a dataset can hold to this number, so a scan that is cut short
-/// reports it instead of passing an undercount off as exact.
-pub(super) const MAX_SCAN: usize = MAX_RUNS_PER_STATE as usize;
+/// One recovery page. Dispatch and inspection use the rebuildable index.
+pub(super) const MAX_SCAN: usize = 4096;
 
 /// The most characters of a failure diagnostic that are kept.
 pub(super) const MAX_DIAGNOSTIC_CHARS: usize = 512;
 
-/// The version byte of every record this build writes and reads.
+/// The original record version. Version 2 run headers add grants and terminal time.
 pub(super) const RECORD_VERSION: u8 = 1;
 
 /// The value of an index entry: the version byte alone.
@@ -194,6 +192,12 @@ pub(super) struct Run {
     /// The run was submitted under the delivery profile by a durable credential.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delivery_authority: bool,
+    /// The submitter's effective write scope within this definition at admission.
+    /// Version 1 admitted only submitters able to write the entire revision.
+    #[serde(default)]
+    pub granted_graphs: Option<Vec<String>>,
+    #[serde(default)]
+    pub terminal_ms: Option<i64>,
     pub state: State,
     pub version: u64,
     pub attempts: u32,
@@ -453,7 +457,11 @@ fn corrupt(key: &[u8], what: &str) -> Error {
 
 /// The value of a record.
 pub(super) fn encode<T: Serialize>(record: &T) -> Arc<[u8]> {
-    let mut out = vec![RECORD_VERSION];
+    encode_version(record, RECORD_VERSION)
+}
+
+fn encode_version<T: Serialize>(record: &T, version: u8) -> Arc<[u8]> {
+    let mut out = vec![version];
     serde_json::to_writer(&mut out, record).expect("a ledger record serializes");
     out.into()
 }
@@ -489,7 +497,7 @@ pub(super) struct Scan {
 
 /// Reads of the ledger at one control state.
 pub(super) struct Ledger<'a> {
-    state: &'a ControlState,
+    pub(super) state: &'a ControlState,
 }
 
 impl<'a> Ledger<'a> {
@@ -568,7 +576,12 @@ impl<'a> Ledger<'a> {
     /// is empty, `checkpoint` is `None` and `inputs` holds nothing in the result.
     pub fn run_header(&mut self, id: Uuid) -> Result<Option<Run>> {
         let key = run_key(id);
-        let run: Option<Run> = self.get(&key)?;
+        let run: Option<Run> = match self.state.get(&key).map(|v| v.split_first()) {
+            Some(Some((&2, json))) => {
+                Some(serde_json::from_slice(json).map_err(|e| corrupt(&key, &e.to_string()))?)
+            }
+            _ => self.get(&key)?,
+        };
         if let Some(r) = &run
             && r.id != id
         {
@@ -604,6 +617,50 @@ impl<'a> Ledger<'a> {
         Ok(self
             .get::<Operation>(&operation_key(id))?
             .map(|o| (o.run, o.request_digest)))
+    }
+
+    /// Validate ownership before deleting a terminal run's entire record family.
+    pub fn terminal_keys(&mut self, run: &Run) -> Result<Option<Vec<Vec<u8>>>> {
+        let mut keys = vec![
+            run_key(run.id),
+            input_key(run.id),
+            state_key(run.state, run.id),
+            operation_key(run.operation),
+        ];
+        if self
+            .operation(run.operation)?
+            .is_none_or(|(id, _)| id != run.id)
+        {
+            return Err(corrupt(&run_key(run.id), "invalid submission operation"));
+        }
+        if let Some(id) = run.publication {
+            if self.publication(id)?.is_none_or(|p| p.run != run.id) {
+                return Err(corrupt(&publication_key(id), "invalid publication owner"));
+            }
+            let Some(deliveries) = super::outbox::resolved_keys(self.state, run, id)? else {
+                return Ok(None);
+            };
+            keys.extend(deliveries);
+            keys.push(publication_key(id));
+        }
+        let prefix = run_attempts_prefix(run.id);
+        let mut count = 0;
+        for (key, value) in self.state.prefix(&prefix) {
+            let id = indexed(key, value, &prefix)?;
+            let attempt = self.attempt(id)?;
+            count += 1;
+            if count > 1000
+                || attempt.is_none_or(|a| a.run != run.id || a.state == AttemptState::Active)
+            {
+                return Err(corrupt(key, "invalid terminal attempt"));
+            }
+            keys.push(key.to_vec());
+            keys.push(attempt_key(id));
+        }
+        if count != run.attempts {
+            return Err(corrupt(&prefix, "incomplete attempt index"));
+        }
+        Ok(Some(keys))
     }
 
     /// Whether `principal` worked on any attempt of run `run`, current or earlier.
@@ -698,7 +755,7 @@ impl Changes {
     pub fn apply(self, t: &mut WriteTxn<'_>) -> Result<()> {
         let index: Arc<[u8]> = INDEX_VALUE.as_slice().into();
         for (id, (base, run)) in self.runs {
-            t.control_put(&run_key(id), encode(&run))?;
+            t.control_put(&run_key(id), encode_version(&run, 2))?;
             if base != Some(run.state) {
                 if let Some(b) = base {
                     t.control_delete(&state_key(b, id))?;
