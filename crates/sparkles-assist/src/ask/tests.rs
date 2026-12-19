@@ -1398,3 +1398,6 @@ fn selected_clarification_displaces_the_last_entity_when_full() {
         "{text}"
     );
 }
+
+#[path = "graph_tests.rs"]
+mod graph_tests;

@@ -48,8 +48,16 @@ pub(super) fn usage_line(
     words: &std::collections::BTreeSet<String>,
     max: usize,
     samples: bool,
+    skip: &[&str],
 ) -> Option<String> {
     let result_prefixes = &rows["prefixes"];
+    let column = |name: &str| {
+        rows["vars"]
+            .as_array()
+            .and_then(|vars| vars.iter().position(|v| v == name))
+    };
+    let graph_column = column("g");
+    let sample_column = column("x").filter(|_| samples);
     // The tool returns up to 200 groups by frequency. Truncating that order
     // can discard a rare relation even when the question names it exactly.
     // Preserve the tool's order within a score and never rank by sample text.
@@ -64,6 +72,9 @@ pub(super) fn usage_line(
         let Some(n) = row.get(1).and_then(super::grounding::result_count) else {
             continue;
         };
+        if skip.contains(&p.as_str()) {
+            continue;
+        }
         let score = crate::mcp::relevance::entry_score(&p, std::iter::empty(), words);
         let pos = ranked.partition_point(|(above, ..)| *above >= score);
         if pos < max {
@@ -76,13 +87,24 @@ pub(super) fn usage_line(
     let items: Vec<String> = ranked
         .into_iter()
         .map(|(_, p, n, row)| {
-            let sample = row
-                .get(2)
-                .filter(|_| samples)
+            let sample = sample_column
+                .and_then(|i| row.get(i))
                 .and_then(Value::as_str)
                 .map(|s| format!(", such as {}", super::prompts::cut(s, 80)))
                 .unwrap_or_default();
-            format!("{} ({n}{sample})", super::grounding::compact(&p, prefixes))
+            let graph = graph_column
+                .and_then(|i| row.get(i))
+                .map(|g| {
+                    format!(
+                        " in {}",
+                        super::graphs::graph_name(g, result_prefixes, prefixes)
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "{} ({n}{graph}{sample})",
+                super::grounding::compact(&p, prefixes)
+            )
         })
         .collect();
     (!items.is_empty()).then(|| format!("{subject}: {}\n", items.join("; ")))
@@ -334,6 +356,7 @@ mod tests {
     fn exploration_preserves_rare_question_matches_and_their_own_samples() {
         let rows = json!({
             "prefixes": {"src":"http://example.org/"},
+            "vars": ["p", "n", "x"],
             "rows": [
                 ["src:visited", "900", "launch date"],
                 ["src:address", "500", "other"],
@@ -344,7 +367,7 @@ mod tests {
         let prefixes = json!({"ex":"http://example.org/"});
         let p = prefixes.as_object().unwrap();
         let words = crate::mcp::relevance::words("When was the launch date?");
-        let usage = |max, samples| usage_line("thing", &rows, p, &words, max, samples);
+        let usage = |max, samples| usage_line("thing", &rows, p, &words, max, samples, &[]);
         assert_eq!(
             usage(1, true).as_deref(),
             Some("thing: ex:launchDate (1, such as 1985)\n")
@@ -356,20 +379,27 @@ mod tests {
         assert!(usage(0, true).is_none());
         let unrelated = crate::mcp::relevance::words("Who painted this portrait?");
         assert_eq!(
-            usage_line("thing", &rows, p, &unrelated, 2, false).as_deref(),
+            usage_line("thing", &rows, p, &unrelated, 2, false, &[]).as_deref(),
             Some("thing: ex:visited (900); ex:address (500)\n")
         );
     }
 
     #[test]
     fn samples_and_rows_only_when_rows_may_leave() {
-        let rows = json!({ "rows": [["<http://ex.org/p>", "3", "Secret value"]], "prefixes": {} });
+        let rows = json!({
+            "vars": ["p", "n", "g", "x"],
+            "rows": [["<http://ex.org/p>", "3", "<urn:graph>", "Secret value"]],
+            "prefixes": {}
+        });
         let p = serde_json::Map::new();
-        let with = usage_line("e", &rows, &p, &Default::default(), 5, true).unwrap();
-        let without = usage_line("e", &rows, &p, &Default::default(), 5, false).unwrap();
-        assert!(with.contains("Secret value"), "{with}");
+        let with = usage_line("e", &rows, &p, &Default::default(), 5, true, &[]).unwrap();
+        let without = usage_line("e", &rows, &p, &Default::default(), 5, false, &[]).unwrap();
         assert!(
-            !without.contains("Secret value") && without.contains("(3)"),
+            with.contains("(3 in <urn:graph>, such as Secret value)"),
+            "{with}"
+        );
+        assert!(
+            !without.contains("Secret value") && without.contains("(3 in <urn:graph>)"),
             "{without}"
         );
         assert!(shape_text("SELECT ?x {}", "Hint.", Some("Secret row")).contains("Secret row"));

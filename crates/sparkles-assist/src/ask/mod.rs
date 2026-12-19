@@ -24,6 +24,7 @@ mod cli;
 pub mod complexity;
 mod entity_evidence;
 mod global;
+mod graphs;
 mod grounding;
 pub mod http;
 #[cfg(test)]
@@ -400,6 +401,7 @@ impl QuestionContext {
 
 /// The grounding of §4.1 step 1.
 struct Ground {
+    scope: UsageScope,
     /// the context that stays the same for every question of the dataset at this
     /// context size: the common prefixes, classes and predicates
     stable: String,
@@ -439,6 +441,7 @@ struct Linked {
 }
 
 /// The graphs that usage queries read.
+#[derive(Default)]
 struct UsageScope {
     named: bool,
     inferred: String,
@@ -1042,19 +1045,21 @@ impl Asking<'_, '_> {
         }
         // Keep common vocabulary for joins and labels alongside question matches.
         // Both calls read the caller-visible cached report, never evaluation gold.
-        let common = self
-            .ground_tool(
-                profile::Stage::SchemaCommon,
+        let mut scope = UsageScope::default();
+        let common = profile::tool(profile::Stage::SchemaCommon, || {
+            scope = self.usage_scope();
+            self.tool(
                 "describe_schema",
-                json!({"section":"summary","limit":max_predicates / 2}),
+                scope.schema_args(max_predicates / 2, None),
                 false,
             )
-            .unwrap_or(Value::Null);
-        let mut schema = self
+        })
+        .unwrap_or(Value::Null);
+        let schema = self
             .ground_tool(
                 profile::Stage::SchemaQuestion,
                 "describe_schema",
-                json!({"section":"summary","limit":max_predicates,"query":self.o.question}),
+                scope.schema_args(max_predicates, Some(&self.o.question)),
                 false,
             )
             .unwrap_or(Value::Null);
@@ -1062,7 +1067,32 @@ impl Asking<'_, '_> {
         // a provider's prompt cache (C18 §3.6): the common prefixes, then the common
         // classes and predicates that `balanced_entries` puts first. The rest of each
         // list follows in the question's part, under the same heading.
-        let common_prefixes = common["prefixes"].as_object().cloned().unwrap_or_default();
+        let mut common_prefixes = common["prefixes"].as_object().cloned().unwrap_or_default();
+        let mut prefixes = schema["prefixes"].as_object().cloned().unwrap_or_default();
+        prefixes.extend(common_prefixes.clone());
+        let mut schema_prefixes = Value::Object(prefixes);
+        let classes =
+            grounding::balanced_entries(&common["classes"], &schema["classes"], max_classes);
+        // with type hints the linker reads the matched classes, so it runs after the schema
+        let linked = match linked {
+            Some(l) => l,
+            None => {
+                let l = self.link_mentions(&mut mentions, candidates_k, &classes, &schema_prefixes);
+                if self.clarifies(&l) {
+                    return self.clarify_ground(l, mentions, candidates_k, context_tokens, small);
+                }
+                l
+            }
+        };
+        let inventory = if scope.named {
+            let inventory = self.graph_inventory(&scope, context_tokens, &mut common_prefixes);
+            if let Some(p) = schema_prefixes.as_object_mut() {
+                p.extend(common_prefixes.clone());
+            }
+            inventory
+        } else {
+            String::new()
+        };
         let extra_prefixes: serde_json::Map<String, Value> = schema["prefixes"]
             .as_object()
             .into_iter()
@@ -1070,12 +1100,6 @@ impl Asking<'_, '_> {
             .filter(|(k, _)| !common_prefixes.contains_key(*k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let mut prefixes = schema["prefixes"].as_object().cloned().unwrap_or_default();
-        prefixes.extend(common_prefixes.clone());
-        if schema.is_null() {
-            schema = json!({});
-        }
-        schema["prefixes"] = Value::Object(prefixes);
         let mut stable = String::new();
         let prefix_lines = |p: &serde_json::Map<String, Value>| -> String {
             p.iter()
@@ -1086,6 +1110,7 @@ impl Asking<'_, '_> {
             stable.push_str("Prefixes:\n");
             stable.push_str(&prefix_lines(&common_prefixes));
         }
+        stable.push_str(&inventory);
         if !extra_prefixes.is_empty() {
             ctx.push_str(if stable.is_empty() {
                 "Prefixes:\n"
@@ -1094,8 +1119,6 @@ impl Asking<'_, '_> {
             });
             ctx.push_str(&prefix_lines(&extra_prefixes));
         }
-        let classes =
-            grounding::balanced_entries(&common["classes"], &schema["classes"], max_classes);
         let predicates = grounding::balanced_entries(
             &common["predicates"],
             &schema["predicates"],
@@ -1156,7 +1179,7 @@ impl Asking<'_, '_> {
                 grounding::rank_question_predicates(
                     &mut ranked,
                     &self.o.question,
-                    &schema["prefixes"],
+                    &schema_prefixes,
                 );
                 let gemini: String = ranked.into_iter().map(predicate_line).collect();
                 ctx.push_variants(&ordinary, &gemini);
@@ -1166,18 +1189,6 @@ impl Asking<'_, '_> {
         }
         ground_event["classes"] = classes.iter().map(|c| c["iri"].clone()).collect();
         ground_event["predicates"] = predicates.iter().map(|c| c["iri"].clone()).collect();
-        // with type hints the linker reads the matched classes, so it runs after the schema
-        let linked = match linked {
-            Some(l) => l,
-            None => {
-                let l =
-                    self.link_mentions(&mut mentions, candidates_k, &classes, &schema["prefixes"]);
-                if self.clarifies(&l) {
-                    return self.clarify_ground(l, mentions, candidates_k, context_tokens, small);
-                }
-                l
-            }
-        };
         // stored examples
         let examples = self
             .ground_tool(
@@ -1219,7 +1230,7 @@ impl Asking<'_, '_> {
         // linked mentions
         let Linked {
             lines,
-            entities,
+            mut entities,
             ambiguous,
             exact,
             prefixes: link_prefixes,
@@ -1228,6 +1239,11 @@ impl Asking<'_, '_> {
         if !lines.is_empty() {
             ctx.push_str("\nEntities that the question may name:\n");
             ctx.push_str(&lines);
+            if scope.named
+                && let Some(prefixes) = schema_prefixes.as_object()
+            {
+                ctx.push_str(&self.entity_graphs(&scope, &mut entities, &link_prefixes, prefixes));
+            }
         }
         // The predicates that the linked entities and the instances of the question's
         // classes use, from the data itself, so that a relation the question names in
@@ -1265,14 +1281,9 @@ impl Asking<'_, '_> {
                 && answer.as_ref().is_some_and(|a| {
                     !usage_entities.contains(a) && usage_entities.iter().all(|e| iris.contains(e))
                 });
-            let classes = grounding::matched_classes(
-                &classes,
-                &words,
-                &schema["prefixes"],
-                MAX_USAGE_CLASSES,
-            );
-            let prefixes = schema["prefixes"].as_object().cloned().unwrap_or_default();
-            let scope = self.usage_scope();
+            let classes =
+                grounding::matched_classes(&classes, &words, &schema_prefixes, MAX_USAGE_CLASSES);
+            let prefixes = schema_prefixes.as_object().cloned().unwrap_or_default();
             let (selected, others) = iris.split_at(usize::from(append));
             let selected = self.predicate_use(&scope, selected, &[], &words, &prefixes);
             let other = self.predicate_use(&scope, others, &classes, &words, &prefixes);
@@ -1361,6 +1372,7 @@ impl Asking<'_, '_> {
         ground_event["trimmed"] = small.into();
         self.emit("ground", &ground_event);
         Ground {
+            scope,
             stable,
             context: ctx,
             clarification_use,
@@ -1371,7 +1383,7 @@ impl Asking<'_, '_> {
             shown,
             usage_entities,
             link_k: candidates_k,
-            prefixes: schema["prefixes"].as_object().cloned().unwrap_or_default(),
+            prefixes: schema_prefixes.as_object().cloned().unwrap_or_default(),
         }
     }
 
@@ -1553,6 +1565,7 @@ impl Asking<'_, '_> {
             &json!({ "entities": linked.entities, "trimmed": small }),
         );
         Ground {
+            scope: UsageScope::default(),
             stable: String::new(),
             context: QuestionContext::default(),
             clarification_use: String::new(),
@@ -1569,50 +1582,32 @@ impl Asking<'_, '_> {
 
     /// One bounded query of the grounding or an exploration: at most 200 rows, within
     /// the ask's deadline and five seconds. A query that fails or times out gives none.
-    fn usage_query(&self, stage: profile::Stage, q: String) -> Option<Value> {
+    fn usage_query(&self, q: String) -> Option<Value> {
+        profile::tool(profile::Stage::PredicateUse, || self.bounded_query(q)).ok()
+    }
+
+    fn bounded_query(&self, q: String) -> Result<Value, ToolError> {
         let cfg = self.server.cfg();
         let now = Instant::now();
         let left = self.deadline.saturating_duration_since(now);
         if left < Duration::from_millis(500) {
-            return None;
+            return Err(ToolError::new(
+                "timeout",
+                504,
+                "too little time for a probe",
+            ));
         }
         let step_deadline = self.deadline.min(now + USAGE_QUERY_TIMEOUT);
         let secs = left
             .min(USAGE_QUERY_TIMEOUT)
             .min(cfg.max_timeout)
             .as_secs_f64();
-        profile::tool(stage, || {
-            self.tool_with_deadline(
-                "sparql_query",
-                json!({"query": q, "format": "json", "maxRows": cfg.max_rows.min(200), "timeoutSeconds": secs}),
-                false,
-                step_deadline,
-            )
-        })
-        .ok()
-    }
-
-    /// The graphs a usage query reads: the default graph and every named graph the
-    /// caller may read, as the linker searches them, without materialized inferences
-    /// unless the ask reads them.
-    fn usage_scope(&self) -> UsageScope {
-        let inferred = if self.o.reasoning == Some(true) {
-            String::new()
-        } else {
-            format!(" FILTER(?{{g}} != <{}>)", crate::http::INFERRED_GRAPH)
-        };
-        // A union with GRAPH patterns costs a scan of every named graph for each pattern,
-        // so it is used only when the caller can read a named graph at all.
-        let named = self
-            .usage_query(
-                profile::Stage::PredicateUse,
-                format!(
-                    "SELECT ?g WHERE {{ GRAPH ?g {{ ?s ?p ?o }}{} }} LIMIT 1",
-                    inferred.replace("{g}", "g")
-                ),
-            )
-            .is_none_or(|v| v["rows"].as_array().is_none_or(|rows| !rows.is_empty()));
-        UsageScope { named, inferred }
+        self.tool_with_deadline(
+            "sparql_query",
+            json!({"query": q, "format": "json", "maxRows": cfg.max_rows.min(200), "timeoutSeconds": secs}),
+            false,
+            step_deadline,
+        )
     }
 
     /// One exploration of the data around a question whose draft found nothing: the
@@ -1634,6 +1629,7 @@ impl Asking<'_, '_> {
                 json!({"mentions": list, "k": k, "popularity": true}),
                 true,
             ) {
+                let mut extra = Vec::new();
                 for m in v["mentions"].as_array().into_iter().flatten() {
                     let more: Vec<&Value> = m["candidates"]
                         .as_array()
@@ -1655,9 +1651,21 @@ impl Asking<'_, '_> {
                         "More entities that {} may name:\n",
                         Value::from(m["text"].as_str().unwrap_or(""))
                     ));
-                    for c in more {
+                    for c in &more {
                         out.push_str(&candidate_line(c, true));
                     }
+                    if ground.scope.named {
+                        let iris: Vec<_> = more.iter().map(|c| json!({"iri": c["iri"]})).collect();
+                        extra.push(json!({"candidates": iris}));
+                    }
+                }
+                if !extra.is_empty() {
+                    out.push_str(&self.entity_graphs(
+                        &ground.scope,
+                        &mut extra,
+                        &v["prefixes"],
+                        &ground.prefixes,
+                    ));
                 }
             }
         }
@@ -1666,41 +1674,40 @@ impl Asking<'_, '_> {
         let mut seen = std::collections::BTreeSet::new();
         iris.retain(|i| grounding::safe_iri(i) && seen.insert(i.clone()));
         iris.truncate(EXPLORE_ENTITIES);
-        let scope = self.usage_scope();
+        let scope = &ground.scope;
         let words = grounding::content_words(
             &self.o.question,
             &crate::mcp::relevance::words(&self.o.question),
         );
+        let graph = scope.column();
         let max_rows = self.server.cfg().max_rows.min(200);
         for e in &iris {
             let name = grounding::compact(e, &ground.prefixes);
             let outgoing = format!(
-                "SELECT ?p (COUNT(*) AS ?n) (SAMPLE(?o) AS ?x) WHERE {{ {} }} GROUP BY ?p ORDER BY DESC(?n) LIMIT {max_rows}",
+                "SELECT ?p (COUNT(*) AS ?n) (SAMPLE(?o) AS ?x){graph} WHERE {{ {} }} GROUP BY ?p{graph} ORDER BY DESC(?n) ?p{graph} LIMIT {max_rows}",
                 scope.view(&format!("<{e}> ?p ?o"), "g")
             );
             let incoming = format!(
-                "SELECT ?p (COUNT(*) AS ?n) (SAMPLE(?s) AS ?x) WHERE {{ {{ SELECT ?p ?s WHERE {{ {} }} LIMIT {USAGE_SAMPLE_TRIPLES} }} }} GROUP BY ?p ORDER BY DESC(?n) LIMIT {max_rows}",
+                "SELECT ?p (COUNT(*) AS ?n) (SAMPLE(?s) AS ?x){graph} WHERE {{ {{ SELECT ?p ?s{graph} WHERE {{ {} }} LIMIT {USAGE_SAMPLE_TRIPLES} }} }} GROUP BY ?p{graph} ORDER BY DESC(?n) ?p{graph} LIMIT {max_rows}",
                 scope.view(&format!("?s ?p <{e}>"), "g")
             );
             for (q, side, max) in [
                 (outgoing, "subject", EXPLORE_OUT),
                 (incoming, "object", EXPLORE_IN),
             ] {
-                if let Some(l) = self
-                    .usage_query(profile::Stage::PredicateUse, q)
-                    .and_then(|v| {
-                        // a sample value is data, which only a pair that may receive
-                        // rows sees
-                        repair::usage_line(
-                            &format!("{name} as {side}"),
-                            &v,
-                            &ground.prefixes,
-                            &words,
-                            max,
-                            self.o.report_context,
-                        )
-                    })
-                {
+                if let Some(l) = self.usage_query(q).and_then(|v| {
+                    // a sample value is data, which only a pair that may receive
+                    // rows sees
+                    repair::usage_line(
+                        &format!("{name} as {side}"),
+                        &v,
+                        &ground.prefixes,
+                        &words,
+                        max,
+                        self.o.report_context,
+                        &[],
+                    )
+                }) {
                     out.push_str(&l);
                 }
             }
@@ -1726,9 +1733,13 @@ impl Asking<'_, '_> {
             "http://www.w3.org/2004/02/skos/core#prefLabel",
             "http://www.w3.org/2004/02/skos/core#altLabel",
         ];
+        let graph = scope.column();
         let max_rows = self.server.cfg().max_rows.min(200);
-        let run = |q: String| self.usage_query(profile::Stage::PredicateUse, q);
+        let run = |q: String| self.usage_query(q);
         let line = |subject: String, rows: &Value, max: usize| -> Option<String> {
+            if scope.named {
+                return repair::usage_line(&subject, rows, prefixes, words, max, false, &SKIP);
+            }
             let ranked = grounding::ranked_usage(rows, words, &SKIP, max);
             (!ranked.is_empty())
                 .then(|| format!("{subject}: {}\n", grounding::grouped(&ranked, prefixes)))
@@ -1738,11 +1749,11 @@ impl Asking<'_, '_> {
         for e in entities.iter().filter(|e| grounding::safe_iri(e)) {
             let name = grounding::compact(e, prefixes);
             let outgoing = format!(
-                "SELECT ?p (COUNT(*) AS ?n) WHERE {{ {} }} GROUP BY ?p ORDER BY DESC(?n) LIMIT {max_rows}",
+                "SELECT ?p (COUNT(*) AS ?n){graph} WHERE {{ {} }} GROUP BY ?p{graph} ORDER BY DESC(?n) ?p{graph} LIMIT {max_rows}",
                 view(&format!("<{e}> ?p ?o"), "g")
             );
             let incoming = format!(
-                "SELECT ?p (COUNT(*) AS ?n) WHERE {{ {{ SELECT ?p WHERE {{ {} }} LIMIT {USAGE_SAMPLE_TRIPLES} }} }} GROUP BY ?p ORDER BY DESC(?n) LIMIT {max_rows}",
+                "SELECT ?p (COUNT(*) AS ?n){graph} WHERE {{ {{ SELECT ?p{graph} WHERE {{ {} }} LIMIT {USAGE_SAMPLE_TRIPLES} }} }} GROUP BY ?p{graph} ORDER BY DESC(?n) ?p{graph} LIMIT {max_rows}",
                 view(&format!("?s ?p <{e}>"), "g")
             );
             if let Some(l) =
@@ -1759,9 +1770,9 @@ impl Asking<'_, '_> {
         for c in classes.iter().filter(|c| grounding::safe_iri(c)) {
             let name = grounding::compact(c, prefixes);
             let q = format!(
-                "SELECT ?p (COUNT(DISTINCT ?s) AS ?n) WHERE {{ {{ SELECT DISTINCT ?s WHERE {{ {} }} LIMIT {USAGE_SAMPLE_INSTANCES} }} {} }} GROUP BY ?p ORDER BY DESC(?n) LIMIT {max_rows}",
+                "SELECT ?p (COUNT(DISTINCT ?s) AS ?n){graph} WHERE {{ {{ SELECT DISTINCT ?s WHERE {{ {} }} LIMIT {USAGE_SAMPLE_INSTANCES} }} {} }} GROUP BY ?p{graph} ORDER BY DESC(?n) ?p{graph} LIMIT {max_rows}",
                 view(&format!("?s a <{c}>"), "g1"),
-                view("?s ?p ?o", "g2")
+                view("?s ?p ?o", "g")
             );
             if let Some(l) = run(q).and_then(|v| {
                 line(
@@ -1957,7 +1968,11 @@ impl Asking<'_, '_> {
                 )
             });
             let prompt = Prompt {
-                system: vec![Part::cached(prompts::SYSTEM)],
+                system: vec![Part::cached(if ground.scope.named {
+                    format!("{}\n{}", prompts::SYSTEM, prompts::NAMED_GRAPHS)
+                } else {
+                    prompts::SYSTEM.to_owned()
+                })],
                 user,
                 follow,
             };
@@ -2216,7 +2231,12 @@ impl Asking<'_, '_> {
                     .tool("why_empty", json!({ "query": run_query }), true)
                     .unwrap_or(Value::Null);
                 let verdict = why["verdict"].as_str().unwrap_or("unknown").to_string();
-                let diagnosis = why_text(&why);
+                let missing_graph =
+                    ground.scope.named && parsed.as_ref().is_some_and(graphs::omits_graph);
+                let mut diagnosis = why_text(&why);
+                if missing_graph {
+                    diagnosis.push_str("\nThe query omitted GRAPH. Check the graph inventory and put named-graph patterns inside GRAPH <iri> { ... } or GRAPH ?g { ... }. Keep default-graph patterns outside.");
+                }
                 self.emit("diagnosis", &json!({ "attempt": attempt, "kind": "empty", "verdict": verdict, "text": diagnosis, "whyEmpty": why }));
                 record["diagnosis"] = diagnosis.clone().into();
                 record["verdict"] = verdict.clone().into();

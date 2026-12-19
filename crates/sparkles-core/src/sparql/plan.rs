@@ -3891,6 +3891,9 @@ impl<'a> Planner<'a> {
     }
 
     /// Recognize the entire group before GRAPH expands into a scan and graph names.
+    /// Prepared sources already restrict the named dataset to readable graphs.
+    /// The graph filter below carries that set into the metadata merge. A
+    /// triple mask or protection still requires counting the visible rows.
     fn graph_size_group(
         &self,
         inner: &GraphPattern,
@@ -3904,7 +3907,6 @@ impl<'a> Planner<'a> {
             || self.input_table.is_some()
             || !self.subst.is_empty()
             || self.view_patterns.is_some()
-            || ctx.source_preparation.is_some()
             || ctx.selector_default_only
             || ctx.calls_extensions
             || ctx.local_facts
@@ -5232,7 +5234,7 @@ impl<'a> Planner<'a> {
         let mut out = self.planning_vec()?;
         let use_gspo = matches!(gf, GraphFilter::One(_))
             && (bound.is_empty() || bound == [S] || bound == [S, P] || bound == [S, P, O]);
-        let perms = [
+        let mut perms = [
             Perm::Spo,
             Perm::Sop,
             Perm::Pso,
@@ -5240,9 +5242,14 @@ impl<'a> Planner<'a> {
             Perm::Osp,
             Perm::Ops,
             Perm::Gspo,
-        ]
-        .into_iter()
-        .filter(|perm| {
+        ];
+        // For GRAPH <g> with no SPO constants, GSPO supplies the same subject
+        // order as SPO but seeks to g. Keep the default graph's existing
+        // order for metadata counts, including single-graph FROM clauses.
+        if use_gspo && bound.is_empty() && matches!(t.graph, ActiveGraph::Named(_)) {
+            perms.rotate_right(1);
+        }
+        let perms = perms.into_iter().filter(|perm| {
             if *perm == Perm::Gspo {
                 return use_gspo;
             }
