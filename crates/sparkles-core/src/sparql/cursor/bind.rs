@@ -45,8 +45,10 @@ const MAP_WINDOW: u32 = 16384;
 /// Charged bytes per map entry and per sketch key, beside a fixed 512.
 const ENTRY_BYTES: u64 = 96;
 const SKETCH_BYTES: u64 = 32;
-/// Charged bytes per row of a batch the map answers, while it runs.
-const SCRATCH_BYTES: u64 = 28 + 40;
+/// One output ID and both allocations of a growing vector of missed positions.
+const SCRATCH_BYTES: u64 = 8 + 2 * 4;
+/// Pending hash buckets, including a rehash, and the distinct IDs and values.
+const MISS_BYTES: u64 = 60 + 2 * 8;
 /// Consecutive clear split losses that move a bucket into serial cooldown.
 const SPLIT_LOSSES: u8 = 2;
 /// Eligible serial evaluations per cooldown before a split is retried.
@@ -1026,7 +1028,7 @@ impl Reuse {
                     charge
                         .cover(
                             512 + (self.sketch.len() as u64 + 1) * SKETCH_BYTES,
-                            ctx.reservation_step(),
+                            ctx.reservation_step().min(4096),
                         )
                         .is_ok()
                 })
@@ -1043,7 +1045,7 @@ impl Reuse {
     /// rebuilds the table at the size of its survivors, without tombstones, so that its
     /// allocation stays within the retained charge once the batch's scratch is released.
     fn retain(&mut self, ctx: &Ctx, keys: &[Id], values: &[Id]) {
-        let step = ctx.reservation_step();
+        let step = ctx.reservation_step().min(4096);
         // Entries the map held before this batch, which the charge already covers.
         let mut held = self.values.len() - keys.len();
         let mut room = true;
@@ -1088,6 +1090,7 @@ impl Reuse {
         output: &mut Vec<Id>,
         missed: &mut Vec<u32>,
         distinct: &mut Vec<Id>,
+        scratch: &crate::sparql::ctx::Charge<'_>,
     ) -> Result<bool> {
         let cap = keys.len();
         crate::sparql::table::row_end(cap)?;
@@ -1103,6 +1106,11 @@ impl Reuse {
                 }
                 output.push(*value);
                 continue;
+            }
+            if distinct.len() == distinct.capacity() {
+                let target = (distinct.len() + distinct.capacity().max(64)).min(cap);
+                scratch.resize(cap as u64 * SCRATCH_BYTES + 256 + target as u64 * MISS_BYTES)?;
+                distinct.reserve_exact(target - distinct.len());
             }
             let next = Id(PENDING | distinct.len() as u64);
             let slot = match &mut slots {
@@ -1132,13 +1140,8 @@ impl Reuse {
         expr: &Expr,
     ) -> Result<bool> {
         let n = table.len;
-        // The batch's transient memory, beside the input. The output, the missed rows,
-        // the distinct misses and their values take 28 bytes a row at their exact
-        // capacities. Pending slots take at most 39 bytes a row of hash table, since a
-        // table of `c` entries has at most `2c * 8 / 7` buckets of 17 bytes, whether
-        // they grow the map or fill the side map. The map's retained charge of
-        // `ENTRY_BYTES` an entry covers its existing entries in both the old and the new
-        // table while the table grows or shrinks.
+        // Charge the output and missed row positions first. Only distinct
+        // misses grow the pending table and its evaluation vectors.
         let Ok(scratch) = ctx.charge(n as u64 * SCRATCH_BYTES + 256) else {
             // Optional state yields its memory to the ordinary evaluation of the batch.
             self.decline();
@@ -1155,8 +1158,15 @@ impl Reuse {
             &mut output,
             &mut missed,
             &mut distinct,
+            &scratch,
         ) {
             Ok(pending) => pending,
+            Err(error) if crate::sparql::ctx::is_memory_refusal(&error) => {
+                // No miss has run. Release all pending entries before fallback.
+                self.decline();
+                ctx.check()?;
+                return Ok(false);
+            }
             Err(error) => {
                 self.decline();
                 return Err(error);
@@ -4473,7 +4483,7 @@ mod tests {
         let held = reuse.charge.as_ref().unwrap().bytes();
         assert!(held > 512);
         let before = ctx.live_bytes();
-        // Leave less room than the batch's scratch of 68 bytes a row.
+        // Leave less room than the output and the missed row positions.
         let _other = ctx
             .charge(ctx.memory_remaining().saturating_sub(64 << 10))
             .unwrap();

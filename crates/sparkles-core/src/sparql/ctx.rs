@@ -5490,7 +5490,13 @@ impl Ctx {
             return Ok(());
         }
         let need = used - reserved;
-        let step = self.reservation_step();
+        // A query may keep just one literal or a handful of decoded keys
+        // across pulls. Start small, then amortize repeated growth as usual.
+        let mut step = self.reservation_step();
+        // Optional caches must still leave the last step to required work.
+        if reserved == 0 && used < 4096 && (exact || self.memory_room() >= step) {
+            step = step.min(4096);
+        }
         // When a required (`exact`) reservation grows under tight remaining budget, cap
         // speculative lookahead slack so a small interning charge cannot swallow the
         // headroom left for batch publication or row decoding.

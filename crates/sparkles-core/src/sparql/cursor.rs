@@ -6201,11 +6201,13 @@ impl Operator {
                                 .saturating_add(b.table.width() as u64 * 40 + 128),
                         )?;
                     }
-                    // Scratch vectors and a possible new BIND column coexist with input.
-                    let scratch = OwnedCharge::new(
-                        ctx,
-                        b.table.len as u64 * 16 + ctx.nvars() as u64 * 16 + 128,
-                    )?;
+                    // FILTER admits its own variable map, distinct slots
+                    // and decode buffers. Keep the final mask through compaction.
+                    let scratch = if matches!(node.kind, Kind::Filter(_)) {
+                        b.table.len as u64 + 128
+                    } else {
+                        b.table.len as u64 * 16 + ctx.nvars() as u64 * 16 + 128
+                    };
                     let mut report = ExprReport::default();
                     let reused = match (&mut self.bind_reuse, &node.kind) {
                         (Some(reuse), Kind::Extend(target, expr)) => {
@@ -6220,6 +6222,7 @@ impl Operator {
                         _ => false,
                     };
                     if !reused {
+                        let _scratch = OwnedCharge::new(ctx, scratch)?;
                         if let (Some(reuse), Kind::Extend(target, expr)) =
                             (&mut self.bind_reuse, &node.kind)
                         {
@@ -6241,7 +6244,6 @@ impl Operator {
                         }
                     }
                     b.reconcile()?;
-                    drop(scratch);
                     self.done = self.children[0].done;
                     if self.done
                         && let Some(reuse) = &mut self.bind_reuse
