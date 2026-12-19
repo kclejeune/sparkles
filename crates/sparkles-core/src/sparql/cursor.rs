@@ -2376,6 +2376,16 @@ pub enum QueryExecution {
     Ask(Box<AskResult>),
 }
 impl QueryExecution {
+    /// Collect a fresh execution of any query form under its original budget.
+    /// A cursor which has already yielded results cannot recover its prefix.
+    pub fn collect(self) -> Result<QueryResult> {
+        match self {
+            Self::Select(cursor) => cursor.collect(),
+            Self::Graph(cursor) => cursor.collect(),
+            Self::Eager(result) | Self::Ask(result) => Ok(result.into_result()),
+        }
+    }
+
     pub fn kind(&self) -> QueryKind {
         match self {
             Self::Eager(r) => r.result().kind,
@@ -3034,22 +3044,14 @@ impl QueryCursor {
                 "cannot collect a partially consumed or stopped cursor".into()
             })));
         }
-        let mut output = Buffer::new(&self.ctx, &self.variables.ids, 0)?;
+        // Pull already projects and fills bound variables. Keep the first
+        // buffer and its admission, including for a single-batch result.
+        let mut output = match self.pull(self.options.batch_rows)? {
+            Some(batch) => batch,
+            None => Buffer::new(&self.ctx, &self.variables.ids, 0)?,
+        };
         while let Some(buffer) = self.pull(self.options.batch_rows)? {
-            let len = output
-                .table
-                .len
-                .checked_add(buffer.table.len)
-                .ok_or_else(|| Error::invalid("collected query row count overflow"))?;
-            let bytes = super::ctx::table_bytes(len, self.variables.ids.len())
-                .saturating_add(self.variables.ids.len() as u64 * 40 + 128);
-            output.charge.resize(bytes)?;
-            for (column, incoming) in output.table.cols.iter_mut().zip(&buffer.table.cols) {
-                column.reserve_exact(incoming.len());
-                column.extend_from_slice(incoming);
-            }
-            output.table.len = len;
-            output.reconcile()?;
+            merge::append(&self.ctx, &mut output, &buffer.table, 0..buffer.table.len)?;
         }
         let stats = self.stats();
         let plan = self.take_plan_info()?;
@@ -3743,6 +3745,12 @@ impl Eager {
     /// The next batch of at most `cap` rows of the loaded answer.
     fn serve(&mut self, ctx: &Arc<Ctx>, cap: usize) -> Result<Option<Buffer>> {
         let table = &self.loaded.as_ref().expect("a loaded eager answer").table;
+        // A bounded leaf often fits the first demand. Its answer is already
+        // projected, sorted and charged, so move that allocation to the parent.
+        if self.at == 0 && table.len != 0 && table.len <= cap {
+            self.at = table.len;
+            return Ok(self.loaded.take());
+        }
         let batch = copy_rows(ctx, table, self.at, cap)?;
         if let Some(batch) = &batch {
             self.at += batch.table.len;
@@ -3754,7 +3762,7 @@ impl Eager {
     fn served(&self) -> bool {
         self.loaded
             .as_ref()
-            .is_some_and(|loaded| self.at == loaded.table.len)
+            .map_or(self.at != 0, |loaded| self.at == loaded.table.len)
     }
 }
 
@@ -5374,18 +5382,11 @@ impl Operator {
             }
         }
         match &self.state {
-            State::Fallback {
-                eager: Eager {
-                    loaded: Some(_), ..
-                },
-                ..
+            State::Fallback { eager, .. } | State::Leaf(eager) | State::EagerSubtree(eager)
+                if eager.loaded.is_some() || eager.at != 0 =>
+            {
+                update(&self.info, plan)
             }
-            | State::Leaf(Eager {
-                loaded: Some(_), ..
-            })
-            | State::EagerSubtree(Eager {
-                loaded: Some(_), ..
-            }) => update(&self.info, plan),
             State::Scalar(_) if self.done => {
                 for (info, plan) in self.info.children.iter().zip(&mut plan.children) {
                     update(info, plan);
@@ -5709,6 +5710,10 @@ impl Operator {
                         });
                     }
                     let table = &loaded.as_ref().expect("loaded counts").table;
+                    if *at == 0 && table.len != 0 && table.len <= cap {
+                        self.done = true;
+                        return Ok(loaded.take());
+                    }
                     let batch = copy_rows(ctx, table, *at, cap)?;
                     if let Some(batch) = &batch {
                         *at += batch.table.len;
@@ -7284,6 +7289,102 @@ mod tests {
             let first = Id::from_i64(1).unwrap();
             assert_eq!(out.table.get(0, 0), first);
         }
+    }
+
+    #[test]
+    fn collect_execution_preserves_query_forms_and_refuses_a_consumed_select() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        let pulls = CursorOptions {
+            batch_rows: 1,
+            ..Default::default()
+        };
+        for text in [
+            "SELECT ?v WHERE { VALUES ?v { 3 UNDEF 1 } }",
+            "SELECT * WHERE {}",
+            "ASK { FILTER(false) }",
+            "ASK {}",
+            "CONSTRUCT { <urn:s> <urn:p> ?v } WHERE { VALUES ?v { 3 3 1 } }",
+            "DESCRIBE <urn:nothing>",
+        ] {
+            let expected = crate::sparql::query(store.snapshot(), text, &opts).unwrap();
+            for mode in [
+                ExecutionMode::Eager,
+                ExecutionMode::Streaming,
+                ExecutionMode::Auto,
+            ] {
+                let execution =
+                    query_execution(store.snapshot(), text, &opts, &pulls, mode).unwrap();
+                let result = execution.collect().unwrap();
+                assert_eq!(result.kind, expected.kind);
+                assert_eq!(result.boolean, expected.boolean);
+                assert_eq!(result.variables(), expected.variables());
+                assert_eq!(result.triples(), expected.triples());
+                assert_eq!(result.quads(), expected.quads());
+                assert_eq!(result.describe_truncated, expected.describe_truncated);
+                if result.kind == QueryKind::Select {
+                    assert_eq!(
+                        result.test_application_rows(),
+                        expected.test_application_rows()
+                    );
+                }
+            }
+        }
+        let mut execution =
+            query_cursor(store.snapshot(), "SELECT * WHERE {}", &opts, &pulls).unwrap();
+        let QueryExecution::Select(cursor) = &mut execution else {
+            panic!("expected SELECT")
+        };
+        assert!(cursor.next_batch().unwrap().is_some());
+        assert!(execution.collect().is_err());
+    }
+
+    #[test]
+    fn single_batch_leaf_moves_its_columns_and_split_leaf_serves_every_row() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = Arc::new(Ctx::new(store.snapshot()));
+        ctx.attach_owner();
+        let v = ctx.var("v");
+        for cap in [2, 3] {
+            let mut leaf = Eager::new(Node::unit());
+            let mut buffer = Buffer::new(&ctx, &[v], 3).unwrap();
+            for i in 0..3 {
+                buffer.table.push_row(&[Id::from_i64(i).unwrap()]);
+            }
+            let ptr = buffer.table.cols[0].as_ptr();
+            leaf.loaded = Some(buffer);
+            let first = leaf.serve(&ctx, cap).unwrap().unwrap();
+            assert_eq!(first.table.len, cap);
+            if cap == 3 {
+                assert_eq!(first.table.cols[0].as_ptr(), ptr);
+                assert!(leaf.loaded.is_none());
+            } else {
+                assert!(!leaf.served());
+                let last = leaf.serve(&ctx, cap).unwrap().unwrap();
+                assert_eq!(last.table.cols[0], [Id::from_i64(2).unwrap()]);
+            }
+            assert!(leaf.served());
+        }
+    }
+
+    #[test]
+    fn appending_into_existing_capacity_needs_no_spare_credit() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = 1 << 20;
+        let ctx = Arc::new(ctx);
+        ctx.attach_owner();
+        let v = ctx.var("v");
+        let mut buffer = Buffer::new(&ctx, &[v], 8).unwrap();
+        let mut table = Table::new(vec![v]);
+        table.push_row(&[Id::from_i64(42).unwrap()]);
+        let _rest = ctx.charge(ctx.mem_limit - ctx.live_bytes()).unwrap();
+        merge::append(&ctx, &mut buffer, &table, 0..1).unwrap();
+        assert_eq!(buffer.table.cols[0], table.cols[0]);
+        assert_eq!(ctx.live_bytes(), ctx.mem_limit);
     }
 
     /// A pull whose sort into the planned order is refused after its operators ran

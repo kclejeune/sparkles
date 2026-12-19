@@ -126,6 +126,7 @@ impl Spec {
 /// after the producer is closed, and do not require a live dataset handle.
 pub struct GraphBatch {
     quads: Vec<Quad>,
+    payload_bytes: u64,
     depth: usize,
     _charge: OwnedCharge,
 }
@@ -465,6 +466,64 @@ impl GraphCursor {
             * 1000.0;
         stats
     }
+    /// Collect a fresh graph execution. Transfers the owned terms without
+    /// cloning them or admitting a second copy of their payload.
+    pub fn collect(mut self) -> Result<crate::sparql::QueryResult> {
+        use crate::sparql::{ResultParts, graph_vec_room};
+        if self.emitted != 0 || matches!(self.status, CursorStatus::Failed | CursorStatus::Stopped)
+        {
+            return Err(Error::invalid(self.failure.clone().unwrap_or_else(|| {
+                "cannot collect a partially consumed or stopped cursor".into()
+            })));
+        }
+        depth::with_stack(self.where_cursor.depth, move || {
+            let ctx = self.output_ctx();
+            let held = ctx.charge(0)?;
+            let mut triples = Vec::new();
+            let mut quads = Vec::new();
+            while let Some(mut batch) = self.next_batch()? {
+                held.adopt_batch_payload(&mut batch._charge, batch.payload_bytes)?;
+                for (index, quad) in batch.quads.drain(..).enumerate() {
+                    if index.is_multiple_of(1024) {
+                        ctx.check()?;
+                    }
+                    if quad.graph_name == GraphName::DefaultGraph {
+                        graph_vec_room(&ctx, &mut &held, &mut triples)?;
+                        triples.push(oxrdf::Triple {
+                            subject: quad.subject,
+                            predicate: quad.predicate,
+                            object: quad.object,
+                        });
+                    } else {
+                        graph_vec_room(&ctx, &mut &held, &mut quads)?;
+                        quads.push(quad);
+                    }
+                }
+            }
+            let stats = self.stats();
+            let plan =
+                super::consuming_plan_info(&ctx, std::mem::take(&mut self.plan), false, false)?;
+            ResultParts {
+                kind: self.kind(),
+                variables: None,
+                table: Default::default(),
+                boolean: false,
+                triples,
+                quads,
+                named_graphs: self.named_graphs(),
+                plan,
+                timing: stats.timing,
+                mem_peak_bytes: stats.mem_peak_bytes,
+                rows_produced: stats.rows_produced,
+                describe_truncated: self.truncated,
+                ctx: ctx.clone(),
+                _table_credit: None,
+                _graph_credit: Some(held.into_output(&ctx)),
+            }
+            .freeze()
+        })
+    }
+
     pub fn next_batch(&mut self) -> Result<Option<GraphBatch>> {
         self.next_at_most(self.where_cursor.options.batch_rows)
     }
@@ -507,6 +566,7 @@ impl GraphCursor {
         ctx.check()?;
         let mut quads = Vec::new();
         let mut bytes = 128;
+        let mut payload_bytes = 0u64;
         let mut charge = OwnedCharge::new(&ctx, bytes)?;
         while quads.len() < rows.min(self.where_cursor.options.batch_rows)
             && (quads.is_empty() || bytes < self.where_cursor.options.batch_bytes as u64)
@@ -514,8 +574,9 @@ impl GraphCursor {
             ctx.check()?;
             if let Some(pending) = &mut self.pending {
                 if let Some(quad) = pending.quads.next() {
-                    bytes = bytes
-                        .saturating_add(crate::sparql::graph_quad_bytes(&quad).saturating_add(256));
+                    let payload = crate::sparql::graph_quad_bytes(&quad);
+                    payload_bytes = payload_bytes.saturating_add(payload);
+                    bytes = bytes.saturating_add(payload.saturating_add(256));
                     charge.resize(bytes)?;
                     quads.push(quad);
                     if pending.quads.len() == 0 {
@@ -681,6 +742,7 @@ impl GraphCursor {
         } else {
             Ok(Some(GraphBatch {
                 quads,
+                payload_bytes,
                 depth: self.where_cursor.depth,
                 _charge: charge,
             }))
@@ -880,6 +942,42 @@ mod construct_id_dedup_tests {
     use std::fmt::Write;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+    #[test]
+    fn collect_preserves_mixed_graphs_and_retains_only_the_result_credit() {
+        let store = Store::in_memory(StoreOptions::default());
+        let query_text = "CONSTRUCT { ?s <urn:p> 1 . GRAPH <urn:g> { ?s <urn:p> 2 } }
+            WHERE { VALUES ?s { <urn:a> <urn:a> <urn:b> UNDEF } }";
+        let open = || {
+            graph_cursor(
+                store.snapshot(),
+                query_text,
+                &QueryOptions::default(),
+                &CursorOptions {
+                    batch_rows: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let cursor = open();
+        let meter = cursor.memory_meter();
+        let result = super::super::QueryExecution::Graph(Box::new(cursor))
+            .collect()
+            .unwrap();
+        assert_eq!(result.triples().len(), 2);
+        assert_eq!(result.quads().len(), 2);
+        let clone = result.clone();
+        drop(result);
+        let retained = meter.live_bytes();
+        drop(clone);
+        assert!(meter.live_bytes() < retained);
+        let mut cursor = open();
+        assert!(cursor.next_batch().unwrap().is_some());
+        assert!(cursor.collect().is_err());
+        let mut cursor = open();
+        cursor.close();
+        assert!(cursor.collect().is_err());
+    }
 
     /// Naive reference CONSTRUCT evaluator: executes the WHERE pattern via SELECT *,
     /// instantiates every template pattern per row with fresh row-scoped blank nodes,

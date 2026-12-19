@@ -6494,6 +6494,28 @@ impl Charge<'_> {
         self.resize(bytes)
     }
 
+    /// Move the payload portion of a cursor batch to the collected result.
+    /// The batch keeps credit for its slots until its allocation drops.
+    pub(super) fn adopt_batch_payload(&self, source: &mut OwnedCharge, payload: u64) -> Result<()> {
+        let owner = source.lease.owner.id;
+        if !std::ptr::eq(self.ctx, Arc::as_ptr(&source.ctx))
+            || self.owner.get().is_some_and(|id| id != owner)
+            || source.lease.service.is_some()
+            || source.lease.bytes < payload
+        {
+            return Err(Error::invalid("incompatible cursor batch credit"));
+        }
+        let total = self
+            .bytes
+            .get()
+            .checked_add(payload)
+            .ok_or_else(|| self.ctx.memory_exceeded(u64::MAX))?;
+        self.owner.set(Some(owner));
+        self.bytes.set(total);
+        source.lease.bytes -= payload;
+        Ok(())
+    }
+
     /// Consume another live charge on this exact context without a release interval.
     /// Every check precedes mutation, including for an empty but owned source.
     pub(super) fn adopt_charge(&self, source: &mut Option<Charge<'_>>) -> Result<()> {

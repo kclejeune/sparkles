@@ -627,27 +627,45 @@ pub(super) fn append(
         .checked_add(rows.len())
         .ok_or_else(|| Error::invalid("merge run length overflow"))?;
     ctx.check_rows(len)?;
-    // Old and new allocations can coexist while reserve_exact moves a column.
-    let capacity = if held.table.cols.iter().any(|column| column.capacity() < len) {
-        len.checked_next_power_of_two().unwrap_or(len)
-    } else {
-        len
-    };
-    held.charge
-        .resize(capacity_bytes(&held.table).saturating_add(
-            capacity as u64 * table.width() as u64 * 8 + table.width() as u64 * 40 + 128,
-        ))?;
-    // Reserve every column before changing any length. A failed append can
-    // then spill the intact prefix and process the pending batch exactly once.
-    for to in &mut held.table.cols {
-        to.try_reserve_exact(capacity - to.len())
-            .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+    // Existing capacity is already charged. Only the columns that move need
+    // overlapping credit for old and new allocations. A zero-width table
+    // accounts for its multiplicity even though it has no buffers to grow.
+    let growing = held
+        .table
+        .cols
+        .iter()
+        .filter(|c| c.capacity() < len)
+        .count();
+    if held.table.cols.is_empty() {
+        held.charge.resize(
+            capacity_bytes(&held.table).saturating_add((rows.len() as u64).saturating_mul(8)),
+        )?;
+    } else if growing != 0 {
+        let old = capacity_bytes(&held.table);
+        let peak = |cap: usize| {
+            old.saturating_add(
+                (cap as u64)
+                    .saturating_mul(growing as u64)
+                    .saturating_mul(8),
+            )
+        };
+        let mut capacity = len.checked_next_power_of_two().unwrap_or(len);
+        if capacity == len || !held.charge.try_resize_optional(peak(capacity)) {
+            capacity = len;
+            held.charge.resize(peak(len))?;
+        }
+        // A failed append can spill the intact prefix and process the pending
+        // batch exactly once. No length changes until all reserves succeed.
+        for to in held.table.cols.iter_mut().filter(|c| c.capacity() < len) {
+            to.try_reserve_exact(capacity - to.len())
+                .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
+        }
+        held.reconcile()?;
     }
     for (to, from) in held.table.cols.iter_mut().zip(&table.cols) {
         to.extend_from_slice(&from[rows.clone()]);
     }
     held.table.len = len;
-    held.reconcile()?;
     Ok(())
 }
 
