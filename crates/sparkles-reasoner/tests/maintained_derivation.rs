@@ -4219,3 +4219,67 @@ fn shacl_af_strict_copy_is_admitted_before_it_is_made() {
     assert_eq!(rep.executed_method, Method::Incremental);
     assert!(rep.parity.as_ref().expect("parity").passed);
 }
+
+#[test]
+fn witness_preparation_shares_deletion_bounds_and_reports_the_abandoned_peak() {
+    // Removing the one edge that feeds every join leaves an empty full closure.
+    // Witness preparation sees those joins before the deletion's first proof.
+    for memory in [false, true] {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::from("ex:a ex:p ex:b .\n");
+        for i in 0..200 {
+            ttl.push_str(&format!("ex:b ex:q ex:x{i} .\n"));
+        }
+        load_ttl(&store, &ttl);
+        let rules = Profile::Rules(
+            "@prefix ex: <http://ex.org/> .
+             [join: (?x ex:p ?y), (?y ex:q ?z) -> (?x ex:r ?z)]"
+                .into(),
+        );
+        let mut m = ReasonerMaintainer::new(rules, Extras::default(), Inputs::default())
+            .with_provenance(ProvenanceMode::BoundedWitnesses { max_witnesses: 2 });
+        let mut req = parity_request();
+        m.maintain(&store, &req).unwrap();
+        TermTripleDelta {
+            added: vec![],
+            removed: vec![triple(
+                &format!("{EX}a"),
+                &format!("{EX}p"),
+                &format!("{EX}b"),
+            )],
+        }
+        .apply_to_graph(&store, &GraphRef::Default)
+        .unwrap();
+        if memory {
+            req.limits.max_deletion_held_bytes = Some(0);
+        } else {
+            req.limits.max_deletion_visits = Some(1);
+        }
+        let fb = m.maintain(&store, &req).unwrap();
+        assert_eq!(fb.executed_method, Method::Full);
+        assert_eq!(fb.budget.checked_facts, 0);
+        if memory {
+            assert!(matches!(
+                fb.fallback_reason,
+                Some(FallbackReason::MemoryBoundExceeded { limit_bytes: 0, .. })
+            ));
+            assert!(fb.budget.deletion_peak_held_bytes > 0);
+            assert_eq!(fb.budget.deletion_held_limit_bytes, Some(0));
+        } else {
+            assert!(matches!(
+                fb.fallback_reason,
+                Some(FallbackReason::VisitBoundExceeded {
+                    estimated: false,
+                    ..
+                })
+            ));
+            assert_eq!(fb.budget.deletion_visits, 200);
+            assert_eq!(fb.budget.deletion_visit_limit, Some(1));
+        }
+        assert_eq!(
+            fb.reason_report.unwrap().peak_bytes,
+            fb.budget.peak_memory_bytes
+        );
+        assert!(fb.parity.unwrap().passed);
+    }
+}

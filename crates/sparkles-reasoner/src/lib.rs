@@ -3425,6 +3425,7 @@ fn materialize_admitted(
             prepare,
         )?;
         route_meta.apply(&mut finished.report);
+        finished.report.peak_bytes = finished.report.peak_bytes.max(attempted_peak);
         return Ok(contract::MaterializeOutcome {
             report: finished.report,
             resolved_profile: profile.clone(),
@@ -3650,6 +3651,11 @@ fn materialize_admitted(
         laps, None, prepare,
     )?;
     route_meta.apply(&mut finished.report);
+    // The discarded update and the full run used separate budgets in sequence.
+    finished.report.peak_bytes = finished
+        .report
+        .peak_bytes
+        .max(attempted_telemetry.peak_bytes);
     Ok(contract::MaterializeOutcome {
         report: finished.report,
         resolved_profile: profile.clone(),
@@ -5692,9 +5698,12 @@ fn update_closure(
     progress(opts, 0.1, "updating the closure");
     let (up, threads) = exec.install(|| {
         let has = prior.is_some();
-        let mut hook = |c: &mut incremental::Closure| -> anyhow::Result<()> {
+        let mut hook = |c: &mut incremental::Closure,
+                        bound: &incremental::Bound|
+         -> anyhow::Result<()> {
             if let Some(w) = prior.as_mut() {
-                prepared = Some(w.prepare(c, &compiled, &wl, &ch.base_removed, &ch.base_moved)?);
+                prepared =
+                    Some(w.prepare(c, &compiled, &wl, &ch.base_removed, &ch.base_moved, bound)?);
             }
             Ok(())
         };
@@ -6859,6 +6868,27 @@ mod derivation_tests {
         admitted(&opts, |exec| {
             derive(exec, snap, &Profile::OwlRl, &Extras::default(), &ids, &opts)
         })
+    }
+
+    #[test]
+    fn datatype_ranges_skip_literal_subjects_before_writing() {
+        let d = owl_rl_derivation(
+            r#"@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+               ex:p rdfs:range xsd:byte .
+               ex:x ex:p "5"^^xsd:byte, ex:resource ."#,
+            10000,
+        )
+        .unwrap();
+        let id = |iri: &str| {
+            d.terms
+                .id_for(&oxrdf::NamedNode::new_unchecked(iri).into())
+                .unwrap()
+        };
+        let ty = id(oxrdf::vocab::rdf::TYPE.as_str());
+        let resource = id("http://ex.org/resource");
+        let decimal = id("http://www.w3.org/2001/XMLSchema#decimal");
+        assert!(d.derived().any(|t| t == [resource, ty, decimal]));
+        assert!(!d.derived().any(|t| t[1] == ty && !d.valid(&t)));
     }
 
     /// Late `owl:sameAs` merges of the individuals that chain cells name: the merges

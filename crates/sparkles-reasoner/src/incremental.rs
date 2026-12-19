@@ -92,7 +92,8 @@ fn held_bound(n: usize) -> usize {
 /// at least [`MIN_VISITS`]. The charges of the run may grow by as many bytes beyond their
 /// total when the deletion started as the closure's own heap, and by at least
 /// [`MIN_HELD`]. That total already holds the closure, the changes, the removed facts
-/// held as candidates, the plans and what the witnesses prepared. Past either bound the
+/// held as candidates and, for a pass without witnesses, the plans. A witness pass
+/// starts the bound before preparing the old closure and keeps that baseline. Past either bound the
 /// update stops with a [`Fallback`], its state is dropped, and the run materializes in
 /// full, which gives the same closure.
 ///
@@ -193,7 +194,7 @@ impl Bound {
 
     /// Count `n` more visits, and give way to a full run when the visits or the memory
     /// held pass the bound.
-    fn add(&self, n: u64) -> Result<(), Fallback> {
+    pub(crate) fn add(&self, n: u64) -> Result<(), Fallback> {
         let done = self
             .visits
             .fetch_add(n, Ordering::Relaxed)
@@ -808,7 +809,7 @@ fn cancelled(limits: &Limits) -> bool {
 }
 
 /// A call that an update makes before it deletes anything (see [`update`]).
-pub(crate) type BeforeDelete<'a> = &'a mut dyn FnMut(&mut Closure) -> anyhow::Result<()>;
+pub(crate) type BeforeDelete<'a> = &'a mut dyn FnMut(&mut Closure, &Bound) -> anyhow::Result<()>;
 
 /// Bring `c` from the closure of the old explicit facts to that of the new ones:
 /// `removed` explicit facts are no longer explicit, `inserted` ones are. The base tier of
@@ -1204,7 +1205,7 @@ struct Deletion {
     _plans_held: Held,
     /// operator-maintained transitive and equivalence relations for this deletion
     ops: Option<DeletionOps>,
-    /// made by the first round, once the plans and first frontier are held
+    /// Starts with witness preparation, or in the first round without witnesses.
     bound: Option<Bound>,
     /// visits counted during metered preparation (list tracking and operator detection),
     /// carried forward into `bound` when the proof phase starts
@@ -1571,13 +1572,31 @@ impl<'a> Program for TierProgram<'a> {
             // relation rows have their bound in the rebuild's own run
             self.rebuilt = Some((lo, c.graph.inferred_since(lo)));
         }
+        let mut prep_bound = None;
         if let Some(f) = cx.before_delete.as_mut() {
-            (*f)(c)?;
+            let b = Bound::for_closure_carrying_with(
+                c,
+                budget,
+                0,
+                0,
+                cx.max_deletion_visits,
+                cx.max_deletion_held_bytes,
+            );
+            let prepared = f(c, &b);
+            // A refusal here precedes creation of Deletion. Preserve the work even
+            // for a moved quad that never enters the proof frontier.
+            cx.out.visited = b.visits();
+            cx.out.held_beside = b.peak_held();
+            if !cx.removed.is_empty() || !cx.moved.is_empty() {
+                cx.out.max_visits = Some(b.max_visits());
+                cx.out.max_held = Some(b.max_held());
+            }
+            prepared?;
+            prep_bound = Some(b);
         }
         // Per-list tracking (F16 §7.3): when explicit RDF list triples changed, find every
         // list head whose member sequence changed and seed the first deletion frontier
         // with the live derived heads that list-reading rules produced over the old lists.
-        let mut prep_bound: Option<Bound> = None;
         if self.lists && any_checked(cx.moved, cx.limits, is_list)? {
             return Err(Fallback(crate::contract::FallbackReason::ListMutation {
                 detail: "an RDF list moved across input graphs".into(),
@@ -1678,7 +1697,11 @@ impl<'a> Program for TierProgram<'a> {
                 plans,
                 _plans_held: plans_held,
                 ops,
-                bound: None,
+                bound: if cx.before_delete.is_some() {
+                    prep_bound
+                } else {
+                    None
+                },
                 prep_visits,
                 prep_peak_held,
                 search: Search::new(budget),

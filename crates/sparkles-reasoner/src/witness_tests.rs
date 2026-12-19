@@ -338,8 +338,8 @@ fn step(
     let rules = compiled(text_rules, &c.terms);
     let mut prep = None;
     let res = {
-        let mut hook = |cl: &mut Closure| -> anyhow::Result<()> {
-            prep = Some(w.prepare(cl, &rules, &limits(), removed, &[])?);
+        let mut hook = |cl: &mut Closure, bound: &Bound| -> anyhow::Result<()> {
+            prep = Some(w.prepare(cl, &rules, &limits(), removed, &[], bound)?);
             Ok(())
         };
         update(c, &rules, &limits(), inserted, removed, Some(&mut hook))
@@ -489,8 +489,8 @@ fn a_truncated_fact_converges_after_a_deletion() {
         let rules = compiled(rules_text, &c.terms);
         let mut prep = None;
         let up = {
-            let mut hook = |cl: &mut Closure| -> anyhow::Result<()> {
-                prep = Some(w.prepare(cl, &rules, &limits(), &[gone], &[])?);
+            let mut hook = |cl: &mut Closure, bound: &Bound| -> anyhow::Result<()> {
+                prep = Some(w.prepare(cl, &rules, &limits(), &[gone], &[], bound)?);
                 Ok(())
             };
             update(&mut c, &rules, &limits(), &[], &[gone], Some(&mut hook)).unwrap()
@@ -796,7 +796,16 @@ fn the_search_before_a_deletion_is_charged() {
         ..limits()
     };
     let gone = [cs[0], sub, cs[1]];
-    let prep = w.prepare(&mut c, &rules, &l, &[gone], &[]).unwrap();
+    let prep = w
+        .prepare(
+            &mut c,
+            &rules,
+            &l,
+            &[gone],
+            &[],
+            &Bound::new(&budget, u64::MAX, usize::MAX),
+        )
+        .unwrap();
     assert!(!prep.region.is_empty());
     let reached = prep.held.as_ref().map_or(0, Held::bytes);
     // every fact of the region was visited, those it started from included (sixth
@@ -872,7 +881,14 @@ fn a_large_deletion_is_refused_as_it_is_collected() {
         budget: budget.clone(),
         ..limits()
     };
-    let Err(e) = w.prepare(&mut c, &rules, &l, &removed, &[]) else {
+    let Err(e) = w.prepare(
+        &mut c,
+        &rules,
+        &l,
+        &removed,
+        &[],
+        &Bound::new(&budget, u64::MAX, usize::MAX),
+    ) else {
         panic!("the batch passed the limit");
     };
     assert!(BudgetFailure::from_anyhow(&e).is_some(), "{e:#}");
@@ -897,7 +913,14 @@ fn a_large_deletion_is_refused_as_it_is_collected() {
         budget: budget.clone(),
         ..limits()
     };
-    let Err(e) = w.prepare(&mut c, &rules, &l, &[], &removed) else {
+    let Err(e) = w.prepare(
+        &mut c,
+        &rules,
+        &l,
+        &[],
+        &removed,
+        &Bound::new(&budget, u64::MAX, usize::MAX),
+    ) else {
         panic!("the batch passed the limit");
     };
     assert!(BudgetFailure::from_anyhow(&e).is_some(), "{e:#}");

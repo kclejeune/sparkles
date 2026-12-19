@@ -62,7 +62,7 @@ use crate::builtins::BuiltinKind;
 use crate::engine::{self, CHead, CRule, Eval, Limits, Mode, Slot};
 use crate::facts::Memo;
 use crate::graph::Triple;
-use crate::incremental::{Closure, Plans, bind_head};
+use crate::incremental::{Bound, Closure, Plans, bind_head};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::Id;
@@ -723,9 +723,21 @@ impl<'a> Cx<'a> {
     /// The facts of the closure that are heads of rule instances with `t` matched by a
     /// body atom; `t` need not be in the closure.
     /// The list is charged to `held` before it grows, and stays charged there.
-    fn users(&self, t: &Triple, memo: &mut Memo, held: &mut Held) -> anyhow::Result<Vec<Triple>> {
+    fn users(
+        &self,
+        t: &Triple,
+        memo: &mut Memo,
+        held: &mut Held,
+        bound: Option<&Bound>,
+    ) -> anyhow::Result<Vec<Triple>> {
         let g = &self.c.graph;
         let mut out = Vec::new();
+        let visit = |n| -> anyhow::Result<()> {
+            if let Some(b) = bound {
+                b.add(n)?;
+            }
+            Ok(())
+        };
         for (ri, r) in self.rules.iter().enumerate() {
             for (d, a) in r.atoms.iter().enumerate() {
                 let Some(steps) = &self.plans.forward[ri][d] else {
@@ -745,7 +757,9 @@ impl<'a> Cx<'a> {
                     self.abort,
                     self.cancel,
                     usize::MAX,
-                    Mode::Existing { visit: None },
+                    Mode::Existing {
+                        visit: bound.map(|_| &visit as &engine::Visit),
+                    },
                     self.budget,
                 );
                 ev.lend_memo(m);
@@ -755,10 +769,12 @@ impl<'a> Cx<'a> {
                 if let Some(e) = ev.err.take() {
                     return Err(e);
                 }
+                visit(ev.visits)?;
                 let (heads, _held) = ev.take_out();
                 if out.capacity() - out.len() < heads.len() {
                     let more = heads.len().max(out.capacity());
                     held.try_grow(more * size_of::<Triple>())?;
+                    visit(0)?;
                     out.reserve_exact(more);
                 }
                 out.extend(heads);
@@ -1329,6 +1345,7 @@ impl Witnesses {
         limits: &Limits,
         removed: &[Triple],
         moved: &[Triple],
+        bound: &Bound,
     ) -> anyhow::Result<Prepared> {
         let mut p = Prepared::default();
         let mut start: Vec<Triple> = Vec::new();
@@ -1338,6 +1355,7 @@ impl Witnesses {
         let one = REACHED_BYTES + VISITED_BYTES + size_of::<FactKey>() + 8 + 4;
         for t in removed {
             reached.try_grow(one)?;
+            bound.add(0)?;
             if let Some(i) = self.node(t)
                 && let Some(k) = self.nodes[i as usize].key.take()
             {
@@ -1352,6 +1370,7 @@ impl Witnesses {
                 let now = fact_key(c, t);
                 if now != k {
                     reached.try_grow(one)?;
+                    bound.add(0)?;
                     p.dead.insert(k);
                     self.nodes[i as usize].key = Some(now);
                     p.rekeyed.push(i);
@@ -1362,10 +1381,11 @@ impl Witnesses {
         if p.dead.is_empty() && start.is_empty() {
             return Ok(p);
         }
-        let lost = self.lost(&p.dead, &mut reached)?;
+        let lost = self.lost(&p.dead, &mut reached, bound)?;
         let plans = Plans::new(&mut c.graph, rules)?;
         // the plans are charged while the pass reads them, as the update charges its own
         let _plans_held = Held::try_new(&limits.budget, plans.bytes)?;
+        bound.add(0)?;
         let abort = AtomicBool::new(false);
         let cx = Cx::new(c, rules, &plans, &abort, limits)?;
         let mut seen: FxHashSet<u32> = FxHashSet::default();
@@ -1387,27 +1407,31 @@ impl Witnesses {
         }
         let mut memo = Memo::default();
         reached.try_grow(lost.len() * VISITED_BYTES)?;
+        bound.add(0)?;
         let mut visited: FxHashSet<Triple> = queue.iter().copied().collect();
         while let Some(x) = queue.pop_front() {
             if cancelled(&cx) {
                 anyhow::bail!("reasoning cancelled");
             }
             let mut held = Held::new(cx.budget);
-            for h in cx.users(&x, &mut memo, &mut held)? {
+            for h in cx.users(&x, &mut memo, &mut held, Some(bound))? {
                 if !visited.insert(h) {
                     continue;
                 }
                 reached.try_grow(VISITED_BYTES)?;
+                bound.add(0)?;
                 let Some(j) = self.node(&h) else {
                     continue;
                 };
                 if (self.nodes[j as usize].trunc || lost.contains(&j)) && seen.insert(j) {
                     reached.try_grow(REACHED_BYTES)?;
+                    bound.add(0)?;
                     p.region.push(j);
                     queue.push_back(h);
                 }
             }
         }
+        bound.add(0)?;
         p.held = Some(reached);
         Ok(p)
     }
@@ -1417,7 +1441,8 @@ impl Witnesses {
         &self,
         dead: &FxHashSet<FactKey>,
         held: &mut Held,
-    ) -> Result<FxHashSet<u32>, BudgetFailure> {
+        bound: &Bound,
+    ) -> anyhow::Result<FxHashSet<u32>> {
         let mut out = FxHashSet::default();
         for k in dead {
             for &i in self.rev.get(k).into_iter().flatten() {
@@ -1429,6 +1454,7 @@ impl Witnesses {
                     && out.insert(i)
                 {
                     held.try_grow(REACHED_BYTES)?;
+                    bound.add(0)?;
                 }
             }
         }
@@ -1695,7 +1721,7 @@ impl Witnesses {
         }
         let t = self.nodes[i as usize].t;
         let mut found = Held::new(cx.budget);
-        let heads = cx.users(&t, memo, &mut found)?;
+        let heads = cx.users(&t, memo, &mut found, None)?;
         // the cached list is charged to the pass before it is built
         pass.scratch
             .get_or_insert_with(|| Held::new(cx.budget))
