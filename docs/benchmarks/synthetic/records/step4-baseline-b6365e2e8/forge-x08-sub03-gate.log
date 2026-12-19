@@ -1,0 +1,47 @@
+Running as unit: step4-x08-latency-forge.scope; invocation ID: 6e9a1431a51c4d2dae0fab6930934ab2
+prepared /home/kclejeune/lanes/step4-screen/x08-sub03-forge
+base: /home/kclejeune/lanes/step4-screen/55cfccef0/sparkles e6be3d0487d44b08bb1ae528e3deeaf829b9ec30b578b78b9bb45bd01a9c95e4 execution streaming
+tip: /home/kclejeune/lanes/step4-screen/b6365e2e8/sparkles f97ad86e7d39f552e001aade0fd117e7a8ed0988114b1bdc90ac830c40cec2ae execution streaming
+base compilers: GCC: (GNU) 16.2.0; Linker: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145); clang version 21.1.8; rustc version 1.99.1 (58cf8f9c3 2026-10-13)
+tip compilers: GCC: (GNU) 16.2.0; Linker: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145); clang version 21.1.8; rustc version 1.99.1 (58cf8f9c3 2026-10-13)
+base build config: {"Cargo.toml":{"release":{"codegen-units":4,"debug":1,"lto":"thin","package":{"sparkles-core":{"codegen-units":1},"sparkles-owl":{"codegen-units":1}}}},"cargo":"--locked --release -p sparkles-server --bin sparkles","env":{},"mbx_policy":"d8bf0b48d620f6bf62929d3db32bd253653505cdb33a5bd1efed1e79aaca05b4","profile":"release"}
+tip build config: {"Cargo.toml":{"release":{"codegen-units":4,"debug":1,"lto":"thin","package":{"sparkles-core":{"codegen-units":1},"sparkles-owl":{"codegen-units":1}}}},"cargo":"--locked --release -p sparkles-server --bin sparkles","env":{},"mbx_policy":"d8bf0b48d620f6bf62929d3db32bd253653505cdb33a5bd1efed1e79aaca05b4","profile":"release"}
+host: forge, 20 rounds, 300 timed requests, queries /home/kclejeune/lanes/step4-screen/x08-sub03-forge/queries/subquery-agg.rq /home/kclejeune/lanes/step4-screen/x08-sub03-forge/queries/minus.rq /home/kclejeune/lanes/step4-screen/x08-sub03-forge/queries/optional-count.rq /home/kclejeune/lanes/step4-screen/x08-sub03-forge/queries/star-lookup.rq /home/kclejeune/lanes/step4-screen/x08-sub03-forge/queries/class-predicate-list.rq /home/kclejeune/lanes/step4-screen/x08-sub03-forge/queries/class-predicates.rq /home/kclejeune/lanes/step4-screen/x08-sub03-forge/queries/count-all.rq /home/kclejeune/lanes/step4-screen/x08-sub03-forge/queries/distinct-obj.rq /home/kclejeune/lanes/step4-screen/x08-sub03-forge/queries/predicate-counts.rq
+store: shared (SHARE_STORE=1 in tip-second, tip-first and same)
+tip-second:  13:14:32  up 26 days 23:01,  0 users,  load average: 0.19, 0.09, 0.71
+tip-first:  14:07:59  up 26 days 23:55,  0 users,  load average: 3.61, 3.64, 3.49
+same:  15:01:07  up 27 days  0:48,  0 users,  load average: 3.41, 3.50, 3.57
+the answers agree
+| query | base ms | tip/base | 95% interval | added µs | tip-second ratio | tip-first ratio | same-build ratio | gate |
+|---|--:|--:|---|--:|--:|--:|--:|---|
+| class-predicate-list | 0.0040 | 0.9810 | 0.9608-0.9920 | -0.08 | 0.9750 | 1.0131 | 0.9674 | pass |
+| class-predicates | 0.0059 | 0.9939 | 0.9802-1.0015 | -0.04 | 0.9797 | 0.9918 | 0.9994 | pass |
+| count-all | 0.0057 | 1.0097 | 0.9967-1.0195 | 0.06 | 1.0058 | 0.9866 | 1.0161 | pass |
+| distinct-obj | 0.0048 | 0.9650 | 0.9537-0.9762 | -0.17 | 0.9858 | 1.0586 | 1.0354 | pass |
+| minus | 0.2362 | 1.0008 | 0.9994-1.0025 | 0.20 | 1.0008 | 0.9991 | 1.0006 | pass |
+| optional-count | 0.1311 | 1.0010 | 0.9990-1.0026 | 0.13 | 1.0021 | 1.0001 | 1.0022 | pass |
+| predicate-counts | 0.0057 | 0.9998 | 0.9855-1.0107 | -0.00 | 1.0049 | 1.0053 | 1.0166 | pass |
+| star-lookup | 0.0697 | 0.9874 | 0.9797-0.9935 | -0.88 | 0.9852 | 1.0105 | 0.9975 | pass |
+| subquery-agg | 0.1606 | 1.0072 | 1.0025-1.0139 | 1.16 | 1.0108 | 0.9964 | 0.9998 | pass |
+
+the latency gate passes
+The effect of the query memory pool from two A/B runs in opposite orders, which cancels
+the bias of the second position, and the X08 latency gate applied to it.
+
+usage: combine.py [--labels OFF,ON] pool-on-second.tsv pool-on-first.tsv [same.tsv]
+
+With --labels base,tip, as scripts/x08-gates/latency.sh passes in its base-and-tip form,
+the first run has the base as A and the tip as B, the second the tip as A and the base as
+B, and the estimate is the tip's time over the base's.
+
+pool-on-second.tsv has the pool off as A and on as B, so its ratio B/A is the effect times
+the bias. pool-on-first.tsv has the pool on as A and off as B, so its ratio is the bias
+over the effect. The estimate is sqrt(m1/m2), where m1 and m2 are the medians of each
+run's per-round ratios of median execution times, with a 95% percentile bootstrap over the
+rounds of both runs. A query passes when the upper end of the interval is at most 1.02 or
+when its median added time is at most 0.5 microseconds. With a run of one setting against
+itself, its position bias is printed too.
+
+The gate fails when the runs do not cover the same queries, when a query has fewer than
+MIN_ROUNDS rounds in a run, or when any timed request failed.
+

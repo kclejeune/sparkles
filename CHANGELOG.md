@@ -17,11 +17,14 @@ terms and work limits.
 
 #### Test the limits
 
-Step 4 engineering batches, CI fixes and quiet Intel baseline screens landed
-across `55cfccef0..31865a232`. Quiet Intel baselines and spilled `ORDER BY`
-qualification are archived, leaving the matched two-revision sub-0.3 ms query
-gate and isolated unbounded `order-by-full` confirmation for item 1193 open
-under `Test the limits`, with flagged Step 4 small costs tracked in item 1754.
+Step 4 engineering batches, CI fixes, quiet Intel baselines, the matched
+two-revision four-arm query gate and position-corrected sub-0.3 ms latency gate
+on `forge`, and the three-pair isolating bisect plus isolated elapsed-time A/B
+on `atlas` landed across `55cfccef0..25ab01a58`, closing Pre-Wave D
+`Test the limits` and item 1193 (X19 criterion 4 for the external sort). The
+narrowed Batch 20B (`Vocab::decode_block_with` in `d9aa59fdc` as leading
+candidate) `atlas` small costs and the `forge` `subquery-agg` small cost remain
+tracked separately by host in item 1754.
 
 - Storage and write paths bound small edits and vocabulary merges (`b802e9941`),
   complete the external sort memory audit (`3d6b3da29`), share sealed compaction
@@ -68,13 +71,36 @@ under `Test the limits`, with flagged Step 4 small costs tracked in item 1754.
     rounds. All 248 eager and streaming answer checks agree, with
     streaming/eager wall-time geometric means of `1.042` at 1.05M/1t, `1.049`
     at 1.05M/12t, `1.027` at 10.5M/1t and `1.033` at 10.5M/12t.
+  - On quiet `forge`, a matched two-revision four-arm query gate compared
+    `55cfccef0` (`base-eager` and `base-streaming`) against `b6365e2e8`
+    (`tip-default` and `tip-streaming`) across all 31 synthetic queries at
+    1.05M triples on 12 and 1 threads in two rounds. All 124 answer checks
+    passed with 0 failed checks, 0 missing checks and 0 changed fingerprints.
+    Matched `base-streaming` vs `tip-streaming` had zero `>= 0.3 ms` execution
+    regressions (execution geometric means `0.974` at 1 thread and `0.993` at
+    12 threads; wall geometric means `1.006` and `0.999`), with 18 flags across
+    124 metrics: 13 sub-0.3 ms execution flags (3 at 1 thread and 10 at 12
+    threads) and 5 wall-time flags (2 at 1 thread on `exists-join` and
+    `expr-agg-arg` with flat execution times, plus 3 at 12 threads on sub-0.3
+    ms queries `count-all`, `subquery-agg` and `class-predicates`). Two paired
+    position-corrected `scripts/x08-gates/latency.sh` (`RAYON_THREADS=1`) runs
+    on quiet `forge` (`55cfccef0` vs `b6365e2e8`, streaming shared store, 20
+    rounds × 300 timed requests, opposite-order A/B plus same-build control)
+    then passed all ten sub-0.3 ms queries at 1 thread with matching answers
+    (`the latency gate passes` in both logs, including `not-exists` at
+    `0.2549 ms`, `0.9976`, 95% CI `0.9965–0.9986`, `-0.61 µs`): nine queries
+    were faster or within the 0.5 µs Intel noise floor, and `subquery-agg`
+    passed the 2% gate at `0.1606 ms` (`1.0072`, 95% CI `1.0025–1.0139`,
+    `+1.16 µs`). Both the 1-thread `subquery-agg` cost and the 10 pending
+    12-thread sub-0.3 ms cells are recorded on `forge` lines in item 1754.
   - On quiet `atlas`, two A,B,B,A rounds (4 runs per revision, 8 runs total) of
     500 single-triple churn commits compared `55cfccef0` against `0048fc62e`
     with zero errors across all eight runs, one cold reopen check per revision
-    in rounds 1 and 2 returning exactly `1,053,001` quads, and overlapping
-    throughput and p50 latency ranges (`1,421.9` to `1,480.7` vs `1,382.5` to
-    `1,478.4` commits/s, median `1,460.5` vs `1,443.1`; p50 `0.644` to `0.652`
-    vs `0.645` to `0.653` ms, median `0.648` vs `0.651` ms).
+    after runs 1 and 2 of the first A,B,B,A round returning exactly
+    `1,053,001` quads, and overlapping throughput and p50 latency ranges
+    (`1,421.9` to `1,480.7` vs `1,382.5` to `1,478.4` commits/s, median
+    `1,460.5` vs `1,443.1`; p50 `0.644` to `0.652` vs `0.645` to `0.653` ms,
+    median `0.648` vs `0.651` ms).
   - On quiet `atlas`, six A,B,B,A rounds on one pinned thread compared the full
     range `55cfccef0..b6365e2e8`. Under a 2 MiB spill cap, `order-by-few-keys`
     drops 9.5% in instructions (`0.9054`) and 12.4% in CPU time (`0.876`),
@@ -83,12 +109,32 @@ under `Test the limits`, with flagged Step 4 small costs tracked in item 1754.
     instructions, `1.016` CPU time), qualifying the spilled `ORDER BY` workload
     including few distinct dictionary keys. On the paired unbounded screen over
     the same full range, `knows-reach` drops 30.1% in instructions and 21.8%
-    auto or 21.4% streaming in CPU time (`0.782` and `0.786`), while
-    `order-by-full` (`1.0222` and `1.0221` instructions, `1.060` CPU time),
-    `optional-chain` (`1.0095` and `1.0094`, `1.068` and `1.064` CPU time),
-    `star-join` (`1.0127` and `1.0133`) and streaming `distinct-join`
-    (`1.0023`, `1.014` CPU time) flag, keeping unbounded criterion 4
-    confirmation open under item 1193 and tracking those costs in item 1754.
+    auto or 21.4% streaming in CPU time (`0.782` and `0.786`), seven query-mode
+    pairs across four queries flag higher (`order-by-full` `1.0222` and
+    `1.0221`, `optional-chain` `1.0095` and `1.0094`, `star-join` `1.0127` and
+    `1.0133`, streaming `distinct-join` `1.0023`), and streaming `distinct-obj`
+    (`0.9934`, 95% interval `0.9801–1.0028` spanning `1.0`) flags for its wide
+    interval. A subsequent three-pair quiet `atlas` bisect (four A,B,B,A
+    rounds, 20 counted requests) flagged 7 of 8 pairs on `55cfccef0` vs
+    `b802e9941` (Batch 20B, with `Vocab::decode_block_with` in `d9aa59fdc` as
+    the leading candidate for item 1754), and measured zero flags within the
+    instruction noise floor (`0 of 8 flagged`, `verdict: clean`) on both
+    `b802e9941` vs `3d6b3da29` (Batch 20A / item 1193, `order-by-full`
+    `0.9997` / `0.9996`, `distinct-join` `1.0000` / `0.9991`) and `3d6b3da29`
+    vs `b6365e2e8` (`order-by-full` `1.0000` / `1.0000`, `distinct-join`
+    `1.0000` / `1.0001`). An isolated interleaved elapsed-time A/B on quiet
+    `atlas` (`b802e9941` vs `3d6b3da29`, four A,B,B,A rounds, 20 timed
+    requests, user busy loops, valid with 2.8% spread and 0.00% steal,
+    identical sorted TSV answers) confirmed `distinct-join` (`1.279` to
+    `1.276 ms` `execMs`, `0.998`, per-round B/A `1.000`, `0.998`, `0.995`,
+    `0.998`; `2.904` to `2.901 ms` wall, `0.999`) and `order-by-full`
+    (`15.928` to `15.710 ms` `execMs`, `0.986`, per-round B/A `0.954`,
+    `1.012`, `0.983`, `0.996`; `49.240` to `49.225 ms` wall, `1.000`), with
+    `0.992` `execMs` and `0.999` wall geometric means, closing item 1193 and
+    X19 criterion 4. The first item 1754 recovery experiment (`a7de39ac7`,
+    reverted in `25ab01a58`) is archived alongside the bisect records and
+    recorded in
+    [Performance experiments not adopted](docs/PERFORMANCE-EXPERIMENTS.md#storage-and-indexes).
 
 #### Shared resource admission, storage and compaction
 

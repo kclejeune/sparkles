@@ -1,0 +1,8 @@
+base: /home/kclejeune/lanes/step4-screen/55cfccef0/sparkles e6be3d0487d44b08bb1ae528e3deeaf829b9ec30b578b78b9bb45bd01a9c95e4 execution streaming
+tip: /home/kclejeune/lanes/step4-screen/b6365e2e8/sparkles f97ad86e7d39f552e001aade0fd117e7a8ed0988114b1bdc90ac830c40cec2ae execution streaming
+base compilers: GCC: (GNU) 16.2.0; Linker: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145); clang version 21.1.8; rustc version 1.99.1 (58cf8f9c3 2026-10-13)
+tip compilers: GCC: (GNU) 16.2.0; Linker: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145); clang version 21.1.8; rustc version 1.99.1 (58cf8f9c3 2026-10-13)
+base build config: {"Cargo.toml":{"release":{"codegen-units":4,"debug":1,"lto":"thin","package":{"sparkles-core":{"codegen-units":1},"sparkles-owl":{"codegen-units":1}}}},"cargo":"--locked --release -p sparkles-server --bin sparkles","env":{},"mbx_policy":"d8bf0b48d620f6bf62929d3db32bd253653505cdb33a5bd1efed1e79aaca05b4","profile":"release"}
+tip build config: {"Cargo.toml":{"release":{"codegen-units":4,"debug":1,"lto":"thin","package":{"sparkles-core":{"codegen-units":1},"sparkles-owl":{"codegen-units":1}}}},"cargo":"--locked --release -p sparkles-server --bin sparkles","env":{},"mbx_policy":"d8bf0b48d620f6bf62929d3db32bd253653505cdb33a5bd1efed1e79aaca05b4","profile":"release"}
+host: forge, 20 rounds, 300 timed requests, queries /home/kclejeune/lanes/step4-screen/x08-not-exists-forge/queries/not-exists.rq
+store: shared (SHARE_STORE=1 in tip-second, tip-first and same)

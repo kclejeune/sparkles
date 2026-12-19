@@ -283,23 +283,63 @@ instructions to 0.9054 and 12.4% in CPU time to 0.876, and
 `order-by-many-keys` dropped 26.3% in instructions to 0.7372 and 28.5% in CPU
 time to 0.715. Those runs qualify the spilled `ORDER BY` workload, including
 few distinct dictionary keys, on quiet `atlas`. On the paired unbounded screen
-over the same full range, `expr-order-key`, `group-avg`, `range-topk`,
+over the full range, `expr-order-key`, `group-avg`, `range-topk`,
 `two-hop-count`, auto `distinct-join` and auto `distinct-obj` stayed within the
 instruction noise floor, and `knows-reach` dropped 30.1% in instructions with
-0.782 auto and 0.786 streaming CPU time. However, `order-by-full` rose 2.22% in
-auto and 2.21% in streaming instructions with 1.060 CPU time, streaming
-`distinct-join` rose 0.23% in instructions with 1.014 CPU time, `star-join`
-rose 1.27% in auto and 1.33% in streaming instructions, and `optional-chain`
-rose 0.95% in auto and 0.94% in streaming instructions. Because the unbounded
-screen spans the full Step 4 range without commit-level isolation or
-elapsed-time confidence intervals, unbounded criterion 4 confirmation remains
-open under item 1193, and the flagged small costs are tracked in
-[item 1754](../../ROADMAP-DETAILS.md#query-costs-in-item-1754). Raw tables and
-provenance live in
+0.782 auto and 0.786 streaming CPU time. Seven query-mode pairs across four
+queries flagged higher across the full range (`order-by-full` at 1.0222 auto
+and 1.0221 streaming instructions, `star-join` at 1.0127 and 1.0133,
+`optional-chain` at 1.0095 and 1.0094, and streaming `distinct-join` at
+1.0023), while streaming `distinct-obj` had ratio 0.9934 with a 95% interval of
+0.9801–1.0028 spanning 1.0.
+
+A three-pair isolating bisect on quiet `atlas` (four A,B,B,A rounds, 5 warm-up
+and 20 counted requests per query and process over `distinct-join`,
+`optional-chain`, `order-by-full` and `star-join` in `auto` and `streaming`
+modes) separated item 1193 from the rest of the Step 4 range. Pair 1
+(`55cfccef0` vs `b802e9941`, Batch 20B) flagged 7 of 8 query-mode pairs
+(`order-by-full` 1.0223 auto and 1.0224 streaming, `star-join` 1.0126 and
+1.0133, `optional-chain` 1.0093 and 1.0094, and streaming `distinct-join`
+1.0029), isolating all unbounded increases to Batch 20B (with
+`Vocab::decode_block_with` in `d9aa59fdc` as the leading candidate), which
+remains tracked in
+[item 1754](../../ROADMAP-DETAILS.md#query-costs-in-item-1754). Pair 2
+(`b802e9941` vs `3d6b3da29`, Batch 20A / item 1193) returned 0 of 8 flagged
+(`verdict: clean`, zero flags within the instruction noise floor), with
+`order-by-full` at 0.9997 auto (95% interval 0.9995–0.9999) and 0.9996
+streaming (0.9996–0.9997) and `distinct-join` at 1.0000 auto (0.9999–1.0002)
+and 0.9991 streaming (0.9991–1.0000). Pair 3 (`3d6b3da29` vs `b6365e2e8`,
+post-Batch 20A including merge-frame `Arc` key reuse and stepped decode credit)
+also returned 0 of 8 flagged (`verdict: clean`, zero flags within the
+instruction noise floor), with `order-by-full` at 1.0000 in both modes and
+`distinct-join` at 1.0000 auto and 1.0001 streaming.
+
+An isolated interleaved elapsed-time A/B on quiet `atlas` directly comparing
+`b802e9941` against `3d6b3da29` (four A,B,B,A rounds, 20 timed requests per
+query and server process, user busy loops, 2.8% same-binary spread, 0.00% CPU
+steal, identical sorted TSV answers) confirmed criterion 4 in wall and server
+execution time: `distinct-join` moved from 1.279 to 1.276 ms `execMs` (0.998,
+-0.2%, per-round B/A 1.000, 0.998, 0.995, 0.998) and 2.904 to 2.901 ms wall
+(0.999, per-round B/A 0.995, 0.998, 1.001, 1.001), `order-by-full` moved from
+15.928 to 15.710 ms `execMs` (0.986, -1.4%, per-round B/A 0.954, 1.012, 0.983,
+0.996) and 49.240 to 49.225 ms wall (1.000, per-round B/A 0.981, 0.998, 1.004,
+1.001), and geometric means were 0.992 (-0.8%) `execMs` and 0.999 (-0.1%) wall. The matched two-revision
+four-arm query gate on quiet `forge` (`55cfccef0` vs `b6365e2e8`) likewise
+showed zero `>= 0.3 ms` execution regressions on matched `base-streaming` vs
+`tip-streaming` (`order-by-full` 16.198 to 16.180 ms at 1 thread and 7.239 to
+6.968 ms at 12 threads; `distinct-join` 1.273 to 1.276 ms at 1 thread and
+1.350 to 1.349 ms at 12 threads). Item 1193 and acceptance criterion 4 for the
+external sort are therefore complete. Raw tables and provenance live in
 [step4-baseline-b6365e2e8](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/README.md),
-[atlas-1193-unbounded-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md)
+[atlas-1193-unbounded-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md),
+[atlas-1193-spilled-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md),
+[atlas-bisect-1-batch20b-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-1-batch20b-summary.md),
+[atlas-bisect-2-batch20a-1193-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-2-batch20a-1193-summary.md),
+[atlas-bisect-3-post-20a-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-bisect-3-post-20a-summary.md),
+[atlas-1193-elapsed-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-elapsed-summary.md),
+[atlas-1193-elapsed-samples.tsv](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-elapsed-samples.tsv)
 and
-[atlas-1193-spilled-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md).
+[forge-ab-55cfccef0-b6365e2e8-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md).
 Item 1187 covers the in-memory sort and shared expression decoding.
 
 Roadmap item 1183 shipped with the move of DISTINCT. A timing run on `forge` compared

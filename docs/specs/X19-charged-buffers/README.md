@@ -11,11 +11,15 @@ fixture for each cursor operator. The operators whose readings are above the exa
 allowance are listed in the [findings](SPEC.md#findings), each with its roadmap item.
 DISTINCT and the external sort’s vocabulary hints use `Charged` buffers.
 The [sort audit](../../benchmarks/memory/RESULTS.md#external-sort-memory)
-also covers run writing, merge heads and deep offsets, and quiet `atlas` runs
-qualify the spilled `ORDER BY` workload including few distinct dictionary keys.
-[Item 1193](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456)
-keeps [criterion 4](SPEC.md#acceptance-criteria) open for isolated unbounded
-instruction counts and Intel elapsed-time confirmation, as recorded in the
+also covers run writing, merge heads and deep offsets. Item 1193 and
+[criterion 4](SPEC.md#acceptance-criteria) for the external sort are complete:
+quiet `atlas` runs qualify the 2 MiB spilled `ORDER BY` workload, including few
+distinct dictionary keys, isolated unbounded instruction counts for
+`b802e9941..3d6b3da29` and `3d6b3da29..b6365e2e8` report zero flags within the
+instruction noise floor (`verdict: clean`), and the isolated `atlas`
+elapsed-time A/B for `b802e9941` vs `3d6b3da29` confirms `distinct-join`
+(`0.998`, per-round B/A `1.000`, `0.998`, `0.995`, `0.998`) and `order-by-full`
+(`0.986`, per-round B/A `0.954`, `1.012`, `0.983`, `0.996`), as recorded in the
 [outcome](SPEC.md#outcome).
 [Item 1237](../../ROADMAP-DETAILS.md#performance-follow-ups) holds the small
 costs that the move of DISTINCT left on two streamed queries.

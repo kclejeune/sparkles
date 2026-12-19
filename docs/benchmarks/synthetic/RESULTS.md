@@ -313,7 +313,7 @@ On `forge`, a 13th Gen Intel Core i5-13500 running kernel `7.3.3`, commit
 triples on 1 and 12 Rayon threads across two A,B,B,A rounds with 3 warm-up and
 10 timed requests per query and server. All 248 eager and streaming answer
 checks matched. This single-binary matrix compares execution modes on
-`b6365e2e8` and does not replace a matched two-revision sub-0.3 ms gate.
+`b6365e2e8`, alongside the matched two-revision gate below.
 
 | Cell | Queries | Streaming / eager geometric mean | Raw record |
 |---|---:|---:|---|
@@ -332,6 +332,105 @@ and check fingerprints live in
 [forge-executors-summary.md](records/step4-baseline-b6365e2e8/forge-executors-summary.md)
 and
 [forge-executors-record.json](records/step4-baseline-b6365e2e8/forge-executors-record.json).
+
+### Quiet forge matched two-revision query gate
+
+On `forge`, under the same host configuration and 0.00% CPU steal, a matched
+two-revision four-arm query gate compared `55cfccef0` (`base-eager` and
+`base-streaming`) against `b6365e2e8` (`tip-default` and `tip-streaming`)
+across all 31 synthetic queries at 1.05M triples on 1 and 12 Rayon threads.
+Each cell ran two rounds (`A,B,C,D,D,C,B,A` then `B,A,D,C,C,D,A,B`) with 3
+warm-up and 10 timed requests per query and server. All 124 answer checks
+passed with 0 failed checks, 0 missing checks and 0 changed fingerprints.
+
+| Cell | Queries | `tip-streaming` / `base-streaming` exec geomean | `tip-streaming` / `base-streaming` wall geomean | `>= 0.3 ms` exec regressions | Sub-0.02 ms metadata exec delta | Raw record |
+|---|---:|---:|---:|---:|---|---|
+| 1.05M triples, 1 thread | 31 | 0.974 | 1.006 | 0 | -1.9 to +0.1 µs | [forge-ab-55cfccef0-b6365e2e8-summary.md](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md) |
+| 1.05M triples, 12 threads | 31 | 0.993 | 0.999 | 0 | -2.2 to +0.5 µs | [forge-ab-55cfccef0-b6365e2e8-summary.md](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md) |
+
+On matched `base-streaming` vs `tip-streaming`
+(`bench-gate.py compare --best-of base-streaming --arms tip-streaming`, 124
+metrics compared, 18 flagged, 0 failed checks, 0 missing checks, 0 changed
+fingerprints), zero queries at or above 0.3 ms execution time regressed past
+the 5% gate threshold, and every sub-0.02 ms metadata query
+(`class-predicate-list`, `class-predicates`, `count-all`, `distinct-obj`,
+`path-plus`, `predicate-counts`, `predicate-subjects` and `types-grouped`)
+stayed within the 0.5 µs Intel noise floor across both thread counts.
+`knows-reach` dropped from 12.412 to 10.063 ms execution at 1 thread (0.811)
+and 12.633 to 10.290 ms at 12 threads (0.815), while `order-by-full` moved from
+16.198 to 16.180 ms at 1 thread and 7.239 to 6.968 ms at 12 threads. By
+comparison, scoring both tip arms against the faster of `base-eager` and
+`base-streaming` (`--best-of base-eager,base-streaming`, 248 metrics compared,
+112 flagged, 0 failed checks, 0 missing checks, 0 changed fingerprints) yields
+wall geometric means of 1.038 at 1 thread and 1.080 at 12 threads for
+`tip-default` and 1.059 and 1.118 for `tip-streaming`, where cross-mode flags
+reflect the existing eager-against-streaming difference on sub-millisecond wall
+times and `group-avg` (3.351 vs 4.769 ms at 1 thread and 3.308 vs 4.243 ms at
+12 threads) rather than a revision slowdown.
+
+The 18 matched `base-streaming` vs `tip-streaming` flags break down into 13
+sub-0.3 ms execution flags (`slower, short` under `bench-gate.py`'s 0%
+short-query threshold) and 5 wall-time flags (`>= 0.3 ms`). The 13 sub-0.3 ms
+execution flags are 3 cells at 1 thread (`count-all`, `not-exists` and
+`subquery-agg`) and 10 cells at 12 threads (`class-predicate-list`,
+`class-predicates`, `count-all`, `distinct-obj`, `minus`, `not-exists`,
+`optional-count`, `predicate-counts`, `star-lookup` and `subquery-agg`). The 5
+wall-time flags are 2 cells at 1 thread (`exists-join` at 2.457 to 2.808 ms,
+ratio 1.143 with flat `execMs` 0.766 to 0.772 ms where `base-streaming` wall
+is the low outlier beside `base-eager` 2.795 ms and `tip-default` 2.806 ms;
+and `expr-agg-arg` at 3.268 to 3.812 ms, ratio 1.166 with flat `execMs` 1.926
+to 1.934 ms where `tip-streaming` wall is the client-side outlier beside
+`base-eager` 3.397 ms and `tip-default` 3.226 ms) and 3 cells at 12 threads on
+sub-0.3 ms execution queries (`count-all` 1.127, `subquery-agg` 1.080 and
+`class-predicates` 1.067). All 10 sub-0.3 ms queries at 1 thread are qualified
+by the `RAYON_THREADS=1` position-corrected latency gate below; the 10
+12-thread sub-0.3 ms execution cells (including `subquery-agg` at 1.090 /
++13.6 µs and `not-exists` at 1.012 / +3.2 µs) and those 3 12-thread wall flags
+were not run under `RAYON_THREADS=1` `latency.sh` and are recorded in
+[item 1754](../../ROADMAP-DETAILS.md#query-costs-in-item-1754) as pending
+12-thread confirmation. The full four-arm wall and execution tables, manifest
+and all 124 check fingerprints live in
+[forge-ab-55cfccef0-b6365e2e8-summary.md](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md)
+and
+[forge-ab-55cfccef0-b6365e2e8-record.json](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-record.json).
+
+#### Quiet forge position-corrected sub-0.3 ms latency gate
+
+On `forge`, `scripts/x08-gates/latency.sh` (`RAYON_THREADS=1`) compared
+`55cfccef0` against `b6365e2e8` in streaming mode on a shared store
+(`SHARE_STORE=1`) across opposite-order `tip-second` and `tip-first` runs plus
+a `same`-build control, with 20 rounds and 300 timed requests per query. Nine
+queries ran in the first invocation (`forge-x08-sub03-gate.log`) and
+`not-exists` ran in a matching follow-up invocation
+(`forge-x08-not-exists-gate.log`), qualifying all ten sub-0.3 ms queries at
+`RAYON_THREADS=1`. All answers agreed and all ten queries passed (`the latency
+gate passes` in both logs).
+
+| Query | Base (ms) | Tip / base | 95% interval | Added (µs) | Same-build ratio | Gate |
+|---|---:|---:|---|---:|---:|---|
+| `class-predicate-list` | 0.0040 | 0.9810 | 0.9608–0.9920 | -0.08 | 0.9674 | pass |
+| `class-predicates` | 0.0059 | 0.9939 | 0.9802–1.0015 | -0.04 | 0.9994 | pass |
+| `count-all` | 0.0057 | 1.0097 | 0.9967–1.0195 | +0.06 | 1.0161 | pass |
+| `distinct-obj` | 0.0048 | 0.9650 | 0.9537–0.9762 | -0.17 | 1.0354 | pass |
+| `minus` | 0.2362 | 1.0008 | 0.9994–1.0025 | +0.20 | 1.0006 | pass |
+| `not-exists` | 0.2549 | 0.9976 | 0.9965–0.9986 | -0.61 | 0.9990 | pass |
+| `optional-count` | 0.1311 | 1.0010 | 0.9990–1.0026 | +0.13 | 1.0022 | pass |
+| `predicate-counts` | 0.0057 | 0.9998 | 0.9855–1.0107 | -0.00 | 1.0166 | pass |
+| `star-lookup` | 0.0697 | 0.9874 | 0.9797–0.9935 | -0.88 | 0.9975 | pass |
+| `subquery-agg` | 0.1606 | 1.0072 | 1.0025–1.0139 | +1.16 | 0.9998 | pass |
+
+Nine of the ten queries are faster or within the 0.5 µs Intel noise floor at
+`RAYON_THREADS=1`. `subquery-agg` passes the 2% gate as the sole small real
+cost above 0.5 µs (+0.72%, +1.16 µs, 95% interval 1.0025–1.0139), recorded on
+its own `forge` line in
+[item 1754](../../ROADMAP-DETAILS.md#query-costs-in-item-1754) alongside the
+pending 12-thread sub-0.3 ms cells. Raw gate outputs and build provenance live
+in
+[forge-x08-sub03-gate.log](records/step4-baseline-b6365e2e8/forge-x08-sub03-gate.log),
+[forge-x08-sub03-runs-manifest.txt](records/step4-baseline-b6365e2e8/forge-x08-sub03-runs-manifest.txt),
+[forge-x08-not-exists-gate.log](records/step4-baseline-b6365e2e8/forge-x08-not-exists-gate.log)
+and
+[forge-x08-not-exists-runs-manifest.txt](records/step4-baseline-b6365e2e8/forge-x08-not-exists-runs-manifest.txt).
 
 ### Quiet atlas instruction counts and external sort timings
 
@@ -360,17 +459,58 @@ On the paired unbounded screen across `55cfccef0..b6365e2e8`, `knows-reach`
 drops 30.1% in instructions and 21.8% in auto CPU time or 21.4% in streaming
 CPU time. Unbounded `expr-order-key`, `group-avg`, `range-topk`,
 `two-hop-count`, auto `distinct-join` and auto `distinct-obj` stay within the
-instruction noise floor. Five query-mode pairs flag with higher counts or CPU
-time across the combined range: `order-by-full` rises 2.22% in auto and 2.21%
-in streaming instructions with 1.060 CPU time, `star-join` rises 1.27% in auto
-and 1.33% in streaming instructions with 1.008 and 1.021 CPU time,
-`optional-chain` rises 0.95% in auto and 0.94% in streaming instructions with
-1.068 and 1.064 CPU time, streaming `distinct-join` rises 0.23% in instructions
-with 1.014 CPU time, and streaming `distinct-obj` drops 0.66% in instructions
-with 0.995 CPU time. Because these unbounded runs cover the full Step 4 diff
-without elapsed-time confidence intervals or commit-level isolation, unbounded
-X19 criterion 4 confirmation stays open under item 1193 and the flagged small
-costs are tracked under item 1754. Raw tables live in
+instruction noise floor. Seven query-mode pairs across four queries flag higher
+across the combined range: `order-by-full` rises 2.22% in auto and 2.21% in
+streaming instructions with 1.060 CPU time, `star-join` rises 1.27% in auto and
+1.33% in streaming instructions with 1.008 and 1.021 CPU time, `optional-chain`
+rises 0.95% in auto and 0.94% in streaming instructions with 1.068 and 1.064
+CPU time, and streaming `distinct-join` rises 0.23% in instructions with 1.014
+CPU time. Streaming `distinct-obj` has ratio 0.9934 with a 95% interval of
+0.9801–1.0028 spanning 1.0, so it flags for its wide interval rather than a
+measured drop.
+
+A three-pair isolating bisect on quiet `atlas` (four A,B,B,A rounds, 5 warm-up
+and 20 counted requests per query and process over `distinct-join`,
+`optional-chain`, `order-by-full` and `star-join` in `auto` and `streaming`
+modes) separated the Step 4 range into Batch 20B, Batch 20A (item 1193) and
+post-Batch 20A.
+
+| Bisect pair | Scope | Flagged | `order-by-full` B/A (auto / streaming) | `distinct-join` B/A (auto / streaming) | Raw record |
+|---|---|---|---:|---:|---|
+| `55cfccef0` vs `b802e9941` | Batch 20B (`Vocab::decode_block_with` in `d9aa59fdc` leading candidate) | 7 of 8 (`flagged`) | 1.0223 / 1.0224 | 1.0021 / 1.0029 | [atlas-bisect-1-batch20b-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-1-batch20b-summary.md) |
+| `b802e9941` vs `3d6b3da29` | Batch 20A (item 1193) | 0 of 8 (`clean`) | 0.9997 / 0.9996 | 1.0000 / 0.9991 | [atlas-bisect-2-batch20a-1193-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-2-batch20a-1193-summary.md) |
+| `3d6b3da29` vs `b6365e2e8` | Post-Batch 20A | 0 of 8 (`clean`) | 1.0000 / 1.0000 | 1.0000 / 1.0001 | [atlas-bisect-3-post-20a-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-3-post-20a-summary.md) |
+
+The bisect isolates all four flagged unbounded queries to Batch 20B
+(`55cfccef0..b802e9941`, with `Vocab::decode_block_with` in `d9aa59fdc` as the
+leading candidate, tracked under item 1754) and reports zero flags within the
+instruction noise floor (`0 of 8 flagged`, `verdict: clean`) for both item 1193
+(`b802e9941..3d6b3da29`) and post-Batch 20A (`3d6b3da29..b6365e2e8`).
+
+An isolated interleaved elapsed-time A/B on quiet `atlas` comparing `b802e9941`
+as A against `3d6b3da29` as B (four A,B,B,A rounds, 20 timed requests per query
+and server process, user busy loops, valid with 2.8% same-binary spread and
+0.00% CPU steal, identical sorted TSV answers) confirms X19 criterion 4 in
+server execution and wall time: `distinct-join` runs in 1.279 to 1.276 ms
+`execMs` (0.998, -0.2%, per-round B/A 1.000, 0.998, 0.995, 0.998) and 2.904 to
+2.901 ms wall (0.999, per-round B/A 0.995, 0.998, 1.001, 1.001),
+`order-by-full` runs in 15.928 to 15.710 ms `execMs` (0.986, -1.4%, per-round
+B/A 0.954, 1.012, 0.983, 0.996) and 49.240 to 49.225 ms wall (1.000, per-round
+B/A 0.981, 0.998, 1.004, 1.001), and geometric means are 0.992 (-0.8%) `execMs`
+and 0.999 (-0.1%) wall. Together with the
+2 MiB spilled `ORDER BY` qualification and the clean instruction-count bisect,
+these elapsed-time runs close item 1193 and X19 criterion 4 for the external
+sort. The first recovery attempt for item 1754 (`a7de39ac7`, reverted in
+`25ab01a58` and recorded in
+[Performance experiments not adopted](../../PERFORMANCE-EXPERIMENTS.md#storage-and-indexes))
+is archived in
+[atlas-verify-1754-a7de39ac7-summary.md](records/step4-baseline-b6365e2e8/atlas-verify-1754-a7de39ac7-summary.md),
+alongside the isolated elapsed-time records
+[atlas-1193-elapsed-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-elapsed-summary.md),
+[atlas-1193-elapsed-samples.tsv](records/step4-baseline-b6365e2e8/atlas-1193-elapsed-samples.tsv)
+and
+[atlas-1193-elapsed-binaries.sha256](records/step4-baseline-b6365e2e8/atlas-1193-elapsed-binaries.sha256),
+and the full-range tables in
 [atlas-1193-unbounded-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md)
 and
 [atlas-1193-spilled-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md).
@@ -380,12 +520,13 @@ and
 On `atlas`, two A,B,B,A rounds ran 4 runs per revision (8 runs total) of 500
 single-triple churn commits comparing `55cfccef0` against `0048fc62e`, with
 zero write errors across all eight runs and one cold reopen check per revision
-in rounds 1 and 2 returning exactly `1,053,001` quads.
+after runs 1 and 2 of the first A,B,B,A round returning exactly `1,053,001`
+quads.
 
 | Revision | Runs | Throughput range (commits/s) | Median commits/s | p50 range (ms) | Median p50 (ms) | p99 range (ms) | Cold reopen quads |
 |---|---:|---|---:|---|---:|---|---:|
-| `55cfccef0` | 4 | 1,421.9–1,480.7 | 1,460.5 | 0.644–0.652 | 0.648 | 1.108–1.796 | 1,053,001 (round 1) |
-| `0048fc62e` | 4 | 1,382.5–1,478.4 | 1,443.1 | 0.645–0.653 | 0.651 | 0.974–1.824 | 1,053,001 (round 2) |
+| `55cfccef0` | 4 | 1,421.9–1,480.7 | 1,460.5 | 0.644–0.652 | 0.648 | 1.108–1.796 | 1,053,001 (run 1) |
+| `0048fc62e` | 4 | 1,382.5–1,478.4 | 1,443.1 | 0.645–0.653 | 0.651 | 0.974–1.824 | 1,053,001 (run 2) |
 
 Throughput and p50 latency ranges overlap across the two revisions, indicating
 no material serial write regression. Raw per-round lines and provenance live in
@@ -404,8 +545,12 @@ and [README.md](records/step4-baseline-b6365e2e8/README.md).
 | Separate Wally `optional-chain` profile (10.5M) | `wally` (Core i7-12800H, 26 GiB cap) | Sparkles `6b7f32ce`, 2026-10-25 | [validation.json](runs/2026-10-25-error-recovery-wally-optional-chain/validation.json), [recovery inventory](../2026-10-25-query-error-recovery-inventory.json) |
 | Eager-against-cursor matrix baseline | `forge` | Engine `04d49b57`, scripts `6cd4b67e`, 2026-11-01 | [record.json](runs/2026-11-01-executor-matrix-forge-6cd4b67e/record.json), [summary.md](runs/2026-11-01-executor-matrix-forge-6cd4b67e/summary.md), [run.sh.txt](runs/2026-11-01-executor-matrix-forge-6cd4b67e/run.sh.txt) |
 | Pre-Wave D eager-against-streaming matrix | `forge` (Intel Core i5-13500, kernel `7.3.3`) | Sparkles `b6365e2e8`, 31 queries × 1.05M and 10.5M × 1 and 12 threads, 2 A,B,B,A rounds | [README.md](records/step4-baseline-b6365e2e8/README.md), [forge-executors-summary.md](records/step4-baseline-b6365e2e8/forge-executors-summary.md), [forge-executors-record.json](records/step4-baseline-b6365e2e8/forge-executors-record.json) |
+| Pre-Wave D matched two-revision four-arm query gate | `forge` (Intel Core i5-13500, kernel `7.3.3`) | Sparkles `55cfccef0` vs `b6365e2e8`, 31 queries × 1.05M × 1 and 12 threads, 2 rounds, 124 checks | [README.md](records/step4-baseline-b6365e2e8/README.md), [forge-ab-55cfccef0-b6365e2e8-summary.md](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md), [forge-ab-55cfccef0-b6365e2e8-record.json](records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-record.json) |
+| Pre-Wave D position-corrected sub-0.3 ms latency gate | `forge` (Intel Core i5-13500, kernel `7.3.3`, `RAYON_THREADS=1`) | Sparkles `55cfccef0` vs `b6365e2e8`, streaming shared store, 10 queries (9 + `not-exists`), 20 rounds × 300 timed requests | [README.md](records/step4-baseline-b6365e2e8/README.md), [forge-x08-sub03-gate.log](records/step4-baseline-b6365e2e8/forge-x08-sub03-gate.log), [forge-x08-sub03-runs-manifest.txt](records/step4-baseline-b6365e2e8/forge-x08-sub03-runs-manifest.txt), [forge-x08-not-exists-gate.log](records/step4-baseline-b6365e2e8/forge-x08-not-exists-gate.log), [forge-x08-not-exists-runs-manifest.txt](records/step4-baseline-b6365e2e8/forge-x08-not-exists-runs-manifest.txt) |
 | Pre-Wave D unbounded and 2 MiB spilled external sort screen | `atlas` (Intel Core i5-13500, kernel `7.3.3`, CPU 2/3 pinned, 1 thread) | Sparkles `55cfccef0` vs `b6365e2e8`, 6 A,B,B,A rounds | [README.md](records/step4-baseline-b6365e2e8/README.md), [atlas-1193-unbounded-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-unbounded-summary.md), [atlas-1193-spilled-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-spilled-summary.md) |
-| Pre-Wave D write churn screen and cold reopen check | `atlas` (quiet Intel host) | Sparkles `55cfccef0` vs `0048fc62e`, 4 runs per revision across 2 A,B,B,A rounds of 500 commits, 1 cold reopen check per revision | [README.md](records/step4-baseline-b6365e2e8/README.md), [atlas-writes-results.txt](records/step4-baseline-b6365e2e8/atlas-writes-results.txt) |
+| Pre-Wave D three-pair isolating bisect and reverted `a7de39ac7` measurement | `atlas` (Intel Core i5-13500, kernel `7.3.3`, CPU 2/3 pinned, 1 thread) | Sparkles `55cfccef0` -> `b802e9941` -> `3d6b3da29` -> `b6365e2e8` (4 A,B,B,A rounds) and `55cfccef0` vs `a7de39ac7` (6 A,B,B,A rounds) | [atlas-bisect-1-batch20b-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-1-batch20b-summary.md), [atlas-bisect-2-batch20a-1193-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-2-batch20a-1193-summary.md), [atlas-bisect-3-post-20a-summary.md](records/step4-baseline-b6365e2e8/atlas-bisect-3-post-20a-summary.md), [atlas-verify-1754-a7de39ac7-summary.md](records/step4-baseline-b6365e2e8/atlas-verify-1754-a7de39ac7-summary.md) |
+| Pre-Wave D isolated external sort elapsed-time A/B | `atlas` (Intel Core i5-13500, kernel `7.3.3`, user busy loops, 0.00% steal) | Sparkles `b802e9941` vs `3d6b3da29`, 4 A,B,B,A rounds, 20 timed requests on `distinct-join` and `order-by-full` | [README.md](records/step4-baseline-b6365e2e8/README.md), [atlas-1193-elapsed-summary.md](records/step4-baseline-b6365e2e8/atlas-1193-elapsed-summary.md), [atlas-1193-elapsed-samples.tsv](records/step4-baseline-b6365e2e8/atlas-1193-elapsed-samples.tsv), [atlas-1193-elapsed-binaries.sha256](records/step4-baseline-b6365e2e8/atlas-1193-elapsed-binaries.sha256) |
+| Pre-Wave D write churn screen and cold reopen check | `atlas` (quiet Intel host) | Sparkles `55cfccef0` vs `0048fc62e`, 4 runs per revision across 2 A,B,B,A rounds of 500 commits, 1 cold reopen check per revision after runs 1 and 2 | [README.md](records/step4-baseline-b6365e2e8/README.md), [atlas-writes-results.txt](records/step4-baseline-b6365e2e8/atlas-writes-results.txt) |
 
 <!-- Immutable run records link to these historical fragments. -->
 
