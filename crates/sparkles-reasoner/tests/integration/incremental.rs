@@ -2357,13 +2357,13 @@ fn first_derivation_survives_unrelated_deletes_and_new_rows_get_records() {
     assert_eq!(proof.commit, since);
     assert_eq!(proof.rule, "first");
     assert_eq!(proof.bindings.len(), 2);
-    assert_eq!(proof.premises, [premise.clone()]);
+    assert_eq!(proof.premises, std::slice::from_ref(&premise));
     assert_eq!(
         cache
             .derivation(&t("ex:a", "ex:next", "ex:b"))
             .unwrap()
             .premises,
-        [a.clone()]
+        std::slice::from_ref(&a)
     );
     let new = t("ex:c", "ex:p", "ex:d");
     change(&s, std::slice::from_ref(&new), &[t("ex:a", "ex:q", "ex:b")]);
@@ -2374,7 +2374,10 @@ fn first_derivation_survives_unrelated_deletes_and_new_rows_get_records() {
     assert_eq!(rep.changes.as_ref().unwrap().checked, 1);
     assert_eq!(rep.method, Method::Incremental);
     since = rep.receipt.unwrap().commit.seq;
-    assert_eq!(cache.derivation(&a).unwrap().premises, [premise.clone()]);
+    assert_eq!(
+        cache.derivation(&a).unwrap().premises,
+        std::slice::from_ref(&premise)
+    );
     assert_eq!(
         cache
             .derivation(&t("ex:c", "ex:result", "ex:d"))
