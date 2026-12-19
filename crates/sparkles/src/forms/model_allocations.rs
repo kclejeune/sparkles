@@ -266,3 +266,33 @@ fn c29_render_fits_a_large_literal_in_tight_headroom() {
     drop(held);
     assert_eq!(read.used(), before);
 }
+
+#[test]
+fn c29_render_two_large_literals_releases_excess_capacity() {
+    for headroom in [1_408 << 10, 1_664 << 10] {
+        let limits = Limits::of(&QueryOptions {
+            max_memory_bytes: Some(4 << 20),
+            ..Default::default()
+        })
+        .unwrap();
+        let read = &limits.read;
+        let _other = read.reserve(read.available_bytes() - headroom).unwrap();
+        let before = read.used();
+        let mut held = read.reserve(0).unwrap();
+        let first = Term::Literal(oxrdf::Literal::new_simple_literal("a".repeat(512 << 10)));
+        let second = Term::Literal(oxrdf::Literal::new_simple_literal("b".repeat(768 << 10)));
+        let first_text = render(&first, read, &mut held).unwrap();
+        let second_text = render(&second, read, &mut held).unwrap();
+        assert_eq!(first_text, first.to_string());
+        assert_eq!(second_text, second.to_string());
+        assert_eq!(held.bytes(), ((512 << 10) + 2) + ((768 << 10) + 2));
+        assert_eq!(
+            read.used(),
+            before + first_text.capacity() as u64 + second_text.capacity() as u64
+        );
+        drop(second_text);
+        drop(first_text);
+        drop(held);
+        assert_eq!(read.used(), before);
+    }
+}

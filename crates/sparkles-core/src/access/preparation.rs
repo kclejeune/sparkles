@@ -2241,8 +2241,12 @@ impl Text {
             key.text = Self::with_capacity(preparation, bytes)?;
             result = write!(&mut key.text, "{value}");
         }
-        let output = key.text.finish()?;
+        let mut output = key.text.finish()?;
         result.map_err(|_| preparation.exhausted())?;
+        if output.0.capacity() > output.0.len() {
+            output.0.shrink_to_fit();
+            output.1.release_to(output.0.capacity() as u64);
+        }
         Ok(output)
     }
 
