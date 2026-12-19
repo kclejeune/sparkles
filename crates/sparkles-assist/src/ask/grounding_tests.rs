@@ -373,8 +373,10 @@ fn direct_from_predicate_survives_a_full_page() {
 fn large_schema_defers_equal_count_aliases_without_excluding_matches() {
     let common = json!({
         "totals": {"classes": 300},
+        "prefixes": {"wd":"http://www.wikidata.org/entity/"},
         "classes": [
             {"iri":"wd:Q5", "instances":10},
+            {"iri":"<http://www.ontologydesignpatterns.org/ont/dul/DUL.owl#NaturalPerson>", "instances":10},
             {"iri":"dbo:Person","label":"Person","instances":10},
             {"iri":"dbo:Place","instances":9},
             {"iri":"dbo:City","instances":8},
@@ -393,5 +395,22 @@ fn large_schema_defers_equal_count_aliases_without_excluding_matches() {
     assert_eq!(entries[3]["iri"], "dbo:Lake");
     let (fallback, n) = balanced_entries(&common, &Value::Null, "classes", 8);
     assert_eq!(&entries[..head], &fallback[..n]);
-    assert_eq!(fallback.len(), 7);
+    assert_eq!(fallback.len(), 8);
+}
+
+#[test]
+fn equal_counts_preserve_unlabelled_domain_classes_at_the_cutoff() {
+    let common = json!({
+        "totals": {"classes": 300},
+        "prefixes": {"wd":"https://example.org/domain/"},
+        "classes": [
+            {"iri":"wd:Q5", "instances":10},
+            {"iri":"ex:Team","label":"Team","instances":10},
+            {"iri":"ex:Country","instances":9}
+        ]
+    });
+    let relevant = json!({"classes":[{"iri":"ex:City"}, {"iri":"ex:Lake"}]});
+    let (entries, head) = balanced_entries(&common, &relevant, "classes", 4);
+    assert_eq!(head, 1);
+    assert_eq!(entries[0]["iri"], "wd:Q5");
 }

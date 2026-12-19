@@ -79,7 +79,7 @@ impl Terms {
                 if total >= 100
                     && i >= 2
                     && !matches!(kind, "iri" | "blank" | "triple")
-                    && (i >= 3 || count.parse::<u64>().is_ok_and(|n| n < total.div_ceil(50)))
+                    && count.parse::<u64>().is_ok_and(|n| n < total.div_ceil(50))
                 {
                     continue;
                 }
@@ -103,7 +103,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn kinds_keep_the_top_two_and_a_significant_third() {
+    fn kinds_keep_the_top_two_and_every_kind_at_two_percent() {
         let mut terms = Terms::new(&BTreeMap::new());
         let render = |n, objects| {
             json!({
@@ -140,7 +140,7 @@ mod tests {
         assert!(
             terms
                 .predicates([&p])
-                .ends_with("xsd:string 900 xsd:decimal 60 xsd:float 20\n")
+                .ends_with("xsd:string 900 xsd:decimal 60 xsd:float 20 xsd:integer 20\n")
         );
         let p = render(
             80,
@@ -156,6 +156,23 @@ mod tests {
                 .predicates([&p])
                 .ends_with("rdf:langString@en,de 77 xsd:string 1 xsd:float 1 xsd:integer 1\n")
         );
+    }
+
+    #[test]
+    fn keep_significant_fourth_datatype_and_omit_rare_fifth() {
+        let mut terms = Terms::new(&BTreeMap::new());
+        let mut p = json!({
+            "iri":"dbp:page", "triples":100,
+            "objects":["xsd:string 28","xsd:decimal 26","xsd:float 24","xsd:integer 22"]
+        });
+        let expected = "xsd:string 28 xsd:decimal 26 xsd:float 24 xsd:integer 22\n";
+        assert!(terms.predicates([&p]).ends_with(expected));
+        p["triples"] = 101.into();
+        p["objects"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("xsd:double 1"));
+        assert!(terms.predicates([&p]).ends_with(expected));
     }
 
     #[test]

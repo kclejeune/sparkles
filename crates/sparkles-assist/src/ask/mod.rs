@@ -1224,11 +1224,10 @@ impl Asking<'_, '_> {
         let mut clarification_use = String::new();
         if !small {
             let words = crate::mcp::relevance::words(&self.o.question);
-            let answer = self
-                .o
-                .clarification
-                .as_deref()
-                .and_then(|a| grounding::answered_iri(a, &link_prefixes));
+            let answer = self.o.clarification.as_deref().and_then(|a| {
+                grounding::answered_iri(a, &link_prefixes)
+                    .or_else(|| grounding::answered_iri(a, &schema_prefixes))
+            });
             // The selected IRI has first claim on the entity budget, including
             // when using it displaces the last entity from the previous draft.
             let mut seen = std::collections::BTreeSet::new();

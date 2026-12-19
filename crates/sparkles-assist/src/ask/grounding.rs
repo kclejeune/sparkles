@@ -13,6 +13,7 @@ pub(super) fn balanced_entries(
 ) -> (Vec<Value>, usize) {
     let large = common["totals"][key].as_u64().unwrap_or_default()
         > if key == "classes" { 200 } else { 300 };
+    let prefixes = &common["prefixes"];
     let common = common[key]
         .as_array()
         .map(Vec::as_slice)
@@ -23,18 +24,26 @@ pub(super) fn balanced_entries(
         .unwrap_or_default();
     let mut head: Vec<_> = common.iter().collect();
     if large && key == "classes" {
-        // Equal counts are a weak clue, not proof of equivalence. Defer
-        // unlabelled aliases only here. Question matches remain eligible.
+        // Equal counts alone cannot identify aliases. Only defer unlabelled
+        // Wikidata items and DUL classes, and only in the common head.
         let labelled: std::collections::BTreeSet<_> = common
             .iter()
             .filter(|c| c["label"].is_string())
             .filter_map(|c| c["instances"].as_u64())
             .collect();
-        head.sort_by_key(|c| {
+        head.sort_by_cached_key(|c| {
             !c["label"].is_string()
                 && c["instances"]
                     .as_u64()
                     .is_some_and(|n| labelled.contains(&n))
+                && result_iri(&c["iri"], prefixes).is_some_and(|iri| {
+                    iri.starts_with("http://www.ontologydesignpatterns.org/ont/dul/DUL.owl#")
+                        || iri
+                            .strip_prefix("http://www.wikidata.org/entity/Q")
+                            .is_some_and(|id| {
+                                !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                            })
+                })
         });
     }
     let allowance = if large { max / 4 } else { max / 2 };

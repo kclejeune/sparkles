@@ -495,12 +495,33 @@ pub fn complete_prefixes(q: &str, dataset: &std::collections::BTreeMap<String, S
         .filter(|(k, _)| q.contains(&format!("{k}:")))
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
-    if parse_query(q, None, &bindings).is_err() {
-        // Leave syntax errors and unknown vocabulary for check_query and repair.
+    let candidates = bindings.len();
+    if candidates == 0 {
         return q.to_owned();
     }
+    if parse_query(q, None, &bindings).is_err() {
+        // An unknown prefix can mask missing declarations for known ones.
+        // Overestimate possible names for this probe only. The parser still
+        // decides which known bindings are used, and check_query sees the
+        // real unknown names because we never emit these extra bindings.
+        let mut names = std::collections::BTreeSet::new();
+        for (i, _) in q.match_indices(':') {
+            let name = q[..i]
+                .rsplit(|c: char| {
+                    c.is_ascii() && !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                })
+                .next()
+                .unwrap_or_default();
+            if names.insert(name) && !bindings[..candidates].iter().any(|(k, _)| k == name) {
+                bindings.push((name.to_owned(), "urn:ask:unresolved:".to_owned()));
+            }
+        }
+        if parse_query(q, None, &bindings).is_err() {
+            return q.to_owned();
+        }
+    }
     let mut out = String::new();
-    for i in (0..bindings.len()).rev() {
+    for i in (0..candidates).rev() {
         let (name, ns) = bindings.swap_remove(i);
         if parse_query(q, None, &bindings).is_err() {
             let _ = writeln!(out, "PREFIX {name}: <{ns}>");
@@ -603,6 +624,29 @@ SELECT ?item WHERE {
             "{out}"
         );
         assert_eq!(complete_prefixes(&out, &dataset), out);
+    }
+
+    #[test]
+    fn unknown_prefix_does_not_hide_known_bindings_from_repair() {
+        let dataset = std::collections::BTreeMap::from([("ex".into(), "urn:example:".into())]);
+        let q = r#"PREFIX dbo: <urn:own:>
+SELECT * WHERE {
+  ?x dbo:p dt:second ; nope:x ex:value .
+  ?x <urn:wd:Q1> "dbp:name" . # dbr:Berlin
+}"#;
+        let out = complete_prefixes(q, &dataset);
+        assert!(
+            out.contains("PREFIX dt: <http://dbpedia.org/datatype/>"),
+            "{out}"
+        );
+        assert!(out.contains("PREFIX ex: <urn:example:>"), "{out}");
+        assert_eq!(out.matches("PREFIX ").count(), 3, "{out}");
+        assert!(sparkles::sparql::parse_query(&out, None, &[]).is_err());
+        let repaired = out.replace("nope:x", "ex:x");
+        assert!(
+            sparkles::sparql::parse_query(&repaired, None, &[]).is_ok(),
+            "{repaired}"
+        );
     }
 
     #[test]

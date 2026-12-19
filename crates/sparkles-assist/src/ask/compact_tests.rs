@@ -188,3 +188,45 @@ fn organization_schema_and_stored_prefixes() {
     }
     assert!(!text.contains("dbpedia.org"));
 }
+
+#[test]
+fn clarification_uses_a_synthesized_resource_prefix() {
+    let s = server(
+        r#"
+        <http://dbpedia.org/resource/Paris> <http://www.w3.org/2000/01/rdf-schema#label> "Paris"@en .
+        <http://dbpedia.org/resource/Berlin> <http://dbpedia.org/ontology/populationTotal> 100 .
+    "#,
+    );
+    let mock = scripted(
+        vec![draft(
+            "SELECT ?n WHERE { dbr:Berlin dbo:populationTotal ?n }",
+        )],
+        json!({}),
+    );
+    let m = models(&mock.url(), json!({"contextTokens":200000}));
+    let o = AskOptions {
+        summary: false,
+        clarification: Some("dbr:Berlin".into()),
+        ..opts("Which city has a greater population than Paris?")
+    };
+    let mut entities = Value::Null;
+    let out = ask(&s, &m, &Principal::local(), &o, &mut |event, v| {
+        if event == "ground" {
+            entities = v["predicateUse"]["entities"].clone();
+        }
+    });
+    assert_eq!(out["outcome"], "answered", "{out}");
+    let text = mock::prompt_of(&mock.requests()[0]);
+    assert!(
+        text.contains("dbr: <http://dbpedia.org/resource/>"),
+        "{text}"
+    );
+    assert_eq!(
+        entities[0], "http://dbpedia.org/resource/Berlin",
+        "{entities}"
+    );
+    assert!(
+        text.contains("dbr:Berlin as subject: dbo: populationTotal 1"),
+        "{text}"
+    );
+}
