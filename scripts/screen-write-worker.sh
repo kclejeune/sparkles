@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The remote half of scripts/writes-remote.sh: runs on the worker, in the directory
-# that holds it, with bash, busybox, curl and zstd only.
+# that holds it, with bash, busybox, Python 3, curl and zstd.
 #
 #   bash screen-write-worker.sh   (settings come from ./run.env)
 #
@@ -119,6 +119,31 @@ scenario_args() { # <scenario> -> write-bench arguments
   esac
 }
 
+# A ready response can come from an older server while this one is starting.
+# Match the IPv4 listener's socket inode to an open descriptor of our child.
+owns_listener() {
+  python3 - "$SPID" "$PORT" << 'PY'
+import os
+from pathlib import Path
+import sys
+
+pid, port = sys.argv[1:]
+address = f"0100007F:{int(port):04X}"
+with open("/proc/net/tcp") as tcp:
+    listeners = [row[9] for row in map(str.split, tcp)
+                 if row[1] == address and row[3] == "0A"]
+if len(listeners) != 1:
+    sys.exit(1)
+for fd in Path(f"/proc/{pid}/fd").glob("*"):
+    try:
+        if os.readlink(fd) == f"socket:[{listeners[0]}]":
+            sys.exit(0)
+    except FileNotFoundError:
+        continue  # A short-lived connection closed during the scan.
+sys.exit(1)
+PY
+}
+
 SPID=
 trap '[ -n "$SPID" ] && kill "$SPID" 2> /dev/null; true' EXIT
 printf 'round\tvariant\tscenario\tresult\n' > "$R/runs.tsv"
@@ -157,7 +182,7 @@ for round in $(seq "$ROUNDS"); do
       SPID=$!
       ready=0
       for _ in $(seq 300); do
-        curl -sf -o /dev/null "localhost:$PORT/\$/ready" && {
+        curl --noproxy '*' --max-time 1 -sf -o /dev/null "127.0.0.1:$PORT/\$/ready" && {
           ready=1
           break
         }
@@ -165,12 +190,13 @@ for round in $(seq "$ROUNDS"); do
         sleep 0.1
       done
       [ "$ready" = 1 ] || fail "server $v did not become ready"
+      owns_listener || fail "server $v (pid $SPID) does not own 127.0.0.1:$PORT, see server-$run.log"
       # shellcheck disable=SC2046,SC2086 # scenario_args is a list of arguments
       out=$(taskset -c "$CLIENT_CPUS" $(loader "$DYNAMIC_CLIENT" ./write-bench) --addr "127.0.0.1:$PORT" --ds bench --people "$PEOPLE" $args | tail -1) || {
         log "run $run ($v $sc) FAILED: $out"
         out="{\"error\":true}"
       }
-      curl -s "localhost:$PORT/\$/metrics" | grep -E '^sparkles_(group_commit|commit_sync)' > "$R/metrics-$run.txt" || true
+      curl --noproxy '*' -s "127.0.0.1:$PORT/\$/metrics" | grep -E '^sparkles_(group_commit|commit_sync)' > "$R/metrics-$run.txt" || true
       # the server's peak resident memory, which includes the speculative index state
       grep -E '^VmHWM' "/proc/$SPID/status" >> "$R/metrics-$run.txt" 2> /dev/null || true
       kill "$SPID"

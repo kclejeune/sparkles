@@ -804,6 +804,47 @@ esac
         _, failure = self.preflight(machine="aarch64")
         self.assertIn("Linux x86_64", failure)
 
+    def test_hosted_linux_job_limits_and_pinned_smoke_images(self):
+        rocky = set()
+        with tempfile.TemporaryDirectory() as temp:
+            scripts = Path(temp) / "scripts"
+            scripts.mkdir()
+            for name in ("ci-linux-artifact.sh", "server-artifact-images.json"):
+                shutil.copy(ROOT / "scripts" / name, scripts)
+            (scripts / "server-artifact.py").touch()
+            # Record Docker arguments without executing the build or smoke test.
+            (scripts / "docker").write_text("""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+print(json.dumps(sys.argv[1:]))
+for arg in sys.argv:
+    if arg.endswith(":/out"):
+        out = Path(arg.removesuffix(":/out"))
+        (out / "sparkles").touch()
+        (out / "libsparkles_ffi.so").touch()
+        (out / "uniffi").mkdir()
+""")
+            (scripts / "uname").write_text('#!/usr/bin/env bash\necho "$ARCH"\n')
+            for tool in ("docker", "uname"):
+                (scripts / tool).chmod(0o755)
+            for arch in ("x86_64", "aarch64"):
+                env = dict(os.environ, ARCH=arch, JVM_PROFILE="dev",
+                           PATH=str(scripts) + os.pathsep + os.environ["PATH"])
+                for kind, abi in (("server", "gnu"), ("server", "musl"), ("jvm", "gnu")):
+                    result = subprocess.run(["bash", scripts / "ci-linux-artifact.sh", kind, abi],
+                                            env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    calls = [json.loads(line) for line in result.stdout.splitlines()]
+                    self.assertIn("CARGO_BUILD_JOBS=2" if kind == "jvm" else "CARGO_BUILD_JOBS=1", calls[0])
+                    if kind == "server":
+                        runtime = calls[1][-3]
+                        if abi == "gnu":
+                            self.assertRegex(runtime, r"^docker.io/library/rockylinux@sha256:[0-9a-f]{64}$")
+                            rocky.add(runtime)
+                        else:
+                            self.assertIn(runtime, calls[0])
+        self.assertEqual(len(rocky), 2)
+
     def test_main_ref_and_resource_limits_are_exact_and_precede_builds(self):
         workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
         branches = re.search(r"^    branches: \[([^\]]+)\]$", workflow, re.M).group(1)

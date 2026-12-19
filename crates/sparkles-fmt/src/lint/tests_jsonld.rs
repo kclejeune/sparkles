@@ -562,6 +562,22 @@ fn an_expired_deadline_stops_before_json_ld_expansion() {
     assert_eq!(super::EXPANDED.with(std::cell::Cell::get), 0);
 }
 
+#[test]
+fn a_deadline_interrupts_json_ld_expansion_between_quads() {
+    let doc = big_shapes(128 << 10, 0);
+    let mut callbacks = 0;
+    let deadline = Instant::now() + std::time::Duration::from_millis(250);
+    let result = jsonld_stream(&doc, Some(deadline), |_| {
+        callbacks += 1;
+        if callbacks == 1 {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        }
+    });
+    assert!(matches!(result, Err(LintError::Timeout)), "{result:?}");
+    // A check only at entry or after the last quad would miss this window.
+    assert!((1..=1024).contains(&callbacks), "{callbacks} callbacks");
+}
+
 /// With no deadline, linting expands the document once and then only as much as the
 /// probes' work budget lets it. Expansion is the costly step, so counting its bytes
 /// bounds the lint's work on any host, where a wall-clock bound fails on a loaded one.

@@ -142,7 +142,7 @@ fi
 exec 7>> "$G/.disk-clean.lock" || finish 3
 flock -w 300 7 || finish 3
 if [ -d "$wt" ]; then
-  git -C "$G/repo.git" worktree remove --force "$wt" || finish 3
+  git -C "$G/repo.git" worktree remove --force "$wt" || rm -rf "$wt" || finish 3
 fi
 git -C "$G/repo.git" worktree prune || finish 3
 git -C "$G/repo.git" worktree add -q --detach "$wt" "$full" || finish 3

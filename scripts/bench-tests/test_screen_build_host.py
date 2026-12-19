@@ -403,6 +403,19 @@ class BuildHost(unittest.TestCase):
         self.bench(env=dict(self.env, SPARKLES_SCREEN_BUILD_CONFIG=str(config)))
         self.assertEqual(Path(self.builds()[0]["home"]), self.hosts / "h2")
 
+    def test_legacy_config_warns_until_the_new_file_exists(self):
+        config = self.home / ".config/sparkles"
+        config.mkdir(parents=True)
+        (config / "nsc-build.env").write_text("SPARKLES_NSC_BUILD_HOSTS=h1\n")
+        command = ["bash", "-c", 'source "$1"; bh_load_config', "bash", self.repo / "scripts/build-host.sh"]
+        result = subprocess.run(command, env=self.env, check=True, capture_output=True, text=True)
+        self.assertIn("nsc-build.env is ignored", result.stderr)
+        self.assertIn("screen-build.env", result.stderr)
+        self.assertIn("SPARKLES_SCREEN_BUILD_", result.stderr)
+        (config / "screen-build.env").touch()
+        result = subprocess.run(command, env=self.env, check=True, capture_output=True, text=True)
+        self.assertEqual(result.stderr, "")
+
     def test_a_failed_remote_build_leaves_no_scratch_and_no_entry(self):
         result, out = self.bench("--build-host", "h1", env=dict(self.env, FAKE_BUILD_FAIL="1"),
                                  ok_stop=False)

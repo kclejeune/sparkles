@@ -916,6 +916,19 @@ fn swap_dir_rolls_back_when_the_second_rename_fails() {
 /// their captured commits.
 #[tokio::test(flavor = "multi_thread")]
 async fn backups_under_concurrent_writes_restore_to_their_commits() {
+    restore_under_concurrent_writes().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "quiet-host F05 A5 latency check"]
+async fn backup_capture_p99_lock_hold_under_concurrent_writes() {
+    let holds = restore_under_concurrent_writes().await;
+    // The nearest-rank p99 of the five A5 captures is the maximum.
+    let p99 = holds.iter().max().unwrap();
+    assert!(*p99 < std::time::Duration::from_millis(5), "{holds:?}");
+}
+
+async fn restore_under_concurrent_writes() -> Vec<std::time::Duration> {
     use crate::{CreateOptions, Source};
     use sparkles_core::history::At;
 
@@ -935,12 +948,14 @@ async fn backups_under_concurrent_writes_restore_to_their_commits() {
             }
         })
     };
+    let mut holds = Vec::new();
     let mut names = Vec::new();
     for n in 1..=5 {
         let before = commits.recv().unwrap();
         let name = format!("c{n}");
         let cap = store.backup_capture(&name).unwrap();
         assert!(cap.commit.seq >= before);
+        holds.push(cap.lock_hold);
         let o = CreateOptions {
             name: name.clone(),
             dataset_name: "ds".into(),
@@ -972,6 +987,7 @@ async fn backups_under_concurrent_writes_restore_to_their_commits() {
             .unwrap();
         assert_eq!(got, want, "{name}");
     }
+    holds
 }
 
 #[tokio::test]

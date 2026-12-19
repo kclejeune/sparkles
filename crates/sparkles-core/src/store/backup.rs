@@ -6025,6 +6025,19 @@ mod tests {
     /// commit, and the writer makes progress before capture returns.
     #[test]
     fn captures_are_consistent_under_concurrent_writes() {
+        capture_under_concurrent_writes();
+    }
+
+    #[test]
+    #[ignore = "quiet-host F05 A5 latency check"]
+    fn capture_p99_lock_hold_under_concurrent_writes() {
+        let mut holds = capture_under_concurrent_writes();
+        holds.sort_unstable();
+        let p99 = holds[holds.len() * 99 / 100 - 1];
+        assert!(p99 < Duration::from_millis(5), "p99 lock hold {p99:?}");
+    }
+
+    fn capture_under_concurrent_writes() -> Vec<Duration> {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let s = Arc::new(Store::open(&root, StoreOptions::default()).unwrap());
@@ -6063,9 +6076,11 @@ mod tests {
             })),
         );
         let mut captures = Vec::new();
+        let mut holds = Vec::new();
         for k in 0..200 {
             let c = s.backup_capture(&format!("c{k}")).unwrap();
             assert!(s.head_commit().seq > c.commit.seq);
+            holds.push(c.lock_hold);
             if k % 20 == 0 {
                 captures.push(c);
             }
@@ -6078,6 +6093,7 @@ mod tests {
         for (i, c) in captures.iter().enumerate() {
             restore_and_compare(&s, c, &dir.path().join(format!("r{i}")));
         }
+        holds
     }
 
     /// A compaction and a bulk commit while a backup reads the generation: the lease

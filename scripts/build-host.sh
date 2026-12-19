@@ -90,7 +90,12 @@ bh_check_arg() {
 
 bh_load_config() {
   local config=${SPARKLES_SCREEN_BUILD_CONFIG:-$HOME/.config/sparkles/screen-build.env} k v
-  [ -f "$config" ] || return 0
+  if [ ! -f "$config" ]; then
+    if [ -z "${SPARKLES_SCREEN_BUILD_CONFIG:-}" ] && [ -f "$HOME/.config/sparkles/nsc-build.env" ]; then
+      echo "warning: nsc-build.env is ignored. Move it to $config and rename SPARKLES_NSC_BUILD_* settings to SPARKLES_SCREEN_BUILD_*." >&2
+    fi
+    return 0
+  fi
   while IFS='=' read -r k v; do
     case $k in
       SPARKLES_SCREEN_BUILD_HOSTS | SPARKLES_SCREEN_BUILD_MIN_FREE_GB)

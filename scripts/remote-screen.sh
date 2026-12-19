@@ -135,7 +135,7 @@ screen_destroy() {
   if [ -f "$OUT/workload-units" ]; then
     while read -r unit; do
       [[ $unit == "${SCREEN_LOCK/lock-/run-}-"* && ${unit##*-} =~ ^[0-9]+$ ]] || return 97
-      screen_stop "$unit" || failed=1
+      screen_stop "$unit" < /dev/null || failed=1
     done < "$OUT/workload-units"
   fi
   [ "$failed" = 0 ] || {

@@ -1,13 +1,16 @@
 """Host-independent tests of write evidence, execution routing and gate cleanup."""
 import git_isolation  # noqa: F401
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 from test_request_insn import write_samples
@@ -20,6 +23,75 @@ class ScreenControls(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_interrupted_screen_stops_both_workloads_before_the_lock(self):
+        units = ["sparkles-screen-run-fixture-1", "sparkles-screen-run-fixture-2"]
+        (self.root / "workload-units").write_text("\n".join(units) + "\n")
+        result = subprocess.run(["bash", "-c", r"""
+set -euo pipefail
+source "$1/remote-screen.sh"
+OUT=$PWD
+ID=bx_fixture
+SCREEN_LOCK=sparkles-screen-lock-fixture
+screen_exec() {
+  cat > /dev/null  # Boat forwards stdin to the worker.
+  echo "$1" | awk 'NR == 1 {print $4}'
+}
+trap screen_destroy EXIT
+exit 130
+""", "bash", SCRIPTS], cwd=self.root, stdin=subprocess.DEVNULL, text=True,
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 130, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[:3], [*units, "sparkles-screen-lock-fixture"])
+
+    @unittest.skipUnless(sys.platform == "linux", "write workers require Linux")
+    def test_write_worker_requires_its_own_listener(self):
+        class Ready(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        worker = self.root / "screen-write-worker.sh"
+        shutil.copy(SCRIPTS / worker.name, worker)
+        (self.root / "bin-b.zst").write_text("""#!/usr/bin/env bash
+if [ "$1" = load ]; then mkdir -p stores/b; exit 0; fi
+if [ "$OCCUPIED" = 1 ]; then exec sleep 15; fi
+exec python3 -m http.server "$PORT" --bind 127.0.0.1
+""")
+        (self.root / "data.nt.zst").touch()
+        (self.root / "$").mkdir()
+        (self.root / "$/ready").touch()
+        (self.root / "write-bench").write_text("#!/usr/bin/env bash\ntouch client-ran\necho '{}'\n")
+        with HTTPServer(("127.0.0.1", 0), Ready) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            cpu = min(os.sched_getaffinity(0))
+            (self.root / "run.env").write_text(f"""
+export PORT={server.server_port}
+NATIVE=1 CLIENT_CPUS={cpu} SERVER_CPUS={cpu}
+VARIANTS=a V_a_BIN=b V_a_FLAGS='' DYNAMIC_b=0 DYNAMIC_CLIENT=0
+SCENARIOS=serial-literal ROUNDS=1 PEOPLE=1 CHANGES=1
+zstd() {{ cp "$4" "$6"; }}
+""")
+
+            def run(occupied):
+                return subprocess.run(["bash", worker], env=dict(os.environ, OCCUPIED=str(occupied)),
+                                      capture_output=True, text=True, timeout=10)
+
+            try:
+                result = run(1)
+                self.assertFalse((self.root / "client-ran").exists(), result.stdout)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("does not own", (self.root / "results/done").read_text())
+            finally:
+                server.shutdown()
+                thread.join()
+        result = run(0)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.root / "client-ran").exists())
 
     def test_mise_arguments_are_data_and_keep_boundaries(self):
         args = ["a=path with spaces:--flag value", "b=it's", "*", "$(exit 2)"]
