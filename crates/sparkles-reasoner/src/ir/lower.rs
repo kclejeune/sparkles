@@ -209,7 +209,7 @@ impl LowerError {
 impl Program {
     /// How the program runs.
     pub fn shape(&self) -> Shape {
-        if !self.uses_ir() {
+        if !self.uses_ir() && !self.stratify_jena {
             Shape::Jena
         } else if self.strata.has_negation {
             Shape::Strata

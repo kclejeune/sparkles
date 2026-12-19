@@ -236,8 +236,8 @@ person(?x) :- (?x rdf:type ex:Person).
 
 /// Kept and cache-free updates of a chain program equal full runs: one keeps its closure
 /// in memory, and one reads it back from a persistent dataset, which holds no relation
-/// fact, so the update rebuilds the relation first. A program that negates runs in full
-/// on an update.
+/// fact, so the update rebuilds the relation first. A negated relation changes both when a blocker
+/// arrives and when its last support goes away.
 #[test]
 fn updates_equal_full_runs() {
     for kept in [true, false] {
@@ -311,21 +311,22 @@ r(?x) :- (?x ex:p ?y).
 (?x ex:q ex:none) :- (?x rdf:type ex:T), not r(?x).
 ";
     let s = store("ex:a a ex:T . ex:b a ex:T . ex:a ex:p ex:c .");
-    let r = reason(&s, &rules(negating), None, None);
+    let cache = Cache::default();
+    let r = reason(&s, &rules(negating), None, Some(&cache));
     let since = commit(&r);
     assert_eq!(
         with_pred(&inferred(&s), &format!("<{EX}q>")),
         BTreeSet::from([format!("<{EX}b> <{EX}q> <{EX}none>")])
     );
     change(&s, &[t("b", "p", "c")], &[]);
-    let r = reason(&s, &rules(negating), Some(since), None);
-    assert_eq!(r.method, Method::Full);
-    assert!(
-        r.fallback.as_deref().is_some_and(|f| f.contains("negates")),
-        "{:?}",
-        r.fallback
-    );
+    let r = reason(&s, &rules(negating), Some(since), Some(&cache));
+    assert_eq!(r.method, Method::Incremental, "{:?}", r.fallback);
     assert!(with_pred(&inferred(&s), &format!("<{EX}q>")).is_empty());
+    let since = commit(&r);
+    change(&s, &[], &[t("b", "p", "c")]);
+    let r = reason(&s, &rules(negating), Some(since), Some(&cache));
+    assert_eq!(r.method, Method::Incremental, "{:?}", r.fallback);
+    assert_eq!(with_pred(&inferred(&s), &format!("<{EX}q>")).len(), 1);
 }
 
 fn why(s: &Store, p: &Profile, t: [Term; 3]) -> Explained {

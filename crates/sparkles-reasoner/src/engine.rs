@@ -23,6 +23,7 @@ pub(crate) mod planprobe;
 #[cfg(test)]
 mod round_tests;
 pub(crate) mod sampled;
+pub(crate) mod stratified;
 
 // ================================================================== compile ====
 
@@ -3068,11 +3069,11 @@ pub(crate) fn run_program(
     for &ri in &lowered.stratified_novalue {
         match program.include(ri) {
             Some(set) => warnings.push_fmt(format_args!(
-                "the noValue of rule '{}' of the included rule set <{set}> reads complete lower strata, since the program has relations or negated atoms and runs by strata",
+                "the noValue of rule '{}' of the included rule set <{set}> reads complete lower strata, since the program runs by strata",
                 program.rules[ri].name
             ))?,
             None => warnings.push_fmt(format_args!(
-                "the noValue of rule '{}' reads complete lower strata, since the program has relations or negated atoms and runs by strata",
+                "the noValue of rule '{}' reads complete lower strata, since the program runs by strata",
                 program.rules[ri].name
             ))?,
         }
@@ -4483,6 +4484,10 @@ fn apply_same_as_edges(
 /// facts from lists their body never matches, and a `listForAll` reads facts that no atom of the rule matches unless a
 /// `listMember` and an atom over the same list cover them (as in `cls-int1`).
 pub(crate) fn incremental_blocker(r: &CRule, terms: &Terms) -> Option<String> {
+    maintenance_blocker(r, terms, false)
+}
+
+pub(crate) fn maintenance_blocker(r: &CRule, terms: &Terms, stratified: bool) -> Option<String> {
     fn local_bnode(x: &Slot, terms: &Terms) -> bool {
         match x {
             Slot::Const(c) => {
@@ -4495,6 +4500,7 @@ pub(crate) fn incremental_blocker(r: &CRule, terms: &Terms) -> Option<String> {
     use crate::builtins::BuiltinKind as B;
     for b in &r.builtins {
         let why = match b.kind {
+            B::NoValue | B::RelAbsent if stratified => continue,
             B::NoValue => "noValue is not monotonic",
             B::Now => "now gives a new value in each run",
             B::MakeTemp | B::MakeSkolem => "it creates blank nodes",

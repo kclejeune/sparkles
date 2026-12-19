@@ -231,7 +231,8 @@ fn typed_fallbacks_and_bounded_fallback_triggers() {
          [n: (?x rdf:type ex:B), noValue(?x, ex:flag) -> (?x rdf:type ex:Unflagged)]"
             .into(),
     );
-    let mut nv = ReasonerMaintainer::new(novalue, Extras::default(), Inputs::default());
+    let mut nv = ReasonerMaintainer::new(novalue, Extras::default(), Inputs::default())
+        .with_stratified_negation(false);
     nv.maintain(&store, &req).unwrap();
     TermTripleDelta {
         added: vec![triple(
@@ -4281,5 +4282,70 @@ fn witness_preparation_shares_deletion_bounds_and_reports_the_abandoned_peak() {
             fb.budget.peak_memory_bytes
         );
         assert!(fb.parity.unwrap().passed);
+    }
+}
+
+#[test]
+fn maintained_negation_refreshes_blockers_and_recursive_dependents_in_order() {
+    for rules in [
+        "[flag: (?x ex:seed ?v) -> (?x ex:block ?v)]
+         [ok: (?x rdf:type ex:Thing), noValue(?x, ex:block) -> (?x ex:ok ex:yes)]
+         [follow: (?x ex:ok ex:yes) -> (?x ex:visible ex:yes)]
+         [cycle: (?x ex:visible ex:yes) -> (?x ex:ok ex:yes)]
+         [hidden: (?x rdf:type ex:Thing), noValue(?x, ex:visible) -> (?x ex:hidden ex:yes)]",
+        ".decl block(x)
+         block(?x) :- (?x ex:seed ?v).
+         (?x ex:ok ex:yes) :- (?x rdf:type ex:Thing), not block(?x).
+         (?x ex:visible ex:yes) :- (?x ex:ok ex:yes).
+         (?x ex:ok ex:yes) :- (?x ex:visible ex:yes).
+         (?x ex:hidden ex:yes) :- (?x rdf:type ex:Thing), not (?x ex:visible ex:yes).",
+    ] {
+        let store = Store::in_memory(StoreOptions::default());
+        load_ttl(
+            &store,
+            "ex:x a ex:Thing . ex:x ex:seed ex:y . ex:z a ex:Thing .",
+        );
+        let mut m = ReasonerMaintainer::new(
+            Profile::Rules(format!("@prefix ex: <http://ex.org/> .\n{rules}")),
+            Extras::default(),
+            Inputs::default(),
+        );
+        let mut req = parity_request();
+        let initial = m.maintain(&store, &req).unwrap();
+        assert!(initial.parity.unwrap().passed);
+        let hidden = triple(
+            &format!("{EX}x"),
+            &format!("{EX}hidden"),
+            &format!("{EX}yes"),
+        );
+        assert!(
+            read_inferred_triples_typed(&store.snapshot())
+                .unwrap()
+                .contains(&hidden)
+        );
+        req.mode = MaintenanceMode::IncrementalOnly;
+        let edge = triple(&format!("{EX}x"), &format!("{EX}seed"), &format!("{EX}y"));
+        for blocked in [false, true, false] {
+            let mut delta = TermTripleDelta {
+                added: vec![],
+                removed: vec![],
+            };
+            if blocked {
+                delta.added.push(edge.clone());
+            } else {
+                delta.removed.push(edge.clone());
+            }
+            delta.apply_to_graph(&store, &GraphRef::Default).unwrap();
+            let report = m.maintain(&store, &req).unwrap();
+            assert_eq!(report.executed_method, Method::Incremental);
+            assert!(report.parity.unwrap().passed);
+            assert!(report.inferred_zset.is_some_and(|z| !z.is_empty()));
+            assert_eq!(
+                read_inferred_triples_typed(&store.snapshot())
+                    .unwrap()
+                    .contains(&hidden),
+                blocked
+            );
+        }
     }
 }

@@ -688,6 +688,8 @@ pub(crate) struct Program {
     /// the closure operators and `owl:sameAs` compression, reading lists in the Jena
     /// path's order rather than again when their cells arrive
     pub ordered: bool,
+    /// Also run plain Jena noValue by strata for maintained rule sets.
+    pub stratify_jena: bool,
     _held: Held,
 }
 
@@ -770,6 +772,7 @@ impl Program {
             strata,
             includes: Vec::new(),
             ordered: false,
+            stratify_jena: false,
             _held: held,
         })
     }

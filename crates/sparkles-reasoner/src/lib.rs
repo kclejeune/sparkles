@@ -308,6 +308,10 @@ pub struct ReasonOptions {
     /// derives the same facts either way.
     #[doc(hidden)]
     pub sampled_planning: bool,
+    /// Evaluate stratifiable Jena `noValue` against complete lower strata.
+    /// The default preserves forward firing order. Native negated atoms always
+    /// use strata. Unstratifiable Jena programs keep forward firing order.
+    pub stratified_negation: bool,
     /// Keep up to this many witnesses per fact of the closure (spec F18 §7.1): sets of
     /// input quads from which the rules derive the fact, kept with the provenance
     /// algebra of F13 and maintained by incremental runs. They live with the closure a
@@ -370,6 +374,7 @@ impl Default for ReasonOptions {
             same_as_compression: true,
             compact_sym_trans: true,
             sampled_planning: true,
+            stratified_negation: false,
             witnesses: None,
             inferred_change: false,
             inspect: None,
@@ -397,6 +402,7 @@ impl fmt::Debug for ReasonOptions {
             .field("same_as_compression", &self.same_as_compression)
             .field("compact_sym_trans", &self.compact_sym_trans)
             .field("sampled_planning", &self.sampled_planning)
+            .field("stratified_negation", &self.stratified_negation)
             .field("witnesses", &self.witnesses)
             .field("inspect", &self.inspect.as_ref().map(|_| "…"))
             .field(
@@ -666,16 +672,18 @@ fn derive_here(
         defaults = Some(d);
     }
     let mut warnings = WorkingWarnings::new(&budget);
-    if parser::uses_program(&rules) && !parser::owl_program(&rules) {
+    let stratify = stratify_jena(&rules, opts.stratified_negation);
+    if stratify || (parser::uses_program(&rules) && !parser::owl_program(&rules)) {
         // a rule program (item 839): its strata run in order, and it reads lists again
         // when their cells arrive, so it needs neither the closure operators nor a restart
-        let info = engine::frontend::compile_with_acyclicity(
+        let mut info = engine::frontend::compile_with_acyclicity(
             &rules,
             &terms,
             &mut warnings,
             false,
             opts.require_weakly_acyclic,
         )?;
+        info.program.stratify_jena = stratify && info.program.strata.stratified.is_ok();
         if let Some(context) = &opts.analysis {
             context.check()?;
         }
@@ -2520,8 +2528,8 @@ enum RunRules {
     Program {
         rules: Vec<engine::CRule>,
         part: Option<Box<ir::Program>>,
-        /// a stratum after the first: the program negates, and is not maintained
-        strata: usize,
+        /// Exclusive ends in the flattened rules for stratified negation.
+        ends: Vec<usize>,
         _held: Box<(Held, ir::lower::Lowered, engine::frontend::ProgramInfo)>,
     },
 }
@@ -2536,6 +2544,16 @@ impl std::ops::Deref for RunRules {
     }
 }
 
+fn stratify_jena(rules: &[Rule], enabled: bool) -> bool {
+    enabled
+        && !parser::uses_program(rules)
+        && rules.iter().any(|r| {
+            r.body
+                .iter()
+                .any(|c| matches!(c, Clause::Builtin(b) if b.name == "noValue"))
+        })
+}
+
 impl RunRules {
     /// Compile `rules` over `terms`, through the frontend when they are a rule program.
     fn new(
@@ -2543,16 +2561,37 @@ impl RunRules {
         terms: &Terms,
         warnings: &mut WorkingWarnings,
     ) -> anyhow::Result<RunRules> {
-        if !parser::uses_program(rules) {
+        Self::for_update(rules, terms, warnings, false)
+    }
+
+    fn for_update(
+        rules: &[Rule],
+        terms: &Terms,
+        warnings: &mut WorkingWarnings,
+        stratified: bool,
+    ) -> anyhow::Result<RunRules> {
+        let stratify = stratify_jena(rules, stratified);
+        if !stratify && !parser::uses_program(rules) {
             return Ok(RunRules::Jena(engine::compile(rules, terms, warnings)?));
         }
         let budget = terms.budget();
-        let info = engine::frontend::compile(rules, terms, warnings, false)?;
+        let mut info = engine::frontend::compile(rules, terms, warnings, false)?;
+        info.program.stratify_jena = stratify && info.program.strata.stratified.is_ok();
         let mut lowered = info
             .program
             .lower_without_existentials(&budget)
             .map_err(ir::lower::LowerError::into_anyhow)?;
-        let strata = lowered.strata.len();
+        let mut held = Held::new(&budget);
+        let mut ends = Vec::new();
+        if lowered.shape == ir::lower::Shape::Strata {
+            held.try_grow(lowered.strata.len() * size_of::<usize>())?;
+            ends.reserve_exact(lowered.strata.len());
+            let mut end = 0;
+            for stratum in &lowered.strata {
+                end += stratum.len();
+                ends.push(end);
+            }
+        }
         let part = info
             .program
             .relation_part(&ir::Vocab::of(terms), &budget)
@@ -2560,13 +2599,12 @@ impl RunRules {
                 ir::ProgramError::Memory(m) => anyhow::Error::from(m),
                 e => anyhow::anyhow!("{e}"),
             })?;
-        let mut held = Held::new(&budget);
         let (flat, _infos) =
             explain::flat_rules(&info.program, &mut lowered, &mut held, &info.lines)?;
         Ok(RunRules::Program {
             rules: flat,
             part: part.map(Box::new),
-            strata,
+            ends,
             _held: Box::new((held, lowered, info)),
         })
     }
@@ -2581,13 +2619,12 @@ impl RunRules {
 
     /// Why the closure of these rules is not maintained incrementally, if it is not.
     fn blocker(&self, terms: &Terms) -> Option<String> {
-        if let RunRules::Program { strata, .. } = self
-            && *strata > 1
+        if let RunRules::Program { ends, .. } = self
+            && !ends.is_empty()
         {
-            return Some(
-                "the rule program negates an atom, so it runs by strata and in full on every update"
-                    .to_string(),
-            );
+            return self
+                .iter()
+                .find_map(|r| engine::maintenance_blocker(r, terms, true));
         }
         self.iter()
             .find_map(|r| engine::incremental_blocker(r, terms))
@@ -2700,6 +2737,7 @@ fn incremental_rules(
     digest: u64,
     snap: &Arc<Snapshot>,
     budget: &Arc<Budget>,
+    stratified: bool,
 ) -> anyhow::Result<(Arc<Vec<Rule>>, Option<String>)> {
     let kept = INCREMENTAL_RULES
         .lock()
@@ -2714,7 +2752,7 @@ fn incremental_rules(
     // a rule program that cannot be lowered, such as one with an existential head, has
     // its error reported by the full run; transient memory or core refusals must propagate
     // without poisoning the digest's cached incremental capability.
-    let blocker = match RunRules::new(&rules, &terms, &mut w) {
+    let blocker = match RunRules::for_update(&rules, &terms, &mut w, stratified) {
         Ok(compiled) => compiled.blocker(&terms),
         Err(e)
             if budget::BudgetFailure::from_anyhow(&e).is_some()
@@ -2759,9 +2797,17 @@ pub fn rules_digest(profile: &Profile, extras: &Extras) -> u64 {
     fnv(&[extras.geo_default_geometry as u8], h)
 }
 
-/// Default denominator for [`contract::DerivationLimits::large_deletion_ratio_denom`]
-/// (1 in 20, i.e., 5% of 10,000 or more explicit triples).
-pub(crate) const LARGE_DELETION: u64 = 20;
+fn maintenance_digest(profile: &Profile, extras: &Extras, stratified: bool) -> u64 {
+    let digest = rules_digest(profile, extras);
+    if stratified
+        && matches!(profile, Profile::Rules(text) if text.contains("noValue") || text.contains("@include"))
+    {
+        maintain::fnv(b"stratified-noValue", digest)
+    } else {
+        digest
+    }
+}
+
 /// What an incremental run asks for.
 #[derive(Clone, Copy, Default)]
 pub struct Incremental<'a> {
@@ -3173,7 +3219,7 @@ fn materialize_admitted(
     if let Some(decision) = &route_decision {
         inspected.extend(decision.warnings.iter().cloned());
     }
-    let digest = rules_digest(profile, extras);
+    let digest = maintenance_digest(profile, extras, opts.stratified_negation);
     if let Profile::ShaclAf(cfg) = profile {
         if !extras.vocabularies.is_empty() || extras.geo_default_geometry {
             anyhow::bail!("the shacl-af profile takes no vocabularies or default geometries");
@@ -4173,7 +4219,7 @@ fn build_witnesses(
         None
     };
     let mut warnings = WorkingWarnings::new(budget);
-    let compiled = RunRules::new(&rules, &c.terms, &mut warnings)?;
+    let compiled = RunRules::for_update(&rules, &c.terms, &mut warnings, opts.stratified_negation)?;
     witness::Witnesses::build(c, &compiled, max, &witness_limits(budget, opts))
 }
 
@@ -4556,6 +4602,7 @@ fn finish(
                 profile,
                 extras,
                 &opts.inputs,
+                opts.stratified_negation,
                 done.written.inferred,
                 done.method,
                 done.written
@@ -5589,7 +5636,14 @@ fn update_closure(
         |_| Budget::for_run(opts.max_memory, opts.memory_parent.clone()),
         maintain::RawChanges::budget,
     );
-    let (rules, blocker) = incremental_rules(profile, extras, digest, snap, &budget)?;
+    let (rules, blocker) = incremental_rules(
+        profile,
+        extras,
+        digest,
+        snap,
+        &budget,
+        opts.stratified_negation,
+    )?;
     if let Some(why) = blocker {
         return Err(Fallback(contract::FallbackReason::RuleBlocker { detail: why }).into());
     }
@@ -5667,7 +5721,19 @@ fn update_closure(
         (Vec::new(), Held::new(&budget))
     };
     let mut warnings = WorkingWarnings::new(&budget);
-    let compiled = RunRules::new(&rules, &closure.terms, &mut warnings)?;
+    let compiled = RunRules::for_update(
+        &rules,
+        &closure.terms,
+        &mut warnings,
+        opts.stratified_negation,
+    )?;
+    let stratified = matches!(&compiled, RunRules::Program { ends, .. } if !ends.is_empty());
+    if stratified && extras.geo_default_geometry {
+        return Err(Fallback(contract::FallbackReason::RuleBlocker {
+            detail: "stratified negation with synthetic default geometries".into(),
+        })
+        .into());
+    }
     // Only the persistent representation omits internal relation facts.
     let rebuild = (prev.source != "memory").then(|| compiled.part()).flatten();
     let limits = engine::Limits {
@@ -5677,7 +5743,7 @@ fn update_closure(
         deadline: None,
         progress: opts.progress.clone(),
         budget: budget.clone(),
-        closures: true,
+        closures: !stratified,
         magic: None,
         sampled_planning: opts.sampled_planning,
         relations: crate::engine::RelationRows::Bounded,
@@ -5697,6 +5763,25 @@ fn update_closure(
     laps.lap("compile");
     progress(opts, 0.1, "updating the closure");
     let (up, threads) = exec.install(|| {
+        if let RunRules::Program { ends, .. } = &compiled
+            && !ends.is_empty()
+        {
+            // A negated premise can invalidate witnesses without removing any
+            // positive premise. Rebuild requested antichains after saturation.
+            prior = None;
+            let up = engine::stratified::update(
+                &mut closure,
+                &compiled,
+                ends,
+                &limits,
+                &ch.base_added,
+                &ch.base_removed,
+                rebuild.is_some(),
+                controls,
+                attempted_out,
+            );
+            return (up, rayon::current_num_threads());
+        }
         let has = prior.is_some();
         let mut hook = |c: &mut incremental::Closure,
                         bound: &incremental::Bound|
