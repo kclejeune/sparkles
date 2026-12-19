@@ -10479,6 +10479,11 @@ fn with_key_evaluator<'c, T>(
         ctx,
     ) {
         Ok(charged) => match charged.val {
+            // Integer keys are fully inline. The retained and spill loops
+            // already poll at MAP_POLL_ROWS, including each parallel piece.
+            Val::Id(id) if id.tag() == crate::id::Tag::Int => {
+                Ok((Some(Value::Integer(id.as_i64().into())), None))
+            }
             Val::Id(id) => Ok((ctx.cursor_value_checked(id)?, None)),
             Val::V(v) | Val::Dec(_, v) => Ok((Some(v), charged.charge)),
         },

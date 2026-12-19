@@ -472,6 +472,9 @@ pub(super) struct Reuse {
     direct_str_input: bool,
     mode: Mode,
     values: FxHashMap<Id, Id>,
+    /// Direct offsets for a complete, contiguous first integer domain. The hash
+    /// map remains authoritative for later outliers and mixed batches.
+    dense: Option<(u64, Vec<Id>)>,
     charge: Option<RetainedCharge>,
     expected_reuse: bool,
     max_entries: usize,
@@ -552,6 +555,7 @@ impl Reuse {
             direct_str_input: admission.direct_str_input,
             mode: Mode::Pilot,
             values: Default::default(),
+            dense: None,
             charge,
             expected_reuse: admission.expected_reuse,
             max_entries: INTEGER_ENTRIES,
@@ -887,6 +891,7 @@ impl Reuse {
         self.mode = Mode::Off;
         self.sketch = Default::default();
         self.values = Default::default();
+        self.dense = None;
         self.exhausted = false;
         self.weak_confirmations = 0;
         self.counted_confirmations = 0;
@@ -1094,6 +1099,27 @@ impl Reuse {
     ) -> Result<bool> {
         let cap = keys.len();
         crate::sparql::table::row_end(cap)?;
+        if let Some((base, values)) = &self.dense {
+            'direct: for chunk in keys.chunks(4096) {
+                ctx.check()?;
+                for key in chunk {
+                    // Subtract full IDs, including their tags. A different tag
+                    // or an outlier misses even if the payload happens to fit.
+                    let offset = key.0.wrapping_sub(*base);
+                    if offset >= values.len() as u64 {
+                        // Retry the entire batch through the normal map. No
+                        // miss has been evaluated or inserted on this path.
+                        output.clear();
+                        break 'direct;
+                    }
+                    output.push(values[offset as usize]);
+                }
+            }
+            if output.len() == keys.len() {
+                return Ok(false);
+            }
+            self.dense = None;
+        }
         let mut slots: Option<FxHashMap<Id, Id>> =
             (self.values.len() >= self.max_entries).then(FxHashMap::default);
         for (row, key) in keys.iter().enumerate() {
@@ -1270,6 +1296,24 @@ impl Reuse {
             }
             if pending {
                 self.retain(ctx, &misses.cols[0], &values);
+                // A retained entry budgets 96 bytes. The map uses at most four
+                // buckets per entry (16 bytes plus a control byte), leaving
+                // room for this eight-byte direct index. Never index a partial
+                // retention, a domain with holes, or an unevaluated miss.
+                if self.map_rows == 0
+                    && self.max_entries == INTEGER_ENTRIES
+                    && self.values.len() == evaluated
+                    && let Some(min) = misses.cols[0].iter().min()
+                    && misses.cols[0]
+                        .iter()
+                        .all(|id| id.tag() == Tag::Int && id.0 - min.0 < evaluated as u64)
+                {
+                    let mut direct = vec![Id::UNDEF; evaluated];
+                    for (id, value) in misses.cols[0].iter().zip(&values) {
+                        direct[(id.0 - min.0) as usize] = *value;
+                    }
+                    self.dense = Some((min.0, direct));
+                }
             }
             self.misses += misses.len as u64;
         }
@@ -2345,6 +2389,31 @@ mod tests {
             }
             ctx.check().unwrap();
         }
+    }
+
+    #[test]
+    fn dense_integer_offsets_preserve_outliers_and_mixed_tags() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = cursor_context(&store, 64 << 20);
+        let input = ctx.var("value");
+        let target = ctx.var("bound");
+        let expr = Expr::Neg(Box::new(Expr::Var(input)));
+        let mut reuse = new_reuse(&ctx, &expr, None).unwrap();
+        let mut keys: Vec<_> = (0..4096)
+            .map(|i| Id::from_i64(10 + i % 64).unwrap())
+            .collect();
+        run(&ctx, &mut reuse, input, target, &expr, &keys);
+        assert!(reuse.dense.is_some());
+        keys.reverse();
+        run(&ctx, &mut reuse, input, target, &expr, &keys);
+        assert_eq!(reuse.evaluations, 64);
+        keys[3000] = Id::UNDEF;
+        keys[3001] = Id::from_i64(-7).unwrap();
+        run(&ctx, &mut reuse, input, target, &expr, &keys);
+        assert!(reuse.dense.is_none());
+        assert_eq!(reuse.evaluations, 66);
+        reuse.release();
+        assert!(reuse.charge.is_none());
     }
 
     #[test]

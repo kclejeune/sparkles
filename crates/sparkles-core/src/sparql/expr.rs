@@ -1835,6 +1835,27 @@ pub fn needs_values(e: &Expr) -> bool {
     }
 }
 
+/// Whether a predicate can compare its operands without reading their lexical
+/// values. Literal equality still needs SPARQL promotion and error semantics.
+pub(super) fn id_predicate(e: &Expr, ctx: &Ctx) -> bool {
+    let simple = |x: &Expr| matches!(x, Expr::Var(_) | Expr::Const(_) | Expr::Lit(..));
+    let atomic = |x: &Expr| {
+        x.const_id()
+            .is_some_and(|id| matches!(ctx.kind(id), TermKind::Iri | TermKind::BNode))
+    };
+    match e {
+        Expr::Const(_) | Expr::Lit(..) | Expr::Bound(_) | Expr::Exists(_) => true,
+        Expr::SameTerm(a, b) => simple(a) && simple(b),
+        Expr::Eq(a, b) => (atomic(a) && simple(b)) || (simple(a) && atomic(b)),
+        Expr::In(a, l, _) => simple(a) && l.iter().all(atomic),
+        Expr::Call(
+            Func::Builtin(Function::IsIri | Function::IsBlank | Function::IsLiteral),
+            args,
+        ) => args.iter().all(simple),
+        _ => false,
+    }
+}
+
 /// The variables of `e` whose decoded values its evaluation reads. A variable compared
 /// with a constant IRI or blank node, by `=`, `!=` or `IN`, is answered from term ids and
 /// kinds, and so is one under `sameTerm`, `isIRI`, `isBlank`, `isLiteral` or `BOUND`. An
@@ -1842,20 +1863,10 @@ pub fn needs_values(e: &Expr) -> bool {
 /// bare variable, whose decoded value some callers sort or hash on. Leaving a variable
 /// out never changes an answer, since its rows then read their values one at a time.
 pub fn value_vars(e: &Expr, ctx: &Ctx, out: &mut Vec<VarId>) {
-    let simple = |x: &Expr| matches!(x, Expr::Var(_) | Expr::Const(_) | Expr::Lit(..));
-    let atomic = |x: &Expr| {
-        x.const_id()
-            .is_some_and(|id| matches!(ctx.kind(id), TermKind::Iri | TermKind::BNode))
-    };
+    if id_predicate(e, ctx) {
+        return;
+    }
     match e {
-        Expr::Const(_) | Expr::Lit(..) | Expr::Bound(_) | Expr::Exists(_) => {}
-        Expr::SameTerm(a, b) if simple(a) && simple(b) => {}
-        Expr::Eq(a, b) if (atomic(a) && simple(b)) || (simple(a) && atomic(b)) => {}
-        Expr::In(a, l, _) if simple(a) && l.iter().all(atomic) => {}
-        Expr::Call(
-            Func::Builtin(Function::IsIri | Function::IsBlank | Function::IsLiteral),
-            args,
-        ) if args.iter().all(simple) => {}
         Expr::Not(a) => value_vars(a, ctx, out),
         Expr::And(a, b) | Expr::Or(a, b) => {
             value_vars(a, ctx, out);
