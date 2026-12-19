@@ -289,14 +289,14 @@ impl CountCache {
         text: MaskTextIdentity,
         preparation: &crate::access::Preparation,
     ) -> Result<Option<MaskSlot>> {
-        let slots = preparation.lock(&self.controlled_masks)?;
-        for (stored, slot) in slots.iter() {
-            if stored.text == text && preparation.compare(&stored.policy, policy)?.is_eq() {
-                return Ok(Some(slot.clone()));
-            }
-        }
         preparation.check()?;
-        Ok(None)
+        if policy.len() > Self::MAX_CACHE_KEY_BYTES {
+            return Ok(None);
+        }
+        let slots = preparation.lock(&self.controlled_masks)?;
+        let slot = slots.get(&MaskKey { policy, text }).cloned();
+        preparation.check()?;
+        Ok(slot)
     }
 
     /// Only complete successful controlled masks enter the non-owning controlled
@@ -310,9 +310,7 @@ impl CountCache {
         value: &Arc<Snapshot>,
         preparation: &crate::access::Preparation,
     ) -> Result<Option<MaskSlot>> {
-        // Keep standard HashMap hashing and any relocation bounded. Large keys
-        // still produce exact views and can reuse live entries through the
-        // controlled comparison path; a cold result simply skips this cache.
+        // Bound hashing, equality and relocation on both lookup and insertion.
         if policy.len() > Self::MAX_CACHE_KEY_BYTES {
             preparation.check()?;
             return Ok(None);
@@ -320,23 +318,9 @@ impl CountCache {
         let _workspace = preparation.reserve(32 << 10)?;
         let mut slots = preparation.lock(&self.controlled_masks)?;
         slots.retain(|_, slot| slot.try_lock().is_none_or(|guard| guard.strong_count() > 0));
-        for (stored, existing) in slots.iter() {
-            preparation.check()?;
-            if stored.policy.len() > Self::MAX_CACHE_KEY_BYTES {
-                preparation.check()?;
-                return Ok(None);
-            }
-            if stored.text == text && preparation.compare(&stored.policy, &policy)?.is_eq() {
-                // Another live controlled builder already holds this key.
-                if existing.try_lock().is_none_or(|g| g.strong_count() > 0) {
-                    preparation.check()?;
-                    return Ok(None);
-                }
-                break;
-            }
-        }
         let key = MaskKey { policy, text };
-        if slots.len() >= Self::VIEW_ENTRIES && !slots.contains_key(&key) {
+        // Retain kept live slots and those locked by a concurrent reader.
+        if slots.len() >= Self::VIEW_ENTRIES || slots.contains_key(&key) {
             preparation.check()?;
             return Ok(None);
         }

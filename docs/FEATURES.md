@@ -136,7 +136,9 @@ Review a proposed merge through a [change request](API.md#change-requests).
 
 The [shape editor](visualization/ontology-workbench.md#visual-shacl-shape-editor)
 defines constraints. [Nested forms](visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)
-use them to edit records in a selected graph. Reviewed fixes check the branch identity
+use them to edit records in a selected graph. Forms and guarded Rust queries
+share [read-view preparation limits](server/README.md#read-view-preparation-limits)
+across permission checks and physical reads. Reviewed fixes check the branch identity
 and commit before writing. The [web UI](visualization/ui-tour.md)
 has a [command palette](visualization/ui-tour.md#app-shell-and-command-palette). Inspect relationships
 in [Explore](visualization/explore-and-query.md#explore) and locations on

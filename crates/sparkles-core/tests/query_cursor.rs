@@ -4553,6 +4553,21 @@ fn streaming_top_k_keeps_only_its_rows_within_the_memory_budget() {
 
 #[test]
 fn a_cursor_deadline_excludes_time_its_consumer_paused() {
+    pause_deadline(None);
+}
+
+#[test]
+fn c29_guarded_cursor_deadline_excludes_consumer_pauses() {
+    use sparkles_core::access::{GraphAccess, GraphRule, Graphs};
+    let mut read = GraphRule::new(["urn:allowed"], &[]);
+    read.default_graph = true;
+    pause_deadline(Some(Arc::new(GraphAccess::graphs(
+        Graphs::Only(read),
+        Graphs::none(),
+    ))));
+}
+
+fn pause_deadline(graphs: Option<Arc<sparkles_core::access::GraphAccess>>) {
     // No step depends on how fast the host runs. Both cursors start with an hour of
     // credited waiting, so their first batches cannot time out. The slow cursor then
     // loses its credit after its deadline has passed, and the paused one keeps it.
@@ -4560,6 +4575,8 @@ fn a_cursor_deadline_excludes_time_its_consumer_paused() {
     let timeout = Duration::from_millis(100);
     let opts = QueryOptions {
         timeout: Some(timeout),
+        max_memory_bytes: graphs.as_ref().map(|_| 32 << 20),
+        graphs,
         ..Default::default()
     };
     let hour = 3_600_000_000_000;

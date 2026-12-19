@@ -394,6 +394,21 @@ pub fn with_stack<R>(depth: usize, f: impl FnOnce() -> R) -> R {
     stacker::maybe_grow(need, need, f)
 }
 
+/// Keep parsing and the lifetime of the parsed algebra on the same stack.
+/// The parser uses about 1.5 MiB at the deepest nesting it accepts. Avoid
+/// measuring the source twice on workers with sufficient stack space.
+pub(super) fn with_parser_stack<R>(query: &str, run: impl FnOnce() -> R) -> R {
+    const PARSE_STACK: usize = 2 << 20;
+    let depth = if stacker::remaining_stack().is_some_and(|left| left >= PARSE_STACK) {
+        0
+    } else {
+        spargebra::nesting::measure(query)
+            .depth
+            .min(MAX_ALGEBRA_DEPTH)
+    };
+    with_stack(depth, run)
+}
+
 /// Ensure at least 256 KiB of stack headroom before recursing across nested `EXISTS`
 /// planning, strict-cursor validation, key-set draining, or per-row evaluation.
 pub(super) fn guard_exists<R>(f: impl FnOnce() -> R) -> R {

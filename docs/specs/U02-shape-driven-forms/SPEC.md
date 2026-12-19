@@ -156,9 +156,9 @@ form graph representation supports them. No truncated nested model is returned a
 
 This admission covers layout preparation and adapter-owned traversal and retention.
 Raw scan work consumes units even when the caller's view filters out a row. Physical
-column and dictionary decoding and permission mask preparation need controlled-reader
-adoption through item 395. Source-shape parsing and prefix metadata admission also
-remain under item 614. The preparation allowance is not a total model heap bound.
+column and dictionary decoding, permission masks and historical selection share the
+[C29 preparation](../C29-bounded-view-preparation/README.md) with these units.
+Source-shape parsing and prefix metadata admission remain under item 614. The preparation allowance is not a total model heap bound.
 
 `GET /$/forms/{ds}?nested=true` and Python's `ds.forms.model(…, nested=True)` return the
 same model. A refused nested model answers the flat model with `nested.refused` set to

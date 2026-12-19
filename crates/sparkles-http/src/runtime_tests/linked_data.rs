@@ -1679,12 +1679,14 @@ graphs = ["http://example.org/cold/g"]
         ),
     ];
 
-    // 1. Cold replay exceeds the 24 KiB cap inside `snapshot_for_limited`.
+    // 1. The cap must cover the live one-triple probe, including preparation of
+    //    the reader's guarded view, while refusing cold replay.
+    let probe_cap = 512 * 1024;
     {
         let mut st =
             AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
         st.auth = auth.clone();
-        st.limits.query_memory_bytes = Some(24 * 1024);
+        st.limits.query_memory_bytes = Some(probe_cap);
         let st = Arc::new(st);
         let cold_ds = crate::dataset(&st, "cold_ds")
             .ok()
@@ -1694,12 +1696,12 @@ graphs = ["http://example.org/cold/g"]
                 cold_ds.store.snapshot_at_limited_bytes(
                     &sparkles::history::At::Snapshot("cold".to_string()),
                     &sparkles::history::HistoryOptions::default(),
-                    24 * 1024,
+                    probe_cap,
                 ),
                 Err(sparkles::Error::BudgetExceeded(b))
                     if b.kind == sparkles::BudgetKind::Memory
             ),
-            "cold replay must exceed 24 KiB"
+            "cold replay must exceed {probe_cap} bytes"
         );
         let app = crate::router(st.clone());
 
@@ -1718,6 +1720,17 @@ graphs = ["http://example.org/cold/g"]
                 r.text()
             );
         }
+
+        let live = send(
+            &app,
+            get_req(
+                &format!("/$/ld?iri={}", enc("http://example.org/cold/PublicTerm")),
+                Some("text/turtle"),
+                Some(&pub_auth),
+            ),
+        )
+        .await;
+        assert_eq!(live.status, StatusCode::SEE_OTHER, "{}", live.text());
 
         let auth_cold = send(
             &app,
@@ -1739,7 +1752,7 @@ graphs = ["http://example.org/cold/g"]
         );
     }
 
-    // 2. Use an in-memory retained snapshot whose retained delta (~60+ KiB) exceeds the
+    // 2. Use an in-memory retained snapshot whose retained delta exceeds the
     //    live 1-triple probe's memory footprint so `snapshot_for_limited` succeeds under
     //    `mem_cap = mem_retained + 1024`, the post-replay ACL-filtered `sparql::query()`
     //    fails under the 1 KiB remainder, and `live_is_readable` still succeeds under the
@@ -1847,12 +1860,11 @@ graphs = ["http://example.org/cold/g"]
             )
             .unwrap();
         assert!(
-            mem_retained > 24 * 1024,
-            "expected in-memory retained snapshot > 24 KiB, got {mem_retained}"
+            mem_retained > probe_cap,
+            "expected retained snapshot above {probe_cap} bytes, got {mem_retained}"
         );
         // Bounded lookup needs 1 KiB (`READ_METADATA_BYTES`) headroom above `mem_retained`,
-        // leaving 1 KiB for `sparql::query()` while full `mem_cap` (> 25 KiB) easily runs
-        // the live 1-triple readability probe.
+        // leaving 1 KiB for `sparql::query()`. Check the live probe under the full cap below.
         let mem_cap = mem_retained + 1024;
 
         let (mem_snap, _, check_retained) = mem_ds
@@ -1968,23 +1980,24 @@ graphs = ["http://example.org/cold/g"]
             dir.path(),
             StoreOptions::default(),
             Duration::from_secs(30),
-            Some(256 * 1024),
+            Some(2 * probe_cap),
         )
         .unwrap();
         st.auth = auth.clone();
-        st.limits.query_memory_bytes = Some(128 * 1024);
+        st.limits.query_memory_bytes = Some(probe_cap);
         let st = Arc::new(st);
         let warm_ds = crate::dataset(&st, "cold_ds")
             .ok()
             .expect("cold_ds dataset");
-        warm_ds
-            .store
-            .snapshot_at_limited_bytes(
+        let lookup = |cap| {
+            warm_ds.store.snapshot_at_limited_bytes(
                 &sparkles::history::At::Snapshot("cold".to_string()),
                 &sparkles::history::HistoryOptions::default(),
-                64 * 1024 * 1024,
+                cap,
             )
-            .unwrap();
+        };
+        lookup(64 * 1024 * 1024).unwrap();
+        lookup(probe_cap).expect("warm lookup must fit before exhausting the query budget");
 
         let mut hdrs = HeaderMap::new();
         hdrs.insert(header::AUTHORIZATION, pub_auth.parse().unwrap());

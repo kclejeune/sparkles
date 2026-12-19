@@ -10,7 +10,7 @@
 use super::*;
 use crate::store::WriteTxn;
 use oxrdf::{BlankNode, NamedOrBlankNode};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 pub(super) const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
 pub(super) const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest";
@@ -244,26 +244,33 @@ fn graph_name(g: Option<&str>) -> GraphName {
     })
 }
 
-/// The quad of ids at `snap`, or `None` when a term is unknown.
-fn quad_of(snap: &Snapshot, q: [Id; 4]) -> Option<Quad> {
-    let subject = match snap.term(q[0])? {
-        Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
-        Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
-        _ => return None,
+/// An unknown term is distinct from a refused read, including when checking
+/// incoming references on the original, unmasked state.
+fn quad_of(read: &Reader<'_>, q: [Id; 4]) -> Result<Option<Quad>> {
+    let subject = match read.term(q[0])? {
+        Some(Term::NamedNode(n)) => NamedOrBlankNode::NamedNode(n),
+        Some(Term::BlankNode(b)) => NamedOrBlankNode::BlankNode(b),
+        _ => return Ok(None),
     };
-    let Term::NamedNode(predicate) = snap.term(q[1])? else {
-        return None;
+    let Some(predicate) = read.iri(q[1])? else {
+        return Ok(None);
     };
     let graph = if q[3] == Id::DEFAULT_GRAPH {
         GraphName::DefaultGraph
+    } else if q[3].tag() == crate::id::Tag::BNode {
+        let Some(Term::BlankNode(b)) = read.term(q[3])? else {
+            return Ok(None);
+        };
+        GraphName::BlankNode(b)
     } else {
-        match snap.term(q[3])? {
-            Term::NamedNode(n) => GraphName::NamedNode(n),
-            Term::BlankNode(b) => GraphName::BlankNode(b),
-            _ => return None,
-        }
+        let Some(name) = read.iri(q[3])? else {
+            return Ok(None);
+        };
+        GraphName::NamedNode(NamedNode::new_unchecked(name))
     };
-    Some(Quad::new(subject, predicate, snap.term(q[2])?, graph))
+    Ok(read
+        .term(q[2])?
+        .map(|object| Quad::new(subject, NamedNode::new_unchecked(predicate), object, graph)))
 }
 
 /// The quads that removing the stored blank nodes `roots` deletes with them: for each
@@ -280,15 +287,20 @@ fn subtree_at(
     roots: &[Term],
     deleted: &[Quad],
 ) -> Result<Vec<Quad>> {
-    let mut gone: BTreeSet<String> = deleted.iter().map(|q| q.to_string()).collect();
+    let prep = &view.limits.read;
+    let mut scratch = prep.reserve(0)?;
+    let mut gone = quad_keys(deleted, prep, &mut scratch)?;
     let mut out = Vec::new();
     let mut done = BTreeSet::new();
-    let mut work: VecDeque<Term> = roots.iter().cloned().collect();
+    let mut work = Vec::new();
+    room_for(&mut work, roots.len(), prep, &mut scratch)?;
+    for root in roots {
+        work.push(copy_term(root, prep, &mut scratch)?);
+    }
     let everything = Reader {
         scope: None,
         snap: raw.clone(),
         access: None,
-        bound: None,
         masked: false,
         limits: view.limits.clone(),
     };
@@ -297,21 +309,27 @@ fn subtree_at(
             "removing nested values would read more than {MAX_SUBTREE_QUADS} quads of one node"
         ))
     };
-    while let Some(node) = work.pop_front() {
+    let mut next = 0;
+    while next < work.len() {
+        let current = next;
+        next += 1;
+        let node = &work[current];
         view.limits.unit()?;
-        if done.contains(&node.to_string()) {
+        let key = render(node, prep, &mut scratch)?;
+        if done.contains(&key) {
             continue;
         }
-        let Some(id) = raw.lookup_term(&node) else {
+        let Some(id) = everything.lookup_term(node)? else {
             continue;
         };
         // another quad still refers to the node: only the removed edges go, and the
         // node is looked at again if a later deletion removes that reference
         let mut referenced = false;
         let refs = everything.scan(Perm::Osp, &[id.0], MAX_SUBTREE_QUADS + 1)?;
-        for q in &refs {
-            match quad_of(raw, *q) {
-                Some(quad) if gone.contains(&quad.to_string()) => {}
+        for q in &refs.values {
+            let mut row = prep.reserve(0)?;
+            match quad_of(&everything, *q)? {
+                Some(quad) if gone.contains(&render(&quad, prep, &mut row)?) => {}
                 _ => {
                     referenced = true;
                     break;
@@ -321,35 +339,41 @@ fn subtree_at(
         if referenced {
             continue;
         }
-        if refs.len() > MAX_SUBTREE_QUADS {
+        if refs.values.len() > MAX_SUBTREE_QUADS {
             return Err(too_many());
         }
-        done.insert(node.to_string());
-        let Some(vid) = view.snap.lookup_term(&node) else {
+        scratch.grow_by(768)?;
+        done.insert(key);
+        let Some(vid) = view.lookup_term(node)? else {
             continue;
         };
         let own = view.scan(Perm::Spo, &[vid.0], MAX_SUBTREE_QUADS + 1)?;
-        if own.len() > MAX_SUBTREE_QUADS {
+        if own.values.len() > MAX_SUBTREE_QUADS {
             return Err(too_many());
         }
-        for q in own {
-            let Some(graph) = view.graph(q[3])? else {
+        for &q in &own.values {
+            let mut graph_held = view.limits.read.reserve(0)?;
+            let Some(graph) = view.graph(q[3], &mut graph_held)? else {
                 continue;
             };
             if !writable_in(write, graph.as_deref()) {
                 return Err(Error::NotPermitted(format!(
-                    "removing the nested value {node} would delete a quad in {}, which you \
+                    "removing the nested value {} would delete a quad in {}, which you \
                      cannot write",
+                    work[current],
                     graph.map_or("the default graph".into(), |g| format!("<{g}>"))
                 )));
             }
-            let Some(quad) = quad_of(&view.snap, q) else {
+            let Some(quad) = quad_of(view, q)? else {
                 continue;
             };
-            if gone.insert(quad.to_string()) {
+            scratch.grow_by(768)?;
+            if gone.insert(render(&quad, prep, &mut scratch)?) {
                 if let Term::BlankNode(_) = &quad.object {
-                    work.push_back(quad.object.clone());
+                    room_for(&mut work, 1, prep, &mut scratch)?;
+                    work.push(copy_term(&quad.object, prep, &mut scratch)?);
                 }
+                room_for(&mut out, 1, prep, &mut view.limits.held.lock())?;
                 out.push(quad);
                 if out.len() > MAX_SUBTREE_QUADS {
                     return Err(Error::invalid(format!(
@@ -478,7 +502,17 @@ impl Built {
                 .plan_fields(changes, i, &nodes, change, track, &mut acc)?;
         }
         // the removed children's own quads, when nothing else refers to them
-        let mut edges = acc.del.clone();
+        let mut edges = Vec::new();
+        if !acc.removed.is_empty() {
+            let prep = &self.limits.read;
+            let mut held = self.limits.held.lock();
+            room_for(&mut edges, acc.del.len(), prep, &mut held)?;
+            for q in &acc.del {
+                held.grow_by(rendered_len(q, prep)? as u64)?;
+                admit_boxes(&q.object, &mut held)?;
+                edges.push(q.clone());
+            }
+        }
         let subtree = if acc.removed.is_empty() {
             Vec::new()
         } else {
@@ -506,7 +540,7 @@ impl Built {
                 self.change_quad(&mut acc.quads, &subject, &q.predicate, &q.object, g)?;
             }
         }
-        let subtree_keys = subtree.iter().map(|q| q.to_string()).collect();
+        let subtree_keys = quad_keys(&subtree, &self.limits.read, &mut self.limits.held.lock())?;
         acc.del.extend(subtree);
         // a change whose only nodes are lost answers their conflicts instead
         if acc.del.is_empty() && acc.ins.is_empty() && lost.is_empty() {
@@ -568,12 +602,15 @@ impl Built {
         }];
         let mut anchors = Vec::new();
         let mut lost: Vec<FieldConflict> = Vec::new();
-        let mut lost_labels: BTreeSet<String> = BTreeSet::new();
+        let mut lost_labels = BTreeSet::new();
         if change.nested.is_empty() {
             return Ok((nodes, anchors, lost));
         }
+        let mut labels = self.limits.read.reserve(0)?;
         let mut seen = BTreeSet::new();
         for e in &change.nested {
+            // Both the seen and lost sets borrow their labels from the change.
+            labels.grow_by(2 * 768)?;
             if !seen.insert(e.node.as_str()) {
                 return Err(Error::invalid(format!(
                     "nested: _:{} has two entries",
@@ -592,7 +629,7 @@ impl Built {
                 if let Some(p) = &e.parent
                     && lost_labels.contains(p.as_str())
                 {
-                    lost_labels.insert(e.node.as_str().to_string());
+                    lost_labels.insert(e.node.as_str());
                     continue;
                 }
                 let Some(pi) = (match &e.parent {
@@ -672,16 +709,27 @@ impl Built {
                 let anchor_graph = values
                     .iter()
                     .find(|v| v.term == child_term)
-                    .map(|v| v.graph.clone());
+                    .map(|v| v.graph.as_deref());
                 let Some(anchor_graph) = anchor_graph else {
-                    lost_labels.insert(e.node.as_str().to_string());
+                    lost_labels.insert(e.node.as_str());
                     if !lost.iter().any(|c| {
-                        c.id == e.field && c.node == parent.label.clone().map(Term::BlankNode)
+                        c.id == e.field
+                            && match (&c.node, &parent.label) {
+                                (None, None) => true,
+                                (Some(Term::BlankNode(a)), Some(b)) => a == b,
+                                _ => false,
+                            }
                     }) {
+                        let prep = &self.limits.read;
+                        let mut held = self.limits.held.lock();
+                        room_for(&mut lost, 1, prep, &mut held)?;
+                        let mut now = Vec::new();
+                        room_for(&mut now, values.len(), prep, &mut held)?;
+                        now.extend(values.into_iter().map(|v| v.term));
                         lost.push(FieldConflict {
-                            id: e.field.clone(),
-                            node: parent.label.clone().map(Term::BlankNode),
-                            now: values.into_iter().map(|v| v.term).collect(),
+                            id: prep.copy_string(&e.field, &mut held)?,
+                            node: copy_label(parent.label.as_ref(), &mut held)?,
+                            now,
                         });
                     }
                     continue;
@@ -699,15 +747,26 @@ impl Built {
                         ))
                     })?;
                 let shapes = pooled.shapes.to_vec();
+                let prep = &self.limits.read;
+                let anchor_graph = anchor_graph
+                    .map(|g| prep.copy_string(g, &mut self.limits.held.lock()))
+                    .transpose()?;
                 let built = self.child(&child_term, &shapes, Some(anchor_graph))?;
+                let mut held = self.limits.held.lock();
+                room_for(&mut anchors, 1, prep, &mut held)?;
                 anchors.push(Anchor {
-                    parent: parent.term.clone(),
-                    parent_node: parent.label.clone().map(Term::BlankNode),
-                    field: e.field.clone(),
-                    path: f.path.clone(),
-                    child: child_term.clone(),
-                    target: built.target.clone(),
+                    parent: copy_term(&parent.term, prep, &mut held)?,
+                    parent_node: copy_label(parent.label.as_ref(), &mut held)?,
+                    field: prep.copy_string(&e.field, &mut held)?,
+                    path: copy_path(&f.path, &mut held)?,
+                    child: copy_term(&child_term, prep, &mut held)?,
+                    target: built
+                        .target
+                        .as_deref()
+                        .map(|g| prep.copy_string(g, &mut held))
+                        .transpose()?,
                 });
+                drop(held);
                 nodes.push(Node {
                     term: child_term,
                     built: Owner::Child(Box::new(built)),
@@ -826,12 +885,10 @@ impl Built {
             };
             let stored = read.values(focus, &f.path)?;
             let remove = |acc: &mut Acc, v: &Term| -> Result<()> {
-                let graphs: Vec<Option<String>> = stored
-                    .iter()
-                    .filter(|s| s.term == *v)
-                    .map(|s| s.graph.clone())
-                    .collect();
-                for g in &graphs {
+                let mut found = false;
+                for value in stored.iter().filter(|s| s.term == *v) {
+                    found = true;
+                    let g = &value.graph;
                     if !self.writable_graph(g.as_deref()) {
                         return Err(Error::NotPermitted(format!(
                             "field {}{on}: the value {v} is in a graph you cannot write",
@@ -852,7 +909,12 @@ impl Built {
                 }
                 match v {
                     Term::NamedNode(_) => acc.touched.push(v.clone()),
-                    Term::BlankNode(_) if !graphs.is_empty() => acc.removed.push(v.clone()),
+                    Term::BlankNode(_) if found => {
+                        let prep = &self.limits.read;
+                        let mut held = self.limits.held.lock();
+                        room_for(&mut acc.removed, 1, prep, &mut held)?;
+                        acc.removed.push(copy_term(v, prep, &mut held)?);
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -914,13 +976,9 @@ impl Built {
                         c.field
                     )));
                 }
-                // the stored list goes, with its cells
-                let old: Vec<Term> = stored.iter().map(|v| v.term.clone()).collect();
-                let mut done = BTreeSet::new();
-                for v in &old {
-                    if done.insert(v.to_string()) {
-                        remove(acc, v)?;
-                    }
+                // The single stored list goes, with its cells.
+                if let Some(head) = stored.first() {
+                    remove(acc, &head.term)?;
                 }
                 let first = NamedNode::new_unchecked(RDF_FIRST);
                 let rest = NamedNode::new_unchecked(RDF_REST);
@@ -988,11 +1046,14 @@ impl Built {
                 .any(|x| x.id == c.field && x.focus == *focus)
                 && !node.new
             {
+                let prep = &self.limits.read;
+                let mut held = self.limits.held.lock();
+                room_for(&mut acc.changed, 1, prep, &mut held)?;
                 acc.changed.push(Changed {
-                    focus: focus.clone(),
-                    node: node.label.clone().map(Term::BlankNode),
-                    id: c.field.clone(),
-                    path: f.path.clone(),
+                    focus: copy_term(focus, prep, &mut held)?,
+                    node: copy_label(node.label.as_ref(), &mut held)?,
+                    id: prep.copy_string(&c.field, &mut held)?,
+                    path: copy_path(&f.path, &mut held)?,
                     list: is_list,
                 });
             }
@@ -1052,36 +1113,168 @@ struct Check {
     changed: Changed,
     /// the loaded values' keys, sorted for a set and in order for a list
     want: Vec<String>,
-    planned: BTreeSet<(String, Option<String>)>,
+    planned: Vec<(String, Option<String>)>,
 }
 
-fn placed(values: &[FormValue]) -> BTreeSet<(String, Option<String>)> {
-    values
-        .iter()
-        .map(|v| (v.term.to_string(), v.graph.clone()))
-        .collect()
-}
-
-/// The keys a field's values compare by: the distinct terms of a field, or the members
-/// of a list field's lists in order.
-fn keys(read: &Reader<'_>, values: &[FormValue], list: bool) -> Result<(Vec<String>, Vec<Term>)> {
-    if !list {
-        let s = set(&mut values.iter().map(|v| v.term.clone()));
-        return Ok((s.keys().cloned().collect(), s.into_values().collect()));
+fn placed(
+    values: &[FormValue],
+    read: &Preparation,
+    held: &mut Reservation,
+) -> Result<Vec<(String, Option<String>)>> {
+    let mut out = Vec::new();
+    room_for(&mut out, values.len(), read, held)?;
+    for value in values {
+        let graph = value
+            .graph
+            .as_deref()
+            .map(|g| read.copy_string(g, held))
+            .transpose()?;
+        out.push((render(&value.term, read, held)?, graph));
     }
-    let mut terms = Vec::new();
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// Ordinary fields borrow the terms already admitted by the reader. Only
+/// list expansion needs to retain newly read terms. Keys are comparison scratch.
+struct Compared<'a> {
+    rows: Vec<(String, std::borrow::Cow<'a, Term>)>,
+    _scratch: Reservation,
+}
+
+fn keys<'a>(read: &Reader<'_>, values: &'a [FormValue], list: bool) -> Result<Compared<'a>> {
+    use std::borrow::Cow;
+    let prep = &read.limits.read;
+    let mut scratch = prep.reserve(0)?;
+    let mut rows = Vec::new();
     let mut heads = BTreeSet::new();
     for v in values {
-        if !heads.insert(v.term.to_string()) {
-            continue;
-        }
-        match read.list_items(&v.term)? {
-            Some(items) => terms.extend(items.into_iter().map(|i| i.term)),
-            // not a list now: compare by the value itself, which no member list equals
-            None => terms.push(v.term.clone()),
+        let key = render(&v.term, prep, &mut scratch)?;
+        if list {
+            if heads.contains(&key) {
+                continue;
+            }
+            // A B-tree leaf and a branch cover a split, including the root.
+            scratch.grow_by(768)?;
+            heads.insert(key);
+            if let Some(items) = read.list_items(&v.term)? {
+                room_for(&mut rows, items.len(), prep, &mut scratch)?;
+                for item in items {
+                    rows.push((
+                        render(&item.term, prep, &mut scratch)?,
+                        Cow::Owned(item.term),
+                    ));
+                }
+                continue;
+            }
+            // A formerly well-formed list is now compared by its head.
+            room_for(&mut rows, 1, prep, &mut scratch)?;
+            rows.push((render(&v.term, prep, &mut scratch)?, Cow::Borrowed(&v.term)));
+        } else {
+            room_for(&mut rows, 1, prep, &mut scratch)?;
+            rows.push((key, Cow::Borrowed(&v.term)));
         }
     }
-    Ok((terms.iter().map(|t| t.to_string()).collect(), terms))
+    if !list {
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        rows.dedup_by(|a, b| a.0 == b.0);
+    }
+    Ok(Compared {
+        rows,
+        _scratch: scratch,
+    })
+}
+
+/// Keep conflict copies charged independently of the snapshot comparison.
+/// An optimistic check can hand them to a writer-lock callback or a preview.
+pub(super) struct Conflicts {
+    pub(super) values: Vec<FieldConflict>,
+    held: Reservation,
+}
+
+impl Conflicts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub(super) fn append(
+        &mut self,
+        lost: &mut Vec<FieldConflict>,
+        prep: &Preparation,
+    ) -> Result<()> {
+        room_for(&mut self.values, lost.len(), prep, &mut self.held)?;
+        self.values.append(lost);
+        Ok(())
+    }
+
+    fn push(
+        &mut self,
+        id: &str,
+        node: Option<&Term>,
+        compared: &Compared<'_>,
+        prep: &Preparation,
+    ) -> Result<()> {
+        room_for(&mut self.values, 1, prep, &mut self.held)?;
+        let mut now = Vec::new();
+        room_for(&mut now, compared.rows.len(), prep, &mut self.held)?;
+        for (_, term) in &compared.rows {
+            now.push(copy_term(term, prep, &mut self.held)?);
+        }
+        self.values.push(FieldConflict {
+            id: prep.copy_string(id, &mut self.held)?,
+            node: node
+                .map(|t| copy_term(t, prep, &mut self.held))
+                .transpose()?,
+            now,
+        });
+        Ok(())
+    }
+}
+
+fn copy_term(term: &Term, prep: &Preparation, held: &mut Reservation) -> Result<Term> {
+    // Rendering bounds the lexical backing, including escaped values. Each
+    // embedded triple also has a separately allocated box.
+    held.grow_by(rendered_len(term, prep)? as u64)?;
+    admit_boxes(term, held)?;
+    Ok(term.clone())
+}
+
+fn admit_boxes(term: &Term, held: &mut Reservation) -> Result<()> {
+    let mut inner = term;
+    while let Term::Triple(t) = inner {
+        held.grow_by(size_of::<oxrdf::Triple>() as u64)?;
+        inner = &t.object;
+    }
+    Ok(())
+}
+
+fn copy_path(path: &FieldPath, held: &mut Reservation) -> Result<FieldPath> {
+    let predicate = path
+        .predicate()
+        .ok_or_else(|| Error::invalid("complex path in form change"))?;
+    held.grow_by(predicate.as_str().len() as u64)?;
+    Ok(path.clone())
+}
+
+fn copy_label(label: Option<&BlankNode>, held: &mut Reservation) -> Result<Option<Term>> {
+    if let Some(label) = label {
+        held.grow_by(label.as_str().len() as u64)?;
+    }
+    Ok(label.cloned().map(Term::BlankNode))
+}
+
+fn quad_keys(
+    quads: &[Quad],
+    prep: &Preparation,
+    held: &mut Reservation,
+) -> Result<BTreeSet<String>> {
+    let mut keys = BTreeSet::new();
+    for quad in quads {
+        held.grow_by(768)?;
+        keys.insert(render(quad, prep, held)?);
+    }
+    Ok(keys)
 }
 
 /// What a save checks again under the writer lock.
@@ -1098,15 +1291,19 @@ pub(super) struct Guard {
     policy: String,
     /// the root's target graph as planned
     target: Option<String>,
+    _held: Reservation,
 }
 
 impl Guard {
     /// The checks of a plan: `change.expect` (or a nested entry's `expect`) must name
     /// every changed field of an existing node.
-    pub(super) fn of(built: &Built, plan: &Plan, change: &FormChange) -> Result<Guard> {
+    pub(super) fn of(built: &Built, plan: &mut Plan, change: &FormChange) -> Result<Guard> {
         let read = built.read()?;
+        let prep = &read.limits.read;
+        let mut held = prep.reserve(0)?;
         let mut checks = Vec::new();
-        for c in &plan.changed {
+        room_for(&mut checks, plan.changed.len(), prep, &mut held)?;
+        for c in plan.changed.drain(..) {
             let expect = match &c.node {
                 None => &change.expect,
                 Some(Term::BlankNode(b)) => change
@@ -1117,39 +1314,56 @@ impl Guard {
                     .ok_or_else(|| Error::invalid("nested: an entry went missing"))?,
                 Some(_) => unreachable!("nested nodes are blank"),
             };
-            let on = match &c.node {
-                None => String::new(),
-                Some(n) => format!(" of {n}"),
-            };
-            let want = expect.get(&c.id).ok_or_else(|| {
-                Error::invalid(format!(
+            let Some(expected) = expect.get(&c.id) else {
+                let on = c
+                    .node
+                    .as_ref()
+                    .map(|n| format!(" of {n}"))
+                    .unwrap_or_default();
+                return Err(Error::invalid(format!(
                     "expect: give the values the form loaded for field {}{on}",
                     c.id
-                ))
-            })?;
-            let want = if c.list {
-                want.iter().map(|t| t.to_string()).collect()
-            } else {
-                set(&mut want.iter().cloned()).into_keys().collect()
+                )));
             };
+            let mut want = Vec::new();
+            room_for(&mut want, expected.len(), prep, &mut held)?;
+            for value in expected {
+                want.push(render(value, prep, &mut held)?);
+            }
+            if !c.list {
+                want.sort_unstable();
+                want.dedup();
+            }
+            let input = read.for_comparison()?;
+            let planned = placed(&input.values(&c.focus, &c.path)?, prep, &mut held)?;
             checks.push(Check {
-                changed: c.clone(),
+                changed: c,
                 want,
-                planned: placed(&read.values(&c.focus, &c.path)?),
+                planned,
             });
         }
+        // Move the plan's guard-only state instead of cloning whole subtrees.
         Ok(Guard {
-            focus: built.focus.clone(),
+            focus: copy_term(&built.focus, prep, &mut held)?,
             new_instance: built.new_class.is_some(),
             checks,
-            anchors: plan.anchors.clone(),
-            removed: plan.removed.clone(),
-            edges: plan.edges.clone(),
-            subtree: plan.subtree.clone(),
+            anchors: std::mem::take(&mut plan.anchors),
+            removed: std::mem::take(&mut plan.removed),
+            edges: std::mem::take(&mut plan.edges),
+            subtree: std::mem::take(&mut plan.subtree),
             write: built.write_access.clone(),
-            scope: built.scope.clone(),
-            policy: built.target_policy.clone(),
-            target: built.target.clone(),
+            scope: built
+                .scope
+                .as_deref()
+                .map(|g| prep.copy_string(g, &mut held))
+                .transpose()?,
+            policy: prep.copy_string(&built.target_policy, &mut held)?,
+            target: built
+                .target
+                .as_deref()
+                .map(|g| prep.copy_string(g, &mut held))
+                .transpose()?,
+            _held: held,
         })
     }
 
@@ -1160,19 +1374,27 @@ impl Guard {
     pub(super) fn differ(
         &self,
         snap: &Arc<Snapshot>,
-        access: Option<&GraphAccess>,
+        access: Option<&Arc<GraphAccess>>,
         limits: &Limits,
-    ) -> Result<(Vec<FieldConflict>, bool)> {
-        let mut read = Reader::new(snap, access)?;
-        read.select(self.scope.as_deref());
-        read.limits = limits.clone();
+    ) -> Result<(Conflicts, bool)> {
+        let current = limits.for_state()?;
+        let bound = access
+            .map(|policy| current.bind(policy, snap))
+            .transpose()?;
+        let mut read = Reader::new(snap, bound.as_deref(), &current)?;
+        read.select(self.scope.as_deref())?;
         // a new instance's IRI must still describe nothing when the write starts
         if self.new_instance && describes(&read, &self.focus)? {
             return Err(used_iri(&self.focus));
         }
-        let mut out: Vec<FieldConflict> = Vec::new();
+        let prep = &current.read;
+        let mut out = Conflicts {
+            values: Vec::new(),
+            held: prep.reserve(0)?,
+        };
         let mut stale = false;
         for a in &self.anchors {
+            let read = read.for_comparison()?;
             let values = read.values(&a.parent, &a.path)?;
             // a child's new values go to a graph that its type or its edge decides
             if let Some(edge) = values.iter().find(|v| v.term == a.child) {
@@ -1180,35 +1402,38 @@ impl Guard {
                     &read,
                     &a.child,
                     &self.policy,
-                    Some(edge.graph.clone()),
+                    Some(
+                        edge.graph
+                            .as_deref()
+                            .map(|g| prep.copy_string(g, &mut read.limits.held.lock()))
+                            .transpose()?,
+                    ),
                 )?;
                 stale |= target != a.target;
             }
             if !values.iter().any(|v| v.term == a.child)
                 && !out
+                    .values
                     .iter()
                     .any(|c| c.id == a.field && c.node == a.parent_node)
             {
-                out.push(FieldConflict {
-                    id: a.field.clone(),
-                    node: a.parent_node.clone(),
-                    now: set(&mut values.into_iter().map(|v| v.term))
-                        .into_values()
-                        .collect(),
-                });
+                out.push(
+                    &a.field,
+                    a.parent_node.as_ref(),
+                    &keys(&read, &values, false)?,
+                    prep,
+                )?;
             }
         }
         for c in &self.checks {
+            let read = read.for_comparison()?;
             let values = read.values(&c.changed.focus, &c.changed.path)?;
-            let (now, terms) = keys(&read, &values, c.changed.list)?;
-            if now != c.want {
-                out.push(FieldConflict {
-                    id: c.changed.id.clone(),
-                    node: c.changed.node.clone(),
-                    now: terms,
-                });
-            } else if placed(&values) != c.planned {
-                stale = true;
+            let now = keys(&read, &values, c.changed.list)?;
+            if !now.rows.iter().map(|row| &row.0).eq(&c.want) {
+                out.push(&c.changed.id, c.changed.node.as_ref(), &now, prep)?;
+            } else {
+                let mut scratch = prep.reserve(0)?;
+                stale |= placed(&values, prep, &mut scratch)? != c.planned;
             }
         }
         if out.is_empty() && !stale {
@@ -1223,8 +1448,133 @@ impl Guard {
                 &self.removed,
                 &self.edges,
             )?;
-            stale = now.iter().map(|q| q.to_string()).collect::<BTreeSet<_>>() != self.subtree;
+            let mut scratch = prep.reserve(0)?;
+            stale = quad_keys(&now, prep, &mut scratch)? != self.subtree;
         }
         Ok((out, stale))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn c29_conflict_keys_admit_clones_and_rendering_before_allocating() {
+    let ds = Dataset::memory();
+    let limits = Limits::of(&QueryOptions {
+        max_memory_bytes: Some(4 << 20),
+        ..Default::default()
+    })
+    .unwrap();
+    let _other = limits.read.reserve((4 << 20) - 8192).unwrap();
+    let read = Reader::new(&ds.store().snapshot(), None, &limits).unwrap();
+    let values = [FormValue {
+        term: Term::Literal(oxrdf::Literal::new_simple_literal("x".repeat(512 << 10))),
+        graph: None,
+        label: None,
+        read_only: false,
+        items: None,
+    }];
+    let (result, largest, _) = super::model_allocations::measured(|| keys(&read, &values, false));
+    assert!(
+        largest < 8192,
+        "unadmitted conflict copy of {largest} bytes"
+    );
+    assert!(matches!(result, Err(Error::BudgetExceeded(_))));
+}
+
+#[cfg(test)]
+#[test]
+fn c29_conflict_copy_outlives_the_comparison_reader() {
+    let ds = Dataset::memory();
+    ds.update(&format!(
+        "INSERT DATA {{ <urn:focus> <urn:p> \"{}\" }}",
+        "x".repeat(4096)
+    ))
+    .unwrap();
+    let limits = Limits::of(&QueryOptions {
+        max_memory_bytes: Some(4 << 20),
+        ..Default::default()
+    })
+    .unwrap();
+    let focus = Term::NamedNode(NamedNode::new_unchecked("urn:focus"));
+    let guard = Guard {
+        focus: focus.clone(),
+        new_instance: false,
+        checks: vec![Check {
+            changed: Changed {
+                focus,
+                node: None,
+                id: "p".into(),
+                path: FieldPath::Predicate(NamedNode::new_unchecked("urn:p")),
+                list: false,
+            },
+            want: vec![],
+            planned: vec![],
+        }],
+        anchors: vec![],
+        removed: vec![],
+        edges: vec![],
+        subtree: Default::default(),
+        write: None,
+        scope: None,
+        policy: "default".into(),
+        target: None,
+        _held: limits.read.reserve(0).unwrap(),
+    };
+    let before = limits.read.used();
+    let (conflicts, stale) = guard.differ(&ds.store().snapshot(), None, &limits).unwrap();
+    assert!(!stale);
+    assert_eq!(conflicts.values[0].now.len(), 1);
+    assert!(limits.read.used() >= before + 4096);
+    assert_eq!(limits.read.used(), before + conflicts.held.bytes());
+    drop(conflicts);
+    assert_eq!(limits.read.used(), before);
+}
+
+#[cfg(test)]
+#[test]
+fn c29_guard_releases_each_fields_comparison_inputs() {
+    let ds = Dataset::memory();
+    ds.update(
+        r#"PREFIX sh: <http://www.w3.org/ns/shacl#>
+        INSERT DATA {
+          GRAPH <urn:shapes> { <urn:S> sh:targetNode <urn:focus> ;
+            sh:property [ sh:path <urn:p> ], [ sh:path <urn:q> ] }
+          GRAPH <urn:data> { <urn:focus> <urn:p> "first" ; <urn:q> "second" }
+        }"#,
+    )
+    .unwrap();
+    let mut change = FormChange {
+        focus: "urn:focus".into(),
+        settings: FormSettings {
+            shapes: ShapesSource::Graphs,
+            graphs: vec!["urn:shapes".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for field in ["<urn:p>", "<urn:q>"] {
+        change.expect.insert(field.into(), vec![]);
+        change.changes.push(FieldChange {
+            field: field.into(),
+            add: vec![Term::Literal(oxrdf::Literal::from(1))],
+            ..Default::default()
+        });
+    }
+    let opts = QueryOptions {
+        max_memory_bytes: Some(8 << 20),
+        ..Default::default()
+    };
+    let limits = Limits::of(&opts).unwrap();
+    let built = ds
+        .forms()
+        .build_for(&ds.store().snapshot(), &change, &opts, &limits)
+        .unwrap();
+    let mut plan = built.plan(&change, false).unwrap();
+    let before = limits.read.used();
+    let guard = Guard::of(&built, &mut plan, &change).unwrap();
+    assert_eq!(guard.checks.len(), 2);
+    assert!(guard.checks.iter().all(|c| c.planned.len() == 1));
+    assert_eq!(limits.read.used(), before + guard._held.bytes());
+    drop(guard);
+    assert_eq!(limits.read.used(), before);
 }

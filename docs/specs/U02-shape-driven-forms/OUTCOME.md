@@ -33,7 +33,7 @@ ordered collection. HTTP tests cover the route members and the bodies, and the b
 has unit tests, mock Playwright tests and real-server Playwright tests of the SKOS forms.
 Node-level alternatives, complex nested paths, blank-named graph contexts with
 model-source admission and the remaining target producers remain under items
-612 to 615, and controlled reader admission remains under item 395.
+612 to 615.
 
 ## Nested library read models
 
@@ -49,8 +49,9 @@ The request shares its preparation allowance across layouts, retained values, fr
 entries and repeated declarations. Node, field, anchor and depth limits refuse the
 whole result. Complex nested paths and matching composite bound comparisons refuse
 before uncontrolled producer work. The [design](SPEC.md#231-nested-read-models-in-the-rust-library)
-records the finite limits, remaining model-source preparation and the separate item 395
-reader boundary.
+records the finite limits and remaining model-source preparation. The physical reader
+shares the request budget with permission masks, retained history and nested work.
+Controlled key lookups preserve stored blank identities for child and conflict checks.
 
 Native store fixtures cover shared and indistinguishable children, cycles, graph
 provenance, graph and predicate grants in both caller orders, retained historical
@@ -81,8 +82,7 @@ next target refuses the check rather than returning a partial conformance report
 Dependency analysis admits owned path normalization, generated prefixes and memo copies before cloning them. Lexical copies charge each 128-byte chunk to the same structural work allowance. SPARQL dependency localization admits directly anchored triples and single path patterns with pure filters. Genuinely global queries still enumerate bounded actual targets. Property functions and potentially computed predicates need their actual read producers. Indirect joins and other unadmitted query-dependency producers refuse the check rather than broadening it to unrelated targets. Streaming predicate and path traversal charges work before retaining new frontier
 entries. Cancellation and one absolute deadline cover discovery and validation. The
 allowance bounds target discovery and its retained state, not the entire SHACL heap or
-the existing cold index decoder. Controlled physical reader integration remains under
-item 395.
+the separate validation engine's cold index decoder.
 
 Form applicability checks admit graph-free target-node expressions before evaluating
 their output. Constants, lists, focus variables, basic list operators, conditionals and

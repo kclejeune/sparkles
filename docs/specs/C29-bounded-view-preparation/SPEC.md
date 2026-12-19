@@ -1,12 +1,9 @@
 # C29: Bounded preparation of read views
 
-> **Status:** implemented in part (Phases 1–2).
+> **Status:** implemented through Phase 3.
 >
-> **Phases:** Additive bounded history reads come first, followed by controlled
-> permission preparation and adoption by callers that require an operation limit.
-> Phase 1 provides bounded historical snapshots. Phase 2 supports controlled masks
-> and the built-in disclosure guard without protection-pattern planning. The remaining
-> Phase 2 work and Phase 3 caller adoption stay open.
+> **Phases:** Phase 1 provides bounded historical reads. Phase 2 prepares permission
+> masks and guard providers. Phase 3 shares the allowance with guarded callers.
 
 ## Goals
 
@@ -185,21 +182,44 @@ index local. A compatible existing index can be reused after retained-state admi
 These checks preserve disclosure visibility; they confer no source authenticity or
 managed-write authority.
 
-Unresolved guard providers nested inside a triple rule or protection graph definition
-also return `Unsupported`. Legacy binding leaves these providers unresolved, and their
-opaque retained state cannot be admitted through the top-level provider contract.
-Static nested guards remain supported.
+Nested graph rules retain their original undecided providers. Binding them against
+the current snapshot would change the policy. `GuardDecision::retain_controlled`
+accounts for provider-owned storage without deciding exemptions. Its default returns
+`Unsupported`. One traversal counts shared provider, rule and protection allocations
+once per view and releases the identity table before building the mask. The disclosure
+guard accounts for its embedded reader policy. The service owns its shared caches.
+Provider chains deeper than 64 embedded policies refuse.
 
-Protection-pattern planning remains explicitly unsupported on this bounded entry
-point. It cannot call the existing unbounded parser or planner and claim the result
-satisfies the cap. C25's exact evidence references are the first production caller.
-Their resolver reads each referenced commit with `Store::snapshot_of_branch_limited`
-and prepares its mask with `masked_controlled` under one shared `Preparation`, and it
-reports an unsupported provider as incomplete rather than absent. The remaining pattern
-and nested-provider accounting work and Phase 3 guarded Dataset and query adoption and
-U02 readers remain under item 395. The physical
-history handles and controlled permission helper do not provide an end-to-end query
-preparation limit for those callers.
+Protection patterns use the same checked source and allowance as the enclosing
+permission view. Before parsing, preparation admits source-dependent scratch and
+estimates resolved IRI storage from the source and declared prefixes. If parser
+backtracking exhausts that estimate, a retry must first admit a larger allowance.
+Parsing, measurement and algebra destruction use the cursor parser's stack
+protection. An allocation-free traversal measures the retained syntax and releases
+surplus expansion credit before the checked planner and executor admit their
+own allocations. The pass set shares the allowance with the still-live query
+result. Conservative syntax admission can refuse a pattern whose final plan
+alone would fit.
+
+Phase 3 applies this contract to restricted eager, prepared and cursor queries
+with a memory cap, pool or grant. In-process `SERVICE` cursors admit their guards
+against the caller's remaining allowance. A timeout or cancellation token alone
+keeps ordinary planning and caching. A policy that permits every read and has
+no guards also keeps this path, even with write-only triple rules. A cursor's
+own deadline excludes consumer pauses. An independently prepared source keeps
+its original absolute deadline. The query context retains the mask and bound
+policy. Dataset snapshots pinned before a query keep their existing ownership. Exact
+evidence references use `Store::snapshot_of_branch_limited` and `masked_controlled`
+under a shared preparation. Unsupported providers yield incomplete evidence.
+
+Form reads use controlled scans, graph and predicate keys, value decoding and
+permission masks. Historical forms retain the selected state through the read.
+Flat fields admit value vectors and temporary sort keys before allocation.
+Each field comparison releases its input values when it finishes. Conflict
+copies stay charged through the preview or save handoff. Nested traversal spends
+its preparation units from the same request. Source-shape parsing and prefix
+metadata remain under U02 item 614. The limits cover the physical reader and
+nested traversal, without imposing a total SHACL heap limit.
 
 Controlled delta-vocabulary lookup probes the vocabulary's index once, holding its
 read lock only for that probe. A key longer than 1 MiB is instead compared entry by

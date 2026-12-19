@@ -205,9 +205,8 @@ fn graph<'a>(
 
 fn iri(snap: &GuardSnapshot<'_>, id: Id, workspace: &mut Workspace<'_>) -> Result<Option<String>> {
     let preparation = workspace.preparation;
-    snap.with_term(preparation, id, |term| match term {
-        Some(oxrdf::Term::NamedNode(node)) => workspace.copy(node.as_str()).map(Some),
-        _ => Ok(None),
+    snap.with_iri(preparation, id, |iri| {
+        iri.map(|name| workspace.copy(name)).transpose()
     })
 }
 

@@ -1870,14 +1870,7 @@ fn open_pattern_cursor_input(
     // A thread with PARSE_STACK left, such as a server worker, parses without
     // measuring the text first, as collected execution does, since the measure
     // scans the text a second time.
-    let parser_depth = if stacker::remaining_stack().is_some_and(|left| left >= PARSE_STACK) {
-        0
-    } else {
-        spargebra::nesting::measure(query)
-            .depth
-            .min(depth::MAX_ALGEBRA_DEPTH)
-    };
-    depth::with_stack(parser_depth, || {
+    depth::with_parser_stack(query, || {
         let (parsed, unlisted) = super::parse_query_for(query, options)?;
         let options: &QueryOptions = &unlisted;
         let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -2265,10 +2258,6 @@ pub fn query_execution_parsed(
     .map_err(|f| f.error)
 }
 
-/// The stack left on a thread that parses without measuring the text first. It covers the
-/// parser at the deepest nesting spargebra accepts, about 1.5 MiB.
-const PARSE_STACK: usize = 2 << 20;
-
 /// [`query_execution`], with the plan of a collected query that failed while it ran, as
 /// [`super::query_with_plan`] gives it.
 pub fn query_execution_with_plan(
@@ -2287,14 +2276,7 @@ pub fn query_execution_with_plan(
     // that, such as a server worker, parses as the eager query APIs do. Measuring the text
     // first would scan it a second time, which costs a small query about 0.5% of its
     // instructions. A smaller thread measures the text and grows its stack to fit.
-    let parser_depth = if stacker::remaining_stack().is_some_and(|left| left >= PARSE_STACK) {
-        0
-    } else {
-        spargebra::nesting::measure(query)
-            .depth
-            .min(depth::MAX_ALGEBRA_DEPTH)
-    };
-    depth::with_stack(parser_depth, move || {
+    depth::with_parser_stack(query, move || {
         let (parsed, unlisted) = super::parse_query_for(query, options)?;
         let options: &QueryOptions = &unlisted;
         let parse_ms = started.elapsed().as_secs_f64() * 1000.0;

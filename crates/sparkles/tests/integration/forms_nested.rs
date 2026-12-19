@@ -147,21 +147,35 @@ fn nested_model_refuses_identity_depth_and_shared_preparation_exhaustion() {
         .nested_model(&req, &Default::default())
         .unwrap_err();
     assert!(error.to_string().contains("depth allowance"));
-    // A smaller request can refuse in the pre-existing target producer before
-    // reaching this adapter. Keep that refusal as a separate diagnostic control.
+    // A tiny request refuses before the reader can start.
     let minimal = QueryOptions {
         max_memory_bytes: Some(128),
         ..Default::default()
     };
-    let early = ds.forms().nested_model(&req, &minimal).unwrap_err();
-    eprintln!("minimal request refusal before adapter preparation: {early}");
+    assert!(matches!(
+        ds.forms().nested_model(&req, &minimal),
+        Err(sparkles::Error::BudgetExceeded(sparkles::Budget {
+            kind: sparkles::BudgetKind::Memory,
+            limit: 128,
+            ..
+        }))
+    ));
     let small = QueryOptions {
         max_memory_bytes: Some(128_000),
         ..Default::default()
     };
     let error = ds.forms().nested_model(&req, &small).unwrap_err();
+    // Physical storage now shares the cap with traversal units. Its
+    // reservation runs out before the separate structural counter.
     assert!(
-        error.to_string().contains("preparation allowance"),
+        matches!(
+            error,
+            sparkles::Error::BudgetExceeded(sparkles::Budget {
+                kind: sparkles::BudgetKind::Memory,
+                limit: 128_000,
+                requested: 128_001,
+            })
+        ),
         "{error}"
     );
     let cancelled = QueryOptions {
@@ -201,8 +215,17 @@ fn nested_preparation_admits_node_group_labels_before_rendering_them() {
         ..Default::default()
     };
     let error = ds.forms().nested_model(&req, &opts).unwrap_err();
+    // Physical storage now shares the cap with traversal units. Its
+    // reservation runs out before the separate structural counter.
     assert!(
-        error.to_string().contains("preparation allowance"),
+        matches!(
+            error,
+            sparkles::Error::BudgetExceeded(sparkles::Budget {
+                kind: sparkles::BudgetKind::Memory,
+                limit: 128_000,
+                requested: 128_001,
+            })
+        ),
         "{error}"
     );
 }
@@ -470,4 +493,99 @@ fn a_self_cycle_that_adds_a_declared_shape_is_expanded_again() {
             .any(|f| f.path == "http://ex/extra")
     );
     assert_eq!(child.anchors.len(), 2);
+}
+
+#[test]
+fn forms_charge_permission_binding_and_value_decoding_to_one_request() {
+    use sparkles::access::{Decider, Exemptions, GuardDecision, GuardSnapshot, Preparation};
+    use sparkles::sparql::pool::QueryPool;
+    struct Guard;
+    impl GuardDecision for Guard {
+        fn exempt(&self, _: &Arc<sparkles::store::Snapshot>) -> Vec<String> {
+            panic!("form reader fell back to uncontrolled binding")
+        }
+        fn exempt_controlled(
+            &self,
+            _: &GuardSnapshot<'_>,
+            prep: &Preparation,
+        ) -> sparkles::Result<Exemptions> {
+            let mut output = Exemptions::new(prep)?;
+            output.push("urn:shapes")?;
+            Ok(output)
+        }
+    }
+    let (ds, req) = dataset(
+        "ex:R sh:targetNode ex:root ; sh:property [ sh:path ex:p ] .",
+        &format!("ex:root ex:p \"{}\" .", "x".repeat(8192)),
+    );
+    let pool = QueryPool::new(32 << 20);
+    let mut opts = QueryOptions {
+        graphs: Some(Arc::new(GraphAccess::graphs(
+            Graphs::All.guarded_by("urn:*", Decider(Arc::new(Guard))),
+            Graphs::none(),
+        ))),
+        pool: Some(pool.clone()),
+        max_memory_bytes: Some(64 << 10),
+        ..Default::default()
+    };
+    for err in [
+        ds.forms().model(&req, &opts).unwrap_err(),
+        ds.forms().nested_model(&req, &opts).unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, sparkles::Error::BudgetExceeded(ref b) if b.kind == sparkles::BudgetKind::Memory),
+            "{err}"
+        );
+    }
+    assert_eq!(pool.granted(), 0);
+    opts.max_memory_bytes = Some(8 << 20);
+    let flat = ds.forms().model(&req, &opts).unwrap();
+    let nested = ds.forms().nested_model(&req, &opts).unwrap();
+    assert_eq!(
+        flat.fields[0].values[0].term,
+        nested.root.fields[0].values[0].term
+    );
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn forms_admit_retained_history_even_when_the_selected_field_is_small() {
+    use sparkles::history::At;
+    use sparkles::sparql::pool::QueryPool;
+    let (ds, mut req) = dataset(
+        "ex:R sh:targetNode ex:root ; sh:property [ sh:path ex:p ] .",
+        &format!(
+            "ex:root ex:p \"before\" . ex:unrelated ex:q \"{}\" .",
+            "x".repeat(512 << 10)
+        ),
+    );
+    ds.store()
+        .create_snapshot("before", &At::Head, None)
+        .unwrap();
+    ds.update("PREFIX ex: <http://ex/> DELETE DATA { ex:root ex:p \"before\" } ; INSERT DATA { ex:root ex:p \"after\" }").unwrap();
+    let pool = QueryPool::new(32 << 20);
+    let mut opts = QueryOptions {
+        max_memory_bytes: Some(128 << 10),
+        pool: Some(pool.clone()),
+        ..Default::default()
+    };
+    let value = |model: &sparkles::forms::FormModel| model.fields[0].values[0].term.to_string();
+    assert_eq!(value(&ds.forms().model(&req, &opts).unwrap()), "\"after\"");
+    req.at = Some(At::Snapshot("before".into()));
+    for _ in 0..2 {
+        assert!(matches!(
+            ds.forms().model(&req, &opts),
+            Err(sparkles::Error::BudgetExceeded(_))
+        ));
+        assert!(matches!(
+            ds.forms().nested_model(&req, &opts),
+            Err(sparkles::Error::BudgetExceeded(_))
+        ));
+        assert_eq!(pool.granted(), 0);
+        opts.max_memory_bytes = Some(16 << 20);
+        let model = ds.forms().nested_model(&req, &opts).unwrap();
+        assert_eq!(value(&model.root), "\"before\"");
+        assert_eq!(pool.granted(), 0);
+        opts.max_memory_bytes = Some(128 << 10);
+    }
 }

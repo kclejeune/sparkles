@@ -117,7 +117,18 @@ endpoints = ["replication"]
 
 ### Read-view preparation limits
 
-Embedded Rust callers bound memory, time, and cancellation for filtered reads via `GraphAccess::masked_controlled` and `Preparation`, retaining the reservation while active ([access control](../ARCHITECTURE.md#engine-enforced-access-control), [bounded preparation](../specs/C29-bounded-view-preparation/README.md)). Guarded `Dataset` queries and [SHACL forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives) do not share this budget.
+Restricted Rust `Dataset` queries with a memory limit, pool or grant share their
+[preparation budget](../specs/C29-bounded-view-preparation/README.md) with execution.
+The budget covers graph selection, protection patterns and retained masks. Local
+`SERVICE` cursors also charge the calling query. Cancellation and deadlines apply
+throughout bounded preparation. A provider that cannot account for its work or
+retained state refuses the read. A timeout or cancellation token alone keeps the
+ordinary query path. Unrestricted reads need no permission view.
+
+`GraphAccess::masked_controlled` accepts an explicit `Preparation`. The returned
+view retains the reservations, bound [graph policy](../ARCHITECTURE.md#engine-enforced-access-control)
+and triple mask. Consumers reading the snapshot directly must apply the graph policy. [SHACL forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)
+use the same controls for physical reads.
 
 ## Configuration and usage
 

@@ -54,7 +54,7 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
-fn measured<T>(run: impl FnOnce() -> T) -> (T, usize, usize) {
+pub(super) fn measured<T>(run: impl FnOnce() -> T) -> (T, usize, usize) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -121,4 +121,101 @@ fn prepared_group_labels_are_admitted_before_model_copy() {
     eprintln!(
         "prepared adapter allocation: baseline_largest={baseline}, refused_largest={refused}, baseline_outside_thread_largest={baseline_outside}, refused_outside_thread_largest={outside}"
     );
+}
+
+#[test]
+fn c29_flat_values_admit_relocation_before_allocating() {
+    let ds = Dataset::memory();
+    let values = (0..2048)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    ds.update(&format!("INSERT DATA {{ <urn:focus> <urn:p> {values} }}"))
+        .unwrap();
+    let limits = Limits::of(&QueryOptions {
+        max_memory_bytes: Some(4 << 20),
+        ..Default::default()
+    })
+    .unwrap();
+    let _other = limits.read.reserve((4 << 20) - (300 << 10)).unwrap();
+    let read = Reader::new(&ds.store().snapshot(), None, &limits).unwrap();
+    let focus = Term::NamedNode(NamedNode::new_unchecked("urn:focus"));
+    let path = FieldPath::Predicate(NamedNode::new_unchecked("urn:p"));
+    let (result, largest, _) = measured(|| read.values(&focus, &path));
+    assert!(
+        largest < size_of::<FormValue>() * 1024,
+        "unadmitted flat field allocation of {largest}"
+    );
+    assert!(matches!(result, Err(Error::BudgetExceeded(_))));
+}
+
+#[test]
+fn c29_covered_predicates_do_not_accumulate_copy_charges() {
+    let ds = Dataset::memory();
+    let iri = format!("urn:{}", "x".repeat(8192));
+    let values = (0..100)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    ds.update(&format!("INSERT DATA {{ <urn:focus> <{iri}> {values} }}"))
+        .unwrap();
+    let limits = Limits::of(&QueryOptions {
+        max_memory_bytes: Some(128 << 10),
+        ..Default::default()
+    })
+    .unwrap();
+    let read = Reader::new(&ds.store().snapshot(), None, &limits).unwrap();
+    let focus = Term::NamedNode(NamedNode::new_unchecked("urn:focus"));
+    let before = limits.read.used();
+    assert!(
+        read.others(&focus, &BTreeSet::from([iri]))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(before, limits.read.used());
+}
+
+#[test]
+fn c29_flat_retention_accepts_deep_triple_terms() {
+    let limits = Limits::of(&QueryOptions {
+        max_memory_bytes: Some(4 << 20),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut term = Term::Literal(oxrdf::Literal::from(1));
+    for _ in 0..crate::nesting::MAX_TRIPLE_TERMS {
+        term = Term::Triple(Box::new(oxrdf::Triple::new(
+            NamedNode::new_unchecked("urn:s"),
+            NamedNode::new_unchecked("urn:p"),
+            term,
+        )));
+    }
+    limits.retained_term(&term, 0).unwrap();
+}
+
+#[test]
+fn c29_flat_sort_refuses_before_rendering_a_large_key() {
+    let ds = Dataset::memory();
+    let limits = Limits::of(&QueryOptions {
+        max_memory_bytes: Some(4 << 20),
+        ..Default::default()
+    })
+    .unwrap();
+    let _other = limits.read.reserve((4 << 20) - 8192).unwrap();
+    let read = Reader::new(&ds.store().snapshot(), None, &limits).unwrap();
+    let mut values = ["x".repeat(512 << 10), "y".into()]
+        .into_iter()
+        .map(|value| FormValue {
+            term: Term::Literal(oxrdf::Literal::new_simple_literal(value)),
+            graph: None,
+            label: None,
+            read_only: false,
+            items: None,
+        })
+        .collect();
+    let before = limits.read.used();
+    let (result, largest, _) = measured(|| read.sort_values(&mut values));
+    assert!(largest < 8192, "unadmitted sort key of {largest} bytes");
+    assert!(matches!(result, Err(Error::BudgetExceeded(_))));
+    assert_eq!(limits.read.used(), before);
 }

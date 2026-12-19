@@ -189,6 +189,9 @@ struct Inner {
     context_bytes: u64,
     cancellation: Option<crate::task::Cancellation>,
     original_controls: Option<QueryControl>,
+    /// Only the execution that creates this root can pause its own deadline.
+    /// Checked reads of independently prepared sources never acquire wait credit.
+    pause: Option<Arc<AtomicU64>>,
     inherited_controls: Option<Box<Preparation>>,
     upstream: Option<Box<Upstream>>,
     external: Option<Box<ExternalSlot>>,
@@ -197,9 +200,6 @@ struct Inner {
 struct Upstream {
     parent: ParentHandle,
     held: Mutex<MemoryLease>,
-    /// Consumer wait credit forwarded by a streaming view rebuild once synchronous mask
-    /// preparation has finished. Zero during mask preparation so the deadline stays fixed.
-    pause: Option<Arc<AtomicU64>>,
 }
 
 impl Drop for Inner {
@@ -302,6 +302,7 @@ impl Preparation {
                 context_bytes: CONTEXT_BYTES,
                 cancellation: None,
                 original_controls: None,
+                pause: None,
                 inherited_controls: None,
                 upstream: None,
                 external: Some(Box::new(ExternalSlot {
@@ -370,6 +371,7 @@ impl Preparation {
                 context_bytes: CONTEXT_BYTES,
                 cancellation: None,
                 original_controls: None,
+                pause: None,
                 inherited_controls: None,
                 upstream: None,
                 external: None,
@@ -387,6 +389,28 @@ impl Preparation {
         deadline: Option<std::time::Instant>,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
         cancellation: Option<crate::task::Cancellation>,
+    ) -> Result<Self> {
+        Self::request_root(opts, deadline, cancel, cancellation, false)
+    }
+
+    /// A guarded query owns its view, unlike a cursor over an existing source.
+    /// Its own deadline can therefore follow the consumer's wait credit.
+    pub(crate) fn for_guarded_query(
+        opts: &crate::sparql::QueryOptions,
+        parent: Option<ParentHandle>,
+    ) -> Result<Self> {
+        match parent {
+            Some(parent) => Self::with_upstream(opts, parent, None, true),
+            None => Self::request_root(opts, None, None, None, true),
+        }
+    }
+
+    fn request_root(
+        opts: &crate::sparql::QueryOptions,
+        deadline: Option<std::time::Instant>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        cancellation: Option<crate::task::Cancellation>,
+        own_deadline: bool,
     ) -> Result<Self> {
         if cancel
             .as_ref()
@@ -426,6 +450,10 @@ impl Preparation {
                 .map_err(|_| Error::invalid("receiving root header size overflow"))
         }
         let mut bytes = arc_bytes::<Inner>()?;
+        let pause = own_deadline && deadline.is_some();
+        if pause {
+            bytes += arc_bytes::<AtomicU64>()?;
+        }
         if opts.cancel.is_none() {
             bytes = bytes
                 .checked_add(arc_bytes::<std::sync::atomic::AtomicBool>()?)
@@ -492,7 +520,8 @@ impl Preparation {
                 grant,
                 context_bytes: bytes,
                 cancellation: opts.cancellation.clone(),
-                original_controls: Some(QueryControl {
+                pause: pause.then(|| Arc::new(AtomicU64::new(0))),
+                original_controls: (!own_deadline).then_some(QueryControl {
                     session_stop: None,
                     cancel,
                     cancellation,
@@ -533,7 +562,7 @@ impl Preparation {
             .cancel
             .clone()
             .map_or_else(Control::none, Control::with_cancel);
-        control.deadline = opts.deadline;
+        control.deadline = opts.effective_deadline(std::time::Instant::now())?;
         if let Some(inherited) = inherited {
             control.progress = inherited.inner.control.progress.clone();
         }
@@ -566,11 +595,11 @@ impl Preparation {
                 context_bytes: bytes,
                 cancellation: opts.cancellation.clone(),
                 original_controls: None,
+                pause: pause_deadline.then(|| Arc::new(AtomicU64::new(0))),
                 inherited_controls: inherited.cloned().map(Box::new),
                 upstream: Some(Box::new(Upstream {
                     parent,
                     held: Mutex::new(held),
-                    pause: pause_deadline.then(|| Arc::new(AtomicU64::new(0))),
                 })),
                 external: None,
             }),
@@ -609,11 +638,11 @@ impl Preparation {
                 context_bytes: bytes,
                 cancellation: None,
                 original_controls: None,
+                pause: None,
                 inherited_controls: None,
                 upstream: Some(Box::new(Upstream {
                     parent,
                     held: Mutex::new(held),
-                    pause: None,
                 })),
                 external: None,
             }),
@@ -625,13 +654,9 @@ impl Preparation {
         Ok(preparation)
     }
 
-    /// Shared wait-credit counter for a view rebuild's own ordinary execution deadline.
-    /// `None` for ordinary checked sources whose absolute deadlines never extend on pause.
-    pub(crate) fn view_rebuild_pause(&self) -> Option<Arc<AtomicU64>> {
-        self.inner
-            .upstream
-            .as_ref()
-            .and_then(|upstream| upstream.pause.clone())
+    /// Queries which create their own view share one pause counter with execution.
+    pub(crate) fn execution_pause(&self) -> Option<Arc<AtomicU64>> {
+        self.inner.pause.clone()
     }
 
     #[doc(hidden)]
@@ -825,6 +850,7 @@ impl Preparation {
                 context_bytes: CONTEXT_BYTES,
                 cancellation: self.inner.cancellation.clone(),
                 original_controls: self.inner.original_controls.clone(),
+                pause: self.inner.pause.clone(),
                 inherited_controls: self.inner.inherited_controls.clone(),
                 upstream: None,
                 external,
@@ -918,11 +944,11 @@ impl Preparation {
                 context_bytes: bytes,
                 cancellation: None,
                 original_controls: None,
+                pause: Some(Arc::new(AtomicU64::new(0))),
                 inherited_controls: None,
                 upstream: Some(Box::new(Upstream {
                     parent,
                     held: Mutex::new(held),
-                    pause: Some(Arc::new(AtomicU64::new(0))),
                 })),
                 external: None,
             }),
@@ -1125,11 +1151,17 @@ impl Preparation {
     /// the room the grant already covers when another grant takes free pool
     /// granules first. Returns the actual reserved allowance and its guard.
     pub(crate) fn reserve_available(&self) -> Result<(u64, Reservation)> {
-        let allowance = self.available_room();
+        self.reserve_up_to(u64::MAX)
+    }
+
+    /// Bound speculative admission by what this operation can actually use.
+    /// Another pool user can win the race between sizing and reservation.
+    pub(crate) fn reserve_up_to(&self, maximum: u64) -> Result<(u64, Reservation)> {
+        let allowance = self.available_room().min(maximum);
         match self.reserve(allowance) {
             Ok(held) => Ok((allowance, held)),
             Err(Error::BudgetExceeded(_)) => {
-                let local = self.room();
+                let local = self.room().min(maximum);
                 let covered = self.inner.grant.as_ref().map_or(local, |grant| {
                     local.min(grant.granted().saturating_sub(grant.used()))
                 });
@@ -1169,7 +1201,7 @@ impl Preparation {
         if let Some(deadline) = self.inner.control.deadline {
             let now = std::time::Instant::now();
             if now >= deadline {
-                let expired = match self.inner.upstream.as_ref().and_then(|u| u.pause.as_ref()) {
+                let expired = match self.inner.pause.as_ref() {
                     Some(pause) => {
                         let paused = Duration::from_nanos(pause.load(Ordering::Relaxed));
                         deadline.checked_add(paused).is_some_and(|end| now >= end)
@@ -1360,7 +1392,8 @@ impl Preparation {
         Ok(false)
     }
 
-    pub(crate) fn allows_named_graph_iri(&self, graphs: &Graphs, iri: &str) -> Result<bool> {
+    /// Test a stored graph IRI without interpreting the name `default` as the default graph.
+    pub fn allows_named_graph_iri(&self, graphs: &Graphs, iri: &str) -> Result<bool> {
         self.check()?;
         let Graphs::Only(rule) = graphs else {
             return Ok(true);
@@ -1443,6 +1476,16 @@ impl Preparation {
         each: impl FnMut([Id; 4]) -> Result<bool>,
     ) -> Result<()> {
         snap.scan_prepared(perm, prefix, self, each)
+    }
+
+    /// Visit live graph IDs once each, admitting scan scratch and checking
+    /// cancellation as the physical cursor seeks to each successive graph.
+    pub fn scan_graph_ids(
+        &self,
+        snap: &Snapshot,
+        each: impl FnMut(Id) -> Result<()>,
+    ) -> Result<()> {
+        snap.scan_graph_ids_prepared(self, each)
     }
 
     /// Check whether `quad` is present in `snap` under this preparation's controls

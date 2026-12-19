@@ -467,16 +467,51 @@ pub fn listed_endpoint(url: &str) -> String {
 /// `scope` narrowed to the graph view `view`, decided for one snapshot: the scope with
 /// the SHA-256 of the view's debug form, which shows each guard's exemptions once they
 /// are decided and is the same in every process of one release.
-pub(crate) fn view_scope(scope: &str, view: &crate::access::GraphAccess) -> String {
+pub(crate) fn view_scope(
+    scope: &str,
+    view: &crate::access::GraphAccess,
+    preparation: Option<&crate::access::Preparation>,
+) -> crate::Result<Arc<str>> {
     use sha2::Digest;
-    let d = sha2::Sha256::digest(format!("{view:?}").as_bytes());
+    // Preserve the legacy Debug digest without assembling an unbounded
+    // second copy of the policy and every exemption in a String.
+    struct PolicyDigest<'a> {
+        digest: sha2::Sha256,
+        control: Option<&'a crate::access::Preparation>,
+        failure: Option<crate::Error>,
+    }
+    impl Write for PolicyDigest<'_> {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            for chunk in text.as_bytes().chunks(4096) {
+                if let Some(control) = self.control
+                    && let Err(error) = control.check()
+                {
+                    self.failure = Some(error);
+                    return Err(std::fmt::Error);
+                }
+                self.digest.update(chunk);
+            }
+            Ok(())
+        }
+    }
+    let mut writer = PolicyDigest {
+        digest: sha2::Sha256::new(),
+        control: preparation,
+        failure: None,
+    };
+    write!(&mut writer, "{view:?}").map_err(|_| {
+        writer
+            .failure
+            .unwrap_or_else(|| crate::Error::invalid("formatting guarded service scope"))
+    })?;
+    let d = writer.digest.finalize();
     let mut out = String::with_capacity(scope.len() + 1 + 64);
     out.push_str(scope);
     out.push('|');
     for b in d {
         let _ = write!(out, "{b:02x}");
     }
-    out
+    Ok(out.into())
 }
 
 /// The most shards a cache of query results has. quick_cache splits the byte budget
@@ -1178,6 +1213,30 @@ mod tests {
                 .map(|i| vec![Some(Term::Literal(Literal::from(i as i64)))])
                 .collect(),
         })
+    }
+
+    #[test]
+    fn guarded_service_scope_keeps_the_debug_digest_and_polls_the_request() {
+        use crate::access::{GraphAccess, Graphs, Preparation};
+        use crate::task::Control;
+        use sha2::Digest;
+        let graph = format!("urn:{}", "é".repeat(8192));
+        let policy = GraphAccess::graphs(Graphs::All.guarded("urn:*", &[graph]), Graphs::none());
+        let digest = sha2::Sha256::digest(format!("{policy:?}"));
+        let prep = Preparation::new(Control::none(), 4096).unwrap();
+        let mut expected = String::from("alice|");
+        for byte in digest {
+            write!(expected, "{byte:02x}").unwrap();
+        }
+        assert_eq!(
+            &*view_scope("alice", &policy, Some(&prep)).unwrap(),
+            &expected
+        );
+        prep.control().cancel.cancel();
+        assert!(matches!(
+            view_scope("alice", &policy, Some(&prep)),
+            Err(crate::Error::Cancelled)
+        ));
     }
 
     #[test]

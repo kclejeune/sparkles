@@ -5562,3 +5562,35 @@ fn asserted_default_union_preserves_graph_permissions_and_explicit_selections() 
         );
     }
 }
+
+#[test]
+fn c29_checked_planning_requires_a_restricted_memory_bounded_read() {
+    let snap = store().snapshot();
+    let restricted = GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(["urn:allowed"], &[])),
+        Graphs::none(),
+    );
+    let mut rules = Arc::unwrap_or_clone(secret_policy().triples.unwrap());
+    rules.rules[0].read = Graphs::All;
+    let write_only = GraphAccess::with_triples(Graphs::All, Graphs::none(), rules);
+    assert!(write_only.reads_everything());
+    assert!(write_only.triples.as_ref().unwrap().limits_writes());
+    for (policy, bytes, checked) in [
+        (restricted.clone(), None, false),
+        (GraphAccess::all(), Some(8 << 20), false),
+        (write_only, Some(8 << 20), false),
+        (secret_policy(), Some(8 << 20), true),
+        (restricted, Some(8 << 20), true),
+    ] {
+        let opts = QueryOptions {
+            graphs: Some(Arc::new(policy)),
+            timeout: Some(std::time::Duration::from_secs(10)),
+            max_memory_bytes: bytes,
+            ..Default::default()
+        };
+        let ctx = make_ctx(snap.clone(), &opts, None, None).unwrap();
+        assert_eq!(ctx.source_preparation.is_some(), checked);
+        assert_eq!(ctx.read_source.is_some(), checked);
+        assert!(ctx.deadline.is_some());
+    }
+}
