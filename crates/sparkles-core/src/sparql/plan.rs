@@ -9628,18 +9628,32 @@ pub(super) fn group(mut child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, 
         && aggs[0].1.expr.is_none()
         && !aggs[0].1.distinct
     {
-        let target_is_hj = matches!(child.kind, Kind::HalfJoin { .. })
-            || (matches!(child.kind, Kind::Project(_))
-                && child.children.len() == 1
-                && matches!(child.children[0].kind, Kind::HalfJoin { .. }));
-        if target_is_hj {
-            let hj = if matches!(child.kind, Kind::HalfJoin { .. }) {
-                child
-            } else {
+        let target = if matches!(child.kind, Kind::Project(_)) && child.children.len() == 1 {
+            &child.children[0]
+        } else {
+            &child
+        };
+        let anti = match target.kind {
+            Kind::HalfJoin { anti } => Some(anti),
+            // MINUS requires a nonempty intersection of the solution domains.
+            // A user variable bound on both sides proves this for every pair.
+            // The implicit GRAPH scope alone never proves it.
+            Kind::Minus { scope }
+                if ctx.opt.anti_join
+                    && target.children[0]
+                        .certain
+                        .iter()
+                        .any(|v| Some(*v) != scope && target.children[1].certain.contains(v)) =>
+            {
+                Some(true)
+            }
+            _ => None,
+        };
+        if let Some(anti) = anti {
+            let hj = if matches!(child.kind, Kind::Project(_)) {
                 child.children.into_iter().next().unwrap()
-            };
-            let Kind::HalfJoin { anti } = hj.kind else {
-                unreachable!()
+            } else {
+                child
             };
             let var = aggs[0].0;
             return Node {
