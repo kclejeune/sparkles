@@ -471,7 +471,7 @@ pub(crate) fn finish_concat(
         return Ok(Id::UNDEF);
     }
     if text.is_empty() {
-        let id = ctx.try_intern_key(&[b'"', crate::id::KEY_SEP])?;
+        let id = ctx.intern_key_checked(&[b'"', crate::id::KEY_SEP])?;
         ctx.check()?;
         return Ok(id);
     }
@@ -501,7 +501,7 @@ pub(crate) fn finish_concat(
     key.copy_within(0..len, 1);
     key[0] = b'"';
     key.push(crate::id::KEY_SEP);
-    let id = ctx.try_intern_key(&key)?;
+    let id = ctx.intern_key_checked(&key)?;
     drop(key);
     drop(_scratch);
     ctx.check()?;
@@ -560,6 +560,11 @@ pub trait Accumulator: Send {
         _retain: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<()> {
         Err(Error::unsupported("this aggregate cannot be merged"))
+    }
+
+    /// Payload transferred or freed by finishing this slot.
+    fn finish_release(&self, _group: usize) -> u64 {
+        0
     }
 
     /// The value of group `group`, which the call takes out of the accumulator.
@@ -4089,6 +4094,10 @@ impl Concat {
 }
 
 impl Accumulator for Concat {
+    fn init_growth(&self, groups: usize) -> u64 {
+        vec_growth(&self.groups, groups)
+    }
+
     fn init(&mut self, groups: usize) {
         for _ in 0..groups {
             self.groups.push(ConcatState {
@@ -4120,7 +4129,7 @@ impl Accumulator for Concat {
                 continue;
             }
             let decode = ctx.charge(0)?;
-            let Some(value) = ctx.value_checked_into(id, &decode)? else {
+            let Some(value) = ctx.decode_checked_with(id, false, |bytes| decode.add(bytes))? else {
                 continue;
             };
             // CONCAT takes only strings
@@ -4140,27 +4149,18 @@ impl Accumulator for Concat {
                 let before = state.text.capacity();
                 let needed = state.text.len().saturating_add(add_len);
                 let next_cap = needed.max(before.saturating_mul(2));
-                // the string and its reallocation coexist while it grows
-                let delta = (next_cap.saturating_sub(before) as u64).saturating_mul(2);
+                // Retain only the new capacity. The old allocation overlaps
+                // the replacement just for the duration of reserve_exact.
+                let _old = budget.charge_scratch(ctx, before as u64)?;
+                let mut delta = (next_cap - before) as u64;
                 if budget.retain(delta).is_err() {
-                    let exact = (needed.saturating_sub(before) as u64).saturating_mul(2);
-                    budget.retain(exact)?;
-                    state.text.reserve_exact(add_len);
-                    let actual =
-                        (state.text.capacity().saturating_sub(before) as u64).saturating_mul(2);
-                    if actual > exact {
-                        budget.retain(actual - exact)?;
-                    }
-                    self.growth += actual.max(exact);
-                } else {
-                    state.text.reserve(next_cap - state.text.len());
-                    let actual =
-                        (state.text.capacity().saturating_sub(before) as u64).saturating_mul(2);
-                    if actual > delta {
-                        budget.retain(actual - delta)?;
-                    }
-                    self.growth += actual.max(delta);
+                    delta = (needed - before) as u64;
+                    budget.retain(delta)?;
                 }
+                state
+                    .text
+                    .reserve_exact(before + delta as usize - state.text.len());
+                self.growth += delta;
             }
             if !state.empty {
                 state.text.push_str(&self.separator);
@@ -4247,6 +4247,10 @@ impl Accumulator for Concat {
         Ok(())
     }
 
+    fn finish_release(&self, group: usize) -> u64 {
+        self.groups[group].text.capacity() as u64
+    }
+
     fn finish(&mut self, ctx: &Ctx, group: usize) -> Result<Id> {
         let state = std::mem::replace(
             &mut self.groups[group],
@@ -4328,6 +4332,10 @@ impl Distinct {
 }
 
 impl Accumulator for Distinct {
+    fn init_growth(&self, groups: usize) -> u64 {
+        self.inner.init_growth(groups)
+    }
+
     fn init(&mut self, groups: usize) {
         self.inner.init(groups);
     }
@@ -4406,6 +4414,10 @@ impl Accumulator for Distinct {
         self.inner.group_bytes()
     }
 
+    fn finish_release(&self, group: usize) -> u64 {
+        self.inner.finish_release(group)
+    }
+
     fn finish(&mut self, ctx: &Ctx, group: usize) -> Result<Id> {
         self.inner.finish(ctx, group)
     }
@@ -4474,6 +4486,10 @@ impl Rows {
 }
 
 impl Accumulator for Rows {
+    fn init_growth(&self, groups: usize) -> u64 {
+        vec_growth(&self.results, groups)
+    }
+
     fn init(&mut self, groups: usize) {
         self.results.extend(std::iter::repeat_n(Id::UNDEF, groups));
     }

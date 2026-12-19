@@ -1683,7 +1683,10 @@ fn run_node<'ctx>(
             }
             super::plan::GroupCountSource::Metadata(c) => metadata_counts(c, &n.vars, counts.len()),
             super::plan::GroupCountSource::Index => {
-                group_count_scan(ctx, spec, &n.vars, counts.len())?
+                let output = group_count_scan(ctx, spec, &n.vars)?;
+                let (table, credit) = output.into_fast_parts()?;
+                output_fast = Some(credit);
+                table
             }
         },
         Kind::CountJoinRuns { var } => {
@@ -2855,26 +2858,28 @@ fn metadata_counts(c: &super::stats::Counts, vars: &[VarId], naggs: usize) -> Ta
 
 /// Count runs of the first free key column of a scan (graph filter / repeated variables /
 /// union-graph dedup applied row by row; plain blocks counted directly).
-fn group_count_scan(ctx: &Ctx, spec: &ScanSpec, vars: &[VarId], naggs: usize) -> Result<Table> {
-    let (keys, counts) = key_runs(ctx, spec)?;
-    let mut t = Table::new(vars.to_vec());
-    let cnt: Vec<Id> = counts
-        .iter()
-        .map(|&c| Id::from_i64(c as i64).unwrap_or(Id::UNDEF))
-        .collect();
-    t.len = keys.len();
-    t.cols[0] = keys;
-    if naggs == 1 {
-        t.cols[1] = cnt;
-    } else {
-        for a in 0..naggs {
-            t.cols[1 + a] = cnt.clone();
+fn group_count_scan<'ctx>(
+    ctx: &'ctx Ctx,
+    spec: &ScanSpec,
+    vars: &[VarId],
+) -> Result<Materialized<'ctx>> {
+    let held = ctx.charge(0)?;
+    let runs = key_run_parts(ctx, spec, &held)?;
+    let mut out = Materialized::empty_fast(ctx, vars, &vars[..1])?;
+    out.reserve_rows(ctx, runs.runs)?;
+    for (keys, counts) in &runs.parts {
+        ctx.check()?;
+        out.table.cols[0].extend_from_slice(keys);
+        for col in &mut out.table.cols[1..] {
+            col.extend(
+                counts
+                    .iter()
+                    .map(|&n| Id::from_i64(n as i64).unwrap_or(Id::UNDEF)),
+            );
         }
     }
-    if let Some(&key) = vars.first() {
-        t.sorted.push(key);
-    }
-    Ok(t)
+    out.table.len = runs.runs;
+    Ok(out)
 }
 
 /// Length of the run of `v` at the start of the sorted slice `col`: a short linear probe

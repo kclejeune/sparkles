@@ -120,17 +120,18 @@ impl Group {
         // Every input row contributes even when a parent requests a tiny prefix.
         loop {
             let (table, _input_charge) = match &mut self.source {
-                Some(reader) => match reader.next_frame()? {
-                    Some((cols, len)) => {
-                        let charge =
-                            OwnedCharge::new(ctx, cols.len() as u64 * len as u64 * 8 + 256)?;
-                        let mut table = Table::new(self.input.clone());
-                        table.cols = cols;
-                        table.len = len;
-                        (table, charge)
-                    }
-                    None => break,
-                },
+                Some(reader) => {
+                    let mut charge = OwnedCharge::new(ctx, 0)?;
+                    let Some((cols, len)) = reader.next_frame_with(|n| charge.resize(n))? else {
+                        break;
+                    };
+                    reader.release_buffer();
+                    let mut table = Table::new(self.input.clone());
+                    table.cols = cols;
+                    table.len = len;
+                    charge.resize(super::capacity_bytes(&table))?;
+                    (table, charge)
+                }
                 None => match child.next(ctx, options, options.batch_rows)? {
                     Some(Buffer { table, charge }) => (table, charge),
                     None => break,
@@ -162,9 +163,16 @@ impl Group {
             if !self.loaded {
                 self.load(ctx, child, options)?;
             }
-            if let Some(table) = self.grouping.output(ctx, vars, cap)? {
+            let rows = self.grouping.output_rows(cap);
+            if rows > 0 {
+                let bytes = (rows as u64 * 8 + 28) * vars.len() as u64 + 128;
+                let charge = OwnedCharge::new(ctx, bytes)?;
+                let table = self
+                    .grouping
+                    .output(ctx, vars, cap)?
+                    .expect("nonempty pass");
                 self.spilled = self.grouping.spilled;
-                let mut output = buffer(ctx, table)?;
+                let mut output = Buffer { table, charge };
                 output.reconcile()?;
                 return Ok(Some(output));
             }

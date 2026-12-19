@@ -35,7 +35,8 @@ use super::binary::{Binary, JoinKey, Mode, NO_ROW, gather};
 use super::{Buffer, CursorOptions, Operator, merge};
 use crate::error::{Error, Result};
 use crate::id::Id;
-use crate::sparql::ctx::{Ctx, RetainedCharge};
+use crate::sparql::charged::Charged;
+use crate::sparql::ctx::{Ctx, OwnedCharge, RetainedCharge};
 use crate::sparql::table::{Table, VarId};
 use crate::spill::{QuerySpill, SpillKind, SpillReader, SpillRun, SpillWriter};
 use std::cmp::Reverse;
@@ -265,6 +266,7 @@ impl Parts {
 /// One partition's join: probe rows and the build files whose rows are their
 /// candidates.
 struct Job {
+    _files: Option<RetainedCharge>,
     builds: Vec<Arc<SpillRun>>,
     /// The probe files, read one after the other. Only the job of an inner join's
     /// unbound build rows has more than one.
@@ -280,6 +282,14 @@ struct Job {
 }
 
 impl Job {
+    /// The vectors of file handles stay with a job through its last
+    /// chunk. Unbound jobs also borrow the keyed jobs' files.
+    fn files(ctx: &Ctx, owned: usize, shared: usize) -> Result<Option<RetainedCharge>> {
+        let handle = size_of::<Arc<SpillRun>>();
+        let run = size_of::<SpillRun>() + 2 * size_of::<usize>();
+        ctx.retained_charge(((owned + shared) * handle + owned * run) as u64)
+    }
+
     fn build_rows(&self) -> u64 {
         self.builds.iter().map(|run| run.rows()).sum()
     }
@@ -329,6 +339,7 @@ struct Pass {
     read: u64,
     /// The probe row numbers of the current probe batch, when the output keeps order.
     seq: Vec<Id>,
+    seq_charge: Option<OwnedCharge>,
     /// Whether the last pass, which emits the rows whose verdict waited, is running.
     finishing: bool,
 }
@@ -664,7 +675,7 @@ pub(super) struct JoinSpill {
     probed: bool,
     /// Original probe positions survive repartitioning, even without output order.
     shared_matches: Option<(Vec<u64>, Option<RetainedCharge>)>,
-    jobs: Vec<Job>,
+    jobs: Charged<Vec<Job>, Option<RetainedCharge>>,
     pass: Option<Pass>,
     spooler: Option<Spooler>,
     /// Whether a pass started reading its probe file again since the output was last
@@ -771,7 +782,7 @@ impl JoinSpill {
             seq: 0,
             probed: false,
             shared_matches: None,
-            jobs: Vec::new(),
+            jobs: Charged::empty(ctx.retained_charge(0)?)?,
             pass: None,
             spooler: None,
             restarted: false,
@@ -899,12 +910,13 @@ impl JoinSpill {
                 continue;
             }
             self.jobs.push(Job {
+                _files: Job::files(ctx, 1 + usize::from(build.is_some()), 0)?,
                 builds: build.iter().cloned().collect(),
                 probes: vec![probe],
                 unbound: in_jobs,
                 level: 0,
                 keyed: !matches!(self.key, JoinKey::Blocks),
-            });
+            })?;
         }
         // The unbound probe rows meet every build file, before the partitions' jobs
         // free them.
@@ -915,12 +927,13 @@ impl JoinSpill {
             let all: Vec<_> = builds.into_iter().flatten().collect();
             if !all.is_empty() || has_unbound || alone {
                 self.jobs.push(Job {
+                    _files: Job::files(ctx, 1, all.len())?,
                     builds: all,
                     probes: vec![probe],
                     unbound: in_jobs,
                     level: MAX_LEVEL,
                     keyed: false,
-                });
+                })?;
             }
         }
         if separate && !every_probe.is_empty() {
@@ -928,13 +941,14 @@ impl JoinSpill {
             self.jobs.insert(
                 0,
                 Job {
+                    _files: Job::files(ctx, 0, every_probe.len() + 1)?,
                     builds: self.unbound_run.iter().cloned().collect(),
                     probes: every_probe,
                     unbound: false,
                     level: MAX_LEVEL,
                     keyed: false,
                 },
-            );
+            )?;
         }
         binary.row = 0;
         binary.offset = 0;
@@ -985,7 +999,8 @@ impl JoinSpill {
         for run in &job.builds {
             self.stats.build_reads += 1;
             let mut reader = run.reader()?;
-            while let Some((columns, rows)) = reader.next_frame()? {
+            let frame = ctx.charge(0)?;
+            while let Some((columns, rows)) = reader.next_frame_with(|bytes| frame.resize(bytes))? {
                 ctx.check()?;
                 for row in 0..rows {
                     let part = partition_key(
@@ -1008,7 +1023,8 @@ impl JoinSpill {
         for run in &job.probes {
             self.stats.probe_reads += 1;
             let mut reader = run.reader()?;
-            while let Some((columns, rows)) = reader.next_frame()? {
+            let frame = ctx.charge(0)?;
+            while let Some((columns, rows)) = reader.next_frame_with(|bytes| frame.resize(bytes))? {
                 ctx.check()?;
                 for row in 0..rows {
                     let part = partition_key(
@@ -1037,6 +1053,7 @@ impl JoinSpill {
             }
             let rows = build.as_ref().map_or(0, |b| b.rows());
             self.jobs.push(Job {
+                _files: Job::files(ctx, 1 + usize::from(build.is_some()), 0)?,
                 builds: build.into_iter().collect(),
                 probes: vec![probe],
                 unbound,
@@ -1048,7 +1065,7 @@ impl JoinSpill {
                     level
                 },
                 keyed: true,
-            });
+            })?;
         }
         Ok(())
     }
@@ -1087,13 +1104,11 @@ impl JoinSpill {
                 }
             }
             ctx.check()?;
-            match pass
-                .chunks
-                .reader
-                .as_mut()
-                .expect("a build reader")
-                .next_frame()?
-            {
+            let reader = pass.chunks.reader.as_mut().expect("a build reader");
+            let frame = ctx.charge(0)?;
+            let next = reader.next_frame_with(|bytes| frame.resize(bytes))?;
+            reader.release_buffer();
+            match next {
                 Some((columns, n)) => {
                     rows += n as u64;
                     let len = chunk_end(rows, unbound)? - unbound;
@@ -1189,6 +1204,7 @@ impl JoinSpill {
                 base: 0,
                 read: 0,
                 seq: Vec::new(),
+                seq_charge: None,
                 finishing: false,
             });
             binary.deferred = deferred;
@@ -1223,8 +1239,11 @@ impl JoinSpill {
     fn next_probe(&mut self, ctx: &Arc<Ctx>, binary: &mut Binary) -> Result<Probe> {
         let pass = self.pass.as_mut().expect("a running pass");
         ctx.check()?;
-        let Some((mut columns, n)) = pass.reader.as_mut().expect("a probe reader").next_frame()?
-        else {
+        let reader = pass.reader.as_mut().expect("a probe reader");
+        let mut charge = OwnedCharge::new(ctx, 0)?;
+        let next = reader.next_frame_with(|bytes| charge.resize(bytes))?;
+        reader.release_buffer();
+        let Some((mut columns, n)) = next else {
             binary.set_probe(None);
             if pass.probe_at + 1 < pass.job.probes.len() {
                 pass.probe_at += 1;
@@ -1240,12 +1259,14 @@ impl JoinSpill {
         } else {
             Vec::new()
         };
-        let mut buffer = Buffer::new(ctx, &binary.probe_vars, n)?;
-        for (to, from) in buffer.table.cols.iter_mut().zip(&columns) {
-            to.extend_from_slice(from);
-        }
-        buffer.table.len = n;
-        buffer.reconcile()?;
+        pass.seq_charge = (!pass.seq.is_empty())
+            .then(|| OwnedCharge::new(ctx, (pass.seq.capacity() * size_of::<Id>()) as u64))
+            .transpose()?;
+        let mut table = Table::new(binary.probe_vars.clone());
+        table.cols = columns;
+        table.len = n;
+        charge.resize(super::capacity_bytes(&table))?;
+        let buffer = Buffer { table, charge };
         pass.base = pass.read;
         pass.read += n as u64;
         binary.set_probe(Some(buffer));

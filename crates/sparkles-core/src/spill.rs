@@ -845,6 +845,13 @@ pub struct SpillWriter {
 }
 
 impl SpillWriter {
+    /// Release a partition writer's scratch before another partition
+    /// borrows the same frame reservation.
+    pub(crate) fn release_buffers(&mut self) {
+        self.buffer = Vec::new();
+        self.scratch = Vec::new();
+    }
+
     /// Write frames of at most `rows` rows, between 1 and [`FRAME_ROWS`], so that a
     /// merge reading many files at once holds a smaller frame of each.
     pub fn set_frame_rows(&mut self, rows: usize) {

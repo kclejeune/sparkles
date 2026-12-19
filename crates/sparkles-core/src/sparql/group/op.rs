@@ -24,11 +24,12 @@
 
 use super::acc::{
     Accumulator, Arg, Batch, Concat, Distinct, RowIndex, Rows, Running,
-    finish_compact_double_sum_raw, finish_compact_int_sum_raw, vec_overlap,
+    finish_compact_double_sum_raw, finish_compact_int_sum_raw,
 };
 use super::deferred::{Deferred, subtotal};
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
+use crate::sparql::charged::{Charged, Rows as GroupKeys};
 use crate::sparql::ctx::{Charge, Ctx, RetainedCharge};
 use crate::sparql::exec::{
     AggState, DirectScratch, ScratchAdmit, SumAcc, SumAdmit, compute_column, stat_aggregate,
@@ -160,14 +161,10 @@ pub(crate) struct Grouping {
     /// Whether an accumulator reads its group's rows, so that each call of
     /// [`Grouping::add`] holds every row of its groups.
     whole: bool,
-    index: Index,
-    /// The keys of every group, `keys.len()` per group.
-    order: Vec<Id>,
+    index: Charged<GroupKeys, Option<RetainedCharge>>,
     groups: usize,
     /// The groups of the pass that were output.
     at: usize,
-    /// The bytes each new group takes in the index, the keys and the accumulators.
-    per_group: u64,
     memory: GroupMemory,
     /// Evaluated arguments of subtotals that have reached the pass's memory limit.
     deferred: Option<Box<Deferred>>,
@@ -182,6 +179,7 @@ pub(crate) struct Grouping {
     frozen: bool,
     /// The rows this pass passes on, by partition.
     writers: Vec<Option<SpillWriter>>,
+    writer_charge: Option<RetainedCharge>,
     /// The partitions later passes read, each with how many times its rows were
     /// partitioned, which seeds the hash of its own partitions.
     pending: Vec<(Arc<SpillRun>, u64)>,
@@ -454,7 +452,14 @@ impl Grouping {
         };
         let accs = accumulators(ctx, &agg_list, charge.is_some(), query.is_some());
         let sources = sources_of(&agg_list, input);
-        let per_group = group_bytes_per_entry(keys.len(), &accs);
+        let index = Charged::rows(
+            keys.len().max(1),
+            if charged {
+                ctx.retained_charge(0)?
+            } else {
+                None
+            },
+        )?;
         let mut grouping = Self {
             keys: keys
                 .iter()
@@ -464,11 +469,9 @@ impl Grouping {
             aggs: agg_list,
             accs,
             whole,
-            index: Index::new(keys.len()),
-            order: Vec::new(),
+            index,
             groups: 0,
             at: 0,
-            per_group,
             memory: GroupMemory {
                 charge,
                 bytes,
@@ -481,6 +484,7 @@ impl Grouping {
             threshold: 0,
             frozen: false,
             writers: Vec::new(),
+            writer_charge: None,
             pending: Vec::new(),
             depth: 0,
             spilled: 0,
@@ -514,31 +518,6 @@ impl Grouping {
         Ok(())
     }
 
-    /// Peak transient old-buffer overlap held concurrently with newly grown
-    /// backing storage if inserting one group reallocates `index`, `order`, or an
-    /// accumulator vector.
-    fn insert_overlap_bytes(&self, key_len: usize) -> u64 {
-        let index_overlap = match &self.index {
-            Index::One(index) if index.capacity() > 0 && index.len() >= index.capacity() => {
-                let buckets = ((index.capacity() * 8) / 7).next_power_of_two() as u64;
-                buckets.saturating_mul(13)
-            }
-            Index::Many(index) if index.capacity() > 0 && index.len() >= index.capacity() => {
-                let buckets = ((index.capacity() * 8) / 7).next_power_of_two() as u64;
-                buckets.saturating_mul(21)
-            }
-            _ => 0,
-        };
-        let order_overlap = vec_overlap(&self.order, key_len);
-        let acc_overlap = self
-            .accs
-            .iter()
-            .map(|a| a.init_overlap(1))
-            .max()
-            .unwrap_or(0);
-        index_overlap.max(order_overlap).max(acc_overlap)
-    }
-
     /// Add a group with these keys and return its number.
     fn insert(&mut self, ctx: &Ctx, key: &[Id]) -> Result<u32> {
         let at = crate::sparql::table::row_slot(self.groups)?;
@@ -547,31 +526,30 @@ impl Grouping {
             EagerCheck::Off => ctx.check_rows(next)?,
             EagerCheck::RowsOnly | EagerCheck::Full => ctx.check_output_rows(next)?,
         }
-        let _overlap = if self.memory.charge.is_some() {
-            let overlap = self.insert_overlap_bytes(key.len());
-            let need = self
-                .memory
-                .bytes
-                .saturating_add(self.per_group)
-                .saturating_add(overlap);
-            if overlap > 0 && need > self.memory.reserved {
-                Some(self.memory.charge_scratch(ctx, overlap)?)
-            } else {
-                None
-            }
+        // Admit the accumulator vectors' growth and the largest old
+        // allocation that can coexist with it. The key table and its arena
+        // grow together and retain their own exact allocation.
+        let mut growth = 0u64;
+        let mut overlap = 0u64;
+        for acc in &self.accs {
+            growth = growth.saturating_add(acc.init_growth(1));
+            overlap = overlap.max(acc.init_overlap(1));
+        }
+        let _overlap = if overlap > 0 && self.memory.charge.is_some() {
+            Some(self.memory.charge_scratch(ctx, overlap)?)
         } else {
             None
         };
-        self.memory.retain(self.per_group)?;
-        match &mut self.index {
-            Index::One(index) => {
-                index.insert(key[0], at);
-            }
-            Index::Many(index) => {
-                index.insert(key.into(), at);
-            }
+        if !key.is_empty() {
+            self.index.reserve(1)?;
         }
-        self.order.extend_from_slice(key);
+        if growth > 0 {
+            self.memory.retain(growth)?;
+        }
+        if !key.is_empty() {
+            let inserted = self.index.insert_reserved(key, GroupKeys::hash(key));
+            debug_assert!(inserted);
+        }
         for acc in &mut self.accs {
             acc.init(1);
         }
@@ -585,7 +563,8 @@ impl Grouping {
         // than a quarter of the room it had, so that the batches in flight still fit.
         if self.query.is_some()
             && self.groups > 0
-            && (self.memory.bytes >= self.threshold || ctx.memory_room() < self.threshold / 2)
+            && (self.memory.bytes.saturating_add(self.index.bytes()) >= self.threshold
+                || ctx.memory_room() < self.threshold / 2)
         {
             self.frozen = true;
         }
@@ -627,10 +606,7 @@ impl Grouping {
                 }
                 let end = column.len().min(base + 1024);
                 for &id in &column[base..end] {
-                    let found = match &self.index {
-                        Index::One(index) => index.get(&id).copied(),
-                        Index::Many(_) => unreachable!("a one-key index"),
-                    };
+                    let found = self.index.slot(&[id], GroupKeys::hash(&[id]));
                     slots.push(match found {
                         Some(group) => group,
                         None => self.place(ctx, &[id])?,
@@ -650,10 +626,7 @@ impl Grouping {
                 for (k, column) in key.iter_mut().zip(&self.keys) {
                     *k = column.map_or(Id::UNDEF, |c| table.cols[c][row]);
                 }
-                let found = match &self.index {
-                    Index::One(index) => index.get(&key[0]).copied(),
-                    Index::Many(index) => index.get(key.as_slice()).copied(),
-                };
+                let found = self.index.slot(&key, GroupKeys::hash(&key));
                 slots.push(match found {
                     Some(group) => group,
                     None => self.place(ctx, &key)?,
@@ -687,6 +660,7 @@ impl Grouping {
                 ctx.charge((table.len - passed) as u64 * table.cols.len() as u64 * 8 + 256)?;
             let mut rows = Table::new(table.vars.clone());
             for (to, from) in rows.cols.iter_mut().zip(&table.cols) {
+                to.reserve_exact(table.len - passed);
                 to.extend(
                     from.iter()
                         .zip(&slots)
@@ -785,7 +759,6 @@ impl Grouping {
                     weights: None,
                     base,
                 };
-                let old_gb = self.accs[a].group_bytes();
                 if self.query.is_some() {
                     let mut budget = BatchBudget::SpillSum(SumBudget {
                         memory: &mut self.memory,
@@ -800,9 +773,6 @@ impl Grouping {
                 }
                 ctx.check()?;
                 let _ = self.accs[a].take_growth();
-                if self.accs[a].group_bytes() != old_gb {
-                    self.per_group = group_bytes_per_entry(self.keys.len(), &self.accs);
-                }
                 base = end;
                 if base >= slots.len() {
                     break;
@@ -816,8 +786,13 @@ impl Grouping {
     /// passes.
     fn pass_on(&mut self, ctx: &Ctx, table: &Table, slots: &[u32], rows: usize) -> Result<()> {
         let query = self.query.clone().expect("a spilling grouping");
-        let _gather = ctx.charge(rows as u64 * (table.cols.len() as u64 * 8 + 8) + 256)?;
-        let mut parts: Vec<Vec<usize>> = vec![Vec::new(); PARTITIONS];
+        let _gather = ctx.charge(
+            rows as u64 * table.cols.len() as u64 * 8
+                + (PARTITIONS * size_of::<Vec<usize>>()) as u64,
+        )?;
+        let mut parts: Vec<Charged<Vec<usize>, _>> = (0..PARTITIONS)
+            .map(|_| Charged::empty(ctx.charge(0)?))
+            .collect::<Result<_>>()?;
         for (row, _) in slots
             .iter()
             .enumerate()
@@ -829,9 +804,13 @@ impl Grouping {
                     .iter()
                     .map(|key| key.map_or(Id::UNDEF, |c| table.cols[c][row])),
             );
-            parts[(hash >> 60) as usize % PARTITIONS].push(row);
+            parts[(hash >> 60) as usize % PARTITIONS].push(row)?;
         }
         if self.writers.is_empty() {
+            self.writer_charge = ctx.retained_charge(
+                PARTITIONS as u64
+                    * (size_of::<Option<SpillWriter>>() as u64 + query.file_key_bytes()),
+            )?;
             self.writers.resize_with(PARTITIONS, || None);
         }
         for (part, rows) in parts.iter().enumerate() {
@@ -848,10 +827,19 @@ impl Grouping {
                 *writer = Some(query.create(SpillKind::GroupPartition, table.cols.len())?);
             }
             let slices: Vec<&[Id]> = columns.iter().map(Vec::as_slice).collect();
-            writer
-                .as_mut()
-                .expect("an open spill file")
-                .write(&slices, rows.len())?;
+            let writer = writer.as_mut().expect("an open spill file");
+            let mut frame_rows = rows.len().min(crate::spill::FRAME_ROWS);
+            let _frame = loop {
+                match ctx.charge(query.frame_writer_bytes(slices.len(), frame_rows)) {
+                    Err(e) if frame_rows > 1 && crate::sparql::ctx::is_memory_refusal(&e) => {
+                        frame_rows /= 2;
+                    }
+                    result => break result?,
+                }
+            };
+            writer.set_frame_rows(frame_rows);
+            writer.write(&slices, rows.len())?;
+            writer.release_buffers();
         }
         Ok(())
     }
@@ -863,6 +851,7 @@ impl Grouping {
             self.spilled = self.spilled.saturating_add(run.bytes());
             self.pending.push((Arc::new(run), self.depth + 1));
         }
+        self.writer_charge = None;
         if let Some(deferred) = &mut self.deferred {
             deferred.seal()?;
             self.spilled += deferred.take_written();
@@ -873,6 +862,11 @@ impl Grouping {
 
     /// Up to `cap` groups of the pass not yet output, as rows of the keys and then the
     /// aggregates' values, or `None` once the pass is output.
+    /// The exact number of rows for which the next output reserves columns.
+    pub(crate) fn output_rows(&self, cap: usize) -> usize {
+        cap.min(self.groups - self.at)
+    }
+
     pub(crate) fn output(
         &mut self,
         ctx: &Ctx,
@@ -893,7 +887,7 @@ impl Grouping {
         // Release speculative group-growth headroom before finalizing results,
         // reading deferred spill frames, or interning output terms.
         self.memory.trim()?;
-        let n = cap.min(self.groups - self.at);
+        let n = self.output_rows(cap);
         if n == 0 {
             return Ok(None);
         }
@@ -907,7 +901,7 @@ impl Grouping {
                 if i.is_multiple_of(4_096) {
                     ctx.check()?;
                 }
-                out.cols[k].push(self.order[g * nk + k]);
+                out.cols[k].push(self.index.cell(g, k));
             }
         }
         if let Some(deferred) = &mut self.deferred {
@@ -915,7 +909,12 @@ impl Grouping {
             for g in self.at..self.at + n {
                 ctx.check()?;
                 for (a, acc) in self.accs.iter_mut().enumerate() {
+                    let release = acc.finish_release(g);
                     let id = acc.finish_replay(ctx, g, a, deferred, scratch)?;
+                    if release != 0 {
+                        self.memory.bytes = self.memory.bytes.saturating_sub(release);
+                        self.memory.trim()?;
+                    }
                     ctx.check()?;
                     out.cols[nk + a].push(id);
                 }
@@ -931,13 +930,19 @@ impl Grouping {
                     if i.is_multiple_of(1024) {
                         ctx.check()?;
                     }
+                    let release = acc.finish_release(g);
                     let id = acc.finish_with(ctx, g, scratch)?;
+                    if release != 0 {
+                        self.memory.bytes = self.memory.bytes.saturating_sub(release);
+                        self.memory.trim()?;
+                    }
                     ctx.check()?;
                     out.cols[nk + a].push(id);
                 }
             }
         }
         ctx.check()?;
+        self.memory.trim()?;
         out.len = n;
         self.at += n;
         Ok(Some(out))
@@ -949,8 +954,14 @@ impl Grouping {
         let Some((run, depth)) = self.pending.pop() else {
             return Ok(None);
         };
-        self.index = Index::new(self.keys.len());
-        self.order = Vec::new();
+        self.index = Charged::rows(
+            self.keys.len().max(1),
+            if self.memory.charge.is_some() {
+                ctx.retained_charge(0)?
+            } else {
+                None
+            },
+        )?;
         self.accs = accumulators(ctx, &self.aggs, self.memory.charge.is_some(), true);
         self.groups = 0;
         self.at = 0;

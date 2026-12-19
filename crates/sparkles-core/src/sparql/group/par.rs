@@ -4359,9 +4359,10 @@ mod tests {
             .build()
             .unwrap();
 
-        // The 2 MiB concat fills its buffer exactly. 7 MiB covers folding and the
-        // retained terms but cannot cover the additional key buffer during interning.
-        for (limit, fits) in [(7 * 1024 * 1024, false), (10 * 1024 * 1024, true)] {
+        // The 2 MiB concat fills its buffer exactly. Folding now retains
+        // only the live text. At 5 MiB the extra key during interning
+        // still cannot fit, while 7 MiB covers both phases.
+        for (limit, fits) in [(5 * 1024 * 1024, false), (7 * 1024 * 1024, true)] {
             let mut ctx = Ctx::new(Store::in_memory(StoreOptions::default()).snapshot());
             ctx.mem_limit = limit;
             let ctx = std::sync::Arc::new(ctx);
