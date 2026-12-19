@@ -25,6 +25,8 @@ Rules:
 - When the question has two readings with different answers and the person has not said which one they mean, fill clarify with a question and two to four choices, and give the query for the first choice.
 - The explanation says in one to three sentences what the query returns. Each assumption names one choice you made, such as \"'payments' is the team res:payments\".";
 
+pub(super) const NAMED_GRAPHS: &str = "- Use GRAPH <iri> { ... } for a specific named graph or GRAPH ?g { ... } to search named graphs. Never rely on the default graph for facts stored only in named graphs. Keep default graph patterns outside GRAPH. Join across graphs with separate blocks sharing entity variables. Reuse a graph variable only for facts from the same graph.";
+
 /// The text that describes the `Draft` members.
 const DRAFT_FORMAT: &str = "The JSON object has these members:
 - query: the SPARQL query, or \"\" when the data cannot answer the question.

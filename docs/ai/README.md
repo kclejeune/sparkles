@@ -35,6 +35,8 @@ Sparkles configures Ollama, OpenAI-compatible, and Anthropic providers with name
 
 Ask balances common and question-matched schema budgets, links entities using popularity, kind hints, and sampled predicates, supplies undeclared standard prefixes, and verifies drafts before execution. Four repair switches (`explore` default on, plus `shapeCheck`, `drafts`, and `typeHints`) control repair and multi-draft voting ([benchmarks](../benchmarks/natural-language/RESULTS.md#ask-repair-options)), escalating to stronger roles only on verified signals (`why_empty`, failed repairs, errors, or **Try harder**). `assistant.json` (`/$/assistant/{ds}`) governs egress, budgets, deadlines, and thread retention in `/$/asks/{ds}`. See how to [inspect cited rows](../visualization/ui-tour.md#ask-graphrag-and-agent-memory).
 
+When the caller can read named graphs, Ask includes a bounded inventory in the shared dataset context. It shows whether the default graph holds data and lists graph names, quad counts, labels, comments and sample classes and predicates. Entity and exploration evidence identifies where the sampled relations occur. If a query returns no rows after searching only the default graph, the repair prompt points out the missing `GRAPH` pattern.
+
 ### The Ask thread
 
 The Ask thread is embedded at `/ui/ask` and `Shift+A` ([spec](../specs/C18-natural-language-questions-and-ingest/SPEC.md#61-where-it-lives)). Pages attach active resources and queries as `about` chips, and turns show cited answers, SPARQL, result views, live progress, **Stop**, follow-ups, feedback, and grant-checked **History** ([API.md](../API.md#ask-history)).
