@@ -46,6 +46,9 @@ mod attach;
 mod auth;
 mod catalog;
 mod cell;
+mod chunks;
+pub use chunks::ViewChunks;
+mod contain;
 mod internal;
 pub(crate) mod key;
 mod read;
@@ -63,6 +66,7 @@ pub(crate) use read::{FallbackEvent, set_fallback_hook};
 pub(crate) use round::PASS_CANCEL;
 mod stats;
 mod subscribe;
+pub(crate) mod support;
 mod worker;
 
 use cell::*;
@@ -94,6 +98,8 @@ pub(crate) fn checkpoint_fingerprint_for_compiler_with(
     let key = key::key_with_compiler(compiler, q, text, None, None);
     let mut h = Sha256::new();
     h.update(key.to_le_bytes());
+    h.update(b"\0union-default-graph\0");
+    h.update([0]);
     if let Some(i) = inference {
         h.update(i.key().as_bytes());
     }
@@ -170,6 +176,9 @@ pub struct RuntimeOptions {
     pub pass_timeout: Duration,
     /// how long a read of a view behind the query's commit waits (`viewWaitMs`)
     pub view_wait: Duration,
+    /// Clones share both live limits. Each server starts with fresh options and
+    /// gives a clone to every dataset, including datasets opened later.
+    pub live_admission: super::live::LiveAdmission,
     pub max_live: usize,
     pub max_live_per_principal: usize,
     /// the budget of all views' state together (`--views-memory`, `None`: none)
@@ -188,6 +197,7 @@ impl Default for RuntimeOptions {
             checkpoint_seconds: 60,
             pass_timeout: Duration::from_secs(30),
             view_wait: Duration::from_millis(2000),
+            live_admission: Default::default(),
             max_live: 1000,
             max_live_per_principal: 20,
             views_memory: None,
@@ -286,7 +296,6 @@ pub struct Runtime {
     kick: Arc<tokio::sync::Notify>,
     subscription: Mutex<Option<DeltaSubscription>>,
     live_total: Arc<AtomicUsize>,
-    live_by: Arc<Mutex<FxHashMap<String, usize>>>,
     counters: Counters,
     published_views: Arc<AtomicU64>,
     last_checkpoint: Mutex<Instant>,
@@ -378,7 +387,6 @@ impl Runtime {
             kick: Arc::new(tokio::sync::Notify::new()),
             subscription: Mutex::new(None),
             live_total: Arc::new(AtomicUsize::new(0)),
-            live_by: Default::default(),
             counters: Counters::default(),
             published_views: Arc::new(AtomicU64::new(0)),
             last_checkpoint: Mutex::new(Instant::now()),

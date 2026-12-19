@@ -757,8 +757,7 @@ fn waiting_runtime(s: &Store, policy: &Arc<Policy>) -> Arc<Runtime> {
 /// A refused caller is refused before the read reports the view's state or waits for
 /// it: a suspended view does not tell it the size of its state, a view that failed to
 /// attach does not tell it why, and a view that is not attached is refused at once,
-/// each with a record of the refusal. A view that is not attached is decided as one
-/// that reads every quad, so it refuses a caller that its principal would admit, too.
+/// each with a record of the refusal.
 #[test]
 fn a_refusal_comes_before_the_view_state() {
     let s = store();
@@ -802,8 +801,8 @@ fn a_refusal_comes_before_the_view_state() {
     let e = read_at(&rt, &s, "small", Some(&wider), deadline()).unwrap_err();
     assert_eq!(code(&e), "view-suspended", "{e}");
 
-    // suspended by the views' shared budget: detached, so decided as a view that reads
-    // every quad, which only an unrestricted reader reads
+    // suspended by the views' shared budget: detached, so the host
+    // resolves the principal for each decision
     let pooled = Runtime::open(
         None,
         s.dataset_id(),
@@ -822,29 +821,22 @@ fn a_refusal_comes_before_the_view_state() {
         info.state
     );
     policy.events();
-    for caller in [&narrow, &wider] {
-        let start = Instant::now();
-        let e = read_at(&pooled, &s, "pooled", Some(caller), deadline()).unwrap_err();
-        assert_eq!(code(&e), "view-access", "{e}");
-        assert!(!e.to_string().contains("views-memory"), "{e}");
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-    let events = policy.events();
-    assert_eq!(events.len(), 2, "{events:?}");
-    assert!(events.iter().all(|e| e.contains(" deny ")), "{events:?}");
-    let e = read_at(&pooled, &s, "pooled", None, deadline()).unwrap_err();
-    assert_eq!(code(&e), "view-suspended", "{e}");
-
-    // rebuilt and not yet attached again: no round runs
+    let e = read_at(&pooled, &s, "pooled", Some(&narrow), deadline()).unwrap_err();
+    assert_eq!(code(&e), "view-access");
+    assert!(!e.to_string().contains("views-memory"));
+    let e = read_at(&pooled, &s, "pooled", Some(&wider), deadline()).unwrap_err();
+    assert_eq!(code(&e), "view-suspended");
+    assert_eq!(
+        policy.events(),
+        [
+            "pooled read deny graphs cached=false frank",
+            "pooled read allow contained cached=false erin",
+        ]
+    );
     pooled.rebuild("pooled").unwrap();
-    policy.events();
-    for caller in [&narrow, &wider] {
-        let start = Instant::now();
-        let e = read_at(&pooled, &s, "pooled", Some(caller), deadline()).unwrap_err();
-        assert_eq!(code(&e), "view-access", "{e}");
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-    assert_eq!(policy.events().len(), 2);
+    assert!(!pooled.readable_by("pooled", Some(&narrow)));
+    assert!(pooled.get_readable(&s, "pooled", Some(&wider)).unwrap().1);
+    assert!(pooled.list_readable(&s, Some(&wider))[0].1);
 
     // failed to attach: its principal is gone from the policy
     define(&rt, &s, "team-sizes", "reports");
@@ -1135,4 +1127,114 @@ fn a_waiting_read_across_replacement_re_audits() {
         .filter(|e| e.contains("cached=false"))
         .collect();
     assert!(uncached.len() >= 2, "at least two are uncached: {events:?}");
+}
+
+#[test]
+fn detached_read_resolves_the_policy_again_before_returning_attached_rows() {
+    let s = store();
+    let caller = reads(&["default"]);
+    let policy = Policy::with(&[("reports", Some(caller.clone()))]);
+    let rt = waiting_runtime(&s, &policy);
+    define(&rt, &s, "teams", "reports");
+    policy.principals.lock().remove("reports");
+    policy.epoch.fetch_add(1, Ordering::SeqCst);
+    rt.round(&s);
+    assert!(!rt.readable_by("teams", Some(&caller)));
+    policy
+        .principals
+        .lock()
+        .insert("reports".into(), Some(caller.clone()));
+    policy.epoch.fetch_add(1, Ordering::SeqCst);
+    assert!(
+        rt.authorize_view("teams", Some(&caller), ViewOp::Read)
+            .unwrap()
+            .allowed()
+    );
+    assert_eq!(
+        code(&read(&rt, &s, "teams", &caller).unwrap_err()),
+        "view-failed"
+    );
+    rt.rebuild("teams").unwrap();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    rt.set_observer_wait_hook(Some(Arc::new(move |_| {
+        let _ = tx.try_send(());
+    })));
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| read(&rt, &s, "teams", &caller));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rt.set_host(Policy::with(&[(
+            "reports",
+            Some(reads(&["default", SECRET])),
+        )]));
+        rt.round(&s);
+        assert_eq!(code(&waiting.join().unwrap().unwrap_err()), "view-access");
+    });
+    rt.set_observer_wait_hook(None);
+    rt.set_host(policy);
+    rt.round(&s);
+    assert_eq!(read(&rt, &s, "teams", &caller).unwrap(), 2);
+}
+
+#[test]
+fn exact_patterns_cover_intersections_guards_and_lifts() {
+    let caller = rule(&["http://*/data/*"]).guarded("http://*/secret/*", &[]);
+    let view = rule(&["http://ex/data/*"]).without_pattern("http://ex/*/secret/*");
+    let access = |g| Arc::new(GraphAccess::graphs(g, Graphs::none()));
+    assert!(covers(
+        Some(&access(caller.clone())),
+        Some(&access(view.clone()))
+    ));
+    assert!(!covers(
+        Some(&access(caller.clone())),
+        Some(&reads(&["http://ex/data/*"]))
+    ));
+    let p = protection("age", None);
+    let lift = |g| protected(&["http://ex/*"], &p, g, Caller::default());
+    assert!(covers(Some(&lift(caller)), Some(&lift(view))));
+    let c = reads(&["urn:*é*猫*"]);
+    assert!(covers(Some(&c), Some(&reads(&["urn:aé*b猫*"]))));
+    assert!(!covers(Some(&c), Some(&reads(&["urn:a猫*é*"]))));
+}
+
+#[test]
+fn pattern_containment_matches_enumerated_iris() {
+    // At most two literal letters in each pattern. A third alphabet
+    // character witnesses runs which must avoid either literal.
+    let patterns = [
+        "*", "a", "b", "a*", "*b", "a*b", "*a*", "*a*b*", "*b*a*", "a**b", "*aa*", "*ab", "ab*",
+    ];
+    let mut words = vec!["urn:".to_owned()];
+    for n in 4..10 {
+        let mut more = Vec::new();
+        for word in words.iter().filter(|w| w.len() == n) {
+            for ch in ['a', 'b', 'c'] {
+                more.push(format!("{word}{ch}"));
+            }
+        }
+        words.extend(more);
+    }
+    let mut cases = Vec::new();
+    for p in patterns {
+        let base = rule(&[&format!("urn:{p}")]);
+        for g in [
+            base.clone(),
+            base.without_pattern("urn:*b*"),
+            base.guarded("urn:a*", &[]),
+        ] {
+            let matches: Vec<_> = words.iter().map(|w| g.allows_named_iri(w)).collect();
+            cases.push((Arc::new(GraphAccess::graphs(g, Graphs::none())), matches));
+        }
+    }
+    for (c, cm) in &cases {
+        for (v, vm) in &cases {
+            let expected = cm.iter().zip(vm).all(|(a, b)| !*b || *a);
+            assert_eq!(
+                covers(Some(c), Some(v)),
+                expected,
+                "{:?} vs {:?}",
+                c.read,
+                v.read
+            );
+        }
+    }
 }

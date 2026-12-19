@@ -116,8 +116,8 @@ fn decide_restricted(
     view: Option<&Arc<GraphAccess>>,
 ) -> ViewDecision {
     let contained = match view {
-        Some(v) => caller.read_contains_binding(v, binds),
-        None => caller.read_contains_binding(&Arc::new(GraphAccess::all()), binds),
+        Some(v) => super::contain::contains(caller, v, binds),
+        None => super::contain::contains(caller, &Arc::new(GraphAccess::all()), binds),
     };
     match contained {
         Ok(()) => ViewDecision::Allow(ViewAllow::Contained),
@@ -315,6 +315,22 @@ pub(super) fn refused(name: &str) -> Error {
     )
 }
 
+/// Capture this with the registry entry. Resolve a detached definition outside
+/// the lock, and never use its previous grants to decide on a new attachment.
+pub(super) enum ViewPrincipal {
+    Attached(Option<Arc<GraphAccess>>, Option<support::Publication>),
+    Detached(Option<String>),
+}
+
+impl ViewPrincipal {
+    pub(super) fn publication(&self) -> Option<&support::Publication> {
+        match self {
+            Self::Attached(_, publication) => publication.as_ref(),
+            Self::Detached(_) => None,
+        }
+    }
+}
+
 impl Runtime {
     /// Decide whether `caller` may read view `name`, whose principal reads `view`,
     /// through the cache, and whether the cache held the decision. `generation` is the
@@ -324,27 +340,56 @@ impl Runtime {
         &self,
         name: &str,
         caller: Option<&Arc<GraphAccess>>,
-        view: Option<&Arc<GraphAccess>>,
+        principal: &ViewPrincipal,
         generation: u64,
+        deadline: Option<Instant>,
     ) -> (ViewDecision, bool) {
-        match caller {
-            Some(c) if !unrestricted(caller) => {
-                self.auth
-                    .decide(name, &c.guards_closed(), c.binds_guards(), view, generation)
-            }
-            _ => (ViewDecision::Allow(ViewAllow::Unrestricted), false),
+        if unrestricted(caller) {
+            return (ViewDecision::Allow(ViewAllow::Unrestricted), false);
         }
+        let caller = caller.expect("restricted caller");
+        let view = match principal {
+            ViewPrincipal::Attached(grants, _) => grants.clone(),
+            // No host or a missing principal leaves only unrestricted access
+            // and explicit declassification, as for an unrestricted view.
+            ViewPrincipal::Detached(id) => self
+                .current_host()
+                .1
+                .and_then(|host| host.access(id.as_deref()).ok())
+                .flatten(),
+        };
+        let closed = caller.guards_closed();
+        let binds = caller.binds_guards();
+        let decided = self
+            .auth
+            .decide(name, &closed, binds, view.as_ref(), generation);
+        // Only the structural decision is cached. An allowance which depends
+        // on the actual visible supports belongs to this publication alone.
+        if binds
+            && decided.0 == ViewDecision::Deny(Gap::Evaluation)
+            && let Some(publication) = principal.publication()
+            && let Some(view) = view.as_ref()
+            && super::contain::contains(&closed, view, false).is_ok()
+            && publication
+                .covers(self, caller, view, deadline)
+                .unwrap_or(false)
+        {
+            return (ViewDecision::Allow(ViewAllow::Contained), false);
+        }
+        decided
     }
 
-    /// The grants of view `name`'s principal as decisions compare them, and the cache
-    /// generation they were read in, from the registry entry `e` read with the registry
-    /// locked. A view that is not attached is compared as one that reads every quad,
-    /// since its principal is not resolved under the current policy.
-    pub(super) fn view_grants(&self, e: &ViewEntry) -> (Option<Arc<GraphAccess>>, u64) {
-        (
-            e.cell.as_ref().and(e.access.clone()),
-            self.auth.generation(),
-        )
+    pub(super) fn view_grants(&self, e: &ViewEntry, info: Option<&Info>) -> (ViewPrincipal, u64) {
+        let principal = if e.cell.is_some() {
+            ViewPrincipal::Attached(
+                e.access.clone(),
+                info.filter(|i| i.status_ready())
+                    .and_then(|i| i.publication.clone()),
+            )
+        } else {
+            ViewPrincipal::Detached(e.def.principal.clone())
+        };
+        (principal, self.auth.generation())
     }
 
     /// Write `decision` to the audit log when it is a refusal, a declassified read, or
@@ -376,9 +421,8 @@ impl Runtime {
     }
 
     /// Whether `caller` may `op` view `name` (spec F13 §6.1), with an audit record as
-    /// [`ViewAccessEvent`] describes. A view that is not attached yet is decided as
-    /// one that reads every quad, which only an unrestricted caller or a grant that
-    /// names the view reads. Surfaces that read or watch a view on a caller's behalf,
+    /// [`ViewAccessEvent`] describes. An unattached view uses the current policy
+    /// until the next attachment supplies the grants that produced its rows. Surfaces that read or watch a view on a caller's behalf,
     /// such as MCP tools and the web UI, ask this before they read.
     ///
     /// `caller: None` is a reader of every quad and is always allowed. A surface that
@@ -392,9 +436,17 @@ impl Runtime {
     ) -> Result<ViewDecision> {
         let (view, generation) = {
             let reg = self.reg.lock();
-            self.view_grants(reg.view(name)?)
+            let e = reg.view(name)?;
+            // A watch can cross commits, so a single publication cannot
+            // establish that its future events are safe.
+            let info = e
+                .cell
+                .as_ref()
+                .filter(|_| op == ViewOp::Read && caller.is_some_and(|c| c.binds_guards()))
+                .and_then(|cell| cell.info.try_lock());
+            self.view_grants(e, info.as_deref())
         };
-        let decided = self.decide_cached(name, caller, view.as_ref(), generation);
+        let decided = self.decide_cached(name, caller, &view, generation, None);
         self.audit(name, caller, op, decided);
         Ok(decided.0)
     }

@@ -3,7 +3,7 @@
 //! snapshot (spec F13 §6.1).
 
 use super::*;
-use sparkles_core::access::{Decider, GuardDecision};
+use sparkles_core::access::{Decider, Exemptions, GuardDecision, GuardSnapshot, Preparation};
 
 const DATED: &str = r#"@prefix : <http://ex/> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
@@ -156,6 +156,14 @@ impl GuardDecision for NoExemption {
     fn exempt(&self, _: &Arc<sparkles_core::store::Snapshot>) -> Vec<String> {
         Vec::new()
     }
+
+    fn exempt_controlled(
+        &self,
+        _: &GuardSnapshot<'_>,
+        prep: &Preparation,
+    ) -> sparkles_core::Result<Exemptions> {
+        Exemptions::new(prep)
+    }
 }
 
 /// Grant sets whose graphs and protections are equal once their guards are closed,
@@ -178,18 +186,17 @@ fn guarded_callers(s: &Store) -> [Arc<GraphAccess>; 3] {
             },
         ))
     };
-    let fixed = with(rule(&["default"]).guarded(GUARDED, &[]));
-    let deciding = with(rule(&["default"]).guarded_by(GUARDED, Decider(Arc::new(NoExemption))));
+    let graphs = rule(&["default", "urn:ev:accepted"]);
+    let fixed = with(graphs.guarded(GUARDED, &[]));
+    let deciding = with(graphs.guarded_by(GUARDED, Decider(Arc::new(NoExemption))));
     let bound = deciding.bound(&s.snapshot());
     [fixed, deciding, bound]
 }
 
-/// A caller whose guards are decided at each snapshot refuses evidence that a view
-/// with the same guards fixed accepts while a pattern protection is in force, so it is
-/// not contained, whichever of the two the cache decides first. One whose guard is
-/// fixed is contained.
+/// This store has no projection outputs. A single read can prove that an
+/// earlier stored fact cannot affect it. A watch cannot assume that forever.
 #[test]
-fn a_caller_whose_guards_bind_is_not_contained_under_a_pattern() {
+fn binding_guards_are_decided_for_one_publication_only() {
     let s = dated();
     let [fixed, deciding, bound] = guarded_callers(&s);
     assert_eq!(fixed.guards_closed(), deciding.guards_closed());
@@ -203,15 +210,19 @@ fn a_caller_whose_guards_bind_is_not_contained_under_a_pattern() {
         let rt = runtime(&s, &policy);
         define_ages(&rt, &s, "own");
         for c in order {
-            let allowed = Arc::ptr_eq(c, &fixed);
             for _ in 0..2 {
                 let d = rt.authorize_view("ages", Some(c), ViewOp::Read).unwrap();
-                assert_eq!(d.allowed(), allowed, "{d:?}");
-                if !allowed {
-                    assert_eq!(d.reason(), "evaluation");
-                }
-                assert_eq!(rt.readable_by("ages", Some(c)), allowed);
-                assert_eq!(read(&rt, &s, "ages", c).is_ok(), allowed);
+                assert!(d.allowed(), "{d:?}");
+                assert!(rt.readable_by("ages", Some(c)));
+                assert!(rt.get_readable(&s, "ages", Some(c)).unwrap().1);
+                assert!(rt.list_readable(&s, Some(c))[0].1);
+                assert_eq!(read(&rt, &s, "ages", c).unwrap(), direct_rows(&s, c));
+                assert_eq!(
+                    rt.authorize_view("ages", Some(c), ViewOp::Watch)
+                        .unwrap()
+                        .allowed(),
+                    Arc::ptr_eq(c, &fixed)
+                );
             }
         }
     }
@@ -228,26 +239,55 @@ fn a_caller_whose_guards_bind_is_not_contained_under_a_pattern() {
     ));
 }
 
-/// A protection whose pattern uses MIN or MAX refuses containment because their
-/// result depends on the input order, which can change at an unchanged commit.
+/// The aggregate spelling is invisible when the policy projects just
+/// the group key. Filtering on that spelling still refuses containment.
 #[test]
-fn a_pattern_with_min_or_max_refuses_containment() {
+fn only_unobserved_extrema_are_stable() {
     let s = dated();
     for agg in ["MIN", "MAX"] {
-        let pattern = format!(
-            "{{ SELECT ?s ({}(?a) AS ?m) WHERE {{ ?s <http://ex/age> ?a }} GROUP BY ?s }}",
-            agg
-        );
-        let p = protection("agg", Some(&pattern));
-        let principal = protected(&["default"], &p, Graphs::none(), alice());
-        let caller = protected(&["default"], &p, Graphs::none(), alice());
-        let policy = Policy::with(&[("agg", Some(principal))]);
-        let rt = runtime(&s, &policy);
-        define_ages(&rt, &s, "agg");
-        let decided = rt
-            .authorize_view("ages", Some(&caller), ViewOp::Read)
-            .unwrap();
-        assert!(!decided.allowed(), "{agg}: {decided:?}");
-        assert_eq!(decided.reason(), "evaluation", "{agg}");
+        for (suffix, allowed) in [("", true), (" FILTER(STR(?m) = \"30\")", false)] {
+            let pattern = format!(
+                "{{ SELECT ?s ({agg}(?a) AS ?m) WHERE {{ ?s <http://ex/age> ?a }} GROUP BY ?s }}{suffix}"
+            );
+            let p = protection("agg", Some(&pattern));
+            let caller = protected(&["default"], &p, Graphs::none(), alice());
+            let policy = Policy::with(&[("agg", Some(caller.clone()))]);
+            let rt = runtime(&s, &policy);
+            define_ages(&rt, &s, "agg");
+            let d = rt
+                .authorize_view("ages", Some(&caller), ViewOp::Read)
+                .unwrap();
+            assert_eq!(d.allowed(), allowed, "{pattern}: {d:?}");
+            if allowed {
+                assert_eq!(
+                    read(&rt, &s, "ages", &caller).unwrap(),
+                    direct_rows(&s, &caller)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn evidence_changes_invalidate_the_guard_proof_without_an_rdf_commit() {
+    let s = dated();
+    let prep = Preparation::new(sparkles_core::task::Control::none(), 64 << 20).unwrap();
+    s.activate_memory_configuration_history(&prep).unwrap();
+    let [fixed, deciding, _] = guarded_callers(&s);
+    let policy = Policy::with(&[("own", Some(fixed.clone()))]);
+    let rt = runtime(&s, &policy);
+    define_ages(&rt, &s, "own");
+    let before = s.snapshot().commit;
+    assert_eq!(
+        read(&rt, &s, "ages", &deciding).unwrap(),
+        direct_rows(&s, &deciding)
+    );
+    crate::live::tests::enable_evidence_policy(&s, "urn:ev:accepted");
+    assert_eq!(s.snapshot().commit, before);
+    assert!(!rt.readable_by("ages", Some(&deciding)));
+    rt.round(&s);
+    let bound = deciding.bound(&s.snapshot());
+    for c in [&fixed, &deciding, &bound] {
+        assert_eq!(read(&rt, &s, "ages", c).unwrap(), direct_rows(&s, c));
     }
 }

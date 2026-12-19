@@ -945,8 +945,15 @@ impl PathOp {
         Ok(out)
     }
 
+    pub(super) fn depends_on_default_existence(&self) -> bool {
+        self.zero && self.fixed.program.start.is_some() && matches!(self.scope(), Scope::Default)
+    }
+
     pub fn delta_a(&mut self, p: &mut Pass, schema: &[u32]) -> Result<AChanges> {
-        if p.added.is_empty() && p.removed.is_empty() {
+        if p.added.is_empty()
+            && p.removed.is_empty()
+            && !(p.new.union_default_graph && self.depends_on_default_existence())
+        {
             return Ok(Vec::new());
         }
         self.fixed.program.begin(p);
@@ -1251,36 +1258,44 @@ impl PathOp {
             return Ok(());
         }
         let key_sz = std::mem::size_of::<(Id, Id)>();
-        let mut seen_lease = p.scratch_lease();
-        let mut seen: FxHashSet<(Id, Id)> = FxHashSet::default();
-        for q in p.added.iter().chain(p.removed.iter()) {
-            let Some(g) = self.in_scope(p, q) else {
-                continue;
-            };
-            let mut insert_key = |item: (Id, Id)| -> Result<()> {
-                if !seen.contains(&item) {
-                    let next_cap =
-                        sparkles_budget::sizes::table_grown(seen.capacity(), seen.len(), 1);
-                    let need = sparkles_budget::sizes::table_bytes(next_cap, key_sz) as u64;
-                    if need > seen_lease.bytes() {
-                        seen_lease.try_set(need)?;
-                    }
-                    seen.insert(item);
-                }
-                Ok(())
-            };
-            if constant {
-                insert_key((g, Id::UNDEF))?;
-            } else {
-                insert_key((g, q[0]))?;
-                insert_key((g, q[2]))?;
-            }
-        }
         let mut keys_lease = p.scratch_lease();
-        keys_lease.try_reserve((seen.len() as u64).saturating_mul(key_sz as u64))?;
-        let mut keys: Vec<(Id, Id)> = seen.into_iter().collect();
-        drop(seen_lease);
-        keys.sort_unstable();
+        // The union has a single existence bit even when no visible edge
+        // changed. Compare the snapshots without passing hidden quads.
+        let keys = if self.depends_on_default_existence() {
+            keys_lease.try_reserve(key_sz as u64)?;
+            vec![(Id::UNDEF, Id::UNDEF)]
+        } else {
+            let mut seen_lease = p.scratch_lease();
+            let mut seen: FxHashSet<(Id, Id)> = FxHashSet::default();
+            for q in p.added.iter().chain(p.removed.iter()) {
+                let Some(g) = self.in_scope(p, q) else {
+                    continue;
+                };
+                let mut insert_key = |item: (Id, Id)| -> Result<()> {
+                    if !seen.contains(&item) {
+                        let next_cap =
+                            sparkles_budget::sizes::table_grown(seen.capacity(), seen.len(), 1);
+                        let need = sparkles_budget::sizes::table_bytes(next_cap, key_sz) as u64;
+                        if need > seen_lease.bytes() {
+                            seen_lease.try_set(need)?;
+                        }
+                        seen.insert(item);
+                    }
+                    Ok(())
+                };
+                if constant {
+                    insert_key((g, Id::UNDEF))?;
+                } else {
+                    insert_key((g, q[0]))?;
+                    insert_key((g, q[2]))?;
+                }
+            }
+            keys_lease.try_reserve((seen.len() as u64).saturating_mul(key_sz as u64))?;
+            let mut keys: Vec<(Id, Id)> = seen.into_iter().collect();
+            drop(seen_lease);
+            keys.sort_unstable();
+            keys
+        };
         let annotated = !p.prov.is_none();
         for (g, n) in keys {
             p.tick()?;

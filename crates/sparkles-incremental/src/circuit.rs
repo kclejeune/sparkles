@@ -1797,7 +1797,15 @@ impl Circuit {
                         } else {
                             prep
                         };
-                        let prepared = a.masked_controlled(&frozen_snap, &prep)?;
+                        let prepared = if crate::runtime::support::patterned(a) {
+                            sparkles_core::view_contract::bridge::prepare_view_read(
+                                a,
+                                &frozen_snap,
+                                &prep,
+                            )?
+                        } else {
+                            a.masked_controlled(&frozen_snap, &prep)?
+                        };
                         let masked = prepared.snapshot_arc();
                         _prepared_mask = Some(prepared);
                         masked
@@ -2591,7 +2599,17 @@ impl Circuit {
             .as_ref()
             .expect("resolved above")
             .touches(added.iter().chain(removed.iter()));
-        if !touched {
+        // Constant ends of `*` depend on whether the union exists, even
+        // when no named quad from this commit passed the reader's filter.
+        let check_union = !touched
+            && snap.union_default_graph
+            && !vis.everything()
+            && self.root.depends_on_default_existence()
+            && d.added
+                .iter()
+                .chain(&d.removed)
+                .any(|q| q[3] != Id::DEFAULT_GRAPH);
+        if !touched && !check_union {
             return self.skip_to(snap);
         }
         let old = d.old()?;

@@ -306,3 +306,64 @@ impl<T> BoundedCursor<T> {
             .admit(budget, bytes.len() as u64, 0, || bytes.to_vec())
     }
 }
+
+impl crate::handles::Views {
+    /// Pin one version at the head commit and decode at most `chunk_rows`
+    /// weighted rows per pull. Dropping a chunk releases its output credit.
+    pub fn read_chunks(
+        &self,
+        name: &str,
+        chunk_rows: usize,
+    ) -> Result<crate::incr::runtime::ViewChunks> {
+        let state = self.ds.inner_state();
+        crate::handles::views::start(state, None);
+        let snap = state.store.snapshot();
+        state.views.read_chunks(
+            &crate::sparql::viewsvc::ViewRead {
+                name,
+                at: snap.commit,
+                snap: Some(&snap),
+                allow_stale: false,
+                caller: None,
+                deadline: None,
+                aggregate_errors: None,
+                memory_parent: None,
+                memory_pool: self.ds.pool(),
+                max_memory_bytes: None,
+            },
+            chunk_rows,
+        )
+    }
+}
+
+#[test]
+fn view_chunks_preserve_order_multiplicity_and_snapshot() {
+    let ds = crate::Dataset::memory();
+    ds.update("INSERT DATA { <urn:a> <urn:p> 1, 2 . <urn:b> <urn:p> 3 }")
+        .unwrap();
+    let views = ds.views();
+    views
+        .put(
+            "v",
+            crate::incr::ViewDef::table("SELECT ?s WHERE { ?s <urn:p> ?o } ORDER BY ?s LIMIT 5"),
+        )
+        .unwrap();
+    views
+        .wait_built("v", std::time::Duration::from_secs(10))
+        .unwrap();
+    let expected = views.read("v").unwrap();
+    let chunks = views.read_chunks("v", 1).unwrap();
+    assert_eq!(chunks.columns(), expected.columns);
+    assert_eq!(chunks.commit(), expected.commit);
+    ds.update("INSERT DATA { <urn:c> <urn:p> 4 }").unwrap();
+    let actual: Vec<_> = chunks
+        .map(|page| {
+            let mut page = page.unwrap();
+            assert_eq!(page.commit, expected.commit);
+            assert_eq!(page.rows.len(), 1);
+            page.rows.pop().unwrap()
+        })
+        .collect();
+    assert_eq!(actual, expected.rows);
+    assert_eq!(actual.iter().map(|r| r.1).sum::<i64>(), 3);
+}

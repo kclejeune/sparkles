@@ -559,25 +559,73 @@ impl Shared {
     }
 }
 
-/// The live queries of each principal.
-pub(crate) type PerPrincipal = Arc<Mutex<rustc_hash::FxHashMap<String, usize>>>;
+/// Shared admission for the datasets of one server. The counters stay with
+/// their subscribers even when a dataset closes or installs new options.
+#[derive(Clone, Default)]
+pub struct LiveAdmission(Arc<Mutex<Counts>>);
 
-/// A subscriber's count against the limits, released when the subscription drops.
+impl std::fmt::Debug for LiveAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveAdmission").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct Counts {
+    total: usize,
+    by_principal: rustc_hash::FxHashMap<String, usize>,
+}
+
 pub(crate) struct Count {
-    pub(crate) total: Arc<AtomicUsize>,
-    pub(crate) principal: Option<(PerPrincipal, String)>,
+    admission: LiveAdmission,
+    local: Arc<AtomicUsize>,
+    principal: Option<String>,
+}
+
+impl LiveAdmission {
+    pub(crate) fn admit(
+        &self,
+        local: &Arc<AtomicUsize>,
+        principal: Option<&str>,
+        total: usize,
+        per_principal: usize,
+    ) -> sparkles_core::Result<Count> {
+        let mut counts = self.0.lock();
+        if counts.total >= total {
+            return Err(crate::error(
+                "too-many-live-queries",
+                format!("the server runs its limit of {total} live queries"),
+            ));
+        }
+        if let Some(p) = principal {
+            if counts.by_principal.get(p).copied().unwrap_or(0) >= per_principal {
+                return Err(crate::error(
+                    "too-many-live-queries",
+                    format!("{p} runs its limit of {per_principal} live queries"),
+                ));
+            }
+            *counts.by_principal.entry(p.to_owned()).or_default() += 1;
+        }
+        counts.total += 1;
+        local.fetch_add(1, Ordering::AcqRel);
+        Ok(Count {
+            admission: self.clone(),
+            local: local.clone(),
+            principal: principal.map(str::to_owned),
+        })
+    }
 }
 
 impl Drop for Count {
     fn drop(&mut self) {
-        self.total.fetch_sub(1, Ordering::AcqRel);
-        if let Some((m, p)) = &self.principal {
-            let mut m = m.lock();
-            if let Some(n) = m.get_mut(p) {
-                *n -= 1;
-                if *n == 0 {
-                    m.remove(p);
-                }
+        let mut counts = self.admission.0.lock();
+        self.local.fetch_sub(1, Ordering::AcqRel);
+        counts.total -= 1;
+        if let Some(p) = &self.principal {
+            let n = counts.by_principal.get_mut(p).expect("admitted principal");
+            *n -= 1;
+            if *n == 0 {
+                counts.by_principal.remove(p);
             }
         }
     }
@@ -896,7 +944,7 @@ fn take_hook(phase: TakeHookPhase) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{LiveOptions, Runtime, RuntimeOptions};
     use sparkles_core::access::{GraphAccess, GraphRule, Graphs, Preparation};
@@ -922,7 +970,7 @@ mod tests {
         TakeHookGuard
     }
 
-    fn enable_evidence_policy(store: &Store, output_iri: &str) {
+    pub(crate) fn enable_evidence_policy(store: &Store, output_iri: &str) {
         let settings = Settings {
             enabled: true,
             source_records: vec!["urn:ev:sources".to_string()],

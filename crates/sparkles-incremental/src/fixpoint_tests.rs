@@ -782,12 +782,7 @@ fn zero_length_rows_follow_access_and_the_union_graph() {
                     want.sort();
                     let mut fresh = Circuit::new(compile(&parsed, None).unwrap(), access.clone());
                     fresh.build(s.snapshot(), &Control::none()).unwrap();
-                    // A reader of the union default graph who reads none of the named
-                    // graphs that hold quads sees an empty default graph, and a circuit
-                    // does not see the commits to graphs its reader cannot read, so it
-                    // keeps a constant end's zero-length row until a commit it sees.
-                    let hidden = union && matches!(*who, "default and g1" | "g2" | "nothing");
-                    let got = if hidden { result(&fresh) } else { result(&c) };
+                    let got = result(&c);
                     if result(&fresh) != want {
                         wrong.push(format!(
                             "union {union}, {who}, step {i}, a build: {q}\n  circuit {:?}\n  engine  {want:?}",

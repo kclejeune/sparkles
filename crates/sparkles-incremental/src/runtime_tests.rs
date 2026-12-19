@@ -2954,3 +2954,82 @@ fn maintained_decimal_avg_updates_retracts_and_rebuilds_old_checkpoint() {
     );
     rt.close(&s);
 }
+
+#[test]
+fn view_checkpoint_tracks_union_default_graph_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let query = "SELECT ?s WHERE { ?s :p :o }";
+    for (first, union, loaded) in [
+        (true, false, 0),
+        (false, true, 0),
+        (false, true, 1),
+        (false, false, 0),
+        (false, false, 1),
+    ] {
+        let s = Store::open(
+            dir.path(),
+            StoreOptions {
+                union_default_graph: union,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rt = runtime(&s, Some(dir.path().to_owned()));
+        if first {
+            upd(&s, "INSERT DATA { GRAPH :g { :named :p :o } }");
+            rt.put(&s, "union", ViewDef::table(q(query))).unwrap();
+        }
+        rt.round(&s);
+        assert_eq!(rt.stats(&s).loaded, loaded, "union={union}");
+        assert_eq!(
+            read(&rt, &s, "union", None).unwrap(),
+            oracle(&s, query, None)
+        );
+        rt.close(&s);
+    }
+}
+
+#[test]
+fn live_limits_span_datasets_and_release_after_failure_or_drop() {
+    let a = Store::in_memory(StoreOptions::default());
+    let b = Store::in_memory(StoreOptions::default());
+    let opts = RuntimeOptions {
+        max_live: 2,
+        max_live_per_principal: 1,
+        ..Default::default()
+    };
+    let ra = Runtime::open(None, a.dataset_id(), opts.clone());
+    let rb = runtime(&b, None);
+    rb.set_options(opts.clone());
+    let user = |name: &str| LiveOptions {
+        principal: Some(name.to_owned()),
+        ..Default::default()
+    };
+    let query = q(TEAM_SIZES);
+    let first = ra.live(&a, &query, None, &user("one")).unwrap();
+    assert!(rb.subscribe(&b, &query, None, &user("one"), true).is_err());
+    assert!(
+        rb.live(
+            &b,
+            &query,
+            None,
+            &LiveOptions {
+                max_memory_bytes: Some(1),
+                ..user("two")
+            }
+        )
+        .is_err()
+    );
+    let second = rb.subscribe(&b, &query, None, &user("two"), true).unwrap();
+    assert_eq!((ra.live_count(), rb.live_count()), (1, 1));
+    for (rt, s) in [(&ra, &a), (&rb, &b)] {
+        assert!(rt.live(s, &query, None, &user("three")).is_err());
+        assert!(rt.live(s, &query, None, &LiveOptions::default()).is_err());
+    }
+    let independent = runtime(&a, None);
+    assert!(independent.live(&a, &query, None, &user("one")).is_ok());
+    drop(first);
+    assert!(rb.live(&b, &query, None, &user("one")).is_ok());
+    drop(second);
+    assert_eq!((ra.live_count(), rb.live_count()), (0, 0));
+}
