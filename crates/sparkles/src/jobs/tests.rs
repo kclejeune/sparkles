@@ -82,6 +82,8 @@ fn publication(op: Uuid, k: u32) -> Publication {
 
 /// Make the lease this process granted for `run` expire now.
 fn expire(ds: &Dataset, run: Uuid) {
+    // The test moves a deadline without committing a new lease version.
+    *ds.jobs().runtime().index.lock() = Default::default();
     if let Some(v) = ds.jobs().runtime().leases.lock().get_mut(&run) {
         for l in v {
             l.deadline = Instant::now() - Duration::from_millis(1);
@@ -3547,4 +3549,524 @@ fn has_due_finds_an_older_due_retry_behind_newer_waiting_runs() {
     assert!(!ds.jobs().has_due(&defs, &w).unwrap());
     expire(&ds, c.run);
     assert!(ds.jobs().has_due(&defs, &w).unwrap());
+}
+
+#[test]
+fn dispatch_and_inspection_cross_a_recovery_page_and_rebuild() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    let mut s = settings();
+    s.max_queued = 4100;
+    s.definitions
+        .insert("other".into(), Definition::quads(vec![G.into()]));
+    jobs.configure(&s).unwrap();
+    let first = submit(&ds, "first");
+    for i in 0..4096 {
+        submit(&ds, &i.to_string());
+    }
+    let other = jobs
+        .submit(
+            &Submission::new("other", serde_json::Value::Null, "last"),
+            &worker("other"),
+        )
+        .unwrap();
+    *jobs.runtime().index.lock() = Default::default();
+    assert_eq!(
+        jobs.claim(&["other".into()], &admin())
+            .unwrap()
+            .unwrap()
+            .run,
+        other.run
+    );
+    assert_eq!(claim(&ds, &admin()).run, first.run);
+    let filter = ListFilter {
+        limit: Some(1000),
+        ..Default::default()
+    };
+    let mut cursor = None;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let page = jobs.list_page(&filter, &admin(), cursor).unwrap();
+        if cursor.is_none() {
+            assert_eq!(page.runs[0].id, other.run);
+            // A newer submission must not appear on a later page.
+            submit(&ds, "newer");
+        }
+        for run in page.runs {
+            assert!(seen.insert(run.id));
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 4098);
+    assert!(seen.contains(&first.run));
+    let visible = jobs.list_page(&filter, &worker("other"), None).unwrap();
+    assert_eq!(visible.runs.len(), 1);
+    assert!(visible.next_cursor.is_none());
+}
+
+#[test]
+fn principal_limits_include_retained_terminal_records() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    let mut s = settings();
+    s.max_queued_per_principal = Some(1);
+    s.max_retained_per_principal = Some(2);
+    jobs.configure(&s).unwrap();
+    let first = submit(&ds, "one");
+    assert_eq!(code(submit_result(&ds, "two")), "jobs-overloaded");
+    assert!(submit(&ds, "one").replayed);
+    jobs.cancel(first.run, &admin()).unwrap();
+    let second = submit(&ds, "two");
+    jobs.cancel(second.run, &admin()).unwrap();
+    assert_eq!(code(submit_result(&ds, "three")), "jobs-overloaded");
+    jobs.submit(
+        &Submission::new("collect", serde_json::Value::Null, "three"),
+        &worker("other"),
+    )
+    .unwrap();
+    assert_eq!(jobs.list(&Default::default(), &admin()).unwrap().len(), 3);
+}
+
+#[test]
+fn drain_and_submitter_authority_are_checked_at_commit() {
+    let ds = Dataset::memory();
+    configured(&ds);
+    let jobs = ds.jobs();
+    let run = submit(&ds, "first").run;
+    let calls = std::cell::Cell::new(0);
+    let worker = worker("worker");
+    let result = jobs.claim_with_fence(&[], &worker, false, |id, graphs| {
+        assert_eq!(id, &admin().principal);
+        assert_eq!(graphs, [G]);
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            Ok(Some(()))
+        } else {
+            Err(Error::Cancelled)
+        }
+    });
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(jobs.get(run, &admin()).unwrap().unwrap().attempts, 0);
+    // A shutdown leaves the run queued. Losing authority at the final
+    // check instead ends it without creating an attempt.
+    calls.set(0);
+    assert!(
+        jobs.claim_with_fence(&[], &worker, false, |_, _| {
+            calls.set(calls.get() + 1);
+            Ok((calls.get() == 1).then_some(()))
+        })
+        .unwrap()
+        .is_none()
+    );
+    let denied = jobs.get(run, &admin()).unwrap().unwrap();
+    assert_eq!(denied.state, State::Failed);
+    assert_eq!(denied.attempts, 0);
+    assert!(denied.reason.unwrap().contains("submitter"));
+    let run = submit(&ds, "second").run;
+    let mut restricted = worker.clone();
+    use crate::access::{GraphAccess, GraphRule, Graphs};
+    restricted.write = Some(Arc::new(GraphAccess::graphs(
+        Graphs::All,
+        Graphs::Only(GraphRule::new(["urn:elsewhere"], &[])),
+    )));
+    assert!(jobs.claim(&[], &restricted).unwrap().is_none());
+    let lease = claim(&ds, &worker);
+    let p = publication(Uuid::new_v4(), 81);
+    let result = jobs.publish_with_delivery_fence(
+        run,
+        &lease.token,
+        &p,
+        &worker,
+        &DeliveryReadAccess::All,
+        |scope| {
+            let (id, graphs) =
+                scope.expect("a publication without deliveries still checks its submitter");
+            assert_eq!(id, &admin().principal);
+            assert_eq!(graphs, [G]);
+            Err::<(), _>(Error::NotPermitted("revoked".into()))
+        },
+    );
+    assert!(matches!(result, Err(Error::NotPermitted(_))));
+    assert!(matches!(
+        jobs.publish(run, &lease.token, &p, &restricted),
+        Err(Error::NotPermitted(_))
+    ));
+    assert!(!has(&ds, 81));
+    assert_eq!(
+        jobs.get(run, &admin()).unwrap().unwrap().state,
+        State::Leased
+    );
+    let state = jobs.published().unwrap();
+    let header = ledger::Ledger::new(&state)
+        .run_header(run)
+        .unwrap()
+        .unwrap();
+    assert_eq!(header.granted_graphs.unwrap(), [G]);
+    jobs.publish(run, &lease.token, &p, &worker).unwrap();
+}
+
+#[test]
+fn collection_keeps_keys_and_unresolved_dead_letters_then_removes_the_whole_family() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    jobs.configure(&delivery_settings()).unwrap();
+    let id = submit(&ds, "keep").run;
+    let w = worker("worker");
+    let lease = claim(&ds, &w);
+    let mut p = publication(Uuid::new_v4(), 71);
+    let mut input = event("sink");
+    input.stream = None;
+    p.deliveries.push(input);
+    jobs.publish(id, &lease.token, &p, &w).unwrap();
+    let base = jobs.published().unwrap();
+    let run = ledger::Ledger::new(&base).run_header(id).unwrap().unwrap();
+    let horizon = run.terminal_ms.unwrap() + RETENTION_MS;
+    assert_eq!(jobs.collect_at(horizon - 1, None).unwrap().removed, 0);
+    assert!(
+        jobs.claim_delivery_with_fence(&admin(), || false)
+            .unwrap()
+            .is_none()
+    );
+    let delivery = jobs.claim_delivery(&admin()).unwrap().unwrap();
+    jobs.finish_delivery(&delivery, &admin(), DeliveryOutcome::PermanentFailure)
+        .unwrap();
+    assert!(!jobs.has_active_deliveries().unwrap());
+    assert_eq!(jobs.collect_at(horizon, None).unwrap().removed, 0);
+    assert!(submit(&ds, "keep").replayed);
+    jobs.resolve_delivery(delivery.id, true, &admin()).unwrap();
+    let gc = jobs.collect_at(horizon, None).unwrap();
+    assert_eq!(gc.horizon_ms, run.terminal_ms.unwrap());
+    assert_eq!(gc.removed, 1);
+    let state = jobs.published().unwrap();
+    assert_eq!(state.len(), 1, "only the boot epoch remains");
+    assert!(state.get(ledger::EPOCH_KEY).is_some());
+    assert!(has(&ds, 71));
+    assert_ne!(submit(&ds, "keep").run, id);
+}
+
+#[test]
+fn admission_reclaims_old_runs_without_crossing_the_control_bound() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    let mut s = settings();
+    s.max_control_bytes = 1 << 20;
+    jobs.configure(&s).unwrap();
+    let large = |key| Submission::new("collect", serde_json::json!("x".repeat(600_000)), key);
+    let first = jobs.submit(&large("old"), &admin()).unwrap();
+    jobs.cancel(first.run, &admin()).unwrap();
+    assert_eq!(
+        code(jobs.submit(&large("next"), &admin())),
+        "jobs-overloaded"
+    );
+    let store = ds.store();
+    let mut t = store.write();
+    t.set_control(
+        store
+            .control_writer(crate::store::ControlOwner::Jobs)
+            .unwrap(),
+    )
+    .unwrap();
+    let base = t.control_base().unwrap();
+    let run = ledger::Ledger::new(&base)
+        .run_header(first.run)
+        .unwrap()
+        .unwrap();
+    let mut ch = ledger::Changes::default();
+    ch.run(&run).terminal_ms = Some(ledger::now_ms() - RETENTION_MS);
+    ch.apply(&mut t).unwrap();
+    t.commit().unwrap();
+    jobs.submit(&large("next"), &admin()).unwrap();
+    assert!(jobs.get(first.run, &admin()).unwrap().is_none());
+    assert!(jobs.published().unwrap().bytes() <= s.max_control_bytes);
+}
+
+#[test]
+fn git_lease_takeover_waits_for_an_admitted_effect_and_rejects_the_old_token() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    let mut settings = settings();
+    settings
+        .definitions
+        .insert("sync".into(), Definition::git_import());
+    jobs.configure(&settings).unwrap();
+    let submitter = Caller::user(NamedNode::new_unchecked(GIT_IMPORT_SUBMITTER));
+    let worker = Caller::user(NamedNode::new_unchecked(GIT_IMPORT_WORKER));
+    let id = jobs
+        .submit(
+            &Submission::new("sync", serde_json::Value::Null, "git"),
+            &submitter,
+        )
+        .unwrap()
+        .run;
+    let lease = claim(&ds, &worker);
+    let effect = jobs.runtime().effect_gate.write();
+    jobs.check_lease_live(id, &lease.token, Some(lease.version), &worker)
+        .unwrap();
+    expire(&ds, id);
+    let (start, started) = std::sync::mpsc::channel();
+    let (done, finished) = std::sync::mpsc::channel();
+    let other = jobs.clone();
+    let w = worker.clone();
+    let h = std::thread::spawn(move || {
+        start.send(()).unwrap();
+        let result = other.claim(&[], &w);
+        done.send(()).unwrap();
+        result
+    });
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(finished.recv_timeout(Duration::from_millis(100)).is_err());
+    assert_eq!(
+        jobs.get(id, &admin()).unwrap().unwrap().state,
+        State::Leased
+    );
+    drop(effect);
+    assert!(h.join().unwrap().unwrap().is_none());
+    force_eligible(&ds, id);
+    let replacement = claim(&ds, &worker);
+    assert!(replacement.generation > lease.generation);
+    assert_eq!(
+        code(jobs.check_lease_live(id, &lease.token, Some(lease.version), &worker)),
+        "lease-lost"
+    );
+}
+
+#[test]
+fn retention_keeps_retry_evidence_and_dates_legacy_records_conservatively() {
+    let ds = Dataset::memory();
+    configured(&ds);
+    let jobs = ds.jobs();
+    let id = submit(&ds, "original").run;
+    jobs.cancel(id, &admin()).unwrap();
+    let store = ds.store();
+    let key = ledger::run_key(id);
+    let replace_header = |value| {
+        let mut t = store.write();
+        t.set_control(
+            store
+                .control_writer(crate::store::ControlOwner::Jobs)
+                .unwrap(),
+        )
+        .unwrap();
+        t.control_put(&key, value).unwrap();
+        t.commit().unwrap();
+    };
+    let snapshot = jobs.published().unwrap();
+    let bytes = snapshot.get(&key).unwrap();
+    assert_eq!(bytes[0], 2);
+    let mut unsupported = bytes.to_vec();
+    unsupported[0] = 3;
+    replace_header(unsupported.into());
+    assert!(matches!(jobs.claim(&[], &admin()), Err(Error::Corrupt(_))));
+    let mut legacy: serde_json::Value = serde_json::from_slice(&bytes[1..]).unwrap();
+    legacy.as_object_mut().unwrap().remove("terminalMs");
+    legacy.as_object_mut().unwrap().remove("grantedGraphs");
+    replace_header(ledger::encode(&legacy));
+    let observed = ledger::now_ms() + RETENTION_MS * 2;
+    assert_eq!(jobs.collect_at(observed, None).unwrap().removed, 0);
+    assert_eq!(
+        jobs.collect_at(observed + RETENTION_MS - 1, None)
+            .unwrap()
+            .removed,
+        0
+    );
+    let child = jobs.retry(id, "retry", &admin()).unwrap();
+    assert_eq!(
+        jobs.collect_at(observed + RETENTION_MS, None)
+            .unwrap()
+            .removed,
+        0
+    );
+    assert!(jobs.get(id, &admin()).unwrap().is_some());
+    jobs.cancel(child.run, &admin()).unwrap();
+    assert_eq!(
+        jobs.collect_at(observed + RETENTION_MS, None)
+            .unwrap()
+            .removed,
+        1
+    );
+    assert_eq!(
+        jobs.collect_at(observed + RETENTION_MS, None)
+            .unwrap()
+            .removed,
+        1
+    );
+}
+
+#[test]
+fn recorded_grants_never_expand_to_the_workers_view() {
+    let ds = Dataset::memory();
+    configured(&ds);
+    let jobs = ds.jobs();
+    let id = submit(&ds, "restricted").run;
+    let store = ds.store();
+    let narrow = |id, graphs: Vec<String>| {
+        let mut t = store.write();
+        t.set_control(
+            store
+                .control_writer(crate::store::ControlOwner::Jobs)
+                .unwrap(),
+        )
+        .unwrap();
+        let base = t.control_base().unwrap();
+        let run = ledger::Ledger::new(&base).run_header(id).unwrap().unwrap();
+        let mut ch = ledger::Changes::default();
+        ch.run(&run).granted_graphs = Some(graphs);
+        ch.apply(&mut t).unwrap();
+        t.commit().unwrap();
+    };
+    narrow(id, vec![]);
+    assert!(jobs.claim(&[], &admin()).unwrap().is_none());
+    assert_eq!(
+        jobs.get(id, &admin()).unwrap().unwrap().state,
+        State::Failed
+    );
+    let id = submit(&ds, "other").run;
+    let lease = claim(&ds, &admin());
+    narrow(id, vec![]);
+    assert!(matches!(
+        jobs.publish(
+            id,
+            &lease.token,
+            &publication(Uuid::new_v4(), 901),
+            &admin()
+        ),
+        Err(Error::NotPermitted(_))
+    ));
+    assert!(!has(&ds, 901));
+}
+
+#[test]
+fn overdue_retries_end_without_an_eligible_worker_or_definition() {
+    for removed in [false, true] {
+        let ds = Dataset::memory();
+        let jobs = ds.jobs();
+        let mut s = settings();
+        s.max_queued = 1;
+        jobs.configure(&s).unwrap();
+        let id = submit(&ds, "expired").run;
+        let lease = claim(&ds, &admin());
+        expire(&ds, id);
+        assert!(jobs.claim(&[], &admin()).unwrap().is_none());
+        assert_eq!(lease.run, id);
+        if removed {
+            s.definitions.clear();
+        } else {
+            s.definitions.get_mut("collect").unwrap().enabled = false;
+        }
+        jobs.configure(&s).unwrap();
+        let ops::Begun { mut t, base, .. } = jobs.begin(Uuid::new_v4(), None, None).unwrap();
+        let run = ledger::Ledger::new(&base).run_header(id).unwrap().unwrap();
+        assert_eq!(run.state, State::RetryWait);
+        let mut changes = ledger::Changes::default();
+        let retry = changes.run(&run);
+        retry.submitted_ms = 0;
+        retry.next_eligible_ms = Some(1);
+        changes.apply(&mut t).unwrap();
+        t.commit().unwrap();
+
+        if removed {
+            assert!(
+                jobs.claim(&["another".into()], &worker("other"))
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            jobs.collect_terminal().unwrap();
+        }
+        let view = jobs.get(id, &admin()).unwrap().unwrap();
+        assert_eq!(view.state, State::Failed);
+        assert!(view.reason.unwrap().contains("horizon"));
+        let mut restored = settings();
+        restored.max_queued = 1;
+        jobs.configure(&restored).unwrap();
+        submit(&ds, "replacement");
+    }
+}
+
+#[test]
+fn collection_crosses_a_pinned_page_even_when_the_index_rebuilds() {
+    let ds = Dataset::memory();
+    configured(&ds);
+    let jobs = ds.jobs();
+    let mut parents = Vec::new();
+    for i in 0..257 {
+        let parent = submit(&ds, &format!("parent-{i}")).run;
+        jobs.cancel(parent, &admin()).unwrap();
+        jobs.retry(parent, &format!("child-{i}"), &admin()).unwrap();
+        parents.push(parent);
+    }
+    let last = submit(&ds, "last").run;
+    jobs.cancel(last, &admin()).unwrap();
+    // Order the last record strictly after every pinned parent, even if the
+    // last two cancellations shared a millisecond.
+    let ops::Begun { mut t, base, .. } = jobs.begin(Uuid::new_v4(), None, None).unwrap();
+    let run = ledger::Ledger::new(&base)
+        .run_header(last)
+        .unwrap()
+        .unwrap();
+    let last_ms = ledger::now_ms() + 1;
+    let mut changes = ledger::Changes::default();
+    changes.run(&run).terminal_ms = Some(last_ms);
+    changes.apply(&mut t).unwrap();
+    t.commit().unwrap();
+    let now = last_ms + RETENTION_MS;
+    assert_eq!(jobs.collect_at(now, None).unwrap().removed, 0);
+    jobs.runtime().index.lock().force_reconcile();
+    assert_eq!(jobs.collect_at(now, None).unwrap().removed, 1);
+    assert!(jobs.get(last, &admin()).unwrap().is_none());
+    assert!(
+        parents
+            .iter()
+            .all(|&id| jobs.get(id, &admin()).unwrap().is_some())
+    );
+}
+
+#[test]
+fn recovery_counts_every_paused_run_beyond_the_scan_limit() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    let mut s = settings();
+    s.max_queued = 4100;
+    jobs.configure(&s).unwrap();
+    let ids: Vec<_> = (0..4100).map(|i| submit(&ds, &i.to_string()).run).collect();
+    // Reopen the epoch at the point after a restore consumed its origin.
+    let ops::Begun { mut t, base, .. } = jobs.begin(Uuid::new_v4(), None, None).unwrap();
+    let mut changes = ledger::Changes::default();
+    changes.recovery(Some(&ledger::Recovery {
+        id: Uuid::new_v4(),
+        source_dataset: Uuid::new_v4(),
+        capture_commit: 0,
+        capture_label: None,
+        capture_ms: 0,
+        checkpoint_seq: base.seq,
+        phase: RecoveryPhase::Pausing,
+        started_ms: ledger::now_ms(),
+        paused: 0,
+        resumed: 0,
+        cancelled: 0,
+        adopted_through: None,
+        adopted: false,
+    }));
+    changes.apply(&mut t).unwrap();
+    t.commit().unwrap();
+    jobs.runtime()
+        .installed
+        .store(false, std::sync::atomic::Ordering::Release);
+    jobs.recover().unwrap();
+    let status = jobs.resume(&[], &admin()).unwrap().recovery.unwrap();
+    assert_eq!(status.paused, 4100);
+    jobs.cancel(ids[0], &admin()).unwrap();
+    let status = jobs
+        .resume(&[ids[1], ids[1]], &admin())
+        .unwrap()
+        .recovery
+        .unwrap();
+    assert_eq!(
+        (status.paused, status.cancelled, status.resumed),
+        (4098, 1, 1)
+    );
+    assert!(!status.ended);
 }

@@ -1519,7 +1519,7 @@ export interface paths {
         put?: never;
         /**
          * Submit a run
-         * @description Needs `write` on the dataset through the update endpoint, and to be among the definition's submitters when it names any. Records the run in the dataset's job ledger, which is no commit of the dataset, and answers `202` with its `Location` once the record is durable. The key is scoped to the dataset, the branch, the caller, the definition's name and revision and the operation kind. The same `idempotencyKey` with the same payload, `checkpoint`, `inputs` and retried run answers `200` with the existing run and `replayed`; JSON whitespace, member order and the order of `inputs` do not change the request's digest. Refusals write nothing: `400` for a malformed submission or more than 4096 `inputs`, `403` when the caller's own grants do not reach a graph of the definition, `404` for an unknown definition, `409 idempotency-conflict` for a known key with another request, `409` for a disabled definition or one that changed while the submission was prepared, `409 jobs-recovering` while the jobs recovery of a restored dataset pauses its restored work, and `429 jobs-overloaded` when the dataset's bound on waiting runs or on the size of its control state is reached.
+         * @description Needs `write` on the dataset through the update endpoint, and to be among the definition's submitters when it names any. Records the run in the dataset's job ledger, which is no commit of the dataset, and answers `202` with its `Location` once the record is durable. The key is scoped to the dataset, the branch, the caller, the definition's name and revision and the operation kind. The same `idempotencyKey` with the same payload, `checkpoint`, `inputs` and retried run answers `200` with the existing run and `replayed`; JSON whitespace, member order and the order of `inputs` do not change the request's digest. Refusals write nothing: `400` for a malformed submission or more than 4096 `inputs`, `403` when the server cannot resolve the submitter after the request or the caller lacks unrestricted write grants on every definition graph, `404` for an unknown definition, `409 idempotency-conflict` for a known key with another request, `409` for a disabled definition or one that changed while the submission was prepared, `409 jobs-recovering` while the jobs recovery of a restored dataset pauses its restored work, and `429 jobs-overloaded` when a dataset or per-principal admission limit is reached.
          */
         post: operations["submitJob"];
         delete?: never;
@@ -1534,7 +1534,7 @@ export interface paths {
         put?: never;
         /**
          * Claim one eligible run
-         * @description Needs `write` on the dataset through the update endpoint, and to be among a definition's workers when it names any. Leases the first submitted eligible run of the caller's permitted definitions, raising its lease generation, and answers the payload with a bearer lease token that is returned once and never recorded. A run whose lease expired is scheduled under its retry policy, as an interrupted attempt is, and is claimed with a later generation once it is due, from which point the earlier worker's token fails; a run whose horizon passed or whose attempts ran out ends as `failed` instead. `204` when nothing is eligible.
+         * @description Needs `write` on the dataset through the update endpoint, and to be among a definition's workers when it names any. Leases the first submitted eligible run of the caller's permitted definitions, raising its lease generation, and answers the payload with a bearer lease token that is returned once and never recorded. A queued run fails if its submitter no longer has the required grants. A run whose lease expired is scheduled under its retry policy, as an interrupted attempt is, and is claimed with a later generation once it is due, from which point the earlier worker's token fails; a run whose horizon passed or whose attempts ran out ends as `failed` instead. `204` when nothing is eligible.
          */
         post: operations["claimJob"];
         delete?: never;
@@ -1635,7 +1635,7 @@ export interface paths {
         get: operations["getJobsSettings"];
         /**
          * Set the jobs settings
-         * @description Needs `admin` on the dataset. Records complete settings, and on the first configuration raises the dataset reader to 9 durably and enables the dataset's control keyspace, which holds the job ledger outside the RDF dataset. Editing a definition changes its revision, and a run accepted under an older revision keeps that revision's attempts and retry horizon and is not claimed, and not ended by an expiry or a restart, until the definition is restored. Disabling jobs while runs are queued, leased or waiting to retry is a `409` that writes nothing, as is a configuration that races with another change of the registry. A disabled configuration keeps the control keyspace, so a run that was admitted as jobs were disabled waits, untouched, until they are enabled. `maxQueued` is at most 4096, the definitions' `concurrency` adds up to at most 4096, and `maxControlBytes`, the size of the control state past which a submission is refused, is between 1 MiB and 16 GiB with a default of 256 MiB.
+         * @description Needs `admin` on the dataset. Records complete settings, and on the first configuration raises the dataset reader to 9 durably and enables the dataset's control keyspace, which holds the job ledger outside the RDF dataset. A changed, disabled or removed definition cannot dispatch its earlier runs until the accepted revision is restored. The original attempt limit and retry horizon still apply. Disabling jobs with queued, leased or retrying work returns `409`, as does a concurrent registry change. Both `maxQueued` and the sum of the definitions' `concurrency` values are limited to 1,000,000. Optional per-principal limits bound waiting and retained runs. `maxControlBytes` bounds admission from 1 MiB to 16 GiB and defaults to 256 MiB.
          */
         put: operations["putJobsSettings"];
         post?: never;
@@ -1696,7 +1696,7 @@ export interface paths {
         put?: never;
         /**
          * Publish a run's result
-         * @description Needs `write` through the update endpoint, update grants on every graph the result writes and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint, the outbox entries and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads, checkpoint and deliveries answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed`, `401 lease-missing`, and `503 authority-changed` if the caller's credential or access policy changes before publication or replay.
+         * @description Needs `write` through the update endpoint, current graph-level write grants for both worker and submitter on every definition graph and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint, the outbox entries and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads, checkpoint and deliveries answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed`, `401 lease-missing`, and `503 authority-changed` if the caller's credential or access policy changes before publication or replay.
          */
         post: operations["publishJob"];
         delete?: never;
@@ -1726,7 +1726,7 @@ export interface paths {
         put?: never;
         /**
          * Retry a terminal run
-         * @description Needs `write` through the update endpoint. Creates a new run from a failed or cancelled one, with its payload, checkpoint and inputs, under the new `idempotencyKey`, and links it to the old run, which stays as evidence. A run in any other state is `409`.
+         * @description Needs `write` through the update endpoint and a submitter the server can resolve after the request. Creates a new run from a failed or cancelled one, with its payload, checkpoint and inputs, under the new `idempotencyKey`, and links it to the old run, which stays as evidence. A run in any other state is `409`.
          */
         post: operations["retryJob"];
         delete?: never;
@@ -9990,6 +9990,8 @@ export interface components {
         };
         /** @description The visible runs, newest first. */
         JobRuns: {
+            /** @description Pass this value as `cursor` for the next page. The last page omits it. */
+            nextCursor?: number;
             runs: components["schemas"]["JobRun"][];
         };
         /** @description A run to submit. */
@@ -10084,6 +10086,10 @@ export interface components {
             maxControlBytes?: number;
             /** @description The most runs waiting in `queued` or `retry-wait` at once. Default 1024. */
             maxQueued?: number;
+            /** @description Optional limit on queued and retry-wait runs per submitter. */
+            maxQueuedPerPrincipal?: number;
+            /** @description Optional limit on all retained runs per submitter, including paused and terminal runs. */
+            maxRetainedPerPrincipal?: number;
             /** @enum {integer} */
             profile: 1 | 2;
         };
@@ -10099,6 +10105,8 @@ export interface components {
                 [key: string]: string;
             };
             settings: components["schemas"]["JobsSettings"];
+            /** @description Minimum retention after a run ends. Recovery, unresolved deliveries and retained retries can extend it. */
+            terminalRetentionMs: number;
         };
         Justification: {
             facts: components["schemas"]["SupportFact"][];
@@ -20705,6 +20713,8 @@ export interface operations {
                 definition?: string;
                 /** @description At most this many runs, up to 1000. Default 100. */
                 limit?: number;
+                /** @description Continue below the previous page's `nextCursor` with the same filters. */
+                cursor?: number;
             };
             header?: never;
             path: {

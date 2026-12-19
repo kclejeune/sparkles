@@ -359,7 +359,17 @@ pub fn run_once(st: &AppState, ds: &Dataset, stop: &Arc<AtomicBool>) {
     }
     let jobs = ds.dataset.jobs();
     let worker = Caller::builtin();
-    let claimed = match jobs.claim_builtin(&[], &worker) {
+    let authorize = |id: &oxrdf::NamedNode, graphs: &[String]| {
+        let hold = super::authority_hold(st);
+        if stop.load(Ordering::Acquire) || st.phase() == crate::obs::Phase::Draining {
+            return Err(sparkles::Error::Cancelled);
+        }
+        let permitted = id.as_str() == BUILTIN_WORKER
+            || super::durable_principal(st, id.as_str())
+                .is_some_and(|p| may_classify(&p, &ds.name, graphs));
+        Ok(permitted.then_some(hold))
+    };
+    let claimed = match jobs.claim_with_fence(&[], &worker, true, authorize) {
         Ok(Some(c)) => c,
         Ok(None) => return,
         Err(error) => {
@@ -367,32 +377,20 @@ pub fn run_once(st: &AppState, ds: &Dataset, stop: &Arc<AtomicBool>) {
             return;
         }
     };
-    // the submitter's grants now, since the run acts for it with the server's authority
-    let submitter = jobs
-        .get(claimed.run, &worker)
-        .ok()
-        .flatten()
-        .map(|r| r.principal);
-    let authorized = match submitter.as_deref() {
-        Some(BUILTIN_WORKER) => true,
-        Some(id) => super::durable_principal(st, id)
-            .is_some_and(|p| may_classify(&p, &ds.name, &claimed.graphs)),
-        None => false,
-    };
-    if !authorized {
-        let f = sparkles::jobs::Failure {
-            transient: false,
-            reason: "the submitter no longer reads every graph and writes the definition's graph"
-                .into(),
-            retry_after_ms: None,
-        };
-        if let Err(error) = jobs.fail(claimed.run, &claimed.token, &f, None, &worker) {
-            tracing::warn!(target: "sparkles::jobs::classify", dataset = %ds.name, %error, "recording a refused classification failed");
-        }
-        return;
-    }
     let started = Instant::now();
-    match jobs.run_classify(&claimed, &worker, worker_options(st, ds), stop) {
+    match jobs.run_classify_with_fence(
+        &claimed,
+        &worker,
+        worker_options(st, ds),
+        stop,
+        |id, graphs| {
+            authorize(id, graphs)?.ok_or_else(|| {
+                sparkles::Error::NotPermitted(
+                    "the submitter no longer has the classification grants".into(),
+                )
+            })
+        },
+    ) {
         Ok(ClassifyRun::Published { checkpoint, .. }) => tracing::info!(
             target: "sparkles::jobs::classify",
             dataset = %ds.name,

@@ -703,3 +703,201 @@ fn external_principals_cannot_authorize_durable_publication() {
         );
     }
 }
+
+#[cfg(feature = "auth")]
+mod submitter {
+    use super::*;
+    use crate::auth_test_support::{
+        AuthServer, Fixture, b, call, call_from, config_text, default_app_state, get_as,
+        open_state_with, post_json_user,
+    };
+    use sparkles_runtime::auth::{Endpoint, Peer};
+
+    const JOBS: &str = "/$/jobs/wiki";
+
+    fn server() -> AuthServer {
+        let s = AuthServer::build(
+            Fixture {
+                extra: r#"
+[proxy]
+preset = "authelia"
+trusted = ["127.0.0.1/32"]
+"#
+                .into(),
+                ..Default::default()
+            },
+            |dir, cfg, f| {
+                open_state_with(
+                    dir,
+                    cfg,
+                    f,
+                    |d| default_app_state(d, StoreOptions::default()),
+                    |_, _| {},
+                    router,
+                )
+            },
+        );
+        let mut config = settings();
+        config["maxQueued"] = json!(1);
+        s.state
+            .get("wiki")
+            .unwrap()
+            .dataset
+            .jobs()
+            .configure(&serde_json::from_value(config).unwrap())
+            .unwrap();
+        s
+    }
+
+    async fn submit_as(s: &AuthServer, user: &str, key: &str) -> String {
+        let body = json!({"definition":"collect", "idempotencyKey":key});
+        let r = post_json_user(&s.app, user, JOBS, &body.to_string()).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        r.header("location")
+    }
+
+    #[tokio::test]
+    async fn a_proxy_with_write_access_cannot_submit_or_retry() {
+        let s = server();
+        let peer = || Peer::Tcp("127.0.0.1:40000".parse().unwrap());
+        let mut headers = vec![
+            ("remote-user", "dave"),
+            ("remote-groups", "sparkles,kg-editors"),
+        ];
+        let who = call_from(&s.app, peer(), "GET", "/$/whoami", &headers, "")
+            .await
+            .json();
+        assert_eq!(who["principal"]["kind"], "proxy");
+        assert_eq!(who["datasets"]["wiki"], "write");
+        headers.push(("x-sparkles-csrf", who["csrfToken"].as_str().unwrap()));
+        headers.push(("content-type", "application/json"));
+        let location = submit_as(&s, "bob", "cancel").await;
+        let cancelled = post_json_user(&s.app, "bob", &format!("{location}/cancel"), "").await;
+        assert_eq!(cancelled.status, StatusCode::OK, "{}", cancelled.text());
+        for (uri, body) in [
+            (
+                JOBS.to_owned(),
+                json!({"definition":"collect","idempotencyKey":"submit"}),
+            ),
+            (
+                format!("{location}/retry"),
+                json!({"idempotencyKey":"retry"}),
+            ),
+        ] {
+            let r = call_from(&s.app, peer(), "POST", &uri, &headers, &body.to_string()).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+            assert_eq!(r.json()["code"], "not-permitted");
+            assert!(
+                r.json()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("resolve the submitter")
+            );
+        }
+        submit_as(&s, "bob", "still-free").await;
+    }
+
+    fn reload(s: &AuthServer, protected: bool) {
+        if protected {
+            // Reading lifts the protection everywhere. Writing never lifts it.
+            let policy = config_text(&s.fixture).replace(
+                "[[users]]\nname = \"carol\"",
+                r#"
+[[users.grants]]
+dataset = "wiki"
+level = "read"
+lifts = ["secret"]
+
+[[protections]]
+name = "secret"
+dataset = "wiki"
+predicates = ["urn:secret"]
+
+[[users]]
+name = "carol""#,
+            );
+            std::fs::write(&s.config, policy).unwrap();
+        } else {
+            s.write_config(&Fixture {
+                bob_wiki: false,
+                ..s.fixture.clone()
+            });
+        }
+        s.auth().reload().unwrap();
+        let p = s.auth().user_principal("bob").unwrap();
+        if protected {
+            let view = p.view("wiki", Endpoint::Update).unwrap();
+            assert!(view.writable_iri("urn:g"));
+            assert!(!view.hides_triples());
+            assert!(view.triples.is_some());
+        } else {
+            assert!(!p.can_at(
+                "wiki",
+                Endpoint::Update,
+                sparkles_runtime::auth::Level::Write
+            ));
+        }
+    }
+
+    async fn denied_at_claim_and_publish(protected: bool) {
+        let s = server();
+        let location = submit_as(&s, "bob", "before-claim").await;
+        reload(&s, protected);
+        let r = post_json_user(&s.app, "carol", "/$/jobs/wiki/claim", "{}").await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+        let run = get_as(&s.app, &location, Some(&b("carol"))).await.json();
+        assert_eq!(run["state"], "failed", "{run}");
+        assert_eq!(run["attempts"], 0);
+        assert!(run["reason"].as_str().unwrap().contains("submitter"));
+
+        // The failed run no longer consumes the single waiting slot.
+        s.write_config(&s.fixture);
+        s.auth().reload().unwrap();
+        let location = submit_as(&s, "bob", "before-publish").await;
+        let r = post_json_user(&s.app, "carol", "/$/jobs/wiki/claim", "{}").await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let lease = r.json();
+        reload(&s, protected);
+        let body = json!({
+            "operation":uuid::Uuid::new_v4(),
+            "insert":["<urn:s> <urn:secret> <urn:o> <urn:g> ."]
+        });
+        let r = call(
+            &s.app,
+            "POST",
+            &format!("{location}/publish"),
+            &[
+                ("authorization", &b("carol")),
+                ("content-type", "application/json"),
+                (
+                    sparkles_runtime::jobs::LEASE_HEADER,
+                    lease["token"].as_str().unwrap(),
+                ),
+            ],
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+        assert!(r.text().contains("submitter"), "{}", r.text());
+        let run = get_as(&s.app, &location, Some(&b("carol"))).await.json();
+        assert_eq!(run["state"], "leased", "{run}");
+        assert!(
+            !s.state
+                .get("wiki")
+                .unwrap()
+                .dataset
+                .ask("ASK { GRAPH <urn:g> { <urn:s> <urn:secret> <urn:o> } }")
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_grant_fails_queued_work_and_blocks_publication() {
+        denied_at_claim_and_publish(false).await;
+    }
+
+    #[tokio::test]
+    async fn write_only_triple_protections_block_claim_and_publication() {
+        denied_at_claim_and_publish(true).await;
+    }
+}

@@ -15637,18 +15637,32 @@ restored or the run is cancelled. An expired lease or a restart still judges suc
 by the policy it was accepted with, never by a replacement's, so a run that has used its
 accepted attempts or passed its accepted horizon fails. Jobs cannot be disabled while runs are
 queued, leased or waiting to retry, and a run admitted as jobs were being disabled waits
-until they are enabled again. `maxQueued` is at most 4096, and the definitions'
-`concurrency` adds up to at most 4096, so that dispatch counts waiting runs and leases
-exactly. The ledger is held in memory, and `maxControlBytes`, from 1 MiB to 16 GiB with a
-default of 256 MiB, bounds it. A submission that would pass the bound is `429
-jobs-overloaded`, while transitions of admitted runs are never refused for the ledger's
-size. Terminal records stay in the ledger indefinitely.
+until they are enabled again.
+
+`maxQueued` limits the number of queued and retry-wait runs. It defaults to 1024.
+Both `maxQueued` and the sum of the definitions' `concurrency` values have a ceiling of
+1,000,000. The optional positive limits `maxQueuedPerPrincipal` and
+`maxRetainedPerPrincipal` bound each submitter's waiting runs and all retained runs
+respectively. The latter includes paused and terminal runs. The ledger is held in memory.
+`maxControlBytes` ranges from 1 MiB to 16 GiB and defaults to 256 MiB. A submission
+that would exceed a limit returns `429 jobs-overloaded`. Runs already admitted can
+still change state.
+
+The settings response reports the minimum retention period as `terminalRetentionMs`.
+Collection runs in bounded batches on admission and once a minute on the server.
+A terminal run becomes eligible 30 days after it ends. For older records without an
+end time, the period starts when collection first observes them. Recovery, unresolved
+deliveries and retained retries keep their source runs. Collection removes the run,
+its attempts, publication, resolved deliveries and operation keys together. Once the
+key is released, the same submission can create a new run.
 
 `POST /$/jobs/{ds}` submits a run with `definition`, a JSON `payload`, an
 `idempotencyKey` of at most 256 bytes, an optional `checkpoint` and optional `inputs`,
 commits that a source hold pins until the run is terminal, at most 4096 of them. It needs
 `write` on the dataset through the update endpoint, and the caller's own grants must reach
-every graph of the definition. The server answers `202` with the run's `Location` once the
+every graph of the definition without triple protections. Submission and retry return
+`403` if the server cannot resolve the principal after the request ends. A scoped
+token can submit as its resolvable owner. The server answers `202` with the run's `Location` once the
 submission's commit is durable. The key is scoped to the dataset, the branch, the caller,
 the definition's name and revision and the operation kind, a submission or a retry. The
 same key with the same payload, checkpoint, input set and retried run answers `200` with
@@ -15656,8 +15670,6 @@ the existing run and `replayed: true`, while another request under the key is `4
 idempotency-conflict`. JSON whitespace, member order and the order of the inputs do not
 change the request's digest. A definition that changes between the check of the request
 and the commit is `409`, and nothing is stored.
-A dataset whose bound on waiting runs is reached answers `429 jobs-overloaded` and stores
-nothing.
 
 `POST /$/jobs/{ds}/claim` leases the first submitted eligible run of the caller's
 permitted definitions, optionally restricted by `definitions`, and answers its payload,
@@ -15667,6 +15679,11 @@ lease has a generation that every claim raises, and the process that granted it 
 boot epoch. A run whose lease expired is scheduled under its retry policy, as an
 interrupted attempt is, and is taken over with a later generation once it is due. A
 waiting run whose horizon passed, or whose attempts ran out, ends as `failed` instead.
+A retry still expires if its definition is removed or disabled. At claim and publication
+the worker and the current submitter must retain graph-level write access to every
+definition graph without triple protections. If the submitter loses that access,
+a claim records the failure and frees the waiting slot. A publication returns `403`
+and writes nothing.
 
 `POST /$/jobs/{ds}/{id}/renew`, `publish` and `fail` carry the token in the
 `Sparkles-Job-Lease` header, which no log records, and may carry `expectedVersion`, which
@@ -15696,7 +15713,10 @@ already sent may still take effect. `POST /$/jobs/{ds}/{id}/retry` creates a new
 a failed or cancelled one under a new key and links it to the old run, which stays as
 evidence. `GET /$/jobs/{ds}` and `GET /$/jobs/{ds}/{id}` inspect the runs the caller may
 see, every run for an administrator and the runs another caller submitted or works on,
-with `state`, `definition` and `limit` filters. An unknown run and an invisible run share
+with `state` and `definition` filters. The list returns the newest runs first and
+accepts a `limit` of 1 to 1000, defaulting to 100. Pass `nextCursor` as `cursor` with
+the same filters to continue below the last returned submission. Each page checks
+current visibility. The final page omits `nextCursor`. An unknown run and an invisible run share
 the same `404`. The claim response returns the token once, and no inspection response
 carries a token or its verifier.
 

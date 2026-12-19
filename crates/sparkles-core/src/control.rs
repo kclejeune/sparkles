@@ -314,6 +314,9 @@ pub struct ControlState {
     pub follows: u64,
     entries: crate::store::pmap::PMap<Box<[u8]>, Arc<[u8]>>,
     bytes: u64,
+    // A hint for derived indexes only. Checkpoints and synthetic states have no
+    // predecessor. Never retain the frame's values or a chain of old snapshots.
+    changed: Option<Arc<[Box<[u8]>]>>,
 }
 
 impl PartialEq for ControlState {
@@ -338,6 +341,12 @@ impl ControlState {
                 std::ops::Bound::Unbounded,
             ))
             .take_while(move |(k, _)| k.starts_with(prefix))
+    }
+
+    /// Keys touched since the immediately preceding sequence, when known.
+    /// Consumers that missed a frame must rebuild from this state.
+    pub fn changed_keys(&self) -> Option<&[Box<[u8]>]> {
+        self.changed.as_deref()
     }
 
     pub fn len(&self) -> usize {
@@ -389,6 +398,7 @@ impl ControlState {
                 Op::Delete(k) => next.delete(k),
             }
         }
+        next.changed = Some(frame.ops.iter().map(|op| op.key().into()).collect());
         next.seq = frame.seq;
         next.follows = frame.follows;
         Ok(next)
@@ -398,6 +408,7 @@ impl ControlState {
     /// a capture renders its origin entry.
     pub fn with_entry(&self, key: &[u8], value: Option<Arc<[u8]>>) -> ControlState {
         let mut next = self.clone();
+        next.changed = None;
         match value {
             Some(v) => next.put(key.into(), v),
             None => next.delete(key),

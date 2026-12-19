@@ -1365,9 +1365,14 @@ fn drain(st: &Arc<AppState>, name: &str, ds: &sparkles::Dataset, defs: &[String]
         if st.phase() != crate::obs::Phase::Ready {
             return;
         }
-        match ds.jobs().claim(defs, &w) {
+        match ds.jobs().claim_with_fence(defs, &w, false, |_, _| {
+            if st.phase() != crate::obs::Phase::Ready {
+                return Err(sparkles::Error::Cancelled);
+            }
+            Ok(Some(()))
+        }) {
             Ok(Some(job)) => execute_claimed_job(st, name, ds, job),
-            Ok(None) => return,
+            Ok(None) | Err(sparkles::Error::Cancelled) => return,
             Err(e) => {
                 tracing::warn!(target: "sparkles::git_sync", dataset = %name, error = %e, "git sync: claim failed");
                 return;
@@ -1527,6 +1532,7 @@ fn run_job(
         git_timeout: GIT_TIMEOUT,
         require_configured_remote: true,
         before_effect: Some(hook),
+        fence_job_lease: true,
         ..GitImportOptions::default()
     };
     match sparkles::git::import_git_ref(ds, &repo, &opts) {

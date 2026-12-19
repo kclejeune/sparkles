@@ -210,8 +210,20 @@ impl Jobs {
         &self,
         claimed: &Claimed,
         caller: &Caller,
+        opts: QueryOptions,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<ClassifyRun> {
+        self.run_classify_with_fence(claimed, caller, opts, stop, |_, _| Ok(()))
+    }
+
+    /// As `run_classify`, rechecking the submitter under the publication writer.
+    pub fn run_classify_with_fence<G>(
+        &self,
+        claimed: &Claimed,
+        caller: &Caller,
         mut opts: QueryOptions,
         stop: &Arc<AtomicBool>,
+        authorize: impl Fn(&NamedNode, &[String]) -> Result<G>,
     ) -> Result<ClassifyRun> {
         let settings = self.settings()?.settings;
         let Some(def) = settings.definitions.get(&claimed.definition) else {
@@ -270,11 +282,11 @@ impl Jobs {
                 Ok(Ok(_)) if stopped() => Outcome::Failed(Error::Cancelled),
                 Ok(Ok((checkpoint, mut p))) => {
                     p.stop = Some(stop.clone());
-                    let fence = |_: Option<(&NamedNode, &[String])>| {
+                    let fence = |scope: Option<(&NamedNode, &[String])>| {
                         if stopped() {
                             Err(Error::Cancelled)
                         } else {
-                            Ok(())
+                            scope.map(|(id, graphs)| authorize(id, graphs)).transpose()
                         }
                     };
                     let published = self.publish_with_delivery_fence(

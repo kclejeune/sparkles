@@ -110,10 +110,9 @@ pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
 /// The longest definition name, in bytes.
 pub const MAX_NAME_BYTES: usize = 128;
 
-/// The most runs one dataset keeps in one state that dispatch reads exactly: the bound
-/// on `maxQueued`, on the leases every definition may hold at once, and on the runs a
-/// claim or a listing scans per state.
-pub const MAX_RUNS_PER_STATE: u32 = 4096;
+/// The upper bound on admission and total configured concurrency. Recovery
+/// scans smaller pages and dispatch indexes all committed runs.
+pub const MAX_RUNS_PER_STATE: u32 = 1_000_000;
 
 /// The most input commits one submission pins.
 pub const MAX_INPUTS: usize = 4096;
@@ -178,6 +177,12 @@ pub struct Settings {
     /// run.
     #[serde(default = "default_max_queued")]
     pub max_queued: u32,
+    /// Optional tighter waiting bound for each submitting principal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queued_per_principal: Option<u32>,
+    /// Includes terminal runs, paused work and runs awaiting delivery resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retained_per_principal: Option<u32>,
     /// The most bytes the dataset's control state may hold before a submission is
     /// refused with `jobs-overloaded`. It bounds admission only: a transition of an
     /// admitted run is never refused for the size of the control state (spec C26 §7).
@@ -224,6 +229,8 @@ impl Default for Settings {
             profile: PROFILE,
             enabled: false,
             max_queued: default_max_queued(),
+            max_queued_per_principal: None,
+            max_retained_per_principal: None,
             max_control_bytes: default_max_control_bytes(),
             definitions: BTreeMap::new(),
             destinations: BTreeMap::new(),
@@ -477,6 +484,9 @@ impl Settings {
             return Err(Error::invalid(format!(
                 "{FILE}: maxQueued is 0 or more than {MAX_RUNS_PER_STATE}"
             )));
+        }
+        if self.max_queued_per_principal == Some(0) || self.max_retained_per_principal == Some(0) {
+            return Err(Error::invalid("per-principal job limits must be positive"));
         }
         if self.max_control_bytes < 1 << 20 || self.max_control_bytes > MAX_CONTROL_BYTES {
             return Err(Error::invalid(format!(

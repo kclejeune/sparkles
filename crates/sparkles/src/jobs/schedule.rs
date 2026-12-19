@@ -433,6 +433,7 @@ impl Jobs {
         if !self.ensure_background_epoch()? {
             return Ok(Vec::new());
         }
+        self.collect_terminal()?;
         let snapshot = self.published()?;
         let recovery = Ledger::new(&snapshot).recovery()?;
         let mut submitted = Vec::new();
