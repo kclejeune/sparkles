@@ -304,8 +304,6 @@ impl Repository {
         let mut files = files;
         // the managed definitions were captured with the data; each is one meta blob,
         // and its entry names its kind and file version
-        // a definition a restore would refuse fails the backup before anything is
-        // uploaded, so no published backup is one that cannot be restored
         sparkles_core::store::definitions::check_all(&definitions).map_err(|e| {
             BackupError::new(
                 Code::InvalidRequest,
@@ -314,11 +312,9 @@ impl Repository {
         })?;
         let mut defined = std::collections::HashMap::new();
         for d in definitions {
-            let known = sparkles_core::formats::definition_kind(d.kind)
-                .is_some_and(|k| k.name_of(&d.path).is_some());
-            if !known || files.iter().any(|f| f.path == d.path) {
+            if files.iter().any(|f| f.path == d.path) {
                 return Err(BackupError::internal(format!(
-                    "captured definition {:?} cannot be backed up",
+                    "duplicate captured definition {:?}",
                     d.path
                 )));
             }
@@ -341,6 +337,7 @@ impl Repository {
             // the control checkpoint is rendered by the capture alone (spec C26 §7.3)
             if !layout::ROOT_FILES.contains(&path.as_str())
                 || path == sparkles_core::control::CHECKPOINT_FILE
+                || path == sparkles_core::store::INDEX_SETTINGS_FILE
                 || path == sparkles_core::jobs::FILE
             {
                 return Err(BackupError::new(

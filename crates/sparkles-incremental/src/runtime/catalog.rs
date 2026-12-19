@@ -127,6 +127,11 @@ impl Runtime {
         let e = reg.views.get_mut(name).ok_or_else(|| not_found(name))?;
         // a resumed view's definition is written as it runs, durably, before the
         // suspension is lifted
+        if e.paused && e.failed.is_some() {
+            // Resuming the placeholder would overwrite the only association
+            // with the saved bytes. A failed definition needs a replacement.
+            e.def.check()?;
+        }
         if e.paused {
             if let Some(root) = &self.root {
                 views::write(root, name, &e.def)?;

@@ -762,6 +762,28 @@ mod capture_tests {
     }
 
     #[test]
+    fn run_captures_only_the_local_index_policy() {
+        let (_dir, st, b, opts) = fixture();
+        let ds = st.create("wiki", DbType::Persistent).unwrap();
+        ds.store
+            .set_index_settings(sparkles::store::IndexSettings {
+                patterns: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        for history in [false, true] {
+            let (source, _) = capture_member(&st, &b, &ds, &opts, history).unwrap();
+            let bytes =
+                sparkles_backup::Source::read_file(source.file("index-settings.json").unwrap())
+                    .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<J>(&bytes).unwrap(),
+                json!({"format":1, "patterns":false})
+            );
+        }
+    }
+
+    #[test]
     fn run_materializes_a_linked_member() {
         let (_dir, st, b, opts) = fixture();
         let main = st.create("wiki", DbType::Persistent).unwrap();

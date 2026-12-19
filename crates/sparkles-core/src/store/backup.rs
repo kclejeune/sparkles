@@ -244,7 +244,7 @@ pub struct BackupCapture {
     pub index_features: Vec<String>,
     /// every file of the backup, in a stable order: the generation's files, then
     /// `commits.bin`, then the meta files (`CURRENT`, `dataset.json`, `prefixes.json`,
-    /// and when present `annotations.bin`, `text.json`, `origin.json`, `validation.json`,
+    /// and when present `index-settings.json`, `annotations.bin`, `text.json`, `origin.json`, `validation.json`,
     /// `validation-shapes.ttl`, `validation-schema.shex`, `validation-schema.json`, and
     /// the dataset's managed-graph registry, `managed.json` with its owners' settings,
     /// whose `dataset.json` then needs reader 6).
@@ -1533,6 +1533,23 @@ impl Store {
 }
 
 impl Store {
+    /// Sample only the dataset-local layer while the captured head is current.
+    /// A branch shares its owner's policy. Server defaults stay on the server.
+    fn capture_index_settings(&self) -> Result<Option<CapturedFile>> {
+        let settings = self.index_settings_layer();
+        if settings == super::IndexSettings::default() {
+            return Ok(None);
+        }
+        let name = super::INDEX_SETTINGS_FILE;
+        let bytes = crate::formats::settings_to_vec(name, &settings)?;
+        Ok(Some(CapturedFile {
+            path: name.into(),
+            kind: FileKind::Meta,
+            len: bytes.len() as u64,
+            src: FileSource::Bytes(bytes.into()),
+        }))
+    }
+
     /// Open the atomically replaced import journal at the WAL or snapshot cut.
     /// The descriptor keeps that version readable throughout the upload.
     #[doc(hidden)]
@@ -1785,6 +1802,7 @@ impl Store {
             binding,
             mut original,
             branch_identities,
+            index_settings,
             import_journal,
         ) = {
             let w = self.lock_writer(&control)?;
@@ -1873,6 +1891,7 @@ impl Store {
                 binding,
                 original,
                 branch_capture,
+                self.capture_index_settings()?,
                 import_journal,
             )
         };
@@ -2159,6 +2178,7 @@ impl Store {
                 )?,
             ));
         }
+        files.extend(index_settings);
         files.extend(import_journal);
         if let Some(root) = self.root()
             && self.branching.ident.is_none()
@@ -2368,6 +2388,7 @@ impl Store {
         let prefixes = self.prefixes.lock().clone();
         // the definitions current at the head, before the lock lets either change
         let definitions = self.capture_definitions()?;
+        let index_settings = self.capture_index_settings()?;
         // A branch writer does not exclude main configure. Retain one family
         // state across the RDF capture and every configuration descriptor open.
         let managed_state = self.managed_state_shared();
@@ -2666,6 +2687,7 @@ impl Store {
                 )?,
             ));
         }
+        files.extend(index_settings);
         files.extend(import_journal);
         if self.branching.ident.is_none() {
             files.extend(capture_source_manifests(self, root, head.seq, control)?);
@@ -6019,6 +6041,40 @@ mod tests {
         s.set_failpoint("backup-capture-unlocked", None);
         assert_eq!(leases(&s), 0);
         assert_eq!(gens(&root), ["gen-0004"]);
+    }
+
+    #[test]
+    fn index_policy_is_frozen_before_the_writer_is_released() {
+        use crate::store::{INDEX_SETTINGS_FILE, IndexSettings};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        let local = IndexSettings {
+            patterns: Some(false),
+            ..Default::default()
+        };
+        store.set_index_settings(local).unwrap();
+        store.set_failpoint(
+            "backup-capture-unlocked",
+            Some(Arc::new(|s: &Store| {
+                s.set_index_settings(Default::default()).unwrap()
+            })),
+        );
+        let capture = store.backup_capture("policy").unwrap();
+        store.set_failpoint("backup-capture-unlocked", None);
+        let f = capture
+            .files
+            .iter()
+            .find(|f| f.path == INDEX_SETTINGS_FILE)
+            .unwrap();
+        assert_eq!(f.kind, FileKind::Meta);
+        let mut bytes = vec![0; f.len as usize];
+        f.read_exact_at(0, &mut bytes).unwrap();
+        assert_eq!(
+            bytes,
+            crate::formats::settings_to_vec(INDEX_SETTINGS_FILE, &local).unwrap()
+        );
+        let next = store.backup_capture("default").unwrap();
+        assert!(!next.files.iter().any(|f| f.path == INDEX_SETTINGS_FILE));
     }
 
     /// Captures under a concurrent writer: every capture restores to exactly its

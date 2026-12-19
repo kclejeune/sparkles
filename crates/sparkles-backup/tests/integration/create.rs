@@ -1,9 +1,10 @@
 //! Creating, listing and deleting backups (library level, `memory://` and `fs`).
 
 use crate::common::*;
+#[cfg(feature = "fs")]
+use sparkles_backup::RepoConfig;
 use sparkles_backup::{
-    Code, FileKind, ListFilter, OpenEnv, RepoConfig, Repository, VerifyLevel, VerifyOptions,
-    VerifyStatus,
+    Code, FileKind, ListFilter, OpenEnv, Repository, VerifyLevel, VerifyOptions, VerifyStatus,
 };
 use std::collections::HashMap;
 
@@ -530,6 +531,7 @@ async fn filesystem_setup_errors_preserve_unavailable_classification() {
 }
 
 /// `fs` repositories: created with their directory, blobs as files.
+#[cfg(feature = "fs")]
 #[tokio::test]
 async fn fs_repository() {
     let tmp = tempfile::tempdir().unwrap();
@@ -622,4 +624,154 @@ async fn an_unrestorable_definition_fails_the_backup() {
             Code::NoSuchBackup
         );
     }
+}
+
+#[tokio::test]
+async fn offline_backup_preserves_failed_views_and_pauses_the_whole_set() {
+    use sparkles_backup::{RestoreOptions, Source};
+    use sparkles_core::{formats::MAX_DEFINITION_BYTES, view_contract::views};
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    make_db(&db);
+    let invalid = b"\xff{\n";
+    let unsupported = br#"{ "format": 1, "query": "ASK {}", "mode": "graph" }
+"#;
+    for (name, bytes) in [
+        ("good", br#"{"format":1,"query":"ASK {}"}"#.as_slice()),
+        ("unsupported", unsupported),
+        ("malformed", invalid),
+    ] {
+        let dir = db.join("views").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("view.json"), bytes).unwrap();
+    }
+    let (repo, _) = memory_repo().await;
+    repo.create(closed_source(&db), &opts("views", "ds"))
+        .await
+        .unwrap();
+    let mut m = repo.manifest("views").await.unwrap();
+    let restored = tmp.path().join("paused");
+    repo.restore("views", &restored, &RestoreOptions::default())
+        .await
+        .unwrap();
+    let entries = views::read_all(&restored).unwrap();
+    assert_eq!(entries.len(), 3);
+    for (name, def, paused) in entries {
+        assert_eq!(paused.unwrap().reason, "restored");
+        assert_eq!(def.check().is_ok(), name == "good");
+    }
+    let again = closed_source(&restored);
+    for (name, bytes) in [
+        ("unsupported", unsupported.as_slice()),
+        ("malformed", invalid),
+    ] {
+        let path = format!("views/{name}/view.json");
+        let f = m.files.iter().find(|f| f.path == path).unwrap();
+        assert_eq!(f.definition.as_ref().unwrap().kind, "failed-view");
+        assert_eq!(f.sha256, sparkles_backup::blob::blob_id(bytes));
+        assert_eq!(
+            fs::read(restored.join(format!("views/{name}/view.failed.json"))).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            &*again
+                .definitions
+                .iter()
+                .find(|d| d.path == path)
+                .unwrap()
+                .bytes,
+            bytes
+        );
+    }
+    let bad = m
+        .files
+        .iter_mut()
+        .find(|f| f.path == "views/malformed/view.json")
+        .unwrap();
+    bad.path = "views/../view.json".into();
+    assert!(
+        sparkles_backup::manifest::validate(
+            &m,
+            repo.marker().piece_bytes,
+            sparkles_core::formats::READABLE_INDEX_FORMATS
+        )
+        .is_err()
+    );
+    let file = db.join("views/good/view.json");
+    fs::write(&file, vec![0; MAX_DEFINITION_BYTES as usize + 1]).unwrap();
+    assert!(Source::from_closed_dir(&db).is_err());
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(file).unwrap();
+    assert!(Source::from_closed_dir(&db).is_err());
+}
+
+#[tokio::test]
+async fn restored_index_policy_applies_to_future_builds_and_unknown_versions_never_publish() {
+    use sparkles_backup::{CheckLevel, RestoreOptions};
+    use sparkles_core::{
+        builder::VocabCodec,
+        store::{INDEX_SETTINGS_FILE, IndexSettings, Store},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    make_db(&db);
+    let settings = IndexSettings {
+        vocab_codec: Some(VocabCodec::Fsst),
+        patterns: Some(false),
+    };
+    let store = Store::open(&db, Default::default()).unwrap();
+    store.set_index_settings(settings).unwrap();
+    let direct = sparkles_backup::Source::from(store.backup_capture("direct").unwrap());
+    let bytes =
+        sparkles_backup::Source::read_file(direct.file(INDEX_SETTINGS_FILE).unwrap()).unwrap();
+    assert_eq!(
+        bytes,
+        sparkles_core::formats::settings_to_vec(INDEX_SETTINGS_FILE, &settings).unwrap()
+    );
+    drop(direct);
+    drop(store);
+    let (repo, _) = memory_repo().await;
+    repo.create(closed_source(&db), &opts("policy", "ds"))
+        .await
+        .unwrap();
+    let target = tmp.path().join("restored");
+    repo.restore("policy", &target, &RestoreOptions::default())
+        .await
+        .unwrap();
+    let restored = Store::open(&target, Default::default()).unwrap();
+    assert_eq!(restored.index_settings_layer(), settings);
+    assert_eq!(restored.index_settings(), settings);
+    restored.compact().unwrap();
+    assert_eq!(
+        restored.snapshot().generation.vocab_codec(),
+        VocabCodec::Fsst
+    );
+    assert!(restored.snapshot().generation.patterns.file.is_none());
+
+    let mut source = closed_source(&db);
+    let file = source
+        .files
+        .iter_mut()
+        .find(|f| f.path == INDEX_SETTINGS_FILE)
+        .unwrap();
+    let future = br#"{"format":99,"patterns":true}"#;
+    file.len = future.len() as u64;
+    file.src = sparkles_core::store::FileSource::Bytes(future.as_slice().into());
+    repo.create(source, &opts("future", "ds")).await.unwrap();
+    let failed = tmp.path().join("failed");
+    let error = repo
+        .restore(
+            "future",
+            &failed,
+            &RestoreOptions {
+                check: CheckLevel::None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::IncompatibleFormat);
+    assert!(error.message().contains(INDEX_SETTINGS_FILE));
+    assert!(!failed.exists());
 }

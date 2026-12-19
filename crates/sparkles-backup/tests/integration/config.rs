@@ -186,6 +186,7 @@ fn configuration_checks() {
 
 /// Credentials files are read when the store is built, and their content never shows
 /// in errors.
+#[cfg(feature = "s3")]
 #[test]
 fn credentials_files() {
     let tmp = tempfile::tempdir().unwrap();
@@ -277,7 +278,15 @@ fn endpoints_under_an_outbound_policy() {
         allow_private: true,
         ..Default::default()
     };
-    sparkles_backup::repo::build_store_with(&c, Some(&open)).unwrap();
-    // without a policy (config-file repositories), anything goes
-    sparkles_backup::repo::build_store(&c).unwrap();
+    let allowed = sparkles_backup::repo::build_store_with(&c, Some(&open));
+    let unrestricted = sparkles_backup::repo::build_store(&c);
+    for result in [allowed, unrestricted] {
+        if cfg!(feature = "s3") {
+            result.unwrap();
+        } else {
+            let e = result.unwrap_err();
+            assert_eq!(e.code(), Code::InvalidConfig);
+            assert!(e.message().contains("s3 repositories are not built"));
+        }
+    }
 }

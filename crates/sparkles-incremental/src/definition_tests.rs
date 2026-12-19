@@ -149,7 +149,7 @@ fn racing_definition_changes_stay_consistent_with_the_captured_data() {
 /// capture reads the definitions from the directory. Unreadable definitions refuse the
 /// capture rather than leaving them out.
 #[test]
-fn directory_definitions_are_captured_and_broken_ones_refuse() {
+fn directory_and_live_captures_retain_unknown_versions_as_failed() {
     let tmp = tempfile::tempdir().unwrap();
     {
         let (s, rt) = open(tmp.path());
@@ -167,13 +167,17 @@ fn directory_definitions_are_captured_and_broken_ones_refuse() {
     )
     .unwrap();
     let s = Store::open(tmp.path(), StoreOptions::default()).unwrap();
-    let e = s.backup_capture("b").unwrap_err();
-    assert!(matches!(e, sparkles_core::Error::Unsupported(_)), "{e}");
+    let failed = s.backup_capture("b").unwrap().definitions;
+    assert_eq!(failed[0].kind, "failed-view");
     drop(s);
-    // a runtime that could not read them refuses too
+    // The live registry keeps future formats opaque and never executes them.
     let (s, _rt) = open(tmp.path());
-    let e = s.backup_capture("b").unwrap_err();
-    assert!(e.to_string().contains("cannot be captured"), "{e}");
+    let cap = s.backup_capture("b").unwrap();
+    assert_eq!(cap.definitions[0].kind, "failed-view");
+    assert_eq!(
+        &*cap.definitions[0].bytes,
+        br#"{"format": 9, "query": "ASK {}"}"#
+    );
 }
 
 /// A clone carries the definitions paused, and a paused view attaches only once it is
@@ -266,7 +270,7 @@ fn a_failed_definition_capture_releases_the_clone_lease() {
         .unwrap();
     }
     std::fs::create_dir_all(src.join("views/v")).unwrap();
-    std::fs::write(src.join("views/v/view.json"), br#"{"format": 9}"#).unwrap();
+    std::fs::create_dir(src.join("views/v/view.json")).unwrap();
     let s = Store::open(&src, StoreOptions::default()).unwrap();
     assert!(
         s.clone_to(&tmp.path().join("c"), &Default::default())
@@ -331,4 +335,142 @@ fn definitions_are_checked_against_their_schema() {
         );
     }
     definitions::check(kind, p, br#"{"format":1,"query":"SELECT * { ?s ?p ?o }"}"#).unwrap();
+}
+
+#[test]
+fn malformed_and_unsupported_views_keep_their_exact_live_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("source");
+    let malformed = b"\xffnot JSON\n";
+    let unsupported = br#"{ "format":1, "mode":"graph", "query":"SELECT * { ?s ?p ?o }" }
+"#;
+    for (name, bytes) in [
+        ("bad", malformed.as_slice()),
+        ("graph", unsupported.as_slice()),
+    ] {
+        let dir = root.join("views").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("view.json"), bytes).unwrap();
+    }
+    let (store, rt) = open(&root);
+    rt.put(&store, "good", ViewDef::table(query(3))).unwrap();
+    rt.round(&store);
+    for name in ["bad", "graph"] {
+        assert!(matches!(
+            rt.get(&store, name).unwrap().state,
+            ViewState::Failed { .. }
+        ));
+    }
+    assert_eq!(rt.stats(&store).circuits, 1);
+    let writer = rt.clone();
+    store.set_failpoint(
+        "backup-capture-unlocked",
+        Some(Arc::new(move |s| {
+            writer.put(s, "bad", ViewDef::table(query(4))).unwrap();
+            writer.delete("graph").unwrap();
+        })),
+    );
+    let cap = store.backup_capture("live").unwrap();
+    store.set_failpoint("backup-capture-unlocked", None);
+    assert_eq!(cap.definitions.len(), 3);
+    assert_eq!(&*cap.definitions[0].bytes, malformed);
+    assert_eq!(&*cap.definitions[2].bytes, unsupported);
+    assert_eq!(cap.definitions[0].kind, "failed-view");
+    assert_eq!(cap.definitions[2].kind, "failed-view");
+    let next = store.backup_capture("edited").unwrap();
+    assert_eq!(next.definitions.len(), 2);
+    assert_eq!(step_of(&next.definitions[0].bytes), 4);
+}
+
+#[test]
+fn failed_paused_view_uses_only_its_own_sidecar_and_never_resumes_the_placeholder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("views/bad");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pause = definitions::Paused::now("restored");
+    let paused = super::views::to_bytes(&ViewDef::default(), Some(&pause)).unwrap();
+    let original = b"\xff{";
+    std::fs::write(dir.join("view.json"), &paused).unwrap();
+    std::fs::write(dir.join("view.failed.json"), original).unwrap();
+    {
+        let (store, rt) = open(tmp.path());
+        let cap = store.backup_capture("restored").unwrap();
+        assert_eq!(&*cap.definitions[0].bytes, original);
+        assert!(rt.rebuild("bad").is_err());
+        assert!(matches!(
+            rt.get(&store, "bad").unwrap().state,
+            ViewState::Suspended { .. }
+        ));
+        assert_eq!(std::fs::read(dir.join("view.json")).unwrap(), paused);
+    }
+    let mut edited = ViewDef::table(query(10));
+    edited.keep_commits = 2;
+    let edited = super::views::to_bytes(&edited, Some(&pause)).unwrap();
+    std::fs::write(dir.join("view.json"), &edited).unwrap();
+    let (store, rt) = open(tmp.path());
+    let cap = store.backup_capture("edited").unwrap();
+    assert_eq!(&*cap.definitions[0].bytes, &edited);
+    rt.put(&store, "bad", ViewDef::table(query(12))).unwrap();
+    let cap = store.backup_capture("repaired").unwrap();
+    assert_eq!(cap.definitions[0].kind, "view");
+    assert_eq!(step_of(&cap.definitions[0].bytes), 12);
+}
+
+#[test]
+fn live_registry_refuses_unreadable_and_oversized_definitions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("views/bad");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("view.json");
+    std::fs::create_dir(&file).unwrap();
+    {
+        let (s, _rt) = open(tmp.path());
+        assert!(s.backup_capture("unreadable").is_err());
+    }
+    std::fs::remove_dir(&file).unwrap();
+    let size = sparkles_core::formats::MAX_DEFINITION_BYTES as usize + 1;
+    std::fs::write(file, vec![0; size]).unwrap();
+    let (s, _rt) = open(tmp.path());
+    assert!(s.backup_capture("oversized").is_err());
+}
+
+#[test]
+fn persistent_clones_pause_every_view_and_retain_failed_bytes_with_and_without_a_runtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let bad = b"\xff{";
+    let unsupported = br#"{ "format":1, "mode":"graph", "query":"SELECT * { ?s ?p ?o }" }"#;
+    let broken = [("bad", bad.as_slice()), ("graph", unsupported.as_slice())];
+    {
+        let (s, rt) = open(&src);
+        rt.put(&s, "good", ViewDef::table(query(1))).unwrap();
+    }
+    for (name, bytes) in broken {
+        let dir = src.join("views").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("view.json"), bytes).unwrap();
+    }
+    for live in [false, true] {
+        let (s, rt) = open(&src);
+        let _keep = live.then_some(rt);
+        let dst = tmp.path().join(format!("clone-{live}"));
+        s.clone_to(&dst, &Default::default()).unwrap();
+        let (copy, registry) = open(&dst);
+        let again = copy.backup_capture("again").unwrap();
+        assert_eq!(again.definitions.len(), 3);
+        for name in ["good", "bad", "graph"] {
+            assert!(matches!(registry.get(&copy, name).unwrap().state,
+                ViewState::Suspended { reason } if reason == "cloned"));
+        }
+        for (name, bytes) in broken {
+            let path = format!("views/{name}/view.json");
+            assert_eq!(
+                std::fs::read(dst.join(format!("views/{name}/view.failed.json"))).unwrap(),
+                bytes
+            );
+            let file = again.definitions.iter().find(|f| f.path == path).unwrap();
+            assert_eq!(file.kind, "failed-view");
+            assert_eq!(&*file.bytes, bytes);
+        }
+    }
 }

@@ -264,7 +264,7 @@ async fn connection_test_detects_conditional_writes() {
     assert!(
         t.steps
             .iter()
-            .filter(|s| s.step != TestStepKind::CreateAgain)
+            .filter(|s| !matches!(s.step, TestStepKind::CreateAgain | TestStepKind::Read))
             .all(|s| s.ok)
     );
     assert!(repo.single_writer());
@@ -480,4 +480,83 @@ async fn large_pieces_are_checked_before_sending() {
     // The big piece, the early name check and the final lease check each use HEAD.
     // The small piece uses a conditional create.
     assert_eq!(after.head.ok - before.head.ok, 3);
+}
+
+#[tokio::test]
+async fn strict_probe_checks_content_and_never_falls_back_to_overwrite() {
+    use sparkles_backup::repo::probe_create_only;
+    let (repo, inner) = memory_repo().await;
+    let before = repo.requests();
+    probe_create_only(repo.store().as_ref()).await.unwrap();
+    let after = repo.requests();
+    assert_eq!(after.put.ok - before.put.ok, 2);
+    assert_eq!(after.get.ok - before.get.ok, 1);
+    assert_eq!(after.delete.ok - before.delete.ok, 1);
+    assert_eq!(after.errors(), before.errors());
+    for fault in ["ignore", "lie", "unsupported"] {
+        let mut store = Faulty::new(inner.clone());
+        store.ignore_create = fault == "ignore";
+        store.overwrite_then_conflict = fault == "lie";
+        store.no_create = fault == "unsupported";
+        store.hook = Some(Box::new(|_, options| {
+            assert_eq!(options.mode, object_store::PutMode::Create);
+            None
+        }));
+        assert!(probe_create_only(&store).await.is_err(), "{fault}");
+        assert_eq!(count(inner.as_ref(), "probe").await, 0);
+        let cfg =
+            sparkles_backup::RepoConfig::from_url("remote", "s3://replica-test/data").unwrap();
+        let repo = open_on(Arc::new(store), &cfg).await;
+        assert!(repo.check_replica_bootstrap().await.is_err(), "{fault}");
+        assert_eq!(count(inner.as_ref(), "probe").await, 0);
+        if fault == "lie" {
+            let report = repo.test().await.unwrap();
+            assert!(!report.ok && !report.conditional_writes);
+            assert!(report.steps[1].ok && !report.steps[2].ok);
+            assert!(repo.single_writer());
+        }
+    }
+}
+
+#[tokio::test]
+async fn backdating_is_specific_to_request_and_key() {
+    use sparkles_backup::{Ctl, LockKind, LockOperation, layout, lock, repo::RequestOp};
+    let inner = mem();
+    let repo = open_on(inner.clone(), &memory_config("first")).await;
+    let lock = lock::acquire(
+        &repo,
+        LockKind::Exclusive,
+        LockOperation::Gc,
+        &Ctl::default(),
+    )
+    .await
+    .unwrap();
+    let key = layout::lock_key(lock.id().unwrap());
+    let mut fault = Faulty::new(inner.clone());
+    let target = key.clone();
+    fault.backdate = Arc::new(move |op, key| {
+        if op == RequestOp::List && key == &target || op == RequestOp::Head && key != &target {
+            chrono::Duration::hours(1)
+        } else {
+            chrono::Duration::zero()
+        }
+    });
+    let other = open_on(Arc::new(fault), &memory_config("other")).await;
+    assert!(other.locks().await.unwrap()[0].stale);
+    assert!(!repo.locks().await.unwrap()[0].stale);
+    assert_eq!(
+        other.store().head(&key).await.unwrap(),
+        inner.head(&key).await.unwrap()
+    );
+    let error = other
+        .create(
+            synthetic(vec![("CURRENT", FileKind::Meta, b"gen-0001".to_vec())]),
+            &opts("expired", "ds"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::RepositoryLocked);
+    assert!(error.message().contains("lost or expired"), "{error}");
+    assert!(inner.head(&layout::manifest_key("expired")).await.is_err());
+    lock.release().await.unwrap();
 }

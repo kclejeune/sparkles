@@ -15,7 +15,8 @@
 
 use super::Store;
 use crate::error::{Error, Result};
-use crate::formats::DefinitionKind;
+use crate::formats::{DefinitionKind, MAX_DEFINITION_BYTES};
+use crate::view_contract::views;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
@@ -79,48 +80,157 @@ impl Store {
     }
 }
 
-/// The definitions of `kind` stored under `root`, by name, as they run: a paused
-/// definition is captured without its pause. A definition that this build does not
-/// read, or that does not match its kind's schema, refuses the whole capture.
-pub fn read_dir(root: &Path, kind: &DefinitionKind) -> Result<Vec<DefinitionFile>> {
-    let base = root.join(kind.dir);
-    let entries = match std::fs::read_dir(&base) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+/// A failed definition is opaque. Its format describes this representation,
+/// independently of the version, if any, inside the original bytes.
+pub const FAILED_VIEW: &str = "failed-view";
+const ORIGINAL: &str = "view.failed.json";
+
+fn read(file: &Path, max: u64) -> Result<Option<Vec<u8>>> {
+    use std::{fs, io::Read};
+    match fs::symlink_metadata(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            return Err(Error::Invalid(format!(
+                "{} is not a regular file",
+                file.display()
+            )));
+        }
         Err(e) => return Err(e.into()),
-    };
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(file)?
+        .take(max + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(Error::Invalid(format!(
+            "{} exceeds the definition size limit",
+            file.display()
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+fn paused_bytes(path: &str, bytes: &[u8], pause: &Paused) -> Result<Vec<u8>> {
+    let def = views::parse(path, bytes)
+        .ok()
+        .map(|(def, _)| def)
+        .filter(|def| def.check().is_err())
+        .unwrap_or_default();
+    let paused = views::to_bytes(&def, Some(pause))?;
+    if paused.len() as u64 > 2 * MAX_DEFINITION_BYTES {
+        // Pretty-printing a compact array may exceed the paused-file bound.
+        // The original still travels intact beside a small inert placeholder.
+        return views::to_bytes(&views::ViewDef::default(), Some(pause));
+    }
+    Ok(paused)
+}
+
+/// A single bounded read supplies the runtime and its backup snapshot. A future
+/// format remains protected against edits even when backup can copy it.
+pub struct StoredView {
+    pub name: String,
+    pub def: views::ViewDef,
+    pub paused: Option<Paused>,
+    pub newer: Option<String>,
+    pub file: DefinitionFile,
+}
+
+/// Visit each stored view in name order without retaining the whole set of
+/// parsed definitions during an offline capture.
+pub fn read_views(root: &Path, mut visit: impl FnMut(StoredView)) -> Result<()> {
+    use std::fs;
+    let kind = crate::formats::definition_kind("view").unwrap();
+    let base = root.join(kind.dir);
+    match fs::symlink_metadata(&base) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(Error::Invalid("views is not a plain directory".into())),
+        Err(e) => return Err(e.into()),
+    }
     let mut names = Vec::new();
-    for e in entries {
-        let e = e?;
-        let Ok(name) = e.file_name().into_string() else {
+    for dir in fs::read_dir(base)? {
+        let dir = dir?;
+        let Ok(name) = dir.file_name().into_string() else {
             continue;
         };
-        if crate::stored::valid_name(&name) && e.file_type()?.is_dir() {
+        if views::valid_name(&name) && dir.file_type()?.is_dir() {
             names.push(name);
         }
     }
     names.sort();
-    let mut out = Vec::with_capacity(names.len());
     for name in names {
         let path = kind.path(&name);
-        let mut bytes = match std::fs::read(root.join(&path)) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
+        let Some(mut bytes) = read(&root.join(&path), 2 * MAX_DEFINITION_BYTES)? else {
+            continue;
         };
-        let mut format = check(kind, &path, &bytes)?;
-        if format == kind.paused {
-            bytes = rewrite(kind, &path, &bytes, None)?;
-            format = kind.writes;
+        let mut newer = None;
+        let (def, paused) = match views::parse(&path, &bytes) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if matches!(err, Error::Unsupported(_)) {
+                    newer = Some(err.to_string());
+                }
+                (views::ViewDef::default(), None)
+            }
+        };
+        let failed = def.check().is_err();
+        if let Some(pause) = &paused {
+            if !failed {
+                bytes = views::to_bytes(&def, None)?;
+            } else if let Some(original) = read(
+                &views::dir(root, &name).join(ORIGINAL),
+                MAX_DEFINITION_BYTES,
+            )? && paused_bytes(&path, &original, pause)? == bytes
+            {
+                bytes = original;
+            }
         }
-        out.push(DefinitionFile {
-            kind: kind.id,
+        if bytes.len() as u64 > MAX_DEFINITION_BYTES {
+            return Err(Error::Invalid(format!(
+                "{path} exceeds the definition size limit"
+            )));
+        }
+        let file = DefinitionFile {
+            kind: if failed { FAILED_VIEW } else { kind.id },
             path,
-            format,
+            format: if failed { 1 } else { kind.writes },
             bytes: bytes.into(),
+        };
+        visit(StoredView {
+            name,
+            def,
+            paused,
+            newer,
+            file,
         });
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Capture definitions in stable order, with failed files retained verbatim.
+pub fn read_dir(root: &Path, kind: &DefinitionKind) -> Result<Vec<DefinitionFile>> {
+    match kind.id {
+        "view" => {
+            let mut files = Vec::new();
+            read_views(root, |v| files.push(v.file))?;
+            Ok(files)
+        }
+        other => Err(Error::Invalid(format!("unknown definition kind {other:?}"))),
+    }
+}
+
+fn check_failed(path: &str, format: u32, bytes: &[u8]) -> Result<()> {
+    if format != 1
+        || bytes.len() as u64 > MAX_DEFINITION_BYTES
+        || crate::formats::definition_kind("view")
+            .unwrap()
+            .name_of(path)
+            .is_none()
+    {
+        return Err(Error::Invalid("invalid failed view entry".into()));
+    }
+    Ok(())
 }
 
 /// The version of definition file `bytes` at `path`, once it is checked: at most
@@ -158,11 +268,15 @@ pub fn check(kind: &DefinitionKind, path: &str, bytes: &[u8]) -> Result<u32> {
     }
 }
 
-/// Check every definition of a capture before anything of it is published: each is
-/// one a restore accepts, which includes holding its kind's running format. A paused
-/// definition, such as one a caller's own source supplies, is refused.
+/// Check every definition before publication. Runnable definitions must be in
+/// their running format. A failed view is bounded opaque metadata and can
+/// only be restored paused.
 pub fn check_all(defs: &[DefinitionFile]) -> Result<()> {
     for d in defs {
+        if d.kind == FAILED_VIEW {
+            check_failed(&d.path, d.format, &d.bytes)?;
+            continue;
+        }
         let kind = crate::formats::definition_kind(d.kind)
             .ok_or_else(|| Error::Invalid(format!("unknown definition kind {:?}", d.kind)))?;
         if kind.name_of(&d.path).is_none() {
@@ -227,26 +341,35 @@ impl Paused {
 }
 
 /// Write `defs` under `root`, which is not published yet: paused with `reason`, or as
-/// they are without one. Every directory is created here, and a path that already
+/// they are without one. Failed views always stay paused. Every directory is created here, and a path that already
 /// exists or is not a plain directory is refused, so nothing is written through a
 /// link. The files and every directory up to `root` are synced.
 pub fn write_all(root: &Path, defs: &[DefinitionFile], reason: Option<&str>) -> Result<()> {
     let paused = reason.map(Paused::now);
     let mut dirs = std::collections::BTreeSet::new();
     for d in defs {
-        let kind = crate::formats::definition_kind(d.kind)
-            .ok_or_else(|| Error::Invalid(format!("unknown definition kind {:?}", d.kind)))?;
-        if kind.name_of(&d.path).is_none() {
-            return Err(Error::Invalid(format!(
-                "{:?} is not a definition path",
-                d.path
-            )));
+        if d.kind == FAILED_VIEW {
+            check_failed(&d.path, d.format, &d.bytes)?;
+            let file = stage_file(root, &d.path)?;
+            let pause = paused.clone().unwrap_or_else(|| Paused::now("restored"));
+            write_new(&file.with_file_name(ORIGINAL), &d.bytes)?;
+            write_new(&file, &paused_bytes(&d.path, &d.bytes, &pause)?)?;
+        } else {
+            let kind = crate::formats::definition_kind(d.kind)
+                .ok_or_else(|| Error::Invalid(format!("unknown definition kind {:?}", d.kind)))?;
+            if kind.name_of(&d.path).is_none() {
+                return Err(Error::Invalid(format!(
+                    "{:?} is not a definition path",
+                    d.path
+                )));
+            }
+            let file = stage_file(root, &d.path)?;
+            match &paused {
+                Some(p) => write_new(&file, &rewrite(kind, &d.path, &d.bytes, Some(p))?)?,
+                None => write_new(&file, &d.bytes)?,
+            }
         }
-        let file = stage_file(root, &d.path)?;
-        match &paused {
-            Some(p) => write_new(&file, &rewrite(kind, &d.path, &d.bytes, Some(p))?)?,
-            None => write_new(&file, &d.bytes)?,
-        }
+        let file = root.join(&d.path);
         let mut dir = file.parent();
         while let Some(x) = dir.filter(|x| x.starts_with(root) && *x != root) {
             dirs.insert(x.to_path_buf());
@@ -261,6 +384,15 @@ pub fn write_all(root: &Path, defs: &[DefinitionFile], reason: Option<&str>) -> 
         super::sync_dir(root)?;
     }
     Ok(())
+}
+
+/// Keep a verified failed entry inert even if its original bytes are valid JSON.
+pub fn pause_failed_view(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
+    check_failed(path, 1, bytes)?;
+    let file = stage_file(root, path)?;
+    let paused = paused_bytes(path, bytes, &Paused::now("restored"))?;
+    write_new(&file.with_file_name(ORIGINAL), bytes)?;
+    super::write_atomic(&file, &paused)
 }
 
 /// Pause the definition at `path` under `root`, which is not published yet: rewrite it
@@ -385,16 +517,18 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_definition_refuses_the_read() {
+    fn a_newer_definition_is_kept_opaque_but_never_passes_the_running_check() {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path().join("views/a");
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("view.json"), br#"{"format": 9, "query": "ASK {}"}"#).unwrap();
         let kind = crate::formats::definition_kind("view").unwrap();
-        let e = read_dir(tmp.path(), kind).unwrap_err();
-        assert!(matches!(e, Error::Unsupported(_)), "{e}");
-        assert!(e.to_string().contains("views/a/view.json"), "{e}");
-        std::fs::write(d.join("view.json"), b"[]").unwrap();
-        assert!(matches!(read_dir(tmp.path(), kind), Err(Error::Corrupt(_))));
+        for bytes in [br#"{"format": 9, "query": "ASK {}"}"#.as_slice(), b"[]"] {
+            std::fs::write(d.join("view.json"), bytes).unwrap();
+            assert!(check(kind, "views/a/view.json", bytes).is_err());
+            let defs = read_dir(tmp.path(), kind).unwrap();
+            assert_eq!(defs[0].kind, FAILED_VIEW);
+            assert_eq!(&*defs[0].bytes, bytes);
+            check_all(&defs).unwrap();
+        }
     }
 }

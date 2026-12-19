@@ -768,6 +768,61 @@ pub(crate) fn is_already_exists(e: &object_store::Error) -> bool {
     )
 }
 
+/// Check create-only PUT semantics on a writable store rooted at a snapshot
+/// or replication prefix. This strict probe never retries as an overwrite.
+/// Pass a [`RepoStore`] to include its requests in the operation counters.
+pub async fn probe_create_only(store: &dyn ObjectStore) -> Result<()> {
+    let key = layout::probe_key(Uuid::new_v4());
+    let original = Bytes::from(Uuid::new_v4().to_string());
+    store
+        .put_opts(&key, original.clone().into(), PutMode::Create.into())
+        .await?;
+    // Only remove a key whose first create we own, even on a failed check.
+    let conflict = check_conflict(store, &key).await;
+    let read = read_probe(store, &key, &original).await;
+    let cleanup = store.delete(&key).await;
+    conflict?;
+    read?;
+    cleanup?;
+    Ok(())
+}
+
+async fn check_conflict(store: &dyn ObjectStore, key: &Key) -> Result<()> {
+    match store
+        .put_opts(
+            key,
+            PutPayload::from_static(b"second create"),
+            PutMode::Create.into(),
+        )
+        .await
+    {
+        Err(e) if is_already_exists(&e) => Ok(()),
+        Ok(_) => Err(BackupError::new(
+            Code::RepositoryUnavailable,
+            "the second conditional create succeeded: the service ignores If-None-Match",
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn read_probe(store: &dyn ObjectStore, key: &Key, original: &[u8]) -> Result<()> {
+    let mut remaining = original;
+    let mut body = store.get(key).await?.into_stream();
+    let changed = || {
+        BackupError::new(
+            Code::RepositoryUnavailable,
+            "read back different content after If-None-Match",
+        )
+    };
+    while let Some(chunk) = body.try_next().await? {
+        remaining = remaining.strip_prefix(chunk.as_ref()).ok_or_else(changed)?;
+    }
+    if !remaining.is_empty() {
+        return Err(changed());
+    }
+    Ok(())
+}
+
 impl crate::RepositoryOptions {
     /// Enforce the same registration requirements on cached and fresh handles.
     pub fn check_marker(&self, marker: &Marker) -> Result<()> {
@@ -1128,6 +1183,29 @@ impl Repository {
         }
     }
 
+    /// A replica bootstrapping from a writable remote repository creates a
+    /// shared lease. Verify conditional creates before relying on that lease.
+    /// Read-only restores take no lease, and explicitly configured single
+    /// writers use the normal single-writer protocol.
+    pub async fn check_replica_bootstrap(&self) -> Result<()> {
+        if self.readonly()
+            || !self.config.conditional_writes
+            || !matches!(
+                self.config.kind,
+                RepoType::S3 | RepoType::Gcs | RepoType::Azure
+            )
+        {
+            return Ok(());
+        }
+        if self.single_writer() {
+            return Err(BackupError::new(
+                Code::RepositoryUnavailable,
+                "repository failed its conditional create check",
+            ));
+        }
+        probe_create_only(self.store.as_ref()).await
+    }
+
     /// The connection test: create `probe/<uuid>` (`PutMode::Create`), create it again
     /// expecting "already exists" (`conditionalWrites`), read it back, list `probe/`,
     /// delete it. Each step's latency and error; later steps are skipped after a failed
@@ -1212,40 +1290,20 @@ impl Repository {
         // create again: must be refused
         let t = Instant::now();
         let again = if conditional {
-            match self
-                .store
-                .put_opts(&key, body.clone().into(), PutOptions::from(PutMode::Create))
+            check_conflict(self.store.as_ref(), &key)
                 .await
-            {
-                Err(e) if is_already_exists(&e) => Ok(()),
-                Ok(_) => {
-                    conditional = false;
-                    Err(
-                        "the second conditional create succeeded: the service ignores \
-                         If-None-Match"
-                            .to_string(),
-                    )
-                }
-                Err(e) => {
-                    conditional = false;
-                    Err(msg(e))
-                }
-            }
+                .map_err(|e| e.message().to_string())
         } else {
-            // not asked for: single writer by configuration
             Ok(())
         };
+        conditional &= again.is_ok();
         steps.push(step(TestStepKind::CreateAgain, t, again));
-        // read
+        // A service can return a conflict after overwriting the original.
         let t = Instant::now();
-        let read = match self.store.get(&key).await {
-            Ok(g) => match g.bytes().await {
-                Ok(b) if b == body => Ok(()),
-                Ok(_) => Err("read back different content".to_string()),
-                Err(e) => Err(msg(e)),
-            },
-            Err(e) => Err(msg(e)),
-        };
+        let read = read_probe(self.store.as_ref(), &key, &body)
+            .await
+            .map_err(|e| e.message().to_string());
+        conditional &= read.is_ok();
         steps.push(step(TestStepKind::Read, t, read));
         // list
         let t = Instant::now();

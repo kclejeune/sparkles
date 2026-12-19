@@ -636,6 +636,10 @@ async fn bootstrap_from_f05_backup(
         .await
         .map_err(|e| anyhow!("opening backup repository '{repository}': {e}"))?;
 
+    repo.check_replica_bootstrap().await.with_context(|| {
+        format!("checking conditional creates in backup repository '{repository}'")
+    })?;
+
     // Verify backup identity, lineage, and head <= primary_head BEFORE downloading (P2-5).
     let (backup_name, expected_id, expected_seq, lineage_match) = if backup_sel == "latest" {
         let listed = repo
@@ -2435,4 +2439,29 @@ async fn run_follower(st: Arc<AppState>, ds: String, fh: Arc<FollowerHandle>) {
         let now_head = dataset.store.head_commit().seq;
         fh.record_contact_and_state(local_id, now_head, remote_head);
     }
+}
+
+#[cfg(all(test, feature = "backup"))]
+#[tokio::test]
+async fn bootstrap_probes_remote_lease_writes_and_leaves_readonly_stores_untouched() {
+    use sparkles_backup::{OpenEnv, RepoConfig, Repository, object_store::memory::InMemory};
+    let env = OpenEnv {
+        store: Some(Arc::new(InMemory::new())),
+        ..Default::default()
+    };
+    let mut cfg = RepoConfig::from_url("remote", "s3://replica-test/data").unwrap();
+    let repo = Repository::open(&cfg, &env).await.unwrap();
+    let before = repo.requests();
+    repo.check_replica_bootstrap().await.unwrap();
+    let after = repo.requests();
+    assert_eq!(after.put.ok - before.put.ok, 2);
+    assert_eq!(after.get.ok - before.get.ok, 1);
+    assert_eq!(after.delete.ok - before.delete.ok, 1);
+    assert_eq!(after.errors(), before.errors());
+
+    cfg.readonly = true;
+    let reader = Repository::open(&cfg, &env).await.unwrap();
+    let before = reader.requests();
+    reader.check_replica_bootstrap().await.unwrap();
+    assert_eq!(reader.requests(), before);
 }

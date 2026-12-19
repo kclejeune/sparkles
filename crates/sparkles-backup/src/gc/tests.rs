@@ -1,7 +1,9 @@
 use super::*;
 use crate::fixture;
-use crate::layout::{self, lock_key, manifest_key};
-use crate::{Ctl, LockHolder, LockObject, RestoreOptions};
+use crate::layout::{self, manifest_key};
+use crate::{Ctl, RestoreOptions};
+#[cfg(feature = "fs")]
+use crate::{LockHolder, LockObject, layout::lock_key};
 use sparkles_core::store::{Store, StoreOptions};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -66,6 +68,7 @@ async fn blob_ids(repo: &Repository) -> BTreeSet<String> {
         .collect()
 }
 
+#[cfg(feature = "fs")]
 async fn stored_bytes(repo: &Repository) -> u64 {
     list_all(repo.store.as_ref(), BLOBS)
         .await
@@ -82,6 +85,7 @@ fn now_gc() -> GcOptions {
     }
 }
 
+#[cfg(feature = "fs")]
 fn plant_lock() -> PutPayload {
     PutPayload::from(
         serde_json::to_vec(&LockObject {
@@ -99,6 +103,7 @@ fn plant_lock() -> PutPayload {
     )
 }
 
+#[cfg(feature = "fs")]
 fn set_mtime(path: &Path, ago: Duration) {
     std::fs::File::options()
         .write(true)
@@ -108,6 +113,7 @@ fn set_mtime(path: &Path, ago: Duration) {
         .unwrap();
 }
 
+#[cfg(feature = "fs")]
 #[tokio::test]
 async fn gc_deletes_exactly_the_unreferenced_blobs() {
     let dir = tempfile::tempdir().unwrap();
@@ -372,6 +378,7 @@ fn ages() {
     assert_eq!(list_requests(2500), 3);
 }
 
+#[cfg(feature = "fs")]
 #[tokio::test]
 async fn unversioned_sweep_refuses_deletion_after_its_lease_is_broken() {
     let temp = tempfile::tempdir().unwrap();

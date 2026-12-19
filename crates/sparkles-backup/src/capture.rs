@@ -257,6 +257,7 @@ mod tests {
     /// A backup of an in-memory dataset through an `fs` repository: verified, restored
     /// as a persistent database with the same content, head and id, and backed up
     /// again unchanged without new pieces.
+    #[cfg(feature = "fs")]
     #[test]
     fn an_in_memory_dataset_round_trips() {
         use crate::{
