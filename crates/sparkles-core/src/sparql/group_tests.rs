@@ -2053,9 +2053,9 @@ fn ordered_concat_admits_growth_before_allocating_and_polls_repetitions() {
 
     // One-off `Concat::finish` hit and miss with `take_growth()` charged (mirroring
     // `Grouping::add`): folding 48 x 1 KiB chunks grows the String capacity to 64 KiB
-    // (`take_growth() == 128 KiB`), so a 160 KiB limit leaves ~30 KiB (< 48 KiB) of
-    // headroom during finalization.
-    const ONE_OFF_BUDGET: u64 = 160 * 1024;
+    // and releases the old buffer after each growth. A 96 KiB limit leaves
+    // less than 48 KiB of headroom during finalization.
+    const ONE_OFF_BUDGET: u64 = 96 * 1024;
     let mut one_off_existing_ctx = Ctx::new(snap.clone());
     one_off_existing_ctx.mem_limit = ONE_OFF_BUDGET;
     let one_off_existing_ctx = one_off_existing_ctx.into_shared();
@@ -2066,10 +2066,7 @@ fn ordered_concat_admits_growth_before_allocating_and_polls_repetitions() {
     let slots_48 = vec![0u32; 48];
     fold(&one_off_existing_ctx, &mut concat_acc, &vals_48, &slots_48);
     let growth = concat_acc.take_growth();
-    assert!(
-        growth >= 96 * 1024,
-        "expected text growth charge, got {growth}"
-    );
+    assert_eq!(growth, 64 * 1024, "only the live buffer remains charged");
     let _growth = one_off_existing_ctx.charge(growth).unwrap();
     let (got_one_off, one_off_hit_stats) =
         crate::test_alloc::record_alloc_stats(|| concat_acc.finish(&one_off_existing_ctx, 0));
@@ -2096,9 +2093,10 @@ fn ordered_concat_admits_growth_before_allocating_and_polls_repetitions() {
     vals_miss.push(chunk_b_miss);
     fold(&one_off_miss_ctx, &mut concat_miss, &vals_miss, &slots_48);
     let miss_growth = concat_miss.take_growth();
-    assert!(
-        miss_growth >= 96 * 1024,
-        "expected text growth charge, got {miss_growth}"
+    assert_eq!(
+        miss_growth,
+        64 * 1024,
+        "only the live buffer remains charged"
     );
     let _miss_growth = one_off_miss_ctx.charge(miss_growth).unwrap();
     let (err, one_off_miss_stats) =
@@ -2122,14 +2120,14 @@ fn ordered_concat_admits_growth_before_allocating_and_polls_repetitions() {
     // single-chunk buffer): framing growth is admitted before reallocating, so a budget
     // without room for the reallocation refuses before growing the buffer.
     let mut tight_ctx = Ctx::new(snap.clone());
-    tight_ctx.mem_limit = 128 * 1024;
+    tight_ctx.mem_limit = 80 * 1024;
     let tight_ctx = tight_ctx.into_shared();
     let fold_ctx = Ctx::new(snap).into_shared();
     let mut concat_tight = Concat::new(&empty_agg);
     concat_tight.init(1);
     fold(&fold_ctx, &mut concat_tight, &[existing_id], &[0]);
     let tight_growth = concat_tight.take_growth();
-    assert_eq!(tight_growth, (48 * 1024 * 2) as u64);
+    assert_eq!(tight_growth, 48 * 1024);
     let _tight_growth = tight_ctx.charge(tight_growth).unwrap();
     let (err, tight_stats) =
         crate::test_alloc::record_alloc_stats(|| concat_tight.finish(&tight_ctx, 0));
@@ -3529,8 +3527,8 @@ fn parallel_scratch_releases_before_finish_under_query_and_server_limits() {
     );
 
     // 2. Hash-partitioned GROUP_CONCAT(?k) over 4,000 groups with distinct result strings:
-    // ~520 KiB of finalized local terms fit sequentially once slots drop, while holding
-    // `_order_charge` (~48 KiB) + output (~64 KiB) + finalized terms exceeds 550 KiB.
+    // Measure the sequential peak including overlap when the local vocabulary
+    // grows. The hash assembly also needs its order map and output columns.
     // Hash Pass 3 must refuse BEFORE calling infallible `finish()`, falling back cleanly
     // without latching `ctx.memory_failure` under both query and server pool limits.
     let mut distinct_tbl = Table::new(vec![0]);
@@ -3549,11 +3547,20 @@ fn parallel_scratch_releases_before_finish_under_query_and_server_limits() {
             registered: None,
         },
     )];
+    let seq_ctx = ctx();
     let (seq_grouped, _) =
-        run_whole_in_pool(1, &base_ctx, &distinct_tbl, &[0], &concat_key_agg, false).unwrap();
+        run_whole_in_pool(1, &seq_ctx, &distinct_tbl, &[0], &concat_key_agg, false).unwrap();
+    let seq_peak = seq_ctx.mem_peak();
+    // Every group concatenates at least four five-digit keys and three
+    // four-byte separators. The assembly check includes 128 bytes per term.
+    let assembly_floor = 4_000 * (32 + 128 + 12 + 2 * 8);
+    assert!(
+        seq_peak < assembly_floor,
+        "no gap before hash assembly at {seq_peak}"
+    );
 
     let mut hq_ctx = ctx();
-    hq_ctx.mem_limit = 550_000;
+    hq_ctx.mem_limit = seq_peak;
     let (par_hq, _) =
         run_whole_in_pool(4, &hq_ctx, &distinct_tbl, &[0], &concat_key_agg, false).unwrap();
     hq_ctx
@@ -3562,12 +3569,12 @@ fn parallel_scratch_releases_before_finish_under_query_and_server_limits() {
     assert_tables_exact_eq_cross_ctx(
         &hq_ctx,
         &par_hq,
-        &base_ctx,
+        &seq_ctx,
         &seq_grouped,
         "hash concat query limit",
     );
 
-    let hpool = super::pool::QueryPool::new(550_000);
+    let hpool = super::pool::QueryPool::new(seq_peak);
     let hgrant = std::sync::Arc::new(hpool.empty_grant());
     let mut hp_ctx = ctx();
     hp_ctx.set_grant(Some(hgrant));
@@ -3579,7 +3586,7 @@ fn parallel_scratch_releases_before_finish_under_query_and_server_limits() {
     assert_tables_exact_eq_cross_ctx(
         &hp_ctx,
         &par_hp,
-        &base_ctx,
+        &seq_ctx,
         &seq_grouped,
         "hash concat pool limit",
     );
