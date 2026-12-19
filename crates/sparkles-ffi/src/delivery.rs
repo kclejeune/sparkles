@@ -1,4 +1,4 @@
-//! Keep SELECT buffer credit alive until the last native copy is delivered or discarded.
+//! Keep query buffer credit alive until the last native copy is delivered or discarded.
 use crate::{
     Batch, ErrorKind, Execution, FfiError, FfiQuery, FfiResult, FfiSelectCursor, TimedExecution,
 };
