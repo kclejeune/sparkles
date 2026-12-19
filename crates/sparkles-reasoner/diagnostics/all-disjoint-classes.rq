@@ -7,12 +7,22 @@ PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX owl: <http://www.w3.org/2002/07/owl#>
 
+# Join each member to its instances before pairing classes. Keep the list
+# key so separate owl:members assertions never form a pair across lists.
 SELECT DISTINCT ?d ?x ?c1 ?c2 WHERE {
-  ?d rdf:type owl:AllDisjointClasses ;
-     owl:members ?list .
-  ?list rdf:rest*/rdf:first ?c1 .
-  ?list rdf:rest*/rdf:first ?c2 .
+  {
+    SELECT DISTINCT ?d ?list ?x ?c1 WHERE {
+      ?d rdf:type owl:AllDisjointClasses ; owl:members ?list .
+      ?list rdf:rest*/rdf:first ?c1 .
+      ?x {TYPE} ?c1 .
+    }
+  }
+  {
+    SELECT DISTINCT ?d ?list ?x ?c2 WHERE {
+      ?d rdf:type owl:AllDisjointClasses ; owl:members ?list .
+      ?list rdf:rest*/rdf:first ?c2 .
+      ?x {TYPE} ?c2 .
+    }
+  }
   FILTER(?c1 != ?c2)
-  ?x {TYPE} ?c1 .
-  ?x {TYPE} ?c2 .
 }

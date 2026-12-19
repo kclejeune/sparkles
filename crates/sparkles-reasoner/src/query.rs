@@ -1578,13 +1578,17 @@ impl Session {
     /// recursion as the rules state it, derive other intermediate facts and keep a key
     /// of their own.
     fn equality_key(&self) -> Option<tables::Key> {
-        // `now` is read once per session, so its facts are the session's own
-        let now = self.compiled.rules().iter().any(|r| {
-            r.builtins
-                .iter()
-                .any(|b| b.kind == crate::builtins::BuiltinKind::Now)
-        });
-        if !self.equality_cacheable || self.added_facts || now {
+        // Time and the allocation order of Skolem labels belong to a
+        // session. Neither is part of the view key used for reads and writes.
+        use crate::builtins::BuiltinKind::{MakeSkolem, Now};
+        if !self.equality_cacheable
+            || self.added_facts
+            || self.compiled.rules().iter().any(|r| {
+                r.builtins
+                    .iter()
+                    .any(|b| matches!(b.kind, Now | MakeSkolem))
+            })
+        {
             return None;
         }
         Some(tables::Key {
@@ -3500,6 +3504,23 @@ mod equality_cache_tests {
             assert!(!crate::qlrewrite::kept_generation(generation));
             assert!(!crate::reuse::anchored_generation(generation));
             assert_eq!(pool.granted(), 0);
+        }
+    }
+
+    #[test]
+    fn skolem_programs_do_not_share_equality_stages() {
+        let store = store("ex:a a ex:C .");
+        for (generator, cacheable) in [("makeSkolem(?b, ?x)", false), ("", true)] {
+            let rules = format!(
+                "@prefix ex: <http://ex.org/> .
+                 [eq: (?x rdf:type ex:C) {generator} -> (?x owl:sameAs ex:b)]"
+            );
+            let reasoner =
+                QueryReasoner::new(Profile::Rules(rules), &Extras::default(), Inputs::default())
+                    .unwrap();
+            let mut s = session(&reasoner, &store);
+            s.equality_cacheable = true;
+            assert_eq!(s.equality_key().is_some(), cacheable, "{generator}");
         }
     }
 

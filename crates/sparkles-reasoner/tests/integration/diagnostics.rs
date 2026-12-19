@@ -1177,3 +1177,59 @@ fn controlled_diagnostic_scaffold_refusal_retains_only_an_admitted_scope() {
     drop(blocker);
     assert_eq!(pool.granted(), 0);
 }
+
+#[test]
+fn wide_disjoint_lists_join_only_members_of_the_same_list_and_instance() {
+    let members = (0..55)
+        .map(|i| format!("ex:C{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut ttl = format!(
+        "ex:d a owl:AllDisjointClasses ; owl:members ({members}), (ex:other ex:extra) .
+         ex:child rdfs:subClassOf ex:C54 .
+         ex:conflict a ex:C0, ex:child . ex:separate a ex:C0, ex:other ."
+    );
+    for i in 0..84 {
+        ttl.push_str(&format!("ex:x{i} a ex:C{} .\n", i % 55));
+    }
+    let s = store(&ttl);
+    let id = "all-disjoint-classes";
+    for inferences in [false, true] {
+        if inferences {
+            materialize(&s, &Profile::Rdfs, &ReasonOptions::default()).unwrap();
+        }
+        for closure in [Closure::None, Closure::Subclass] {
+            let r = check(
+                &s,
+                &DiagnoseOptions {
+                    checks: vec![id.into()],
+                    closure,
+                    inferences,
+                    ..opts()
+                },
+            );
+            if !inferences && closure == Closure::None {
+                assert_eq!(outcome(&r, id), CheckStatus::None);
+                continue;
+            }
+            assert_eq!(
+                outcome(&r, id),
+                CheckStatus::Violations,
+                "{:?}",
+                r.to_json()
+            );
+            let f = findings(&r, id);
+            assert_eq!(f.len(), 1);
+            assert_eq!(f[0]["focus"], uri("conflict"));
+            assert_eq!(f[0]["evidence"]["classes"], json!([uri("C0"), uri("C54")]));
+            assert_eq!(
+                f[0]["basis"],
+                if closure == Closure::None {
+                    "uses-inferences"
+                } else {
+                    "asserted"
+                }
+            );
+        }
+    }
+}
