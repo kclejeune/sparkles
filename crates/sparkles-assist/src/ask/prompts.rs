@@ -582,7 +582,11 @@ fn prefix_candidates<'a>(
             let dotted =
                 std::iter::successors(Some(name), |s| s.split_once('.').map(|(_, tail)| tail))
                     .take(3);
-            let subtracted = name.rsplit_once('-').map(|(_, tail)| tail);
+            let subtracted =
+                std::iter::successors(name.split_once('-').map(|(_, tail)| tail), |s| {
+                    s.split_once('-').map(|(_, tail)| tail)
+                })
+                .take(3);
             dotted.chain(subtracted)
         })
         .filter(move |&name| hint.as_deref() != Some(name))
@@ -975,6 +979,10 @@ SELECT * WHERE {
             "xsd".to_string(),
             "http://www.w3.org/2001/XMLSchema#".to_string(),
         );
+        dataset.insert(
+            "my-xsd".to_string(),
+            "http://example.org/my-xsd#".to_string(),
+        );
         let q = "SELECT (?v-xsd:integer(?w) AS ?n) WHERE { ?s ?p ?v ; ?q ?w }";
         let out = complete_prefixes(q, &dataset);
         assert!(
@@ -982,6 +990,14 @@ SELECT * WHERE {
             "unexpected output: {out}"
         );
         assert!(sparkles::sparql::parse_query(&out, None, &[]).is_ok());
+
+        let hyphen = "SELECT (?v-my-xsd:integer(?w) AS ?n) WHERE { ?s ?p ?v ; ?q ?w }";
+        let hyphen_out = complete_prefixes(hyphen, &dataset);
+        assert!(
+            hyphen_out.starts_with("PREFIX my-xsd: <http://example.org/my-xsd#>\n"),
+            "unexpected output: {hyphen_out}"
+        );
+        assert!(sparkles::sparql::parse_query(&hyphen_out, None, &[]).is_ok());
 
         let lang = r#"ASK { ?s ?p "a"@en-US-x-test.dbo:Thing ?p ?o }"#;
         let lang_out = complete_prefixes(lang, &dataset);
