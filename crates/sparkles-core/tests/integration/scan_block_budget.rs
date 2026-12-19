@@ -266,3 +266,48 @@ fn root_scan_decoding_a_very_large_literal_answers_at_every_larger_budget() {
         assert!(answered > 0, "{mode:?}");
     }
 }
+
+/// Single-column native JSON streaming holds vocabulary reconstruction scratch beside
+/// term decode credit. Bounding headroom by both keeps one-column scans monotone across
+/// the sharing transition for a 1,344 KiB literal.
+#[test]
+fn root_scan_single_column_native_json_writer_answers_at_every_larger_budget() {
+    let store = large_literal(1_344);
+    let query = "SELECT ?v WHERE { ?s <urn:p> ?v }";
+    let mut first: Option<u64> = None;
+    for kib in (2_048..=20_480).step_by(1_024) {
+        let options = QueryOptions {
+            max_memory_bytes: Some(kib * KIB),
+            no_cache: true,
+            ..Default::default()
+        };
+        let result = query_execution(
+            store.snapshot(),
+            query,
+            &options,
+            &CursorOptions::default(),
+            ExecutionMode::Streaming,
+        )
+        .and_then(|exec| match exec {
+            QueryExecution::Select(mut cursor) => {
+                sparkles_core::sparql::results::write_cursor_native_json(
+                    &mut cursor,
+                    std::io::sink(),
+                    None,
+                    None,
+                )
+                .map(|_| ())
+            }
+            _ => unreachable!("streaming SELECT returns Select cursor"),
+        });
+        match (first, result) {
+            (None, Ok(())) => first = Some(kib),
+            (None, Err(_)) => continue,
+            (Some(_), Ok(())) => {}
+            (Some(at), Err(e)) => {
+                panic!("native JSON writer answered at {at} KiB and was refused at {kib} KiB: {e}")
+            }
+        }
+    }
+    assert!(first.is_some(), "expected single-column writer to answer");
+}

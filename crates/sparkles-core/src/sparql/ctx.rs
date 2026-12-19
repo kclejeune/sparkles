@@ -5344,12 +5344,15 @@ impl Ctx {
             .dvocab
             .with(|v| (v.max_key_len(), v.has_triples()));
         let max_key = base_max.max(delta_max);
+        // Non-triple fallback decoding (e.g. native JSON / Thrift writers) can
+        // simultaneously hold 2x reconstruction scratch beside 8x term credit;
+        // 12x covers both with margin while staying tiny on ordinary stores.
         let factor = if vocab.has_triples() || delta_triples {
             64u64
         } else {
-            8u64
+            12u64
         };
-        let per_col = max_key.saturating_mul(factor).saturating_add(128);
+        let per_col = max_key.saturating_mul(factor).saturating_add(256);
         (cols as u64).saturating_mul(per_col)
     }
 
