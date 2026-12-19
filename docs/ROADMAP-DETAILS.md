@@ -1563,36 +1563,51 @@ recovery and Wave D deadline of 2026-12-31, never pooled across hosts):
   recovery: count both queries merge by merge in `cc94ac7f..bccc5f7b` with
   `mise run bench:request-insn`, time the culprit on one Intel host if flat,
   and recover by 2026-12-31.
-- Hashed streamed conditional OPTIONAL and `distinct-join` on `atlas` (join
+- Hashed streamed conditional OPTIONAL and `distinct-join` on `atlas` (`321508fe..8baa5686`, join
   kernels; formerly item 873): hashed streamed `optional-cond.rq` (with
   `merge_left_join` off) at 1M people (`47.3` vs `43.4 ms`, `+9.0%`) and
   `distinct-join` at 100k people (`0.24 ms`, `+7.0%`). Named recovery: profile
   both against the shared join kernels and restore earlier times by 2026-12-31.
-- Fixed join-kernel cost on tiny queries on `forge` (`8baa5686` against
-  `321508fe`, pre-item-825 `main`, 22–24/24 rounds slower; formerly item 856):
-  `count-all`, `distinct-obj`, `predicate-counts` and `predicate-subjects`
-  `+0.26–0.35 µs` (`+7–17%`; `distinct-obj` `+0.50 µs` vs `f854145b`). Named
-  recovery: profile per-operator cursor state and code layout on Intel and
-  recover or attribute by 2026-12-31.
+- Fixed join-kernel cost on tiny queries on `forge` (formerly item 856): the
+  initial Intel join-kernel screen put `count-all`, `distinct-obj`,
+  `predicate-counts` and `predicate-subjects` `+7–17%` (`+0.3–0.7 µs` server
+  time, unchanged wall time); the pinned `forge` check (`8baa5686` against
+  `321508fe`, pre-item-825 `main`, 22–24/24 rounds slower;
+  [pinned summary](benchmarks/synthetic/runs/2026-11-18-post-push-pinned-forge-8baa5686/pinned-summary.txt))
+  confirms `+0.26–0.35 µs` across `count-all` (`+6.4%`), `distinct-obj`
+  (`+6.9%`), `predicate-counts` (`+8.2%`) and `predicate-subjects` (`+4.3%`),
+  plus `distinct-obj` `+0.50 µs` vs `f854145b`. Named recovery: profile
+  per-operator cursor state and code layout on Intel and recover or attribute by
+  2026-12-31.
 - Spill work cost on `expr-order-key` on `forge` (`c88c5969` against
   `5453f9d0`, 10.5M triples, 16/16 rounds; formerly item 499): `expr-order-key`
   `1.035×` server time (`distinct-join` `1.004×`). Named recovery: capture
   plans, profile shared cursor buffer accounting and bisect item 85 commits by
   2026-12-31.
-- Mode-neutral sort-key cost on streamed `expr-order-key` on `forge` (Stage 4
-  at 10.5M triples, 12t, 4 rounds each order; formerly item 680): `1.045×`
-  (`+0.49 ms` of `10.8 ms`; `1.019×` at 1.05M). Named recovery: profile cursor
-  sort over dense integer slots and per-distinct key evaluation and recover by
+- Mode-neutral sort-key cost on streamed `expr-order-key` on `forge`
+  (`be727388..58bbfca5`, Stage 4 at 10.5M triples, 12t, 4 rounds each order;
+  formerly item 680): `1.045×` (`+0.49 ms` of `10.8 ms`; `1.019×` at 1.05M).
+  Named recovery: profile cursor sort over dense integer slots and per-distinct
+  key evaluation and recover by 2026-12-31.
+- Dependency-refresh `expr-order-key` cost on `forge` (`6d55f1e6..6724abe9`,
+  matched-build control; formerly item 748): `1.104797` to `1.120524 ms`
+  execution (`+1.4%`, HTTP wall unchanged). Named recovery: attribute and
+  recover on the combined source while preserving parser and numeric repairs by
   2026-12-31.
-- Dependency-refresh `expr-order-key` cost on `forge` (matched-build control;
-  formerly item 748): `1.104797` to `1.120524 ms` execution (`+1.4%`, HTTP wall
-  unchanged). Named recovery: attribute and recover on the combined source
-  while preserving parser and numeric repairs by 2026-12-31.
-- Batch 30–32 `path-plus` and `subquery-agg` costs on `atlas` (against
-  `9acd6d74`; formerly item 1201): automatic `path-plus` `+14.5%` and
+- Batch 30–32 `path-plus` and `subquery-agg` costs on `atlas`
+  (`9acd6d74..4e9185f1`; formerly item 1201): automatic `path-plus` `+14.5%` and
   `subquery-agg` `+0.6–1.3%` ([Atlas run](benchmarks/engine/runs/2026-11-19-shared-scan-atlas/README.md)).
   Named recovery: bisect merges across batches 30–32 (including items 1039 and
   1063) and recover by 2026-12-31.
+- Streamed per-request leaf-cursor costs of item 829 on `forge` (`9df856f3`
+  against `bccc5f7b`, 1t; formerly item 1160;
+  [small-streaming](benchmarks/synthetic/runs/2026-11-18-leaf-cursors-ab-forge-9df856f3/confirm/combined/small-streaming.md)):
+  six streamed synthetic queries `1.3–5.2%` slower, three under `0.3 ms` and
+  over the item 1074 cap (`employee-docs` `1.0388×` / `+1.59 µs`, `star-lookup`
+  `1.0320×` / `+2.02 µs`, `values-star` `1.0515×` / `+1.02 µs`), alongside
+  `distinct-join` `1.0351×` and `lang-filter` `1.0278×`, with five running
+  `0.6–1.9%` more instructions on `stanley`. Named recovery: profile what the
+  cursor adds to the streamed per-request path and remove it by 2026-12-31.
 - Equal-instruction leaf-cursor costs on `forge` (`9df856f3` against
   `bccc5f7b`, 1t; formerly item 1161): `lang-filter`, `regex-iri`, `contains`
   and eager `distinct-join`, `star-join`, `minus` and `star-lookup` `+0.6–2.8%`,
@@ -1605,15 +1620,16 @@ recovery and Wave D deadline of 2026-12-31, never pooled across hosts):
   1t `+8.0%` client wall time. Named recovery: profile leaf-cursor operator
   overhead and recover by 2026-12-31.
 - Unplaced filter and join costs from items 678, 1069 and 1140 (formerly item
-  1089): on `forge`, `+0.2–2.9%` 1t costs and `+1.4%` 12t `str-filter-two` plus
-  sub-0.3 ms `employee-docs`, `star-lookup` and `minus` leads; on `atlas`
-  (`a643de75..329f82f9`), six 1t observations at unchanged or lower instruction
-  counts with eager `str-pair-colleague` awaiting confirmation (full per-query
-  list in [X14 Outcome](specs/X14-unified-executor/SPEC.md#outcome)). Named
-  recovery: profile on Intel, move join-loop alignment lines to item 696, and
-  recover kept-path costs by 2026-12-31.
-- Stage 4 eager filter and aggregate costs on `forge` (`005df56d` base, 12t;
-  formerly item 682; listed in
+  1089): on `forge`, item 678 (`7e272f4d..75a70587`) and item 1069
+  (`c0948014..3a8b7adb`) leave `+0.2–2.9%` 1t costs and `+1.4%` 12t
+  `str-filter-two` plus sub-0.3 ms `employee-docs`, `star-lookup` and `minus`
+  leads; on `atlas` (`a643de75..329f82f9`), six 1t observations at unchanged or
+  lower instruction counts with eager `str-pair-colleague` awaiting confirmation
+  (full per-query list in [X14 Outcome](specs/X14-unified-executor/SPEC.md#outcome)).
+  Named recovery: profile on Intel, move join-loop alignment lines to item 696,
+  and recover kept-path costs by 2026-12-31.
+- Stage 4 eager filter and aggregate costs on `forge` (`005df56d..58bbfca5`,
+  12t, unchanged after item 679; formerly item 682; listed in
   [X14 Outcome](specs/X14-unified-executor/SPEC.md#per-query-costs-after-stage-4)):
   at 10.5M, eager `subquery-agg` `1.040×`, `lang-filter` `1.026×`, `regex-iri`
   `1.021×` and `expr-bind-group` `1.020×`; at 1.05M, eager `regex-iri`
@@ -1621,6 +1637,12 @@ recovery and Wave D deadline of 2026-12-31, never pooled across hosts):
   `1.029×`. Named recovery: count instructions for eager parallel-map
   collector, decoded-column and per-piece key-filter charges and remove
   unneeded eager work by 2026-12-31.
+- Storage consolidation Phase 5 query leads on `atlas` (`d05e6b9d` against
+  `5f3f69c2`, 1t; query half of item 1246): streamed `optional-chain` at 1.05M
+  `1.063×` client wall time and `lang-filter` at 10.5M `1.08–1.09×` with
+  instruction counts within noise. Named recovery: confirm on `forge` matrix and
+  profile or align functions if `1.05×` or more holds in every round by
+  2026-12-31.
 - Tiny-query server-time rise on `forge` (`142cd28f..8798c2db`, 16 pinned
   rounds; formerly item 306;
   [serialization results](benchmarks/engine/RESULTS.md#the-cost-of-result-serialization)):
