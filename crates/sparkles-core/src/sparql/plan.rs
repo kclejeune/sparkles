@@ -8374,8 +8374,8 @@ pub fn filter(n: Node, exprs: Vec<Expr>, ctx: &Ctx) -> Node {
         Ok(out) => out,
         Err(error) => {
             ctx.fail_memory(&error);
-            let texts: Vec<String> = exprs.iter().map(|e| e.display(ctx)).collect();
-            Node::unary(Kind::Filter(exprs), n, texts.join(" && "))
+            // Do not attempt the refused decode again for diagnostics.
+            Node::unary(Kind::Filter(exprs), n, String::new())
         }
     }
 }
@@ -8392,7 +8392,10 @@ pub(super) fn filter_checked(n: Node, exprs: Vec<Expr>, ctx: &Ctx) -> Result<Nod
     if exprs.is_empty() {
         return Ok(n);
     }
-    let texts: Vec<String> = exprs.iter().map(|e| e.display(ctx)).collect();
+    let texts: Vec<String> = exprs
+        .iter()
+        .map(|e| e.filter_description(ctx))
+        .collect::<Result<_>>()?;
     let sampled: Vec<Option<super::sample::Sampled>> =
         texts.iter().map(|t| ctx.sampled(t)).collect();
     let sel = super::sample::combine(sampled.iter().map(|s| s.map(|s| s.sel)));
@@ -8872,8 +8875,8 @@ fn push_range(n: Node, exprs: Vec<Expr>, ctx: &Ctx) -> Result<(Node, Vec<Expr>)>
         n.desc,
         pushed
             .iter()
-            .map(|e| e.display(ctx))
-            .collect::<Vec<_>>()
+            .map(|e| e.filter_description(ctx))
+            .collect::<Result<Vec<_>>>()?
             .join(" && "),
         ranges.len() - exact
     );

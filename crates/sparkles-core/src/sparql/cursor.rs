@@ -599,14 +599,6 @@ impl QueryBatch {
         super::output::OutputBudget::new(self.inner.ctx.clone())
     }
 
-    /// Legacy uncredited encoder decode. This does not return a retained query
-    /// output owner and cannot be used as a bounded output helper. Its native
-    /// caller must retain separately admitted encoding storage through the actual
-    /// foreign copy/free point; use [`QueryBatch::term`] for retained cells.
-    pub fn transient_term(&self, key: u64) -> Option<Term> {
-        self.inner.ctx.transient_batch_term(Id(key))
-    }
-
     /// A key of the cell's term that is the same for every cell of the query that holds
     /// the same internal id, so that a writer can encode each term once without decoding
     /// it first. UNDEF is None. Two keys can still name equal terms.

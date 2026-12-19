@@ -5232,16 +5232,6 @@ impl Ctx {
         self.local.read().get(id).map(f)
     }
 
-    /// The term of an id as eager execution decodes it, without charging the scratch of
-    /// a vocabulary block or the term, for a caller that drops the term at once.
-    pub(super) fn transient_batch_term(&self, id: Id) -> Option<Term> {
-        match id.tag() {
-            Tag::Local => self.local.read().get(id.payload()).map(id::key_to_term),
-            Tag::Undef | Tag::Special => None,
-            _ => self.snap.term(id),
-        }
-    }
-
     /// The term of an id as a cursor batch resolves it, for a caller that has already
     /// reserved [`Ctx::decoded_bytes`] for the term, as the result writers do for a
     /// row's cells. Batch resolution is independent of a producer's sticky failure, so
