@@ -8174,6 +8174,22 @@ impl Store {
     pub fn prefixes(&self) -> BTreeMap<String, String> {
         self.prefixes.lock().clone()
     }
+
+    /// Copy query parameter prefixes under the same admission as the bindings.
+    pub(crate) fn binding_prefixes(
+        &self,
+        held: &mut crate::access::Reservation,
+    ) -> Result<BTreeMap<String, String>> {
+        // The fixed standard prefix set has eleven short entries.
+        held.grow_by(4096)?;
+        let mut prefixes = crate::io::standard_prefixes();
+        let prep = held.preparation().clone();
+        for (name, ns) in prep.lock(&self.prefixes)?.iter() {
+            held.grow_by((128 + name.len() + ns.len()) as u64)?;
+            prefixes.insert(name.clone(), ns.clone());
+        }
+        Ok(prefixes)
+    }
 }
 
 pub(super) type BranchPublishFence = parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>;

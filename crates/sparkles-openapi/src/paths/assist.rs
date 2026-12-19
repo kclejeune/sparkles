@@ -50,6 +50,13 @@ pub(super) fn assist(p: &mut Paths) {
             .ok("The result.", "AssertFactsResult")
             .errors(&[400, 403, 404, 408, 409, 422]);
 
+        POST "/{ds}/temporal/select" => "selectTemporal", "Project claim validity at a recorded snapshot"
+            .doc("Runs an allowed stored SELECT as the caller and joins visible validity metadata at the same commit. Each NDJSON line is one frame. A terminal error marks a partial result.")
+            .see("temporal-select")
+            .json_req("TemporalSelectRequest")
+            .resp("200", "One header, then zero or more rows and an error only if the stream fails.", Some(media_content([("application/x-ndjson", sref("TemporalFrame"))])))
+            .errors(&[400, 403, 404, 408, 410, 413, 503, 507]);
+
         POST "/{ds}/claims/resolve" => "resolveEvidence", "Verify evidence references"
             .doc("Needs `read` on the dataset through the query endpoint, and counts as a query. Verifies each reference in order: a stored fact at the exact commit of the branch its identities name, read through the caller's view of that dataset and branch, and a record as an authenticated record of the dataset's protected evidence graphs at the request branch's current state. The first reference that does not verify is answered with its `code` and `reference` key: `422 evidence-unavailable` for a missing, unretained or unreadable reference alike, `422 incomplete-evidence` when the 64 MiB resolution limit or the caller's access policy stops verification, `422 unanchored-evidence`, `422 span-mismatch`, `422 origin-not-reproduced` and `409 immutable-record-conflict`. A malformed reference is a `400` that names its field. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.")
             .see("evidence-resolution")

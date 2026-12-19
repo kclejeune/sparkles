@@ -732,6 +732,14 @@ pub fn parse_query_for<'o>(
     q: &str,
     opts: &'o QueryOptions,
 ) -> Result<(Query, std::borrow::Cow<'o, QueryOptions>)> {
+    parse_query_for_held(q, opts, None)
+}
+
+fn parse_query_for_held<'o>(
+    q: &str,
+    opts: &'o QueryOptions,
+    mut held: Option<&mut crate::access::Reservation>,
+) -> Result<(Query, std::borrow::Cow<'o, QueryOptions>)> {
     if opts.list_bindings.is_empty() {
         let parsed = parse_query_inner(
             q,
@@ -742,7 +750,16 @@ pub fn parse_query_for<'o>(
         )?;
         return Ok((parsed, std::borrow::Cow::Borrowed(opts)));
     }
-    let values = list_values(&opts.list_bindings)?;
+    if let Some(h) = &mut held {
+        for (name, term) in &opts.initial_bindings {
+            h.grow_by(
+                (size_of::<(String, Term)>()
+                    + name.len()
+                    + crate::access::preparation::term_heap_bytes(term)) as u64,
+            )?;
+        }
+    }
+    let values = list_values_held(&opts.list_bindings, held)?;
     let parsed = parse_query_inner(q, opts.base_iri.as_deref(), &opts.prefixes, None, values)?;
     let mut rest = opts.clone();
     rest.list_bindings.clear();
@@ -773,11 +790,35 @@ fn parse_query_taking(q: &str, opts: &mut QueryOptions) -> Result<Query> {
 /// empty block, which has no solutions. A value that is not an IRI or a literal is an
 /// error.
 pub(crate) fn list_values(lists: &[(String, Vec<Term>)]) -> Result<Vec<GraphPattern>> {
+    list_values_held(lists, None)
+}
+
+fn list_values_held(
+    lists: &[(String, Vec<Term>)],
+    mut held: Option<&mut crate::access::Reservation>,
+) -> Result<Vec<GraphPattern>> {
+    use spargebra::term::{GroundTerm, Variable};
+    if let Some(h) = &mut held {
+        h.grow_by(
+            (lists.len() * (size_of::<GraphPattern>() + size_of::<(String, Vec<Term>)>())) as u64,
+        )?;
+    }
     let mut blocks = Vec::with_capacity(lists.len());
     for (name, terms) in lists {
+        // The leading VALUES rows and the temporary options clone coexist
+        // with the caller's list during parsing.
+        if let Some(h) = &mut held {
+            let row = size_of::<Vec<Option<GroundTerm>>>()
+                + size_of::<Option<GroundTerm>>()
+                + size_of::<Term>();
+            h.grow_by((size_of::<Variable>() + 2 * name.len() + terms.len() * row) as u64)?;
+        }
         let mut bindings: Vec<Vec<Option<spargebra::term::GroundTerm>>> =
             Vec::with_capacity(terms.len());
         for t in terms {
+            if let Some(h) = &mut held {
+                h.grow_by(2 * crate::access::preparation::term_heap_bytes(t) as u64)?;
+            }
             let g = match t {
                 Term::NamedNode(n) => spargebra::term::GroundTerm::NamedNode(n.clone()),
                 Term::Literal(l) => spargebra::term::GroundTerm::Literal(l.clone()),

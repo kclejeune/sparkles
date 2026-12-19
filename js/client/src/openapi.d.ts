@@ -4961,6 +4961,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/{ds}/temporal/select": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Project claim validity at a recorded snapshot
+         * @description Runs an allowed stored SELECT as the caller and joins visible validity metadata at the same commit. Each NDJSON line is one frame. A terminal error marks a partial result.
+         */
+        post: operations["selectTemporal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/{ds}/text": {
         parameters: EmptyParameters;
         /** Full-text search */
@@ -13961,7 +13976,7 @@ export interface components {
             /** @description The entity tag of the runtime layer, as in the `ETag` header. */
             etag: string;
             /** @enum {string} */
-            kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "paths" | "forms" | "evidence" | "index";
+            kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "temporal" | "paths" | "forms" | "evidence" | "index";
             /** @description The fields the settings file locks. */
             locked: string[];
             /** @description Locked fields whose runtime value is kept in the file but ignored. */
@@ -14714,6 +14729,80 @@ export interface components {
             target?: string;
             task?: string;
             taskId?: string;
+        };
+        /** @description The installed SELECT and its exact version digest. */
+        TemporalCandidate: {
+            digest: string;
+            name: string;
+            version: number;
+        };
+        /** @description A final error frame means the preceding rows are incomplete. */
+        TemporalError: {
+            error: components["schemas"]["Error"];
+            status: number;
+        };
+        TemporalFrame: components["schemas"]["TemporalHeader"] | components["schemas"]["TemporalRow"] | components["schemas"]["TemporalError"];
+        /** @description The first frame pins the read and the normalized selection in Unix milliseconds. */
+        TemporalHeader: {
+            /** Format: uuid */
+            branchId: string;
+            candidate: components["schemas"]["TemporalCandidate"];
+            candidateDigest: string;
+            commit: number;
+            /** Format: uuid */
+            datasetId: string;
+            profile: number;
+            profileDigest: string;
+            validTime: {
+                instant_ms: number;
+                /** @constant */
+                kind: "at";
+            } | {
+                end_ms: number;
+                /** @constant */
+                kind: "between";
+                start_ms: number;
+            };
+            verdictPolicy: components["schemas"]["TemporalVerdictPolicy"] | null;
+        };
+        /** @description A candidate solution with the visible temporal verdict. */
+        TemporalRow: {
+            /** @description RDF terms in text form by variable name, with null for unbound variables. */
+            bindings: {
+                [key: string]: string | null;
+            };
+            interval: string | null;
+            reason: ("claim-not-iri" | "conflicting-metadata") | null;
+            sourceRevision: string | null;
+            /** @enum {string} */
+            temporalVerdict: "definite" | "possible" | "unknown" | "outside";
+        };
+        /** @description Exactly one valid-time selector must be non-null. */
+        TemporalSelectRequest: {
+            /** @description The recorded state, such as head, commit:42, time:T or snapshot:name. */
+            at: string;
+            /** Format: uuid */
+            branchId: string;
+            candidate: components["schemas"]["TemporalCandidate"];
+            /** Format: uuid */
+            datasetId: string;
+            parameters?: {
+                [key: string]: unknown;
+            };
+            profile: number;
+            validAt?: string | null;
+            validBetween?: string[] | null;
+            verdictPolicy?: components["schemas"]["TemporalVerdictPolicy"] | null;
+        } & ({
+            /** Format: date-time */
+            validAt: string;
+        } | {
+            validBetween: string[];
+        });
+        TemporalVerdictPolicy: ("definiteOnly" | "definiteOrPossible" | "includeUnknown") | {
+            outsideOnly: {
+                include_unknown: boolean;
+            };
         };
         /** @description The result of a repository's connection test. */
         TestReport: {
@@ -15930,7 +16019,7 @@ export interface components {
         /** @description The absolute term IRI, percent-encoded twice. */
         iri: string;
         /** @description The dataset or server-wide settings kind. */
-        kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "paths" | "forms" | "evidence" | "index" | "models" | "notifications" | "connections";
+        kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "temporal" | "paths" | "forms" | "evidence" | "index" | "models" | "notifications" | "connections";
         /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
         licensePolicy: "enforce";
         /** @description The page size. */
@@ -34415,6 +34504,43 @@ export interface operations {
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
             413: components["responses"]["PayloadTooLarge"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    selectTemporal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TemporalSelectRequest"];
+            };
+        };
+        responses: {
+            /** @description One header, then zero or more rows and an error only if the stream fails. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson": components["schemas"]["TemporalFrame"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            410: components["responses"]["Gone"];
+            413: components["responses"]["PayloadTooLarge"];
+            503: components["responses"]["Unavailable"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };

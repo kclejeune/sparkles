@@ -1247,3 +1247,54 @@ fn a_lookup_stops_while_a_write_holds_the_catalog() {
     // with the write done, the lookup answers
     assert!(c.get_until("q", None, &mut || Ok(())).unwrap().is_some());
 }
+
+#[test]
+fn prepared_bindings_charge_expanded_values_and_poll_mid_list() {
+    use crate::access::Preparation;
+    use crate::task::{Cancellation, Control};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let definition = def(
+        "SELECT ?claim WHERE { ?claim ?p ?v }",
+        json!({"p":{"type":"iri","list":true}, "v":{"type":"string","default":"value"}}),
+    );
+    let params = given(json!({"p": vec!["ex:p"; 128]}));
+    let store = store();
+    store
+        .set_prefix("ex", &format!("urn:{}:", "x".repeat(1024)))
+        .unwrap();
+    let prep = Preparation::new(Control::none(), 1 << 20).unwrap();
+    let available = prep.available_bytes();
+    {
+        let _other = prep.reserve(available - 32 * 1024).unwrap();
+        let mut held = prep.reserve(0).unwrap();
+        assert!(matches!(
+            definition.bind_prepared(&params, &store, &mut held),
+            Err(Error::BudgetExceeded(_))
+        ));
+    }
+    {
+        let mut held = prep.reserve(0).unwrap();
+        let bound = definition
+            .bind_prepared(&params, &store, &mut held)
+            .unwrap();
+        assert_eq!(bound.lists[0].1.len(), 128);
+        assert_eq!(bound.initial.len(), 1);
+        assert!(held.bytes() >= 128 * 1024);
+    }
+    assert_eq!(prep.available_bytes(), available);
+
+    let polls = AtomicUsize::new(0);
+    let opts = QueryOptions {
+        cancellation: Some(Cancellation::from_check(move || {
+            polls.fetch_add(1, Ordering::Relaxed) >= 32
+        })),
+        ..Default::default()
+    };
+    let prep = Preparation::for_request(&opts).unwrap();
+    let mut held = prep.reserve(0).unwrap();
+    assert!(matches!(
+        definition.bind_prepared(&params, &store, &mut held),
+        Err(Error::Cancelled)
+    ));
+}

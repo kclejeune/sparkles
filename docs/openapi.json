@@ -277,6 +277,7 @@
             "ingest",
             "prefixes",
             "graphrag",
+            "temporal",
             "paths",
             "forms",
             "evidence",
@@ -30604,6 +30605,7 @@
               "ingest",
               "prefixes",
               "graphrag",
+              "temporal",
               "paths",
               "forms",
               "evidence",
@@ -33310,6 +33312,381 @@
           "cancellable"
         ],
         "type": "object"
+      },
+      "TemporalCandidate": {
+        "additionalProperties": false,
+        "description": "The installed SELECT and its exact version digest.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#temporal-select"
+        },
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "version",
+          "digest"
+        ],
+        "type": "object"
+      },
+      "TemporalError": {
+        "additionalProperties": false,
+        "description": "A final error frame means the preceding rows are incomplete.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#temporal-select"
+        },
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/Error"
+          },
+          "status": {
+            "maximum": 599,
+            "minimum": 400,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "error"
+        ],
+        "type": "object"
+      },
+      "TemporalFrame": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/TemporalHeader"
+          },
+          {
+            "$ref": "#/components/schemas/TemporalRow"
+          },
+          {
+            "$ref": "#/components/schemas/TemporalError"
+          }
+        ]
+      },
+      "TemporalHeader": {
+        "additionalProperties": false,
+        "description": "The first frame pins the read and the normalized selection in Unix milliseconds.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#temporal-select"
+        },
+        "properties": {
+          "branchId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "candidate": {
+            "$ref": "#/components/schemas/TemporalCandidate"
+          },
+          "candidateDigest": {
+            "type": "string"
+          },
+          "commit": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "datasetId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "profile": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "profileDigest": {
+            "type": "string"
+          },
+          "validTime": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "instant_ms": {
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "at",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "instant_ms"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "end_ms": {
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "between",
+                    "type": "string"
+                  },
+                  "start_ms": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "start_ms",
+                  "end_ms"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "verdictPolicy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TemporalVerdictPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "datasetId",
+          "branchId",
+          "commit",
+          "profile",
+          "profileDigest",
+          "candidate",
+          "candidateDigest",
+          "validTime",
+          "verdictPolicy"
+        ],
+        "type": "object"
+      },
+      "TemporalRow": {
+        "additionalProperties": false,
+        "description": "A candidate solution with the visible temporal verdict.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#temporal-select"
+        },
+        "properties": {
+          "bindings": {
+            "additionalProperties": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "RDF terms in text form by variable name, with null for unbound variables.",
+            "type": "object"
+          },
+          "interval": {
+            "oneOf": [
+              {
+                "format": "uri",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "enum": [
+                  "claim-not-iri",
+                  "conflicting-metadata"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sourceRevision": {
+            "oneOf": [
+              {
+                "format": "uri",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "temporalVerdict": {
+            "enum": [
+              "definite",
+              "possible",
+              "unknown",
+              "outside"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "bindings",
+          "temporalVerdict",
+          "sourceRevision",
+          "interval",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "TemporalSelectRequest": {
+        "additionalProperties": false,
+        "description": "Exactly one valid-time selector must be non-null.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#temporal-select"
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "validAt": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "validAt"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "validBetween": {
+                "items": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              }
+            },
+            "required": [
+              "validBetween"
+            ],
+            "type": "object"
+          }
+        ],
+        "properties": {
+          "at": {
+            "description": "The recorded state, such as head, commit:42, time:T or snapshot:name.",
+            "type": "string"
+          },
+          "branchId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "candidate": {
+            "$ref": "#/components/schemas/TemporalCandidate"
+          },
+          "datasetId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "parameters": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "profile": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "validAt": {
+            "oneOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "validBetween": {
+            "oneOf": [
+              {
+                "items": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "verdictPolicy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TemporalVerdictPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "datasetId",
+          "branchId",
+          "at",
+          "profile",
+          "candidate"
+        ],
+        "type": "object"
+      },
+      "TemporalVerdictPolicy": {
+        "oneOf": [
+          {
+            "enum": [
+              "definiteOnly",
+              "definiteOrPossible",
+              "includeUnknown"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "outsideOnly": {
+                "additionalProperties": false,
+                "properties": {
+                  "include_unknown": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "include_unknown"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "outsideOnly"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "TestReport": {
         "description": "The result of a repository's connection test.",
@@ -79872,6 +80249,96 @@
         "summary": "Explain a query",
         "tags": [
           "Assistant"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/{ds}/temporal/select": {
+      "post": {
+        "description": "Runs an allowed stored SELECT as the caller and joins visible validity metadata at the same commit. Each NDJSON line is one frame. A terminal error marks a partial result.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#temporal-select"
+        },
+        "operationId": "selectTemporal",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TemporalSelectRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemporalFrame"
+                }
+              }
+            },
+            "description": "One header, then zero or more rows and an error only if the stream fails."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Project claim validity at a recorded snapshot",
+        "tags": [
+          "SPARQL"
         ],
         "x-sparkles-permission": "read"
       }

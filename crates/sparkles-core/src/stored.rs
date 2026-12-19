@@ -14,6 +14,7 @@
 //! versions, in the manner of commit identity. The last [`MAX_VERSIONS`] versions are
 //! kept.
 
+use crate::access::{Reservation, preparation::term_heap_bytes};
 use crate::error::{Error, Result};
 use oxrdf::{Literal, NamedNode, Term};
 use parking_lot::RwLock;
@@ -207,6 +208,34 @@ pub struct Parameter {
 }
 
 impl Parameter {
+    // Reserve lexical conversion, prefix expansion and parser copies before
+    // converting each value. Only the resulting RDF term outlives this scratch.
+    fn conversion_bytes(
+        &self,
+        value: &Value,
+        prefixes: &BTreeMap<String, String>,
+        prefix_bytes: u64,
+    ) -> u64 {
+        let text = value.as_str().map_or(32, str::len);
+        let extra = match self.kind {
+            ParamType::Iri => value
+                .as_str()
+                .and_then(|s| s.trim().split_once(':'))
+                .and_then(|(prefix, _)| prefixes.get(prefix))
+                .map_or(0, String::len) as u64,
+            ParamType::Term | ParamType::Literal if self.datatype.is_none() => prefix_bytes,
+            _ => self
+                .datatype
+                .as_ref()
+                .or(self.language.as_ref())
+                .map_or(0, String::len) as u64,
+        };
+        (text as u64)
+            .saturating_add(extra)
+            .saturating_mul(4)
+            .saturating_add(256)
+    }
+
     /// Whether a run must give a value.
     pub fn is_required(&self) -> bool {
         self.required.unwrap_or(self.default.is_none())
@@ -646,7 +675,24 @@ impl Definition {
         given: &BTreeMap<String, Value>,
         prefixes: &BTreeMap<String, String>,
     ) -> Result<Bindings> {
-        self.bind_multi(given, prefixes)
+        self.bind_multi(given, prefixes, None, 0)
+    }
+
+    /// Bind under the request's admission. Keep the reservation until the
+    /// bindings, including those moved into query options, have been dropped.
+    pub fn bind_prepared(
+        &self,
+        given: &BTreeMap<String, Value>,
+        store: &crate::store::Store,
+        held: &mut Reservation,
+    ) -> Result<Bindings> {
+        let mut scratch = held.preparation().reserve(0)?;
+        let prefixes = if self.parameters.is_empty() {
+            BTreeMap::new()
+        } else {
+            store.binding_prefixes(&mut scratch)?
+        };
+        self.bind_multi(given, &prefixes, Some(held), scratch.bytes())
     }
 
     /// Bind parameter values, supporting both single and list parameters.
@@ -654,8 +700,13 @@ impl Definition {
         &self,
         given: &BTreeMap<String, Value>,
         prefixes: &BTreeMap<String, String>,
+        mut held: Option<&mut Reservation>,
+        prefix_bytes: u64,
     ) -> Result<Bindings> {
         for k in given.keys() {
+            if let Some(h) = &held {
+                h.preparation().check()?;
+            }
             if !self.parameters.contains_key(k) {
                 let known: Vec<&str> = self.parameters.keys().map(String::as_str).collect();
                 let what = match self.kind {
@@ -677,6 +728,25 @@ impl Definition {
         // every list value of the run, against the ceiling of one list
         let mut total = 0usize;
         for (name, p) in &self.parameters {
+            if let Some(h) = &mut held {
+                // Vec growth can allocate four slots on the first push.
+                h.grow_by((name.len() + 4 * size_of::<(String, Term)>()) as u64)?;
+            }
+            let bind_term = |v: &Value, held: Option<&mut Reservation>| -> Result<Term> {
+                let _scratch = held
+                    .as_ref()
+                    .map(|h| {
+                        h.preparation()
+                            .reserve(p.conversion_bytes(v, prefixes, prefix_bytes))
+                    })
+                    .transpose()?;
+                let t = term(name, p, v, prefixes)
+                    .map_err(|e| invalid(format!("parameter '{name}': {e}")))?;
+                if let Some(h) = held {
+                    h.grow_by(term_heap_bytes(&t) as u64)?;
+                }
+                Ok(t)
+            };
             if p.list {
                 let values: &[Value] = match given.get(name) {
                     Some(Value::Array(arr)) => arr,
@@ -701,11 +771,12 @@ impl Definition {
                         "the list parameters have more than {MAX_LIST_ITEMS} values in all"
                     )));
                 }
+                if let Some(h) = &mut held {
+                    h.grow_by((values.len() * size_of::<Term>()) as u64)?;
+                }
                 let mut terms = Vec::with_capacity(values.len());
                 for v in values {
-                    let t = term(name, p, v, prefixes)
-                        .map_err(|e| invalid(format!("parameter '{name}': {e}")))?;
-                    terms.push(t);
+                    terms.push(bind_term(v, held.as_deref_mut())?);
                 }
                 lists.push((name.clone(), terms));
             } else {
@@ -725,12 +796,23 @@ impl Definition {
                         "parameter '{name}': multiple values require list: true in the definition"
                     )));
                 }
-                let t = term(name, p, v, prefixes)
-                    .map_err(|e| invalid(format!("parameter '{name}': {e}")))?;
+                let t = bind_term(v, held.as_deref_mut())?;
                 if let Some(allowed) = &p.allowed {
-                    let ok = allowed
-                        .iter()
-                        .any(|a| term(name, p, a, prefixes).is_ok_and(|x| x == t));
+                    let mut ok = false;
+                    for a in allowed {
+                        let mut temporary = held
+                            .as_ref()
+                            .map(|h| h.preparation().reserve(0))
+                            .transpose()?;
+                        match bind_term(a, temporary.as_mut()) {
+                            Ok(candidate) if candidate == t => {
+                                ok = true;
+                                break;
+                            }
+                            Ok(_) | Err(Error::Invalid(_)) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
                     if !ok {
                         return Err(invalid(format!(
                             "parameter '{name}': {t} is not one of the allowed values"

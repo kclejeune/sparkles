@@ -2421,8 +2421,8 @@ impl Catalog {
         let _intent_lock = self.inner.delete_intents.lock();
         delete::settle_reused_identities(dir, registry)?;
         registry.replace(dir)?;
-        // A replacement may retire old proofs. Publish additions only after
-        // the parent sync in commit_delete_registry succeeds.
+        // A replacement may retire old proofs. The delete path also carries
+        // forward additions once the replacement is visible.
         self.inner
             .deleted
             .lock()
@@ -2462,10 +2462,13 @@ impl Catalog {
         delete_fail_point(DELETE_SAVE_BEFORE_REPLACE)
             .and_then(|()| self.replace_registry_locked(dir, &next))
             .map_err(RegistryCommitError::BeforeReplace)?;
+        // Further saves must preserve the replacement even if its sync fails.
+        // The management gate excludes reconciliation until the caller records
+        // an indeterminate commit, which blocks reconciliation until reopen.
+        *self.inner.deleted.lock() = next.deleted;
         delete_fail_point(DELETE_SAVE_SYNC)
             .and_then(|()| sync_dir(dir))
             .map_err(RegistryCommitError::Indeterminate)?;
-        *self.inner.deleted.lock() = next.deleted;
         Ok(())
     }
 
@@ -2780,6 +2783,7 @@ fn registry_identities(file: &File) -> Result<Registry<serde::de::IgnoredAny>> {
     validate_registry(
         RegistryHeader {
             format: index.format,
+            deleted: None,
         }
         .version()?,
         &registry,
@@ -2853,22 +2857,40 @@ fn read_registry_with_locations(
 #[derive(Deserialize)]
 struct RegistryHeader {
     format: Option<serde_json::Value>,
+    #[serde(rename = "deletedOrigins")]
+    deleted: Option<DeletedOriginsHeader>,
+}
+
+#[derive(Deserialize)]
+struct DeletedOriginsHeader {
+    format: u32,
 }
 
 impl RegistryHeader {
     fn version(self) -> Result<u32> {
         // Older catalog registries omit the version and persistent identities.
-        crate::formats::check_settings(CONFIG_FILE, &serde_json::json!({ "format": self.format }))
+        let version = crate::formats::check_settings(
+            CONFIG_FILE,
+            &serde_json::json!({ "format": self.format }),
+        )?;
+        if let Some(header) = self.deleted {
+            check_deleted_format(header.format)?;
+        }
+        Ok(version)
     }
 }
 
-fn validate_registry<R>(format: u32, registry: &Registry<R>) -> Result<()> {
-    if registry.deleted.format != 1 {
+fn check_deleted_format(format: u32) -> Result<()> {
+    if format != 1 {
         return Err(Error::Unsupported(format!(
-            "{CONFIG_FILE}: unknown deletedOrigins format {}",
-            registry.deleted.format
+            "{CONFIG_FILE}: unknown deletedOrigins format {format}"
         )));
     }
+    Ok(())
+}
+
+fn validate_registry<R>(format: u32, registry: &Registry<R>) -> Result<()> {
+    check_deleted_format(registry.deleted.format)?;
     let mut names = BTreeSet::new();
     for entry in &registry.datasets {
         check_name(&entry.name)?;

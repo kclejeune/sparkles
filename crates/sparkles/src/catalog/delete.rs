@@ -1058,8 +1058,9 @@ mod tests {
 
     #[test]
     fn only_a_committed_registry_delete_releases_foreign_holds_after_recovery() {
+        use super::super::{DELETE_FAIL, DELETE_SAVE_SYNC};
         use crate::evidence::{CommitRef, acquire_hold_for, reconcile_operation_holds_in};
-        for stage in [CRASH_AFTER_KEPT_RENAME, CRASH_AFTER_SAVE] {
+        for stage in [Some(CRASH_AFTER_KEPT_RENAME), Some(CRASH_AFTER_SAVE), None] {
             let dir = tempfile::tempdir().unwrap();
             let cat = Catalog::open(dir.path(), Default::default()).unwrap();
             let origin = cat.create("origin", &Default::default()).unwrap();
@@ -1084,17 +1085,31 @@ mod tests {
                 ))
                 .unwrap();
             drop((origin, source));
-            CRASH_AFTER.set(stage);
+            if let Some(stage) = stage {
+                CRASH_AFTER.set(stage);
+            } else {
+                DELETE_FAIL.set(1 << DELETE_SAVE_SYNC);
+            }
             let result = cat.delete("origin");
             CRASH_AFTER.set(0);
+            DELETE_FAIL.set(0);
             assert!(result.is_err());
+            if stage.is_none() {
+                cat.save().unwrap();
+                let source = cat.get("source").unwrap();
+                assert!(
+                    reconcile_operation_holds_in(Some(&cat), &source, 0)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
             drop(cat);
             let recovered = Catalog::open(dir.path(), Default::default()).unwrap();
             let source = recovered.get("source").unwrap();
             let released = reconcile_operation_holds_in(Some(&recovered), &source, 0).unwrap();
             assert_eq!(
                 released,
-                if stage == CRASH_AFTER_SAVE {
+                if stage != Some(CRASH_AFTER_KEPT_RENAME) {
                     vec![id]
                 } else {
                     vec![]
@@ -1107,7 +1122,7 @@ mod tests {
     fn unknown_deleted_origin_format_refuses_open_without_rewriting() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(super::super::CONFIG_FILE);
-        let bytes = br#"{"datasets":[],"deletedOrigins":{"format":2,"ids":[]}}"#;
+        let bytes = br#"{"datasets":[],"deletedOrigins":{"format":2,"futureIds":{}}}"#;
         std::fs::write(&path, bytes).unwrap();
         assert!(matches!(
             Catalog::open(dir.path(), Default::default()),

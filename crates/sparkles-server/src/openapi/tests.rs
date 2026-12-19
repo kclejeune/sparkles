@@ -613,3 +613,55 @@ fn change_request_merge_dry_run_is_nullable_boolean() {
         json!(["boolean", "null"])
     );
 }
+
+#[test]
+fn temporal_select_describes_the_request_and_stream_frames() {
+    let doc = doc();
+    let op = &doc["paths"]["/{ds}/temporal/select"]["post"];
+    assert_eq!(
+        op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/TemporalSelectRequest"
+    );
+    for status in ["400", "404", "408", "410", "413"] {
+        assert!(op["responses"][status].is_object(), "{status}");
+    }
+    let media = &op["responses"]["200"]["content"]["application/x-ndjson"];
+    let frame = resolve(&doc, media["schema"]["$ref"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        frame["oneOf"],
+        json!([
+            {"$ref":"#/components/schemas/TemporalHeader"},
+            {"$ref":"#/components/schemas/TemporalRow"},
+            {"$ref":"#/components/schemas/TemporalError"}
+        ])
+    );
+    use sparkles::access::contract::{ValidTimeSelection, VerdictPolicy};
+    let candidate = json!({"name":"claims", "version":1, "digest":"digest"});
+    let id = uuid::Uuid::nil();
+    let policy = VerdictPolicy::OutsideOnly {
+        include_unknown: true,
+    };
+    let request = &doc["components"]["schemas"]["TemporalSelectRequest"];
+    let mut body = json!({"datasetId":id, "branchId":id, "at":"head", "profile":1,
+        "candidate":candidate, "verdictPolicy":policy});
+    let mismatch = sparkles_openapi::mismatch;
+    assert!(mismatch(&doc, request, &body, "request").is_some());
+    body["validAt"] = json!("2024-01-01T00:00:00Z");
+    assert_eq!(mismatch(&doc, request, &body, "request"), None);
+    body["validBetween"] = json!(["2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z"]);
+    assert!(mismatch(&doc, request, &body, "request").is_some());
+    body["validAt"] = J::Null;
+    assert_eq!(mismatch(&doc, request, &body, "request"), None);
+    for line in [
+        json!({"datasetId":id, "branchId":id, "commit":7, "profile":1, "profileDigest":"profile",
+            "candidate":candidate, "candidateDigest":"digest", "verdictPolicy":policy,
+            "validTime":ValidTimeSelection::Between { start_ms: 0, end_ms: 1 }}),
+        json!({"bindings":{"claim":"<urn:c>", "other":null}, "temporalVerdict":"unknown",
+            "sourceRevision":null, "interval":null, "reason":null}),
+        json!({"status":413, "error":{"error":"temporal result byte limit exceeded"}}),
+    ] {
+        assert_eq!(mismatch(&doc, frame, &line, "frame"), None);
+    }
+    let kinds = &doc["components"]["schemas"]["SettingsKind"]["properties"]["kind"]["enum"];
+    assert!(kinds.as_array().unwrap().contains(&json!("temporal")));
+}

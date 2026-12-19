@@ -1,4 +1,5 @@
 use super::*;
+use crate::{CallerContext, Params, Principal};
 use serde_json::json;
 use sparkles_runtime::settings::{store_runtime, temporal::TEMPORAL};
 
@@ -17,15 +18,19 @@ async fn select(app: &Router, payload: &J) -> Resp {
 async fn temporal_select_pins_identity_and_streams_only_visible_validity() {
     let Server { state, app, _dir } = server();
     let ds = state.get("ds").unwrap();
-    let query = "SELECT ?claim ?n WHERE { VALUES (?claim ?n) { (<urn:c> 1) (<urn:hidden> 2) (42 3) (<urn:conflict> 4) } } ORDER BY ?n";
-    let def = serde_json::from_value(json!({"query":query})).unwrap();
+    let query = "SELECT ?claim ?n WHERE { VALUES (?claim ?n) { (<urn:c> 1) (<urn:hidden> 2) (42 3) (<urn:conflict> 4) } FILTER(?n <= ?ceiling && ?n != ?excluded) } ORDER BY ?n";
+    let def = serde_json::from_value(json!({"query":query, "parameters":{
+        "ceiling":{"type":"integer","default":4},
+        "excluded":{"type":"integer","list":true}
+    }}))
+    .unwrap();
     let saved = ds
         .dataset
         .queries()
         .put("candidate", def, Default::default())
         .unwrap();
     let candidate = json!({"name":"candidate","version":1,"digest":saved.stored.version.digest});
-    let data = br#"@prefix vt: <urn:x-sparkles:valid-time:> .
+    let data = r#"@prefix vt: <urn:x-sparkles:valid-time:> .
         @prefix ev: <urn:x-sparkles:evidence:> .
         @prefix prov: <http://www.w3.org/ns/prov#> .
         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
@@ -39,26 +44,33 @@ async fn temporal_select_pins_identity_and_streams_only_visible_validity() {
                 vt:earliest "2024-01-02T00:00:00Z"^^xsd:dateTime ; vt:latest "2024-01-02T00:00:00Z"^^xsd:dateTime .
             <urn:n> vt:status vt:Normalized ; vt:calendar vt:Gregorian ; vt:method <urn:m> ; vt:methodVersion "1" .
         }
+        GRAPH <urn:sources> {
+            <urn:rev> a ev:SourceRevision ; ev:availabilityReceipt <urn:op> ;
+                ev:firstAvailableAt "2024-03-01T00:00:00Z"^^xsd:dateTime .
+            <urn:op> a ev:Operation ; ev:datasetId "DATASET" ; ev:branchId "BRANCH" ; ev:commit 2 ;
+                prov:endedAtTime "2024-03-01T00:00:00Z"^^xsd:dateTime .
+        }
         GRAPH <urn:private> {
             <urn:hidden> a ev:Claim ; prov:wasDerivedFrom <urn:secret> ; vt:validDuring <urn:secret-date> .
-        }"#;
+        }"#.replace("DATASET", &ds.store.owner_dataset_id().to_string()).replace("BRANCH", &ds.store.branch_id().to_string());
     ds.store
         .load(&[Source::from_bytes(
-            data.to_vec(),
+            data.into_bytes(),
             oxrdfio::RdfFormat::TriG,
             None,
         )])
         .unwrap();
     let head = ds.store.head_commit().seq;
     let mut request = json!({"datasetId":ds.store.owner_dataset_id(),"branchId":ds.store.branch_id(),
-        "at":"head","candidate":candidate,"profile":1,"validAt":"2024-01-01T00:00:00Z"});
+        "at":"head","candidate":candidate,"profile":1,"validAt":"2024-01-01T00:00:00Z",
+        "parameters":{"excluded":[5]}});
     assert_eq!(select(&app, &request).await.status, StatusCode::NOT_FOUND);
     store_runtime(
         &state,
         &ds,
         &TEMPORAL,
         &json!({"enabled":true,"profileDigests":["sha256:32d4d68c0d7938883cb2d03eab0957940ee678fa8baa3c88d6f9f98f781fa0e8"],
-        "candidates":[candidate],"claimGraphs":["urn:g"],"maxSpanMs":86400000}),
+        "candidates":[candidate],"claimGraphs":["urn:g","urn:sources"],"maxSpanMs":86400000}),
     )
     .unwrap();
     let result = select(&app, &request).await;
@@ -70,6 +82,10 @@ async fn temporal_select_pins_identity_and_streams_only_visible_validity() {
         .collect();
     assert_eq!(rows.len(), 5, "{rows:?}");
     assert_eq!(rows[0]["commit"], head);
+    assert_eq!(
+        rows[0]["validTime"],
+        json!({"kind":"at","instant_ms":1704067200000_i64})
+    );
     assert_eq!(rows[0]["candidateDigest"], candidate["digest"]);
     assert_eq!(rows[1]["temporalVerdict"], "definite");
     assert_eq!(rows[1]["sourceRevision"], "urn:rev");
@@ -79,6 +95,12 @@ async fn temporal_select_pins_identity_and_streams_only_visible_validity() {
     assert!(!result.text().contains("secret"));
     assert_eq!(rows[3]["reason"], "claim-not-iri");
     assert_eq!(rows[4]["reason"], "conflicting-metadata");
+    request["parameters"]["excluded"] = json!([1]);
+    let filtered = select(&app, &request).await;
+    assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.text());
+    assert_eq!(filtered.text().lines().count(), 4);
+    assert!(!filtered.text().contains("<urn:c>"));
+    request["parameters"]["excluded"] = json!([5]);
     request["validAt"] = json!("2024-01-02T00:00:00Z");
     assert!(select(&app, &request).await.text().contains("\"outside\""));
     request["branchId"] = json!(uuid::Uuid::nil());
@@ -114,26 +136,91 @@ fn temporal_metadata_honors_revocation_cancellation_and_scan_limit() {
     let control = Control::none();
     let prep = Preparation::new(control.clone(), 16 << 20).unwrap();
     let mut policy = GraphAccess::all();
-    let visible = ds
-        .store
-        .prepare_read_at(&At::Head, Arc::new(policy.clone()), &prep)
-        .unwrap();
-    let project = |mut budget| visible.project_validity(Some(&claim), &graphs, &at, &mut budget);
-    assert_eq!(
-        project(3).unwrap().revision.unwrap().as_str(),
-        "urn:private"
-    );
+    let (visible, resolved, _) = sparkles::access::prepare_bounded_view(
+        &ds.store,
+        &ds.store,
+        &At::Head,
+        Arc::new(policy.clone()),
+        &prep,
+    )
+    .unwrap();
+    let project = |mut budget| {
+        visible.project_validity(
+            &ds.store,
+            &resolved,
+            Some(&claim),
+            &graphs,
+            &at,
+            &mut budget,
+        )
+    };
+    let missing = project(3).unwrap();
+    assert_eq!(missing.verdict, TemporalVerdict::Unknown);
+    assert!(missing.reason.is_none() && missing.revision.is_none() && missing.interval.is_none());
     assert!(project(1).is_err());
     policy.read = Graphs::none();
-    let hidden = ds
-        .store
-        .prepare_read_at(&At::Head, Arc::new(policy), &prep)
-        .unwrap();
+    let (hidden, resolved, _) = sparkles::access::prepare_bounded_view(
+        &ds.store,
+        &ds.store,
+        &At::Head,
+        Arc::new(policy),
+        &prep,
+    )
+    .unwrap();
     let result = hidden
-        .project_validity(Some(&claim), &graphs, &at, &mut 0)
+        .project_validity(&ds.store, &resolved, Some(&claim), &graphs, &at, &mut 0)
         .unwrap();
     assert_eq!(result.verdict, TemporalVerdict::Unknown);
     assert!(result.reason.is_none() && result.revision.is_none() && result.interval.is_none());
     control.cancel.cancel();
     assert!(matches!(project(3), Err(sparkles::Error::Cancelled)));
+}
+
+#[tokio::test]
+async fn temporal_select_forbids_cache_removal_even_for_admin() {
+    let Server { state, app, _dir } = server();
+    let ds = state.get("ds").unwrap();
+    let query = "SELECT ?claim (<http://jena.apache.org/service-enhancer#cacheRm>() AS ?removed) WHERE { VALUES ?claim { <urn:c> } }";
+    let def = serde_json::from_value(json!({"query":query})).unwrap();
+    let saved = ds
+        .dataset
+        .queries()
+        .put("remove", def, Default::default())
+        .unwrap();
+    let candidate = json!({"name":"remove","version":1,"digest":saved.stored.version.digest});
+    store_runtime(
+        &state, &ds, &TEMPORAL,
+        &json!({"enabled":true,"profileDigests":["sha256:32d4d68c0d7938883cb2d03eab0957940ee678fa8baa3c88d6f9f98f781fa0e8"],
+        "candidates":[candidate],"claimGraphs":["urn:g"],"maxSpanMs":86400000}),
+    ).unwrap();
+    let body = json!({"datasetId":ds.store.owner_dataset_id(),"branchId":ds.store.branch_id(),
+        "at":"head","candidate":candidate,"profile":1,"validAt":"2024-01-01T00:00:00Z"});
+    sparkles_runtime::auth::set_service_cache_mgmt(true);
+    let admin = Principal::local();
+    let opts = CallerContext::for_caller(&state, &ds, &admin)
+        .options(&Params::default(), sparkles_runtime::auth::Endpoint::Query);
+    let response = select(&app, &body).await;
+    sparkles_runtime::auth::set_service_cache_mgmt(false);
+    assert!(opts.service_cache_mgmt);
+    assert_eq!(
+        response.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        response.text()
+    );
+    assert!(response.text().contains("cacheRm"));
+}
+
+#[tokio::test]
+async fn temporal_select_checks_min_commit_before_running_the_candidate() {
+    let Server { app, _dir, .. } = server();
+    let response = send(
+        &app,
+        Request::post("/ds/temporal/select?minCommit=invalid")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status, StatusCode::BAD_REQUEST);
+    assert!(response.text().contains("minCommit"), "{}", response.text());
 }

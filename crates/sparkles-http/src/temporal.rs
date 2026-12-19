@@ -105,7 +105,7 @@ fn project(
     p: Principal,
     request: Request,
     config: TemporalSettings,
-    mut opts: QueryOptions,
+    opts: QueryOptions,
     mut output: Output,
 ) -> ApiResult<()> {
     let (at, selection) = request.selectors(config.max_span_ms)?;
@@ -122,6 +122,9 @@ fn project(
     {
         return Err(denied());
     }
+    let prep = Preparation::for_request(&opts)?;
+    let mut binding_credit = prep.reserve(0)?;
+    let mut opts = opts;
     let queries = ds.dataset.queries();
     let stored = queries
         .get_visible(
@@ -131,28 +134,40 @@ fn project(
         )
         .filter(|s| s.version.digest == request.candidate.digest)
         .ok_or_else(denied)?;
-    if stored.definition.check()? != sparkles::stored::Kind::Select {
+    // Rechecking the full installed definition would expand every default
+    // and enum outside admission. Only the query form needs checking here.
+    if !stored.definition.kind.is_query()
+        || !matches!(
+            sparkles::stored::parse(&stored.definition.query)?,
+            spargebra::Query::Select { .. }
+        )
+    {
         return Err(err(
             StatusCode::BAD_REQUEST,
             "temporal candidate must be a SELECT",
         ));
     }
-    let bindings = queries.bind_stored(&stored, &request.parameters)?;
+    let bindings =
+        stored
+            .definition
+            .bind_prepared(&request.parameters, &ds.store, &mut binding_credit)?;
     opts.initial_bindings = bindings.initial;
     opts.list_bindings = bindings.lists;
     opts.allow_service = false;
     opts.forbid_service = true;
+    opts.service_cache_mgmt = false;
     let policy = opts
         .graphs
         .get_or_insert_with(|| Arc::new(GraphAccess::all()))
         .clone();
-    let prep = Preparation::for_request(&opts)?;
-    let view = match ds.main() {
-        Some(main) => main
-            .store
-            .prepare_read_with_branch(&ds.store, &at, policy, &prep)?,
-        None => ds.store.prepare_read_at(&at, policy, &prep)?,
-    };
+    let main = ds.main();
+    let (view, resolved, _) = sparkles::access::prepare_bounded_view(
+        &main.as_ref().unwrap_or(&ds).store,
+        &ds.store,
+        &at,
+        policy,
+        &prep,
+    )?;
     let mut cursor = select_source_cursor(
         view.read_source(),
         &ds.store,
@@ -189,6 +204,8 @@ fn project(
             })?;
             let row = batch.row(i)?;
             let projection = view.project_validity(
+                &ds.store,
+                &resolved,
                 row.values()[claim].as_ref(),
                 &config.claim_graphs,
                 &selection,
