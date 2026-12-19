@@ -4654,10 +4654,37 @@ fn collapse_stars(pl: &Planner, items: &mut Vec<Vec<Node>>, filters: &mut Vec<Ex
             hubs.push((hub, spokes));
         }
     }
-    // A single pure star (all items sharing one hub with nothing outside) is already
-    // ordered with full characteristic-set models by Greedy; collapsing pays off when
-    // multiple stars or star+chain combinations shrink the group for DP/DPccp.
-    if hubs.is_empty() || (hubs.len() == 1 && hubs[0].1.len() == n) {
+    if hubs.is_empty() {
+        return Ok(());
+    }
+    if let [(hub, spokes)] = hubs.as_mut_slice()
+        && spokes.len() == n
+    {
+        // Keep the full characteristic-set models for small stars and for
+        // plans with filter placement choices. Beyond the DP limit a pure
+        // star makes every pair adjacent in the greedy candidate queue.
+        // Each leaf has exactly one join variable, so combine adjacent
+        // selectivity ranks in a balanced tree without building that queue.
+        if n > DP_MAX_ITEMS
+            && filters.is_empty()
+            && items.iter().all(|paths| {
+                paths[0]
+                    .vars
+                    .iter()
+                    .all(|v| v == hub || var_item_count.get(v) == Some(&1))
+            })
+        {
+            spokes.sort_unstable_by(|&a, &b| {
+                items[a][0]
+                    .est
+                    .total_cmp(&items[b][0].est)
+                    .then_with(|| a.cmp(&b))
+            });
+            let root = balanced_star(pl, items, *hub, spokes)?;
+            items.truncate(1);
+            items[0].clear();
+            items[0].push(root);
+        }
         return Ok(());
     }
     hubs.sort_unstable_by_key(|(v, spokes)| (spokes[0], *v));
@@ -4716,6 +4743,29 @@ fn collapse_stars(pl: &Planner, items: &mut Vec<Vec<Node>>, filters: &mut Vec<Ex
         keep
     });
     Ok(())
+}
+
+/// Reuse the admitted spoke index vector and move out one access path per
+/// scan. Each split halves the remaining slice, bounding the recursion depth.
+fn balanced_star(
+    pl: &Planner,
+    items: &mut [Vec<Node>],
+    hub: VarId,
+    spokes: &[usize],
+) -> Result<Node> {
+    if let [index] = spokes {
+        let paths = &mut items[*index];
+        let sorted = paths
+            .iter()
+            .position(|nd| nd.sorted.first() == Some(&hub))
+            .unwrap_or(0);
+        return Ok(paths.swap_remove(sorted));
+    }
+    pl.ctx.check()?;
+    let (a, b) = spokes.split_at(spokes.len() / 2);
+    let left = balanced_star(pl, items, hub, a)?;
+    let right = balanced_star(pl, items, hub, b)?;
+    cheapest_star_step(left, right, hub, pl)
 }
 
 /// Join one spoke `leaf` onto a growing subject star `left` on `hub`, picking the
