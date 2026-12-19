@@ -38,7 +38,7 @@
    "id": "context-boundary",
    "kind": "answerable",
    "category": "point-in-time",
-   "question": "Which ADR and retry rule applied to Relay Gateway on 4 June 2026?",
+   "question": "Which ADR and retry rule applied to Relay Gateway on 4 June 2026? Treat each start date as inclusive and each end date as exclusive.",
    "gold": "SELECT ?adr ?rule WHERE { GRAPH g:decisions { ?adr c:appliesTo c:edge ; c:topic \"retries\" ; c:decision ?rule ; c:effectiveFrom ?start . OPTIONAL { ?adr c:effectiveUntil ?end } FILTER(?start <= \"2026-06-04\"^^xsd:date && (!BOUND(?end) || \"2026-06-04\"^^xsd:date < ?end)) } }",
    "complexity": 6
   },

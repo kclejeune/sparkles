@@ -61,20 +61,12 @@ def rescore(
         model_config or report_path.parent.parent / "models.json"
     )
     qset = strict_json(bounded_file(set_path, 4 * 1024 * 1024))
-    # The set's hash does not cover the data file beside it, so that is checked too.
-    if not loc:
-        data = (set_path.parent / qset["data"]).resolve() if qset.get("data") else None
-        if data is None or not source.get("dataSha256"):
-            raise Invalid("the run's data file and its SHA256 are both required")
-        if digest(data) != source["dataSha256"]:
-            raise Invalid("the data file differs from the one the run used")
     if policy not in POLICIES:
         raise Invalid("unknown scoring policy")
     out = pathlib.Path(out)
     if not out.is_absolute() or ROOT == out or ROOT in out.parents:
         raise Invalid("new absolute output outside repository required")
     timeout = timeout or max(30.0, float(qset.get("goldTimeoutSecs") or 0))
-    out.mkdir(mode=0o700)
     args = types.SimpleNamespace(
         set=str(set_path),
         sparkles=str(sparkles),
@@ -85,6 +77,14 @@ def rescore(
         timeout=timeout,
         scoring_policy=policy,
     )
+    # The set's hash covers the paths but not the contents of the data files.
+    if not loc:
+        data = eval_ask.data_files(args, qset)
+        if not source.get("dataSha256"):
+            raise Invalid("the run's data SHA256 is required")
+        if eval_ask.data_digest(data) != source["dataSha256"]:
+            raise Invalid("the data files differ from those the run used")
+    out.mkdir(mode=0o700)
     runner = eval_ask.Runner(args, qset, out)
     qs = {q["id"]: q for q in qset["questions"]}
     pairs = source["pairs"]

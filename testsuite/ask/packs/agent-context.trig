@@ -28,8 +28,9 @@ GRAPH g:directory {
     c:replay-guide a c:Runbook ; rdfs:label "Queue replay" ; c:path "docs/replay.md" .
 }
 
-# An ADR's effective interval includes its start and excludes its end.
 GRAPH g:decisions {
+    c:effectiveUntil rdfs:comment "The end date is exclusive. The ADR no longer applies on this date." .
+
     c:adr-12 a c:ADR ; c:appliesTo c:edge ; c:topic "retries" ;
         c:decision "Retry every upstream failure three times." ;
         c:status c:superseded ; c:effectiveFrom "2026-01-10"^^xsd:date ;

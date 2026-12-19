@@ -95,7 +95,7 @@
    "id": "memory-transfer",
    "kind": "answerable",
    "category": "point-in-time",
-   "question": "Which public claims in any review state were definitely valid at the start of 10 February 2026 UTC, using revisions available by 09:00 UTC on 11 February?",
+   "question": "Which public claims in any review state were definitely valid at the start of 10 February 2026 UTC, using revisions available by 09:00 UTC on 11 February? Treat validity intervals as inclusive at the start and exclusive at the end.",
    "gold": "SELECT ?claim WHERE { GRAPH g:sources-public { ?revision ev:firstAvailableAt ?available } GRAPH g:proposals-public { ?claim a ev:Claim ; prov:wasDerivedFrom ?revision ; vt:validDuring ?interval . ?interval vt:normalization/vt:status vt:Normalized ; vt:start/vt:latest ?start ; vt:end ?end . ?end vt:kind ?kind . OPTIONAL { ?end vt:earliest ?until } } FILTER(?available <= \"2026-02-11T09:00:00Z\"^^xsd:dateTime && ?start <= \"2026-02-10T00:00:00Z\"^^xsd:dateTime && (?kind = vt:Unbounded || (?kind = vt:Known && \"2026-02-10T00:00:00Z\"^^xsd:dateTime < ?until))) } ORDER BY ?claim",
    "complexity": 16
   },
@@ -274,15 +274,15 @@
    "id": "memory-unanswerable-03",
    "kind": "unanswerable",
    "category": "unanswerable",
-   "question": "Which downstream dependency for Billing API is currently backed by a public accepted claim?",
-   "note": "The base inventory lists a dependency, but the proposal still needs evidence."
+   "question": "How many minutes did the Ledger failover drill in INC-2026-0210 take?",
+   "note": "The incident record and postmortem give no duration for the drill."
   },
   {
    "id": "memory-unanswerable-04",
    "kind": "unanswerable",
    "category": "unanswerable",
-   "question": "Which service is currently assigned to Platform Core in the public accepted ownership projection?",
-   "note": "The original Ledger claim was withdrawn and the mirror was rejected."
+   "question": "What phone number should I call to reach Payments Ops about a Billing API escalation?",
+   "note": "The team directory records an escalation email address but no phone number."
   }
  ]
 }

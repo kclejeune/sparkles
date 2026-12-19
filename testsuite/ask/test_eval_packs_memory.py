@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -53,11 +54,31 @@ def complexity(query):
 
 
 def binary():
-    for profile in ("debug", "release"):
-        path = ROOT / "target" / profile / "sparkles"
-        if path.is_file() and os.access(path, os.X_OK):
-            return path
-    subprocess.run(["mbx", "build", "--bin", "sparkles"], cwd=ROOT, check=True)
+    override = os.environ.get("SPARKLES_BIN") or os.environ.get("SPARKLES_BINARY")
+    if override:
+        path = Path(override).expanduser().resolve()
+        if not path.is_file() or not os.access(path, os.X_OK):
+            raise ValueError(f"Sparkles binary is missing or not executable: {path}")
+        return path
+    paths = (ROOT / "target" / profile / "sparkles" for profile in ("debug", "release"))
+    binaries = [p for p in paths if p.is_file() and os.access(p, os.X_OK)]
+    if binaries:
+        return max(binaries, key=lambda p: p.stat().st_mtime_ns)
+    command = ["mbx", "build", "--bin", "sparkles"]
+    if shutil.which("systemd-run"):
+        command = [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "-p",
+            "MemoryMax=12G",
+            "-p",
+            "MemorySwapMax=2G",
+            "-p",
+            "OOMPolicy=continue",
+            *command,
+        ]
+    subprocess.run(command, cwd=ROOT, check=True)
     return ROOT / "target/debug/sparkles"
 
 
