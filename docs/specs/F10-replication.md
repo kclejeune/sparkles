@@ -1223,7 +1223,7 @@ and other replica settings mutations answer `403 read-replica`.
 
 **R14b. Auxiliary index lifecycle (Phase 2b).** On `P`, turn the full-text index on
 (`text.json`). `R` adopts the setting, reports `degraded` (`text-index-rebuilding`) under
-C01 and item 402 honouring `require_aux_indexes_ready` while building locally, then
+C01 honouring `require_aux_indexes_ready` while building locally, then
 answers indexed `text:query` lookups identically to `P`; `PUT R/$/text/ds` answers
 `403 read-replica`.
 
@@ -2823,7 +2823,7 @@ external-delivery safety across backups, captures and live failover.
   any leased delivery whose completion frame may not have reached the successor remain
   `awaiting-decision`.
 
-#### Degraded readiness and unknown-head states under C01 and item 402
+#### Degraded readiness and unknown-head states under C01
 
 Follower readiness integrates directly with [C01](C01-observability-and-budgets.md)'s
 delivered per-dataset state machine (`opening`, `open`, `degraded`, `failed`).
@@ -2837,7 +2837,7 @@ replication state `disconnected` (with head status `unknown-head`) once `max_con
 expires. When `max_auth_staleness = 0` (§13.4), read-serving probes on followers always
 return `503` while replication and `/$/ping` liveness continue.
 
-| Follower replication state | Auxiliary index state | C01 / item 402 `dataset.state` | `GET /$/ready/{ds}` | `GET /$/health/replica` | Read behavior |
+| Follower replication state | Auxiliary index state | C01 `dataset.state` | `GET /$/ready/{ds}` | `GET /$/health/replica` | Read behavior |
 |---|---|---|---|---|---|
 | `opening` (WAL replay) | Any | `opening` | `503` with replay progress | `503` | Reads refused while opening. |
 | `bootstrapping` (initial capture or backup) | Any | `opening` | `503` with bootstrap byte progress | `503` | Reads refused until atomic publish. |
@@ -3062,7 +3062,7 @@ replicated cluster without changing single-node defaults.
   replacement updates membership through the normal authority-committed removal and
   issuance transaction; an empty-disk replacement earns a cohort vote only after catching
   up to the committed barrier (§13.3).
-* Probe assignments follow C01 and item 402 while keeping cluster member availability
+* Probe assignments follow C01 while keeping cluster member availability
   separate from client read-pool routing: `startupProbe` and `livenessProbe` hit
   `/$/ping`, and the StatefulSet Pod `readinessProbe` hits **`/$/ready/member`** (which
   returns `200` for an active primary or a caught-up voting standby within lag, contact
@@ -3079,7 +3079,7 @@ replicated cluster without changing single-node defaults.
 
 Because replication now covers persistent branches (F09), managed evidence configuration
 history (C25), paused durable job ledgers (C26), encryption at rest (F11), degraded
-readiness (C01 and item 402), mutual TLS peer enrollment and fault-injection verification,
+readiness (C01), mutual TLS peer enrollment and fault-injection verification,
 the original two-week Phase 2 estimate in §8 is superseded by three concrete delivery
 stages under roadmap item 66. Opt-in writes during external consensus-store outage
 (`failsafe_mode = true`) are explicitly excluded from Phase 3 and deferred as a separate
@@ -3088,7 +3088,7 @@ future design item pending an independent safety proof.
 | Stage | Estimated effort | Delivered scope |
 |---|---|---|
 | Phase 2a | 3 to 4 weeks | Single-dataset asynchronous read replicas on `main`, `Role`, `apply_replicated`, versioned `replication-record` envelope with `recordHash`, verified primary capture and F05 backup bootstrap, `adopt_generation`, `lineage`, `minCommit`, static file mutual TLS with `--peer-roster-file` and TLS bearer auth, manual promotion, demotion and reseed, `CLOCK_BOOTTIME` `lagMs` and `lastContactAgeMs` metrics, and acceptance cases R1 through R13, R14a and R15 through R18. |
-| Phase 2b | 3 to 4 weeks | Persistent branch replication (F09) with authenticated `SkippedRange` filtered continuation and `captureKind = "family"` (including its backup side), multi-dataset replication, C25 `managed.json` and `evidence-history`, C26 `ControlOnly` frames with typed `afterCommit` references and paused control-keyspace replication, F11 logical-plaintext capture re-encryption (KMS `keys.json` and primary-hosted `dataset-keys.json` HPKE) with zero-plaintext staging, derived index, view and classification follower lifecycle rules with C01/402 degraded readiness (completing R14b), `sparkles cluster init`, single-file `cluster-enrollment-state.json` built-in CA with Ed25519 and RFC 9266 `tls-exporter` single-use join tokens (one auth per TLS connection) and auto-renewal, and acceptance cases R19 through R24 (Phase 2b subsets). |
+| Phase 2b | 3 to 4 weeks | Persistent branch replication (F09) with authenticated `SkippedRange` filtered continuation and `captureKind = "family"` (including its backup side), multi-dataset replication, C25 `managed.json` and `evidence-history`, C26 `ControlOnly` frames with typed `afterCommit` references and paused control-keyspace replication, F11 logical-plaintext capture re-encryption (KMS `keys.json` and primary-hosted `dataset-keys.json` HPKE) with zero-plaintext staging, derived index, view and classification follower lifecycle rules with C01 degraded readiness (completing R14b), `sparkles cluster init`, single-file `cluster-enrollment-state.json` built-in CA with Ed25519 and RFC 9266 `tls-exporter` single-use join tokens (one auth per TLS connection) and auto-renewal, and acceptance cases R19 through R24 (Phase 2b subsets). |
 | Phase 3 | 4 to 6 weeks | Continuous archiving in the family `streamPos` domain to conditional-CAS F05 repositories with owner-term manifest fencing, fresh-incarnation manifest rebind, durable `pendingArchiveForks` takeover with async background fork checkpoints, pinned bulk and post-gap checkpoints and restore-lease GC protection; replicated cluster state under `authority_cohort` advancing `clusterStateRoot` (including `StageGenesisClusterState` genesis staging and `genesis-ready` finalization selecting initial `clusterStateRoot`/`cohortBarrier`, durable initial cuts on catalog `create`, recoverable acknowledged pre-delete cuts, non-rollback authority mutations, independent consensus-store roster authentication, membership-proof renewal pause across removal CASes and persisted `pendingPlaintextDrain.durationMs` crash-safe removal drain, narrow recovery path, CA signer rotation and operator- or control-plane-supplied immutable-key DEK removal rotation); primary-only zero-staleness reads, mixed-staleness routing and bounded positive-staleness `AuthorityProof` (`0.9 / 1.1` clock-rate scaling and paused heartbeats during unresolved authority CASes); strict synchronous `sync_cohort` quorum (`--sync-replicas`) with eight-field receipts, serialized peer freeze, single-CAS combined roster-and-cohort updates, catalog-first reconciliation and single-CAS `PromotionDecision`; uniform persistent-CAS external lease fencing (Kubernetes Most Recent linearizable `GET` omitting `resourceVersion=0`, etcd `Txn` and Consul `ModifyIndex` CAS + `CreateIndex` check, with per-term `renewalSeq` activating renewals), planned switchover and explicit rejection of `failsafe_mode = true`; Phase 3 strict-receipt-gated default C26 external dispatch with degraded-backlog prefix requalification and `delivery_allow_async = true` opt-in; optional write forwarding; single-`StatefulSet` HA Helm chart with Lease-backed `genesisSlots`, `StageGenesisClusterState` and `genesis-ready` finalization, persistent literal `cluster.id`, `/$/ready/member` PDB readiness separation, multi-API-server control-plane revocation convergence plus in-flight CAS-precondition fencing and Pod owner-UID enrollment verification; acceptance cases R22–R24 (Phase 3 parts) and R25 through R28; and fault-injection gates F1 through F8. |
 
 ### 13.8 Verification and failure-injection gates
@@ -3102,7 +3102,7 @@ conformance and performance gates.
 | Stage | Required acceptance cases | Required verification gates | Stage prerequisites |
 |---|---|---|---|
 | Phase 2a | R1 through R13, R14a, R15 through R18 (§9) | V1 (one dataset on `main`, async writes, manual promotion, lineage and canonical dump/hash comparison), V2 (`main` lag, holds, `adopt_generation`, `minCommit`, 15 s and 60 s disconnected-with-zero-lag cases), V4 (primary capture and F05 backup integrity on `main`), V7 (primary async commit-path benchmark and instruction-count check). | Existing F05, F06 and C01 contracts; roadmap item 63 (C09 client-certificate mTLS) for static file mTLS. |
-| Phase 2b | R1 through R18 (including R14b), R19 through R21, R22–R24 (Phase 2b subsets) | V1 (adds persistent branches, multiple datasets, C25/C26 traffic and filtered branch streams), V2 (adds multi-branch and bulk load lag when prerequisites ship), V4 (adds family captures with `cutStreamPos`, F11 distinct file/session salts, zero-plaintext staging, stale HPKE and missing KMS), V5 (Phase 2b subset covering C25 and C29 commit-pinned historical reads under local grants), V6 (multi-dataset, auxiliary indexes under C01/402, F08 background vs query-time embedding, F13 views, F24 slots, C26 pause and manual promotion boot epoch). | Phase 2a, F05 retained-history and catalog backup support, item 52 (F10 envelope metadata log), item 402 (degraded readiness), F11 and item 65 (KMS/Vault Transit for KMS tests). |
+| Phase 2b | R1 through R18 (including R14b), R19 through R21, R22–R24 (Phase 2b subsets) | V1 (adds persistent branches, multiple datasets, C25/C26 traffic and filtered branch streams), V2 (adds multi-branch and bulk load lag when prerequisites ship), V4 (adds family captures with `cutStreamPos`, F11 distinct file/session salts, zero-plaintext staging, stale HPKE and missing KMS), V5 (Phase 2b subset covering C25 and C29 commit-pinned historical reads under local grants), V6 (multi-dataset, auxiliary indexes under C01, F08 background vs query-time embedding, F13 views, F24 slots, C26 pause and manual promotion boot epoch). | Phase 2a, F05 retained-history and catalog backup support, item 52 (F10 envelope metadata log), C01 degraded readiness, F11 and item 65 (KMS/Vault Transit for KMS tests). |
 | Phase 3 | R1 through R28 (full, including Phase 3 parts of R22, R23 and R24) | V1 (full: automatic promotion, eight-field crash receipts, outside-holder and incumbent-removal refusal, in-flight receiver `fsync` freeze race, catalog `create` durable initial cut and `delete` reconciliation across strict/degraded and async modes, single-CAS combined roster-and-cohort updates), V2 (full), V3 (F1 through F8 full NixOS VM fault-injection suite), V4 (full: adding conditional-CAS backend startup check, post-data envelopes, `pendingArchiveForks` handover across successive promotions or compaction, fresh-incarnation manifest rebind, stale manifest race, `degrade-gap` checkpoint recovery and restore-lease GC protection), V5 (full: adding primary-only `max_auth_staleness = 0`, mixed-staleness `Sparkles-Max-Auth-Staleness: 0`, local-only revocation admission reopening, primary per-chunk linearization, paused heartbeats during unresolved authority CASes, `0.9 / 1.1` clock-rate `AuthorityProof` bounds, equal-epoch leader change proof invalidation, consensus-store disaster recovery quarantine and mid-flight forwarded writes), V6 (full: adding Phase 3 strict-receipt-gated C26 dispatch under both `strict` and `degraded` config with degraded-backlog prefix requalification, opted-in pure async `delivery_allow_async = true` single-attempt admission without quorum receipts, pre/post-admission pauses, operator-supplied immutable KMS key isolation with paused membership renewals and persisted `pendingPlaintextDrain.durationMs`, Kubernetes Lease-backed `genesisSlots`, `StageGenesisClusterState` and `genesis-ready` finalization, `/$/ready/member` PDB health under zero staleness, multi-API-server revocation convergence plus in-flight Lease CAS-precondition fencing and Pod owner-UID enrollment), V7 (full RPO and RTO reports across strict, degraded and async modes—including lagging authority voter and second-loss async withholding—plus planned switchover and refusal cases). | Phase 2b, external consensus store (Kubernetes, etcd or Consul), conditional-CAS F05 archive repository. |
 
 #### Extended acceptance cases R19 through R28
@@ -3230,7 +3230,7 @@ Gate V6 covers R19, R20, R22 (Phase 2b) and R23 (Phase 2b) across multiple repli
 datasets and persistent branches with full-text, vector, spatial, F08 embeddings, F13
 table and graph views, F24 kept classification slots and C26 durable jobs active, and
 adds R22 (Phase 3), R23 (Phase 3), R27 and R28 in Phase 3. Followers must report
-`degraded` under C01 and item 402 while rebuilding auxiliary indexes after bootstrap and
+`degraded` under C01 while rebuilding auxiliary indexes after bootstrap and
 honour `require_aux_indexes_ready` without blocking base SPARQL reads under its default.
 Followers must make zero background or write-path embedding calls while configured
 query-time text embedding queries are exercised separately as read-only requests.

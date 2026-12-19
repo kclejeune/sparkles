@@ -1847,8 +1847,7 @@ The code is in `crates/sparkles-mcp/src/mcp/semantic.rs`.
   10,000-row results, compacted), `describe_schema` on the 10.5M dataset, a stored-query
   tool call, and the stdio bridge's added latency.
 
-**Legacy resource subscriptions** (retired reservation; evaluate any future client
-requirement under item 424 in [ROADMAP-DETAILS](../ROADMAP-DETAILS.md#parts-of-item-17)). Legacy
+**Legacy resource subscriptions.** Evaluate any future client requirement under item 424 in [ROADMAP-DETAILS](../ROADMAP-DETAILS.md#parts-of-item-17). Legacy
 `resources/subscribe` is not served (deviation 1 of Phase 3); updates come only through
 `subscriptions/listen`. A legacy session gains `resources.subscribe` in its capabilities,
 and `resources/subscribe` and `resources/unsubscribe` register the URI on the session's
