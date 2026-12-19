@@ -4625,13 +4625,19 @@ mod streaming_full {
 
         // ---- 5. Finalize statistics, correlations, patterns, reifiers, metadata ----
         built.sort_by_key(|(p, _, _)| p.index());
+        let mut node_sets_seen = bopts.node_sets_seen;
+        let subject_items = built
+            .iter()
+            .find_map(|(_, col, _)| col.as_ref()?.subject_item_bound())
+            .expect("POS statistics");
         let mut stats = Stats::default();
         let mut stats_guard = AdmitGuard::new(&mem);
         let mut rows = 0u64;
         let mut patterns = None;
         for (perm, col, n) in built {
             if let Some(col) = col {
-                let (transient_bytes, retained_delta) = col.finalization_bytes();
+                node_sets_seen = col.node_set_limit(node_sets_seen);
+                let (transient_bytes, retained_delta) = col.finalization_bytes(subject_items);
                 stats_guard.try_admit_binding_only(retained_delta)?;
                 let mut fin_guard = AdmitGuard::new(&mem);
                 fin_guard.try_admit_binding_only(transient_bytes)?;
@@ -4677,7 +4683,7 @@ mod streaming_full {
             let total_nodes = stats
                 .distinct_subjects
                 .saturating_add(stats.distinct_objects);
-            let admitted_cap = total_nodes.min(bopts.node_sets_seen as u64);
+            let admitted_cap = total_nodes.min(node_sets_seen as u64);
             let per_piece_rest = if max_sig_width == 0 {
                 0
             } else {
@@ -4692,7 +4698,7 @@ mod streaming_full {
             // of each signature) plus the insert-only merged `SetMap` and final `Vec<CharSet>`.
             // Apply the tombstone-doubling bound only to tables that can actually evict/prune
             // (`total_nodes > node_sets_seen`).
-            let can_evict = total_nodes > bopts.node_sets_seen as u64;
+            let can_evict = total_nodes > node_sets_seen as u64;
             // Every quad contributes an outgoing predicate and an incoming
             // item. A type edge can also contribute its class.
             let item_bound = rows.saturating_mul(2).saturating_add(
@@ -4760,7 +4766,7 @@ mod streaming_full {
                 dir,
                 rdf_type,
                 node_sets_threads,
-                bopts.node_sets_seen,
+                node_sets_seen,
                 &|| interrupt(),
             )?;
             // Account for the exact physical capacities of returned vectors (including `keep_top`'s
