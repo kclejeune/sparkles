@@ -256,7 +256,7 @@ pub(super) fn bind_registry_identity(dir: &Path, name: &str, id: Uuid) -> Result
     if disk.datasets[index].id != Some(id) {
         disk.datasets[index].id = Some(id);
         settle_reused_identities(dir, &disk)?;
-        super::registry_io::bind_row(file, dir, index, id, disk.datasets.len())?;
+        super::registry_io::bind_row(file, dir, index, id, disk.datasets.len(), &disk.deleted)?;
         sync_dir(dir)?;
     }
     Ok(())
@@ -1054,6 +1054,66 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn only_a_committed_registry_delete_releases_foreign_holds_after_recovery() {
+        use crate::evidence::{CommitRef, acquire_hold_for, reconcile_operation_holds_in};
+        for stage in [CRASH_AFTER_KEPT_RENAME, CRASH_AFTER_SAVE] {
+            let dir = tempfile::tempdir().unwrap();
+            let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+            let origin = cat.create("origin", &Default::default()).unwrap();
+            let source = cat.create("source", &Default::default()).unwrap();
+            source.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+            let id = Uuid::new_v4();
+            acquire_hold_for(
+                &source,
+                id,
+                &[CommitRef {
+                    branch_id: source.dataset_id(),
+                    seq: source.head_commit().seq,
+                }],
+                Some(origin.dataset_id()),
+            )
+            .unwrap();
+            // A live receipt, including a legacy one, protects the hold on rollback.
+            origin
+                .update(&format!(
+                    "INSERT DATA {{ {} a <urn:x-sparkles:evidence:Operation> }}",
+                    crate::evidence::operation_iri(id)
+                ))
+                .unwrap();
+            drop((origin, source));
+            CRASH_AFTER.set(stage);
+            let result = cat.delete("origin");
+            CRASH_AFTER.set(0);
+            assert!(result.is_err());
+            drop(cat);
+            let recovered = Catalog::open(dir.path(), Default::default()).unwrap();
+            let source = recovered.get("source").unwrap();
+            let released = reconcile_operation_holds_in(Some(&recovered), &source, 0).unwrap();
+            assert_eq!(
+                released,
+                if stage == CRASH_AFTER_SAVE {
+                    vec![id]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_deleted_origin_format_refuses_open_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::super::CONFIG_FILE);
+        let bytes = br#"{"datasets":[],"deletedOrigins":{"format":2,"ids":[]}}"#;
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            Catalog::open(dir.path(), Default::default()),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 
     #[test]
@@ -5774,6 +5834,7 @@ mod tests {
         super::super::write_registry(
             dir.path(),
             &super::super::Registry {
+                deleted: Default::default(),
                 datasets: vec![RegistryEntry {
                     name: intent.name.clone(),
                     kind: DatasetKind::Persistent,

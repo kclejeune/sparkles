@@ -3407,14 +3407,14 @@ enum Stop {
 
 /// The SPARQL Update text of a level's commit, written into one buffer of exactly
 /// [`commit_bytes`] bytes, so that building it allocates nothing more.
-fn commit_text(graph: &str, delete: &[String], quads: &[oxrdf::Quad]) -> String {
-    let mut out = String::with_capacity(commit_bytes(graph, delete, quads) as usize);
-    write_commit(&mut out, graph, delete, quads);
+fn commit_text(graph: &str, delete: &[String], stale: &[&str], quads: &[oxrdf::Quad]) -> String {
+    let mut out = String::with_capacity(commit_bytes(graph, delete, stale, quads) as usize);
+    write_commit(&mut out, graph, delete, stale, quads);
     out
 }
 
 /// The length of [`commit_text`], counted by writing it to a sink that keeps nothing.
-fn commit_bytes(graph: &str, delete: &[String], quads: &[oxrdf::Quad]) -> u64 {
+fn commit_bytes(graph: &str, delete: &[String], stale: &[&str], quads: &[oxrdf::Quad]) -> u64 {
     struct Count(u64);
     impl std::fmt::Write for Count {
         fn write_str(&mut self, s: &str) -> std::fmt::Result {
@@ -3423,7 +3423,7 @@ fn commit_bytes(graph: &str, delete: &[String], quads: &[oxrdf::Quad]) -> u64 {
         }
     }
     let mut n = Count(0);
-    write_commit(&mut n, graph, delete, quads);
+    write_commit(&mut n, graph, delete, stale, quads);
     n.0
 }
 
@@ -3448,8 +3448,27 @@ fn write_commit(
     w: &mut impl std::fmt::Write,
     graph: &str,
     delete: &[String],
+    stale: &[&str],
     quads: &[oxrdf::Quad],
 ) {
+    // Keep the original report, source commit and citations. A concurrent rejection
+    // must never be turned into a readable stale report.
+    if !stale.is_empty() {
+        let status = super::guard::gr("status");
+        let _ = write!(
+            w,
+            r#"DELETE {{ GRAPH <{graph}> {{ ?r <{status}> ?old }} }}
+INSERT {{ GRAPH <{graph}> {{ ?r <{status}> "stale" }} }}
+WHERE {{ VALUES ?r {{ "#
+        );
+        for report in stale {
+            let _ = write!(w, "<{report}> ");
+        }
+        let _ = writeln!(
+            w,
+            r#"}} GRAPH <{graph}> {{ ?r <{status}> ?old }} FILTER(?old IN ("reviewed", "unreviewed")) }} ;"#
+        );
+    }
     if !delete.is_empty() {
         store::write_delete_subjects(w, graph, delete);
         let _ = w.write_str(" ;\n");
@@ -3884,7 +3903,9 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
     // the current report of each community after the run
     let mut current: HashMap<usize, String> = HashMap::new();
     // whether that report records a policy, and the pairs its input used
-    let mut recorded: HashMap<usize, (bool, Option<BTreeSet<u32>>)> = HashMap::new();
+    type Recorded = HashMap<usize, (bool, Option<BTreeSet<u32>>)>;
+    let mut recorded = Recorded::new();
+    let missing = Existing::default();
     let mut statuses: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut pending: Vec<String> = Vec::new();
     // the links the reports graph should hold before each commit: what the run read,
@@ -3908,6 +3929,7 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
     for depth in (0..depths).rev() {
         r.check()?;
         let mut delete: Vec<String> = Vec::new();
+        let mut stale = Vec::new();
         let mut quads: Vec<oxrdf::Quad> = fp_quads.clone();
         let mut links: Vec<(String, Option<String>)> = Vec::new();
         for (i, n) in prep
@@ -3916,7 +3938,7 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
             .enumerate()
             .filter(|(_, n)| n.depth == depth)
         {
-            let ex = prep.existing.get(&n.iri).cloned().unwrap_or_default();
+            let ex = prep.existing.get(&n.iri).unwrap_or(&missing);
             delete.push(n.iri.clone());
             let parent = n.parent.map(|p| prep.nodes[p].iri.clone());
             quads.extend(community_quads(
@@ -3949,14 +3971,32 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
                     .or_default() += 1;
                 continue;
             }
-            if stopped.is_some() {
+            // Both the first refused reservation and every later skipped report
+            // carry their previous input forward. Only a matching revision (or an
+            // edit of it) can inherit the previous state's evidence pairs.
+            let mut defer = |ev: &mut Option<Evidence>,
+                             current: &mut HashMap<usize, String>,
+                             recorded: &mut Recorded|
+             -> Result<(), RunError> {
                 pending.push(n.iri.clone());
                 if let Some(rep) = &ex.report {
                     link(&mut quads, rep);
                     current.insert(i, rep.clone());
-                    recorded.insert(i, carried(&mut ev, n.inherited.as_deref())?);
+                    recorded.insert(i, carried(ev, n.inherited.as_deref())?);
+                    if matches!(ex.status, Some(Status::Unreviewed | Status::Reviewed))
+                        && let Some(o) = n.inherited.as_deref().and_then(|p| old.get(p))
+                        && o.policy
+                        && o.pairs.iter().flatten().any(|p| prep.ended.contains(p))
+                        && o.report.as_deref().is_some_and(|r| prep.edit_of(rep, r))
+                    {
+                        stale.push(rep.as_str());
+                    }
                 }
                 links.push((n.iri.clone(), ex.report.clone()));
+                Ok(())
+            };
+            if stopped.is_some() {
+                defer(&mut ev, &mut current, &mut recorded)?;
                 continue;
             }
             let input = r.render(&prep, i, &current)?;
@@ -4035,13 +4075,7 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
                 Err(Stop::Changed(m)) => return Err(RunError::Refused(m)),
                 Err(Stop::Budget(m)) => {
                     stopped = Some(m);
-                    pending.push(n.iri.clone());
-                    if let Some(rep) = &ex.report {
-                        link(&mut quads, rep);
-                        current.insert(i, rep.clone());
-                        recorded.insert(i, carried(&mut ev, n.inherited.as_deref())?);
-                    }
-                    links.push((n.iri.clone(), ex.report.clone()));
+                    defer(&mut ev, &mut current, &mut recorded)?;
                     continue;
                 }
                 Ok(Ok((checked, activity))) => (
@@ -4142,7 +4176,7 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
         // under a policy, the level's update text is charged before it is built, and a
         // level that would pass the allowance is not committed
         if let Some(e) = ev.as_mut() {
-            e.charge(commit_bytes(&graph, &delete, &quads))?;
+            e.charge(commit_bytes(&graph, &delete, &stale, &quads))?;
         }
         // builds and reviews of one dataset commit one at a time
         let lock = crate::graphrag::runtime(r.st).lock(&r.ds.name);
@@ -4166,7 +4200,7 @@ pub fn run(r: &Run<'_>) -> Result<Outcome, RunError> {
                     .into(),
             ));
         }
-        let text = commit_text(&graph, &delete, &quads);
+        let text = commit_text(&graph, &delete, &stale, &quads);
         let opts = QueryOptions {
             write: sparkles::guard::WriteOptions {
                 message: Some(format!("GraphRAG {}: level {depth}", r.mode.as_str()).into()),

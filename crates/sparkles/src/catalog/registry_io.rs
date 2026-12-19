@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 fn replace<T>(
     dir: &Path,
+    deleted: &super::DeletedOrigins,
     rows: impl IntoIterator<Item = T>,
     mut write_row: impl FnMut(T, &mut BufWriter<&mut File>) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -26,14 +27,19 @@ fn replace<T>(
             }
             write_row(row, &mut out)?;
         }
-        out.write_all(b"]}")?;
+        out.write_all(b"]")?;
+        if !deleted.is_empty() {
+            out.write_all(br#","deletedOrigins":"#)?;
+            serde_json::to_writer(&mut out, deleted)?;
+        }
+        out.write_all(b"}")?;
         out.flush()
     })
 }
 
 impl Registry<SavedRecord> {
     pub(super) fn replace(&self, dir: &Path) -> io::Result<()> {
-        replace(dir, &self.datasets, |row, out| {
+        replace(dir, &self.deleted, &self.datasets, |row, out| {
             out.write_all(b"{\"name\":")?;
             serde_json::to_writer(&mut *out, &row.name)?;
             out.write_all(b",\"type\":")?;
@@ -77,6 +83,7 @@ pub(super) fn bind_row(
     index: usize,
     id: Uuid,
     rows: usize,
+    deleted: &super::DeletedOrigins,
 ) -> Result<()> {
     use std::io::BufRead;
     // StreamDeserializer reports the exact length consumed, even for a scalar
@@ -121,7 +128,7 @@ pub(super) fn bind_row(
         punctuation(&mut input, b',')?;
     }
     punctuation(&mut input, b'[')?;
-    replace(dir, 0..rows, |row, out| {
+    replace(dir, deleted, 0..rows, |row, out| {
         if row != 0 {
             punctuation(&mut input, b',')?;
         }

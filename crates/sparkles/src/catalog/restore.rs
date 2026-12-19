@@ -1003,6 +1003,7 @@ mod tests {
         let catalog = RecoveryDir::open(dir.path()).unwrap();
         let databases = delete::open_databases(&catalog).unwrap();
         let legacy_registry = Registry {
+            deleted: Default::default(),
             datasets: vec![
                 RegistryEntry {
                     name: "a".into(),

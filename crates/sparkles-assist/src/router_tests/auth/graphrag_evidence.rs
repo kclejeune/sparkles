@@ -756,6 +756,38 @@ async fn withdrawals_rewrite_and_acceptances_follow_the_fraction() {
     assert_eq!(e.report_of("http://ex/x0"), first);
     // withdrawing one support leaves the fact, and rewrites the report that read it
     withdraw(&ds, &a);
+    // A daily cap below the first reservation defers the rewrite. The report
+    // still describes its old input, including the now withdrawn support.
+    let waiting = || {
+        e.rows(&format!(
+        "SELECT ?at ?claim ?decision WHERE {{ GRAPH <{REPORTS}> {{ <{first}> <{}> ?at ; <{}> ?f . ?f <{}> ?claim ; <{}> ?decision }} }}",
+        gr("sourceCommit"), gr("finding"), gr("citesClaim"), gr("citesDecision")
+    ))
+    };
+    let citations = waiting();
+    let calls = e.mock.requests().len();
+    assert!(!citations.is_empty());
+    for _ in 0..2 {
+        let limited = settings(serde_json::json!({
+            "refresh": { "minChangedFraction": 1.0 }, "budget": {"tokensPerDay": 1}
+        }));
+        let worker = e.clone();
+        let pending =
+            tokio::task::spawn_blocking(move || worker.run(limited, Mode::Refresh).unwrap())
+                .await
+                .unwrap();
+        assert_eq!(pending.pending, 1, "{pending:?}");
+        assert_eq!(e.mock.requests().len(), calls);
+        assert_eq!(e.report_of("http://ex/x0"), first);
+        assert_eq!(waiting(), citations);
+        assert_eq!(
+            e.rows(&format!(
+                "SELECT ?r WHERE {{ GRAPH <{REPORTS}> {{ ?r <{}> 'stale' }} }}",
+                gr("status")
+            )),
+            vec![vec![format!("<{first}>")]]
+        );
+    }
     let (e2, s2) = (e.clone(), s.clone());
     let o = tokio::task::spawn_blocking(move || e2.run(s2, Mode::Refresh).unwrap())
         .await

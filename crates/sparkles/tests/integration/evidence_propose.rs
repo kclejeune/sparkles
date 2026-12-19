@@ -1568,17 +1568,23 @@ fn cross_dataset_reconciliation_tracks_rename_and_unmerged_branch_deletion() {
             .unwrap()
             .is_empty()
     );
-    // A missing origin could be temporarily closed or unregistered.
+    // The completed delete survives a name reuse and catalog restart.
     drop(a2);
     assert!(cat.delete("a_renamed").unwrap());
-    let _replacement = cat.create("a", &Default::default()).unwrap();
+    let replacement = cat.create("a_renamed", &Default::default()).unwrap();
+    drop((replacement, b, cat));
+    let cat = sparkles::Catalog::open(_dir.path(), Default::default()).unwrap();
+    let b = cat.get("b").unwrap();
     assert!(
-        evidence::reconcile_operation_holds_in(Some(&cat), &b, 0)
+        evidence::reconcile_operation_holds(&b, 0)
             .unwrap()
             .is_empty()
     );
-    assert_eq!(evidence::holds(&b).unwrap()[0].id, hold_main);
-    assert!(evidence::release_hold(&b, hold_main).unwrap());
+    assert_eq!(
+        evidence::reconcile_operation_holds_in(Some(&cat), &b, 0).unwrap(),
+        [hold_main]
+    );
+    assert!(evidence::holds(&b).unwrap().is_empty());
 }
 
 #[test]
@@ -5875,4 +5881,65 @@ fn invalid_receipt_protection_is_rejected_before_publication_values_are_decoded(
         code(result.map(|(record, _)| record)),
         "origin-not-reproduced"
     );
+}
+
+#[test]
+fn scheduled_reconciliation_resumes_long_idle_receipt_histories() {
+    let cat = sparkles::Catalog::memory(Default::default());
+    let origin = cat
+        .attach("origin", sparkles::catalog::Attach::Memory)
+        .unwrap();
+    let source = cat
+        .attach("source", sparkles::catalog::Attach::Memory)
+        .unwrap();
+
+    source
+        .store()
+        .set_retention(sparkles::history::Retention {
+            keep_commits: Some(16),
+            ..Default::default()
+        })
+        .unwrap();
+    let seq = with_fact(&source);
+    let orphan = uuid::Uuid::new_v4();
+    let published = uuid::Uuid::new_v4();
+    let held = [evidence::CommitRef {
+        branch_id: source.dataset_id(),
+        seq,
+    }];
+    for id in [orphan, published] {
+        evidence::acquire_hold_for(&source, id, &held, Some(origin.dataset_id())).unwrap();
+    }
+    origin
+        .store()
+        .set_retention(sparkles::history::Retention {
+            keep_commits: Some(512),
+            ..Default::default()
+        })
+        .unwrap();
+    // More matching receipt changes than a single 256-state pass can inspect.
+    // One operation has a receipt only near the end of retained history.
+    for n in 0..270 {
+        let action = if n % 2 == 0 { "INSERT" } else { "DELETE" };
+        let class = if n >= 266 {
+            "urn:x-sparkles:evidence:Operation"
+        } else {
+            "urn:other"
+        };
+        origin
+            .update(&format!(
+                "{action} DATA {{ {} a <urn:other> . {} a <{class}> }}",
+                evidence::operation_iri(orphan),
+                evidence::operation_iri(published)
+            ))
+            .unwrap();
+    }
+    let tick = || evidence::propose::reconcile_scheduled(&cat, &source).unwrap();
+    assert!(tick().is_empty(), "grace period applies to idle datasets");
+    let now = source.head_commit().timestamp_ms + 2 * evidence::DEFAULT_GRACE_MS;
+    source.store().set_clock(Arc::new(move || now));
+    assert!(tick().is_empty(), "an incomplete scan cannot prove absence");
+    assert_eq!(tick(), [orphan]);
+    assert!(tick().is_empty());
+    assert_eq!(evidence::holds(&source).unwrap()[0].id, published);
 }

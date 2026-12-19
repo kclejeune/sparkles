@@ -909,6 +909,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("maintenance.json", 1),
     ds("review.json", 1),
     ds("graphrag.json", 1),
+    ds("temporal.json", 1),
     ds("paths.json", 1),
     ds("forms.json", 1),
     // Git ref sync remotes and webhooks (`sparkles-server`'s `git_sync`, F25 Phase 3)
