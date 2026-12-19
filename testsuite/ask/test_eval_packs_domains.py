@@ -3,6 +3,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -26,11 +27,38 @@ loader.exec_module(evaluation)
 
 
 def sparkles_binary():
+    def executable(path):
+        return path.is_file() and os.access(path, os.X_OK)
+
+    if override := os.environ.get("SPARKLES_BIN"):
+        binary = pathlib.Path(override).resolve()
+        if not executable(binary):
+            raise ValueError(f"SPARKLES_BIN must name an executable file: {binary}")
+        return binary
+
     debug = ROOT / "target/debug/sparkles"
-    for binary in (debug, ROOT / "target/release/sparkles", shutil.which("sparkles")):
-        if binary and pathlib.Path(binary).is_file():
-            return pathlib.Path(binary).resolve()
-    subprocess.run(["mbx", "build", "--bin", "sparkles"], cwd=ROOT, check=True)
+    candidates = (debug, ROOT / "target/release/sparkles")
+    available = [path for path in candidates if executable(path)]
+    if available:
+        return max(available, key=lambda path: path.stat().st_mtime_ns)
+
+    command = ["mbx", "build", "--bin", "sparkles"]
+    if systemd := shutil.which("systemd-run"):
+        command = [
+            systemd,
+            "--user",
+            "--scope",
+            "-p",
+            "MemoryMax=12G",
+            "-p",
+            "MemorySwapMax=2G",
+            "-p",
+            "OOMPolicy=continue",
+            *command,
+        ]
+    subprocess.run(command, cwd=ROOT, check=True)
+    if not executable(debug):
+        raise FileNotFoundError(f"mbx did not produce an executable at {debug}")
     return debug
 
 

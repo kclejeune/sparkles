@@ -116,3 +116,5 @@ res:CVE5 a si:CVE ; si:advisoryId "CVE-2099-7005" ; si:severity 4.6 ;
     si:affects res:Index .
 res:CVE6 a si:CVE ; si:advisoryId "CVE-2099-7006" ; si:severity 5.0 ;
     si:affects res:Transport ; si:fixedIn "3.1.1" .
+res:CVE7 a si:CVE ; si:advisoryId "CVE-2099-7007" ; si:severity 5.8 ;
+    si:affects res:CodecNext ; si:fixedIn "1.4.1" .

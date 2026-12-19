@@ -132,7 +132,11 @@ res:Lee a shop:Reviewer ; rdfs:label "Lee" ; shop:country "JP" .
 res:Sam a shop:Reviewer ; rdfs:label "Sam" ; shop:country "US" .
 res:Rui a shop:Reviewer ; rdfs:label "Rui" ; shop:country "CA" .
 
-# Dimensions 1 to 4 are overall score, quality, value and durability.
+shop:rating1 rdfs:label "Overall rating" .
+shop:rating2 rdfs:label "Quality rating" .
+shop:rating3 rdfs:label "Value rating" .
+shop:rating4 rdfs:label "Durability rating" .
+
 res:Review01 a shop:Review ; shop:product res:PicoMini ; shop:reviewer res:Ana ;
     shop:reviewDate "2025-04-22"^^xsd:date ; shop:rating1 5 ; shop:rating2 4 ; shop:rating3 5 ; shop:rating4 5 .
 res:Review02 a shop:Review ; shop:product res:PicoMini ; shop:reviewer res:Ben ;

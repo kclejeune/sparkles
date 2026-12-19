@@ -76,7 +76,7 @@
    "id": "software-sbom-09",
    "kind": "answerable",
    "category": "join",
-   "question": "Which services have a dependency affected by CVE-2099-7001, and which teams own them?",
+   "question": "Which services depend directly or indirectly on a release affected by CVE-2099-7001, and which teams own them?",
    "gold": "SELECT ?service ?team WHERE { ?c si:advisoryId \"CVE-2099-7001\" ; si:affects ?p . ?service si:owner ?team ; si:dependsOn+ ?p }",
    "complexity": 3
   },
@@ -84,7 +84,7 @@
    "id": "software-sbom-10",
    "kind": "answerable",
    "category": "aggregate",
-   "question": "For each CVE, how many distinct services depend on the affected release?",
+   "question": "For each CVE, how many distinct services depend directly or indirectly on the affected release?",
    "gold": "SELECT ?id (COUNT(DISTINCT ?service) AS ?services) WHERE { ?c si:advisoryId ?id ; si:affects ?p . ?service a si:Service ; si:dependsOn+ ?p } GROUP BY ?id",
    "complexity": 7
   },
@@ -92,7 +92,7 @@
    "id": "software-sbom-11",
    "kind": "answerable",
    "category": "aggregate",
-   "question": "For each team with exposure, how many of its services depend on any release with a severity of 7 or higher?",
+   "question": "For each team with exposure, how many of its services depend directly or indirectly on a release affected by a CVE with severity 7 or higher?",
    "gold": "SELECT ?team (COUNT(DISTINCT ?service) AS ?services) WHERE { ?service si:owner ?team ; si:dependsOn+ ?p . ?c si:affects ?p ; si:severity ?severity FILTER(?severity >= 7) } GROUP BY ?team",
    "complexity": 7
   },
@@ -196,7 +196,7 @@
    "id": "software-sbom-24",
    "kind": "answerable",
    "category": "aggregate",
-   "question": "Which three services have the most distinct dependencies at any depth? Break ties by service label.",
+   "question": "Which three services have the most distinct dependencies at any depth? Give each service label and its dependency count. Break ties alphabetically by label.",
    "gold": "SELECT ?label (COUNT(DISTINCT ?p) AS ?n) WHERE { ?service a si:Service ; rdfs:label ?label ; si:dependsOn+ ?p } GROUP BY ?label ORDER BY DESC(?n) ?label LIMIT 3",
    "complexity": 6
   },
@@ -205,14 +205,14 @@
    "kind": "clarify",
    "category": "clarification",
    "question": "Which CVE affects codec?",
-   "note": "The inventory includes codec 1.3.0 and 1.4.0. The release matters."
+   "note": "CVE-2099-7001 affects codec 1.3.0 and CVE-2099-7007 affects codec 1.4.0."
   },
   {
    "id": "software-sbom-26",
    "kind": "clarify",
    "category": "clarification",
-   "question": "Who maintains 1.3.0?",
-   "note": "Both archive-io and codec have a 1.3.0 release."
+   "question": "Who maintains 1.4.0?",
+   "note": "Platform maintains codec 1.4.0 and Commerce maintains decimal 1.4.0."
   },
   {
    "id": "software-sbom-27",
