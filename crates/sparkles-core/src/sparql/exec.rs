@@ -16220,7 +16220,8 @@ fn pred_iri(ctx: &Ctx, pred: Id) -> Result<Option<String>> {
 
 /// Whether the index of `pred` embeds query text.
 fn text_queries(ctx: &Ctx, pred: Id) -> Result<bool> {
-    ctx.snap.check_index_config("vector")?;
+    ctx.snap
+        .check_index_config(crate::store::AuxiliaryIndex::Vector)?;
     Ok(pred_iri(ctx, pred)?.is_some_and(|iri| {
         ctx.snap
             .generation

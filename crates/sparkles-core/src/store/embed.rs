@@ -1467,7 +1467,7 @@ fn embed_texts_with(
 ) -> Result<Vec<Arc<[f32]>>> {
     let configured = snap.generation.vectors.configured();
     let Some((_, cfg)) = configured.iter().find(|(_, c)| c.predicate == iri) else {
-        snap.check_index_config("vector")?;
+        snap.check_index_config(crate::store::AuxiliaryIndex::Vector)?;
         return Err(Error::invalid(format!(
             "spk:vectorSearch: <{iri}> has no vector index with an embedding provider; pass an spk:vector literal"
         )));

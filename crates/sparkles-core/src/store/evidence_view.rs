@@ -1,6 +1,7 @@
 //! Store-minted RDF/configuration pairs. Deserialized provenance and caller-owned
 //! snapshots never enter this constructor path.
 use super::*;
+use crate::access::triples::controlled::{Binding, Input};
 use crate::access::{Preparation, Reservation};
 use crate::history::{At, ConfigurationBinding, ConfigurationIdentity, HistoryOptions, ReadLimit};
 use crate::managed::{ManagedState, OwnerEntry, OwnerKind};
@@ -147,7 +148,12 @@ impl BoundEvidenceView {
         policy: Arc<crate::access::GraphAccess>,
         preparation: &Preparation,
     ) -> Result<crate::access::PreparedView> {
-        crate::access::triples::controlled::prepare_evidence(self.clone(), policy, preparation)
+        Input::Evidence {
+            evidence: self.clone(),
+            policy,
+            binding: Binding::ReadWrite,
+        }
+        .prepare(preparation)
     }
 
     /// Like [`Self::prepare_view`], but prepares a read-only view without binding
@@ -157,11 +163,12 @@ impl BoundEvidenceView {
         policy: Arc<crate::access::GraphAccess>,
         preparation: &Preparation,
     ) -> Result<crate::access::PreparedView> {
-        crate::access::triples::controlled::prepare_evidence_read_only(
-            self.clone(),
+        Input::Evidence {
+            evidence: self.clone(),
             policy,
-            preparation,
-        )
+            binding: Binding::ReadOnly,
+        }
+        .prepare(preparation)
     }
 
     /// Exact original owner bytes. These describe history and grant no access.

@@ -902,7 +902,7 @@ impl Store {
                 };
                 // Keep a bounded diagnostic, independent of any invalid IRI's length.
                 budget.charge(256)?;
-                let failure = DegradedIndex::new("geo", reason.into());
+                let failure = DegradedIndex::new(crate::store::AuxiliaryIndex::Geo, reason.into());
                 (None, Some(Arc::new(vec![failure])))
             }
         };

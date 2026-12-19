@@ -1254,27 +1254,6 @@ impl<'a> Reads<'a> {
                 }
                 Ok(true)
             })?;
-        fn term_bytes(t: &Term) -> u64 {
-            match t {
-                Term::NamedNode(n) => n.as_str().len() as u64,
-                Term::BlankNode(b) => b.as_str().len() as u64,
-                Term::Literal(l) => {
-                    l.value().len() as u64
-                        + l.datatype().as_str().len() as u64
-                        + l.language().map_or(0, |lang| lang.len() as u64)
-                }
-                Term::Triple(t) => {
-                    let s = match &t.subject {
-                        NamedOrBlankNode::NamedNode(n) => n.as_str().len() as u64,
-                        NamedOrBlankNode::BlankNode(b) => b.as_str().len() as u64,
-                    };
-                    std::mem::size_of::<Triple>() as u64
-                        + s
-                        + t.predicate.as_str().len() as u64
-                        + term_bytes(&t.object)
-                }
-            }
-        }
         let mut out: Vec<([Id; 4], Triple)> = Vec::new();
         for [s, p, o] in remove_rows {
             if out.len() == out.capacity() {
@@ -1312,7 +1291,7 @@ impl<'a> Reads<'a> {
             };
             let Some(object) = self.preparation.with_term(self.snap, o, |t| match t {
                 Some(t) => {
-                    held.grow_by(term_bytes(t))?;
+                    held.grow_by(crate::access::preparation::term_heap_bytes(t) as u64)?;
                     Ok(Some(t.clone()))
                 }
                 None => Ok(None),

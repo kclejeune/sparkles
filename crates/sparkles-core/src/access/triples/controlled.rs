@@ -5,103 +5,20 @@ use crate::access::{Exemptions, GraphGuard, GraphRule, Preparation, PreparedView
 use crate::store::{Delta, KeySet};
 mod key;
 
-pub(crate) fn prepare(
-    original: &GraphAccess,
-    snap: &Arc<Snapshot>,
-    preparation: &Preparation,
-) -> Result<PreparedView> {
-    prepare_input(Input::Legacy { original, snap }, preparation, true)
+#[derive(Clone, Copy)]
+pub(crate) enum Binding {
+    ReadOnly,
+    ReadWrite,
 }
 
-pub(crate) fn prepare_read_only(
-    original: &GraphAccess,
-    snap: &Arc<Snapshot>,
-    preparation: &Preparation,
-) -> Result<PreparedView> {
-    prepare_input(Input::Legacy { original, snap }, preparation, false)
-}
-
-/// A reasoning session can already carry the physical mask that core made
-/// after binding the guards. Still verify its policy key in prepare_input.
-pub(crate) fn prepare_session(
-    original: &GraphAccess,
-    snap: &Arc<Snapshot>,
-    preparation: &Preparation,
-) -> Result<PreparedView> {
-    // A session owns its own mask. Sharing the weak cache here would
-    // couple unrelated callers' credits and cancellation callbacks.
-    prepare_input(Input::Session { original, snap }, preparation, false)
-}
-
-pub(crate) fn prepare_rebuild(
-    original: &GraphAccess,
-    snap: &Arc<Snapshot>,
-    preparation: &Preparation,
-) -> Result<PreparedView> {
-    prepare_input(Input::Rebuild { original, snap }, preparation, true)
-}
-
-pub(crate) fn prepare_selected(
-    selected: crate::store::bound_read_source::PreparedRead,
-    preparation: &Preparation,
-) -> Result<PreparedView> {
-    prepare_input(Input::Selected(selected), preparation, true)
-}
-
-pub(crate) fn prepare_selected_read_only(
-    selected: crate::store::bound_read_source::PreparedRead,
-    preparation: &Preparation,
-) -> Result<PreparedView> {
-    prepare_input(Input::Selected(selected), preparation, false)
-}
-
-pub(crate) fn prepare_evidence(
-    evidence: crate::store::BoundEvidenceView,
-    policy: Arc<GraphAccess>,
-    preparation: &Preparation,
-) -> Result<PreparedView> {
-    let identity = Arc::downgrade(&policy);
-    prepare_input(
-        Input::Evidence {
-            evidence,
-            policy,
-            identity,
-        },
-        preparation,
-        true,
-    )
-}
-
-pub(crate) fn prepare_evidence_read_only(
-    evidence: crate::store::BoundEvidenceView,
-    policy: Arc<GraphAccess>,
-    preparation: &Preparation,
-) -> Result<PreparedView> {
-    let identity = Arc::downgrade(&policy);
-    prepare_input(
-        Input::Evidence {
-            evidence,
-            policy,
-            identity,
-        },
-        preparation,
-        false,
-    )
-}
-
-pub(crate) fn prepare_txn(
-    txn: crate::store::bound_read_source::PreparedTxn,
-    original: &GraphAccess,
-    preparation: &Preparation,
-) -> Result<PreparedView> {
-    prepare_input(Input::Transaction { txn, original }, preparation, true)
-}
-
-enum Input<'a> {
+pub(crate) enum Input<'a> {
     Legacy {
+        binding: Binding,
         original: &'a GraphAccess,
         snap: &'a Arc<Snapshot>,
     },
+    /// A reasoning session owns its mask. Check its binding without sharing
+    /// credits or cancellation callbacks through the weak cache.
     Session {
         original: &'a GraphAccess,
         snap: &'a Arc<Snapshot>,
@@ -110,11 +27,11 @@ enum Input<'a> {
         original: &'a GraphAccess,
         snap: &'a Arc<Snapshot>,
     },
-    Selected(crate::store::bound_read_source::PreparedRead),
+    Selected(crate::store::bound_read_source::PreparedRead, Binding),
     Evidence {
         evidence: crate::store::BoundEvidenceView,
         policy: Arc<GraphAccess>,
-        identity: std::sync::Weak<GraphAccess>,
+        binding: Binding,
     },
     Transaction {
         txn: crate::store::bound_read_source::PreparedTxn,
@@ -123,13 +40,24 @@ enum Input<'a> {
 }
 
 impl Input<'_> {
+    pub(crate) fn prepare(self, preparation: &Preparation) -> Result<PreparedView> {
+        let binding = match &self {
+            Self::Legacy { binding, .. }
+            | Self::Selected(_, binding)
+            | Self::Evidence { binding, .. } => *binding,
+            Self::Session { .. } => Binding::ReadOnly,
+            Self::Rebuild { .. } | Self::Transaction { .. } => Binding::ReadWrite,
+        };
+        prepare_input(self, preparation, matches!(binding, Binding::ReadWrite))
+    }
+
     fn original(&self) -> &GraphAccess {
         match self {
             Self::Legacy { original, .. }
             | Self::Session { original, .. }
             | Self::Rebuild { original, .. }
             | Self::Transaction { original, .. } => original,
-            Self::Selected(selected) => selected.policy(),
+            Self::Selected(selected, _) => selected.policy(),
             Self::Evidence { policy, .. } => policy,
         }
     }
@@ -139,7 +67,7 @@ impl Input<'_> {
             Self::Legacy { snap, .. } | Self::Session { snap, .. } | Self::Rebuild { snap, .. } => {
                 snap
             }
-            Self::Selected(selected) => selected.snapshot(),
+            Self::Selected(selected, _) => selected.snapshot(),
             Self::Evidence { evidence, .. } => evidence.shared_snapshot(),
             Self::Transaction { txn, .. } => txn.snapshot(),
         }
@@ -157,10 +85,10 @@ impl Input<'_> {
             Self::Legacy { .. } | Self::Session { .. } | Self::Rebuild { .. } => {
                 (None, None, None, None)
             }
-            Self::Selected(selected) => (Some(selected.into_identity()), None, None, None),
+            Self::Selected(selected, _) => (Some(selected.into_identity()), None, None, None),
             Self::Evidence {
-                evidence, identity, ..
-            } => (None, Some(evidence), Some(identity), None),
+                evidence, policy, ..
+            } => (None, Some(evidence), Some(Arc::downgrade(&policy)), None),
             Self::Transaction { txn, .. } => (None, None, None, Some(txn)),
         }
     }
@@ -219,7 +147,7 @@ fn prepare_input(
     // For Legacy inputs, the caller owns and pays for the input snapshot. Selected,
     // Evidence and Transaction inputs already carry their own admitted reservations.
     let mut held = preparation.reserve(PreparedView::header_bytes()?)?;
-    if matches!(&input, Input::Selected(_) | Input::Evidence { .. }) {
+    if matches!(&input, Input::Selected(..) | Input::Evidence { .. }) {
         // Strict and evidence views keep only a weak identity of the invocation's
         // original policy, so a replacement policy can be refused without extending
         // the lifetime of its contents or opaque guard providers.

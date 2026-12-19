@@ -706,7 +706,7 @@ fn reifiers_about_indexed_respects_triple_masks_on_base_and_delta() {
         },
     );
     let prep = Preparation::new(Control::none(), 16 << 20).unwrap();
-    let prepared = crate::access::triples::controlled::prepare(&access, &snap, &prep).unwrap();
+    let prepared = access.masked_controlled(&snap, &prep).unwrap();
     assert!(
         prepared.snapshot().delta.reifiers_ins.is_empty(),
         "controlled mask should remove hidden delta entries from reifiers_ins"

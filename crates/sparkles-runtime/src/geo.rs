@@ -19,6 +19,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value as J, json};
 use sparkles::geo::GeoConfig;
+use sparkles::store::AuxiliaryIndex;
 use std::sync::Arc;
 
 /// The task kind of spatial index builds.
@@ -86,7 +87,7 @@ async fn status(
         Some(s) => serde_json::to_value(s).unwrap(),
         None => {
             let mut doc = json!({ "enabled": false });
-            crate::obs::index_health(&mut doc, &ds, &p, Some("geo"));
+            crate::obs::index_health(&mut doc, &ds, &p, Some(AuxiliaryIndex::Geo));
             doc
         }
     }))
@@ -143,7 +144,9 @@ async fn rebuild(State(st): St, Path(name): Path<String>) -> ApiResult {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
-    ds.store.snapshot().check_index_config("geo")?;
+    ds.store
+        .snapshot()
+        .check_index_config(AuxiliaryIndex::Geo)?;
     if !ds.dataset.indexes().geo().enabled() {
         return Err(err(StatusCode::BAD_REQUEST, "spatial index is not enabled"));
     }

@@ -341,7 +341,7 @@ impl Recovery {
                 index.store(Some(Arc::new(ti)));
                 let mut snapshot = (*head).clone();
                 snapshot.text = Some(view);
-                snapshot.clear_index_failure("text");
+                snapshot.clear_index_failure(AuxiliaryIndex::Text);
                 current.store(Arc::new(snapshot));
                 self.ready.store(true, Ordering::Release);
                 *self.journal.lock() = Journal::default();
@@ -1503,7 +1503,7 @@ mod tests {
             let store = Store::open(root, Default::default()).unwrap();
             let snap = store.snapshot();
             assert_eq!(snap.len(), 1);
-            let failure = snap.index_failure("text").unwrap();
+            let failure = snap.index_failure(AuxiliaryIndex::Text).unwrap();
             assert!(failure.reason.contains("999"), "{}", failure.reason);
             assert!(matches!(
                 query(snap, QUERY, &Default::default()),

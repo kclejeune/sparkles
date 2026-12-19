@@ -3,13 +3,13 @@
 use sparkles_core::history::At;
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::query;
-use sparkles_core::store::{Snapshot, Store, StoreOptions};
+use sparkles_core::store::{AuxiliaryIndex, Snapshot, Store, StoreOptions};
 use std::sync::Arc;
 
 const PREFIXES: &str = "PREFIX spk: <urn:x-sparkles:> PREFIX geo: <http://www.opengis.net/ont/geosparql#> PREFIX geof: <http://www.opengis.net/def/function/geosparql/> PREFIX spatial: <http://jena.apache.org/spatial#> PREFIX spatialF: <http://jena.apache.org/function/spatial#> PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/> ";
 const WINDOW: &str = "SELECT ?s WHERE { ?s spatial:withinBox (0 0 2 2) }";
 
-fn fixture(index: &str) -> (tempfile::TempDir, Store) {
+fn fixture(index: AuxiliaryIndex) -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let store = Store::open(root, Default::default()).unwrap();
@@ -19,7 +19,7 @@ fn fixture(index: &str) -> (tempfile::TempDir, Store) {
     store
         .load(&[Source::from_bytes(data.to_vec(), RdfFormat::NTriples, None)])
         .unwrap();
-    if index == "vector" {
+    if index == AuxiliaryIndex::Vector {
         store.enable_text(Default::default()).unwrap();
     }
     drop(store);
@@ -48,7 +48,7 @@ fn refuses(snap: Arc<Snapshot>, q: &str, index: &str) {
 
 #[test]
 fn bound_vector_text() {
-    let (_dir, store) = fixture("vector");
+    let (_dir, store) = fixture(AuxiliaryIndex::Vector);
     refuses(
         store.snapshot(),
         r#"SELECT ?s { VALUES ?q { "brown" } (?s ?score) spk:vectorSearch (<urn:emb> ?q 1 "metric:dot") }"#,
@@ -58,7 +58,7 @@ fn bound_vector_text() {
 
 #[test]
 fn bound_hybrid_text() {
-    let (_dir, store) = fixture("vector");
+    let (_dir, store) = fixture(AuxiliaryIndex::Vector);
     refuses(
         store.snapshot(),
         r#"SELECT ?s { VALUES ?q { "brown"@en } (?s ?score) spk:hybridSearch (("brown") (<urn:emb> ?q 1 "metric:dot") 1) }"#,
@@ -68,7 +68,7 @@ fn bound_hybrid_text() {
 
 #[test]
 fn predicate_metric() {
-    let (_dir, store) = fixture("vector");
+    let (_dir, store) = fixture(AuxiliaryIndex::Vector);
     refuses(
         store.snapshot(),
         r#"SELECT ?s { (?s ?score) spk:vectorSearch (<urn:emb> "[1,0]"^^spk:vector 1) }"#,
@@ -78,7 +78,7 @@ fn predicate_metric() {
 
 #[test]
 fn historical_spatial_query() {
-    let (_dir, store) = fixture("geo");
+    let (_dir, store) = fixture(AuxiliaryIndex::Geo);
     let seq = store.head_commit().seq;
     sparkles_core::sparql::update::update(
         &store,
@@ -94,9 +94,14 @@ fn historical_spatial_query() {
 
 #[test]
 fn failed_geo_disable() {
-    let (dir, store) = fixture("geo");
+    let (dir, store) = fixture(AuxiliaryIndex::Geo);
     assert!(store.disable_geo().is_err());
-    assert!(store.degraded_indexes().iter().any(|f| f.index == "geo"));
+    assert!(
+        store
+            .degraded_indexes()
+            .iter()
+            .any(|f| f.index == AuxiliaryIndex::Geo)
+    );
     refuses(store.snapshot(), WINDOW, "geo");
     std::fs::remove_dir(dir.path().join("geo.json")).unwrap();
     store.disable_geo().unwrap();
@@ -105,13 +110,13 @@ fn failed_geo_disable() {
 
 #[test]
 fn topological_rewrite() {
-    let (_dir, store) = fixture("geo");
+    let (_dir, store) = fixture(AuxiliaryIndex::Geo);
     refuses(store.snapshot(), "SELECT ?a { ?a geo:sfWithin ?b }", "geo");
 }
 
 #[test]
 fn geosparql_distance() {
-    let (_dir, store) = fixture("geo");
+    let (_dir, store) = fixture(AuxiliaryIndex::Geo);
     refuses(
         store.snapshot(),
         r#"SELECT (geof:distance("POINT(1 1)"^^geo:wktLiteral, "POINT(2 2)"^^geo:wktLiteral, uom:metre) AS ?d) WHERE {}"#,
@@ -121,7 +126,7 @@ fn geosparql_distance() {
 
 #[test]
 fn jena_distance() {
-    let (_dir, store) = fixture("geo");
+    let (_dir, store) = fixture(AuxiliaryIndex::Geo);
     refuses(
         store.snapshot(),
         r#"SELECT (spatialF:distance("POINT(1 1)"^^geo:wktLiteral, "POINT(2 2)"^^geo:wktLiteral, uom:metre) AS ?d) WHERE {}"#,
@@ -131,7 +136,7 @@ fn jena_distance() {
 
 #[test]
 fn predicate_topk_dimension() {
-    let (_dir, store) = fixture("vector");
+    let (_dir, store) = fixture(AuxiliaryIndex::Vector);
     refuses(
         store.snapshot(),
         r#"SELECT ?s { ?s <urn:emb> ?v } ORDER BY DESC(spk:cosine(?v, "[1,0]"^^spk:vector)) LIMIT 1"#,
@@ -141,7 +146,7 @@ fn predicate_topk_dimension() {
 
 #[test]
 fn explicit_metric_still_needs_the_index_dimension() {
-    let (_dir, store) = fixture("vector");
+    let (_dir, store) = fixture(AuxiliaryIndex::Vector);
     refuses(
         store.snapshot(),
         r#"SELECT ?s { (?s ?score) spk:vectorSearch (<urn:emb> "[1,0]"^^spk:vector 1 "metric:dot") }"#,
@@ -151,7 +156,7 @@ fn explicit_metric_still_needs_the_index_dimension() {
 
 #[test]
 fn calculations_independent_of_index_settings_work() {
-    for index in ["geo", "vector"] {
+    for index in [AuxiliaryIndex::Geo, AuxiliaryIndex::Vector] {
         let (_dir, store) = fixture(index);
         let q = r#"ASK { ?s <urn:emb> ?v FILTER(spk:dot(?v, "[1,0]"^^spk:vector) > 0 && geof:sfEquals("POINT(1 1)"^^geo:wktLiteral, "POINT(1 1)"^^geo:wktLiteral)) }"#;
         assert!(
@@ -183,7 +188,7 @@ const LATERAL_KNN: &str = "SELECT ?a ?b ?d {
 
 #[test]
 fn eager_distance_join() {
-    let (_dir, store) = fixture("geo");
+    let (_dir, store) = fixture(AuxiliaryIndex::Geo);
     refuses(store.snapshot(), DISTANCE_JOIN, "geo");
     // A topological join needs no configured distance model.
     let q = "ASK { ?a geo:asWKT ?wa . ?b geo:asWKT ?wb . FILTER(geof:sfIntersects(?wa, ?wb)) }";
@@ -200,7 +205,7 @@ fn eager_distance_join() {
 
 #[test]
 fn cursor_distance_join() {
-    let (_dir, store) = fixture("geo");
+    let (_dir, store) = fixture(AuxiliaryIndex::Geo);
     let result = sparkles_core::sparql::select_cursor(
         store.snapshot(),
         &format!("{PREFIXES}{DISTANCE_JOIN}"),
@@ -214,13 +219,13 @@ fn cursor_distance_join() {
 
 #[test]
 fn lateral_nearest_neighbour() {
-    let (_dir, store) = fixture("geo");
+    let (_dir, store) = fixture(AuxiliaryIndex::Geo);
     refuses(store.snapshot(), LATERAL_KNN, "geo");
 }
 
 #[test]
 fn checked_metric_property() {
-    let (_dir, store) = fixture("geo");
+    let (_dir, store) = fixture(AuxiliaryIndex::Geo);
     let result = sparkles_core::sparql::query_snapshot_prepared(
         store.snapshot(),
         &format!("{PREFIXES}SELECT ?g ?v {{ ?g geo:hasMetricLength ?v }}"),
@@ -287,7 +292,7 @@ fn cold_branch_spatial_query() {
 
 #[test]
 fn cached_history_after_geo_repair() {
-    let (dir, store) = fixture("geo");
+    let (dir, store) = fixture(AuxiliaryIndex::Geo);
     let at = At::Commit(store.head_commit().seq);
     sparkles_core::sparql::update::update(
         &store,
@@ -332,7 +337,7 @@ fn cached_history_after_geo_repair() {
 #[test]
 fn cached_scalar_distance_tracks_the_model() {
     use sparkles_core::geo::{DistanceModel, GeoConfig};
-    let (dir, store) = fixture("geo");
+    let (dir, store) = fixture(AuxiliaryIndex::Geo);
     std::fs::remove_dir(dir.path().join("geo.json")).unwrap();
     let configure = |distance| {
         store

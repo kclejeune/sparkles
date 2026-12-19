@@ -398,6 +398,27 @@ fn prepared_backing_is_admitted_before_policy_or_source_ownership() {
 }
 
 #[test]
+fn capped_buffer_keeps_payload_charges_across_growth_and_refusal() {
+    let prep = Preparation::new(Control::none(), 1024).unwrap();
+    let baseline = prep.used();
+    let mut rows = Buffer::new(&prep).unwrap();
+    rows.reservation().grow_by(100).unwrap();
+    for n in 0..5u64 {
+        rows.push_capped(n, 5).unwrap();
+    }
+    let expected = baseline + 100 + 5 * size_of::<u64>() as u64;
+    assert_eq!(prep.used(), expected);
+    assert!(matches!(
+        rows.push_capped(5, 5),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(&*rows, &[0, 1, 2, 3, 4]);
+    assert_eq!(prep.used(), expected);
+    drop(rows);
+    assert_eq!(prep.used(), baseline);
+}
+
+#[test]
 fn temporary_growth_releases_and_live_owners_share_one_allowance() {
     let preparation = Preparation::new(Control::none(), 8192).unwrap();
     let baseline = preparation.inner.used.load(Ordering::Relaxed);
@@ -542,4 +563,15 @@ fn child_with_control_enforces_parent_limit_after_expiry_and_bounds_concurrent_c
     assert_eq!(grant.used(), 0);
     drop(grant);
     assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn c29_sorted_final_comparison_observes_cancellation() {
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let preparation = Preparation::new(Control::with_cancel(flag.clone()), 4096).unwrap();
+    let result = sort_by(&mut [1, 2], &preparation, |a, b| {
+        flag.store(true, Ordering::Relaxed);
+        Ok(a.cmp(b))
+    });
+    assert!(matches!(result, Err(Error::Cancelled)));
 }

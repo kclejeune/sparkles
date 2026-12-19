@@ -30,6 +30,8 @@ use super::plan::{Node, ScanSpec};
 use super::table::VarId;
 use crate::geo::{GeomRef, Relation};
 use crate::id::Id;
+#[cfg(feature = "geo")]
+use crate::store::AuxiliaryIndex;
 use std::sync::Arc;
 
 /// The exact test of a spatial join of the left geometry `?a` with the right one `?b`.
@@ -49,7 +51,7 @@ impl JoinTest {
     /// configuration check. Topological tests do not use the distance model.
     pub(crate) fn check_config(&self, ctx: &Ctx) -> crate::error::Result<()> {
         if matches!(self, Self::Within { .. }) {
-            ctx.snap.check_index_config("geo")?;
+            ctx.snap.check_index_config(AuxiliaryIndex::Geo)?;
         }
         Ok(())
     }
@@ -1070,7 +1072,7 @@ mod on {
                 return Ok(n);
             }
         };
-        ctx.snap.check_index_config("geo")?;
+        ctx.snap.check_index_config(AuxiliaryIndex::Geo)?;
         let w = dist.w;
         let knn = if *asc {
             knn_node(child, key, call, dist, k, ctx)?
@@ -2143,7 +2145,7 @@ mod on {
 
         // The per-row search replaces the distance expression, including
         // its configured model, even when the right side has no index.
-        ctx.snap.check_index_config("geo")?;
+        ctx.snap.check_index_config(AuxiliaryIndex::Geo)?;
 
         // 12. Compute output variables, certainty, cardinality, cost, cache key and description.
         let mut vars = left.vars.clone();

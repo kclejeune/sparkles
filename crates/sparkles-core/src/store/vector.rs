@@ -25,7 +25,7 @@
 //!   building it. Files that are missing, damaged or made for another configuration or
 //!   generation are removed and built again.
 
-use super::{DegradedIndex, Snapshot, Store};
+use super::{AuxiliaryIndex, DegradedIndex, Snapshot, Store};
 use crate::error::{Error, Result};
 use crate::vector::config::{
     CONFIG_FILE, HnswStatus, MAX_INDEXES, VectorBuild, VectorConfigFile, VectorFiles,
@@ -60,7 +60,7 @@ impl VectorRegistry {
             let info = entry.info.lock();
             if matches!(info.state, "failed" | "over-budget") {
                 failures.push(DegradedIndex {
-                    index: "vector",
+                    index: AuxiliaryIndex::Vector,
                     name: Some(entry.name.clone()),
                     reason: info.message.clone().unwrap_or_else(|| info.state.into()),
                 });
@@ -156,7 +156,7 @@ impl Store {
     /// index has the predicate.
     pub fn create_vector_index(&self, name: &str, cfg: VectorIndexConfig) -> Result<bool> {
         // Never overwrite an unreadable multi-index file with a partial registry.
-        self.snapshot().check_index_config("vector")?;
+        self.snapshot().check_index_config(AuxiliaryIndex::Vector)?;
         validate_name(name)?;
         cfg.validate()?;
         let _w = self.guarded_writer();
@@ -229,7 +229,7 @@ impl Store {
 
     /// Drop vector index `name`: its configuration and files go (`404` if unknown).
     pub fn drop_vector_index(&self, name: &str) -> Result<()> {
-        self.snapshot().check_index_config("vector")?;
+        self.snapshot().check_index_config(AuxiliaryIndex::Vector)?;
         let _w = self.guarded_writer();
         let mut map = self.vector.indexes.write();
         let Some(old) = map.remove(name) else {
@@ -260,7 +260,7 @@ impl Store {
     /// Rebuild vector index `name` of the current generation from RDF, in the
     /// background. The current build serves searches until the new one replaces it.
     pub fn rebuild_vector_index(&self, name: &str) -> Result<()> {
-        self.snapshot().check_index_config("vector")?;
+        self.snapshot().check_index_config(AuxiliaryIndex::Vector)?;
         let entry = self
             .vector
             .indexes
@@ -316,11 +316,11 @@ impl Store {
     /// Fail only operations requiring this configured index. Literal vector
     /// searches can still scan the underlying RDF exactly.
     pub fn check_vector_index(&self, name: &str) -> Result<()> {
-        self.snapshot().check_index_config("vector")?;
+        self.snapshot().check_index_config(AuxiliaryIndex::Vector)?;
         if let Some(entry) = self.vector.indexes.read().get(name)
             && matches!(entry.info.lock().state, "failed" | "over-budget")
         {
-            return Err(DegradedIndex::error("vector"));
+            return Err(DegradedIndex::error(AuxiliaryIndex::Vector));
         }
         Ok(())
     }
@@ -643,13 +643,13 @@ impl Store {
             {
                 Ok(f) => f,
                 Err(e) => {
-                    self.index_open_failed("vector", e);
+                    self.index_open_failed(AuxiliaryIndex::Vector, e);
                     return;
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
-                self.index_open_failed("vector", e.into());
+                self.index_open_failed(AuxiliaryIndex::Vector, e.into());
                 return;
             }
         };

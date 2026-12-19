@@ -4,6 +4,12 @@
 
 ### Wave D
 
+- **Rust store API.** Set `StoreOptions::replay_progress` to `None` in existing
+  struct literals or use `..Default::default()`. To track replay, pass the handle
+  in these options to `Store::open_with_index_settings` or `Store::open_existing`.
+  `DegradedIndex::index` and `Snapshot::check_index_config` now use
+  `sparkles::store::AuxiliaryIndex`. Its `Text`, `Geo` and `Vector` variants
+  return the existing HTTP and JSON names through `as_str()`.
 - **Bounded read-view preparation (C29 Phase 3, item 395).** Landed in `fc6b2030c`
   (`eb334ba9b`, `15481639f`, `f67c5f1d6`, `c4ce361fd`, `960f04524`). Bounded
   protection-pattern parsing, planning and execution, retained nested-provider

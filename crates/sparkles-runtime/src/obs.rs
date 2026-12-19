@@ -3119,7 +3119,7 @@ pub fn index_health(
     doc: &mut J,
     ds: &crate::state::Dataset,
     p: &crate::auth::Principal,
-    only: Option<&str>,
+    only: Option<sparkles::store::AuxiliaryIndex>,
 ) {
     let admin = p.has(crate::auth::ServerPerm::ServerAdmin);
     let mut details = Vec::new();
@@ -3127,7 +3127,7 @@ pub fn index_health(
         if only.is_some_and(|index| index != failure.index) {
             continue;
         }
-        let mut entry = json!({ "index": failure.index });
+        let mut entry = json!({ "index": failure.index.as_str() });
         if admin {
             entry["reason"] = failure.reason.into();
             if let Some(name) = failure.name {

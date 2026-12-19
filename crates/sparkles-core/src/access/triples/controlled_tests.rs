@@ -1255,7 +1255,7 @@ fn write_reifiers_reserves_nothing_when_mask_touches_no_reifiers() {
         },
     );
     let prep = Preparation::new(Control::none(), 16 << 20).unwrap();
-    let prepared = prepare(&access, &snap, &prep).unwrap();
+    let prepared = access.masked_controlled(&snap, &prep).unwrap();
     assert!(
         prepared
             .snapshot()

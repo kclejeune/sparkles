@@ -41,7 +41,7 @@ use crate::sparql::plan::{GraphFilter, Kind, Node, PathEnd, ScanSpec};
 use crate::sparql::table::Materialized;
 use crate::sparql::table::{Table, VarId};
 use crate::sparql::value::{Value, order_cmp};
-use crate::store::{Chunk, Delta};
+use crate::store::{AuxiliaryIndex, Chunk, Delta};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
@@ -189,7 +189,7 @@ pub(crate) fn spatial_knn_materialized<'ctx>(
     template: &Node,
     vars: &[VarId],
 ) -> Result<(Materialized<'ctx>, Counters, Vec<PlanInfo>)> {
-    ctx.snap.check_index_config("geo")?;
+    ctx.snap.check_index_config(AuxiliaryIndex::Geo)?;
     let shape = ScanShape::of(&spec.scan)
         .ok_or_else(|| Error::invalid("nearest-neighbour search of an unexpected pattern"))?;
     let subj = match shape.subj {
@@ -1337,7 +1337,7 @@ impl KnnBuild {
         right: &Table,
         col: usize,
     ) -> Result<Self> {
-        ctx.snap.check_index_config("geo")?;
+        ctx.snap.check_index_config(AuxiliaryIndex::Geo)?;
         let n = right.len();
         let _order = ctx.charge(slots::<(Id, usize)>(n)?)?;
         let mut order = Vec::with_capacity(n);

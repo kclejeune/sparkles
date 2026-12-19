@@ -77,7 +77,8 @@ fn rewrite(n: &Node, ctx: &Ctx) -> Result<Option<Node>> {
     let PathEnd::Const(pred) = p else {
         return Ok(None);
     };
-    ctx.snap.check_index_config("vector")?;
+    ctx.snap
+        .check_index_config(crate::store::AuxiliaryIndex::Vector)?;
     // an index of another dimension refuses the query: keep the generic plan
     if let Some((_, c)) = ctx
         .snap

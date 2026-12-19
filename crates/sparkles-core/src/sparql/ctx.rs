@@ -1647,7 +1647,7 @@ enum ResourceRefusal {
     /// one that gives its results before its head. It keeps its SERVICE error.
     ServiceRefused(String),
     UnconfiguredExtension,
-    DegradedIndex(&'static str),
+    DegradedIndex(crate::store::AuxiliaryIndex),
     Corrupt(String),
     /// A side effect of an expression that failed, such as a removal from the SERVICE
     /// cache whose files could not be synced, which only its call site records.
@@ -1673,7 +1673,8 @@ impl ResourceRefusal {
             Error::Corrupt(message) => Some(Self::Corrupt(message.clone())),
             error if super::extensions::is_unconfigured(error) => Some(Self::UnconfiguredExtension),
             Error::Component(component) if component.code == "index-degraded" => {
-                Some(Self::DegradedIndex(component.component))
+                crate::store::AuxiliaryIndex::from_component(component.component)
+                    .map(Self::DegradedIndex)
             }
             Error::Component(component) => component
                 .source

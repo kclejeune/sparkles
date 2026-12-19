@@ -184,10 +184,12 @@ pub fn call(iri: &str, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> Option<EvalRe
 /// must abort the query even where SPARQL would turn a type error into an
 /// unbound result or discard the row.
 pub(super) fn distance_model(ctx: &Ctx) -> EvalResult<DistanceModel> {
-    ctx.snap.check_index_config("geo").map_err(|error| {
-        ctx.fail_memory(&error);
-        TypeError
-    })?;
+    ctx.snap
+        .check_index_config(crate::store::AuxiliaryIndex::Geo)
+        .map_err(|error| {
+            ctx.fail_memory(&error);
+            TypeError
+        })?;
     Ok(ctx
         .snap
         .geo
