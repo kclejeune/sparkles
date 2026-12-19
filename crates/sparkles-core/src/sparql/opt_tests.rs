@@ -1536,6 +1536,28 @@ fn lexical_case(body: &str, q: &str) -> QueryResult {
     fast
 }
 
+#[test]
+fn ordered_top_k_whole_piece_cuts_ties_in_generic_scan_order() {
+    let store = Store::in_memory(StoreOptions::default());
+    load(
+        &store,
+        r#"@prefix ex: <http://ex.org/> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        ex:a ex:p "01"^^xsd:int .
+        ex:z ex:p "001"^^xsd:int ."#,
+        RdfFormat::Turtle,
+    );
+    let q = "SELECT ?s WHERE { ?s ex:p ?v } ORDER BY DESC(?v) LIMIT 1";
+    let fast = topk_check(&store, q);
+    assert!(has_op(fast.plan(), "IndexTopK"));
+    let expected = solutions(&fast);
+    assert_eq!(expected, ["<http://ex.org/a>"]);
+    super::plan::FORCE_ORDERED_TOPK.with(|f| f.set(true));
+    let got = streamed(&store, q);
+    super::plan::FORCE_ORDERED_TOPK.with(|f| f.set(false));
+    assert_eq!(got, expected);
+}
+
 /// Equal values with different ids (non-canonical integers) at the cut: the generic
 /// plan breaks their tie by its own row order, which the ordered read must keep.
 #[test]

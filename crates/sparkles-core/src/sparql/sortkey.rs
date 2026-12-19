@@ -118,6 +118,16 @@ impl SortKey {
         }
     }
 
+    /// An internal tie key compared only with other scan IDs. Raw ID order
+    /// matches the original permutation, including noncanonical equal values.
+    pub(super) fn scan_id(id: Id) -> Self {
+        Self {
+            class: IRI,
+            prim: Prim::BaseIri(id.0),
+            value: None,
+        }
+    }
+
     pub(super) fn with_base_iri(mut self, id: u64) -> Self {
         if self.class == IRI {
             self.prim = Prim::BaseIri(id);
