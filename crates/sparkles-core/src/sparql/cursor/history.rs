@@ -106,6 +106,7 @@ impl History {
                 let n = cap.max(1).min(self.page.len() - self.at);
                 let rows = self.rows.as_ref().expect("opened");
                 let mut b = Buffer::new(ctx, &self.node.vars, n)?;
+                let _row = ctx.charge((self.node.vars.len() * size_of::<Id>()) as u64)?;
                 let mut row = vec![Id::UNDEF; self.node.vars.len()];
                 for c in &self.page[self.at..self.at + n] {
                     ctx.check()?;
