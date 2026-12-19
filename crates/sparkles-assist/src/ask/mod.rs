@@ -644,11 +644,21 @@ impl Asking<'_, '_> {
                 if self.fenced { Some(&fence) } else { None };
             let on_abandoned = self.abandoned_usage_cb(&pair);
             // A fallback provider gets its own prompt layout, even after a failure.
-            match self.models.call_prompt_with_turns(
+            let cache_key = self
+                .models
+                .provider(&pair.provider)
+                .filter(|p| {
+                    p.kind == crate::models::Kind::Openai
+                        && !pair.model.starts_with("gemini-")
+                        && matches!(role, Role::Draft | Role::Repair)
+                })
+                .map(|_| prompts::draft_cache_key(&self.o.dataset, prompt));
+            match self.models.call_prompt_with_routing(
                 Some(role),
                 &pair,
                 prompt,
                 turns.filter(|_| self.gemini_turns(&pair)),
+                cache_key,
                 out,
                 self.deadline,
                 admission,

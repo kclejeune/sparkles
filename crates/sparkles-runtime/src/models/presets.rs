@@ -120,6 +120,7 @@ mod tests {
             );
             let req = ChatRequest {
                 model: p.model.into(),
+                prompt_cache_key: None,
                 system: vec![Part::cached("sys")],
                 messages: vec![Message::user("q")],
                 schema: None,

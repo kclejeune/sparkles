@@ -94,6 +94,7 @@ fn provider(kind: Kind) -> ProviderConfig {
 fn req(level: Level) -> ChatRequest {
     ChatRequest {
         model: "m".into(),
+        prompt_cache_key: None,
         system: vec![Part::cached("sys")],
         messages: vec![Message::user("q")],
         schema: Some(("Draft".into(), json!({"type": "object"}))),
@@ -104,6 +105,32 @@ fn req(level: Level) -> ChatRequest {
         num_ctx: None,
         timeout: Duration::from_secs(1),
     }
+}
+
+#[test]
+fn prompt_cache_routing_requires_openai_as_the_upstream() {
+    let mut r = req(Level::JsonSchema);
+    r.model = "gpt-6.2-sol".into();
+    r.prompt_cache_key = Some("sparkles-ask-test".into());
+    let mut p = provider(Kind::Openai);
+    p.endpoint = "https://api.openai.com/v1/".into();
+    assert_eq!(build(&p, &r).1["prompt_cache_key"], "sparkles-ask-test");
+    p.prompt_caching = Some(serde_json::from_value(json!({"enabled": false})).unwrap());
+    assert!(build(&p, &r).1.get("prompt_cache_key").is_none());
+    p.prompt_caching = None;
+    for endpoint in [
+        "https://api.openai.com.example.org/v1",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "http://127.0.0.1:11434/v1",
+    ] {
+        p.endpoint = endpoint.into();
+        assert!(build(&p, &r).1.get("prompt_cache_key").is_none());
+    }
+    p.headers
+        .insert("X-Sparkles-Upstream".into(), "api.openai.com".into());
+    assert_eq!(build(&p, &r).1["prompt_cache_key"], "sparkles-ask-test");
+    r.model = "gemini-helium".into();
+    assert!(build(&p, &r).1.get("prompt_cache_key").is_none());
 }
 
 #[test]

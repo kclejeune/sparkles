@@ -15929,8 +15929,15 @@ back. Ingestion marks the vocabulary that every chunk of a document shares. A pr
 shorter than the model's minimum, which is 512 tokens on Claude Opus 5.5, Sonnet 5.5
 and Haiku 5.5 and up to 4,096 on older models, is not cached and costs nothing extra.
 `promptCaching.ttl` is `5m` by default, and `1h` keeps a prefix for an hour at twice
-the write price. The other kinds send their prompts as before, and the OpenAI protocol
-caches long prompts on its own.
+the write price.
+
+Ask sends OpenAI a `prompt_cache_key` to route drafts and repairs that share a
+prefix. The key contains a truncated SHA-256 digest of the dataset name, system
+instructions and common dataset context. Questions, clarification answers and
+repair notes leave it unchanged. The key is enabled by default on
+`https://api.openai.com` and omitted when `promptCaching.enabled` is `false`.
+The evaluation proxy identifies OpenAI explicitly on loopback. Other compatible
+servers receive no key.
 
 OpenAI writes a cached prefix only where the latest user message ends, so a repair that
 changes the text after the question cannot read the prefix that the first draft wrote

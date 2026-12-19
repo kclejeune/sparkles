@@ -345,6 +345,24 @@ fn escape_data(body: &str) -> String {
     body.replace("</data>", "<\\/data>")
 }
 
+/// Only the first part of `draft_user` is shared across questions. The next
+/// cache breakpoint includes question text and is specific to one repair chain.
+pub(super) fn draft_cache_key(dataset: &str, prompt: &crate::models::Prompt) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+
+    let mut digest = Sha256::new();
+    for part in [dataset, &prompt.system[0].text, &prompt.user[0].text] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    let mut key = String::from("sparkles-ask-");
+    for byte in &digest.finalize()[..12] {
+        write!(key, "{byte:02x}").unwrap();
+    }
+    key
+}
+
 /// The user message of a draft or a repair, in three parts (C18 §3.6). The first holds
 /// the context that every question of the dataset shares, and is marked for the
 /// provider's cache when there is any. The second holds the rest of the context, the
@@ -647,6 +665,16 @@ SELECT * WHERE {
             sparkles::sparql::parse_query(&repaired, None, &[]).is_ok(),
             "{repaired}"
         );
+    }
+
+    #[test]
+    fn cache_keys_distinguish_datasets_with_identical_vocabulary() {
+        let prompt = crate::models::Prompt {
+            system: vec![Part::cached(SYSTEM)],
+            user: draft_user("Who?", "stable\n", "ctx", &[], None),
+            follow: None,
+        };
+        assert_ne!(draft_cache_key("a", &prompt), draft_cache_key("b", &prompt));
     }
 
     #[test]

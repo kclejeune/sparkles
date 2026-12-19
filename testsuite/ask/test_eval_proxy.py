@@ -1036,6 +1036,7 @@ class Requests(Base):
             b"[]",
             raw(messages=[{"role": "user", "content": "q", "cache_control": {}}]),
             raw(service_tier="priority"),
+            raw(prompt_cache_key="sparkles-ask-test"),
             raw(messages=[{"role": "user", "content": [{"type": "image"}]}]),
             raw(system=[{"type": "text", "text": "s", "citations": []}]),
             raw(system=[{"type": "text", "text": "s", "cache_control": {"type": "x"}}]),
@@ -1267,6 +1268,13 @@ class OpenAI(Base):
         head = self.lines()[0]
         self.assertEqual(head, {"ledger": 3, "provider": "openai", "capNanodollars": 10**10})
 
+    def test_openai_forwards_the_prompt_cache_key(self):
+        upstream = Upstream(self.reply())
+        proxy = self.proxy(upstream)
+        key = "a" * 64
+        self.assertEqual(proxy.handle(chat(prompt_cache_key=key))[0], 200)
+        self.assertEqual(upstream.calls[0][1]["prompt_cache_key"], key)
+
     def test_refusals_cost_nothing(self):
         upstream = Upstream()
         proxy = self.proxy(upstream)
@@ -1277,6 +1285,10 @@ class OpenAI(Base):
             chat(tools=[]),
             chat(service_tier="priority"),
             chat(prompt_cache_options={"mode": "explicit"}),
+            chat(prompt_cache_key=None),
+            chat(prompt_cache_key=123),
+            chat(prompt_cache_key=""),
+            chat(prompt_cache_key="a" * 65),
             chat(messages=[{"role": "user", "content": [{"type": "image_url"}]}]),
             chat(messages=[{"role": "tool", "content": "x"}]),
             chat(response_format={"type": "text"}),
@@ -1397,6 +1409,7 @@ class OpenAI(Base):
                          ("openai", "http://127.0.0.1:5/v1", "medium"))
         # a repair repeats the first draft's message, so it reads the cached question
         self.assertEqual(p["promptCaching"], {"enabled": True})
+        self.assertEqual(p["headers"], {"X-Sparkles-Upstream": "api.openai.com"})
 
 
 class Gemini(Base):
@@ -1404,6 +1417,15 @@ class Gemini(Base):
         ledger = px.Ledger(self.root / "ledger.jsonl", 40 * 10**9, provider="gemini")
         self.addCleanup(ledger.close)
         return ledger
+
+    def test_prompt_cache_key_is_openai_only(self):
+        upstream = Upstream()
+        proxy = px.Proxy(self.ledger(), upstream, KEY, api=px.GEMINI)
+        proxy.server_port = 5
+        self.assertNotIn("headers", proxy.config()["models"]["providers"]["evaluation"])
+        body = chat(model=px.GEMINI_MODELS[0], prompt_cache_key="sparkles-ask-test")
+        self.assertEqual(proxy.handle(body)[0], 400)
+        self.assertEqual(upstream.calls, [])
 
     def test_cost_uses_cached_input_and_all_output_including_thinking(self):
         usage = {
