@@ -1,0 +1,165 @@
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix shop: <https://example.invalid/sparkles-fixture/ecommerce-stress/vocab/> .
+@prefix res: <https://example.invalid/sparkles-fixture/ecommerce-stress/resource/> .
+
+# Synthetic catalogue. Both endpoints of an offer's validity interval are inclusive.
+res:Product a rdfs:Class ; rdfs:label "Product" .
+res:Audio a rdfs:Class ; rdfs:label "Audio" ; rdfs:subClassOf res:Product .
+res:Speaker a rdfs:Class ; rdfs:label "Speaker" ; rdfs:subClassOf res:Audio .
+res:Headphones a rdfs:Class ; rdfs:label "Headphones" ; rdfs:subClassOf res:Audio .
+res:Travel a rdfs:Class ; rdfs:label "Travel" ; rdfs:subClassOf res:Product .
+res:Daypack a rdfs:Class ; rdfs:label "Daypack" ; rdfs:subClassOf res:Travel .
+res:Suitcase a rdfs:Class ; rdfs:label "Suitcase" ; rdfs:subClassOf res:Travel .
+
+res:Wireless a shop:Feature ; rdfs:label "Wireless" .
+res:Waterproof a shop:Feature ; rdfs:label "Waterproof" .
+res:Compact a shop:Feature ; rdfs:label "Compact" .
+res:Recycled a shop:Feature ; rdfs:label "Recycled" .
+res:Foldable a shop:Feature ; rdfs:label "Foldable" .
+res:Wheels a shop:Feature ; rdfs:label "Wheels" .
+res:Stereo a shop:Feature ; rdfs:label "Stereo" .
+
+res:Sable a shop:Producer ; rdfs:label "Sable" ; shop:country "US" .
+res:Coda a shop:Producer ; rdfs:label "Coda" ; shop:country "DE" .
+res:Sora a shop:Producer ; rdfs:label "Sora" ; shop:country "JP" .
+res:Alder a shop:Producer ; rdfs:label "Alder" ; shop:country "CA" .
+
+res:NorthMart a shop:Vendor ; rdfs:label "NorthMart" ; shop:country "US" .
+res:EasyCart a shop:Vendor ; rdfs:label "EasyCart" ; shop:country "US" .
+res:Berg a shop:Vendor ; rdfs:label "Berg" ; shop:country "DE" .
+res:Lake a shop:Vendor ; rdfs:label "Lake" ; shop:country "CA" .
+res:City a shop:Vendor ; rdfs:label "City" ; shop:country "DE" .
+
+res:PicoMini a res:Speaker ; rdfs:label "Pico Mini" ; shop:producer res:Sable ;
+    shop:weightGrams 350 ; shop:feature res:Wireless, res:Waterproof, res:Compact .
+res:PicoMax a res:Speaker ; rdfs:label "Pico Max" ; shop:producer res:Sable ;
+    shop:weightGrams 960 ; shop:feature res:Wireless, res:Waterproof, res:Stereo .
+res:EchoGo a res:Speaker ; rdfs:label "Echo Go" ; shop:producer res:Coda ;
+    shop:weightGrams 420 ; shop:feature res:Wireless, res:Compact, res:Stereo .
+res:LoopAir a res:Headphones ; rdfs:label "Loop Air" ; shop:producer res:Sora ;
+    shop:weightGrams 235 ; shop:feature res:Wireless, res:Foldable, res:Stereo .
+res:LoopPro a res:Headphones ; rdfs:label "Loop Pro" ; shop:producer res:Coda ;
+    shop:weightGrams 280 ; shop:feature res:Foldable, res:Stereo, res:Recycled .
+res:Arc a res:Headphones ; rdfs:label "Arc" ; shop:producer res:Sora ;
+    shop:weightGrams 180 ; shop:feature res:Wireless, res:Waterproof, res:Stereo .
+res:Birch a res:Daypack ; rdfs:label "Birch" ; shop:producer res:Alder ;
+    shop:weightGrams 560 ; shop:feature res:Recycled, res:Waterproof, res:Compact .
+res:Pine a res:Daypack ; rdfs:label "Pine" ; shop:producer res:Sable ;
+    shop:weightGrams 310 ; shop:feature res:Recycled, res:Foldable, res:Compact .
+res:Dune a res:Suitcase ; rdfs:label "Dune" ; shop:producer res:Alder ;
+    shop:weightGrams 3200 ; shop:feature res:Wheels, res:Waterproof, res:Recycled .
+res:Cove a res:Suitcase ; rdfs:label "Cove" ; shop:producer res:Coda ;
+    shop:weightGrams 2400 ; shop:feature res:Wheels, res:Compact, res:Waterproof .
+
+res:Offer01 a shop:Offer ; shop:product res:PicoMini ; shop:vendor res:NorthMart ;
+    shop:price 79.00 ; shop:currency "USD" ; shop:deliveryDays 2 ;
+    shop:validFrom "2025-05-01"^^xsd:date ; shop:validTo "2025-06-15"^^xsd:date .
+res:Offer02 a shop:Offer ; shop:product res:PicoMini ; shop:vendor res:EasyCart ;
+    shop:price 75.00 ; shop:currency "USD" ; shop:deliveryDays 4 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-07-01"^^xsd:date .
+res:Offer03 a shop:Offer ; shop:product res:PicoMini ; shop:vendor res:Lake ;
+    shop:price 85.00 ; shop:currency "USD" ; shop:deliveryDays 1 ;
+    shop:validFrom "2025-06-15"^^xsd:date ; shop:validTo "2025-07-31"^^xsd:date .
+res:Offer04 a shop:Offer ; shop:product res:PicoMini ; shop:vendor res:Berg ;
+    shop:price 69.00 ; shop:currency "EUR" ; shop:deliveryDays 2 ;
+    shop:validFrom "2025-05-01"^^xsd:date ; shop:validTo "2025-07-01"^^xsd:date .
+res:Offer05 a shop:Offer ; shop:product res:PicoMax ; shop:vendor res:NorthMart ;
+    shop:price 125.00 ; shop:currency "USD" ; shop:deliveryDays 2 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-07-01"^^xsd:date .
+res:Offer06 a shop:Offer ; shop:product res:PicoMax ; shop:vendor res:Lake ;
+    shop:price 99.00 ; shop:currency "USD" ; shop:deliveryDays 3 ;
+    shop:validFrom "2025-05-15"^^xsd:date ; shop:validTo "2025-06-14"^^xsd:date .
+res:Offer07 a shop:Offer ; shop:product res:PicoMax ; shop:vendor res:EasyCart ;
+    shop:price 119.00 ; shop:currency "USD" ; shop:deliveryDays 3 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-06-30"^^xsd:date .
+res:Offer08 a shop:Offer ; shop:product res:PicoMax ; shop:vendor res:City ;
+    shop:price 95.00 ; shop:currency "EUR" ; shop:deliveryDays 1 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-07-01"^^xsd:date .
+res:Offer09 a shop:Offer ; shop:product res:EchoGo ; shop:vendor res:EasyCart ;
+    shop:price 65.00 ; shop:currency "USD" ; shop:deliveryDays 1 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-08-01"^^xsd:date .
+res:Offer10 a shop:Offer ; shop:product res:EchoGo ; shop:vendor res:Lake ;
+    shop:price 69.00 ; shop:currency "USD" ; shop:deliveryDays 2 ;
+    shop:validFrom "2025-06-10"^^xsd:date ; shop:validTo "2025-07-15"^^xsd:date .
+res:Offer11 a shop:Offer ; shop:product res:LoopAir ; shop:vendor res:NorthMart ;
+    shop:price 99.00 ; shop:currency "USD" ; shop:deliveryDays 2 ;
+    shop:validFrom "2025-06-10"^^xsd:date ; shop:validTo "2025-08-10"^^xsd:date .
+res:Offer12 a shop:Offer ; shop:product res:LoopAir ; shop:vendor res:EasyCart ;
+    shop:price 89.00 ; shop:currency "USD" ; shop:deliveryDays 3 ;
+    shop:validFrom "2025-06-16"^^xsd:date ; shop:validTo "2025-08-01"^^xsd:date .
+res:Offer13 a shop:Offer ; shop:product res:LoopPro ; shop:vendor res:City ;
+    shop:price 120.00 ; shop:currency "EUR" ; shop:deliveryDays 2 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-07-01"^^xsd:date .
+res:Offer14 a shop:Offer ; shop:product res:LoopPro ; shop:vendor res:Berg ;
+    shop:price 110.00 ; shop:currency "EUR" ; shop:deliveryDays 3 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-07-01"^^xsd:date .
+res:Offer15 a shop:Offer ; shop:product res:Arc ; shop:vendor res:NorthMart ;
+    shop:price 95.00 ; shop:currency "USD" ; shop:deliveryDays 1 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-07-01"^^xsd:date .
+res:Offer16 a shop:Offer ; shop:product res:Arc ; shop:vendor res:Lake ;
+    shop:price 95.00 ; shop:currency "USD" ; shop:deliveryDays 2 ;
+    shop:validFrom "2025-06-15"^^xsd:date ; shop:validTo "2025-07-01"^^xsd:date .
+res:Offer17 a shop:Offer ; shop:product res:Birch ; shop:vendor res:NorthMart ;
+    shop:price 60.00 ; shop:currency "USD" ; shop:deliveryDays 5 ;
+    shop:validFrom "2025-05-01"^^xsd:date ; shop:validTo "2025-07-01"^^xsd:date .
+res:Offer18 a shop:Offer ; shop:product res:Birch ; shop:vendor res:Lake ;
+    shop:price 55.00 ; shop:currency "USD" ; shop:deliveryDays 2 ;
+    shop:validFrom "2025-05-01"^^xsd:date ; shop:validTo "2025-07-01"^^xsd:date .
+res:Offer19 a shop:Offer ; shop:product res:Pine ; shop:vendor res:EasyCart ;
+    shop:price 49.00 ; shop:currency "USD" ; shop:deliveryDays 3 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-06-20"^^xsd:date .
+res:Offer20 a shop:Offer ; shop:product res:Pine ; shop:vendor res:Lake ;
+    shop:price 45.00 ; shop:currency "USD" ; shop:deliveryDays 4 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-06-30"^^xsd:date .
+res:Offer21 a shop:Offer ; shop:product res:Dune ; shop:vendor res:NorthMart ;
+    shop:price 160.00 ; shop:currency "USD" ; shop:deliveryDays 4 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-08-01"^^xsd:date .
+res:Offer22 a shop:Offer ; shop:product res:Dune ; shop:vendor res:EasyCart ;
+    shop:price 155.00 ; shop:currency "USD" ; shop:deliveryDays 6 ;
+    shop:validFrom "2025-06-15"^^xsd:date ; shop:validTo "2025-09-01"^^xsd:date .
+res:Offer23 a shop:Offer ; shop:product res:Cove ; shop:vendor res:City ;
+    shop:price 140.00 ; shop:currency "EUR" ; shop:deliveryDays 1 ;
+    shop:validFrom "2025-05-01"^^xsd:date ; shop:validTo "2025-08-01"^^xsd:date .
+res:Offer24 a shop:Offer ; shop:product res:Cove ; shop:vendor res:Berg ;
+    shop:price 130.00 ; shop:currency "EUR" ; shop:deliveryDays 4 ;
+    shop:validFrom "2025-06-01"^^xsd:date ; shop:validTo "2025-07-31"^^xsd:date .
+
+res:Ana a shop:Reviewer ; rdfs:label "Ana" ; shop:country "US" .
+res:Ben a shop:Reviewer ; rdfs:label "Ben" ; shop:country "CA" .
+res:Kim a shop:Reviewer ; rdfs:label "Kim" ; shop:country "DE" .
+res:Lee a shop:Reviewer ; rdfs:label "Lee" ; shop:country "JP" .
+res:Sam a shop:Reviewer ; rdfs:label "Sam" ; shop:country "US" .
+res:Rui a shop:Reviewer ; rdfs:label "Rui" ; shop:country "CA" .
+
+# Dimensions 1 to 4 are overall score, quality, value and durability.
+res:Review01 a shop:Review ; shop:product res:PicoMini ; shop:reviewer res:Ana ;
+    shop:reviewDate "2025-04-22"^^xsd:date ; shop:rating1 5 ; shop:rating2 4 ; shop:rating3 5 ; shop:rating4 5 .
+res:Review02 a shop:Review ; shop:product res:PicoMini ; shop:reviewer res:Ben ;
+    shop:reviewDate "2025-05-16"^^xsd:date ; shop:rating1 4 ; shop:rating2 5 ; shop:rating3 4 ; shop:rating4 4 .
+res:Review03 a shop:Review ; shop:product res:PicoMini ; shop:reviewer res:Kim ;
+    shop:reviewDate "2025-06-01"^^xsd:date ; shop:rating1 5 ; shop:rating2 5 ; shop:rating3 5 .
+res:Review04 a shop:Review ; shop:product res:PicoMax ; shop:reviewer res:Sam ;
+    shop:reviewDate "2025-05-18"^^xsd:date ; shop:rating1 3 ; shop:rating2 4 ; shop:rating3 3 ; shop:rating4 3 .
+res:Review05 a shop:Review ; shop:product res:PicoMax ; shop:reviewer res:Rui ;
+    shop:reviewDate "2025-06-20"^^xsd:date ; shop:rating1 4 ; shop:rating2 3 ; shop:rating3 4 .
+res:Review06 a shop:Review ; shop:product res:EchoGo ; shop:reviewer res:Ana ;
+    shop:reviewDate "2025-05-29"^^xsd:date ; shop:rating1 4 ; shop:rating2 4 ; shop:rating3 5 ; shop:rating4 4 .
+res:Review07 a shop:Review ; shop:product res:LoopAir ; shop:reviewer res:Lee ;
+    shop:reviewDate "2025-06-12"^^xsd:date ; shop:rating1 5 ; shop:rating2 5 ; shop:rating3 4 ; shop:rating4 4 .
+res:Review08 a shop:Review ; shop:product res:LoopAir ; shop:reviewer res:Sam ;
+    shop:reviewDate "2025-06-21"^^xsd:date ; shop:rating1 5 ; shop:rating2 4 ; shop:rating3 5 ; shop:rating4 5 .
+res:Review09 a shop:Review ; shop:product res:LoopPro ; shop:reviewer res:Kim ;
+    shop:reviewDate "2025-05-19"^^xsd:date ; shop:rating1 4 ; shop:rating2 5 ; shop:rating3 3 ; shop:rating4 4 .
+res:Review10 a shop:Review ; shop:product res:Arc ; shop:reviewer res:Rui ;
+    shop:reviewDate "2025-06-18"^^xsd:date ; shop:rating1 3 ; shop:rating2 4 ; shop:rating3 4 .
+res:Review11 a shop:Review ; shop:product res:Birch ; shop:reviewer res:Ben ;
+    shop:reviewDate "2025-05-11"^^xsd:date ; shop:rating1 5 ; shop:rating2 5 ; shop:rating3 5 ; shop:rating4 5 .
+res:Review12 a shop:Review ; shop:product res:Birch ; shop:reviewer res:Kim ;
+    shop:reviewDate "2025-06-02"^^xsd:date ; shop:rating1 4 ; shop:rating2 4 ; shop:rating3 5 ; shop:rating4 4 .
+res:Review13 a shop:Review ; shop:product res:Pine ; shop:reviewer res:Lee ;
+    shop:reviewDate "2025-06-25"^^xsd:date ; shop:rating1 3 ; shop:rating2 3 ; shop:rating3 2 .
+res:Review14 a shop:Review ; shop:product res:Dune ; shop:reviewer res:Ana ;
+    shop:reviewDate "2025-05-13"^^xsd:date ; shop:rating1 4 ; shop:rating2 3 ; shop:rating3 3 ; shop:rating4 5 .
+res:Review15 a shop:Review ; shop:product res:Dune ; shop:reviewer res:Rui ;
+    shop:reviewDate "2025-06-14"^^xsd:date ; shop:rating1 5 ; shop:rating2 5 ; shop:rating3 3 ; shop:rating4 4 .
