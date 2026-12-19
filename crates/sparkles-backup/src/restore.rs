@@ -106,7 +106,34 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| BackupError::internal(format!("restore worker: {e}")))?
 }
 
+enum Selection<'a> {
+    Current(&'a str),
+    #[cfg(feature = "s3")]
+    Protected(&'a crate::ProtectedVersions),
+}
+
+#[derive(Default)]
+struct Reader<'a> {
+    security: crate::security::Security,
+    versions: Option<&'a std::collections::BTreeMap<String, String>>,
+}
+
 impl Repository {
+    /// Recover a dataset or run into a fresh staging directory using only
+    /// the protected S3 versions in a trusted inventory. No current object
+    /// is replaced. Publication follows the same rules as [Self::restore].
+    #[cfg(feature = "s3")]
+    pub async fn restore_protected(
+        &self,
+        versions: &crate::ProtectedVersions,
+        tmp: &Path,
+        o: &RestoreOptions,
+    ) -> Result<RestoreReport> {
+        Ok(self
+            .restore_as(Selection::Protected(versions), tmp, o, None)
+            .await?)
+    }
+
     /// Restore backup `name` into `tmp`, which must not exist (the caller picks a
     /// sibling of the final location and publishes it by rename):
     /// 1. a shared lock (none for read-only repositories); `manifest::validate`;
@@ -142,7 +169,9 @@ impl Repository {
         tmp: &Path,
         o: &RestoreOptions,
     ) -> Result<RestoreReport> {
-        Ok(self.restore_as(name, tmp, o, Some(false)).await?)
+        Ok(self
+            .restore_as(Selection::Current(name), tmp, o, Some(false))
+            .await?)
     }
 
     /// Restore a complete run into an absent or empty catalog directory.
@@ -169,7 +198,9 @@ impl Repository {
             Err(e) => return Err(e.into()),
         }
         let stage = parent.join(format!(".restore-{}", Uuid::new_v4()));
-        let report = self.restore_as(name, &stage, o, Some(true)).await?;
+        let report = self
+            .restore_as(Selection::Current(name), &stage, o, Some(true))
+            .await?;
         if let Err(e) = o
             .ctl
             .check()
@@ -184,9 +215,9 @@ impl Repository {
 
     /// [`restore`](Self::restore), with the failure kept apart for verification and
     /// the lock taken for `op`.
-    pub(crate) async fn restore_as(
+    async fn restore_as(
         &self,
-        name: &str,
+        selection: Selection<'_>,
         tmp: &Path,
         o: &RestoreOptions,
         run: Option<bool>,
@@ -195,7 +226,7 @@ impl Repository {
         o.ctl.check()?;
         // created first, so that everything written afterwards is inside it; an
         // existing directory is refused and left alone
-        let op = if run.is_some() {
+        let op = if run.is_some() || !matches!(selection, Selection::Current(_)) {
             LockOperation::Restore
         } else {
             LockOperation::Verify
@@ -216,7 +247,7 @@ impl Repository {
         })?;
         let r = match lock::acquire(self, LockKind::Shared, op, &o.ctl).await {
             Ok(lock) => {
-                let r = self.restore_locked(name, tmp, o, t0, &lock, run).await;
+                let r = self.restore_locked(selection, tmp, o, t0, &lock, run).await;
                 let _ = lock.release().await;
                 r
             }
@@ -231,7 +262,7 @@ impl Repository {
 
     async fn restore_locked(
         &self,
-        name: &str,
+        selection: Selection<'_>,
         tmp: &Path,
         o: &RestoreOptions,
         t0: Instant,
@@ -239,7 +270,17 @@ impl Repository {
         run: Option<bool>,
     ) -> std::result::Result<RestoreReport, Failure> {
         let security = self.security().await?;
-        let (m, _, _) = manifest::fetch_with_security(self, name, None, &security).await?;
+        let (m, versions) = match selection {
+            Selection::Current(name) => (
+                manifest::fetch_with_security(self, name, None, &security)
+                    .await?
+                    .0,
+                None,
+            ),
+            #[cfg(feature = "s3")]
+            Selection::Protected(pins) => (pins.read(self, &security).await?, Some(&pins.blobs)),
+        };
+        let reader = Reader { security, versions };
         manifest::validate_for_repo(
             &m,
             &self.marker,
@@ -253,7 +294,7 @@ impl Repository {
             .into());
         }
         if !m.is_run() {
-            return self.restore_dataset(m, tmp, o, &security, lock, None).await;
+            return self.restore_dataset(m, tmp, o, &reader, lock, None).await;
         }
         if m.repository_id != self.id() || o.identity == Identity::New || o.in_place_head.is_some()
         {
@@ -271,8 +312,7 @@ impl Repository {
         )?;
         let mut m = m;
         let members = std::mem::take(&mut m.members);
-        self.download(&m, tmp, &o.ctl, &security, lock, space)
-            .await?;
+        self.download(&m, tmp, &o.ctl, &reader, lock, space).await?;
         m.members = members;
         crate::run::check_download(tmp, &m)?;
         sync_tree(tmp)?;
@@ -289,7 +329,7 @@ impl Repository {
             let path = databases.join(&ds.dataset.name);
             std::fs::create_dir(&path)?;
             let report = self
-                .restore_dataset(ds, &path, &member_options, &security, lock, Some(&paused))
+                .restore_dataset(ds, &path, &member_options, &reader, lock, Some(&paused))
                 .await?;
             checks.insert(report.backup.dataset.name, report.check.unwrap_or_default());
         }
@@ -314,7 +354,7 @@ impl Repository {
         mut m: Manifest,
         tmp: &Path,
         o: &RestoreOptions,
-        security: &crate::security::Security,
+        reader: &Reader<'_>,
         lock: &LockGuard,
         paused: Option<&Path>,
     ) -> std::result::Result<RestoreReport, Failure> {
@@ -330,8 +370,7 @@ impl Repository {
             &format!("restoring {name}"),
         )?;
         o.ctl.report(0.02, "downloading");
-        self.download(&m, tmp, &o.ctl, security, lock, space)
-            .await?;
+        self.download(&m, tmp, &o.ctl, reader, lock, space).await?;
         o.ctl.check()?;
 
         if let Some(paused) = paused {
@@ -487,7 +526,7 @@ impl Repository {
         m: &Manifest,
         dir: &Path,
         ctl: &Ctl,
-        security: &crate::security::Security,
+        reader: &Reader<'_>,
         lock: &LockGuard,
         space: sparkles_core::disk::Reservation,
     ) -> std::result::Result<(), Failure> {
@@ -533,7 +572,17 @@ impl Repository {
             .map_ok(|(i, id, size, off, path)| {
                 let (files, done, space) = (files.clone(), done.clone(), space.clone());
                 async move {
-                    let plain = self.fetch_blob(&id, size, &path, ctl, security).await?;
+                    let version = reader
+                        .versions
+                        .map(|pins| {
+                            pins.get(&id).ok_or_else(|| {
+                                BackupError::invalid_backup("versions", "missing blob version")
+                            })
+                        })
+                        .transpose()?;
+                    let plain = self
+                        .fetch_blob_version(&id, size, &path, ctl, &reader.security, version)
+                        .await?;
                     if !plain.is_empty() {
                         blocking(move || {
                             write_at(&files[i].1, &plain, off)?;
@@ -582,13 +631,30 @@ impl Repository {
             if m.is_run() {
                 return Ok(());
             }
+            let policy = sparkles_core::store::INDEX_SETTINGS_FILE;
+            if m.files.iter().any(|f| f.path == policy) {
+                sparkles_core::formats::settings_from_slice::<sparkles_core::store::IndexSettings>(
+                    policy,
+                    &std::fs::read(dir.join(policy))?,
+                )
+                .map_err(|e| match e {
+                    sparkles_core::Error::Unsupported(reason) => {
+                        BackupError::new(Code::IncompatibleFormat, reason)
+                    }
+                    e => BackupError::invalid_backup(policy, e),
+                })?;
+            }
             // each definition is one this build reads, of the version its entry names,
             // and comes back paused until its principal and inputs are checked
             for (i, f) in m.files.iter().enumerate() {
                 let Some(d) = &f.definition else { continue };
+                let bytes = std::fs::read(dir.join(&f.path))?;
+                if d.kind == sparkles_core::store::definitions::FAILED_VIEW {
+                    sparkles_core::store::definitions::pause_failed_view(&dir, &f.path, &bytes)?;
+                    continue;
+                }
                 let kind = sparkles_core::formats::definition_kind(&d.kind)
                     .expect("restored_files keeps known kinds");
-                let bytes = std::fs::read(dir.join(&f.path))?;
                 let found = sparkles_core::store::definitions::check(kind, &f.path, &bytes)
                     .map_err(|e| match e {
                         sparkles_core::Error::Unsupported(msg) => {
@@ -653,6 +719,19 @@ impl Repository {
         ctl: &Ctl,
         security: &crate::security::Security,
     ) -> std::result::Result<Vec<u8>, Failure> {
+        self.fetch_blob_version(id, size, path, ctl, security, None)
+            .await
+    }
+
+    async fn fetch_blob_version(
+        &self,
+        id: &str,
+        size: u64,
+        path: &str,
+        ctl: &Ctl,
+        security: &crate::security::Security,
+        version: Option<&String>,
+    ) -> std::result::Result<Vec<u8>, Failure> {
         // the largest stored form of `size` bytes this build writes (an LZ4 frame is
         // kept only when smaller than the plaintext); anything bigger is not read
         let cap = security.blob_limit(size)?;
@@ -660,11 +739,17 @@ impl Repository {
         loop {
             ctl.check()?;
             self.download.take(size, ctl).await?;
-            let got = match self
-                .store
-                .get_opts(&blob_key(id), GetOptions::default())
-                .await
-            {
+            let options = match version {
+                #[cfg(feature = "s3")]
+                Some(v) => {
+                    let mut opts = crate::storage::RetentionHead::options();
+                    opts.head = false;
+                    opts.version = Some(v.clone());
+                    opts
+                }
+                _ => GetOptions::default(),
+            };
+            let got = match self.store.get_opts(&blob_key(id), options).await {
                 Ok(g) => g,
                 Err(object_store::Error::NotFound { .. }) => {
                     return Err(Failure::Missing {
@@ -674,6 +759,10 @@ impl Repository {
                 }
                 Err(e) => return Err(BackupError::from(e).into()),
             };
+            #[cfg(feature = "s3")]
+            if version.is_some() {
+                self.protected_version(&got, version)?;
+            }
             let result = if got.meta.size > cap {
                 Err(BackupError::internal(format!(
                     "stored size {} is too large",
@@ -751,7 +840,9 @@ impl Repository {
             store_opts: o.store_opts.clone(),
             ctl: o.ctl.clone(),
         };
-        let r = self.restore_as(name, &tmp, &ro, None).await;
+        let r = self
+            .restore_as(Selection::Current(name), &tmp, &ro, None)
+            .await;
         if r.is_ok() {
             let dir = tmp.clone();
             let _ = tokio::task::spawn_blocking(move || remove_dir(&dir)).await;

@@ -5,6 +5,9 @@ use super::*;
 
 pub(super) struct ViewEntry {
     pub(super) def: ViewDef,
+    // Keep the failed revision in the same snapshot as the parsed entries.
+    // A later put/delete can replace the disk file before the uploader runs.
+    pub(super) failed: Option<Arc<[u8]>>,
     pub(super) cell: Option<Arc<Cell>>,
     pub(super) access: Option<Arc<GraphAccess>>,
     /// suspended by its budget until a rebuild
@@ -59,6 +62,8 @@ pub(super) struct Registry {
     pub(super) internal: BTreeMap<String, Arc<InternalCell>>,
     /// why the definitions could not be read; views cannot be changed until it is fixed
     pub(super) broken: Option<String>,
+    /// Unknown future formats may be copied but must not be overwritten.
+    newer: Option<String>,
 }
 
 /// The definitions a capture records ([`DefinitionSource`]).
@@ -98,6 +103,7 @@ impl ViewEntry {
         }
         ViewEntry {
             def,
+            failed: None,
             cell: None,
             access: None,
             // a restored or cloned view waits until it is resumed
@@ -120,23 +126,29 @@ impl Registry {
         let Some(r) = root else {
             return reg;
         };
-        match views::read_all(r) {
-            Ok(defs) => {
-                for (name, def, paused) in defs {
-                    let entry = ViewEntry::new(&name, def, paused.as_ref());
-                    reg.views.insert(name, entry);
-                }
-            }
-            Err(e) => {
-                tracing::error!(
-                    target: "sparkles::incr::runtime",
-                    "views of {}: {e}; they cannot be changed until it is fixed",
-                    r.display()
-                );
-                reg.broken = Some(e.to_string());
-            }
+        if let Err(e) = reg.load_views(r) {
+            tracing::error!(
+                target: "sparkles::incr::runtime",
+                "views of {}: {e}; they cannot be changed until it is fixed",
+                r.display()
+            );
+            reg.views.clear();
+            reg.broken = Some(e.to_string());
         }
         reg
+    }
+
+    fn load_views(&mut self, root: &std::path::Path) -> Result<()> {
+        definitions::read_views(root, |stored| {
+            let mut entry = ViewEntry::new(&stored.name, stored.def, stored.paused.as_ref());
+            if stored.file.kind == definitions::FAILED_VIEW {
+                entry.failed = Some(stored.file.bytes);
+            }
+            if stored.newer.is_some() {
+                self.newer = stored.newer;
+            }
+            self.views.insert(stored.name, entry);
+        })
     }
 
     /// The target inference and aggregate-error reading at the registry's current
@@ -157,7 +169,7 @@ impl Registry {
 
     /// Refuse a change while the definitions on disk cannot be read.
     pub(super) fn writable(&self) -> Result<()> {
-        match &self.broken {
+        match self.broken.as_ref().or(self.newer.as_ref()) {
             Some(e) => Err(Error::Unsupported(format!(
                 "the views cannot be changed until their definitions are fixed: {e}"
             ))),
@@ -169,6 +181,15 @@ impl Registry {
     pub(super) fn defs(&self) -> Defs {
         let mut files = Vec::with_capacity(self.views.len());
         for (name, e) in &self.views {
+            if let Some(bytes) = &e.failed {
+                files.push(DefinitionFile {
+                    kind: definitions::FAILED_VIEW,
+                    path: views_path(name),
+                    format: 1,
+                    bytes: bytes.clone(),
+                });
+                continue;
+            }
             match views::to_bytes(&e.def, None) {
                 Ok(bytes) => files.push(DefinitionFile {
                     kind: "view",

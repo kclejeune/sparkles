@@ -119,6 +119,7 @@ impl Resolver for TestDns {
     }
 }
 
+#[derive(Clone)]
 struct Stored {
     data: Vec<u8>,
     version: String,
@@ -129,6 +130,8 @@ struct Stored {
 #[derive(Default)]
 struct Backend {
     objects: BTreeMap<String, Stored>,
+    old: BTreeMap<String, Stored>,
+    ignore_version: bool,
     next_version: u64,
     expire_retention: bool,
     legal_hold: Option<String>,
@@ -320,7 +323,15 @@ impl Backend {
                         self.block_after_head = None;
                     }
                 }
-                let Some(object) = self.objects.get(&key) else {
+                let object = self.objects.get(&key);
+                let object = match version.as_deref() {
+                    Some(v) if !self.ignore_version => object
+                        .into_iter()
+                        .chain(self.old.get(&key))
+                        .find(|o| o.version == v),
+                    _ => object,
+                };
+                let Some(object) = object else {
                     return Response::status(404);
                 };
                 if method == "GET"
@@ -954,4 +965,143 @@ async fn versioned_gc_checks_the_lease_after_candidate_head() {
     let backend = state.lock().unwrap();
     assert_eq!(backend.immutable_deletes, 1);
     assert!(backend.objects.contains_key(&key));
+}
+
+#[tokio::test]
+async fn recover_shadowed_manifest_and_blob_without_removing_any_version() {
+    let (tmp, repo, state) = open(S3WritePolicy {
+        storage_class: None,
+        object_lock: Some(ObjectLock {
+            mode: ObjectLockMode::Compliance,
+            retention_days: 5,
+            legal_hold: true,
+        }),
+    })
+    .await;
+    let db = tmp.path().join("original");
+    make_db(&db);
+    let saved = repo
+        .create(closed_source(&db), &opts("good", "ds"))
+        .await
+        .unwrap();
+    let ctl = Ctl::default();
+    let versions = repo.protected_versions("good", &ctl).await.unwrap();
+    assert!(
+        repo.shadowed_objects(&versions, &ctl)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let manifest = layout::manifest_key("good");
+    let blob = layout::blob_key(versions.blobs.keys().next().unwrap());
+    {
+        let mut backend = state.lock().unwrap();
+        for key in [&manifest, &blob] {
+            let path = format!("{ROOT}/{key}");
+            let object = backend.objects.get_mut(&path).unwrap();
+            let old = object.clone();
+            // Even a second locked object must not count as the original.
+            object.version = "new-version".into();
+            object.data = b"untrusted".to_vec();
+            backend.old.insert(path, old);
+        }
+    }
+    assert_eq!(
+        repo.shadowed_objects(&versions, &ctl).await.unwrap(),
+        [manifest.clone(), blob.clone()]
+    );
+    let target = tmp.path().join("restore");
+    let options = RestoreOptions::default();
+    assert!(repo.restore("good", &target, &options).await.is_err());
+    let restored = repo
+        .restore_protected(&versions, &target, &options)
+        .await
+        .unwrap();
+    assert_eq!(restored.dataset_id, saved.dataset.id);
+    assert_eq!(restored.backup.commit, saved.commit);
+    let failed = tmp.path().join("failed");
+    let mut wrong = versions.clone();
+    wrong.format += 1;
+    assert_eq!(
+        repo.restore_protected(&wrong, &failed, &options)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::IncompatibleFormat
+    );
+    wrong = versions.clone();
+    wrong.blobs.clear();
+    assert!(
+        repo.restore_protected(&wrong, &failed, &options)
+            .await
+            .is_err()
+    );
+    assert!(!failed.exists());
+    state.lock().unwrap().ignore_version = true;
+    assert_eq!(
+        repo.restore_protected(&versions, &failed, &options)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::RepositoryUnavailable
+    );
+    assert!(!failed.exists());
+    {
+        let mut backend = state.lock().unwrap();
+        backend.ignore_version = false;
+        backend.objects.remove(&format!("{ROOT}/{manifest}"));
+        backend.old.get_mut(&format!("{ROOT}/{blob}")).unwrap().data[0] ^= 1;
+        assert_eq!(backend.immutable_deletes, 0);
+    }
+    assert_eq!(
+        repo.shadowed_objects(&versions, &ctl).await.unwrap(),
+        [manifest, blob]
+    );
+    assert!(
+        repo.restore_protected(&versions, &failed, &options)
+            .await
+            .is_err()
+    );
+    assert!(!failed.exists());
+}
+
+#[tokio::test]
+async fn protected_restore_rejects_changed_manifest_under_the_trusted_version_id() {
+    let (tmp, repo, state) = open(S3WritePolicy {
+        storage_class: None,
+        object_lock: Some(ObjectLock {
+            mode: ObjectLockMode::Compliance,
+            retention_days: 5,
+            legal_hold: false,
+        }),
+    })
+    .await;
+    let db = tmp.path().join("original");
+    make_db(&db);
+    repo.create(closed_source(&db), &opts("good", "ds"))
+        .await
+        .unwrap();
+    let versions = repo
+        .protected_versions("good", &Ctl::default())
+        .await
+        .unwrap();
+    let key = format!("{ROOT}/{}", layout::manifest_key("good"));
+    {
+        let mut backend = state.lock().unwrap();
+        let object = backend.objects.get_mut(&key).unwrap();
+        assert_eq!(object.version, versions.manifest);
+        // Keep the version, backup identity and full blob inventory intact.
+        let mut manifest: sparkles_backup::Manifest = serde_json::from_slice(&object.data).unwrap();
+        assert_eq!(manifest.id, versions.backup_id);
+        manifest.note = Some("changed after capture".into());
+        object.data = serde_json::to_vec(&manifest).unwrap();
+    }
+    let target = tmp.path().join("failed");
+    let err = repo
+        .restore_protected(&versions, &target, &RestoreOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidBackup);
+    assert!(err.message().contains("inventory"), "{err}");
+    assert!(!target.exists());
 }

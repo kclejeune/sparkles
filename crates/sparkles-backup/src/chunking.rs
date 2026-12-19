@@ -197,3 +197,6 @@ pub(crate) fn pieces(
     }
     Ok(pieces)
 }
+
+#[cfg(test)]
+mod gate;

@@ -67,7 +67,11 @@ impl S3WritePolicy {
 }
 
 #[cfg(feature = "s3")]
+mod recovery;
+#[cfg(feature = "s3")]
 mod s3;
+#[cfg(feature = "s3")]
+pub use recovery::ProtectedVersions;
 #[cfg(feature = "s3")]
 pub(crate) use s3::{Controls, RetentionHead, WriteHeaders};
 
@@ -147,7 +151,7 @@ impl crate::Repository {
                 ctl.check()?;
                 let key = crate::layout::blob_key(&id);
                 let inspect = || self.store.get_opts(&key, RetentionHead::options());
-                let (head, version) = retention(inspect().await?)?;
+                let (head, version) = retention(&inspect().await?)?;
                 if lock.legal_hold && !head.legal_hold()? {
                     return Err(s3::unavailable(format!(
                         "required legal hold is missing on blob {id}"
@@ -169,7 +173,7 @@ impl crate::Repository {
                     .await
                 {
                     // S3 refuses a shorter date if a concurrent writer already extended it.
-                    let (current, current_version) = retention(inspect().await?)?;
+                    let (current, current_version) = retention(&inspect().await?)?;
                     if version != current_version
                         || current.mode()?.is_none_or(|mode| {
                             mode != lock.mode && mode != ObjectLockMode::Compliance
@@ -204,7 +208,7 @@ impl crate::Repository {
             Err(error) if is_not_found(&error) => return Ok(DeleteOutcome::Missing),
             Err(error) => return Err(error.into()),
         };
-        let (head, version) = retention(get)?;
+        let (head, version) = retention(&get)?;
         if head.retained()? {
             return Ok(DeleteOutcome::Retained);
         }
@@ -228,7 +232,7 @@ impl crate::Repository {
                 // version delete cannot hide the protected version behind a marker.
                 requests.head += 1;
                 if let Ok(get) = inspect().await
-                    && let Ok((head, current)) = retention(get)
+                    && let Ok((head, current)) = retention(&get)
                     && current == version
                     && head.retained().unwrap_or(false)
                 {
@@ -241,7 +245,7 @@ impl crate::Repository {
 }
 
 #[cfg(feature = "s3")]
-fn retention(get: object_store::GetResult) -> crate::Result<(RetentionHead, String)> {
+fn retention(get: &object_store::GetResult) -> crate::Result<(RetentionHead, String)> {
     let meta = get
         .extensions
         .get::<RetentionHead>()
@@ -250,6 +254,7 @@ fn retention(get: object_store::GetResult) -> crate::Result<(RetentionHead, Stri
     let version = get
         .meta
         .version
+        .clone()
         .filter(|version| !version.is_empty() && version != "null")
         .ok_or_else(|| s3::unavailable("HEAD did not identify a versioned object"))?;
     Ok((meta, version))

@@ -3,9 +3,9 @@
 use crate::common::*;
 use object_store::path::Path as Key;
 use object_store::{ObjectStoreExt, PutPayload};
-use sparkles_backup::{
-    Code, OpenEnv, RepoConfig, Repository, RestoreOptions, VerifyLevel, VerifyOptions, VerifyStatus,
-};
+use sparkles_backup::{Code, RestoreOptions, VerifyLevel, VerifyOptions, VerifyStatus};
+#[cfg(any(feature = "fs", feature = "encryption"))]
+use sparkles_backup::{OpenEnv, RepoConfig, Repository};
 use sparkles_core::store::{Store, StoreOptions};
 
 fn configuration_store(root: &std::path::Path) -> Store {
@@ -594,6 +594,7 @@ async fn new_identity_restore_refuses_tampered_imported_wal_and_preserves_paused
     drop(Store::open(&restored, StoreOptions::default()).unwrap());
 }
 
+#[cfg(feature = "fs")]
 fn level(level: VerifyLevel) -> VerifyOptions {
     VerifyOptions {
         level,
@@ -615,6 +616,7 @@ fn dump(dir: &std::path::Path) -> (u64, Vec<String>) {
 }
 
 /// Verification levels on an `fs` repository: a missing blob, then a damaged one.
+#[cfg(feature = "fs")]
 #[tokio::test]
 async fn verify_levels() {
     let tmp = tempfile::tempdir().unwrap();
@@ -811,6 +813,7 @@ async fn backups_restore_to_their_commits() {
 }
 
 /// The same on an `fs` repository, with a WAL of several segments.
+#[cfg(feature = "fs")]
 #[tokio::test]
 async fn fs_backups_restore() {
     let tmp = tempfile::tempdir().unwrap();

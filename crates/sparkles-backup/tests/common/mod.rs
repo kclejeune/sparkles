@@ -5,13 +5,15 @@
 #![allow(dead_code)]
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path as Key;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
+use sparkles_backup::repo::RequestOp;
 use sparkles_backup::{CreateOptions, OpenEnv, RepoConfig, Repository, Source};
 use sparkles_core::sparql::QueryOptions;
 use sparkles_core::sparql::update::update;
@@ -142,6 +144,15 @@ pub async fn count(store: &dyn ObjectStore, prefix: &str) -> usize {
 
 /// What a [`Faulty`] store does with a put.
 pub type PutHook = dyn Fn(&Key, &PutOptions) -> Option<object_store::Error> + Send + Sync;
+type Backdate = dyn Fn(RequestOp, &Key) -> chrono::Duration + Send + Sync;
+
+#[derive(Clone, Copy)]
+pub enum ProbeFault {
+    Get,
+    Stream,
+    LostAck,
+    Foreign,
+}
 
 /// A store that forwards to `inner`, except that `hook` may fail a put first (the
 /// fault-injection wrapper of the backend tests), and conditional creates may be
@@ -149,6 +160,10 @@ pub type PutHook = dyn Fn(&Key, &PutOptions) -> Option<object_store::Error> + Se
 /// implemented (`no_create`: S3 with conditional puts disabled), and "already exists"
 /// may be answered as a precondition failure (`precondition`: 412).
 pub struct Faulty {
+    pub probe_fault: Option<ProbeFault>,
+    /// Change only the metadata returned by the selected request.
+    pub backdate: Arc<Backdate>,
+    pub overwrite_then_conflict: bool,
     pub inner: Arc<dyn ObjectStore>,
     pub hook: Option<Box<PutHook>>,
     pub ignore_create: bool,
@@ -163,6 +178,9 @@ impl Faulty {
     pub fn new(inner: Arc<dyn ObjectStore>) -> Faulty {
         Faulty {
             inner,
+            probe_fault: None,
+            backdate: Arc::new(|_, _| chrono::Duration::zero()),
+            overwrite_then_conflict: false,
             hook: None,
             ignore_create: false,
             no_create: false,
@@ -209,11 +227,32 @@ impl ObjectStore for Faulty {
         {
             b.wait().await;
         }
+        if opts.mode == PutMode::Create && location.as_ref().starts_with("probe/") {
+            match self.probe_fault {
+                Some(ProbeFault::LostAck) => {
+                    self.inner.put_opts(location, payload, opts).await?;
+                    return Err(generic("503 lost acknowledgement"));
+                }
+                Some(ProbeFault::Foreign) => {
+                    self.inner
+                        .put(location, PutPayload::from_static(b"another writer"))
+                        .await?;
+                }
+                _ => {}
+            }
+        }
         if opts.mode == PutMode::Create {
             if self.no_create {
                 return Err(object_store::Error::NotImplemented {
                     operation: "conditional put".into(),
                     implementer: "faulty".into(),
+                });
+            }
+            if self.overwrite_then_conflict && self.inner.head(location).await.is_ok() {
+                self.inner.put(location, payload).await?;
+                return Err(object_store::Error::Precondition {
+                    path: location.to_string(),
+                    source: "conflict after overwrite".into(),
                 });
             }
             if self.ignore_create {
@@ -241,7 +280,25 @@ impl ObjectStore for Faulty {
         location: &Key,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        self.inner.get_opts(location, options).await
+        let op = if options.head {
+            RequestOp::Head
+        } else {
+            RequestOp::Get
+        };
+        let mut result = self.inner.get_opts(location, options).await?;
+        if location.as_ref().starts_with("probe/") {
+            match self.probe_fault {
+                Some(ProbeFault::Get) => return Err(generic("503 failed probe GET")),
+                Some(ProbeFault::Stream) => {
+                    result.payload = object_store::GetResultPayload::Stream(Box::pin(
+                        futures::stream::once(async { Err(generic("broken probe stream")) }),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        result.meta.last_modified -= (self.backdate)(op, location);
+        Ok(result)
     }
 
     fn delete_stream(
@@ -252,11 +309,21 @@ impl ObjectStore for Faulty {
     }
 
     fn list(&self, prefix: Option<&Key>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
+        let backdate = self.backdate.clone();
+        Box::pin(self.inner.list(prefix).map(move |result| {
+            result.map(|mut meta| {
+                meta.last_modified -= backdate(RequestOp::List, &meta.location);
+                meta
+            })
+        }))
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Key>) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
+        let mut result = self.inner.list_with_delimiter(prefix).await?;
+        for meta in &mut result.objects {
+            meta.last_modified -= (self.backdate)(RequestOp::List, &meta.location);
+        }
+        Ok(result)
     }
 
     async fn copy_opts(

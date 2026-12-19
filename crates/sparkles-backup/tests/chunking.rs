@@ -192,3 +192,39 @@ async fn copy_uses_destination_boundaries_and_keeps_empty_vocabulary_readable() 
     let retry = fixed.copy_to(&dest, &CopyOptions::default()).await.unwrap();
     assert_eq!(retry.already_present.len(), 2);
 }
+
+#[tokio::test]
+async fn default_repositories_keep_fixed_pieces_and_refuse_reserved_zstd_on_restore() {
+    use sparkles_backup::{RestoreOptions, blob};
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("original");
+    make_db(&db);
+    let (repo, store) = memory_repo().await;
+    assert_eq!(repo.marker().piece_bytes, 32 << 20);
+    assert!(repo.marker().chunking.is_none());
+    repo.create(closed_source(&db), &opts("fixed", "ds"))
+        .await
+        .unwrap();
+    let m = repo.manifest("fixed").await.unwrap();
+    assert!(m.files.iter().all(|f| f.chunker.is_none()));
+    let key = layout::blob_key(&m.files.iter().find(|f| f.path == "CURRENT").unwrap().blobs[0].id);
+    let mut bytes = store
+        .get(&key)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+    assert!(matches!(bytes[5], 0 | 1));
+    bytes[5] = blob::Codec::Zstd as u8;
+    store.put(&key, bytes.into()).await.unwrap();
+    let target = tmp.path().join("restore");
+    let err = repo
+        .restore("fixed", &target, &RestoreOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::IncompatibleFormat);
+    assert!(err.message().contains("zstd"));
+    assert!(!target.exists());
+}

@@ -268,31 +268,10 @@ pub fn valid_name(name: &str) -> bool {
 /// restored or cloned and not resumed. A newer format refuses the whole set with
 /// [`Error::Unsupported`], so it is never overwritten.
 pub fn read_all(root: &Path) -> Result<Vec<(String, ViewDef, Option<Paused>)>> {
-    let base = root.join(DIR);
-    let entries = match std::fs::read_dir(&base) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
     let mut out = Vec::new();
-    for e in entries {
-        let e = e?;
-        let Ok(name) = e.file_name().into_string() else {
-            continue;
-        };
-        if !valid_name(&name) {
-            continue;
-        }
-        let path = e.path().join(FILE);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let (def, paused) = parse(&format!("views/{name}/{FILE}"), &bytes)?;
-        out.push((name, def, paused));
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    crate::store::definitions::read_views_strict(root, |v| {
+        out.push((v.name, v.def, v.paused));
+    })?;
     Ok(out)
 }
 
@@ -300,8 +279,14 @@ pub fn read_all(root: &Path) -> Result<Vec<(String, ViewDef, Option<Paused>)>> {
 /// format 2, its pause. The definition is not checked against what this release
 /// supports ([`ViewDef::check`]).
 pub fn parse(path: &str, bytes: &[u8]) -> Result<(ViewDef, Option<Paused>)> {
-    let mut v: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|e| Error::Corrupt(format!("{path}: {e}")))?;
+    let v = serde_json::from_slice(bytes).map_err(|e| Error::Corrupt(format!("{path}: {e}")))?;
+    parse_value(path, v)
+}
+
+pub(crate) fn parse_value(
+    path: &str,
+    mut v: serde_json::Value,
+) -> Result<(ViewDef, Option<Paused>)> {
     let format = crate::formats::check_settings(FILE, &v).map_err(|e| match e {
         Error::Unsupported(m) => Error::Unsupported(format!("{path}: {m}")),
         Error::Corrupt(m) => Error::Corrupt(format!("{path}: {m}")),

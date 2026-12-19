@@ -52,6 +52,61 @@ async fn one_name_one_winner() {
     assert_eq!(v.status, VerifyStatus::Warning);
 }
 
+#[tokio::test]
+async fn failed_probe_reads_preserve_create_only_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    make_db(&a);
+    make_db(&b);
+    for fault in [ProbeFault::Get, ProbeFault::Stream] {
+        let mut f = Faulty::new(mem());
+        f.probe_fault = Some(fault);
+        f.manifest_barrier = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        let repo = open_on(Arc::new(f), &memory_config("shared")).await;
+        let report = repo.test().await.unwrap();
+        assert!(!report.ok && report.steps[1].ok && !report.steps[2].ok);
+        let (oa, ob) = (opts("same", "a"), opts("same", "b"));
+        let (x, y) = tokio::join!(
+            repo.create(closed_source(&a), &oa),
+            repo.create(closed_source(&b), &ob),
+        );
+        let (winner, loser) = match (x, y) {
+            (Ok(w), Err(e)) | (Err(e), Ok(w)) => (w, e),
+            other => panic!("expected exactly one winner: {other:?}"),
+        };
+        assert_eq!(loser.code(), Code::BackupExists);
+        assert_eq!(
+            repo.manifest("same").await.unwrap().dataset.id,
+            winner.dataset.id
+        );
+        assert_eq!(repo.conditional_writes(), None);
+        assert!(report.conditional_writes && !repo.single_writer());
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_probe_create_cleans_up_only_its_own_bytes() {
+    use sparkles_backup::repo::probe_create_only;
+    for strict in [true, false] {
+        for (fault, remaining) in [(ProbeFault::LostAck, 0), (ProbeFault::Foreign, 1)] {
+            let inner = mem();
+            let mut f = Faulty::new(inner.clone());
+            f.probe_fault = Some(fault);
+            let repo = open_on(Arc::new(f), &memory_config("ambiguous")).await;
+            if strict {
+                assert!(probe_create_only(repo.store().as_ref()).await.is_err());
+            } else {
+                assert!(!repo.test().await.unwrap().ok);
+            }
+            assert_eq!(count(inner.as_ref(), "probe").await, remaining);
+            if remaining == 0 {
+                assert_eq!(repo.requests().put.error, 1);
+                assert_eq!(repo.requests().delete.ok, 1);
+            }
+        }
+    }
+}
+
 /// A cancelled backup leaves no manifest; the next attempt reuses what it uploaded.
 #[tokio::test]
 async fn cancel_then_reuse() {
@@ -264,7 +319,7 @@ async fn connection_test_detects_conditional_writes() {
     assert!(
         t.steps
             .iter()
-            .filter(|s| s.step != TestStepKind::CreateAgain)
+            .filter(|s| !matches!(s.step, TestStepKind::CreateAgain | TestStepKind::Read))
             .all(|s| s.ok)
     );
     assert!(repo.single_writer());
@@ -480,4 +535,83 @@ async fn large_pieces_are_checked_before_sending() {
     // The big piece, the early name check and the final lease check each use HEAD.
     // The small piece uses a conditional create.
     assert_eq!(after.head.ok - before.head.ok, 3);
+}
+
+#[tokio::test]
+async fn strict_probe_checks_content_and_never_falls_back_to_overwrite() {
+    use sparkles_backup::repo::probe_create_only;
+    let (repo, inner) = memory_repo().await;
+    let before = repo.requests();
+    probe_create_only(repo.store().as_ref()).await.unwrap();
+    let after = repo.requests();
+    assert_eq!(after.put.ok - before.put.ok, 2);
+    assert_eq!(after.get.ok - before.get.ok, 1);
+    assert_eq!(after.delete.ok - before.delete.ok, 1);
+    assert_eq!(after.errors(), before.errors());
+    for fault in ["ignore", "lie", "unsupported"] {
+        let mut store = Faulty::new(inner.clone());
+        store.ignore_create = fault == "ignore";
+        store.overwrite_then_conflict = fault == "lie";
+        store.no_create = fault == "unsupported";
+        store.hook = Some(Box::new(|_, options| {
+            assert_eq!(options.mode, object_store::PutMode::Create);
+            None
+        }));
+        assert!(probe_create_only(&store).await.is_err(), "{fault}");
+        assert_eq!(count(inner.as_ref(), "probe").await, 0);
+        let cfg =
+            sparkles_backup::RepoConfig::from_url("remote", "s3://replica-test/data").unwrap();
+        let repo = open_on(Arc::new(store), &cfg).await;
+        assert!(repo.check_replica_bootstrap().await.is_err(), "{fault}");
+        assert_eq!(count(inner.as_ref(), "probe").await, 0);
+        if fault == "lie" {
+            let report = repo.test().await.unwrap();
+            assert!(!report.ok && !report.conditional_writes);
+            assert!(report.steps[1].ok && !report.steps[2].ok);
+            assert!(repo.single_writer());
+        }
+    }
+}
+
+#[tokio::test]
+async fn backdating_is_specific_to_request_and_key() {
+    use sparkles_backup::{Ctl, LockKind, LockOperation, layout, lock, repo::RequestOp};
+    let inner = mem();
+    let repo = open_on(inner.clone(), &memory_config("first")).await;
+    let lock = lock::acquire(
+        &repo,
+        LockKind::Exclusive,
+        LockOperation::Gc,
+        &Ctl::default(),
+    )
+    .await
+    .unwrap();
+    let key = layout::lock_key(lock.id().unwrap());
+    let mut fault = Faulty::new(inner.clone());
+    let target = key.clone();
+    fault.backdate = Arc::new(move |op, key| {
+        if op == RequestOp::List && key == &target || op == RequestOp::Head && key != &target {
+            chrono::Duration::hours(1)
+        } else {
+            chrono::Duration::zero()
+        }
+    });
+    let other = open_on(Arc::new(fault), &memory_config("other")).await;
+    assert!(other.locks().await.unwrap()[0].stale);
+    assert!(!repo.locks().await.unwrap()[0].stale);
+    assert_eq!(
+        other.store().head(&key).await.unwrap(),
+        inner.head(&key).await.unwrap()
+    );
+    let error = other
+        .create(
+            synthetic(vec![("CURRENT", FileKind::Meta, b"gen-0001".to_vec())]),
+            &opts("expired", "ds"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::RepositoryLocked);
+    assert!(error.message().contains("lost or expired"), "{error}");
+    assert!(inner.head(&layout::manifest_key("expired")).await.is_err());
+    lock.release().await.unwrap();
 }

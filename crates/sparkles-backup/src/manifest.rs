@@ -297,6 +297,16 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
                 return bad(&field("chunker"), "invalid FastCDC vocabulary file".into());
             }
         }
+        if f.path == sparkles_core::store::INDEX_SETTINGS_FILE
+            && (f.kind != sparkles_core::store::FileKind::Meta
+                || f.size > piece_bytes
+                || f.definition.is_some())
+        {
+            return bad(
+                &field("path"),
+                "index settings must be a metadata file within the piece limit".into(),
+            );
+        }
         let history = crate::layout::configuration_history_path(&f.path);
         let imported = crate::layout::imported_configuration_history_path(&f.path);
         if history {
@@ -473,6 +483,23 @@ fn check_definition(
             ),
         );
     }
+    if d.kind == sparkles_core::store::definitions::FAILED_VIEW {
+        if d.format != 1 {
+            return Err(BackupError::new(
+                Code::IncompatibleFormat,
+                "unknown failed view entry format",
+            ));
+        }
+        if !d.required
+            || sparkles_core::formats::definition_kind("view")
+                .unwrap()
+                .name_of(&f.path)
+                .is_none()
+        {
+            return bad("path", "invalid failed view path or optional entry".into());
+        }
+        return Ok(());
+    }
     let Some(kind) = sparkles_core::formats::definition_kind(&d.kind) else {
         if d.required {
             return Err(BackupError::new(
@@ -524,9 +551,10 @@ pub fn restored_files(m: &Manifest) -> Vec<crate::FileEntry> {
     m.files
         .iter()
         .filter(|f| {
-            f.definition
-                .as_ref()
-                .is_none_or(|d| sparkles_core::formats::definition_kind(&d.kind).is_some())
+            f.definition.as_ref().is_none_or(|d| {
+                d.kind == sparkles_core::store::definitions::FAILED_VIEW
+                    || sparkles_core::formats::definition_kind(&d.kind).is_some()
+            })
         })
         .cloned()
         .collect()
@@ -588,6 +616,23 @@ pub(crate) async fn fetch_with_security(
         Err(object_store::Error::NotFound { .. }) => return Err(missing()),
         Err(e) => return Err(e.into()),
     };
+    let meta = got.meta.clone();
+    let (m, bytes) = read_manifest(got, name, security).await?;
+    if security.encrypted() {
+        repo.cache
+            .put_sealed(name, &version_of(&meta), meta.size, &bytes);
+    } else {
+        repo.cache.put(name, &version_of(&meta), meta.size, &m);
+    }
+    Ok((m, meta, true))
+}
+
+/// Shared bounds and authentication for current and version-pinned reads.
+pub(crate) async fn read_manifest(
+    got: object_store::GetResult,
+    name: &str,
+    security: &crate::security::Security,
+) -> Result<(Manifest, Vec<u8>)> {
     let limit = security.manifest_limit();
     if got.meta.size > limit {
         return Err(BackupError::invalid_backup(
@@ -595,7 +640,6 @@ pub(crate) async fn fetch_with_security(
             format!("larger than {MAX_MANIFEST_BYTES} bytes"),
         ));
     }
-    let meta = got.meta.clone();
     let mut stream = got.into_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.try_next().await? {
@@ -608,13 +652,7 @@ pub(crate) async fn fetch_with_security(
         bytes.extend_from_slice(&chunk);
     }
     let m = security.open_manifest(name, &bytes)?;
-    if security.encrypted() {
-        repo.cache
-            .put_sealed(name, &version_of(&meta), meta.size, &bytes);
-    } else {
-        repo.cache.put(name, &version_of(&meta), meta.size, &m);
-    }
-    Ok((m, meta, true))
+    Ok((m, bytes))
 }
 
 #[cfg(test)]

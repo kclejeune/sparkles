@@ -527,6 +527,7 @@ async fn waiting_can_be_cancelled() {
     assert_eq!(e.code(), Code::Cancelled);
 }
 
+#[cfg(feature = "fs")]
 #[tokio::test]
 async fn stale_locks_are_ignored_listed_and_broken() {
     // an `fs` repository, so the planted lock's mtime can be set in the past
@@ -582,6 +583,7 @@ async fn stale_locks_are_ignored_listed_and_broken() {
     assert_eq!(e.code(), Code::RepositoryLocked);
 }
 
+#[cfg(feature = "fs")]
 #[tokio::test]
 async fn a_create_holds_one_shared_lock_and_honours_exclusive_ones() {
     use crate::{CreateOptions, Source};

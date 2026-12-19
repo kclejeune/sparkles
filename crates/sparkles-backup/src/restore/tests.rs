@@ -346,7 +346,7 @@ async fn nested_history_download_stages_plain_parents_and_syncs() {
         &manifest,
         &target,
         &Ctl::default(),
-        &crate::security::Security::default(),
+        &Reader::default(),
         &LockGuard::none(),
         reserve_restore_space(
             &target,
@@ -406,7 +406,7 @@ async fn nested_history_download_refuses_parent_aliases_and_existing_leaves() {
                     &manifest,
                     &target,
                     &Ctl::default(),
-                    &crate::security::Security::default(),
+                    &Reader::default(),
                     &LockGuard::none(),
                     reserve_restore_space(
                         &target,
@@ -433,7 +433,7 @@ async fn nested_history_download_refuses_parent_aliases_and_existing_leaves() {
             &manifest,
             &target,
             &Ctl::default(),
-            &crate::security::Security::default(),
+            &Reader::default(),
             &LockGuard::none(),
             reserve_restore_space(
                 &target,
