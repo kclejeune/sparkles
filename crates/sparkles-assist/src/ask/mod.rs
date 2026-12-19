@@ -822,16 +822,12 @@ impl Asking<'_, '_> {
         sparkles::sparql::parse_query(q, None, &pv).ok()
     }
 
-    /// `q` with a declaration of each well-known prefix that it uses without declaring
-    /// and that the dataset does not define ([`prompts::complete_prefixes`]).
+    /// Make a draft self-contained before checking, running or returning it.
     fn declare_prefixes(&self, q: &str) -> String {
         let Ok(ds) = self.server.dataset(self.principal, Some(&self.o.dataset)) else {
             return q.to_string();
         };
-        let pv: Vec<(String, String)> = crate::mcp::tools::dataset_prefixes(&ds)
-            .into_iter()
-            .collect();
-        prompts::complete_prefixes(q, &pv)
+        prompts::complete_prefixes(q, &crate::mcp::tools::dataset_prefixes(&ds))
     }
 
     /// The complexity score of a query, when it parses.
