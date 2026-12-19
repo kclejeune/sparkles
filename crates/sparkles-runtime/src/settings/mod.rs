@@ -26,6 +26,7 @@ pub mod paths;
 pub mod prefixes;
 pub mod secrets;
 pub mod server;
+pub mod temporal;
 
 pub use evidence::EVIDENCE;
 pub use prefixes::PREFIXES;
@@ -205,12 +206,13 @@ pub static FORMS: Kind = Kind {
 };
 
 /// Every dataset-wide kind, in the order the answers list them.
-pub static KINDS: [&Kind; 9] = [
+pub static KINDS: [&Kind; 10] = [
     &ASSISTANT,
     &MEMORY,
     &INGEST,
     &PREFIXES,
     &GRAPHRAG,
+    &temporal::TEMPORAL,
     &PATHS,
     &FORMS,
     &EVIDENCE,

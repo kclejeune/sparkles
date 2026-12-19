@@ -647,6 +647,7 @@ fn is_dataset_read_route(
         | "/{ds}/sparql/explain"
         | "/{ds}/ask"
         | "/{ds}/memory/brief"
+        | "/{ds}/temporal/select"
         | "/{ds}/claims/resolve"
         | "/{ds}/claims/identities"
         | "/{ds}/claims/dependents" => *method == Method::POST,

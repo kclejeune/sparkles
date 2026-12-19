@@ -116,6 +116,7 @@ mod ontology {
 }
 mod patch;
 pub mod queries;
+mod temporal;
 pub mod views;
 pub use views::start as start_views;
 pub mod schema;
@@ -472,6 +473,7 @@ pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
             )),
         )
         .route("/{ds}/queries/{name}", get(queries::run).post(queries::run))
+        .route("/{ds}/temporal/select", post(temporal::select))
         .route("/$/views/{ds}", get(views::list))
         .route(
             "/$/views/{ds}/{name}",

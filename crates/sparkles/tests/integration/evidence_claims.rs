@@ -880,3 +880,184 @@ fn proposal_graph_past_one_million_quads_resolves_via_reifier_index() {
         .collect();
     assert_eq!(got, expected);
 }
+
+/// C17 handover corpus, C25 A1/A4/A5. Review grants each occurrence its own
+/// support. Only an attributed comparison of two revisions establishes the
+/// corpus's independence judgment, even when all three URLs have been accepted.
+#[test]
+fn handover_sources_review_and_independent_support() {
+    use crate::common::evidence::{claim_input, metadata_revision, method, sha};
+    use oxrdf::{Literal, vocab::xsd};
+    use sparkles::evidence::{AssessmentInput, RecordRef, RecordVersion};
+
+    let corpus: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../testsuite/memory/acceptance/corpus.json"
+    ))
+    .unwrap();
+    let ds = configured();
+    ds.store()
+        .set_retention(sparkles::history::Retention {
+            keep_commits: Some(16),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let membership = Triple::new(
+        iri("http://example.org/ana"),
+        iri("http://www.w3.org/ns/org#memberOf"),
+        iri("http://example.org/platform"),
+    );
+    let import = |id: &str, upstream: Option<&NamedNode>| {
+        let source = corpus["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id)
+            .unwrap();
+        assert_eq!(source["o"], "ex:platform");
+        let mut revision = metadata_revision(
+            "rev",
+            source["iri"].as_str().unwrap(),
+            id,
+            source["text"].as_str().unwrap(),
+        );
+        if let Some(original) = upstream {
+            assert_eq!(source["copyOf"], "handover");
+            revision
+                .lineage
+                .upstream_revisions
+                .push(RecordRef::Existing(original.clone()));
+        }
+        let input = EvidenceInput {
+            revisions: vec![revision],
+            claims: vec![claim_input(
+                "claim",
+                id,
+                "rev",
+                membership.clone(),
+                Polarity::Positive,
+                "urn:publisher",
+            )],
+            ..Default::default()
+        };
+        let batch = propose_all(&ds, &input, &ProposeOptions::new(iri("urn:importer"))).unwrap();
+        (record_of(&batch, "claim"), record_of(&batch, "rev").0)
+    };
+    let (handover, original) = import("handover", None);
+    let (mirror, copy) = import("mirror", Some(&original));
+    let (roster, independent) = import("roster", None);
+    let claims = [&handover, &mirror, &roster];
+    let decisions = claims.map(|c| review(&ds, c, Disposition::Accepted, None));
+    let lineage = ds
+        .select(&format!(
+            r#"
+        PREFIX ev: <urn:x-sparkles:evidence:>
+        PREFIX prov: <http://www.w3.org/ns/prov#>
+        SELECT ?claim ?source ?revision ?decision ?upstream WHERE {{
+          GRAPH <{CLAIMS}> {{ ?claim a ev:Claim ; prov:wasDerivedFrom ?revision }}
+          GRAPH <{SOURCES}> {{
+            ?revision prov:specializationOf ?source .
+            OPTIONAL {{ ?revision ev:upstreamSource ?upstream }}
+          }}
+          GRAPH <{DECISIONS}> {{ ?decision ev:target ?claim ; ev:disposition ev:Accepted }}
+          GRAPH <{SUPPORTS}> {{ ?support ev:claim ?claim ; ev:decision ?decision }}
+        }}"#
+        ))
+        .unwrap();
+    assert_eq!(lineage.len(), 3);
+    for (i, revision) in [&original, &copy, &independent].into_iter().enumerate() {
+        let row = lineage
+            .iter()
+            .find(|r| r.get("revision") == Some(&revision.clone().into()))
+            .unwrap();
+        assert_eq!(row.get("claim"), Some(&claims[i].0.clone().into()));
+        assert_eq!(row.get("decision"), Some(&decisions[i].clone().into()));
+        assert_eq!(
+            row.get("upstream").cloned(),
+            (revision == &copy).then(|| original.clone().into())
+        );
+        let occurrence = evidence::claim_states(
+            &head(&ds),
+            "main",
+            std::slice::from_ref(&claims[i].0),
+            all(),
+            &Control::none(),
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+        assert_eq!(occurrence.state, ClaimState::Accepted);
+        assert_eq!(
+            row.get("source"),
+            occurrence.source.map(Into::into).as_ref()
+        );
+    }
+
+    let comparison = format!(
+        r#"
+        PREFIX ev: <urn:x-sparkles:evidence:>
+        PREFIX prov: <http://www.w3.org/ns/prov#>
+        SELECT ?claim ?source WHERE {{
+          GRAPH <{CLAIMS}> {{
+            ?assessment a ev:Assessment ; ev:target ?claim ;
+              ev:conclusion <urn:comparison:independent> ; ev:method <urn:method:source-audit> ;
+              prov:wasAttributedTo <urn:analyst> ; prov:used {original}, ?revision .
+            ?claim prov:wasDerivedFrom ?revision .
+          }}
+          GRAPH <{SOURCES}> {{ ?revision prov:specializationOf ?source }}
+          FILTER (?revision != {original})
+        }}"#
+    );
+    assert!(ds.select(&comparison).unwrap().is_empty());
+    let audit = AssessmentInput {
+        version: RecordVersion::V1,
+        key: key("assessment"),
+        occurrence_key: key("roster-audit"),
+        target: RecordRef::Existing(roster.0.clone()),
+        conclusion: iri("urn:comparison:independent").into(),
+        method: method("urn:method:source-audit"),
+        configuration_digest: sha("source-audit-v1"),
+        evaluated_at: Literal::new_typed_literal("2026-01-01T00:00:00Z", xsd::DATE_TIME),
+        attributed_evaluator: iri("urn:analyst"),
+        confidence: None,
+        scope: Default::default(),
+        inputs: vec![
+            RecordRef::Existing(original),
+            RecordRef::Existing(independent),
+        ],
+    };
+    propose_all(
+        &ds,
+        &EvidenceInput {
+            assessments: vec![audit],
+            ..Default::default()
+        },
+        &ProposeOptions::new(iri("urn:analyst")),
+    )
+    .unwrap();
+    let assessed = ds.select(&comparison).unwrap();
+    assert_eq!(assessed.len(), 1);
+    assert_eq!(
+        assessed.iter().next().unwrap().get("claim"),
+        Some(&roster.0.clone().into())
+    );
+
+    let before = ds.head_commit().seq;
+    withdraw(&ds, &handover);
+    review(&ds, &mirror, Disposition::Rejected, Some(&decisions[1]));
+    let supports = |at, access| {
+        evidence::with_policy_claims(&view(&ds, &at), "main", access, &Control::none(), |c| {
+            c.supports(std::slice::from_ref(&membership))
+        })
+        .unwrap()
+    };
+    let mut expected = claims.map(|c| c.0.clone());
+    expected.sort();
+    assert_eq!(supports(At::Commit(before), all()), vec![expected.to_vec()]);
+    assert_eq!(supports(At::Head, all()), vec![vec![roster.0.clone()]]);
+    assert_eq!(
+        supports(At::Head, masking("urn:x-sparkles:evidence:claim", SUPPORTS)),
+        vec![Vec::<NamedNode>::new()]
+    );
+}

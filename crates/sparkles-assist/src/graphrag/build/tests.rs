@@ -1268,8 +1268,17 @@ fn commit_charges_bound_the_whole_update() {
         (Vec::new(), Vec::new()),
     ];
     for (delete, quads) in cases {
-        let bound = commit_bytes(&reports, &delete, &quads);
-        let text = commit_text(&reports, &delete, &quads);
+        let pending = ["urn:pending", "urn:pending2"];
+        let marked = commit_text(&reports, &delete, &pending, &quads);
+        assert_eq!(
+            commit_bytes(&reports, &delete, &pending, &quads),
+            marked.len() as u64
+        );
+        assert_eq!(marked.capacity(), marked.len());
+        let bound = commit_bytes(&reports, &delete, &[], &quads);
+        let text = commit_text(&reports, &delete, &[], &quads);
+        assert!(marked.ends_with(&text));
+        assert!(marked.contains("VALUES ?r { <urn:pending> <urn:pending2> }"));
         assert_eq!(bound, text.len() as u64);
         // the buffer never grew past its first allocation
         assert_eq!(text.capacity(), text.len());

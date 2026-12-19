@@ -14,6 +14,7 @@
 //! versions, in the manner of commit identity. The last [`MAX_VERSIONS`] versions are
 //! kept.
 
+use crate::access::{Reservation, preparation::term_heap_bytes};
 use crate::error::{Error, Result};
 use oxrdf::{Literal, NamedNode, Term};
 use parking_lot::RwLock;
@@ -207,6 +208,56 @@ pub struct Parameter {
 }
 
 impl Parameter {
+    // Reserve lexical conversion, prefix expansion and parser copies before
+    // converting each value. Only the resulting RDF term outlives this scratch.
+    fn conversion_bytes(
+        &self,
+        value: &Value,
+        prefixes: &BTreeMap<String, String>,
+        prefix_bytes: u64,
+    ) -> u64 {
+        let text = value.as_str().map_or(32, str::len);
+        let extra = match self.kind {
+            ParamType::Iri => value
+                .as_str()
+                .and_then(|s| s.trim().split_once(':'))
+                .and_then(|(prefix, _)| prefixes.get(prefix))
+                .map_or(0, String::len) as u64,
+            ParamType::Term | ParamType::Literal if self.datatype.is_none() => prefix_bytes,
+            _ => self
+                .datatype
+                .as_ref()
+                .or(self.language.as_ref())
+                .map_or(0, String::len) as u64,
+        };
+        // Reserve lexical conversion, short-prefix validation, one real prefix
+        // expansion, and parser copies before converting each value. Only the
+        // resulting RDF term outlives this scratch.
+        //
+        // For `Term` and untyped `Literal`, `sparql_term` parses `VALUES ?v { text }`
+        // and `spargebra` materializes every row before arity is checked. Each
+        // `DataBlockValue` token occupies at least 2 bytes (e.g. `"0 "`, `"+0"`,
+        // `""`, `<>`), so reserve conservatively for up to `(text / 2) + 1` rows
+        // (including `Vec` growth headroom and per-term heap allocation).
+        let values_rows_bytes = if matches!(self.kind, ParamType::Term | ParamType::Literal)
+            && self.datatype.is_none()
+        {
+            let row_bytes = std::mem::size_of::<Vec<Option<spargebra::term::GroundTerm>>>()
+                .saturating_add(std::mem::size_of::<Option<spargebra::term::GroundTerm>>())
+                .saturating_add(64) as u64;
+            ((text as u64) / 2)
+                .saturating_add(1)
+                .saturating_mul(row_bytes.saturating_mul(2))
+        } else {
+            0
+        };
+        (text as u64)
+            .saturating_mul(12)
+            .saturating_add(values_rows_bytes)
+            .saturating_add(extra.saturating_mul(4))
+            .saturating_add(256)
+    }
+
     /// Whether a run must give a value.
     pub fn is_required(&self) -> bool {
         self.required.unwrap_or(self.default.is_none())
@@ -646,7 +697,24 @@ impl Definition {
         given: &BTreeMap<String, Value>,
         prefixes: &BTreeMap<String, String>,
     ) -> Result<Bindings> {
-        self.bind_multi(given, prefixes)
+        self.bind_multi(given, prefixes, None, 0)
+    }
+
+    /// Bind under the request's admission. Keep the reservation until the
+    /// bindings, including those moved into query options, have been dropped.
+    pub fn bind_prepared(
+        &self,
+        given: &BTreeMap<String, Value>,
+        store: &crate::store::Store,
+        held: &mut Reservation,
+    ) -> Result<Bindings> {
+        let mut scratch = held.preparation().reserve(0)?;
+        let prefixes = if self.parameters.is_empty() {
+            BTreeMap::new()
+        } else {
+            store.binding_prefixes(&mut scratch)?
+        };
+        self.bind_multi(given, &prefixes, Some(held), scratch.bytes())
     }
 
     /// Bind parameter values, supporting both single and list parameters.
@@ -654,8 +722,13 @@ impl Definition {
         &self,
         given: &BTreeMap<String, Value>,
         prefixes: &BTreeMap<String, String>,
+        mut held: Option<&mut Reservation>,
+        prefix_bytes: u64,
     ) -> Result<Bindings> {
         for k in given.keys() {
+            if let Some(h) = &held {
+                h.preparation().check()?;
+            }
             if !self.parameters.contains_key(k) {
                 let known: Vec<&str> = self.parameters.keys().map(String::as_str).collect();
                 let what = match self.kind {
@@ -677,6 +750,25 @@ impl Definition {
         // every list value of the run, against the ceiling of one list
         let mut total = 0usize;
         for (name, p) in &self.parameters {
+            if let Some(h) = &mut held {
+                // Vec growth can allocate four slots on the first push.
+                h.grow_by((name.len() + 4 * size_of::<(String, Term)>()) as u64)?;
+            }
+            let bind_term = |v: &Value, held: Option<&mut Reservation>| -> Result<Term> {
+                let _scratch = held
+                    .as_ref()
+                    .map(|h| {
+                        h.preparation()
+                            .reserve(p.conversion_bytes(v, prefixes, prefix_bytes))
+                    })
+                    .transpose()?;
+                let t = term(name, p, v, prefixes)
+                    .map_err(|e| invalid(format!("parameter '{name}': {e}")))?;
+                if let Some(h) = held {
+                    h.grow_by(term_heap_bytes(&t) as u64)?;
+                }
+                Ok(t)
+            };
             if p.list {
                 let values: &[Value] = match given.get(name) {
                     Some(Value::Array(arr)) => arr,
@@ -701,11 +793,12 @@ impl Definition {
                         "the list parameters have more than {MAX_LIST_ITEMS} values in all"
                     )));
                 }
+                if let Some(h) = &mut held {
+                    h.grow_by((values.len() * size_of::<Term>()) as u64)?;
+                }
                 let mut terms = Vec::with_capacity(values.len());
                 for v in values {
-                    let t = term(name, p, v, prefixes)
-                        .map_err(|e| invalid(format!("parameter '{name}': {e}")))?;
-                    terms.push(t);
+                    terms.push(bind_term(v, held.as_deref_mut())?);
                 }
                 lists.push((name.clone(), terms));
             } else {
@@ -725,12 +818,23 @@ impl Definition {
                         "parameter '{name}': multiple values require list: true in the definition"
                     )));
                 }
-                let t = term(name, p, v, prefixes)
-                    .map_err(|e| invalid(format!("parameter '{name}': {e}")))?;
+                let t = bind_term(v, held.as_deref_mut())?;
                 if let Some(allowed) = &p.allowed {
-                    let ok = allowed
-                        .iter()
-                        .any(|a| term(name, p, a, prefixes).is_ok_and(|x| x == t));
+                    let mut ok = false;
+                    for a in allowed {
+                        let mut temporary = held
+                            .as_ref()
+                            .map(|h| h.preparation().reserve(0))
+                            .transpose()?;
+                        match bind_term(a, temporary.as_mut()) {
+                            Ok(candidate) if candidate == t => {
+                                ok = true;
+                                break;
+                            }
+                            Ok(_) | Err(Error::Invalid(_)) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
                     if !ok {
                         return Err(invalid(format!(
                             "parameter '{name}': {t} is not one of the allowed values"
@@ -754,20 +858,14 @@ fn text_of(v: &Value) -> std::result::Result<String, String> {
     }
 }
 
-/// One term in SPARQL syntax: an IRI, a prefixed name or a literal. It is parsed as the
-/// only value of a `VALUES` block, and anything but exactly one term is refused.
-fn sparql_term(
+#[cfg(test)]
+static REAL_PREFIX_PARSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn parse_single_values_term(
     text: &str,
-    prefixes: &BTreeMap<String, String>,
+    t: &str,
+    parser: SparqlParser,
 ) -> std::result::Result<Term, String> {
-    let t = text.trim();
-    if t.is_empty() || t.contains(['{', '}', '\n', '\r']) && !t.starts_with('"') {
-        return Err(format!("'{text}' is not a term"));
-    }
-    let mut parser = SparqlParser::new();
-    for (p, ns) in prefixes {
-        parser = parser.with_prefix(p, ns).map_err(|e| e.to_string())?;
-    }
     let q = parser
         .parse_query(&format!("SELECT * {{ VALUES ?v {{ {t} }} }}"))
         .map_err(|_| format!("'{text}' is not an IRI or literal in SPARQL syntax"))?;
@@ -797,6 +895,41 @@ fn sparql_term(
         Some(Some(spargebra::term::GroundTerm::Literal(l))) => Ok(Term::Literal(l)),
         _ => Err(bad()),
     }
+}
+
+/// One term in SPARQL syntax: an IRI, a prefixed name or a literal. It is parsed as the
+/// only value of a `VALUES` block, and anything but exactly one term is refused.
+///
+/// When prefixes are present, we first validate single-term arity using tiny dummy
+/// namespaces so malformed multi-term payloads (e.g. `ex:a+1ex:a+1...`) cannot expand
+/// unbounded 4 KiB namespaces before `bindings.len() != 1` rejects them.
+fn sparql_term(
+    text: &str,
+    prefixes: &BTreeMap<String, String>,
+) -> std::result::Result<Term, String> {
+    let t = text.trim();
+    if t.is_empty()
+        || (t.contains(['{', '}', '\n', '\r']) && !t.starts_with('"') && !t.starts_with('\''))
+    {
+        return Err(format!("'{text}' is not a term"));
+    }
+    if !prefixes.is_empty() {
+        let mut probe = SparqlParser::new();
+        for (idx, p) in prefixes.keys().enumerate() {
+            probe = probe
+                .with_prefix(p, &format!("urn:p{idx}:"))
+                .map_err(|e| e.to_string())?;
+        }
+        // Reject multi-term or syntactically invalid input before real namespaces expand.
+        let _ = parse_single_values_term(text, t, probe)?;
+    }
+    #[cfg(test)]
+    REAL_PREFIX_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut parser = SparqlParser::new();
+    for (p, ns) in prefixes {
+        parser = parser.with_prefix(p, ns).map_err(|e| e.to_string())?;
+    }
+    parse_single_values_term(text, t, parser)
 }
 
 fn checked(l: Literal) -> std::result::Result<Term, String> {

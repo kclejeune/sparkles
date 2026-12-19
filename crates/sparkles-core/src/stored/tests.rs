@@ -1247,3 +1247,144 @@ fn a_lookup_stops_while_a_write_holds_the_catalog() {
     // with the write done, the lookup answers
     assert!(c.get_until("q", None, &mut || Ok(())).unwrap().is_some());
 }
+
+#[test]
+fn prepared_bindings_charge_expanded_values_and_poll_mid_list() {
+    use crate::access::Preparation;
+    use crate::task::{Cancellation, Control};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let definition = def(
+        "SELECT ?claim WHERE { ?claim ?p ?v }",
+        json!({"p":{"type":"iri","list":true}, "v":{"type":"string","default":"value"}}),
+    );
+    let params = given(json!({"p": vec!["ex:p"; 128]}));
+    let store = store();
+    store
+        .set_prefix("ex", &format!("urn:{}:", "x".repeat(1024)))
+        .unwrap();
+    let prep = Preparation::new(Control::none(), 1 << 20).unwrap();
+    let available = prep.available_bytes();
+    {
+        let _other = prep.reserve(available - 32 * 1024).unwrap();
+        let mut held = prep.reserve(0).unwrap();
+        assert!(matches!(
+            definition.bind_prepared(&params, &store, &mut held),
+            Err(Error::BudgetExceeded(_))
+        ));
+    }
+    {
+        let mut held = prep.reserve(0).unwrap();
+        let bound = definition
+            .bind_prepared(&params, &store, &mut held)
+            .unwrap();
+        assert_eq!(bound.lists[0].1.len(), 128);
+        assert_eq!(bound.initial.len(), 1);
+        assert!(held.bytes() >= 128 * 1024);
+    }
+    assert_eq!(prep.available_bytes(), available);
+
+    let polls = AtomicUsize::new(0);
+    let opts = QueryOptions {
+        cancellation: Some(Cancellation::from_check(move || {
+            polls.fetch_add(1, Ordering::Relaxed) >= 32
+        })),
+        ..Default::default()
+    };
+    let prep = Preparation::for_request(&opts).unwrap();
+    let mut held = prep.reserve(0).unwrap();
+    assert!(matches!(
+        definition.bind_prepared(&params, &store, &mut held),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
+fn prepared_term_binding_rejects_multi_term_prefix_expansion_before_parse() {
+    use crate::access::Preparation;
+    use crate::task::Control;
+    use std::sync::atomic::Ordering;
+
+    let definition = def(
+        "SELECT ?claim WHERE { ?claim <http://ex.org/p> ?v }",
+        json!({"v":{"type":"term"}}),
+    );
+    let store = store();
+    let long_ns = format!("urn:{}:", "x".repeat(4000));
+    store.set_prefix("ex", &long_ns).unwrap();
+
+    // Malformed multi-term VALUES payloads (whitespace, delimiters, and adjacent
+    // signed numerics like `ex:a+1ex:a+1`) must be rejected during the short-prefix
+    // arity check without ever invoking the real-prefix parse.
+    let spaced = vec!["ex:a"; 64].join(" ");
+    let tight_delims = vec!["ex:a<urn:b>"; 64].join("");
+    let adjacent_numeric = vec!["ex:a+1"; 64].join("");
+    let trailing_literal = format!("\"ok\"^^ex:a {}", vec!["ex:b"; 64].join(" "));
+    for payload in [spaced, tight_delims, adjacent_numeric, trailing_literal] {
+        let before = REAL_PREFIX_PARSES.load(Ordering::Relaxed);
+        let params = given(json!({ "v": payload }));
+        let prep = Preparation::new(Control::none(), 256 * 1024).unwrap();
+        let mut held = prep.reserve(0).unwrap();
+        let err = definition
+            .bind_prepared(&params, &store, &mut held)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            REAL_PREFIX_PARSES.load(Ordering::Relaxed),
+            before,
+            "multi-term payload must not reach real-prefix expansion"
+        );
+    }
+
+    // Dense multi-term input without prefixes (e.g. `"0 ".repeat(1600)`) would
+    // materialize >= 76 KiB of VALUES rows before arity checks run; admission
+    // must conservatively reserve for row storage and refuse under a 64 KiB grant
+    // before invoking the parser.
+    {
+        let before = REAL_PREFIX_PARSES.load(Ordering::Relaxed);
+        let fresh_store = self::store();
+        let dense = "0 ".repeat(1600);
+        let params = given(json!({ "v": dense }));
+        let prep = Preparation::new(Control::none(), 64 * 1024).unwrap();
+        let mut held = prep.reserve(0).unwrap();
+        let err = definition
+            .bind_prepared(&params, &fresh_store, &mut held)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::BudgetExceeded(_)),
+            "expected BudgetExceeded for dense multi-term input under 64 KiB grant, got {err:?}"
+        );
+        assert_eq!(
+            REAL_PREFIX_PARSES.load(Ordering::Relaxed),
+            before,
+            "budget-refused dense input must not reach real-prefix expansion"
+        );
+    }
+
+    // Valid escaped prefixed names (both standalone and as datatype suffixes) must
+    // still be accepted and expanded accurately.
+    for (input, expected) in [
+        (
+            r"ex:a\,b",
+            Term::NamedNode(NamedNode::new(format!("{long_ns}a,b")).unwrap()),
+        ),
+        (
+            r#""ok"^^ex:a\,b"#,
+            Term::Literal(Literal::new_typed_literal(
+                "ok",
+                NamedNode::new(format!("{long_ns}a,b")).unwrap(),
+            )),
+        ),
+    ] {
+        let params = given(json!({ "v": input }));
+        let prep = Preparation::new(Control::none(), 64 * 1024).unwrap();
+        let mut held = prep.reserve(0).unwrap();
+        let bound = definition
+            .bind_prepared(&params, &store, &mut held)
+            .unwrap();
+        assert_eq!(bound.initial, vec![("v".to_string(), expected)]);
+    }
+}

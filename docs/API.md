@@ -37,6 +37,7 @@ A machine-readable description of this API is served at `/$/openapi.json`. See
 
 * [Per-dataset SPARQL protocol (Fuseki compatible)](#per-dataset-sparql-protocol-fuseki-compatible)
 * [Stored queries](#stored-queries)
+* [Temporal select](#temporal-select)
 * [GraphQL](#graphql)
 * [`application/x-sparkles+json` (UI result format)](#applicationx-sparklesjson-ui-result-format)
 * [Explain](#explain)
@@ -4494,6 +4495,75 @@ keeps its owner. A run names another owner's private query with the
 `sparkles queries --loc DB list|get|versions|put|delete|run` manages and runs the
 stored queries of a database directory (see [Usage](USAGE.md#stored-queries)). The Rust
 API is `sparkles::stored`.
+
+## Temporal select
+
+`POST /{ds}/temporal/select` runs a [stored SELECT](#stored-queries) and checks the
+validity of each `?claim` at one [recorded state](#point-in-time-reads-and-snapshots).
+It needs `read` through the query endpoint and uses the caller's graph and triple
+permissions. The query cannot call a remote service or remove service cache entries.
+The operation writes no facts.
+
+The [`temporal` settings](#settings) default to disabled. Enabling the operation
+requires `enabled` set to true, a positive `maxSpanMs`, a list of allowed vocabulary
+digests in `profileDigests`, and a list of installed SELECT versions in `candidates`.
+Each candidate has the same name, version and digest as in the request. The
+`claimGraphs` list names the graphs to search for claims, validity intervals and
+source revisions. Include the source-record graph when it differs from the proposal
+graph. Profile 1 uses
+`sha256:32d4d68c0d7938883cb2d03eab0957940ee678fa8baa3c88d6f9f98f781fa0e8`.
+
+The JSON body names the dataset and branch by UUID. On the main branch both UUIDs
+are the dataset ID. For example, a request for claims valid at the start of January
+as recorded at commit 42 has this form.
+
+```json
+{
+  "datasetId": "13091d0b-19a5-47e2-bf21-68e94ad88538",
+  "branchId": "13091d0b-19a5-47e2-bf21-68e94ad88538",
+  "at": "commit:42",
+  "profile": 1,
+  "candidate": {
+    "name": "claims-by-source",
+    "version": 1,
+    "digest": "39ee2ce90af33527dd9dc5ad434b24b539bb7d717c80c7d061c952ca9220473d"
+  },
+  "parameters": {"source": "urn:source:report"},
+  "validAt": "2024-01-01T00:00:00Z"
+}
+```
+
+`at` takes `head`, a commit number as a string, `commit:N`, `time:T` or
+`snapshot:name`. The server resolves it once for both the SELECT and its metadata
+reads. The optional `parameters` object supplies the stored query's typed parameters.
+Exactly one of `validAt` and `validBetween` must have a value. The former takes an
+RFC 3339 instant. The latter takes two such instants in increasing order, including
+the start and excluding the end, at most `maxSpanMs` apart.
+
+Without `verdictPolicy` all rows pass. The policy `"definiteOnly"` keeps definite
+matches, `"definiteOrPossible"` also keeps possible matches and `"includeUnknown"`
+also keeps unknowns. `{"outsideOnly":{"include_unknown":false}}` keeps only rows
+outside the selection. Setting `include_unknown` to true adds unknowns.
+
+The response uses `application/x-ndjson` with one JSON object per line.
+
+* The header gives `datasetId`, `branchId`, `commit`, `profile`, `profileDigest`,
+  `candidate`, `candidateDigest`, `validTime` and the nullable `verdictPolicy`.
+  The `validTime` object has `kind` equal to `at` with `instant_ms`, or `between`
+  with `start_ms` and `end_ms`, in Unix milliseconds.
+* Each row gives `bindings` by variable name as RDF term strings or null,
+  `temporalVerdict` as `definite`, `possible`, `unknown` or `outside`, and nullable
+  `sourceRevision`, `interval` and `reason`. A missing or hidden revision or
+  availability receipt yields `unknown` with all three fields null. Visible conflicts
+  give `conflicting-metadata` and a non-IRI claim gives `claim-not-iri`.
+* A failure after the header ends the stream with `status` and the usual JSON
+  error body under `error`. The HTTP status stays 200 and the rows are incomplete.
+
+Before streaming, malformed selectors return `400 temporal-selector-invalid`.
+An unavailable candidate or disabled projection returns `404`. An expired deadline
+returns `408`, an unavailable recorded identity or pruned state returns `410`, and
+an oversized body or header returns `413`. The usual [query budgets](#budgets)
+apply to parameter binding, execution and metadata reads.
 
 ## Stored mappings
 
@@ -16400,7 +16470,7 @@ figures of the runs and reviews since the server started.
 ### Settings
 
 A dataset's `assistant`, `memory`, `ingest`, `prefixes`, `graphrag`, `paths`, `forms`,
-[`evidence`](#evidence-settings), and [`index`](#index-settings) settings are settings kinds.
+[`temporal`](#temporal-select), [`evidence`](#evidence-settings) and [`index`](#index-settings) settings are settings kinds.
 The effective value of a kind is computed from four layers, and a later layer overrides
 an earlier one.
 

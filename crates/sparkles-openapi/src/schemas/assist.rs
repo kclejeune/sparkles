@@ -6,6 +6,7 @@ use super::*;
 pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
     models(put);
     tools(put);
+    temporal(put);
     memory(put);
     asking(put);
     explaining(put);
@@ -14,6 +15,68 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
     graphrag(put);
     super::evidence::put_all(put);
     super::jobs::put_all(put);
+}
+
+fn temporal(put: &mut dyn FnMut(&str, J)) {
+    let anchor = "temporal-select";
+    put_closed! { put, "TemporalCandidate", "The installed SELECT and its exact version digest.", anchor => {
+        *"name": string(), *"version": int1(), *"digest": string(),
+    }};
+    put(
+        "TemporalVerdictPolicy",
+        one_of([
+            string_enum(&["definiteOnly", "definiteOrPossible", "includeUnknown"]),
+            closed_schema! { *"outsideOnly": closed_schema! { *"include_unknown": boolean() } },
+        ]),
+    );
+    let request = closed_schema! {
+        *"datasetId": uuid(), *"branchId": uuid(),
+        *"at": string() => "The recorded state, such as head, commit:42, time:T or snapshot:name.",
+        *"profile": int1(), *"candidate": sref("TemporalCandidate"),
+        "parameters": map_of(any()),
+        "validAt": or_null(date_time()),
+        "validBetween": or_null(array(date_time()).min_items(2).max_items(2)),
+        "verdictPolicy": or_null(sref("TemporalVerdictPolicy")),
+    };
+    put(
+        "TemporalSelectRequest",
+        request
+            .extra(
+                "oneOf",
+                json!([
+                    obj_schema! { *"validAt": date_time() },
+                    obj_schema! { *"validBetween": array(date_time()).min_items(2).max_items(2) },
+                ]),
+            )
+            .doc("Exactly one valid-time selector must be non-null.", anchor),
+    );
+    put_closed! { put, "TemporalHeader", "The first frame pins the read and the normalized selection in Unix milliseconds.", anchor => {
+        *"datasetId": uuid(), *"branchId": uuid(), *"commit": int0(),
+        *"profile": int1(), *"profileDigest": string(),
+        *"candidate": sref("TemporalCandidate"), *"candidateDigest": string(),
+        *"validTime": one_of([
+            closed_schema! { *"kind": str_const("at"), *"instant_ms": int() },
+            closed_schema! { *"kind": str_const("between"), *"start_ms": int(), *"end_ms": int() },
+        ]),
+        *"verdictPolicy": or_null(sref("TemporalVerdictPolicy")),
+    }};
+    put_closed! { put, "TemporalRow", "A candidate solution with the visible temporal verdict.", anchor => {
+        *"bindings": map_of(or_null(string())) => "RDF terms in text form by variable name, with null for unbound variables.",
+        *"temporalVerdict": string_enum(&["definite", "possible", "unknown", "outside"]),
+        *"sourceRevision": or_null(uri()), *"interval": or_null(uri()),
+        *"reason": or_null(string_enum(&["claim-not-iri", "conflicting-metadata"])),
+    }};
+    put_closed! { put, "TemporalError", "A final error frame means the preceding rows are incomplete.", anchor => {
+        *"status": int_range(400, 599), *"error": sref("Error"),
+    }};
+    put(
+        "TemporalFrame",
+        one_of([
+            sref("TemporalHeader"),
+            sref("TemporalRow"),
+            sref("TemporalError"),
+        ]),
+    );
 }
 
 fn role_map(pair: J) -> J {
@@ -904,7 +967,7 @@ fn settings(put: &mut dyn FnMut(&str, J)) {
     let source = string_enum(&["default", "declared", "runtime", "locked"]);
     put_obj! { put, "SettingsKind", "One settings kind of a dataset with its layers and sources.", "settings" => {
         *"dataset": string(),
-        *"kind": string_enum(&["assistant", "memory", "ingest", "prefixes", "graphrag", "paths", "forms", "evidence", "index"]),
+        *"kind": string_enum(&["assistant", "memory", "ingest", "prefixes", "graphrag", "temporal", "paths", "forms", "evidence", "index"]),
         *"effective": any_object("The effective object: the built-in defaults, the declared values and the runtime layer merged, with the locked fields from the settings file."),
         "base": sref("IndexSettings") => "The index settings inherited from the selected generation, server invocation and declared settings before runtime overrides.",
         *"declared": any_object("The settings file's `defaults` and dataset entry for this kind, merged."),

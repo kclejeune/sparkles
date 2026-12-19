@@ -7,8 +7,8 @@
 
 pub use sparkles_evidence::write::{
     DatasetHeldCommit, HeldCommit, ProposalOptions, ProtectedGraph, Stamp, date_time,
-    json_escaped_ntriples_triple_bytes, ntriples_triple_bytes, operation_hold_predicates,
-    operation_id, operation_iri, term_bytes, triple_bytes,
+    hold_set_digest, json_escaped_ntriples_triple_bytes, ntriples_triple_bytes,
+    operation_hold_predicates, operation_id, operation_iri, term_bytes, triple_bytes,
 };
 
 pub type PlannedRecord = sparkles_evidence::write::PlannedRecord<super::CorePrimitives>;
@@ -46,7 +46,7 @@ use crate::{Error, Result};
 use oxrdf::GraphName;
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 pub(super) use sparkles_evidence::write::{
-    EV, PROV, RDF_REIFIES, RDF_TYPE, XSD, ev, hold_set_digest, prov, rdf_type, string,
+    EV, PROV, RDF_REIFIES, RDF_TYPE, XSD, ev, prov, rdf_type, string,
 };
 #[cfg(test)]
 use sparkles_evidence::write::{Operation, integer, publish_quads};

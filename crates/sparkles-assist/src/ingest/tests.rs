@@ -30,6 +30,10 @@ const MEMBER_OF: &str = "http://www.w3.org/ns/org#memberOf";
 
 /// A server with `org`, and the providers `cheap` and `top` at `urls` when given.
 fn app(urls: Option<[&str; 2]>) -> (Arc<AppState>, Router) {
+    app_at(urls, None)
+}
+
+fn app_at(urls: Option<[&str; 2]>, root: Option<&std::path::Path>) -> (Arc<AppState>, Router) {
     let mut st = crate::configure_builder(crate::state::AppStateBuilder::standalone(
         Default::default(),
         Duration::from_secs(30),
@@ -59,7 +63,12 @@ fn app(urls: Option<[&str; 2]>) -> (Arc<AppState>, Router) {
         ));
     }
     let st = Arc::new(st);
-    let ds = st.attach("org", DbType::Mem, None).unwrap();
+    let kind = if root.is_some() {
+        DbType::Persistent
+    } else {
+        DbType::Mem
+    };
+    let ds = st.attach("org", kind, root).unwrap();
     ds.store
         .load(&[Source::from_bytes(
             ORG.as_bytes().to_vec(),
@@ -2049,6 +2058,123 @@ async fn a_batch_refused_at_publication_leaves_no_source_or_chunks() {
     assert_eq!(v["outcome"], "proposed", "{v}");
     assert_eq!(head(&st), before + 1);
     assert!(count(&app, CHUNKS).await > chunks);
+}
+
+/// A real commit guard sees the complete candidate, including the C18 registration.
+#[tokio::test]
+async fn claims_refusal_and_interruption_leave_no_partial_batch_after_reopen() {
+    use sparkles::guard::{
+        Candidate, CommitGuard, GuardMode, GuardStatus, Severity, ValidationSummary,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Reject(AtomicBool);
+    impl CommitGuard for Reject {
+        fn check(&self, c: &Candidate<'_>) -> sparkles::Result<ValidationSummary> {
+            let all = format!(
+                "ASK {{
+                GRAPH ?g {{ ?s <urn:x-sparkles:rendition> ?r }}
+                GRAPH ?h {{ ?chunk a <urn:x-sparkles:Chunk> }}
+                GRAPH <{EV_SOURCES}> {{ ?rev a <urn:x-sparkles:evidence:SourceRevision> }}
+                GRAPH <{EV_CLAIMS}> {{ ?claim a <urn:x-sparkles:evidence:Claim> }}
+            }}"
+            );
+            let candidate = sparkles::sparql::query(c.view.clone(), &all, &Default::default())?;
+            self.0.store(candidate.boolean, Ordering::SeqCst);
+            Ok(ValidationSummary::empty(
+                GuardStatus::Rejected,
+                GuardMode::Reject,
+                Severity::Violation,
+            ))
+        }
+        fn describe(&self) -> String {
+            "refuse the claims batch".into()
+        }
+    }
+
+    for interrupt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let m = proposals_mock();
+        let (st, app) = app_at(Some([&m.url(), &m.url()]), Some(dir.path()));
+        enable(&app).await;
+        evidence(&app).await;
+        let ds = st.get("org").unwrap();
+        let before = head(&st);
+        let quads = |d: &sparkles::Dataset| {
+            d.quads(None, None, None, None)
+                .collect::<sparkles::Result<std::collections::HashSet<_>>>()
+                .unwrap()
+        };
+        let prior = quads(&ds.dataset);
+        let guard = Arc::new(Reject(AtomicBool::new(false)));
+        if interrupt {
+            ds.store.set_failpoint(
+                "evidence-before-commit",
+                Some(Arc::new(|_| panic!("interrupted claims publication"))),
+            );
+        } else {
+            ds.store.set_guard(Some(guard.clone()));
+        }
+        let worker = st.clone();
+        let result =
+            tokio::task::spawn_blocking(move || run_direct(&worker, claims_request(NOTES))).await;
+        if interrupt {
+            let panic = result.unwrap_err().into_panic();
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"interrupted claims publication")
+            );
+            ds.store.set_failpoint("evidence-before-commit", None);
+        } else {
+            let error = result.unwrap().unwrap_err();
+            assert!(guard.0.load(Ordering::SeqCst), "{error}");
+            assert_eq!(error["status"], 422, "{error}");
+            ds.store.set_guard(None);
+        }
+        assert!(!m.requests().is_empty());
+        assert_eq!(head(&st), before);
+        assert_eq!(quads(&ds.dataset), prior);
+        drop((ds, app, st));
+        let reopened = sparkles::Dataset::open(dir.path()).unwrap();
+        assert_eq!(reopened.head_commit().seq, before);
+        assert_eq!(quads(&reopened), prior);
+    }
+}
+
+#[tokio::test]
+async fn claims_report_but_do_not_store_new_entity_candidates() {
+    // A matching label of the wrong class produces a candidate, never an exact link.
+    let m = MockModel::start(|r, _| {
+        let mut result: Value = serde_json::from_str(&extraction(r)).unwrap();
+        result["mentions"][0]["type"] =
+            enum_value(r, &MENTION_TYPE[..5], "OrganizationalUnit").into();
+        (200, mock::openai(&result.to_string()))
+    });
+    let (_st, app) = app(Some([&m.url(), &m.url()]));
+    enable(&app).await;
+    evidence(&app).await;
+    let v = ingest(
+        &app,
+        claims(json!({"text": NOTES, "format": "text/markdown"})),
+    )
+    .await;
+    let result = &v["result"];
+    assert_eq!(result["outcome"], "proposed", "{v}");
+    assert_eq!(
+        result["candidates"],
+        json!([{"entity": "Ana Lima", "candidates": ["http://example.org/ana"]}]),
+        "{v}"
+    );
+    assert!(result.get("flagged").is_none());
+    assert!(ask(&app, &format!("ASK {{ GRAPH <{EV_CLAIMS}> {{
+        ?fact <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?new <{MEMBER_OF}> ?team )>> .
+        ?class <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( ?new a <http://www.w3.org/ns/org#OrganizationalUnit> )>> .
+        FILTER(STRSTARTS(STR(?new), 'urn:uuid:'))
+    }} }}")).await);
+    assert!(!ask(&app, &format!("ASK {{ GRAPH <{EV_CLAIMS}> {{
+        ?c <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> <<( <http://example.org/ana> ?p ?o )>>
+    }} }}")).await);
+    assert!(!ask(&app, &no_asserted_membership()).await);
 }
 
 /// An extraction of more facts than one batch holds.

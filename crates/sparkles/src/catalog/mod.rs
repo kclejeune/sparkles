@@ -184,6 +184,37 @@ pub const CONFIG_FILE: &str = "config.json";
 #[derive(Serialize, Deserialize, Default)]
 struct Registry<R = crate::reasoning::ReasoningRecord> {
     datasets: Vec<RegistryEntry<R>>,
+    #[serde(
+        default,
+        rename = "deletedOrigins",
+        skip_serializing_if = "DeletedOrigins::is_empty"
+    )]
+    deleted: DeletedOrigins,
+}
+
+/// Optional, independently versioned proof of completed managed deletes. It is
+/// replaced and synced with the registry row removal. Losing this index (e.g.
+/// through an older writer) only keeps holds longer.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeletedOrigins {
+    format: u32,
+    ids: BTreeSet<Uuid>,
+}
+
+impl Default for DeletedOrigins {
+    fn default() -> Self {
+        Self {
+            format: 1,
+            ids: BTreeSet::new(),
+        }
+    }
+}
+
+impl DeletedOrigins {
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct RegistryEntry<R = crate::reasoning::ReasoningRecord> {
@@ -310,6 +341,8 @@ pub(crate) struct Inner {
     /// Serializes reads and writes of `delete.json` (leaf lock, also taken by post-delete
     /// cleanup after `manage` is released).
     delete_intents: Mutex<()>,
+    deleted: Mutex<DeletedOrigins>,
+    pub(crate) receipts: crate::evidence::propose::ReceiptIndex,
     /// The registry replacement was visible but its parent sync failed. No
     /// operation may reuse those aliases while this catalog is open.
     pending_registry_commits: Mutex<BTreeSet<String>>,
@@ -358,6 +391,7 @@ impl CatalogIdentities {
 /// Keeps open and closed registrations stable through a hold's durable release.
 pub(crate) struct ReconcileCatalogIdentities<'a> {
     open: CatalogIdentities,
+    deleted: parking_lot::MutexGuard<'a, DeletedOrigins>,
     closed: parking_lot::MutexGuard<'a, BTreeMap<String, Detached>>,
     _management: parking_lot::MutexGuard<'a, ()>,
 }
@@ -386,6 +420,15 @@ impl PinnedDatasetIdentities<'_> {
 }
 
 impl ReconcileCatalogIdentities<'_> {
+    pub(crate) fn deleted(&self, id: Uuid) -> bool {
+        self.deleted.ids.contains(&id)
+            && self.open.0.values().all(|e| e.dataset.dataset_id() != id)
+            && self
+                .closed
+                .values()
+                .all(|e| e.id.is_some_and(|other| other != id))
+    }
+
     pub(crate) fn matches(&self, dataset: &Dataset) -> bool {
         self.open.matches(dataset)
             && self
@@ -515,6 +558,8 @@ impl Catalog {
                 expected: Mutex::new(BTreeMap::new()),
                 manage: gate::ManageGate::new(),
                 delete_intents: Mutex::new(()),
+                receipts: Default::default(),
+                deleted: Mutex::new(registry.deleted),
                 pending_registry_commits: Mutex::new(BTreeSet::new()),
                 startup_delete_refusals: delete_refusals,
                 #[cfg(feature = "backup")]
@@ -754,6 +799,8 @@ impl Catalog {
                 expected: Mutex::new(BTreeMap::new()),
                 manage: gate::ManageGate::new(),
                 delete_intents: Mutex::new(()),
+                receipts: Default::default(),
+                deleted: Mutex::default(),
                 pending_registry_commits: Mutex::new(BTreeSet::new()),
                 startup_delete_refusals: BTreeMap::new(),
                 #[cfg(feature = "backup")]
@@ -1015,11 +1062,19 @@ impl Catalog {
         };
         let closed = self.inner.detached.try_lock().ok_or(Error::WriterBusy)?;
         let expected = self.inner.expected.try_lock().ok_or(Error::WriterBusy)?;
-        if !expected.is_empty() {
+        if !expected.is_empty()
+            || !self
+                .inner
+                .pending_registry_commits
+                .try_lock()
+                .ok_or(Error::WriterBusy)?
+                .is_empty()
+        {
             return Ok(None);
         }
         drop(expected);
         let pin = ReconcileCatalogIdentities {
+            deleted: self.inner.deleted.try_lock().ok_or(Error::WriterBusy)?,
             open,
             closed,
             _management: management,
@@ -1240,7 +1295,7 @@ impl Catalog {
         let _g = self.manage()?;
         self.available(name, false)?;
         let ds = self.open_existing_at(name, root, None)?;
-        Ok(self.insert_attachment(name, DatasetKind::Persistent, ds))
+        self.insert_attachment(name, DatasetKind::Persistent, ds)
     }
     fn attach_locked(&self, name: &str, source: Attach) -> Result<Dataset> {
         let (kind, loc) = match &source {
@@ -1248,9 +1303,17 @@ impl Catalog {
             Attach::Directory(p) => (DatasetKind::Persistent, Some(p.as_path())),
         };
         let ds = self.open_dataset(name, kind, loc)?;
-        Ok(self.insert_attachment(name, kind, ds))
+        self.insert_attachment(name, kind, ds)
     }
-    fn insert_attachment(&self, name: &str, kind: DatasetKind, ds: Dataset) -> Dataset {
+    fn insert_attachment(&self, name: &str, kind: DatasetKind, ds: Dataset) -> Result<Dataset> {
+        // An external copy may reuse a deleted identity. Its later detachment is
+        // not a delete, even after a restart. Retire the proof before publication.
+        let id = ds.dataset_id();
+        let retired = self.inner.deleted.lock().ids.remove(&id);
+        if retired && let Err(error) = self.save_locked() {
+            self.inner.deleted.lock().ids.insert(id);
+            return Err(error);
+        }
         self.inner.entries.write().insert(
             name.into(),
             Entry {
@@ -1260,7 +1323,7 @@ impl Catalog {
                 revision: None,
             },
         );
-        ds
+        Ok(ds)
     }
     /// Unregister a dataset and remove the directory of a managed persistent one.
     /// Like [`rename`](Self::rename), it refuses while a managed persistent dataset has
@@ -1394,6 +1457,9 @@ impl Catalog {
                     self.inner.entries.write().insert(name.into(), entry);
                     return Err(error);
                 }
+                if entry.kind == DatasetKind::Memory && !entry.attached {
+                    self.inner.deleted.lock().ids.insert(id);
+                }
                 (id, None)
             }
         };
@@ -1482,7 +1548,7 @@ impl Catalog {
             delete_fail_point(DELETE_MISSING_ROOT_SYNC).and_then(|()| databases.sync())?;
             let detached = self.inner.detached.lock().remove(name).expect("checked");
             let id = detached.id;
-            match self.commit_delete_registry(dir) {
+            match self.commit_delete_registry(dir, id) {
                 Ok(()) => {
                     self.inner.refused.lock().remove(name);
                     return Ok(Some((id, None)));
@@ -1666,7 +1732,7 @@ impl Catalog {
         if let Err(error) = self.verify_delete_parent() {
             return Err(self.keep_closed_locked(name, id, revision, reasoning, error));
         }
-        match self.commit_delete_registry(dir) {
+        match self.commit_delete_registry(dir, Some(id)) {
             Ok(()) => {}
             Err(RegistryCommitError::BeforeReplace(error)) => {
                 #[cfg(test)]
@@ -2340,7 +2406,11 @@ impl Catalog {
             }
         }
         datasets.sort_by(|a, b| a.name.cmp(&b.name));
-        Registry { datasets }
+        let mut deleted = self.inner.deleted.lock().clone();
+        for id in datasets.iter().filter_map(|e| e.id) {
+            deleted.ids.remove(&id);
+        }
+        Registry { datasets, deleted }
     }
     fn replace_registry_locked(&self, dir: &Path, registry: &Registry<SavedRecord>) -> Result<()> {
         #[cfg(test)]
@@ -2350,7 +2420,15 @@ impl Catalog {
         }
         let _intent_lock = self.inner.delete_intents.lock();
         delete::settle_reused_identities(dir, registry)?;
-        Ok(registry.replace(dir)?)
+        registry.replace(dir)?;
+        // A replacement may retire old proofs. The delete path also carries
+        // forward additions once the replacement is visible.
+        self.inner
+            .deleted
+            .lock()
+            .ids
+            .retain(|id| registry.deleted.ids.contains(id));
+        Ok(())
     }
 
     fn save_locked(&self) -> Result<()> {
@@ -2359,13 +2437,39 @@ impl Catalog {
         sync_dir(dir)
     }
 
-    fn commit_delete_registry(&self, dir: &Path) -> std::result::Result<(), RegistryCommitError> {
+    fn commit_delete_registry(
+        &self,
+        dir: &Path,
+        id: Option<Uuid>,
+    ) -> std::result::Result<(), RegistryCommitError> {
+        let mut next = self.registry_locked();
+        if let Some(id) = id
+            && self
+                .inner
+                .entries
+                .read()
+                .values()
+                .all(|e| e.dataset.dataset_id() != id)
+            && self
+                .inner
+                .detached
+                .lock()
+                .values()
+                .all(|e| e.id != Some(id))
+        {
+            next.deleted.ids.insert(id);
+        }
         delete_fail_point(DELETE_SAVE_BEFORE_REPLACE)
-            .and_then(|()| self.replace_registry_locked(dir, &self.registry_locked()))
+            .and_then(|()| self.replace_registry_locked(dir, &next))
             .map_err(RegistryCommitError::BeforeReplace)?;
+        // Further saves must preserve the replacement even if its sync fails.
+        // The management gate excludes reconciliation until the caller records
+        // an indeterminate commit, which blocks reconciliation until reopen.
+        *self.inner.deleted.lock() = next.deleted;
         delete_fail_point(DELETE_SAVE_SYNC)
             .and_then(|()| sync_dir(dir))
-            .map_err(RegistryCommitError::Indeterminate)
+            .map_err(RegistryCommitError::Indeterminate)?;
+        Ok(())
     }
 
     // The management gate keeps the new store invisible until its registry row
@@ -2657,6 +2761,8 @@ fn registry_identities(file: &File) -> Result<Registry<serde::de::IgnoredAny>> {
     struct Index {
         format: Option<serde_json::Value>,
         datasets: Vec<RegistryEntry<serde::de::IgnoredAny>>,
+        #[serde(default, rename = "deletedOrigins")]
+        deleted: DeletedOrigins,
     }
     let mut input = BufReader::new(file);
     let index: Index = match serde_json::from_reader(&mut input) {
@@ -2672,10 +2778,12 @@ fn registry_identities(file: &File) -> Result<Registry<serde::de::IgnoredAny>> {
     };
     let registry = Registry {
         datasets: index.datasets,
+        deleted: index.deleted,
     };
     validate_registry(
         RegistryHeader {
             format: index.format,
+            deleted: None,
         }
         .version()?,
         &registry,
@@ -2749,16 +2857,40 @@ fn read_registry_with_locations(
 #[derive(Deserialize)]
 struct RegistryHeader {
     format: Option<serde_json::Value>,
+    #[serde(rename = "deletedOrigins")]
+    deleted: Option<DeletedOriginsHeader>,
+}
+
+#[derive(Deserialize)]
+struct DeletedOriginsHeader {
+    format: u32,
 }
 
 impl RegistryHeader {
     fn version(self) -> Result<u32> {
         // Older catalog registries omit the version and persistent identities.
-        crate::formats::check_settings(CONFIG_FILE, &serde_json::json!({ "format": self.format }))
+        let version = crate::formats::check_settings(
+            CONFIG_FILE,
+            &serde_json::json!({ "format": self.format }),
+        )?;
+        if let Some(header) = self.deleted {
+            check_deleted_format(header.format)?;
+        }
+        Ok(version)
     }
 }
 
+fn check_deleted_format(format: u32) -> Result<()> {
+    if format != 1 {
+        return Err(Error::Unsupported(format!(
+            "{CONFIG_FILE}: unknown deletedOrigins format {format}"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_registry<R>(format: u32, registry: &Registry<R>) -> Result<()> {
+    check_deleted_format(registry.deleted.format)?;
     let mut names = BTreeSet::new();
     for entry in &registry.datasets {
         check_name(&entry.name)?;

@@ -1029,6 +1029,37 @@ pub fn spawn(st: &Arc<AppState>) {
     #[cfg(feature = "ontology")]
     classify::spawn(st);
     let weak = Arc::downgrade(st);
+    // Keep potentially expensive retained-history reads off the jobs ticker.
+    // Each pass finishes before another starts and releases its worker on drain.
+    let evidence = weak.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(300));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let Some(st) = evidence.upgrade() else { break };
+            if st.phase() == crate::obs::Phase::Draining {
+                break;
+            }
+            if ready(&st)
+                && let Some(permit) = st.workers.enter()
+                && let Err(error) = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    for name in st.datasets().into_keys().collect::<Vec<_>>() {
+                        if !ready(&st) { break; }
+                        let Some(ds) = st.get(&name) else { continue };
+                        if let Err(error) = sparkles::evidence::propose::reconcile_scheduled(&st.catalog, &ds.dataset)
+                            && !matches!(error, sparkles::Error::WriterBusy | sparkles::Error::Timeout)
+                        {
+                            tracing::warn!(target: "sparkles::evidence", dataset = %name, %error, "scheduled hold reconciliation failed");
+                        }
+                    }
+                }).await
+            {
+                tracing::warn!(target: "sparkles::evidence", %error, "scheduled hold reconciliation task failed");
+            }
+        }
+    });
     let scheduler = weak.clone();
     tokio::spawn(async move {
         let mut ticker = ticker();

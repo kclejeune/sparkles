@@ -399,6 +399,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/{ds}/memory/brief", &["POST"]),
     // retained-reference resolution of the evidence profile (C25 §3 and §8)
     ("/{ds}/claims/resolve", &["POST"]),
+    ("/{ds}/temporal/select", &["POST"]),
     // authenticated claim proposals of the evidence profile (C25 §5 and §7)
     ("/{ds}/claims", &["POST"]),
     // review decisions, accepted projections and withdrawals (C25 §5 and §6)
@@ -727,6 +728,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/{ds}/check"
         | "/{ds}/recall"
         | "/{ds}/claims/resolve"
+        | "/{ds}/temporal/select"
         | "/{ds}/claims/identities"
         | "/{ds}/claims/dependents"
         | "/{ds}/sparql/diagnose"
@@ -918,6 +920,7 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         | "/{ds}/check"
         | "/{ds}/recall"
         | "/{ds}/claims/resolve"
+        | "/{ds}/temporal/select"
         | "/{ds}/claims/identities"
         | "/{ds}/claims/dependents"
         | "/{ds}/sparql/diagnose"

@@ -213,6 +213,7 @@ pub fn classify(
         | "/{ds}/check"
         | "/{ds}/recall"
         | "/{ds}/claims/resolve"
+        | "/{ds}/temporal/select"
         | "/{ds}/claims/identities"
         | "/{ds}/claims/dependents"
         | "/{ds}/sparql/diagnose"

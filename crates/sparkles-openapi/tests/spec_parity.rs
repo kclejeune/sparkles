@@ -12,6 +12,7 @@ const SETTING_KINDS: &[&str] = &[
     "ingest",
     "prefixes",
     "graphrag",
+    "temporal",
     "paths",
     "forms",
     "evidence",

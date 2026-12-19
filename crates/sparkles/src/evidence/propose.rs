@@ -1913,6 +1913,54 @@ pub fn operation_recorded(main: &Dataset, id: Uuid, control: &Control) -> Result
     Ok(false)
 }
 
+/// A receipt may have disappeared from the head but survive at a fork point.
+/// Index a witness or a contiguous verified prefix per operation, hold set,
+/// branch and retained range. A reopened or restored store starts cold. Weak
+/// identity references never keep a store open or prevent a managed delete.
+#[derive(Default)]
+pub(crate) struct ReceiptIndex(parking_lot::Mutex<HashMap<ReceiptKey, ReceiptEntry>>);
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ReceiptKey {
+    operation: Uuid,
+    branch: Uuid,
+    set: String,
+    first: u64,
+}
+
+struct ReceiptEntry {
+    origin: crate::dataset::StateReference,
+    through: u64,
+    found: bool,
+}
+
+impl ReceiptIndex {
+    fn lookup(&self, origin: &Dataset, key: &ReceiptKey) -> Option<(u64, bool)> {
+        let entries = self.0.try_lock()?;
+        let entry = entries.get(key)?;
+        Arc::ptr_eq(&entry.origin.link, &origin.inner.reference.link)
+            .then_some((entry.through, entry.found))
+    }
+
+    fn record(&self, origin: &Dataset, key: &ReceiptKey, through: u64, found: bool) {
+        let Some(mut entries) = self.0.try_lock() else {
+            return;
+        };
+        // Eviction can only make a later pass repeat work.
+        if entries.len() >= crate::holds::MAX_COMMITS && !entries.contains_key(key) {
+            entries.clear();
+        }
+        entries.insert(
+            key.clone(),
+            ReceiptEntry {
+                origin: origin.state_reference(),
+                through,
+                found,
+            },
+        );
+    }
+}
+
 /// The stores to scan in both passes of reconciliation, and the branch identities
 /// whose membership must still match when the operation is found absent.
 struct OperationStores {
@@ -1998,7 +2046,8 @@ impl OperationStores {
     /// disappeared from the current graphs. Limit background work conservatively.
     fn historical_holds(
         &self,
-        op: &NamedNode,
+        index: &ReceiptIndex,
+        operation: Uuid,
         target: Uuid,
         commits: &[CommitRef],
         control: &Control,
@@ -2014,6 +2063,14 @@ impl OperationStores {
         let preparation =
             crate::access::Preparation::new(scan_control, READS_BYTES)?.with_no_wait(no_wait);
         let mut remaining = 256;
+        let op = operation_iri(operation);
+        let set = write::hold_set_digest(
+            target,
+            commits.iter().map(|c| HeldCommit {
+                branch: c.branch_id,
+                commit: c.seq,
+            }),
+        );
         let mut query = HistoryQuery {
             subjects: vec![op.clone().into()],
             predicates: write::operation_hold_predicates().into(),
@@ -2035,6 +2092,18 @@ impl OperationStores {
                 if preparation.check().is_err() {
                     return Ok(true);
                 }
+                let key = ReceiptKey {
+                    operation,
+                    branch: store.branch_id(),
+                    set: set.clone(),
+                    first,
+                };
+                let first = match index.lookup(&self.origin, &key) {
+                    Some((witness, true)) if witness <= last => return Ok(true),
+                    Some((through, false)) if through >= last => continue,
+                    Some((through, false)) => through + 1,
+                    _ => first,
+                };
                 if remaining == 0 {
                     return Ok(true);
                 }
@@ -2088,10 +2157,13 @@ impl OperationStores {
                         Ok(snap) => {
                             store.failpoint("evidence-reconcile-historical-read");
                             match Reads::new(&preparation, &snap)
-                                .describes_hold(op, target, commits)
+                                .describes_hold(&op, target, commits)
                             {
-                                Ok(true) => return Ok(true),
-                                Ok(false) => {}
+                                Ok(true) => {
+                                    index.record(&self.origin, &key, seq, true);
+                                    return Ok(true);
+                                }
+                                Ok(false) => index.record(&self.origin, &key, seq, false),
                                 Err(_) => {
                                     control.check()?;
                                     return Ok(true);
@@ -2109,6 +2181,7 @@ impl OperationStores {
                 if states.next().is_some() {
                     return Ok(true);
                 }
+                index.record(&self.origin, &key, last, false);
             }
         }
         Ok(false)
@@ -2163,6 +2236,23 @@ pub fn reconcile_operation_holds_in(
     reconcile_operation_holds_controlled(catalog, main, grace_ms, &Control::none(), false)
 }
 
+/// One nonblocking maintenance pass for an idle source. Scans resume at
+/// previously verified receipt boundaries if this pass exhausts its budget.
+#[doc(hidden)]
+pub fn reconcile_scheduled(catalog: &Catalog, source: &Dataset) -> Result<Vec<Uuid>> {
+    let control = Control {
+        deadline: Some(Instant::now() + Duration::from_secs(2)),
+        ..Control::none()
+    };
+    reconcile_operation_holds_controlled(
+        Some(catalog),
+        source,
+        crate::holds::DEFAULT_GRACE_MS,
+        &control,
+        true,
+    )
+}
+
 fn reconcile_operation_holds_controlled(
     catalog: Option<&Catalog>,
     main: &Dataset,
@@ -2211,7 +2301,21 @@ fn reconcile_operation_holds_controlled(
                 };
                 control.check()?;
                 let Some(stores) = stores else {
-                    return Ok(true);
+                    // Absence alone proves nothing. Check the durable delete
+                    // twice, keeping the confirmation pin through hold removal.
+                    let (Some(cat), Some(id)) = (catalog, info.for_dataset) else {
+                        return Ok(true);
+                    };
+                    let pin = || cat.try_pin_reconciliation(main, control).ok().flatten();
+                    return Ok(match confirmation {
+                        Some(guards) => {
+                            if guards.catalog.is_none() {
+                                guards.catalog = pin();
+                            }
+                            !guards.catalog.as_ref().is_some_and(|p| p.deleted(id))
+                        }
+                        None => !pin().is_some_and(|p| p.deleted(id)),
+                    });
                 };
                 let origin = &stores.origin;
                 let op = operation_iri(hold.id);
@@ -2267,15 +2371,17 @@ fn reconcile_operation_holds_controlled(
                     return Ok(true);
                 }
                 if info.for_dataset.is_some() {
-                    if !catalog.is_some_and(|cat| {
-                        cat.try_pin_reconciliation(main, control)
-                            .is_ok_and(|pin| pin.is_some_and(|pin| pin.matches(origin)))
-                    }) {
+                    let Some(cat) = catalog else { return Ok(true) };
+                    if !cat
+                        .try_pin_reconciliation(main, control)
+                        .is_ok_and(|pin| pin.is_some_and(|pin| pin.matches(origin)))
+                    {
                         return Ok(true);
                     }
                     return keep_if_inconclusive(
                         stores.historical_holds(
-                            &op,
+                            &cat.inner.receipts,
+                            hold.id,
                             main.dataset_id(),
                             &hold.commits,
                             control,

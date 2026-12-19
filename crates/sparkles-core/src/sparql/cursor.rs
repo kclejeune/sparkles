@@ -1863,7 +1863,13 @@ fn open_pattern_cursor_input(
     // measuring the text first, as collected execution does, since the measure
     // scans the text a second time.
     depth::with_parser_stack(query, || {
-        let (parsed, unlisted) = super::parse_query_for(query, options)?;
+        let mut values_credit = source
+            .as_ref()
+            .filter(|_| !options.list_bindings.is_empty())
+            .map(|s| s.query_input().2.reserve(0))
+            .transpose()?;
+        let (parsed, unlisted) =
+            super::parse_query_for_held(query, options, values_credit.as_mut())?;
         let options: &QueryOptions = &unlisted;
         let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
         open_parsed_cursor_input(
