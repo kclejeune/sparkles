@@ -1643,11 +1643,8 @@ impl<'a> Program for TierProgram<'a> {
         // Per-list tracking (F16 §7.3): when explicit RDF list triples changed, find every
         // list head whose member sequence changed and seed the first deletion frontier
         // with the live derived heads that list-reading rules produced over the old lists.
-        if self.lists && any_checked(cx.moved, cx.limits, is_list)? {
-            return Err(Fallback(crate::contract::FallbackReason::ListMutation {
-                detail: "an RDF list moved across input graphs".into(),
-            })
-            .into());
+        if self.lists {
+            check_list_moves(c, cx.moved, cx.limits)?;
         }
         if self.lists
             && (any_checked(cx.inserted, cx.limits, is_list)?
@@ -3349,6 +3346,24 @@ pub(crate) fn reserve_map_charged<K: Eq + std::hash::Hash, V>(
         held.try_grow(table_bytes(to, size_of::<(K, V)>()))?;
         map.reserve(1);
         held.shrink(table_bytes(cap, size_of::<(K, V)>()));
+    }
+    Ok(())
+}
+
+/// A moved list cell can change the first value in graph order even though
+/// the union has no insertion or deletion to replay.
+pub(crate) fn check_list_moves(
+    c: &Closure,
+    moved: &[Triple],
+    limits: &Limits,
+) -> anyhow::Result<()> {
+    if any_checked(moved, limits, |t| {
+        t[1] == c.terms.rdf_first || t[1] == c.terms.rdf_rest
+    })? {
+        return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+            detail: "an RDF list moved across input graphs".into(),
+        })
+        .into());
     }
     Ok(())
 }

@@ -1905,6 +1905,11 @@ fn overlapping_transitive_operators_retract_reflexive_pairs() {
 /// graphs must agree with full runs for cached and dataset-backed closures.
 #[test]
 fn ordered_multi_graph_list_edits_match_full_runs() {
+    ordered_list_edits(false);
+    ordered_list_edits(true);
+}
+
+fn ordered_list_edits(stratified_negation: bool) {
     use sparkles_reasoner::{GraphRef, Inputs};
     let g1 = format!("{EX}g1");
     let g2 = format!("{EX}g2");
@@ -1919,14 +1924,19 @@ fn ordered_multi_graph_list_edits_match_full_runs() {
     };
     let ropts = ReasonOptions {
         inputs,
+        stratified_negation,
         ..Default::default()
     };
     let extras = Extras::default();
-    let rules = Profile::Rules(
+    let independent = if stratified_negation {
+        "[other: (?x ex:seed ?y), noValue(?x, ex:block) -> (?x ex:ok ?y)]"
+    } else {
+        ""
+    };
+    let rules = Profile::Rules(format!(
         "@prefix ex: <http://ex.org/>.
-         [m: (?c ex:items ?l), listMember(?l, ?x) -> (?c ex:has ?x)]"
-            .into(),
-    );
+         [m: (?c ex:items ?l), listMember(?l, ?x) -> (?c ex:has ?x)] {independent}"
+    ));
     let q_in = |tr: &Triple, g: &str| {
         Quad::new(
             tr.subject.clone(),
@@ -2016,6 +2026,9 @@ fn ordered_multi_graph_list_edits_match_full_runs() {
         assert!(inferred(&s).contains(&t("ex:c", "ex:has", "ex:b").to_string()));
         assert!(!inferred(&s).contains(&t("ex:c", "ex:has", "ex:a").to_string()));
 
+        if stratified_negation {
+            continue;
+        }
         // Case 2: remove both competing `rdf:first` objects from G1 and G2 where G2's object
         // has a lower term id than G1's object.
         let (_d2, s2) = persistent();

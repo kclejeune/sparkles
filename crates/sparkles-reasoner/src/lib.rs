@@ -2557,13 +2557,16 @@ impl std::ops::Deref for RunRules {
 }
 
 fn stratify_jena(rules: &[Rule], enabled: bool) -> bool {
-    enabled
-        && !parser::uses_program(rules)
-        && rules.iter().any(|r| {
-            r.body
+    // The forward compiler flattens each nested head with its outer body.
+    fn reads_no_value(r: &Rule) -> bool {
+        r.body
+            .iter()
+            .any(|c| matches!(c, Clause::Builtin(b) if b.name == "noValue"))
+            || r.head
                 .iter()
-                .any(|c| matches!(c, Clause::Builtin(b) if b.name == "noValue"))
-        })
+                .any(|c| matches!(c, Clause::Rule(inner) if reads_no_value(inner)))
+    }
+    enabled && !parser::uses_program(rules) && rules.iter().any(reads_no_value)
 }
 
 impl RunRules {
@@ -3520,7 +3523,14 @@ fn materialize_admitted(
         _ => {
             if let (Some(since), Some(raw)) = (inc.since, raw) {
                 let mut attempted = incremental::AttemptedWork::default();
-                match update_closure(
+                // Keep the attempt budget visible even when preparation returns
+                // before advance, including rule blockers and the ratio precheck.
+                let budget = raw.as_ref().map_or_else(
+                    |_| Budget::for_run(opts.max_memory, opts.memory_parent.clone()),
+                    maintain::RawChanges::budget,
+                );
+                let result = update_closure(
+                    budget.clone(),
                     exec,
                     store,
                     &mut txn,
@@ -3538,7 +3548,10 @@ fn materialize_admitted(
                     &mut laps,
                     &mut attempted,
                     &mut cache_guard.receipt,
-                ) {
+                );
+                attempted.peak_bytes = attempted.peak_bytes.max(budget.peak() as u64);
+                drop(budget);
+                match result {
                     Ok((done, telemetry)) => {
                         let mut finished = finish(
                             exec,
@@ -5622,6 +5635,7 @@ fn write_full_inner(
 /// write the changes of the inferred graph.
 #[allow(clippy::too_many_arguments)]
 fn update_closure(
+    budget: Arc<Budget>,
     exec: &pool::Exec,
     store: &Store,
     txn: &mut sparkles_core::store::WriteTxn<'_>,
@@ -5647,10 +5661,6 @@ fn update_closure(
         })
         .into());
     }
-    let budget = raw.as_ref().map_or_else(
-        |_| Budget::for_run(opts.max_memory, opts.memory_parent.clone()),
-        maintain::RawChanges::budget,
-    );
     let (rules, blocker) = incremental_rules(
         profile,
         extras,
@@ -5791,6 +5801,7 @@ fn update_closure(
                 &limits,
                 &ch.base_added,
                 &ch.base_removed,
+                &ch.base_moved,
                 rebuild.is_some(),
                 controls,
                 attempted_out,

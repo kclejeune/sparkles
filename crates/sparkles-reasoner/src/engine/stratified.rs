@@ -42,6 +42,7 @@ pub(crate) fn update(
     limits: &Limits,
     inserted: &[Triple],
     removed: &[Triple],
+    moved: &[Triple],
     rebuild_relations: bool,
     controls: &crate::contract::ContractControls,
     attempted: &mut AttemptedWork,
@@ -58,6 +59,9 @@ pub(crate) fn update(
     );
     let mut out = Update::default();
     let result = (|| -> anyhow::Result<()> {
+        if !moved.is_empty() && rules.iter().any(super::reads_lists) {
+            crate::incremental::check_list_moves(c, moved, limits)?;
+        }
         let stratum = |i: usize| &rules[if i == 0 { 0 } else { ends[i - 1] }..ends[i]];
         let _scratch = Held::try_new(budget, ends.len())?;
         let mut dirty = vec![false; ends.len()];

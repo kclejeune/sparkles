@@ -262,6 +262,7 @@ fn generalized_work_credit_survives_until_finish_or_rollback() {
         let snap = txn.base().clone();
         let mut guard = crate::CacheRestoreGuard::new(inc.cache);
         let (done, _) = crate::update_closure(
+            budget.clone(),
             exec,
             &store,
             &mut txn,

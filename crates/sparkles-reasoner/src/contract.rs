@@ -2766,10 +2766,16 @@ pub(crate) fn verify_precommit_parity(
     )
 }
 
+// Standalone parity uses the same semantics as a new maintainer. A configured
+// maintainer passes its own setting to the precommit verifier.
+const DEFAULT_STRATIFIED_NEGATION: bool = true;
+
 /// Verify a staged [`WriteTxn`] before commit against an independent bounded full
 /// recomputation at `txn.base()`, reading the staged [`INFERRED_GRAPH`] directly from
 /// `txn` (`view()` plus buffered bulk quads) and validating any supplied incremental Z-set
-/// transition against that independent staged graph.
+/// transition against that independent staged graph. This uses the default
+/// negation setting. For a configured maintainer, use
+/// [`ReasonerMaintainer::verify_staged_txn_parity`].
 #[allow(clippy::too_many_arguments)]
 pub fn verify_staged_txn_parity(
     store: &Store,
@@ -2784,7 +2790,7 @@ pub fn verify_staged_txn_parity(
 ) -> anyhow::Result<ParityReport> {
     let snap = txn.base().clone();
     verify_staged_txn_parity_inner(
-        false,
+        DEFAULT_STRATIFIED_NEGATION,
         None,
         store,
         txn,
@@ -2900,8 +2906,34 @@ pub fn verify_store_parity(
 }
 
 /// [`verify_store_parity`] with an explicit `branch_id` recorded in `reference_epoch`.
+/// For a nondefault negation setting, use [`ReasonerMaintainer::verify_store_parity_for_branch`].
 #[allow(clippy::too_many_arguments)]
 pub fn verify_store_parity_for_branch(
+    snap: &Arc<Snapshot>,
+    branch_id: uuid::Uuid,
+    profile: &Profile,
+    extras: &Extras,
+    inputs: &Inputs,
+    reported_count: u64,
+    limits: &ParityLimits,
+    zset_check: Option<(&BTreeSet<String>, &[TripleZSetEntry])>,
+) -> anyhow::Result<ParityReport> {
+    verify_store_parity_inner(
+        DEFAULT_STRATIFIED_NEGATION,
+        snap,
+        branch_id,
+        profile,
+        extras,
+        inputs,
+        reported_count,
+        limits,
+        zset_check,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_store_parity_inner(
+    stratified_negation: bool,
     snap: &Arc<Snapshot>,
     branch_id: uuid::Uuid,
     profile: &Profile,
@@ -2930,7 +2962,7 @@ pub fn verify_store_parity_for_branch(
     };
     let (reference, _ref_held, ref_budget_report, fixed_bnodes, _fixed_held) =
         compute_reference_triples(
-            false,
+            stratified_negation,
             None,
             snap,
             profile,
@@ -3133,7 +3165,7 @@ impl ReasonerMaintainer {
         };
         let profile_request = ProfileRequest::Explicit(profile.clone());
         ReasonerMaintainer {
-            stratified_negation: true,
+            stratified_negation: DEFAULT_STRATIFIED_NEGATION,
             profile,
             profile_request,
             promotion_ceiling: None,
@@ -3160,7 +3192,7 @@ impl ReasonerMaintainer {
             _ => DerivationKind::RuleMaterialization,
         };
         ReasonerMaintainer {
-            stratified_negation: true,
+            stratified_negation: DEFAULT_STRATIFIED_NEGATION,
             profile: initial,
             profile_request: request,
             promotion_ceiling: None,
@@ -3280,6 +3312,55 @@ impl ReasonerMaintainer {
     /// Current profile.
     pub fn profile(&self) -> &Profile {
         &self.profile
+    }
+
+    /// Check a staged graph with this maintainer's profile, inputs and negation setting.
+    pub fn verify_staged_txn_parity(
+        &self,
+        store: &Store,
+        txn: &WriteTxn<'_>,
+        reported_count: u64,
+        method: Method,
+        change_triples: Option<&[(Triple, i64)]>,
+        parity_cfg: &ParityConfig,
+    ) -> anyhow::Result<ParityReport> {
+        verify_staged_txn_parity_inner(
+            self.stratified_negation,
+            None,
+            store,
+            txn,
+            txn.base(),
+            &self.profile,
+            &self.extras,
+            &self.inputs,
+            reported_count,
+            method,
+            change_triples,
+            None,
+            parity_cfg,
+        )
+    }
+
+    /// Check a committed graph with this maintainer's profile, inputs and negation setting.
+    pub fn verify_store_parity_for_branch(
+        &self,
+        snap: &Arc<Snapshot>,
+        branch_id: uuid::Uuid,
+        reported_count: u64,
+        limits: &ParityLimits,
+        zset_check: Option<(&BTreeSet<String>, &[TripleZSetEntry])>,
+    ) -> anyhow::Result<ParityReport> {
+        verify_store_parity_inner(
+            self.stratified_negation,
+            snap,
+            branch_id,
+            &self.profile,
+            &self.extras,
+            &self.inputs,
+            reported_count,
+            limits,
+            zset_check,
+        )
     }
 
     fn validate_provenance(&self) -> anyhow::Result<()> {

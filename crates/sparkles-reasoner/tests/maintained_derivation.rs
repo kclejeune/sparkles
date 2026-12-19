@@ -4349,3 +4349,108 @@ fn maintained_negation_refreshes_blockers_and_recursive_dependents_in_order() {
         }
     }
 }
+
+#[test]
+fn nested_no_value_and_standalone_parity_use_complete_lower_strata() {
+    for rule in [
+        "[ok: (?x ex:seed ?y), noValue(?x, ex:block) -> (?x ex:ok ?y)]",
+        "[outer: (?x ex:seed ?y) -> [ok: noValue(?x, ex:block) -> (?x ex:ok ?y)]]",
+    ] {
+        let store = Store::in_memory(StoreOptions::default());
+        load_ttl(&store, "ex:x ex:seed ex:y . ex:x ex:flag ex:y .");
+        let profile = Profile::Rules(format!(
+            "@prefix ex: <{EX}> . {rule}
+            [block: (?x ex:flag ?y) -> (?x ex:block ?y)]"
+        ));
+        let extras = Extras::default();
+        let inputs = Inputs::default();
+        let mut req = parity_request();
+        let maintainer =
+            || ReasonerMaintainer::new(profile.clone(), extras.clone(), inputs.clone());
+        let mut legacy = maintainer().with_stratified_negation(false);
+        legacy.maintain(&store, &req).unwrap();
+        let snap = store.snapshot();
+        // Forward firing sees the absence before the blocker is derived.
+        assert_eq!(read_inferred_triples_typed(&snap).unwrap().len(), 2);
+        assert!(
+            legacy
+                .verify_store_parity_for_branch(
+                    &snap,
+                    store.branch_id(),
+                    2,
+                    &req.parity.limits,
+                    None
+                )
+                .unwrap()
+                .passed
+        );
+        assert!(
+            legacy
+                .verify_staged_txn_parity(
+                    &store,
+                    &store.write(),
+                    2,
+                    Method::Full,
+                    None,
+                    &req.parity
+                )
+                .unwrap()
+                .passed
+        );
+        let mut m = maintainer();
+        m.maintain(&store, &req).unwrap();
+        assert_eq!(
+            read_inferred_triples_typed(&store.snapshot())
+                .unwrap()
+                .len(),
+            1,
+            "{rule}"
+        );
+        let report = verify_store_parity(
+            &store.snapshot(),
+            &profile,
+            &extras,
+            &inputs,
+            1,
+            &ParityLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert!(report.passed, "{report:?}");
+        let report = verify_staged_txn_parity(
+            &store,
+            &store.write(),
+            &profile,
+            &extras,
+            &inputs,
+            1,
+            Method::Full,
+            None,
+            &req.parity,
+        )
+        .unwrap();
+        assert!(report.passed, "{report:?}");
+        TermTripleDelta {
+            added: vec![],
+            removed: vec![triple(
+                &format!("{EX}x"),
+                &format!("{EX}flag"),
+                &format!("{EX}y"),
+            )],
+        }
+        .apply_to_graph(&store, &GraphRef::Default)
+        .unwrap();
+        req.mode = MaintenanceMode::IncrementalOnly;
+        let report = m.maintain(&store, &req).unwrap();
+        assert_eq!(report.executed_method, Method::Incremental);
+        assert!(
+            read_inferred_triples_typed(&store.snapshot())
+                .unwrap()
+                .contains(&triple(
+                    &format!("{EX}x"),
+                    &format!("{EX}ok"),
+                    &format!("{EX}y")
+                ))
+        );
+    }
+}
