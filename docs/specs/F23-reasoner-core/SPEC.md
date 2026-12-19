@@ -663,8 +663,8 @@ run finishes in 1.4 to 3.4 s at 808 to 866 MiB of RSS on a development laptop, w
 closure equal to Nemo's, where a full run takes 1.7 to 4.0 s and 556 to 641 MiB
 ([deletion record](../../benchmarks/reasoning/runs/2026-11-09-item-798-delete-stanley/commands.txt)).
 
-Item 815 brings the witnesses' preparation for a deletion under the bound, and item 816
-reports the peak of an update that falls back.
+Items 815 and 816 closed deletion-bounded witness preparation and fallback `peakBytes`
+reporting (see [Stratified maintenance core, derivation records and reasoner fixes](#stratified-maintenance-core-derivation-records-and-reasoner-fixes)).
 
 ### Shared maintenance core
 
@@ -866,10 +866,10 @@ in them and each range a property gains makes `prp-rng` type every literal value
 property again. `dtMeet(d, e, f)` holds for two integer types that overlap without either containing the
 other, with `f` each least integer type that contains their intersection. `dt-rng-sub`
 and `dt-rng-meet` then conclude the ranges these entail. A test derives both tables from
-the integer bounds and checks them against the rules. A range that the tables extend
-still types each literal value of its property once per datatype it now names, so a
-property with a range of `xsd:byte` types each value six times where it typed it once,
-which roadmap item 1756 follows up.
+the integer bounds and checks them against the rules. A range that the tables extended initially typed each literal value of its property
+once per datatype it named, so a property with a range of `xsd:byte` typed each value
+six times where it typed it once; item 1756 closed this by pinning `prp-rng`
+datatype-range literal typing.
 
 The conclusions of the other four state no axiom to check, and the test counts them as
 unchecked rather than as passes. `WebOnt-I5.5-005` and `WebOnt-I5.26-010` conclude a

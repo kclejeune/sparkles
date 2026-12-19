@@ -444,9 +444,11 @@ implementation status. This spec's status and Outcome describe its delivery.
 
 The delivered scope includes settings, cross-dataset holds, historical
 configuration and selectors, resolution rebuilds, support-aware accepted
-projections, claim proposition indexing, CLI policies and dependent reports.
-Items 81 and 340 track wider adoption. Items 1315 and 1316 track release and
-scheduled reconciliation, 781 refusal coverage, and 809 stale report marking.
+projections, claim proposition indexing, CLI policies, dependent reports,
+handover adoption queries (item 81), refusal coverage (item 781), stale report
+marking (item 809), deleted-origin foreign-hold release (item 1315) and
+scheduled reconciliation (item 1316). Item 340 tracks maintained-analysis
+integration.
 
 Phase 1 delivers the version 1 RDF resource profile under
 [`crates/sparkles/resources/evidence/v1`](../../crates/sparkles/resources/evidence/v1/README.md).
@@ -2360,8 +2362,8 @@ finding the changes that the principal's feed cannot show.
 
 A rewrite spends tokens within `tokensPerDay` like any other. When the budget stops a
 run, a report waiting for its rewrite keeps its earlier citations, which name what it
-read at its `gr:sourceCommit`, until a later run writes it. Roadmap item 809 marks such
-a report `stale` while it waits.
+read at its `gr:sourceCommit`, until a later run writes it; item 809 closed this gap by
+marking such a budget-deferred report `stale` when cited evidence has ended while it waits.
 
 #### Reading reports
 

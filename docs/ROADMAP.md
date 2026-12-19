@@ -69,9 +69,9 @@ authorized hybrid search against the best matches the caller may see. Deliver
 the agent memory reference workflow (Demo 2.1), resource catalog licence gates,
 merge requests and gate suites, asynchronous graph, branch and inferred views,
 maintained SHACL rules, default-route classification confirmations, the derived
-materialization layer with canonical `owl:sameAs` representatives, partitioned
-vocabularies with tiered hot/cold storage segments for 1B–100B+ scale (`E11`)
-and factorized join estimation (`E12`).
+materialization layer with canonical `owl:sameAs` representatives, serial WAL
+latency recovery ahead of partitioned vocabularies and tiered hot/cold storage
+segments for 1B–100B+ scale (`E11`) and factorized join estimation (`E12`).
 [Wave E workstreams and targets](ROADMAP-DETAILS.md#wave-e-competitive-benchmarks-and-scale-optimization)
 
 ### Wave F. Bindings parity, web UI and operational completion
@@ -91,7 +91,7 @@ and embedded startup checks, then finalize the release documentation.
 Defer high-effort breadth, multi-quarter engine rewrites and long-tail
 optimizations until v1 workloads demonstrate demand. Wave G retains deferred
 work across replication and two-way Git remotes, virtual graphs, fragment
-composition and serial-WAL follow-ups, commit-time views, full native OWL 2 DL
+composition, commit-time views, full native OWL 2 DL
 tableau search and outlier tuning, desktop and heavy UI expansion, multimodal
 and local model runtimes, additional query languages, extra comparators and
 demos, and post-merge optimization backlogs, alongside the deferred tail phases

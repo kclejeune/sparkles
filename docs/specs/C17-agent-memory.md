@@ -11,8 +11,9 @@
 > grants and their optional expiry. The server model calls sketched as Phase 2 in §10
 > were superseded by [C18](C18-natural-language-questions-and-ingest/README.md). The
 > dataset setting for scratch expiry, expiry under stdio, the limit per principal, the
-> warnings before deletion and the `keep` option of scratch branches have shipped. The
-> shared evidence profile remains under item 81.
+> warnings before deletion and the `keep` option of scratch branches have shipped,
+> and item 81 qualified C17 handover adoption queries over the shared C25 evidence
+> profile.
 >
 > **User docs:** [API: MCP tools](../API.md#tools) ·
 > [API: Memory writes](../API.md#memory-writes) ·

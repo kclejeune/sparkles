@@ -485,9 +485,10 @@ The provider-neutral `bench:remote`, `bench:remote-writes` and `bench:jena-remot
 commands accept an explicit admitted `boat:bx_ID` worker, as do build hosts, partitioned
 test shares and gate hosts. [REMOTE-EXECUTORS.md](REMOTE-EXECUTORS.md) covers
 qualification, job environments, warm reuse, artifact transport and cleanup. The batch
-query screen runs on an admitted Boat worker (`mise run bench:remote --executor boat:bx_ID
---build-host boat:bx_ID origin/main HEAD`) as the screen of record; small or contested
-effects are checked on an Intel host, as [BENCHMARKING.md](BENCHMARKING.md) describes. The
+query screen runs on a quiet Intel host (`atlas` or `forge`) as the screen of record,
+while `mise run bench:remote --executor boat:bx_ID --build-host boat:bx_ID origin/main HEAD`
+provides an approximate quick screen on an admitted Boat worker, as
+[BENCHMARKING.md](BENCHMARKING.md) describes. The
 retired `bench:nsc` tasks are unsupported. Changing placement preserves tests, benchmark
 comparability and acceptance criteria.
 

@@ -2,11 +2,13 @@
 
 > **Status:** implemented in part
 >
-> **Phases:** Phase 1 is complete. Version 1 profile resources, shapes, fixtures and
-> stored-query templates are available. Authenticated claim proposals assign
-> server-owned local availability, refuse backdating and carry validity records. Phase
-> 2's projection helper and event-time UI, and Phase 3's expiry integration, remain
-> planned. No temporal index is added.
+> **Phases:** Phase 1 and the Phase 2 backend are complete. Version 1 profile
+> resources, shapes, fixtures and stored-query templates are available,
+> authenticated claim proposals assign server-owned local availability, refuse
+> backdating and carry validity records, and the `temporal` settings kind and
+> `POST /{ds}/temporal/select` NDJSON validity projection helper have shipped.
+> Phase 2's event-time UI controls and Phase 3's C26 expiry and F22 invalidation
+> integration remain open under item 341. No temporal index is added.
 >
 > **User docs:** [Valid-time profile](../ai/graphrag-and-ingestion.md#valid-time-profile).
 >

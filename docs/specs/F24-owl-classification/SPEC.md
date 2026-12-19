@@ -5241,8 +5241,9 @@ also names the process's boot epoch, so if the persisted kept classification is 
 corrupt or stale after a restart, the next eligible automatic run can rebuild it.
 Startup skips a redundant run when an eligible succeeded checkpoint covers the head
 and the matching kept result is available. The [API restart contract](../../API.md#automatic-classification)
-details checkpoint eligibility. Each run stays in the
-ledger as a terminal record, and item 934 covers the retention of terminal records. A caller who does not
+details checkpoint eligibility. Terminal records in the ledger are subject to bounded
+30-day run-family retention protecting recovery and unresolved deliveries (closed in
+item 934). A caller who does not
 read every graph reads the setting without its payload and without the latest checkpoint.
 The classification reads a snapshot, so writers do not wait while a run classifies. The
 publication takes the writer for one commit, and while it holds it the publication encodes

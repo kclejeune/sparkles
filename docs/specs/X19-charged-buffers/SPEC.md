@@ -255,7 +255,9 @@ recorded above with their items. DISTINCT is on `Charged` buffers. Removing the 
 of its arena or of its one-column set, or admitting a growth only after it allocates,
 fails its fixtures. Its seven parity sweeps, one of them with rows that repeat across
 batches and spills, fit every budget they fitted before the move, with the answers they
-gave. Item 1192 covers the remaining operator migrations.
+gave. Every fixture in `cursor_memory_audit.rs` has since moved under
+`Allowance::EXACT` (see below), while narrowed item 1192 (with item 1144) tracks
+the spooled merge writer's `create_charged` migration and criterion 4 timing.
 
 Item 1193 brought the external sort and deep offset fixtures within the exact
 allowance. The sort charges the column and ID buffers used by vocabulary
@@ -340,7 +342,10 @@ external sort are therefore complete. Raw tables and provenance live in
 [atlas-1193-elapsed-samples.tsv](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/atlas-1193-elapsed-samples.tsv)
 and
 [forge-ab-55cfccef0-b6365e2e8-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md).
-Item 1187 covers the in-memory sort and shared expression decoding.
+In-memory sort and filter key decoding have since settled to `Allowance::EXACT`
+in `cursor_memory_audit.rs` (see below), while narrowed item 1187 tracks criterion
+4 instruction counts and Intel timing in both modes and item 453 tracks eager
+arithmetic `FILTER` heap parity.
 
 Roadmap item 1183 shipped with the move of DISTINCT. A timing run on `forge` compared
 74f229b9, the build before the move, with 62f72e53 at 1.05M quads, with one Rayon thread
@@ -362,24 +367,37 @@ jobs of the GitHub workflow.
 ### Grouping, sort-key decode and remaining cursor operators
 
 Wave D5 (`ccf486be6`: `abe90e8db`, `e389a111c`, `31c6cf15c`, `5c8ba0a43`, `4b06923f9`,
-`f0accc029`, `ee08e9123`, `47003aca5`) completed items 1185, 1187, 1192 and 1320:
+`f0accc029`, `ee08e9123`, `47003aca5`) closed item 1320 and brought every fixture in
+`crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` under `Allowance::EXACT`,
+while leaving narrowed items 1144, 1185, 1187 and 1192 open in `D10` for the
+spooled merge writer and acceptance criterion 4 timing:
 
-- **Grouping and aggregates (item 1185).** `crates/sparkles-core/src/sparql/group/op.rs`,
+- **Grouping and aggregates (item 1185 core).** `crates/sparkles-core/src/sparql/group/op.rs`,
   `crates/sparkles-core/src/sparql/group/acc.rs` and `crates/sparkles-core/src/sparql/cursor/group.rs`
   charge grouping keys, growing aggregates, spill jobs and frame storage before
-  allocation across both eager and cursor execution.
-- **Decoded sort and filter keys (item 1187).** `crates/sparkles-core/src/sparql/exprcache.rs`
+  allocation across both eager and cursor execution. Item 1185 remains open for
+  criterion 4 unbounded instruction counts and Intel timing confirmation.
+- **Decoded sort and filter keys (item 1187 core).** `crates/sparkles-core/src/sparql/exprcache.rs`
   and `crates/sparkles-core/src/sparql/sortkey.rs` admit the decode bound and settle
-  decoded `ORDER BY` and `FILTER` keys to their built sizes.
-- **Remaining cursor operators and BIND reuse (items 1192, 1320).** Spill file credit
-  stays held through the last reader while frame decompression and pending directories
-  are admitted before growth (`crates/sparkles-core/src/spill.rs`,
+  decoded `ORDER BY` and `FILTER` keys to their built sizes. Item 1187 remains open
+  for criterion 4 instruction counts and Intel timing of `ORDER BY` and `FILTER`
+  queries in both modes, and item 453 tracks heap parity for the eager arithmetic
+  `FILTER` (`cursor_memory_audit.rs`, `eager_order_and_filter_fit_their_decoded_keys`).
+- **Audited cursor operators and BIND reuse (item 1320; items 1144, 1192 cores).**
+  Spill file credit stays held through the last reader while frame decompression
+  and pending directories are admitted before growth (`crates/sparkles-core/src/spill.rs`,
   `crates/sparkles-core/src/sparql/cursor/joinspill.rs`,
   `crates/sparkles-core/src/sparql/cursor/merge.rs`,
   `crates/sparkles-core/src/sparql/cursor/extsort.rs`). `crates/sparkles-core/src/sparql/cursor/bind.rs`
-  admits distinct BIND misses as they grow and caps retained reservation steps. Every
-  fixture in `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` now runs
-  under `Allowance::EXACT` with all per-operator excess allowances removed.
+  admits distinct BIND misses as they grow and caps retained reservation steps
+  (closing item 1320). Every fixture in
+  `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` passes
+  `Allowance::EXACT` with per-operator excess allowances removed. The spooled
+  merge writer in `crates/sparkles-core/src/sparql/cursor/merge.rs` still calls
+  uncharged `create` instead of `create_charged`, so
+  `crates/sparkles-core/tests/heap_audit/cursor_alloc_audit.rs` retains
+  `SPOOLED_ALLOWED` under narrowed items 1144 and 1192, and item 1192 also tracks
+  criterion 4 instruction counts and Intel timing for the moved cursor operators.
 
 ## Provenance
 

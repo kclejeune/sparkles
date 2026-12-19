@@ -1193,7 +1193,8 @@ the circuits.
   is checkpointed too. The fingerprint covers the compiler version, the id, the
   normalized query, the access, the sink and whether the default graph is the union of
   the named graphs, so a changed spec or setting builds the circuit again. View
-  checkpoints do not cover the union setting, which item 507 adds. A file of
+  checkpoints originally omitted the union setting; item 507 closed this gap (see
+  [Global caps, lazy streaming and snapshot containment](#global-caps-lazy-streaming-and-snapshot-containment)). A file of
   another format is left in place and the circuit is built from the data, which a test
   checks. A checkpoint is never written over a file of another format at the same
   commit, for views as well.
@@ -1871,8 +1872,9 @@ not attached, because it is suspended, failed to attach or waits for the next ro
 no principal resolved under the current policy, so it is decided as a view that reads
 every quad. Only an unrestricted caller or a `view:{name}` grant reads it then, and a
 contained caller is refused until the view is attached again, including the moment after
-a policy reload or a new host while the next round attaches it. Item 1348 tracks deciding
-such a view on its principal under the current policy. Decisions are cached per
+a policy reload or a new host while the next round attaches it. Item 1348 subsequently
+closed this by deciding detached views on their principal under the current policy with
+redacted errors (see [Global caps, lazy streaming and snapshot containment](#global-caps-lazy-streaming-and-snapshot-containment)). Decisions are cached per
 view name, caller grant set and principal grant set, and whether the caller's guards are
 decided at each snapshot. An entry is found by a hash of all four and used only when all
 four are equal to the request's, so a change of the caller's grants, of the view's
@@ -1959,14 +1961,15 @@ the JSON audit lines, the records of allowed and refused management including an
 callers with dataset visibility, metadata decided on the state it reports across a
 replacement, and the reduced reason of a suspended view.
 
-The comparison of IRI patterns is incomplete. A caller pattern with literal text between
-two `*`, such as `http://*/data/*`, proves no containment of another pattern, and an
-excluded pattern or guard of the caller that may overlap a principal's pattern refuses
-unless the principal excludes it too. Such reads are refused rather than allowed, and
-[ROADMAP](../ROADMAP.md) item 1346 tracks a complete pattern comparison. Callers whose
+The initial comparison of IRI patterns was incomplete. A caller pattern with literal text between
+two `*`, such as `http://*/data/*`, proved no containment of another pattern, and an
+excluded pattern or guard of the caller that might overlap a principal's pattern refused
+unless the principal excluded it too. Item 1346 closed complete IRI-pattern comparison
+with bounded glob-automaton containment. Callers whose
 guards bind under a pattern protection, patterns that `Protection::stable` cannot
-prove stable, and protections whose patterns use `MIN` or `MAX` are refused containment
-too, and item 1347 tracks deciding them without that refusal.
+prove stable, and protections whose patterns use `MIN` or `MAX` were also refused
+containment until item 1347 added build-time mask snapshot containment (see
+[Global caps, lazy streaming and snapshot containment](#global-caps-lazy-streaming-and-snapshot-containment)).
 
 ### Global caps, lazy streaming and snapshot containment
 

@@ -23,8 +23,10 @@ default gate host.
 ## Qualification boundary
 
 The Boat transport and workload adapters are separate from provider qualification. The
-batch query screen runs on Boat and is the only screen of record; Namespace is retired and
-not used. Local contract tests check quoting, exact source identities, result bounds and
+batch query screen on a quiet Intel host (`atlas` or `forge`) is the screen of record,
+while a screen on an admitted Boat worker is an approximate quick screen that decides
+nothing; Namespace is retired and not used. Local contract tests check quoting, exact
+source identities, result bounds and
 cleanup, without establishing provider behavior or performance equivalence. Remaining
 command qualification and a write screen are tracked in [ROADMAP.md](ROADMAP.md) (items
 762 and 1134).

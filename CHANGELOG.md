@@ -25,11 +25,12 @@
   Git sync commits, merges and prefix updates under the run's live lease
   (item 1600). Item 935 remains open for the quiet Intel idle-overhead check.
 - **Glibc floor, Intel timing kit, Namespace retirement and test determinism
-  (items 800, 1159, 1240; items 527, 762, 1134 cores).** Landed in `45bef3bf1`
+  (items 800, 1159; items 527, 762, 1134, 1240 cores).** Landed in `45bef3bf1`
   (`277fbba15`, `1784adaa2`). Enforced the `manylinux_2_28` glibc floor and static
   musl server builds with ELF symbol-version checks in CI (item 800), unified
   `scripts/timing-kit.py` with execution-window instruction counters and
-  core-pinned short-query reasoning latency (item 1240), bumped the flake `mise`
+  core-pinned short-query reasoning latency (item 1240 core; optional active early
+  stopping qualification remains open in `D9`), bumped the flake `mise`
   version and verified Playwright Chromium in `scripts/check-chromium.sh`
   (item 1159), retired all `nsc-*` scripts and `SPARKLES_NSC_*` settings in favor
   of `scripts/bench-remote.sh`, `scripts/writes-remote.sh`, `scripts/build-host.sh`
@@ -37,7 +38,9 @@
   (item 1134; live Boat/local A/A noise record remains open), hardened Boat disk
   watches and stable build paths (item 762 v1 core complete; Wave G tail remains),
   and removed flaky retries from `.config/nextest.toml` with deterministic waits
-  across workspace tests (item 527; quiet-host F05 A5 p99 < 5 ms check remains).
+  across workspace tests (item 527; both quiet-host F05 A5 p99 < 5 ms backup
+  lock-hold checks in `crates/sparkles-backup/src/restore/tests.rs` and
+  `crates/sparkles-core/src/store/backup.rs` remain open).
 - **Incremental view caps, lazy `ViewRows` streaming and snapshot containment
   (items 224, 430, 507, 545, 1346–1348; item 226 regression).** Landed in
   `b38dc82ea` (`329b2b1e3`, `ad519cf43`). Enforced server-wide `--max-live-queries`
@@ -62,20 +65,26 @@
   (item 1756). External quiet Intel and Nemo gates remain open under items 836
   and 837.
 - **X19 charged buffers, strict decode Wave 3 and cursor correctness (items 441,
-  1051, 1103, 1104, 1124, 1137, 1144, 1173, 1175, 1185, 1187, 1192, 1196, 1211,
-  1308, 1320).** Landed in `ccf486be6` (`9fd93a818`–`47003aca5`). Moved grouping,
-  sort/filter key decoding, spill files, BIND miss admission and all remaining
-  cursor operators onto exact pre-allocation `Charged` buffers with all fixtures
-  in `cursor_memory_audit.rs` passing `Allowance::EXACT` (items 1185, 1187, 1192,
-  1320), completed strict decoding Wave 3 with scoped `FILTER` description credit
-  and retired the unused FFI decode bypass (item 1308), bounded shared root-scan
-  headroom by `Vocab::max_key_bound` and reconstruction scratch (item 1051),
-  closed eager/cursor history admission, deleted-segment conflicts and read-only
-  newest-first walks (items 1124, 1173, 1175), unified `CountJoin` work limits
-  (item 1103), closed remote `SERVICE`/`LATERAL` admission parity (item 1104),
-  fixed whole-piece ordered top-k ties (item 441), post-`EXISTS` variable-map
-  sizing (item 1137), spooled merge frame bounds (item 1144), live timezone cache
-  exclusion (item 1196), and RDFS initial-binding scoping (item 1211).
+  1051, 1104, 1124, 1137, 1173, 1175, 1196, 1211, 1308, 1320; items 1144, 1185,
+  1187, 1192 cores; item 1103 earlier in `1c0c1e065`).** Landed in `ccf486be6`
+  (`9fd93a818`–`47003aca5`). Moved grouping, sort/filter key decoding, spill
+  reading, BIND miss admission and the audited cursor operators onto pre-allocation
+  `Charged` buffers so every fixture in `cursor_memory_audit.rs` passes
+  `Allowance::EXACT` (item 1320 closed; narrowed items 1144, 1185, 1187 and 1192
+  remain open in `D10` for the spooled merge writer's `create_charged` migration
+  and `cursor_alloc_audit.rs` `SPOOLED_ALLOWED` tightening plus X19 criterion 4
+  instruction counts and Intel timing, including `ORDER BY` and `FILTER` in both
+  modes, while item 453 tracks eager arithmetic `FILTER` heap parity), completed
+  strict decoding Wave 3 with scoped `FILTER` description credit and retired the
+  unused FFI decode bypass (item 1308), bounded shared root-scan headroom by
+  `Vocab::max_key_bound` and reconstruction scratch (item 1051), closed
+  eager/cursor history admission, deleted-segment conflicts and read-only
+  newest-first walks (items 1124, 1173, 1175), closed remote `SERVICE`/`LATERAL`
+  admission parity (item 1104), fixed whole-piece ordered top-k ties (item 441),
+  post-`EXISTS` variable-map sizing (item 1137), sealed-header merge frame bounds
+  (item 1144 core), live timezone cache exclusion (item 1196), and RDFS
+  initial-binding scoping (item 1211). Item 1103 (`CountJoin` and eager
+  `max_rows_produced` alignment) had already landed earlier in `1c0c1e065`.
 - **Rust store API.** Set `StoreOptions::replay_progress` to `None` in existing
   struct literals or use `..Default::default()`. To track replay, pass the handle
   in these options to `Store::open_with_index_settings` or `Store::open_existing`.
