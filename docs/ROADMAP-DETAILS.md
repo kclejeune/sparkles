@@ -1563,9 +1563,10 @@ recovery and Wave D deadline of 2026-12-31, never pooled across hosts):
   recovery: count both queries merge by merge in `cc94ac7f..bccc5f7b` with
   `mise run bench:request-insn`, time the culprit on one Intel host if flat,
   and recover by 2026-12-31.
-- Hashed streamed conditional OPTIONAL and `distinct-join` on `atlas` (`321508fe..8baa5686`, join
-  kernels; formerly item 873): hashed streamed `optional-cond.rq` (with
-  `merge_left_join` off) at 1M people (`47.3` vs `43.4 ms`, `+9.0%`) and
+- Hashed streamed conditional OPTIONAL and `distinct-join` on `atlas` (item
+  825's join-kernel library against the build before it, recorded with batch 17
+  merge `06ca04ef5`; formerly item 873): hashed streamed `optional-cond.rq`
+  (with `merge_left_join` off) at 1M people (`47.3` vs `43.4 ms`, `+9.0%`) and
   `distinct-join` at 100k people (`0.24 ms`, `+7.0%`). Named recovery: profile
   both against the shared join kernels and restore earlier times by 2026-12-31.
 - Fixed join-kernel cost on tiny queries on `forge` (formerly item 856): the
@@ -1585,10 +1586,10 @@ recovery and Wave D deadline of 2026-12-31, never pooled across hosts):
   plans, profile shared cursor buffer accounting and bisect item 85 commits by
   2026-12-31.
 - Mode-neutral sort-key cost on streamed `expr-order-key` on `forge`
-  (`be727388..58bbfca5`, Stage 4 at 10.5M triples, 12t, 4 rounds each order;
-  formerly item 680): `1.045×` (`+0.49 ms` of `10.8 ms`; `1.019×` at 1.05M).
-  Named recovery: profile cursor sort over dense integer slots and per-distinct
-  key evaluation and recover by 2026-12-31.
+  (`be727388` against the final Stage 4 build at 10.5M triples, 12t, 4 rounds
+  each order; formerly item 680): `1.045×` (`+0.49 ms` of `10.8 ms`; `1.019×`
+  at 1.05M). Named recovery: profile cursor sort over dense integer slots and
+  per-distinct key evaluation and recover by 2026-12-31.
 - Dependency-refresh `expr-order-key` cost on `forge` (`6d55f1e6..6724abe9`,
   matched-build control; formerly item 748): `1.104797` to `1.120524 ms`
   execution (`+1.4%`, HTTP wall unchanged). Named recovery: attribute and
@@ -1621,15 +1622,17 @@ recovery and Wave D deadline of 2026-12-31, never pooled across hosts):
   overhead and recover by 2026-12-31.
 - Unplaced filter and join costs from items 678, 1069 and 1140 (formerly item
   1089): on `forge`, item 678 (`7e272f4d..75a70587`) and item 1069
-  (`c0948014..3a8b7adb`) leave `+0.2–2.9%` 1t costs and `+1.4%` 12t
+  (`c0948014..174de1f8` on the 37-query 1t screen and `c0948014..3a8b7adb` on
+  12t `str-filter-two`) leave `+0.2–2.9%` 1t costs and `+1.4%` 12t
   `str-filter-two` plus sub-0.3 ms `employee-docs`, `star-lookup` and `minus`
   leads; on `atlas` (`a643de75..329f82f9`), six 1t observations at unchanged or
   lower instruction counts with eager `str-pair-colleague` awaiting confirmation
   (full per-query list in [X14 Outcome](specs/X14-unified-executor/SPEC.md#outcome)).
   Named recovery: profile on Intel, move join-loop alignment lines to item 696,
   and recover kept-path costs by 2026-12-31.
-- Stage 4 eager filter and aggregate costs on `forge` (`005df56d..58bbfca5`,
-  12t, unchanged after item 679; formerly item 682; listed in
+- Stage 4 eager filter and aggregate costs on `forge` (`005df56d..b4d59853` at
+  10.5M and `005df56d..d1f3d8b5` at 1.05M, 12t, unchanged after item 679;
+  formerly item 682; listed in
   [X14 Outcome](specs/X14-unified-executor/SPEC.md#per-query-costs-after-stage-4)):
   at 10.5M, eager `subquery-agg` `1.040×`, `lang-filter` `1.026×`, `regex-iri`
   `1.021×` and `expr-bind-group` `1.020×`; at 1.05M, eager `regex-iri`
