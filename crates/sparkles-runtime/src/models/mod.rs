@@ -866,6 +866,36 @@ impl Models {
         cancel: Option<&Arc<AtomicBool>>,
         on_abandoned: Option<Arc<dyn Fn(admission::Usage, u64, Option<f64>) + Send + Sync>>,
     ) -> Result<Answer, Failure> {
+        self.call_prompt_with_routing(
+            role,
+            pair,
+            prompt,
+            turns,
+            None,
+            out,
+            deadline,
+            admission,
+            cancel,
+            on_abandoned,
+        )
+    }
+
+    /// Like [`Self::call_prompt_with_turns`], with an opaque cache routing key
+    /// shared by all attempts for the same prompt prefix.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn call_prompt_with_routing(
+        &self,
+        role: Option<Role>,
+        pair: &Pair,
+        prompt: &Prompt,
+        turns: Option<&[String]>,
+        prompt_cache_key: Option<String>,
+        out: &OutputSchema,
+        deadline: Instant,
+        admission: Option<&dyn admission::Admission>,
+        cancel: Option<&Arc<AtomicBool>>,
+        on_abandoned: Option<Arc<dyn Fn(admission::Usage, u64, Option<f64>) + Send + Sync>>,
+    ) -> Result<Answer, Failure> {
         let mut rec = StepRecord {
             role,
             provider: pair.provider.clone(),
@@ -1073,6 +1103,7 @@ impl Models {
                 let call_deadline = now + left;
                 let req = ChatRequest {
                     model: pair.model.clone(),
+                    prompt_cache_key: prompt_cache_key.clone(),
                     system: prompt.system.clone(),
                     messages: messages.clone(),
                     schema: Some((out.name.to_string(), out.schema.clone())),

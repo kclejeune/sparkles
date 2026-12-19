@@ -81,6 +81,8 @@ impl Message {
 #[derive(Clone, Debug)]
 pub struct ChatRequest {
     pub model: String,
+    /// Opaque routing hint for an OpenAI prompt prefix.
+    pub prompt_cache_key: Option<String>,
     pub system: Vec<Part>,
     pub messages: Vec<Message>,
     /// the JSON Schema the answer must match, with a name for the protocols that need
@@ -254,6 +256,24 @@ fn anthropic_content(parts: &[Part], kept: &[usize], ttl: CacheTtl) -> Value {
     Value::Array(blocks)
 }
 
+/// The protocol alone does not identify OpenAI. A loopback proxy must explicitly
+/// name its upstream, since it can also serve other Chat Completions providers.
+fn accepts_prompt_cache_key(p: &ProviderConfig, model: &str) -> bool {
+    if model.starts_with("gemini-") || p.prompt_caching.and_then(|c| c.enabled) == Some(false) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(&p.endpoint) else {
+        return false;
+    };
+    match (url.scheme(), url.host_str()) {
+        ("https", Some("api.openai.com")) => true,
+        ("http", Some("127.0.0.1")) => p.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("X-Sparkles-Upstream") && value == "api.openai.com"
+        }),
+        _ => false,
+    }
+}
+
 /// The request body and URL of a call, for its provider's kind.
 pub fn build(p: &ProviderConfig, req: &ChatRequest) -> (String, Value) {
     let base = p.endpoint.trim_end_matches('/');
@@ -299,6 +319,11 @@ pub fn build(p: &ProviderConfig, req: &ChatRequest) -> (String, Value) {
                     .map(|m| json!({"role": m.role, "content": m.text()})),
             );
             let mut body = json!({ "model": req.model, "messages": messages });
+            if let Some(key) = &req.prompt_cache_key
+                && accepts_prompt_cache_key(p, &req.model)
+            {
+                body["prompt_cache_key"] = json!(key);
+            }
             // a reasoning model counts its reasoning in max_completion_tokens and
             // refuses max_tokens
             match req.reasoning_effort {

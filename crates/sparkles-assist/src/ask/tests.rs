@@ -297,6 +297,10 @@ fn gemini_reuses_complete_grounding_question_and_repair_messages() {
     assert_eq!(run(&s, &m, &o).0["outcome"], "answered");
     let reqs = mock.requests();
     assert_eq!(reqs.len(), 5);
+    assert!(
+        reqs.iter()
+            .all(|r| r.body.get("prompt_cache_key").is_none())
+    );
     let messages: Vec<_> = reqs
         .iter()
         .map(|r| r.body["messages"].as_array().unwrap())
@@ -393,12 +397,62 @@ fn clarification_iri_adds_evidence_after_the_original_question() {
 }
 
 #[test]
+fn openai_routes_questions_clarifications_and_repairs_by_dataset_prefix() {
+    let s = server(ORG);
+    let mut clarify: Value = serde_json::from_str(&draft("")).unwrap();
+    clarify["clarify"] = json!({"question":"Which units?", "choices":["teams","organizations"]});
+    let mock = scripted(
+        vec![
+            clarify.to_string(),
+            draft("SELECT ?o WHERE { ?o a ex:Organisation }"),
+            draft("SELECT ?o WHERE { ?o a ex:Organization }"),
+        ],
+        json!({}),
+    );
+    // The evaluation proxy explicitly identifies its upstream on loopback.
+    let mut m = models(&format!("{}/v1", mock.url()), json!({}));
+    let provider = m.config.providers.get_mut("mock").unwrap();
+    provider
+        .headers
+        .insert("X-Sparkles-Upstream".into(), "api.openai.com".into());
+    provider.prompt_caching = Some(serde_json::from_value(json!({"enabled":true})).unwrap());
+    let mut o = AskOptions {
+        summary: false,
+        pairs: [Role::Draft, Role::Repair]
+            .into_iter()
+            .map(|role| (role, Pair::new("mock", "gpt-6.2-sol")))
+            .collect(),
+        ..opts("List the units")
+    };
+    assert_eq!(run(&s, &m, &o).0["outcome"], "clarify");
+    o.clarification = Some("organizations".into());
+    assert_eq!(run(&s, &m, &o).0["outcome"], "answered");
+    o.clarification = None;
+    o.question = "Who is on the payments team?".into();
+    assert_eq!(run(&s, &m, &o).0["outcome"], "answered");
+    let changed = server(&format!("{ORG}\nres:ana a ex:Manager ."));
+    assert_eq!(run(&changed, &m, &o).0["outcome"], "answered");
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 5);
+    let key = |i: usize| reqs[i].body["prompt_cache_key"].as_str().unwrap();
+    let suffix = key(0).strip_prefix("sparkles-ask-").unwrap();
+    assert!(key(0).len() <= 64 && suffix.len() == 24);
+    assert!(suffix.bytes().all(|c| c.is_ascii_hexdigit()));
+    for i in 1..=3 {
+        assert_eq!(key(0), key(i));
+    }
+    assert_eq!(reqs[2].body["messages"].as_array().unwrap().len(), 3);
+    assert_ne!(key(3), key(4));
+}
+
+#[test]
 fn ordinary_openai_and_anthropic_keep_their_ask_cache_boundaries() {
     use crate::models::Kind;
     let s = server(ORG);
     for (kind, model, enabled) in [
         (Kind::Openai, "gemini-helium", false),
         (Kind::Openai, "other", true),
+        (Kind::Openai, "gpt-6.2-sol", true),
         (Kind::Anthropic, "gemini-helium", true),
     ] {
         let mock = MockModel::start(move |_, _| {
@@ -422,6 +476,10 @@ fn ordinary_openai_and_anthropic_keep_their_ask_cache_boundaries() {
         let _ = run(&s, &m, &o);
         let reqs = mock.requests();
         assert_eq!(reqs.len(), 3);
+        assert!(
+            reqs.iter()
+                .all(|r| r.body.get("prompt_cache_key").is_none())
+        );
         let first = reqs[0].body["messages"].as_array().unwrap();
         let second = reqs[1].body["messages"].as_array().unwrap();
         if kind == Kind::Anthropic {
