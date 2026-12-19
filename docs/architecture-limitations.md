@@ -19,7 +19,7 @@ This page consolidates the current storage, versioning, and execution boundaries
 - Bulk commits above 1,000,000 quads into populated stores log counts only in the change log, and immediate post-load crashes can omit change-log entries.
 - Direct Rust branch mutations detect conflicts on the calling thread only.
 - Multiple `TX … TC` blocks in an RDF Patch commit together, and Sparkles lacks cross-dataset blank-node targeting, rotating patch logs, and two-way remotes. [Replicas](operations/README.md#replication) follow `main` only.
-- Git sync imports hold both the tracking branch and repository tree in memory (roughly 3× the larger), clones and restores omit `git-sync.json`, `--git-sync-root` is shared across remotes, webhooks are unthrottled, and a pre-publication lease expiry window exists.
+- Git sync imports hold both the tracking branch and repository tree in memory (roughly 3× the larger), clones and restores omit `git-sync.json`, `--git-sync-root` is shared across remotes, and webhooks are unthrottled.
 - [Change requests](API.md#change-requests) cover governed vocabularies only.
 
 ## Query and reasoning internals

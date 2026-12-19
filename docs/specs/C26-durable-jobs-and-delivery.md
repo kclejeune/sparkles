@@ -880,9 +880,8 @@ accepted with and keeps that policy when its definition is edited or removed. A 
 operation by a caller with no part in the run answers as for an unknown run. A submission
 revalidates its definition against the settings admitted under the writer, pins at most
 4096 inputs, and takes its source hold for publication inside the commit. `maxQueued` and
-the sum of the definitions' concurrency are bounded to the 4096 runs one scan reads
-exactly, and a scan that is cut short refuses admission and dispatch instead of
-undercounting. Claims take the eligible run with the lowest submission sequence. A run's
+definition concurrency are tracked by the rebuildable dispatch index without the earlier
+4096-run scan cap. Claims take the eligible run with the lowest submission sequence. A run's
 definition revision is the digest of the definition's canonical JSON, and a run whose
 definition changed is not claimed. Input commits are pinned by a source hold under the
 run's id and released at the terminal state, and kept while the run waits to retry. A
@@ -920,7 +919,8 @@ hidden ledger graph is gone. The memory of the control state is the price of tha
 exclusion. Each record is resident once in the map, the jobs settings' `maxControlBytes`
 bounds the state at 256 MiB by default and at most 16 GiB, and a submission that would
 pass the bound is refused as `jobs-overloaded` while transitions of admitted runs never
-are. Terminal records stay in the state until the retention of item 934.
+are. Terminal records are collected after 30 days once no recovery record or unresolved
+delivery still depends on them.
 
 A backup capture records the control state and the log header under the writer lock. It
 renders `control.bin` with an origin that names the captured dataset and commit, copies
@@ -955,17 +955,26 @@ log for what happens at a synchronization error or a power loss, which they do n
 so A18 is argued by §7.2 and not tested. A20's concurrent reader is argued by the order in
 which the control state is published after the snapshot.
 
-Several parts of the design wait for later items. The dispatcher scans the committed ledger
-by state within the bound of 4096 runs per state instead of keeping a ready-time index,
-inspection has no cursor, quotas are per dataset and a server shutdown does not fence
-run claims. Item 902 covers these limitations. The HTTP publication authority fence orders revocation and policy
-reload against the commit. A submission is refused when the submitter's own
-view cannot write a definition graph, but the submitter's effective grants are not
-recorded and intersected with the worker's at claim and publication, which item 903 adds.
-Terminal records are retained without a bound in time, which item 934 covers, and the
-overhead of the control log and its checkpoints is measured under item 935. Current task
-records and the C21 operator notification queue remain process-local. The analysis and
-batch kinds are items 899 and 900, and the bindings, MCP and UI are item 901.
+Several parts of the design wait for later items. The idle overhead of the control log
+and its checkpoints is verified under item 935. Current task records and the C21
+operator notification queue remain process-local. The analysis and batch kinds are
+items 899 and 900, clones that keep job records are item 936, and the bindings, MCP and
+UI are item 901.
+
+Items 902, 903 and 934 landed in `2da17d795` (`2f53c723f`, `07b2e5b6d`).
+`crates/sparkles/src/jobs/index.rs` maintains a rebuildable in-memory dispatch index
+derived strictly from committed run headers (with periodic 60-second reconciliation),
+supporting ready-time dispatch, per-principal queued and retained bounds, cursor-paged
+listing across runs and deliveries, server shutdown claim fencing and writer-side
+authority publication fencing. Each submitted run records the submitter's effective
+graph grants, and claims and publications intersect the worker's current grants with the
+submitter's effective grants so a wider-granted worker cannot publish past a narrowed
+submitter. `crates/sparkles/src/jobs/retention.rs` collects terminal run families after
+the 30-day retention window (`RETENTION_MS`) in bounded control-only frames (at most
+128 runs and one quarter of `MAX_FRAME` per batch), rotating past pinned prefixes and
+retaining every record still required by active recovery, predecessor chains or
+unresolved deliveries while reporting `horizonMs` and `removed`. Item 935 remains open
+for the quiet Intel idle-overhead confirmation.
 
 The shared managed-write boundary of §2.3 and §7 is available from C25 Phase 2. Dataset
 reader 6 marks `managed.json`, a registry of owners whose graphs ordinary writes cannot

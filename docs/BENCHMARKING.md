@@ -68,13 +68,13 @@ binaries built with different C compilers differ on every request. A binary buil
 the Nix development shell with GCC 16.2 and Clang 21 ran 11 to 33 thousand fewer
 instructions per request than the same source built in the shell, enough to make small
 queries look slower on the other side. Build both revisions in `nix develop`.
-`scripts/nsc-bench.sh` reads the compilers from each binary's `.comment` section and
+`scripts/bench-remote.sh` reads the compilers from each binary's `.comment` section and
 refuses a pair whose compilers differ, and `readelf -p .comment` shows them for any other
 comparison.
 
 Build timed binaries with `MBX_LEARNED_INCREMENTAL=false`. Boxington's learned incremental
 reuse once compiled one side of an A/B pair with a `.text` section about 2% smaller, and
-that binary ran up to 12% to 19% slower on the same source. `scripts/nsc-build.sh` sets it
+that binary ran up to 12% to 19% slower on the same source. `scripts/screen-build.sh` sets it
 for every binary the query screen builds.
 
 Unrelated source changes can still move linked query code. Compare both variant
@@ -1000,7 +1000,7 @@ and none for the instruction counts and the W3C counts.
 A comparison against a baseline recorded on another day carries the host's run-to-run
 noise. A metric that a timing gate flags is therefore measured again in an interleaved
 A/B of the baseline build and the candidate on the same host, and it counts as a
-regression only if the A/B confirms it. For the matrix, `scripts/nsc-bench-remote.sh`
+regression only if the A/B confirms it. For the matrix, `scripts/screen-query-worker.sh`
 runs that A/B with `EXECUTION` set to the flagged mode, and
 `bench:remote --executor boat:bx_ID` with `--execution` does the same on a Boat worker
 for a first screen. A confirmed slowdown that a
@@ -1013,7 +1013,7 @@ processes, so their comparisons stand without an A/B.
 `mise run bench:executors` builds this checkout's release server and runs
 `scripts/bench-executors.sh` on it, which runs the 31 queries of `scripts/bench.sh` with `execution=eager` and with `execution=streaming` at 1.05M and
 10.5M triples, with 12 Rayon threads and with one. Each of the four cells runs
-`scripts/nsc-bench-remote.sh` on this host, with one binary, one shared store and two
+`scripts/screen-query-worker.sh` on this host, with one binary, one shared store and two
 variants that differ only in the execution mode. Two rounds of eager, streaming,
 streaming and eager each start a fresh server, and each server answers every query 3
 times untimed and 10 times timed. The one-thread cells pin the server to CPU 2 and the
@@ -1223,7 +1223,7 @@ moves far more between server processes than the screen's 3% same-binary bound a
 ### Timing runs on an Intel host
 
 `scripts/timing-kit.py` stages, checks and queues an interleaved timing run on `atlas` or
-`forge`. `stage` builds one run directory for `scripts/nsc-bench-remote.sh` from a base
+`forge`. `stage` builds one run directory for `scripts/screen-query-worker.sh` from a base
 binary and one or more tips. Tips that share the base, the data, the queries and the
 settings are timed in one run, in which every round runs the palindrome of the variants
 and the base's server processes serve every pair. Each pair gets its own summary, its own
@@ -1311,16 +1311,15 @@ name the loop.
 
 ### Query screens
 
-`bench:remote` runs `scripts/bench-remote.sh`, which hands its arguments to
-`scripts/nsc-bench.sh`. The script keeps its old name, and it compares the query times of
-two Sparkles builds on a Boat worker, so a relative A/B comparison does not have to wait
-for a quiet local machine. A and B are git revisions or paths to `sparkles` binaries. The
-script builds each revision before the timed run, from a `git archive` of the revision,
-either on this machine or on a build host, and caches the binary in
-`~/.cache/sparkles-nsc` (`SPARKLES_NSC_CACHE`). A local build uses whatever compilers the
-shell provides, so run it inside `nix develop`. The dataset comes from
-`scripts/gen-data.py` and is cached there as zstd. The queries are those of
-`scripts/bench.sh` except `export-500k`.
+`bench:remote` runs `scripts/bench-remote.sh`, which compares the query times of two
+Sparkles builds on an admitted Boat worker so a relative A/B comparison does not have
+to wait for a quiet local machine. A and B are git revisions or paths to `sparkles`
+binaries. The script builds each revision before the timed run, from a `git archive` of
+the revision, either on this machine or on a build host (`scripts/build-host.sh`), and
+caches the binary in `~/.cache/sparkles-screen` (`SPARKLES_SCREEN_CACHE`). A local
+build uses whatever compilers the shell provides, so run it inside `nix develop`. The
+dataset comes from `scripts/gen-data.py` and is cached there as zstd. The queries are
+those of `scripts/bench.sh` except `export-500k`.
 
 Revision builds use Boxington's shared immutable cache and a separate managed target
 for each archived source tree. The build and binary copy hold one target lease, so
@@ -1333,7 +1332,7 @@ reused only when its `build.txt` records the same cargo arguments, and an entry 
 that record is rebuilt. Compiler changes still require removing the entry by hand.
 
 Each build extracts its source into a private directory under
-`~/.cache/sparkles-nsc/src` and removes it when the run ends. The next build of the
+`~/.cache/sparkles-screen/src` and removes it when the run ends. The next build of the
 same entry also removes trees that killed runs left behind. A lock per cache entry
 under `locks` serializes builds of the same entry, and a build that outlives a killed
 run keeps the lock. A second run of the same commit and
@@ -1343,22 +1342,22 @@ different commits or arguments build at the same time. The script needs `flock`.
 The release link of the server takes about 10 GiB in one process, which can push a busy
 laptop out of memory. `--build-host` therefore moves the build to another machine over
 ssh. `--build-host local` builds on this machine, a host name builds on that host, and
-`auto` takes the first host listed in `SPARKLES_NSC_BUILD_HOSTS` that is reachable, whose
+`auto` takes the first host listed in `SPARKLES_SCREEN_BUILD_HOSTS` that is reachable, whose
 `~/lanes/.heavy.lock` is free, that runs no gate unit and that has 20 GiB free
-(`SPARKLES_NSC_BUILD_MIN_FREE_GB`). When every such host is busy, the build waits for the
+(`SPARKLES_SCREEN_BUILD_MIN_FREE_GB`). When every such host is busy, the build waits for the
 heavy lock of the first one, and the message says that `--build-host local` builds here
 instead. When no listed host can be reached, the run stops. Without the option, the run
-uses `auto` when `SPARKLES_NSC_BUILD_HOSTS` is set and builds locally otherwise. The
-variable comes from the environment or from a `SPARKLES_NSC_BUILD_HOSTS=` line in
-`~/.config/sparkles/nsc-build.env` (`SPARKLES_NSC_BUILD_CONFIG`). The benchmark host never
+uses `auto` when `SPARKLES_SCREEN_BUILD_HOSTS` is set and builds locally otherwise. The
+variable comes from the environment or from a `SPARKLES_SCREEN_BUILD_HOSTS=` line in
+`~/.config/sparkles/screen-build.env` (`SPARKLES_SCREEN_BUILD_CONFIG`). The benchmark host never
 builds, so `auto` skips it and naming it is refused.
 
 A remote build copies the archive of the commit, with the same placeholder `ui/build` as a
-local build, to a scratch directory under `~/lanes/nsc-build` on the host. The archive
+local build, to a scratch directory under `~/lanes/screen-build` on the host. The archive
 travels compressed with zstd, so the host needs `zstd` on its PATH, and a copy whose stream
 is cut off fails rather than leaving a partial tree. It builds there
-with `scripts/nsc-build.sh` under the host's own Boxington cache, inside a systemd user
-scope named `nsc-build-<commit>-<suffix>` with the gate's memory cap and 2 GiB of swap,
+with `scripts/screen-build.sh` under the host's own Boxington cache, inside a systemd user
+scope named `screen-build-<commit>-<suffix>` with the gate's memory cap and 2 GiB of swap,
 while it holds the host's heavy lock. On a Boat worker the cap is 12 GiB, the job that
 qualification admits, and the worker's user slice allows no swap, so the build has none. The
 server's final rustc peaks just above 12 GiB at any job count, so that cap runs it out of
@@ -1386,7 +1385,7 @@ mise run bench:remote --executor "$worker" --build-host "$worker" ba547b89 c2fe4
 scripts/bench-remote.sh --executor "$worker" --build-host "$worker" --people 1000000 --rounds 4 main my-branch   # 10.5M triples
 ```
 
-The script runs `scripts/nsc-bench-remote.sh` on the worker in a capped workload unit,
+The script runs `scripts/screen-query-worker.sh` on the worker in a capped workload unit,
 and that script needs only bash, busybox, curl and zstd. Each binary loads its own store
 from the same data. The remote script then runs four rounds of A, B, B, A (`--rounds`). Each of these runs a fresh server
 process pinned to CPU 2 with `RAYON_NUM_THREADS=1`, and the client and curl are pinned
@@ -1397,7 +1396,7 @@ off), which reduces the variation of the timings. In each server process every q
 server's execution time (`execMs` of `application/x-sparkles+json`) and curl's wall time.
 Before the first timed run, each binary's sorted TSV answer to every query is checksummed.
 
-The results go to `.artifacts/nsc-bench/<time>` (`--out`). `summary.md` has, for each
+The results go to `.artifacts/screen-query/<time>` (`--out`). `summary.md` has, for each
 query and for both measures, the medians of A and B, the ratio B/A, the ratio within
 each round and the spread of each binary between its server processes, followed by the
 geometric mean of the ratios. It also reports differing answers and both load times.
@@ -1430,16 +1429,17 @@ on their own.
 
 ### Write screens
 
-`bench:remote-writes` runs `scripts/writes-remote.sh`, which hands its arguments to
-`scripts/nsc-writes.sh`. No write screen on Boat or a local host has been qualified to
-replace the retired Namespace screen. The script stages write workloads before it starts its timed
-runs. Its revision builds use `SPARKLES_NSC_CACHE/writes-v2`, separately from the
+`bench:remote-writes` runs `scripts/writes-remote.sh` on local Linux or an admitted Boat
+worker (`scripts/screen-write-worker.sh`, summarized by `scripts/screen-write-summary.py`),
+replacing the retired Namespace screen. The script stages write workloads before it starts
+its timed runs and writes results under `.artifacts/screen-write/<time>.<suffix>` by
+default. Its revision builds use `SPARKLES_SCREEN_CACHE/writes-v2`, separately from the
 query harness. Each source commit and exact `--cargo-args` string has its own build key,
 target directory and cross-process lock. The lock covers publication, verification and
 compressed staging. Each staged revision binary has a `bin-<id>.build.json` recording its
 source, flags, build host, original compiler information and binary hash. `--build-host`
 works as for the query screens. A revision built on a build host goes through
-`scripts/nsc-build.sh` and the host's Boxington cache instead of its own target
+`scripts/screen-build.sh` and the host's Boxington cache instead of its own target
 directory, so it takes feature and dependency-resolution flags only. A cache hit reuses that
 original provenance. Missing or inconsistent receipts refuse reuse without deleting the
 entry.
@@ -1467,7 +1467,7 @@ machine whose synchronization takes a fraction of a millisecond shows the cost o
 device. Calibrate the delay on the host running the test. Measure reader tails on
 forge.
 
-`scripts/write-bench.rs` is the client of `scripts/nsc-writes.sh`. It sends each update
+`scripts/write-bench.rs` is the client of `scripts/writes-remote.sh`. It sends each update
 as one request on a kept-alive connection and requires distinct, contiguous receipts.
 It sends a request again on a new connection only when writing it failed or the server
 had closed the idle connection before it was sent. A request whose answer cannot be read

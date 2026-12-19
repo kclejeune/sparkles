@@ -359,6 +359,28 @@ the samples. The charged and DISTINCT unit tests ran on x86-64 only, together wi
 8-byte group rule run through its parameter, and a native ARM64 run waits for the ARM64
 jobs of the GitHub workflow.
 
+### Grouping, sort-key decode and remaining cursor operators
+
+Wave D5 (`ccf486be6`: `abe90e8db`, `e389a111c`, `31c6cf15c`, `5c8ba0a43`, `4b06923f9`,
+`f0accc029`, `ee08e9123`, `47003aca5`) completed items 1185, 1187, 1192 and 1320:
+
+- **Grouping and aggregates (item 1185).** `crates/sparkles-core/src/sparql/group/op.rs`,
+  `crates/sparkles-core/src/sparql/group/acc.rs` and `crates/sparkles-core/src/sparql/cursor/group.rs`
+  charge grouping keys, growing aggregates, spill jobs and frame storage before
+  allocation across both eager and cursor execution.
+- **Decoded sort and filter keys (item 1187).** `crates/sparkles-core/src/sparql/exprcache.rs`
+  and `crates/sparkles-core/src/sparql/sortkey.rs` admit the decode bound and settle
+  decoded `ORDER BY` and `FILTER` keys to their built sizes.
+- **Remaining cursor operators and BIND reuse (items 1192, 1320).** Spill file credit
+  stays held through the last reader while frame decompression and pending directories
+  are admitted before growth (`crates/sparkles-core/src/spill.rs`,
+  `crates/sparkles-core/src/sparql/cursor/joinspill.rs`,
+  `crates/sparkles-core/src/sparql/cursor/merge.rs`,
+  `crates/sparkles-core/src/sparql/cursor/extsort.rs`). `crates/sparkles-core/src/sparql/cursor/bind.rs`
+  admits distinct BIND misses as they grow and caps retained reservation steps. Every
+  fixture in `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` now runs
+  under `Allowance::EXACT` with all per-operator excess allowances removed.
+
 ## Provenance
 
 The design comes from Sparkles' own operators and their audits. It uses no outside

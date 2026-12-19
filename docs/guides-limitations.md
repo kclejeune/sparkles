@@ -17,10 +17,10 @@ This page consolidates the current technical and operational boundaries across a
 - Live queries are SSE-only, without WebSocket, MCP, Node.js, JVM, or UI views.
 - Large window offsets shift sorted vectors, window witnesses are unknown, and historical window reads are unordered.
 - Unordered `LIMIT`, unlimited `ORDER BY`, and `DISTINCT` on unprojected keys recompute, omit `position`, ignore `coalesceMs`, and resume with `reset`.
-- Property paths return one witness, unbound endpoints scan all step subjects, and restricted union-graph readers can briefly see stale zero-length `*` rows.
+- Property paths return one witness, and unbound endpoints scan all step subjects.
 - View maintenance is single-threaded per dataset.
 - Backups and persistent clones restore views suspended, while in-memory clones drop them.
-- Views skip disclosure-guarded graphs and refuse multi-wildcard or clock-reading protection patterns.
+- Views skip disclosure-guarded graphs and refuse non-stable (such as clock-reading) protection patterns.
 - The linter reads whole files, refuses inputs above `--max-bytes`, skips embedded SHACL in N-Triples, N-Quads, or ambiguous blank nodes, and skips JSON-LD `@index` queries, files over 8 MiB, or expansions above 4×.
 - Mappings run as imports only rather than virtual SQL, PostgreSQL, DuckDB, or Parquet queries, expose 20 SPARQL function maps, and run stored mappings synchronously without a UI page.
 - CSVW checks are strict, template lookups mint fresh blank nodes, and fractional or exponent JSON numbers lose their original spelling.
@@ -29,7 +29,7 @@ This page consolidates the current technical and operational boundaries across a
 ## Reasoning and validation
 
 - Datalog and materialization omit existential heads, standalone `?-` queries, generalized-fact proofs, and custom relations beside included OWL rules.
-- Derived facts write to `urn:x-sparkles:inferred`, history-less compaction forces a rebuild, and fallback `peakBytes` may omit an aborted peak.
+- Derived facts write to `urn:x-sparkles:inferred`, and history-less compaction forces a rebuild.
 - The next query rechecks edited OWL 2 QL ontologies, and rewrites past `budget.maxUnion` fall back to demand.
 - [Auto reasoning](API.md#query-time-reasoning) skips cost comparison, while demand reasoning rejects `DESCRIBE`, lacks views, and invalidates its cache per commit under universal rules.
 - Inferred visibility ignores provenance, Query table cells lack **Why?**, `why_empty` omits unbound targets, and witnesses rebuild on reload and may truncate.
@@ -62,10 +62,10 @@ This page consolidates the current technical and operational boundaries across a
 - Memory import skips Cursor SQLite and Copilot Chat, and Sparkles does not ship in-process memory APIs, shape templates, composite tools, framework adapters, or A2A skills.
 - Ingestion does not process images or audio, scanned PDFs require external OCR, and office conversion runs outside the query pool.
 - Spreadsheet IRI suggestions require exact or folded labels, and `confirmTokens` skips extra sheets.
-- Cross-dataset evidence holds can outlive deleted origins, and projection reconciliation runs on proposals only ([read preparation limits](server/README.md#read-view-preparation-limits)).
-- Offline shared-entity replay does not publish results, and the valid-time profile lacks automatic projections and a dedicated UI.
-- Daily token caps can delay GraphRAG refreshes, reports may cite withdrawn evidence without marking `stale`, per-audience configuration is absent, and auto-routing can send global questions to local Ask ([study](benchmarks/natural-language/RESULTS.md#global-answering)).
-- Operators register `quads` and `classify` durable jobs only (Git sync submits imports), bindings, MCP, and UI lack job handles, later runs skip rechecking submitter grants, claims scan 4,096 runs per state, and completed records can fill `maxControlBytes`.
+- Evidence integration with maintained analyses remains open ([read preparation limits](server/README.md#read-view-preparation-limits)).
+- Offline shared-entity replay does not publish results, and the valid-time profile lacks event-time UI controls and C26 expiry job integration.
+- Daily token caps can delay GraphRAG refreshes (marking deferred reports with ended evidence `stale`), per-audience configuration is absent, and auto-routing can send global questions to local Ask ([study](benchmarks/natural-language/RESULTS.md#global-answering)).
+- Operators register `quads` and `classify` durable jobs only (Git sync submits imports), and bindings, MCP, and the UI lack job handles.
 
 ## Libraries, server and operations
 

@@ -885,7 +885,7 @@ answers are checked first, and the results go to `.artifacts/bench-jena/results`
 that turns a feature off gives a before arm. `mise run bench:jena-remote --executor
 boat:bx_ID` runs the same comparison on an admitted Boat worker. It builds the bindings
 here, ships them with a Temurin JDK and a standalone CPython, and downloads the results
-to `.artifacts/nsc-jena/<time>`.
+to `.artifacts/screen-jena/<time>`.
 
 `./gradlew :sparkles-jena:perfCheck -Pdata=DATA.nt -Pqueries=QUERIES.tsv`, run in `jvm/`,
 times queries through Jena on Sparkles, through the native library alone and on an

@@ -1552,11 +1552,12 @@ that reads a branch and the smallest `maxChars` with long branch names, and
 The deterministic [project handover corpus](../../testsuite/memory/acceptance/README.md)
 exercises current source registration, checked spans, cited writes, correction,
 withdrawal, historical recall, graph visibility and scratch branches through MCP and
-HTTP. Its expected source occurrences are independent of the driver. Copied-source
-lineage is fixture ground truth, while shared-profile independence, accepted support
-ownership, authenticated availability and dependent freshness remain adopted gates
-under items 81, 341 and 340. Explicit seeds make this a compatibility test rather than
-a retrieval-quality or latency evaluation.
+HTTP. Its expected source occurrences are independent of the driver. Item 81
+(`881685dfe`) qualified the C17 source, review and independent-support handover
+adoption queries against the C25 managed evidence operations, leaving C27 event-time
+UI and expiry integration (item 341) and F22 dependent freshness (item 340) open.
+Explicit seeds make this a compatibility test rather than a retrieval-quality or
+latency evaluation.
 
 [Roadmap](../ROADMAP.md) item 81 extends the existing memory model with the shared
 profile specified by [C25](C25-evidence-and-assessments.md). It connects evidence,

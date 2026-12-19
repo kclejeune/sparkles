@@ -2945,3 +2945,30 @@ cursors bound exported term budgets with detached credit release on drop (`4b27f
 `0545892c4`, `72abb475f`), and shared resource admission covers retained caches,
 spatial columns, vector and `SERVICE` payloads and per-volume disk reservations
 (`86f59057e`, `5554363a7`, `29c2fedbc`, `84538d7c9`, `8971be02d`, `959a1a4f2`).
+
+### Wave D5 strict decoding, cursor admission and correctness closure
+
+Wave D5 (`ccf486be6`: `9fd93a818` through `47003aca5`) completed items 1308 (Wave 3),
+1103, 1104, 1124, 1173, 1175, 1051, 441, 1137, 1144, 1196 and 1211 alongside X19
+charged buffers (items 1185, 1187, 1192 and 1320):
+
+- **Strict decoding Wave 3 (item 1308).** Scoped `FILTER` description decode credit
+  admits temporary terms before allocation and releases credit after rendering, and the
+  unused FFI decode bypass is retired (`7e19da0b7`).
+- **Root-scan decode headroom (item 1051).** `Vocab::max_key_bound` and
+  `crates/sparkles-core/src/sparql/cursor.rs` bound shared root-scan block sharing by
+  maximum row decode size plus reconstruction scratch so large terms under tight caps
+  fall back to copied rows instead of failing decode (`ee08e9123`, `47003aca5`).
+- **History, remote parsing, merge, top-k, timezone and RDFS fixes (items 1103, 1104, 1124, 1173, 1175, 441, 1137, 1144, 1196, 1211).**
+  Eager `SERVICE`, `SILENT SERVICE`, remote `LATERAL` and local `SERVICE` enforce
+  oversized-response and caller-ledger admission (`26a9ed760`); eager history queries
+  read through the checked pinned pager and retain only live quad payloads (`a1a8e83b3`),
+  returning a conflict error when a pinned segment is deleted during a read (`1173`) and
+  walking read-only newest-first segments structurally without allocating oversized
+  older records (`1175`); `CountJoin` and eager counts align `max_rows_produced` (`1103`);
+  whole-piece ordered top-k applies generic tie order before truncation (`3ad7102e6`);
+  merge frames admit from sealed headers with decompression scratch and variable maps
+  size after `EXISTS` planning (`296548d53`, `4b06923f9`, `f0accc029`); live timezone
+  calls (`afn:system-timezone()`, `afn:nowtz()`) are excluded from expression-cache
+  reuse (`e389a111c`); and RDFS initial bindings apply only to original query variables
+  (`9fd93a818`).

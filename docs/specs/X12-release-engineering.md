@@ -677,6 +677,12 @@ at `d6e05127`. The remaining Linux,
 macOS and Windows targets, container images, registry installation and release
 orchestration remain open. The candidate workflow publishes no release or image.
 
+Item 800 (`45bef3bf1`) extended the Linux packaging pipelines in
+`.github/workflows/server-artifacts.yml`, `.github/workflows/jvm-bindings.yml` and
+`scripts/ci-linux-artifact.sh` to enforce the `manylinux_2_28` glibc floor for both
+the server and JVM native builds, add static `x86_64` and `aarch64` musl server
+candidate builds, and verify ELF symbol-version requirements in `scripts/server-artifact.py`.
+
 ### Phase 3 (2026-10-13)
 
 **The registry.** `crates/sparkles-core/src/formats.rs` declares every file kind of §4.1

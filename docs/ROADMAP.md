@@ -38,9 +38,8 @@ matrix and matched two-revision query gate, the quiet `atlas` write churn
 screen, spilled `ORDER BY` qualification, the three-pair `1193` and `1754`
 bisect and the closed directed-closure check archived in the
 [changelog](../CHANGELOG.md#test-the-limits) and the
-[benchmark reports](BENCHMARKS.md). The preserved measurement guidance for
-join spill (1192), join planning (454) and bounded exchange (857) stays in
-[Test the limits](ROADMAP-DETAILS.md#test-the-limits).
+[benchmark reports](BENCHMARKS.md). The preserved measurement guidance for join planning (454) and bounded exchange
+(857) stays in [Test the limits](ROADMAP-DETAILS.md#test-the-limits).
 
 ## Delivery priorities
 
@@ -51,25 +50,28 @@ evidence forward and test only the gaps.
 ### Wave D. Core database and standards completeness
 
 Make a revision mean the same thing across queries, search, inference and
-history across twelve conflict-free workstreams (`D1` through `D12`). Finish
-commit-pinned evidence, valid time, durable job scaling, compaction integrity,
-backup conformance, charged query buffers and the unified executor merge. Land
-the shared reasoner maintenance core, derivation records, view containment,
-ontology read and memory budgets, fail-closed terminology checks, explanations,
-shared entity integration and Phase 1–2 maintained analyses alongside release
-build baselines.
+history across the remaining workstreams (`D1`–`D4`, `D6`–`D12`). Finish
+valid-time UI and expiry integration, control-log idle verification, compaction
+integrity, backup conformance and the unified executor merge. Complete external
+performance confirmation for the shared reasoner maintenance core, derivation
+records and incremental view change-ring commits, alongside ontology read and
+memory budgets, fail-closed terminology checks, explanations, shared entity
+integration, Phase 1–2 maintained analyses and quiet-host test and write-screen
+qualifications.
 [Wave D workstreams](ROADMAP-DETAILS.md#wave-d-core-database-and-standards-completeness)
 
 ### Wave E. Competitive benchmarks and scale optimization
 
-Qualify the integrated engine under sustained reads and writes across ten
-workstreams (`E1` through `E10`). Replace JSON planner statistics with a
+Qualify the integrated engine under sustained reads and writes across twelve
+workstreams (`E1` through `E12`). Replace JSON planner statistics with a
 versioned memory-mapped binary format, run the core benchmark cells and verify
 authorized hybrid search against the best matches the caller may see. Deliver
 the agent memory reference workflow (Demo 2.1), resource catalog licence gates,
 merge requests and gate suites, asynchronous graph, branch and inferred views,
-maintained SHACL rules, default-route classification confirmations and the
-derived materialization layer with canonical `owl:sameAs` representatives.
+maintained SHACL rules, default-route classification confirmations, the derived
+materialization layer with canonical `owl:sameAs` representatives, partitioned
+vocabularies with tiered hot/cold storage segments for 1B–100B+ scale (`E11`)
+and factorized join estimation (`E12`).
 [Wave E workstreams and targets](ROADMAP-DETAILS.md#wave-e-competitive-benchmarks-and-scale-optimization)
 
 ### Wave F. Bindings parity, web UI and operational completion
@@ -88,12 +90,12 @@ and embedded startup checks, then finalize the release documentation.
 
 Defer high-effort breadth, multi-quarter engine rewrites and long-tail
 optimizations until v1 workloads demonstrate demand. Wave G retains deferred
-work across replication and two-way Git remotes, virtual graphs, factorized
-join estimation and tiered storage layouts, commit-time views, full native
-OWL 2 DL tableau search and outlier tuning, desktop and heavy UI expansion,
-multimodal and local model runtimes, additional query languages, extra
-comparators and demos, and post-merge optimization backlogs, alongside the
-deferred tail phases of narrowed v1 umbrellas.
+work across replication and two-way Git remotes, virtual graphs, fragment
+composition and serial-WAL follow-ups, commit-time views, full native OWL 2 DL
+tableau search and outlier tuning, desktop and heavy UI expansion, multimodal
+and local model runtimes, additional query languages, extra comparators and
+demos, and post-merge optimization backlogs, alongside the deferred tail phases
+of narrowed v1 umbrellas.
 [Wave G deferred scope](ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation)
 
 ## Engineering reference

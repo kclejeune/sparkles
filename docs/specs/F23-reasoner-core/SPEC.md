@@ -1202,3 +1202,34 @@ an RDFS profile or a QL rewrite. A change to an input rule requires a fresh
 program, so query sessions bypass shared tables and maintenance falls back
 to a full run. The [reasoning guide](../../reasoning/README.md#dl-safe-swrl-rules)
 describes the supported atoms, concrete data bindings and work limits.
+
+### Stratified maintenance core, derivation records and reasoner fixes
+
+Wave D6 (`db0bc06db`: `15e56811a`, `53c64d42e`, `cae7e1e75`, `113c0781c`, `fe1ba7d04`,
+`62612df78`, `5ed7a1486`) closed items 974, 922, 815, 816 and 1756 and delivered the
+core implementations of items 836 and 837:
+
+- **Compact columnar derivation records (item 836 core).** `crates/sparkles-reasoner/src/tier/records.rs`
+  retains grounded rule instances during evaluation, binary joins and closure paths at
+  six bytes per allocated row plus eight bytes per live binding, charging spare column
+  capacity and transient merge buffers to the run. Deletion skips intact proofs, repairs
+  broken records from grounded alternatives, falls back to exact search when recorded
+  premises still depend on derived support, validates premises before seeding witnesses
+  or returning cached explanations, and retries derivation without records on the same
+  ledger if capture exhausts local memory before writing. External quiet Intel timing
+  and the non-recursive-strata counts experiment remain open under item 836.
+- **Stratified maintenance and visit-estimate dispatch (item 837 core).**
+  `crates/sparkles-reasoner/src/engine/stratified.rs` refreshes affected strata in order
+  across negative rule dependencies, enabling stratified `noValue` for maintained
+  profiles while preserving forward firing as the default. Pre-deletion dispatch uses
+  the visit estimate by default while keeping the explicit ratio override. External
+  quiet Intel incremental timing and Nemo LUBM(1)/OWL2Bench(1) parity checks remain
+  open under item 837.
+- **Correctness, bounds and accounting fixes (items 974, 922, 815, 816, 1756).**
+  `crates/sparkles-reasoner/diagnostics/all-disjoint-classes.rq` constrains disjoint
+  class joins against wide `owl:AllDisjointClasses` lists (974); `makeSkolem` programs
+  are isolated from cached equality stage tables (922); witness preparation charges
+  temporary keys and wide bodies within the deletion bound (815); fallback runs preserve
+  the higher abandoned update peak in `peakBytes` (816); and a datatype-range regression
+  pins the `prp-rng` literal typing guard (1756). Item 1211 landed in `ccf486be6`,
+  restricting RDFS initial bindings to original query variables.

@@ -46,15 +46,15 @@ live query limit.
 
 Sparkles maintains recursive paths and top-k slices incrementally via stateful operators.
 
-- Property paths evaluate `+` and `*` over IRIs, inverses, sequences, and alternatives (~40 bytes per reachable pair, `VIEW_STATE` v2), revisiting changed edges and handling deletion cycles. Zero-length `*` tracks active graph nodes without extra state ([benchmarks](../benchmarks/writes/RESULTS.md#property-path-views)), while `?`, negated property sets, nested closures, and closures inside sequences fall back to `recompute`.
+- Property paths evaluate `+` and `*` over IRIs, inverses, sequences, and alternatives (~40 bytes per reachable pair, `VIEW_STATE` v2), revisiting changed edges and handling deletion cycles. Zero-length `*` tracks active graph nodes without extra state, including hidden named-graph existence changes over the union default graph ([benchmarks](../benchmarks/writes/RESULTS.md#property-path-views)), while `?`, negated property sets, nested closures, and closures inside sequences fall back to `recompute`.
 - Ordered windows maintain the top `k + m + max(k, 100)` rows for `ORDER BY` with `LIMIT k OFFSET m`, refilling when front deletions exhaust the reserve and keeping unprojected order keys hidden. Live streams emit `position`, and `SERVICE view:read` preserves ties across checkpoints ([benchmarks](../benchmarks/writes/RESULTS.md#ordered-windows-in-views)).
 
 ## Access control, budgets, and mode changes
 
 Sparkles enforces dataset grants and explicit memory limits on view reads and live subscribers.
 
-- View reads succeed when caller grants cover all quads, match the view principal, or include `view:{name}` for declassification (`403 view-access` otherwise, with a 1,024-entry cache per caller and view and audit logs that omit graph names).
-- `SERVICE view:read` streams current or stale versions and rewinds retained history, charging paused readers' pinned versions to the view pool while sharing credit for shared term keys.
+- View reads succeed when caller grants cover all quads, contain the view principal's grants (including multi-wildcard IRI patterns, snapshot-decided protection masks and policy-resolved detached views), or include `view:{name}` for declassification (`403 view-access` otherwise, with a 1,024-entry cache per caller and view and audit logs that omit graph names).
+- `SERVICE view:read` and Rust `ViewRows` stream current or stale versions in bounded chunks and rewind retained history, charging paused readers' pinned versions to the view pool while sharing credit for shared term keys.
 - A named view applies `memoryBytes` during builds and refills. A circuit shared with live queries or other views uses the largest active budget during a pass and checks the resulting state against each consumer’s limit.
 - Circuits charge operator state and scratch space to local and query pools and release credit on drop. Live-queue overflow triggers `reset`, and unrecoverable snapshot or diff overflow fails with `over-budget`.
 - `SERVICE view:read` reruns use caller budgets and grants, and reads spanning inference or aggregate-error mode changes honor deadlines and cancellation without holding the registry lock ([spec](../specs/F13-incremental-views-and-provenance.md#view-read-deadlines-across-mode-changes)).

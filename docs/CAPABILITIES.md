@@ -117,10 +117,10 @@ Eligible edits can [reuse prior results](benchmarks/owl-dl.md#incremental-native
 
 | Capability | Scope | What to expect |
 |---|---|---|
-| [Shared evidence and review records](ai/graphrag-and-ingestion.md#evidence-profile) | Partial | Record proposals and withdraw support for a claim. Automatic reconciliation and integration with maintained analyses have limited support. |
+| [Shared evidence and review records](ai/graphrag-and-ingestion.md#evidence-profile) | Core complete | Record proposals, reconcile foreign holds on schedule and after origin deletion, and withdraw claim support. Integration with maintained analyses remains open. |
 | [Shared entity representation](ai/graphrag-and-ingestion.md#shared-entity-representation) | Early | The offline resolver accepts bounded inputs. It does not manage links to evidence and temporal records. |
-| [Durable jobs and delivery](ai/graphrag-and-ingestion.md#durable-jobs) | Partial | Run classification and Git imports as durable jobs. Language bindings and the web UI lack some job controls. |
-| [Valid-time queries and event history](ai/graphrag-and-ingestion.md#valid-time-profile) | Early | Record claim validity and query intervals with templates. Automated projections and event-time controls are unavailable. |
+| [Durable jobs and delivery](ai/graphrag-and-ingestion.md#durable-jobs) | Partial | Ready-time dispatch, submitter grant intersection, 30-day retention and lease-fenced Git sync run on the control ledger. Bindings and the web UI lack job controls. |
+| [Valid-time queries and event history](ai/graphrag-and-ingestion.md#valid-time-profile) | Partial | Record claim validity and stream bounded projections via `POST /{ds}/temporal/select`. Event-time UI controls and expiry jobs remain open. |
 | [Maintained analysis results](specs/F22-analysis-lifecycle.md) | Planned | Sparkles does not manage reproducible analysis runs, freshness checks and guarded publication as a single workflow. |
 | [Reports for distinct audiences](specs/C22b-report-configurations.md) | Planned | GraphRAG cannot share a budget across multiple report configurations for one dataset. |
 | [ChatGPT-plan model access](specs/C28-chatgpt-model-access.md) | Planned | OpenAI-compatible providers use API keys. Sparkles cannot sign in with a personal ChatGPT plan. |
