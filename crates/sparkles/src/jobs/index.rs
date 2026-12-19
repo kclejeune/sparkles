@@ -20,6 +20,7 @@ struct Entry {
     definition: String,
     state: State,
     due: i64,
+    retry_horizon: i64,
     deadline: Option<Instant>,
     retry_of: Option<Uuid>,
 }
@@ -38,6 +39,7 @@ pub(super) struct Index {
     pub newest: BTreeSet<Order>,
     ready: HashMap<String, BTreeSet<Order>>,
     delayed: BTreeSet<(i64, Uuid)>,
+    retry_deadlines: BTreeSet<(i64, Uuid)>,
     leased: BTreeSet<(Option<Instant>, Uuid)>,
     pub concurrency: HashMap<String, u32>,
     pub terminal: BTreeSet<(i64, Uuid)>,
@@ -68,6 +70,9 @@ impl Index {
                 self.waiting -= 1;
                 counts.waiting -= 1;
                 self.delayed.remove(&(old.due, id));
+                if old.state == State::RetryWait {
+                    self.retry_deadlines.remove(&(old.retry_horizon, id));
+                }
                 if let Some(queue) = self.ready.get_mut(&old.definition) {
                     queue.remove(&order);
                     if queue.is_empty() {
@@ -104,11 +109,15 @@ impl Index {
         let counts = self.counts.entry(run.principal.clone()).or_default();
         counts.retained += 1;
         let due = run.terminal_ms.or(run.next_eligible_ms).unwrap_or(i64::MIN);
+        let retry_horizon = run.retry_horizon();
         match run.state {
             State::Queued | State::RetryWait => {
                 self.waiting += 1;
                 counts.waiting += 1;
                 self.delayed.insert((due, id));
+                if run.state == State::RetryWait {
+                    self.retry_deadlines.insert((retry_horizon, id));
+                }
             }
             State::Leased => {
                 deadline = rt.lease_deadline(id, run.version);
@@ -128,10 +137,16 @@ impl Index {
                 definition: run.definition,
                 state: run.state,
                 due,
+                retry_horizon,
                 deadline,
                 retry_of: run.retry_of,
             },
         );
+    }
+
+    #[cfg(test)]
+    pub(super) fn force_reconcile(&mut self) {
+        self.reconciled = None;
     }
 
     fn refresh(&mut self, rt: &super::Runtime, state: &ControlState) -> Result<()> {
@@ -152,7 +167,12 @@ impl Index {
                 }
             }
         } else {
-            *self = Self::default();
+            // Collection progress belongs to the sweep, even when the index
+            // is rebuilt between every pair of scheduled sweeps.
+            *self = Self {
+                collection_after: self.collection_after,
+                ..Self::default()
+            };
             for (key, _) in state.prefix(RUN) {
                 let id = run_id(key)?;
                 self.insert(
@@ -190,6 +210,12 @@ impl Index {
             .copied()
             // A probe with a later clock must not make a retry eligible early.
             .filter(move |(_, id)| self.entries[id].due <= now)
+    }
+
+    pub fn overdue(&self, now: i64) -> impl Iterator<Item = Uuid> + '_ {
+        self.retry_deadlines
+            .range(..(now, Uuid::nil()))
+            .map(|&(_, id)| id)
     }
 
     pub fn expired(&self) -> impl Iterator<Item = (Uuid, &str)> {

@@ -397,6 +397,11 @@ pub struct PublicationView {
 }
 
 impl Run {
+    pub(super) fn retry_horizon(&self) -> i64 {
+        self.submitted_ms
+            .saturating_add(i64::try_from(self.retry_horizon_ms).unwrap_or(i64::MAX))
+    }
+
     pub(super) fn view(
         &self,
         attempt: Option<&Attempt>,

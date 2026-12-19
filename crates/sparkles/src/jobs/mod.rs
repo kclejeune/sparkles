@@ -408,8 +408,8 @@ impl Jobs {
     ///
     /// Editing a definition changes its revision. An accepted run keeps the revision it
     /// was accepted under, and a claim of a run whose definition revision is no longer
-    /// registered is refused, so the run waits until the definition is restored or the
-    /// run is cancelled.
+    /// registered is refused. An overdue retry fails even if the definition has
+    /// been disabled or removed.
     pub fn configure(&self, settings: &Settings) -> Result<SettingsStatus> {
         let ds = self.main()?;
         let store = ds.store();

@@ -19,8 +19,9 @@ pub struct Retention {
 }
 
 impl Jobs {
-    /// Reclaim a bounded batch before admission, without taking a writer when
-    /// nothing has aged out. Legacy terminal records start their clock here.
+    /// Expire overdue retries and reclaim a bounded batch of terminal runs.
+    /// Skip the writer when nothing has aged out. Legacy terminal records
+    /// start their clock here.
     pub fn collect_terminal(&self) -> Result<Retention> {
         self.collect_at(now_ms(), None)
     }
@@ -31,25 +32,31 @@ impl Jobs {
             removed: 0,
         };
         let state = self.published()?;
-        if self
-            .index(&state)?
-            .terminal
-            .first()
-            .is_none_or(|(time, _)| *time > report.horizon_ms)
         {
-            return Ok(report);
+            let index = self.index(&state)?;
+            if index.overdue(now).next().is_none()
+                && index
+                    .terminal
+                    .first()
+                    .is_none_or(|(time, _)| *time > report.horizon_ms)
+            {
+                return Ok(report);
+            }
         }
         self.ensure_epoch()?;
         let Begun { mut t, base, .. } = self.begin(Uuid::new_v4(), None, None)?;
         let mut ledger = Ledger::new(&base);
         let recovery = ledger.recovery()?;
-        let mut bytes = 0;
+        self.refuse_while_recovering(&mut ledger, "job collection")?;
+        let mut ended_runs = Vec::new();
         let mut changes = Changes::default();
         {
             // Rotate past pinned records. One unresolved prefix must not
             // starve later, collectible runs or make one writer scan forever.
             use std::ops::Bound::{Excluded, Unbounded};
             let mut index = self.index(&base)?;
+            let mut bytes =
+                self.expire_retries(&index, &mut ledger, now, &mut changes, &mut ended_runs)?;
             let after = index.collection_after.unwrap_or((i64::MIN, Uuid::nil()));
             let candidates = index
                 .terminal
@@ -96,11 +103,14 @@ impl Jobs {
                     report.removed += 1;
                 }
             }
-            index.collection_after = last;
+            if last.is_some() {
+                index.collection_after = last;
+            }
         }
-        if bytes != 0 {
+        if report.removed != 0 || !changes.is_empty() {
             changes.apply(&mut t)?;
             t.commit()?;
+            self.release_holds_of(&ended_runs);
         }
         Ok(report)
     }

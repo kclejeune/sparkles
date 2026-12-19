@@ -267,6 +267,19 @@ struct InputRef {
     seq: u64,
 }
 
+fn require_resolvable_submitter(st: &AppState, caller: &Caller) -> ApiResult<()> {
+    // A scoped token may submit as its owner. Outbox authority has a separate,
+    // stricter credential check.
+    if durable_principal(st, caller.principal.as_str()).is_none() {
+        return Err(err_code(
+            StatusCode::FORBIDDEN,
+            "not-permitted",
+            "the server must be able to resolve the submitter after the request ends",
+        ));
+    }
+    Ok(())
+}
+
 async fn submit(
     State(st): St,
     Path(name): Path<String>,
@@ -278,16 +291,7 @@ async fn submit(
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
     #[cfg(feature = "ontology")]
-    {
-        let (st, ds, name, p, definition) = (
-            st.clone(),
-            ds.clone(),
-            name.clone(),
-            p.clone(),
-            r.definition.clone(),
-        );
-        blocking(move || classify::check_submission(&st, &ds, &name, &definition, &p)).await?;
-    }
+    let dataset_name = name.clone();
     let submission = Submission {
         definition: r.definition,
         payload: r.payload,
@@ -305,6 +309,9 @@ async fn submit(
         retry_of: None,
     };
     let s = blocking(move || {
+        require_resolvable_submitter(&st, &c)?;
+        #[cfg(feature = "ontology")]
+        classify::check_submission(&st, &ds, &dataset_name, &submission.definition, &p)?;
         refuse_reserved_definition(&ds.dataset, &submission.definition)?;
         Ok(ds.dataset.jobs().submit_with_delivery_authority(
             &submission,
@@ -669,9 +676,11 @@ async fn retry(
     let r: RetryRequest = parse(&bytes, "retry")?;
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
-    let (st2, name2) = (st.clone(), name.clone());
+    #[cfg(feature = "ontology")]
+    let dataset_name = name.clone();
     let s = blocking(move || {
         let jobs = ds.dataset.jobs();
+        require_resolvable_submitter(&st, &c)?;
         // the run's own kind, and the kind its definition has now, which its
         // successor would take
         if let Some(view) = jobs.get(id, &c)? {
@@ -680,9 +689,8 @@ async fn retry(
             }
             refuse_reserved_definition(&ds.dataset, &view.definition)?;
             #[cfg(feature = "ontology")]
-            classify::check_submission(&st2, &ds, &name2, &view.definition, &p)?;
+            classify::check_submission(&st, &ds, &dataset_name, &view.definition, &p)?;
         }
-        let _ = (&st2, &name2);
         Ok(ds.dataset.jobs().retry_with_delivery_authority(
             id,
             &r.idempotency_key,
@@ -900,8 +908,9 @@ pub fn delivery_read_access(p: &Principal, name: &str) -> DeliveryReadAccess {
 
 fn delivery_write_access(p: &Principal, name: &str, graphs: &[String]) -> bool {
     p.can_at(name, Endpoint::Update, Level::Write)
-        && p.view(name, Endpoint::Update)
-            .is_none_or(|view| !view.hides_triples() && graphs.iter().all(|g| view.writable_iri(g)))
+        && p.view(name, Endpoint::Update).is_none_or(|view| {
+            view.triples.is_none() && graphs.iter().all(|g| view.writable_iri(g))
+        })
 }
 
 #[doc(hidden)]
@@ -1113,3 +1122,60 @@ pub fn spawn(st: &Arc<AppState>) {
 
 #[cfg(feature = "ontology")]
 pub mod classify;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_and_cursor_pages_match_the_closed_job_schemas() {
+        let ds = sparkles::Dataset::memory();
+        let jobs = ds.jobs();
+        let config = serde_json::from_value(json!({
+            "format": 1, "profile": 1, "enabled": true,
+            "maxQueuedPerPrincipal": 2, "maxRetainedPerPrincipal": 3,
+            "definitions": {"collect": {"kind": "quads", "graphs": ["urn:g"]}}
+        }))
+        .unwrap();
+        let status = settings_json(jobs.configure(&config).unwrap());
+        let doc = crate::openapi::build("test");
+        let check = |name: &str, body: &J| {
+            let schema = &doc["components"]["schemas"][name];
+            assert_eq!(
+                sparkles_openapi::mismatch(&doc, schema, body, "$"),
+                None,
+                "{body}"
+            );
+        };
+        check("JobsSettingsStatus", &status);
+        assert_eq!(status["terminalRetentionMs"], sparkles::jobs::RETENTION_MS);
+        assert_eq!(status["settings"]["maxQueuedPerPrincipal"], 2);
+        assert_eq!(status["settings"]["maxRetainedPerPrincipal"], 3);
+        let user = Caller::admin(crate::evidence::principal_iri(&Principal::local()));
+        for key in ["first", "second"] {
+            jobs.submit(&Submission::new("collect", J::Null, key), &user)
+                .unwrap();
+        }
+        let filter = ListFilter {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let first = json!(jobs.list_page(&filter, &user, None).unwrap());
+        check("JobRuns", &first);
+        let cursor = first["nextCursor"].as_u64().unwrap();
+        let last = json!(jobs.list_page(&filter, &user, Some(cursor)).unwrap());
+        check("JobRuns", &last);
+        assert!(last.get("nextCursor").is_none());
+        assert_ne!(first["runs"][0]["id"], last["runs"][0]["id"]);
+        let list = &doc["paths"]["/$/jobs/{ds}"]["get"];
+        assert!(
+            list["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "cursor"
+                    && p["in"] == "query"
+                    && p["schema"]["type"] == "integer")
+        );
+    }
+}

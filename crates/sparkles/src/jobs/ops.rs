@@ -439,11 +439,6 @@ fn recorded_scope(run: &Run, def: &Definition) -> bool {
         .is_none_or(|grants| grants == &def.graphs)
 }
 
-fn retry_horizon(run: &Run) -> i64 {
-    run.submitted_ms
-        .saturating_add(i64::try_from(run.retry_horizon_ms).unwrap_or(i64::MAX))
-}
-
 /// The retry decision after a failed, expired or interrupted attempt (spec C26 §4.4),
 /// under the attempts and horizon the run was accepted with, so that an edited or removed
 /// definition does not reinterpret accepted work: the run ends when the failure is
@@ -463,7 +458,7 @@ fn after_failure(
     if run.attempts >= run.attempts_allowed {
         return failed(format!("{} attempts were exhausted", run.attempts_allowed));
     }
-    let horizon = retry_horizon(run);
+    let horizon = run.retry_horizon();
     let remaining = horizon.saturating_sub(now);
     if remaining < 0 {
         return failed("the retry horizon passed".into());
@@ -949,7 +944,13 @@ impl Jobs {
             resumed.push(id);
         }
         rec.resumed += resumed.len() as u64;
-        let left = Self::paused_members(&mut l, &rec, &resumed)?;
+        // Each admission to the restored set and each departure updates the
+        // recovery record in the same frame as the run, across all scan pages.
+        let left = rec
+            .paused
+            .checked_sub(rec.resumed)
+            .and_then(|n| n.checked_sub(rec.cancelled))
+            .ok_or_else(|| Error::Corrupt("inconsistent paused job counts".into()))?;
         let status = RecoveryStatus::of(&rec, left, resumed);
         // the recovery stays once no run is paused, so that a retry of a restored run
         // that ended still waits for a decision
@@ -959,26 +960,6 @@ impl Jobs {
             t.commit()?;
         }
         Ok(status)
-    }
-
-    /// The paused runs of `rec`'s restored set, other than `leaving`.
-    fn paused_members(l: &mut Ledger<'_>, rec: &Recovery, leaving: &[Uuid]) -> Result<u64> {
-        let scan = l.runs_in(State::Paused)?;
-        let mut left = 0;
-        for id in &scan.ids {
-            if leaving.contains(id) {
-                continue;
-            }
-            if l.run_header(*id)?
-                .is_some_and(|r| r.recovery == Some(rec.id))
-            {
-                left += 1;
-            }
-        }
-        if scan.truncated {
-            left += 1;
-        }
-        Ok(left)
     }
 
     pub(super) fn ensure_epoch(&self) -> Result<()> {
@@ -1026,7 +1007,7 @@ impl Jobs {
 
     /// Release the source holds of runs that ended. A hold that was never acquired is
     /// ignored by the store.
-    fn release_holds_of(&self, ended: &[Uuid]) {
+    pub(super) fn release_holds_of(&self, ended: &[Uuid]) {
         if ended.is_empty() {
             return;
         }
@@ -1544,7 +1525,7 @@ impl Jobs {
         for (name, def) in settings.definitions.iter().filter(|(_, d)| builtin(d)) {
             for (_, id) in index.ready(name, now_ms) {
                 if let Some(run) = l.run_header(id)?
-                    && ((run.state == State::RetryWait && now_ms > retry_horizon(&run))
+                    && ((run.state == State::RetryWait && now_ms > run.retry_horizon())
                         || (claimable(def, &run, true)
                             && leased.get(name.as_str()).copied().unwrap_or(0) < def.concurrency))
                 {
@@ -1567,8 +1548,40 @@ impl Jobs {
         Ok(false)
     }
 
-    /// Check shutdown and current authority under the writer. A denied principal
-    /// returns None. The last successful guard lives through the claim commit.
+    /// Expiry follows the accepted horizon even without a definition or worker.
+    /// Claims and periodic collection both settle a bounded frame of overdue runs.
+    pub(super) fn expire_retries(
+        &self,
+        index: &super::index::Index,
+        ledger: &mut Ledger<'_>,
+        now: i64,
+        changes: &mut Changes,
+        ended: &mut Vec<Uuid>,
+    ) -> Result<usize> {
+        let mut bytes = 0;
+        for id in index.overdue(now) {
+            if bytes >= FRAME_BUDGET {
+                break;
+            }
+            let run = ledger
+                .run_header(id)?
+                .ok_or_else(|| Error::Corrupt("missing retry-wait run".into()))?;
+            self.transition(
+                changes,
+                &run,
+                State::Failed,
+                None,
+                Some("the retry horizon passed".into()),
+            );
+            bytes += staged_bytes(changes, &run, None);
+            ended.push(id);
+        }
+        Ok(bytes)
+    }
+
+    /// Check shutdown and current authority under the writer. Returning None
+    /// denies the submitter and fails the run. Shutdown returns an error instead.
+    /// The last successful guard lives through the claim commit.
     pub fn claim_with_fence<G>(
         &self,
         definitions: &[String],
@@ -1596,7 +1609,7 @@ impl Jobs {
         index.promote(now);
         let mut ch = Changes::default();
         let mut ended = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = self.expire_retries(&index, &mut l, now, &mut ch, &mut ended)?;
         let mut leased = index.concurrency.clone();
         for (id, name) in index.expired() {
             if bytes >= FRAME_BUDGET {
@@ -1631,6 +1644,11 @@ impl Jobs {
 
         // Each queue is ordered by submission sequence, including promoted retries.
         // Compare just the first eligible run of each permitted definition.
+        let denied = if builtin {
+            "the submitter no longer reads every graph and writes the definition's graph"
+        } else {
+            "the submitter no longer has the definition's current write grants"
+        };
         let mut chosen = None;
         for (name, def) in &settings.definitions {
             if !def.enabled
@@ -1651,21 +1669,19 @@ impl Jobs {
                 let Some(run) = l.run_header(id)? else {
                     continue;
                 };
-                let reason = if run.state == State::RetryWait && now > retry_horizon(&run) {
-                    Some("the retry horizon passed".into())
-                } else if run.revision != revision {
+                if run.revision != revision
+                    || (run.state == State::RetryWait && now > run.retry_horizon())
+                {
                     continue;
-                } else if run.attempts >= run.attempts_allowed {
+                }
+                let reason = if run.attempts >= run.attempts_allowed {
                     Some(format!("{} attempts were exhausted", run.attempts_allowed))
                 } else if full {
                     break;
                 } else if !recorded_scope(&run, def)
                     || authorize(&run.principal, &def.graphs)?.is_none()
                 {
-                    if !builtin {
-                        continue;
-                    }
-                    Some("the submitter no longer reads every graph and writes the definition's graph".into())
+                    Some(denied.into())
                 } else {
                     chosen = Some((seq, id, def));
                     break;
@@ -1687,6 +1703,15 @@ impl Jobs {
         let run = l
             .run(chosen)?
             .ok_or_else(|| Error::Corrupt(format!("run {chosen} vanished under the writer")))?;
+        ds.store().failpoint("jobs-before-claim-commit");
+        let Some(authority) = authorize(&run.principal, &def.graphs)? else {
+            self.transition(&mut ch, &run, State::Failed, None, Some(denied.into()));
+            ended.push(run.id);
+            ch.apply(&mut t)?;
+            t.commit()?;
+            self.release_holds_of(&ended);
+            return Ok(None);
+        };
         let attempt = Uuid::new_v4();
         let (token, verifier) = new_token();
         let generation = run.generation + 1;
@@ -1713,13 +1738,9 @@ impl Jobs {
             diagnostic: None,
         });
         ch.apply(&mut t)?;
-        ds.store().failpoint("jobs-before-claim-commit");
         // The monotonic deadline exists before the commit publishes, while this
         // transaction still holds the writer, so no claim can read the new attempt
         // without its deadline and take it over as expired.
-        let Some(authority) = authorize(&run.principal, &def.graphs)? else {
-            return Ok(None);
-        };
         let grant = rt.grant(run.id, run.version + 1, def.lease_ms);
         t.commit()?;
         grant.keep();

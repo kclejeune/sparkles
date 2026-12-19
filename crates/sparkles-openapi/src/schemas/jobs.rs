@@ -133,6 +133,8 @@ fn jobs(put: &mut dyn FnMut(&str, J)) {
         *"profile": int().extra("enum", json!([1, 2])),
         *"enabled": boolean(),
         "maxQueued": int() => "The most runs waiting in `queued` or `retry-wait` at once. Default 1024.",
+        "maxQueuedPerPrincipal": int_range(1, u32::MAX.into()) => "Optional limit on queued and retry-wait runs per submitter.",
+        "maxRetainedPerPrincipal": int_range(1, u32::MAX.into()) => "Optional limit on all retained runs per submitter, including paused and terminal runs.",
         "maxControlBytes": int() => "The size of the dataset's control state past which a submission is refused with `jobs-overloaded`. It bounds admission only. Default 256 MiB.",
         "destinations": map_of(closed_schema! {
             *"channel": string(),
@@ -161,6 +163,7 @@ fn jobs(put: &mut dyn FnMut(&str, J)) {
         *"revision": int() => "The revision of the dataset's managed-graph registry.",
         *"control": boolean() => "Whether the dataset's control keyspace, which holds the job ledger outside the RDF dataset, is enabled.",
         *"revisions": map_of(string()) => "The revision digest of each definition.",
+        *"terminalRetentionMs": ms("Minimum retention after a run ends. Recovery, unresolved deliveries and retained retries can extend it."),
     }};
     put_closed! { put, "JobSubmission", "A run to submit.", a => {
         "format": const_val(1),
@@ -225,6 +228,7 @@ fn jobs(put: &mut dyn FnMut(&str, J)) {
     }};
     put_closed! { put, "JobRuns", "The visible runs, newest first.", a => {
         *"runs": sref_array("JobRun"),
+        "nextCursor": int0() => "Pass this value as `cursor` for the next page. The last page omits it.",
     }};
     put_closed! { put, "JobClaim", "A claim request.", a => {
         "format": const_val(1),
