@@ -1138,7 +1138,7 @@ Under the heavy lock before building, an SSH host runs `mbx gc` with `gc.min_fre
 raised to the floor and a Boat worker runs its disk cleanup; if still short, the gate
 exits 4 with `disk-below-floor` in `outcome` (`outcome-conf` for the conformance half, and
 a merged exit 4 if every failed half hit the floor). SSH gates still create their worktree
-before acquiring the heavy lock ([ROADMAP.md](ROADMAP.md), item 1169).
+before acquiring the heavy lock ([ROADMAP.md](ROADMAP.md), item 762).
 
 For scheduling without collecting, `--auto` and helper selection count a host as having
 room at `GATE_MIN_FREE_GB` (40 GiB) for a whole gate and `GATE_MIN_FREE_HALF_GB` (20 GiB)

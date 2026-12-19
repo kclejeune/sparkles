@@ -104,8 +104,9 @@ read-only GraphQL. Configure [access grants](server/README.md#access-control-and
 before exposing a dataset beyond loopback.
 
 Register sources in the [resource catalog](server/README.md#resource-catalog).
-[Linked-data publishing](server/README.md#linked-data-publishing) lets browsers
-and RDF clients request different representations of a resource.
+Protected branches can enforce [required gate suites](API.md#required-gate-suites)
+before merging changes. [Linked-data publishing](server/README.md#linked-data-publishing)
+lets browsers and RDF clients request different representations of a resource.
 
 ## AI and agents
 

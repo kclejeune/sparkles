@@ -2372,8 +2372,9 @@ packages its release binaries for Linux and Apple silicon by the SHA-256 sums th
 release publishes. The check of RDFox's evaluation agreement found that a free
 evaluation key needs a request to its vendor, and that publishing benchmark results
 needs an application at least 30 days in advance and the vendor's approval to name the
-product. Under the second rule of §4 RDFox is not run, and item 797 revisits it if Nemo
-proves too slow to be a meaningful baseline.
+product. Under the second rule of §4 RDFox is not run, and would be reconsidered only
+if Nemo proved inadequate and written permission to publish named results were obtained
+(see the [reasoning methodology](../benchmarks/reasoning/README.md#the-owl-2-rl-reference)).
 
 `scripts/rl-reference/owl2rl.rls` writes the OWL 2 RL/RDF rules of OWL 2 Profiles section
 4.3 for Nemo from the recommendation's tables. `sparkles-extensions.rls` restates the

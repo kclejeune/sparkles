@@ -413,9 +413,9 @@ branch or a superproperty pair, gives a variable predicate no type branches when
 `rdf:type` is registered, and keeps a path link of one as a stored read. The rewrite
 still renames the query's blank nodes to variables whose prefix no SPARQL variable name
 can have, so that one blank node keeps one binding across the algebra nodes of a group,
-and list extraction reads such a variable as the blank node it replaced. A review found
-that the OWL 2 QL rewrite reads the ontology without the registry in the same way, and
-roadmap item 1205 covers it. A reasoning seed set that would read through a call falls back to
+and list extraction reads such a variable as the blank node it replaced. The OWL 2 QL
+rewrite consults the property-function registry in the same way so registered property
+functions are not expanded as stored subproperty branches. A reasoning seed set that would read through a call falls back to
 the pattern's demand with constants. The configuration is still decided on the pattern
 as written, which the rewrite no longer extends, so the order of the two steps did not
 change. An error replaces the panic in `CallbackGuard::enter`, the planner refuses a

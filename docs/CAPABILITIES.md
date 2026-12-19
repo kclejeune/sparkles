@@ -96,6 +96,7 @@ Eligible edits can [reuse prior results](benchmarks/owl-dl.md#incremental-native
 |---|---|---|
 | [Server and Fuseki integration](server/README.md#server-and-protocols) | Core complete | Reuse standard SPARQL requests and translate supported configuration. GraphQL is read-only and the native server cannot load Java plugins. |
 | [Reviewed updates and uploads](API.md#reviewed-updates-and-uploads) | Core complete | Conditional Apply and tagged uploads check the serving branch and head. General conditional SPARQL Update requests remain planned in the [roadmap](ROADMAP.md). |
+| [Protected merges and gate checks](API.md#required-gate-suites) | Partial | Merges enforce configured gate suites across all surfaces, with management over HTTP and Rust. Merge requests, lint checks, UI controls and CLI, MCP or binding management remain open. |
 | [Access control and authentication](server/README.md#access-control-and-security) | Core complete | Restrict reads and writes by dataset, graph, branch, endpoint or triple. Change feeds refuse callers with data-dependent triple protections. |
 | [Settings and declared prefixes](operations/README.md#settings-and-notifications) | Complete | Operators can lock settings. Declared prefixes supply completion in the CLI, language server and web UI. |
 | [Resource catalog](server/README.md#resource-catalog) | Partial | Register sources and reload their data. The catalog does not automatically mirror remote sources. |

@@ -1648,7 +1648,7 @@ of the `recompute` node it was before.
   result is installed, but not within the sort or within one key's decoding. A pass that
   fails while it places the rows leaves the window empty with the input's total, a
   consistent state, and the runtime then fails the view, which a rebuild starts again
-  from the input. Item 1298 covers builds and refills with the view's `memoryBytes`.
+  from the input. Named-view builds and refills enforce the view's `memoryBytes`.
   A shared circuit uses the largest active consumer budget during a pass and
   checks the retained state against each consumer's own budget.
 - Rows that the order does not tell apart keep the order in which they entered the kept

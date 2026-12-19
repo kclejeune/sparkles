@@ -18,7 +18,7 @@ This page consolidates the current technical and operational boundaries across a
 - Large window offsets shift sorted vectors, window witnesses are unknown, and historical window reads are unordered.
 - Unordered `LIMIT`, unlimited `ORDER BY`, and `DISTINCT` on unprojected keys recompute, omit `position`, ignore `coalesceMs`, and resume with `reset`.
 - Property paths return one witness, unbound endpoints scan all step subjects, and restricted union-graph readers can briefly see stale zero-length `*` rows.
-- Named views check `memoryBytes` post-pass, shared circuits inherit creator budgets, and view maintenance is single-threaded per dataset.
+- View maintenance is single-threaded per dataset.
 - Backups and persistent clones restore views suspended, while in-memory clones drop them.
 - Views skip disclosure-guarded graphs and refuse multi-wildcard or clock-reading protection patterns.
 - The linter reads whole files, refuses inputs above `--max-bytes`, skips embedded SHACL in N-Triples, N-Quads, or ambiguous blank nodes, and skips JSON-LD `@index` queries, files over 8 MiB, or expansions above 4×.
@@ -39,7 +39,7 @@ This page consolidates the current technical and operational boundaries across a
 - Rooted edits and changes to keys, data properties, datatypes, anonymous individuals, or role ranges force full classification rebuilds.
 - Editor frames omit retained property and individual entailments and explanation links, and Python and Node.js lack typed kept-result selectors.
 - DL classification reads DL-safe SWRL from `.ofn`, RDF/XML, Turtle, OWL/XML and JSON. The [OWL RL forward program](reasoning/README.md#dl-safe-swrl-rules) reads RDF rules and requires concrete data bindings and assertion heads.
-- Lenient reads skip `owl:AllDisjointClasses` with undeclared members, and large lists can exceed row limits.
+- Large RDF lists can exceed ontology read row limits.
 - Sparkles lacks textual OML syntax and closed-world cardinality checks, and Jena `@prefix` IRIs must be enclosed in angle brackets.
 - Datatype bounds fail when axioms distinguish undefined datatypes, valueless literals, or regex patterns; failed checks still charge budget, patterns lack automata, and datatype edits force full reclassification.
 - `shacl-af` updates recompute each focus node in full and lack query-time reasoning, explanations, and witnesses.
@@ -80,7 +80,7 @@ This page consolidates the current technical and operational boundaries across a
 - GraphQL lacks mutations, subscriptions, persisted queries, and a UI page.
 - The resource catalog requires admin access and lacks mirrors, Croissant export, and resumable downloads, while search and OLS4 skip licence enforcement ([Git sync limits](architecture-limitations.md#versioning-and-branches)).
 - P-core placement targets Linux hybrid Intel CPUs.
-- Backups cover single datasets, live RDF files stay unencrypted, and repository keys lack KMS, Vault, and age support.
+- Live RDF files stay unencrypted on disk, and repository keys lack KMS, Vault, and age support.
 - [Replication](operations/README.md#replication) follows one dataset's `main` branch asynchronously and does not provide branch families, encrypted captures, continuous archiving, synchronous quorum, or automatic failover.
 
 ## Web workbench

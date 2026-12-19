@@ -1309,9 +1309,9 @@ Each eager join releases its warm-up keys when it finishes. A one-column warm-up
 stores the IDs directly. An eager hash join, OPTIONAL, semi join, anti join or MINUS
 whose hash table exceeds a spill-enabled query's memory budget retries as the cursor's
 partitioned hash join. The cursor's Grace partitioning wraps the same kernel, and the
-plan notes `[build did not fit: partitioned to disk]`. A keyed join partitions in neither
-mode, since its sides share no variable to partition on, which item 853 follows. The
-eager memory retry still covers the operators that do not spill.
+plan notes `[build did not fit: partitioned to disk]`. Keyed joins (expression-equality
+keys without a shared variable) partition through the shared join spill path with
+residual validation. The eager memory retry still covers the operators that do not spill.
 
 A unit test checks the galloping search against `partition_point` on random sorted
 slices, a cursor test checks that the OPTIONAL over sorted inputs honours the switch and
@@ -2751,7 +2751,7 @@ differs, or a candidate or its same-binary control stays 10% or more slower, sin
 control that slow means the host was not quiet. A candidate query whose interval lies
 above 1.0 and which adds more than 0.5 µs is a real cost, as the Intel rule defines it,
 whether or not it ran again. The block writes each one to `costs.txt`, and each gets its
-own line in item 1319 with the host and the two revisions. This cost classification is a
+own line in item 293 with the host and the two revisions. This cost classification is a
 separate check from X14's Intel rule for queries under 0.3 ms, which needs an upper 95%
 bound of at most 1.02 or a median added time of at most 0.5 µs. A confirmation used as
 evidence for that rule applies it to those queries on its own.
