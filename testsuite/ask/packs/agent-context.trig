@@ -1,0 +1,180 @@
+PREFIX c: <https://engineering.example/context/>
+PREFIX g: <https://engineering.example/graphs/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+
+# Handoff after the June 18 release rehearsal. The two Relay deployments
+# share a nickname but have separate repositories, owners and policies.
+GRAPH g:directory {
+    c:platform a c:Team ; rdfs:label "Platform" ; c:channel "#platform" .
+    c:delivery a c:Team ; rdfs:label "Delivery" ; c:channel "#delivery" .
+    c:maya a c:Engineer ; rdfs:label "Maya Shah" ; c:team c:platform .
+    c:leo a c:Engineer ; rdfs:label "Leo Chen" ; c:team c:platform .
+    c:nia a c:Engineer ; rdfs:label "Nia Bell" ; c:team c:delivery .
+    c:omar a c:Engineer ; rdfs:label "Omar Diaz" ; c:team c:delivery .
+    c:edge-repo a c:Repository ; rdfs:label "relay-edge" ; c:team c:platform .
+    c:jobs-repo a c:Repository ; rdfs:label "relay-jobs" ; c:team c:delivery .
+    c:edge a c:Service ; rdfs:label "Relay Gateway" ; c:alias "Relay" ;
+        c:repo c:edge-repo ; c:owner c:maya ; c:runbook c:edge-guide ;
+        c:dependsOn c:queue, c:identity .
+    c:worker a c:Service ; rdfs:label "Relay Worker" ; c:alias "Relay" ;
+        c:repo c:jobs-repo ; c:owner c:nia ; c:dependsOn c:queue .
+    c:queue a c:Service ; rdfs:label "Dispatch Queue" ; c:repo c:jobs-repo ;
+        c:owner c:omar ; c:runbook c:replay-guide .
+    c:identity a c:Service ; rdfs:label "Token Broker" ; c:repo c:edge-repo ;
+        c:owner c:leo .
+    c:edge-guide a c:Runbook ; rdfs:label "Gateway recovery" ; c:path "ops/gateway.md" .
+    c:replay-guide a c:Runbook ; rdfs:label "Queue replay" ; c:path "docs/replay.md" .
+}
+
+# An ADR's effective interval includes its start and excludes its end.
+GRAPH g:decisions {
+    c:adr-12 a c:ADR ; c:appliesTo c:edge ; c:topic "retries" ;
+        c:decision "Retry every upstream failure three times." ;
+        c:status c:superseded ; c:effectiveFrom "2026-01-10"^^xsd:date ;
+        c:effectiveUntil "2026-04-16"^^xsd:date ; c:author c:leo .
+    c:adr-23 a c:ADR ; c:appliesTo c:edge ; c:topic "retries" ;
+        c:decision "Retry idempotent requests twice with jitter." ;
+        c:status c:superseded ; c:effectiveFrom "2026-04-16"^^xsd:date ;
+        c:effectiveUntil "2026-06-04"^^xsd:date ; c:author c:maya ;
+        c:supersedes c:adr-12 ; c:motivatedBy c:inc-41 .
+    c:adr-31 a c:ADR ; c:appliesTo c:edge ; c:topic "retries" ;
+        c:decision "Retry once within the request deadline and only with an idempotency key." ;
+        c:status c:accepted ; c:effectiveFrom "2026-06-04"^^xsd:date ;
+        c:author c:maya ; c:supersedes c:adr-23 ; c:motivatedBy c:inc-59 ;
+        c:implementedBy c:pr-318 .
+    c:adr-27 a c:ADR ; c:appliesTo c:worker ; c:topic "retries" ;
+        c:decision "Send failed messages to the dead-letter queue after five attempts." ;
+        c:status c:accepted ; c:effectiveFrom "2026-05-09"^^xsd:date ;
+        c:author c:nia ; c:motivatedBy c:inc-52 ; c:implementedBy c:pr-290 .
+    c:adr-33 a c:ADR ; c:appliesTo c:worker ; c:topic "delivery" ;
+        c:decision "Commit the deduplication record before acknowledging delivery." ;
+        c:status c:accepted ; c:effectiveFrom "2026-06-12"^^xsd:date ;
+        c:author c:omar ; c:implementedBy c:pr-332 .
+}
+
+GRAPH g:incidents {
+    c:inc-41 a c:Incident ; rdfs:label "Retry storm" ; c:service c:edge ;
+        c:occurredOn "2026-04-13"^^xsd:date ; c:severity 2 ; c:postmortem c:pm-41 .
+    c:pm-41 a c:Postmortem ; c:author c:leo ;
+        c:rootCause "Synchronized retries saturated the token broker." ;
+        c:mitigation "Add jitter and cap retry attempts." ;
+        c:followUp c:plat-81 ; c:fix c:pr-244 .
+    c:inc-52 a c:Incident ; rdfs:label "Queue starvation" ; c:service c:worker ;
+        c:occurredOn "2026-05-06"^^xsd:date ; c:severity 1 ; c:postmortem c:pm-52 .
+    c:pm-52 a c:Postmortem ; c:author c:nia ;
+        c:rootCause "A malformed envelope was requeued without a limit." ;
+        c:mitigation "Quarantine poison messages after five attempts." ;
+        c:followUp c:jobs-94 ; c:fix c:pr-290 .
+    c:inc-59 a c:Incident ; rdfs:label "Duplicate dispatches" ; c:service c:edge ;
+        c:occurredOn "2026-06-02"^^xsd:date ; c:severity 1 ; c:postmortem c:pm-59 .
+    c:pm-59 a c:Postmortem ; c:author c:maya ;
+        c:rootCause "A timed-out submission was retried after the client deadline." ;
+        c:mitigation "Propagate deadlines and require idempotency keys on retries." ;
+        c:followUp c:plat-106 ; c:fix c:pr-318 .
+}
+
+GRAPH g:changes {
+    c:pr-244 a c:PullRequest ; c:repo c:edge-repo ; c:author c:leo ;
+        c:mergedOn "2026-04-16"^^xsd:date ; c:closes c:plat-81 .
+    c:pr-290 a c:PullRequest ; c:repo c:jobs-repo ; c:author c:nia ;
+        c:mergedOn "2026-05-09"^^xsd:date ; c:closes c:jobs-94 .
+    c:pr-318 a c:PullRequest ; c:repo c:edge-repo ; c:author c:maya ;
+        c:mergedOn "2026-06-04"^^xsd:date ; c:closes c:plat-106 .
+    c:pr-332 a c:PullRequest ; c:repo c:jobs-repo ; c:author c:omar ;
+        c:mergedOn "2026-06-12"^^xsd:date ; c:closes c:jobs-103 .
+    c:pr-344 a c:PullRequest ; c:repo c:jobs-repo ; c:author c:nia ;
+        c:mergedOn "2026-06-15"^^xsd:date ; c:addresses c:jobs-110 .
+    c:pr-351 a c:PullRequest ; c:repo c:edge-repo ; c:author c:leo ;
+        c:openedOn "2026-06-17"^^xsd:date ; c:addresses c:plat-108 .
+}
+
+GRAPH g:preferences {
+    c:edge-test a c:Preference ; c:requestedBy c:maya ; c:scope c:edge-repo ;
+        c:topic "test command" ; c:value "just test-edge" .
+    c:jobs-test a c:Preference ; c:requestedBy c:maya ; c:scope c:jobs-repo ;
+        c:topic "test command" ; c:value "uv run pytest -m replay" .
+    c:worker-test a c:Preference ; c:requestedBy c:nia ; c:scope c:jobs-repo ;
+        c:topic "test command" ; c:value "just test-worker" .
+    c:edge-review a c:Preference ; c:requestedBy c:leo ; c:scope c:edge-repo ;
+        c:topic "review summary" ; c:value "Include a before and after latency trace." .
+    c:replay-guard a c:Prohibition ; c:scope c:delivery ;
+        c:pattern "Never replay production messages in staging." ; prov:wasDerivedFrom c:replay-guide .
+    c:deadline-guard a c:Prohibition ; c:scope c:platform ;
+        c:pattern "Do not reset a caller deadline on retry." ; prov:wasDerivedFrom c:pm-59 .
+    c:gateway-sla a c:ServiceLevel ; c:scope c:edge ; c:p99Millis 180 ; c:availabilityPercent 99.95 .
+    c:worker-sla a c:ServiceLevel ; c:scope c:worker ; c:p99Millis 800 ; c:availabilityPercent 99.9 .
+    c:ci-budget a c:Budget ; c:scope c:jobs-repo ; c:monthlyUsd 450 ; c:category "CI" .
+    c:trace-budget a c:Budget ; c:scope c:edge-repo ; c:monthlyUsd 120 ; c:category "tracing" .
+}
+
+GRAPH g:work {
+    c:reliability a c:Workstream ; rdfs:label "Reliable dispatch" ; c:lead c:maya ;
+        c:status c:active ; c:target "2026-06-30"^^xsd:date .
+    c:recovery a c:Workstream ; rdfs:label "Replay safety" ; c:lead c:nia ;
+        c:status c:active ; c:target "2026-07-08"^^xsd:date .
+    c:plat-81 a c:Task ; rdfs:label "Jitter gateway retries" ; c:stream c:reliability ;
+        c:status c:done ; c:owner c:leo .
+    c:jobs-94 a c:Task ; rdfs:label "Bound worker retries" ; c:stream c:recovery ;
+        c:status c:done ; c:owner c:nia .
+    c:plat-106 a c:Task ; rdfs:label "Enforce propagated deadlines" ; c:stream c:reliability ;
+        c:status c:done ; c:owner c:maya ; c:dependsOn c:plat-81 .
+    c:jobs-103 a c:Task ; rdfs:label "Persist dispatch keys" ; c:stream c:recovery ;
+        c:status c:done ; c:owner c:omar .
+    c:plat-108 a c:Task ; rdfs:label "Expose deadline traces" ; c:stream c:reliability ;
+        c:status c:active ; c:owner c:leo ; c:dependsOn c:plat-106 ;
+        c:blockedBy c:quota .
+    c:quota a c:Blocker ; rdfs:label "Tracing quota increase" ; c:owner c:maya .
+    c:jobs-110 a c:Task ; rdfs:label "Rehearse duplicate replay" ; c:stream c:recovery ;
+        c:status c:active ; c:owner c:nia ; c:dependsOn c:plat-108, c:jobs-103 .
+    c:plat-114 a c:Task ; rdfs:label "Canary the gateway" ; c:stream c:reliability ;
+        c:status c:active ; c:dependsOn c:jobs-110 .
+    c:jobs-115 a c:Task ; rdfs:label "Document worker rollback" ; c:stream c:recovery ;
+        c:status c:active ; c:dependsOn c:jobs-94 .
+    c:jobs-116 a c:Task ; rdfs:label "Check quarantine alerts" ; c:stream c:recovery ;
+        c:status c:active ; c:owner c:omar ; c:dependsOn c:jobs-94 .
+    c:jobs-117 a c:Task ; rdfs:label "Automate replay fixtures" ; c:stream c:recovery ;
+        c:status c:planned ; c:dependsOn c:jobs-110 .
+}
+
+GRAPH g:sessions {
+    c:s1 a c:Session ; c:with c:maya ; c:repo c:edge-repo ;
+        c:started "2026-06-03T08:30:00Z"^^xsd:dateTime ; c:focus c:inc-59 .
+    c:s2 a c:Session ; c:with c:leo ; c:repo c:edge-repo ;
+        c:started "2026-06-05T11:00:00Z"^^xsd:dateTime ; c:focus c:pr-318 ; c:resumes c:s1 .
+    c:s3 a c:Session ; c:with c:omar ; c:repo c:jobs-repo ;
+        c:started "2026-06-12T14:10:00Z"^^xsd:dateTime ; c:focus c:pr-332 .
+    c:s4 a c:Session ; c:with c:nia ; c:repo c:jobs-repo ;
+        c:started "2026-06-16T15:20:00Z"^^xsd:dateTime ; c:focus c:jobs-110 ; c:resumes c:s3 .
+    c:s5 a c:Session ; c:with c:maya ; c:repo c:edge-repo ;
+        c:started "2026-06-18T09:00:00Z"^^xsd:dateTime ; c:focus c:plat-114 ; c:resumes c:s2 ;
+        c:recalled c:m2, c:m4 .
+}
+
+GRAPH g:memory {
+    c:m1 a c:Memory ; c:about c:edge ; c:text "The gateway may be ignoring client deadlines." ;
+        prov:wasGeneratedBy c:s1 ; prov:wasDerivedFrom c:pm-59 ;
+        prov:generatedAtTime "2026-06-03T08:45:00Z"^^xsd:dateTime ;
+        c:confidence 0.65 ; c:review c:superseded .
+    c:m2 a c:Memory ; c:about c:edge ; c:text "Reuse the inbound deadline for the single keyed retry." ;
+        prov:wasGeneratedBy c:s2 ; prov:wasDerivedFrom c:pr-318 ;
+        prov:generatedAtTime "2026-06-05T11:25:00Z"^^xsd:dateTime ;
+        c:confidence 0.99 ; c:review c:verified ; c:reviewer c:maya ; c:supersedes c:m1 .
+    c:m3 a c:Memory ; c:about c:worker ; c:text "Write the dispatch key before sending the acknowledgement." ;
+        prov:wasGeneratedBy c:s3 ; prov:wasDerivedFrom c:pr-332 ;
+        prov:generatedAtTime "2026-06-12T14:45:00Z"^^xsd:dateTime ;
+        c:confidence 0.97 ; c:review c:verified ; c:reviewer c:nia .
+    c:m4 a c:Memory ; c:about c:queue ; c:text "Use synthetic envelopes for the staging replay." ;
+        prov:wasGeneratedBy c:s4 ; prov:wasDerivedFrom c:replay-guide ;
+        prov:generatedAtTime "2026-06-16T15:33:00Z"^^xsd:dateTime ;
+        c:confidence 0.95 ; c:review c:verified ; c:reviewer c:omar .
+    c:m5 a c:Memory ; c:about c:worker ; c:text "A stalled replay may be waiting for the tracing exporter." ;
+        prov:wasGeneratedBy c:s4 ; prov:wasDerivedFrom c:jobs-110 ;
+        prov:generatedAtTime "2026-06-16T16:02:00Z"^^xsd:dateTime ;
+        c:confidence 0.58 ; c:review c:pending .
+    c:m6 a c:Memory ; c:about c:edge ; c:text "Canary rollout waits on the replay rehearsal." ;
+        prov:wasGeneratedBy c:s5 ; prov:wasDerivedFrom c:plat-114 ;
+        prov:generatedAtTime "2026-06-18T09:17:00Z"^^xsd:dateTime ;
+        c:confidence 0.96 ; c:review c:verified ; c:reviewer c:maya .
+}

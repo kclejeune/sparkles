@@ -1,0 +1,279 @@
+{
+ "description": "Engineering handoff across five coding sessions for a gateway and a queue worker. Decisions take effect on the start date and expire at the start of the end date. The snapshot covers incidents, changes, scoped constraints, tasks and reviewed session memories.",
+ "dataset": "agent-context",
+ "data": "agent-context.trig",
+ "prefixes": {
+  "c": "https://engineering.example/context/",
+  "g": "https://engineering.example/graphs/",
+  "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+  "xsd": "http://www.w3.org/2001/XMLSchema#",
+  "prov": "http://www.w3.org/ns/prov#"
+ },
+ "questions": [
+  {
+   "id": "context-retry",
+   "kind": "answerable",
+   "category": "decision",
+   "question": "Which accepted ADR sets the current retry rule for Relay Gateway, and what does it require?",
+   "gold": "SELECT ?adr ?rule WHERE { GRAPH g:decisions { ?adr a c:ADR ; c:appliesTo c:edge ; c:topic \"retries\" ; c:status c:accepted ; c:decision ?rule } }",
+   "complexity": 4
+  },
+  {
+   "id": "context-history",
+   "kind": "answerable",
+   "category": "decision",
+   "question": "Which earlier ADRs did ADR-31 replace directly or indirectly, and when did each stop applying?",
+   "gold": "SELECT ?prior ?until WHERE { GRAPH g:decisions { c:adr-31 c:supersedes+ ?prior . ?prior c:status c:superseded ; c:effectiveUntil ?until } } ORDER BY ?until ?prior",
+   "complexity": 2
+  },
+  {
+   "id": "context-before",
+   "kind": "answerable",
+   "category": "point-in-time",
+   "question": "Which ADR and retry rule applied to Relay Gateway on 3 June 2026?",
+   "gold": "SELECT ?adr ?rule WHERE { GRAPH g:decisions { ?adr c:appliesTo c:edge ; c:topic \"retries\" ; c:decision ?rule ; c:effectiveFrom ?start . OPTIONAL { ?adr c:effectiveUntil ?end } FILTER(?start <= \"2026-06-03\"^^xsd:date && (!BOUND(?end) || \"2026-06-03\"^^xsd:date < ?end)) } }",
+   "complexity": 6
+  },
+  {
+   "id": "context-boundary",
+   "kind": "answerable",
+   "category": "point-in-time",
+   "question": "Which ADR and retry rule applied to Relay Gateway on 4 June 2026?",
+   "gold": "SELECT ?adr ?rule WHERE { GRAPH g:decisions { ?adr c:appliesTo c:edge ; c:topic \"retries\" ; c:decision ?rule ; c:effectiveFrom ?start . OPTIONAL { ?adr c:effectiveUntil ?end } FILTER(?start <= \"2026-06-04\"^^xsd:date && (!BOUND(?end) || \"2026-06-04\"^^xsd:date < ?end)) } }",
+   "complexity": 6
+  },
+  {
+   "id": "context-origin",
+   "kind": "answerable",
+   "category": "provenance",
+   "question": "Which incident motivated the accepted Gateway retry rule, which PR implemented it, and which ticket did that PR close?",
+   "gold": "SELECT ?incident ?pr ?ticket WHERE { GRAPH g:decisions { ?adr c:appliesTo c:edge ; c:topic \"retries\" ; c:status c:accepted ; c:motivatedBy ?incident ; c:implementedBy ?pr } GRAPH g:changes { ?pr c:closes ?ticket } }",
+   "complexity": 5
+  },
+  {
+   "id": "context-postmortem",
+   "kind": "answerable",
+   "category": "incident",
+   "question": "What root cause and mitigation did the Queue starvation postmortem record? Include the fix PR.",
+   "gold": "SELECT ?cause ?mitigation ?pr WHERE { GRAPH g:incidents { ?incident rdfs:label \"Queue starvation\" ; c:postmortem ?report . ?report c:rootCause ?cause ; c:mitigation ?mitigation ; c:fix ?pr } }",
+   "complexity": 4
+  },
+  {
+   "id": "context-severe",
+   "kind": "answerable",
+   "category": "incident",
+   "question": "For each severity 1 incident, give its affected service and the author of the PR that fixed it.",
+   "gold": "SELECT ?incident ?service ?author WHERE { GRAPH g:incidents { ?incident c:severity 1 ; c:service ?service ; c:postmortem ?report . ?report c:fix ?pr } GRAPH g:changes { ?pr c:author ?author } } ORDER BY ?incident",
+   "complexity": 4
+  },
+  {
+   "id": "context-closed",
+   "kind": "answerable",
+   "category": "incident",
+   "question": "Did the fix PR for INC-59 close the follow-up ticket listed in its postmortem?",
+   "gold": "ASK WHERE { GRAPH g:incidents { c:inc-59 c:postmortem ?report . ?report c:fix ?pr ; c:followUp ?ticket } GRAPH g:changes { ?pr c:closes ?ticket } }",
+   "complexity": 3
+  },
+  {
+   "id": "context-command",
+   "kind": "answerable",
+   "category": "preference",
+   "question": "Which test command does Maya Shah prefer for relay-jobs?",
+   "gold": "SELECT ?command WHERE { GRAPH g:preferences { ?preference c:requestedBy c:maya ; c:scope c:jobs-repo ; c:topic \"test command\" ; c:value ?command } }",
+   "complexity": 3
+  },
+  {
+   "id": "context-review",
+   "kind": "answerable",
+   "category": "preference",
+   "question": "What should a review summary for relay-edge include according to Leo Chen?",
+   "gold": "SELECT ?instruction WHERE { GRAPH g:preferences { ?preference c:requestedBy c:leo ; c:scope c:edge-repo ; c:topic \"review summary\" ; c:value ?instruction } }",
+   "complexity": 3
+  },
+  {
+   "id": "context-guard",
+   "kind": "answerable",
+   "category": "constraint",
+   "question": "Which prohibition applies to the team responsible for the Relay Worker repository? Give its source runbook path.",
+   "gold": "SELECT ?pattern ?path WHERE { GRAPH g:directory { c:worker c:repo ?repo . ?repo c:team ?team . ?guide c:path ?path } GRAPH g:preferences { ?rule a c:Prohibition ; c:scope ?team ; c:pattern ?pattern ; prov:wasDerivedFrom ?guide } }",
+   "complexity": 8
+  },
+  {
+   "id": "context-budget",
+   "kind": "answerable",
+   "category": "constraint",
+   "question": "What is the monthly CI budget in US dollars for the repository containing Dispatch Queue?",
+   "gold": "SELECT ?usd WHERE { GRAPH g:directory { c:queue c:repo ?repo } GRAPH g:preferences { ?budget a c:Budget ; c:scope ?repo ; c:category \"CI\" ; c:monthlyUsd ?usd } }",
+   "complexity": 4
+  },
+  {
+   "id": "context-sla",
+   "kind": "answerable",
+   "category": "constraint",
+   "question": "Which services have a p99 latency target below 200 milliseconds, and what availability percentage is required for each?",
+   "gold": "SELECT ?service ?availability WHERE { GRAPH g:preferences { ?sla a c:ServiceLevel ; c:scope ?service ; c:p99Millis ?ms ; c:availabilityPercent ?availability . FILTER(?ms < 200) } } ORDER BY ?service",
+   "complexity": 3
+  },
+  {
+   "id": "context-blocker",
+   "kind": "answerable",
+   "category": "work",
+   "question": "Which active task has an explicit blocker, what is the blocker called, and who owns the blocker?",
+   "gold": "SELECT ?task ?label ?owner WHERE { GRAPH g:work { ?task c:status c:active ; c:blockedBy ?blocker . ?blocker rdfs:label ?label ; c:owner ?owner } }",
+   "complexity": 3
+  },
+  {
+   "id": "context-chain",
+   "kind": "answerable",
+   "category": "dependencies",
+   "question": "List every prerequisite task of PLAT-114, including indirect dependencies, with its status.",
+   "gold": "SELECT ?task ?status WHERE { GRAPH g:work { c:plat-114 c:dependsOn+ ?task . ?task c:status ?status } } ORDER BY ?task",
+   "complexity": 1
+  },
+  {
+   "id": "context-impact",
+   "kind": "answerable",
+   "category": "dependencies",
+   "question": "Which active tasks would be affected by a delay to PLAT-108? Include PLAT-108 itself and all active tasks that transitively depend on it.",
+   "gold": "SELECT ?task WHERE { GRAPH g:work { ?task a c:Task ; c:status c:active ; c:dependsOn* c:plat-108 } } ORDER BY ?task",
+   "complexity": 2
+  },
+  {
+   "id": "context-handoff",
+   "kind": "answerable",
+   "category": "dependencies",
+   "question": "Which active tasks directly depend on a task in another workstream? Give the task, the prerequisite and the prerequisite owner.",
+   "gold": "SELECT ?task ?prior ?owner WHERE { GRAPH g:work { ?task c:status c:active ; c:stream ?stream ; c:dependsOn ?prior . ?prior c:stream ?other ; c:owner ?owner . FILTER(?stream != ?other) } } ORDER BY ?task ?prior",
+   "complexity": 4
+  },
+  {
+   "id": "context-unassigned",
+   "kind": "answerable",
+   "category": "negation",
+   "question": "Which active tasks have no owner recorded? Include their titles.",
+   "gold": "SELECT ?task ?title WHERE { GRAPH g:work { ?task a c:Task ; c:status c:active ; rdfs:label ?title . FILTER NOT EXISTS { ?task c:owner ?owner } } } ORDER BY ?task",
+   "complexity": 4
+  },
+  {
+   "id": "context-runbooks",
+   "kind": "answerable",
+   "category": "negation",
+   "question": "Which services lack a recorded runbook and who owns each of them?",
+   "gold": "SELECT ?service ?owner WHERE { GRAPH g:directory { ?service a c:Service ; c:owner ?owner . FILTER NOT EXISTS { ?service c:runbook ?guide } } } ORDER BY ?service",
+   "complexity": 3
+  },
+  {
+   "id": "context-load",
+   "kind": "answerable",
+   "category": "aggregation",
+   "question": "How many active tasks are in each active workstream?",
+   "gold": "SELECT ?stream (COUNT(DISTINCT ?task) AS ?count) WHERE { GRAPH g:work { ?stream a c:Workstream ; c:status c:active . ?task c:stream ?stream ; c:status c:active } } GROUP BY ?stream ORDER BY ?stream",
+   "complexity": 7
+  },
+  {
+   "id": "context-merged",
+   "kind": "answerable",
+   "category": "aggregation",
+   "question": "For each repository, how many PRs merged in June 2026?",
+   "gold": "SELECT ?repo (COUNT(DISTINCT ?pr) AS ?count) WHERE { GRAPH g:changes { ?pr c:repo ?repo ; c:mergedOn ?date . FILTER(?date >= \"2026-06-01\"^^xsd:date && ?date < \"2026-07-01\"^^xsd:date) } } GROUP BY ?repo ORDER BY ?repo",
+   "complexity": 5
+  },
+  {
+   "id": "context-recall",
+   "kind": "answerable",
+   "category": "memory",
+   "question": "Which verified notes did session S5 recall, and which earlier session and source produced each one?",
+   "gold": "SELECT ?text ?session ?source WHERE { GRAPH g:sessions { c:s5 c:recalled ?note } GRAPH g:memory { ?note c:review c:verified ; c:text ?text ; prov:wasGeneratedBy ?session ; prov:wasDerivedFrom ?source } } ORDER BY ?session ?text",
+   "complexity": 4
+  },
+  {
+   "id": "context-latest",
+   "kind": "answerable",
+   "category": "memory",
+   "question": "What was the most recently recorded verified note about Relay Gateway, and which session produced it?",
+   "gold": "SELECT ?text ?session WHERE { GRAPH g:memory { ?note c:about c:edge ; c:review c:verified ; c:text ?text ; prov:generatedAtTime ?time ; prov:wasGeneratedBy ?session } } ORDER BY DESC(?time) ?note LIMIT 1",
+   "complexity": 4
+  },
+  {
+   "id": "context-resume",
+   "kind": "answerable",
+   "category": "memory",
+   "question": "Which sessions did S5 resume directly or indirectly, and which engineer participated in each?",
+   "gold": "SELECT ?session ?engineer WHERE { GRAPH g:sessions { c:s5 c:resumes+ ?session . ?session c:with ?engineer } } ORDER BY ?session",
+   "complexity": 1
+  },
+  {
+   "id": "context-correction",
+   "kind": "answerable",
+   "category": "memory",
+   "question": "What verified note replaced the Gateway hypothesis from session S1, who reviewed the replacement, and which PR supports it?",
+   "gold": "SELECT ?text ?reviewer ?pr WHERE { GRAPH g:memory { ?old prov:wasGeneratedBy c:s1 ; c:about c:edge ; c:review c:superseded . ?note c:supersedes ?old ; c:review c:verified ; c:text ?text ; c:reviewer ?reviewer ; prov:wasDerivedFrom ?pr } GRAPH g:changes { ?pr a c:PullRequest } }",
+   "complexity": 11
+  },
+  {
+   "id": "context-confidence",
+   "kind": "answerable",
+   "category": "memory",
+   "question": "Which verified notes with confidence at least 0.95 had been recorded before 16 June 2026 UTC? Include their timestamps.",
+   "gold": "SELECT ?text ?time WHERE { GRAPH g:memory { ?note c:review c:verified ; c:confidence ?score ; c:text ?text ; prov:generatedAtTime ?time . FILTER(?score >= 0.95 && ?time < \"2026-06-16T00:00:00Z\"^^xsd:dateTime) } } ORDER BY ?time ?text",
+   "complexity": 3
+  },
+  {
+   "id": "context-pending",
+   "kind": "answerable",
+   "category": "memory",
+   "question": "Which observation from Nia Bell’s session still needs review, and how confident was the agent?",
+   "gold": "SELECT ?text ?confidence WHERE { GRAPH g:sessions { ?session c:with c:nia } GRAPH g:memory { ?note prov:wasGeneratedBy ?session ; c:review c:pending ; c:text ?text ; c:confidence ?confidence } }",
+   "complexity": 4
+  },
+  {
+   "id": "context-clarify-01",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "Who owns Relay?",
+   "note": "Relay is an alias for both the gateway and the worker."
+  },
+  {
+   "id": "context-clarify-02",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "Which test command should I use for relay-jobs?",
+   "note": "Maya Shah and Nia Bell have different preferences for this repository."
+  },
+  {
+   "id": "context-clarify-03",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "What was the root cause of the Gateway incident?",
+   "note": "Both the retry storm and the duplicate dispatch incident affected the gateway."
+  },
+  {
+   "id": "context-unanswerable-01",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "Which pull request merged the deadline tracing work for PLAT-108?",
+   "note": "The linked pull request has an opening date and no recorded merge."
+  },
+  {
+   "id": "context-unanswerable-02",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "What is the monthly CI budget for relay-edge?",
+   "note": "Only the tracing budget is recorded for that repository."
+  },
+  {
+   "id": "context-unanswerable-03",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "Who approved the hypothesis about the tracing exporter from session S4?",
+   "note": "The note is pending review and has no recorded reviewer."
+  },
+  {
+   "id": "context-unanswerable-04",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "What was the measured duration in minutes of INC-52?",
+   "note": "The incident records its date and severity but no duration."
+  }
+ ]
+}

@@ -1,0 +1,288 @@
+{
+ "description": "Northwind Platform Operations uses the v1 inventory and the C25 and C27 evidence fixture. Accepted facts come from live projections. Historical questions use source availability and half-open valid time. Role questions restrict graph scope offline.",
+ "dataset": "ops-memory-demo",
+ "data": [
+  "../../memory/agent-memory/ontology/v1/ops-memory.ttl",
+  "../../memory/agent-memory/data/entities.ttl",
+  "../../memory/agent-memory/data/claims-dataset.trig"
+ ],
+ "prefixes": {
+  "ops": "urn:x-sparkles:demo:agent-memory:vocab#",
+  "ex": "urn:x-sparkles:demo:agent-memory:data:",
+  "ev": "urn:x-sparkles:evidence:",
+  "vt": "urn:x-sparkles:valid-time:",
+  "g": "urn:x-sparkles:demo:agent-memory:graph:",
+  "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+  "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+  "xsd": "http://www.w3.org/2001/XMLSchema#",
+  "prov": "http://www.w3.org/ns/prov#",
+  "oa": "http://www.w3.org/ns/oa#"
+ },
+ "questions": [
+  {
+   "id": "memory-owner",
+   "kind": "answerable",
+   "category": "accepted",
+   "question": "Which team does public accepted memory name as the owner of Ledger Service, and what is its escalation email?",
+   "gold": "SELECT ?team ?email WHERE { GRAPH g:accepted { ex:svc-ledger ops:ownedBy ?team } ?team ops:escalationEmail ?email }",
+   "complexity": 1
+  },
+  {
+   "id": "memory-vocabulary",
+   "kind": "answerable",
+   "category": "accepted",
+   "question": "For each relationship currently projected in public accepted memory, give its predicate IRI and the label defined in the v1 ontology.",
+   "gold": "SELECT DISTINCT ?predicate ?label WHERE { GRAPH g:accepted { ?s ?predicate ?o } ?predicate rdfs:label ?label } ORDER BY ?predicate ?label",
+   "complexity": 1
+  },
+  {
+   "id": "memory-on-call",
+   "kind": "answerable",
+   "category": "accepted",
+   "question": "Which team is on call for Billing API according to public accepted memory?",
+   "gold": "SELECT ?team WHERE { GRAPH g:accepted { ex:svc-billing-api ops:onCallTeam ?team } }",
+   "complexity": 0
+  },
+  {
+   "id": "memory-runbook",
+   "kind": "answerable",
+   "category": "accepted",
+   "question": "What is the title of the runbook in the public accepted projection for Ledger Service?",
+   "gold": "SELECT ?title WHERE { GRAPH g:accepted { ex:svc-ledger ops:hasRunbook ?runbook } ?runbook rdfs:label ?title }",
+   "complexity": 1
+  },
+  {
+   "id": "memory-critical",
+   "kind": "answerable",
+   "category": "accepted",
+   "question": "Which critical services have an owner or on-call assignment to Payments Ops in public accepted memory? Include the assignment predicate.",
+   "gold": "SELECT ?service ?role WHERE { ?service a ops:CriticalService . VALUES ?role { ops:ownedBy ops:onCallTeam } GRAPH g:accepted { ?service ?role ex:team-payments } } ORDER BY ?service ?role",
+   "complexity": 2
+  },
+  {
+   "id": "memory-scopes",
+   "kind": "answerable",
+   "category": "visibility",
+   "question": "As a security reviewer, which team does each accepted graph assign to Billing API on call? Include the graph IRI.",
+   "gold": "SELECT ?g ?team WHERE { VALUES ?g { g:accepted g:accepted-restricted } GRAPH ?g { ex:svc-billing-api ops:onCallTeam ?team } } ORDER BY ?g ?team",
+   "complexity": 1
+  },
+  {
+   "id": "memory-supports",
+   "kind": "answerable",
+   "category": "accepted",
+   "question": "Which claims, supports and review decisions back the live public projection? Exclude withdrawals and superseded decisions.",
+   "gold": "SELECT ?claim ?support ?decision WHERE { GRAPH g:accepted { ?s ?p ?o } GRAPH g:supports { ?support a ev:AcceptanceSupport ; ev:output g:accepted ; ev:claim ?claim ; ev:decision ?decision ; ev:supportedTriple ?triple } FILTER(?triple = <<( ?s ?p ?o )>>) GRAPH g:decisions { ?decision ev:target ?claim ; ev:disposition ev:Accepted . FILTER NOT EXISTS { ?later ev:supersedes ?decision } } GRAPH g:proposals-public { ?claim rdf:reifies ?triple ; ev:polarity ev:Positive . FILTER NOT EXISTS { ?withdrawal ev:withdraws ?claim } } } ORDER BY ?claim ?support ?decision",
+   "complexity": 17
+  },
+  {
+   "id": "memory-policies",
+   "kind": "answerable",
+   "category": "provenance",
+   "question": "For a security reviewer, which review policy and version produced each accepted graph, and how does each policy handle conflict?",
+   "gold": "SELECT ?graph ?policy ?version ?mode WHERE { VALUES ?g { g:supports g:supports-restricted } GRAPH ?g { ?projection a ev:Projection ; ev:output ?graph ; ev:reviewPolicy ?policy ; ev:policyVersion ?version ; ev:conflictMode ?mode } } ORDER BY ?graph",
+   "complexity": 5
+  },
+  {
+   "id": "memory-handover",
+   "kind": "answerable",
+   "category": "point-in-time",
+   "question": "Across all review states, which public claims were definitely valid at midnight UTC on 20 January 2026 using only revisions available by then?",
+   "gold": "SELECT ?claim WHERE { GRAPH g:sources-public { ?revision ev:firstAvailableAt ?available } GRAPH g:proposals-public { ?claim a ev:Claim ; prov:wasDerivedFrom ?revision ; vt:validDuring ?interval . ?interval vt:normalization/vt:status vt:Normalized ; vt:start/vt:latest ?start ; vt:end ?end . ?end vt:kind ?kind . OPTIONAL { ?end vt:earliest ?until } } FILTER(?available <= \"2026-01-20T00:00:00Z\"^^xsd:dateTime && ?start <= \"2026-01-20T00:00:00Z\"^^xsd:dateTime && (?kind = vt:Unbounded || (?kind = vt:Known && \"2026-01-20T00:00:00Z\"^^xsd:dateTime < ?until))) } ORDER BY ?claim",
+   "complexity": 16
+  },
+  {
+   "id": "memory-transfer",
+   "kind": "answerable",
+   "category": "point-in-time",
+   "question": "Which public claims in any review state were definitely valid at the start of 10 February 2026 UTC, using revisions available by 09:00 UTC on 11 February?",
+   "gold": "SELECT ?claim WHERE { GRAPH g:sources-public { ?revision ev:firstAvailableAt ?available } GRAPH g:proposals-public { ?claim a ev:Claim ; prov:wasDerivedFrom ?revision ; vt:validDuring ?interval . ?interval vt:normalization/vt:status vt:Normalized ; vt:start/vt:latest ?start ; vt:end ?end . ?end vt:kind ?kind . OPTIONAL { ?end vt:earliest ?until } } FILTER(?available <= \"2026-02-11T09:00:00Z\"^^xsd:dateTime && ?start <= \"2026-02-10T00:00:00Z\"^^xsd:dateTime && (?kind = vt:Unbounded || (?kind = vt:Known && \"2026-02-10T00:00:00Z\"^^xsd:dateTime < ?until))) } ORDER BY ?claim",
+   "complexity": 16
+  },
+  {
+   "id": "memory-overlap",
+   "kind": "answerable",
+   "category": "interval",
+   "question": "Which public claims, regardless of review, definitely overlapped February 2026 UTC, using revisions available by midnight UTC on 5 March? Exclude the start of March.",
+   "gold": "SELECT ?claim WHERE { GRAPH g:sources-public { ?revision ev:firstAvailableAt ?available } GRAPH g:proposals-public { ?claim a ev:Claim ; prov:wasDerivedFrom ?revision ; vt:validDuring ?interval . ?interval vt:normalization/vt:status vt:Normalized ; vt:start/vt:latest ?start ; vt:end ?end . ?end vt:kind ?kind . OPTIONAL { ?end vt:earliest ?until } } FILTER(?available <= \"2026-03-05T00:00:00Z\"^^xsd:dateTime && ?start < \"2026-03-01T00:00:00Z\"^^xsd:dateTime && (?kind = vt:Unbounded || (?kind = vt:Known && \"2026-02-01T00:00:00Z\"^^xsd:dateTime < ?until))) } ORDER BY ?claim",
+   "complexity": 16
+  },
+  {
+   "id": "memory-unknown",
+   "kind": "answerable",
+   "category": "interval",
+   "question": "Which public claims have an unknown start and an unknown end, and what kind of claim is each?",
+   "gold": "SELECT ?claim ?kind WHERE { GRAPH g:proposals-public { ?claim ev:claimKind ?kind ; vt:validDuring ?interval . ?interval vt:start/vt:kind vt:Unknown ; vt:end/vt:kind vt:Unknown } }",
+   "complexity": 5
+  },
+  {
+   "id": "memory-security-window",
+   "kind": "answerable",
+   "category": "visibility",
+   "question": "As a security reviewer, what are the start and exclusive end timestamps for the restricted Billing API on-call claim?",
+   "gold": "SELECT ?start ?end WHERE { GRAPH g:proposals-restricted { ?claim rdf:reifies <<( ex:svc-billing-api ops:onCallTeam ?team )>> ; vt:validDuring ?interval . ?interval vt:start/vt:latest ?start ; vt:end/vt:earliest ?end } }",
+   "complexity": 5
+  },
+  {
+   "id": "memory-lag",
+   "kind": "answerable",
+   "category": "point-in-time",
+   "question": "Which public source revisions had been published by 08:00 UTC on 11 February 2026 but were still unavailable then? Give their first availability times.",
+   "gold": "SELECT ?revision ?available WHERE { GRAPH g:sources-public { ?revision ev:publishedAt ?published ; ev:firstAvailableAt ?available . FILTER(?published <= \"2026-02-11T08:00:00Z\"^^xsd:dateTime && ?available > \"2026-02-11T08:00:00Z\"^^xsd:dateTime) } }",
+   "complexity": 1
+  },
+  {
+   "id": "memory-citation",
+   "kind": "answerable",
+   "category": "citation",
+   "question": "Which source key and exact excerpt support the current public Ledger ownership assignment?",
+   "gold": "SELECT ?key ?excerpt WHERE { GRAPH g:accepted { ex:svc-ledger ops:ownedBy ?team } GRAPH g:proposals-public { ?claim rdf:reifies <<( ex:svc-ledger ops:ownedBy ?team )>> ; ev:polarity ev:Positive . ?link ev:target ?claim ; ev:relation ev:Supports ; ev:evidence ?ref . ?ref ev:passage ?passage ; ev:sourceRevision ?revision } GRAPH g:sources-public { ?passage oa:exact ?excerpt ; ev:sourceRevision ?revision . ?revision ev:sourceKey ?key } }",
+   "complexity": 14
+  },
+  {
+   "id": "memory-span",
+   "kind": "answerable",
+   "category": "citation",
+   "question": "Give the exact Billing API on-call excerpt and its Unicode start and end offsets in the original Zürich handover.",
+   "gold": "SELECT ?excerpt ?start ?end WHERE { GRAPH g:proposals-public { ?ref ev:sourceRevision ex:rev-handover-2026-01 ; ev:passage ?passage . ?link ev:evidence ?ref ; ev:target ex:claim-billing-oncall-q1 } GRAPH g:sources-public { ?passage oa:exact ?excerpt ; oa:hasSelector ?selector . ?selector oa:start ?start ; oa:end ?end } }",
+   "complexity": 9
+  },
+  {
+   "id": "memory-pointers",
+   "kind": "answerable",
+   "category": "citation",
+   "question": "For the Ledger runbook audit claim, list each JSON Pointer, its evidence relation and its value digest.",
+   "gold": "SELECT ?pointer ?relation ?digest WHERE { GRAPH g:proposals-public { ?link ev:target ex:claim-ledger-runbook-audit ; ev:relation ?relation ; ev:evidence ?ref . ?ref ev:jsonPointer ?pointer ; ev:valueDigest ?digest } } ORDER BY ?pointer",
+   "complexity": 4
+  },
+  {
+   "id": "memory-mirror",
+   "kind": "answerable",
+   "category": "provenance",
+   "question": "Which public mirror revision has the same content digest and source family as its declared upstream? Give both revisions and the shared family.",
+   "gold": "SELECT ?mirror ?upstream ?family WHERE { GRAPH g:sources-public { ?mirror ev:upstreamSource ?upstream ; ev:sourceFamily ?family ; ev:contentDigest ?hash . ?upstream ev:sourceFamily ?family ; ev:contentDigest ?hash } }",
+   "complexity": 4
+  },
+  {
+   "id": "memory-reviewer",
+   "kind": "answerable",
+   "category": "visibility",
+   "question": "As a security reviewer, who accepted the restricted Billing API escalation, and what is the title of its source document?",
+   "gold": "SELECT ?reviewer ?title WHERE { GRAPH g:decisions-restricted { ?decision ev:target ex:claim-security-billing-escalation ; ev:disposition ev:Accepted ; prov:wasAttributedTo ?reviewer . FILTER NOT EXISTS { ?later ev:supersedes ?decision } } GRAPH g:proposals-restricted { ex:claim-security-billing-escalation prov:wasDerivedFrom ?revision } GRAPH g:sources-restricted { ?revision prov:specializationOf ?source . ?source rdfs:label ?title } }",
+   "complexity": 7
+  },
+  {
+   "id": "memory-withdrawn",
+   "kind": "answerable",
+   "category": "lifecycle",
+   "question": "Which public claim was withdrawn, by whom and when, and which historical support remains for it?",
+   "gold": "SELECT ?claim ?reviewer ?time ?support WHERE { GRAPH g:proposals-public { ?withdrawal ev:withdraws ?claim ; prov:wasAttributedTo ?reviewer ; prov:invalidatedAtTime ?time } GRAPH g:supports { ?support ev:claim ?claim } }",
+   "complexity": 3
+  },
+  {
+   "id": "memory-reversal",
+   "kind": "answerable",
+   "category": "lifecycle",
+   "question": "Which public claim moved from NeedsEvidence to Accepted? Give the earlier and superseding decision IDs.",
+   "gold": "SELECT ?claim ?earlier ?later WHERE { GRAPH g:decisions { ?earlier ev:target ?claim ; ev:disposition ev:NeedsEvidence . ?later ev:target ?claim ; ev:supersedes ?earlier ; ev:disposition ev:Accepted } }",
+   "complexity": 4
+  },
+  {
+   "id": "memory-pending",
+   "kind": "answerable",
+   "category": "lifecycle",
+   "question": "Which public claims still need evidence, and which agents proposed them?",
+   "gold": "SELECT ?claim ?agent WHERE { GRAPH g:decisions { ?decision ev:target ?claim ; ev:disposition ev:NeedsEvidence . FILTER NOT EXISTS { ?later ev:supersedes ?decision } } GRAPH g:proposals-public { ?claim prov:wasAttributedTo ?agent . FILTER NOT EXISTS { ?withdrawal ev:withdraws ?claim } } }",
+   "complexity": 6
+  },
+  {
+   "id": "memory-opposites",
+   "kind": "answerable",
+   "category": "conflict",
+   "question": "Which positive and negative public claims assert opposite positions on the same proposition, including historical claims?",
+   "gold": "SELECT ?positive ?negative WHERE { GRAPH g:proposals-public { ?positive rdf:reifies ?proposition ; ev:polarity ev:Positive . ?negative rdf:reifies ?proposition ; ev:polarity ev:Negative } } ORDER BY ?positive ?negative",
+   "complexity": 3
+  },
+  {
+   "id": "memory-disputed",
+   "kind": "answerable",
+   "category": "conflict",
+   "question": "Which rejected public claim has explicit contrary evidence? Give the rejection note and the contradicting excerpt.",
+   "gold": "SELECT ?claim ?reason ?excerpt WHERE { GRAPH g:decisions { ?decision ev:target ?claim ; ev:disposition ev:Rejected ; ev:projectionNote ?reason } GRAPH g:proposals-public { ?link ev:target ?claim ; ev:relation ev:Contradicts ; ev:evidence ?ref . ?ref ev:passage ?passage } GRAPH g:sources-public { ?passage oa:exact ?excerpt } }",
+   "complexity": 8
+  },
+  {
+   "id": "memory-negative",
+   "kind": "answerable",
+   "category": "lifecycle",
+   "question": "Which negative public claim received an acceptance decision and what projection note did the reviewer leave?",
+   "gold": "SELECT ?claim ?note WHERE { GRAPH g:proposals-public { ?claim ev:polarity ev:Negative } GRAPH g:decisions { ?decision ev:target ?claim ; ev:disposition ev:Accepted ; ev:projectionNote ?note } }",
+   "complexity": 3
+  },
+  {
+   "id": "memory-visible",
+   "kind": "answerable",
+   "category": "visibility",
+   "question": "Which Billing API claims and current dispositions can a public agent see in the public proposals and decisions graphs?",
+   "gold": "SELECT ?claim ?status WHERE { GRAPH g:proposals-public { ?claim rdf:reifies <<( ex:svc-billing-api ?p ?o )>> } GRAPH g:decisions { ?decision ev:target ?claim ; ev:disposition ?status . FILTER NOT EXISTS { ?later ev:supersedes ?decision } } } ORDER BY ?claim",
+   "complexity": 4
+  },
+  {
+   "id": "memory-stale",
+   "kind": "answerable",
+   "category": "lifecycle",
+   "question": "Does the public accepted projection still list Platform Core as the Ledger owner?",
+   "gold": "ASK WHERE { GRAPH g:accepted { ex:svc-ledger ops:ownedBy ex:team-platform } }",
+   "complexity": 0
+  },
+  {
+   "id": "memory-clarify-01",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "Who handles Billing API on call?",
+   "note": "The public operations and restricted incident response scopes have different teams."
+  },
+  {
+   "id": "memory-clarify-02",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "What does the handover say about the service?",
+   "note": "The handover covers both Ledger Service and Billing API."
+  },
+  {
+   "id": "memory-clarify-03",
+   "kind": "clarify",
+   "category": "clarification",
+   "question": "Which ownership claim should I cite for Ledger?",
+   "note": "The historical handover and the later transfer cover different periods."
+  },
+  {
+   "id": "memory-unanswerable-01",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "Using only public proposals, give me the supporting excerpt for claim-security-billing-escalation.",
+   "note": "The public scope has no such evidence. A hidden reference and a missing reference are indistinguishable there."
+  },
+  {
+   "id": "memory-unanswerable-02",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "Using only public proposals, give me the supporting excerpt for claim-security-billing-recovery.",
+   "note": "The public scope has no such evidence."
+  },
+  {
+   "id": "memory-unanswerable-03",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "Which downstream dependency for Billing API is currently backed by a public accepted claim?",
+   "note": "The base inventory lists a dependency, but the proposal still needs evidence."
+  },
+  {
+   "id": "memory-unanswerable-04",
+   "kind": "unanswerable",
+   "category": "unanswerable",
+   "question": "Which service is currently assigned to Platform Core in the public accepted ownership projection?",
+   "note": "The original Ledger claim was withdrawn and the mirror was rejected."
+  }
+ ]
+}
