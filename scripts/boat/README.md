@@ -287,9 +287,9 @@ metadata-open behavior must remain within the release's provisioning scope. GitH
 Actions retains separate OIDC authentication. This package exports no reusable snapshot
 or credential-bearing template.
 
-A remote build on the worker runs detached in its named `nsc-build-*` scope, which the
+A remote build on the worker runs detached in its named `screen-build-*` scope, which the
 closure watch's unit check covers, and survives a dropped job connection. It builds each
-revision at the stable path `~/lanes/nsc-build-work/<commit>`, so a rebuild of a commit
+revision at the stable path `~/lanes/screen-build-work/<commit>`, so a rebuild of a commit
 finds mbx's predictions for that path and takes its crates from the local store when the
 store still holds them. The
 [remote executors](../../docs/REMOTE-EXECUTORS.md#source-results-and-cleanup) guide
@@ -436,7 +436,7 @@ mise run boat:closure-watch --unit "$LOCAL_WATCH_UNIT" --operation "$OWNED_OPERA
 
 The watch reads the guard's present end, with the extensions the guard accepted, and
 waits until `--lead` seconds before it. It then checks over SSH that no
-`sparkles-screen-*`, `nsc-build-*` or `gate-*` unit is active on the worker and that the
+`sparkles-screen-*`, `screen-build-*` or `gate-*` unit is active on the worker and that the
 worker's boot is the qualified one. It also requires that no process remains that the
 startup observer would count, which is any process of the worker's uid outside systemd,
 dbus and the allowed provider session, any installer, shell or build tool and any
@@ -487,7 +487,7 @@ on the worker and frees finished work. It removes each gate or lane CI worktree
 environment's store settings, which keeps the targets and entries that running commands
 use. It never follows a link, never removes a path whose unit it cannot show inactive and
 never deletes store files itself. It leaves the remote build checkouts under
-`~/lanes/nsc-build-work`, because a build moves its sources there before its scope is
+`~/lanes/screen-build-work`, because a build moves its sources there before its scope is
 listed, and `mbx gc` bounds their managed targets in the store. One cleanup runs at a time
 under `~/gate/.disk-clean.lock`, and a gate start holds that lock from before it creates
 its worktree until its unit runs. `--deadline-seconds` bounds the whole cleanup. Each

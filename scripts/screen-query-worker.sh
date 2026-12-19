@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The remote half of scripts/nsc-bench.sh: runs on the Namespace instance, in the directory
+# The remote half of scripts/bench-remote.sh: runs on the worker, in the directory
 # that holds it, with bash, busybox, curl and zstd only.
 #
-#   bash nsc-bench-remote.sh   (settings come from ./run.env)
+#   bash screen-query-worker.sh   (settings come from ./run.env)
 #
 # Expects bin-A.zst and bin-B.zst (the two binaries, or bin-A and bin-B uncompressed), data.nt.zst and queries/*.rq next to
 # it. Both binaries load their own store from the same data, so a change of the store format
@@ -66,7 +66,7 @@ source ./run.env
 : "${RAYON_THREADS:=1}" "${PORT:=3999}" "${SERVE_ARGS:=}" "${EXECUTION:=}" "${MAX_TIME:=300}" "${SPIN:=1}" "${SPIN_LOOP:=user}"
 # SERVE_ARGS_A and SERVE_ARGS_B add flags for one variant. SHARE_STORE=1 serves B from A's
 # store, which compares settings of one binary without the differences between two stores.
-# scripts/nsc-bench.sh does not write these three, and scripts/x08-gates/latency.sh does.
+# scripts/bench-remote.sh does not write these three, and scripts/x08-gates/latency.sh does.
 : "${SERVE_ARGS_A:=}" "${SERVE_ARGS_B:=}" "${SHARE_STORE:=0}"
 : "${VARIANTS:=A B}" "${ORDERS:=A B B A}" "${REQUEST_CLIENT:=curl}" "${REQUEST_GAP_MS:=0}"
 read -r -a VARIANT_LIST <<< "$VARIANTS"
@@ -168,7 +168,7 @@ done
 stat_cpu() { awk '/^cpu / {t = 0; for (i = 2; i <= NF; i++) t += $i; print $9, t}' /proc/stat; }
 
 log "unpacking"
-# A binary that scripts/nsc-bench.sh copied here on a Boat worker arrives as bin-A or bin-B,
+# A binary that scripts/bench-remote.sh copied here on a Boat worker arrives as bin-A or bin-B,
 # uncompressed, and is linked rather than copied where it can be. results/binaries.sha256
 # records what runs.
 OWN_BINARIES=()

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Summary of a scripts/nsc-writes.sh run, as Markdown.
+"""Summary of a scripts/writes-remote.sh run, as Markdown.
 
-    nsc-writes-summary.py OUT VARIANT [VARIANT...]
+    screen-write-summary.py OUT VARIANT [VARIANT...]
 
 Reads OUT/results/runs.tsv (one write-bench result per run) and prints, for every scenario,
 the median over the rounds of each variant's figures and the ratio to the first variant,
@@ -9,6 +9,7 @@ then the range over the rounds. Runs whose receipts were not contiguous or that 
 listed.
 """
 import json
+import os
 import statistics
 import sys
 from collections import defaultdict
@@ -17,17 +18,23 @@ out, variants = sys.argv[1], sys.argv[2:]
 rows = defaultdict(lambda: defaultdict(list))
 bad = []
 scenarios = []
+seen = set()
 with open(f"{out}/results/runs.tsv") as f:
     next(f)
     for line in f:
         rnd, v, sc, res = line.rstrip("\n").split("\t", 3)
+        key = (int(rnd), v, sc)
+        if key in seen:
+            bad.append(f"duplicate run {key}")
+        seen.add(key)
         if sc not in scenarios:
             scenarios.append(sc)
         try:
             d = json.loads(res)
         except ValueError:
             d = {"error": True}
-        if d.get("error") or not d.get("receipts_contiguous", False) or d.get("errors", 1):
+        if (d.get("error") or not d.get("receipts_contiguous") or not d.get("receipts_distinct")
+                or d.get("errors", 1) or d.get("missing_receipts", 1) or d.get("reader_violations", 1)):
             bad.append(f"round {rnd} {v} {sc}: {res[:200]}")
             continue
         rows[sc][v].append(d)
@@ -77,7 +84,12 @@ for sc in scenarios:
             cells.append(f"{m / base:.3f}" if base and base == base else "-")
         print("| " + " | ".join(cells) + " |")
     print()
+expected = {(r, v, sc) for r in range(1, int(os.environ["ROUNDS"]) + 1)
+            for v in variants for sc in os.environ["SCENARIOS"].split()}
+if expected != seen:
+    bad.append(f"missing {sorted(expected - seen)}, unexpected {sorted(seen - expected)}")
 if bad:
     print("## Failed or discarded runs\n")
     for b in bad:
         print(f"- {b}")
+    sys.exit("incomplete or invalid write screen, see summary.md")

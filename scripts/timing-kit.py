@@ -8,7 +8,7 @@
     scripts/timing-kit.py summarize STAGE
     scripts/timing-kit.py shadow [--pair X,Y] [--controls Q,...] [--flag-ratio R] [--rules R,...] PASS_DIR
 
-`stage` assembles one run directory for scripts/nsc-bench-remote.sh. The base binary is
+`stage` assembles one run directory for scripts/screen-query-worker.sh. The base binary is
 variant A and each tip is B, C and so on, so that several tips that share a base, data,
 queries and settings are timed in one interleaved run and the base's server processes
 serve every pair. Each round runs the palindrome A B ... ... B A, so that a steady drift
@@ -36,7 +36,7 @@ in order. --dry-run prints the commands instead of running them.
 `run` times each stage in turn. A first pass runs every query. The queries whose ratio of
 execution times is at FLAG_RATIO or more in any pair then run again with RERUN_ROUNDS
 rounds of RERUN_REPS requests. Each pair gets its own summary and validity from
-nsc-bench-summary.py --pair, and verdict.md lists them. A pass is invalid when its host
+screen-query-summary.py --pair, and verdict.md lists them. A pass is invalid when its host
 was not quiet, when a query lacks timings, or when the two arms of a pair answer a query
 differently, fail its answer check or lack an answer to it, or when any arm of the run
 answers a query differently from the others, and verdict.md names the queries whose
@@ -92,7 +92,7 @@ LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 CONTROLS = ("expr-bind-group range-topk not-exists class-predicates exists-join star-join optional-chain "
             "two-hop-count group-avg knows-reach").split()
 MIN_CONTROLS = 3
-KIT_FILES = ("nsc-bench-remote.sh", "nsc-bench-summary.py", "timing-kit.py")
+KIT_FILES = ("screen-query-worker.sh", "screen-query-summary.py", "timing-kit.py")
 # the early-stopping rule that the replay of 75 Intel runs chose, which shadow mode records
 EARLY_KMIN = 3
 EARLY_CONF = 0.995
@@ -400,7 +400,7 @@ def static_checks(stage):
             p.append(f"{name} does not match binaries.sha256")
     if not (stage / "data.nt.zst").is_file():
         p.append("data.nt.zst is missing")
-    for f in ("nsc-bench-remote.sh", "nsc-bench-summary.py"):
+    for f in ("screen-query-worker.sh", "screen-query-summary.py"):
         if not (stage / f).is_file():
             p.append(f"{f} is missing")
     return p
@@ -582,7 +582,7 @@ def run_pass(stage, name, rounds, reps, queries=None):
             if (stage / f).exists():
                 link(stage / f, d / f)
     link(stage / "data.nt.zst", d / "data.nt.zst")
-    shutil.copy(stage / "nsc-bench-remote.sh", d)
+    shutil.copy(stage / "screen-query-worker.sh", d)
     text = (stage / "run.env").read_text()
     text = re.sub(r"^ROUNDS=.*$", f"ROUNDS={rounds}", text, flags=re.M)
     text = re.sub(r"^REPS=.*$", f"REPS={reps}", text, flags=re.M)
@@ -592,7 +592,7 @@ def run_pass(stage, name, rounds, reps, queries=None):
             shutil.copy(f, d / "queries" / f.name)
     log(stage, f"{name}: {rounds} rounds, {reps} reps, {len(list((d / 'queries').glob('*.rq')))} queries")
     with open(d / "nohup.log", "w") as out:
-        CHILD = subprocess.Popen(["bash", str(d / "nsc-bench-remote.sh")], stdout=out, stderr=subprocess.STDOUT,
+        CHILD = subprocess.Popen(["bash", str(d / "screen-query-worker.sh")], stdout=out, stderr=subprocess.STDOUT,
                                  start_new_session=True)
         CHILD.wait()
         stop_child()
@@ -618,7 +618,7 @@ def summarize_pass(stage, d):
     extra = [tuple(p.split(",")) for p in read_env(Path(stage) / "run.env").get("XPAIRS", "").split()]
     for x, y in pairs_of(stage) + extra:
         with open(d / f"summary-{x}-{y}.md", "w") as out:
-            subprocess.run([sys.executable, str(Path(stage) / "nsc-bench-summary.py"), "--pair", f"{x},{y}", str(d)],
+            subprocess.run([sys.executable, str(Path(stage) / "screen-query-summary.py"), "--pair", f"{x},{y}", str(d)],
                            stdout=out, check=True)
 
 
@@ -693,7 +693,7 @@ def write_verdict(stage, flagged):
     stage = Path(stage)
     kit = json.loads((stage / "kit.json").read_text()) if (stage / "kit.json").exists() else {"arms": []}
     label = {arm["variant"]: arm["label"] for arm in kit["arms"]}
-    summary = stage / "nsc-bench-summary.py"
+    summary = stage / "screen-query-summary.py"
     invalid = False
     lines = ["# Timing verdicts", "", f"Busy loops: {read_env(stage / 'run.env').get('SPIN_LOOP', 'user')}. "
              "Runs under different busy loops are never compared.", ""]
@@ -863,23 +863,23 @@ def combined_stop(per_metric, bound, rules=("bound",), *, scheduled, complete):
 
 
 def load_summary_module(script=None):
-    """nsc-bench-summary.py as a module, from script or else beside this kit. A run passes the
+    """screen-query-summary.py as a module, from script or else beside this kit. A run passes the
     stage's copy, since launch sends only timing-kit.py beside the stages."""
-    spec = importlib.util.spec_from_file_location("nsc_bench_summary", script or HERE / "nsc-bench-summary.py")
+    spec = importlib.util.spec_from_file_location("screen_query_summary", script or HERE / "screen-query-summary.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
 def pass_check(d, pair, script=None):
-    """The full-pass check of the pair on the finished pass d: whether nsc-bench-summary.py
+    """The full-pass check of the pair on the finished pass d: whether screen-query-summary.py
     --check lets it decide, and what stops it apart from the host's spread and drift, which
     early stopping judges by the controls instead. The pair's summary is written to a
     scratch directory, so that the pass is left as it was."""
     import contextlib
     import io
     import tempfile
-    script = Path(script or HERE / "nsc-bench-summary.py")
+    script = Path(script or HERE / "screen-query-summary.py")
     summary = load_summary_module(script)
     x, y = pair
     with tempfile.TemporaryDirectory() as tmp:
@@ -934,7 +934,7 @@ def shadow(d, pair=("A", "B"), controls=None, bound=1.10, rules=("bound",), sche
     The every-round question judges each of rounds 1..schedule, ROUNDS of the pass's run.env
     when schedule is None (pass_schedule), so a round that left no rows counts as a round
     without a pair. When the schedule is unknown, that question cannot claim a cost.
-    script is the nsc-bench-summary.py that judges validity, the stage's copy in a run and
+    script is the screen-query-summary.py that judges validity, the stage's copy in a run and
     the one beside this kit when None."""
     d = Path(d)
     if schedule is None:
@@ -1068,7 +1068,7 @@ def write_shadow(stage):
         for x, y in pairs_of(stage):
             s = shadow(stage / "pass1", (x, y), env.get("CONTROLS", " ".join(CONTROLS)).split(),
                        float(env.get("FLAG_RATIO", "1.10")), env.get("EARLY_STOP_RULES", "bound").split(","),
-                       script=stage / "nsc-bench-summary.py")
+                       script=stage / "screen-query-summary.py")
             (stage / "pass1" / f"shadow-{x}-{y}.json").write_text(json.dumps(s, indent=1) + "\n")
             lines.append(shadow_line(f"{label.get(y, y)} ({y}) against {label.get(x, x)} ({x})", s))
         (stage / "shadow.md").write_text("\n".join(lines) + "\n")
@@ -1104,9 +1104,159 @@ def cmd_summarize(a):
     return 0
 
 
+def performance_cpu(cpu, sysfs=Path("/sys")):
+    online = cpu_list((sysfs / "devices/system/cpu/online").read_text())
+    core = sysfs / "devices/cpu_core/cpus"
+    if cpu not in online or cpu not in os.sched_getaffinity(0):
+        raise ValueError(f"CPU {cpu} is offline or outside the process affinity")
+    if core.exists() and cpu not in cpu_list(core.read_text()):
+        raise ValueError(f"CPU {cpu} is not a performance core")
+    return cpu
+
+
+def request_module():
+    spec = importlib.util.spec_from_file_location("request_insn", HERE / "request-insn.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def replay_counts(directory, change):
+    """Replay recorded requests without pooling hosts or treating counts as elapsed time."""
+    insn = request_module()
+    manifest = json.loads((directory / "manifest.json").read_text())
+    host = manifest["host"].split(".")[0]
+    floors = {"stanley": (1, 0.25), "wally": (2, 0.4)}
+    if host not in floors:
+        raise ValueError(f"{host} has no calibrated instruction floors")
+    small, large = floors[host]
+    _, status = insn.summary(directory, small, large)
+    groups = defaultdict(list)
+    for row in insn.load_samples(directory):
+        if row["query"] != "_idle":
+            groups[row["query"], row["mode"]].append(row)
+    cells = []
+    for (query, mode), rows in sorted(groups.items()):
+        a = [r["instr_u"] for r in rows if r["variant"] == "A"]
+        b = [r["instr_u"] for r in rows if r["variant"] == "B"]
+        ratios = insn.per_round_ratios(rows, "instr_u") if a and b else []
+        reasons = []
+        if len(ratios) < insn.MIN_MATCHED_ROUNDS or any(not r["covered"] for r in rows):
+            reasons.append("incomplete")
+        else:
+            floor = (small if statistics.median(a) < insn.LARGE_INSTRUCTIONS else large) / 100
+            lo, hi = insn.bootstrap(ratios)
+            if not (lo >= 1 - floor and hi <= 1 + floor):
+                reasons.append("count flag")
+            if any(insn.bimodal(v) or insn.spread(v) > insn.SPLIT_SPREAD for v in (a, b)):
+                reasons.append("split")
+            for variant in ("A", "B"):
+                arm = [r for r in rows if r["variant"] == variant]
+                execution = statistics.median(r["exec_ms"] for r in arm)
+                resolution = floor * statistics.median(r["task_clock_ns"] for r in arm) / 1e6
+                if not math.isfinite(execution) or execution < 0.3:
+                    reasons.append("short or unknown execution")
+                if not 0 < resolution <= 0.02 * execution:
+                    reasons.append("insufficient resolution")
+        cells.append(dict(query=query, mode=mode, reasons=sorted(set(reasons))))
+    return dict(source=str(directory), host=host, change=change, counts=status, cells=cells,
+                samples_sha256=insn.sha256(directory / "samples.tsv"),
+                intel_required=change != "computation" or status != "clean"
+                or any(cell["reasons"] for cell in cells))
+
+
+def cmd_replay(a):
+    results = [replay_counts(Path(path), a.change) for path in a.runs]
+    print(json.dumps(results, indent=2))
+    if any(run["counts"] == "invalid" for run in results):
+        return 1
+    return 2 if any(run["intel_required"] for run in results) else 0
+
+
+def cmd_execution(a):
+    """Count complete in-process cursor drains, excluding load, answer decoding and HTTP."""
+    import hashlib
+    import time
+
+    insn = request_module()
+    cpu = performance_cpu(a.cpu)
+    pmu = next(name for name, _, cpus in insn.core_pmus() if cpu in cpus)
+    queries = sorted(a.queries.glob("*.rq"))
+    if not queries or a.reps < 1 or a.rounds < insn.MIN_MATCHED_ROUNDS:
+        raise ValueError("need SELECT queries, positive reps and at least three rounds")
+    if not (a.store / "CURRENT").is_file():
+        raise ValueError("supply an existing benchmark store")
+    a.out.mkdir(parents=True, exist_ok=False)
+    answers = {}
+    for v, binary in (("A", a.a), ("B", a.b)):
+        shutil.copy(binary, a.out / v)
+    manifest = dict(host=socket.gethostname(), cpu=cpu, rounds=a.rounds, reps=a.reps,
+                    store=str(a.store.resolve()), binaries={v: insn.sha256(a.out / v) for v in "AB"},
+                    queries={q.name: insn.sha256(q) for q in queries}, complete=False)
+    record = a.out / "execution.json"
+    record.write_text(json.dumps(manifest, indent=2))
+    with (a.out / "windows.jsonl").open("x") as log:
+        for epoch, v in enumerate("ABBA" * a.rounds):
+            cmd = ["taskset", "-c", str(cpu), str(a.out / v), str(a.store), str(a.reps), *map(str, queries)]
+            with subprocess.Popen(cmd, env=dict(os.environ, RAYON_NUM_THREADS="1"),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                def advance():
+                    proc.stdin.write(b"go\n")
+                    proc.stdin.flush()
+
+                counters = None
+                try:
+                    counters = insn.Counters(proc.pid, False)
+                    advance()
+                    for q in queries:
+                        answer = hashlib.sha256()
+                        for line in proc.stdout:
+                            answer.update(line)
+                            if line.startswith(b"ready "):
+                                break
+                        else:
+                            raise ValueError(f"{v} stopped before {q.name}")
+                        digest = answer.hexdigest()
+                        if answers.setdefault(q.name, digest) != digest:
+                            raise ValueError(f"{q.name}: answers differ between processes")
+                        before = counters.read()
+                        t0 = time.monotonic_ns()
+                        advance()
+                        if proc.stdout.readline() != b"done\n":
+                            raise ValueError(f"{v}: incomplete execution window")
+                        elapsed = time.monotonic_ns() - t0
+                        delta = insn.delta(before, counters.read(), pmu)
+                        if not delta["covered"] or delta["instr_u"] <= 0:
+                            raise ValueError(f"{q.name}: incomplete instruction coverage")
+                        print(json.dumps(dict(epoch=epoch, round=epoch // 4 + 1, variant=v, query=q.name,
+                                              elapsed_ns=elapsed, reps=a.reps, **delta)), file=log, flush=True)
+                        advance()
+                    if proc.wait(timeout=30):
+                        raise ValueError(f"{v} failed")
+                finally:
+                    if counters is not None:
+                        counters.close()
+                    if proc.poll() is None:
+                        proc.kill()
+    manifest.update(answers=answers, complete=True)
+    record.write_text(json.dumps(manifest, indent=2))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
+    check = sub.add_parser("performance-cpu", help="validate a CPU for a pinned reasoning run")
+    check.add_argument("cpu", type=int)
+    replay = sub.add_parser("replay-counts", help="apply host floors and mandatory timing rules to request runs")
+    replay.add_argument("runs", nargs="+")
+    replay.add_argument("--change", choices=("computation", "other"), default="other",
+                        help="computation only on data already read, otherwise timing is mandatory")
+    execution = sub.add_parser("execution", help="in-process SELECT counts with build-execution-window.sh drivers")
+    for option in ("a", "b", "store", "queries", "out"):
+        execution.add_argument("--" + option, type=Path, required=True)
+    execution.add_argument("--cpu", type=int, required=True)
+    execution.add_argument("--reps", type=int, default=100)
+    execution.add_argument("--rounds", type=int, default=8)
     s = sub.add_parser("stage")
     s.add_argument("--out", required=True)
     s.add_argument("--base", required=True, help="LABEL=BINARY")
@@ -1167,7 +1317,10 @@ def main():
                    "(default EARLY_STOP_RULES from run.env, else bound)")
     h.add_argument("pass_dir")
     a = p.parse_args()
-    return {"stage": cmd_stage, "preflight": cmd_preflight, "launch": cmd_launch, "run": cmd_run,
+    if a.cmd == "performance-cpu":
+        print(performance_cpu(a.cpu))
+        return 0
+    return {"execution": cmd_execution, "replay-counts": cmd_replay, "stage": cmd_stage, "preflight": cmd_preflight, "launch": cmd_launch, "run": cmd_run,
             "summarize": cmd_summarize, "shadow": cmd_shadow}[a.cmd](a)
 
 

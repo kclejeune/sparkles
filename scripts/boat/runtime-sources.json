@@ -1,9 +1,9 @@
 {
   "files": {
     "README.md": {
-      "bytes": 38133,
+      "bytes": 38145,
       "mode": 420,
-      "sha256": "f0d2d69b654187286c90538ea94868689498cfac88d66bda5a27cff5c38e58cf"
+      "sha256": "e53efbe9c1951fc2fe141667642e328f823fea1f4dcebe250740777ec91f4958"
     },
     "common.py": {
       "bytes": 24734,
@@ -16,9 +16,9 @@
       "sha256": "e25e6f2070a71461366145e3a4f126e5f46a7bfa97334ed56e074622eec18b08"
     },
     "controller.py": {
-      "bytes": 89065,
+      "bytes": 89068,
       "mode": 420,
-      "sha256": "3a0caf65fc6c05b034acd77d9c29647cbe34dd2a8a256c7dfde46c5731243b71"
+      "sha256": "dccb461039ef8f23e53229a11a2b733378f429da314de33439fea3e3da239558"
     },
     "controls.py": {
       "bytes": 112654,
@@ -31,9 +31,9 @@
       "sha256": "1357773f350ee3d84643305af285432440806439dabf3ab222e2564b84d32fb6"
     },
     "disk_clean.py": {
-      "bytes": 13741,
+      "bytes": 13744,
       "mode": 420,
-      "sha256": "3bcc9561372d366607615e013b7d1457dc7ecc67382045d00bec220dd38364ba"
+      "sha256": "c7c2d55818910ddb21065714d30c234a27ae720f338b4b4a8daf8128ab3b6cb5"
     },
     "job-closure.FALSE.json": {
       "bytes": 269,
@@ -46,9 +46,9 @@
       "sha256": "a34e1ffb257def8afd3fdb23be3c931875ea4daa8440dd61fca61fcfcf87ff4c"
     },
     "metadata-probe.py": {
-      "bytes": 31288,
+      "bytes": 31284,
       "mode": 420,
-      "sha256": "6ee12a684b7cf187ba48ff6e55ae1c0bfbcc9aec453bcfc78486e43a17232151"
+      "sha256": "2c843cea58cd636193f5a2bef19d726dc5856edc3bfd538543abc79a107ea2ed"
     },
     "owned_group.py": {
       "bytes": 9498,

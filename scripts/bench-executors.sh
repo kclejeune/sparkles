@@ -6,7 +6,7 @@
 #   scripts/bench-executors.sh [options] SPARKLES_BINARY
 #   scripts/bench-executors.sh [options] --base BASE_BINARY TIP_BINARY
 #
-# Each cell (scale and thread count) runs scripts/nsc-bench-remote.sh in OUT/<cell> with
+# Each cell (scale and thread count) runs scripts/screen-query-worker.sh in OUT/<cell> with
 # one arm per binary and execution mode. With one binary the arms are its --modes, by
 # default eager and streaming, served from one shared store: A sends execution=eager and B
 # execution=streaming with every query, and ROUNDS rounds of A, B, B, A each start a fresh
@@ -27,11 +27,11 @@
 # Before the first timed request each arm's sorted TSV answer to every query is
 # checksummed, so the cell also checks that every arm agrees. A one-thread cell
 # pins the server to CPU 2 and the client to CPU 4 with idle-priority spinners, as
-# scripts/nsc-bench.sh does. A cell of T threads pins the server to CPUs 0 to T-1 and the
+# scripts/bench-remote.sh does. A cell of T threads pins the server to CPUs 0 to T-1 and the
 # client to CPU T, without spinners. On forge, CPUs 0 to 11 are the six performance cores
 # and their hyperthreads, and CPU 12 is an efficiency core.
 #
-# OUT/<cell>/summary.md is the per-cell A/B summary of scripts/nsc-bench-summary.py, where
+# OUT/<cell>/summary.md is the per-cell A/B summary of scripts/screen-query-summary.py, where
 # B/A is streaming over eager, for a run of two arms. OUT/record.json is the gate record of
 # scripts/bench-gate.py, and `scripts/bench-gate.py compare BASELINE OUT/record.json`
 # checks a later build against a recorded baseline.
@@ -48,8 +48,8 @@
 #   --reps N          timed requests per query and server process (default 10)
 #   --warmup N        untimed requests per query and server process (default 3)
 #   --queries "a b"   only these queries (default: all 31 of scripts/bench.sh)
-#   --data-dir DIR    cache of generated datasets (default ~/.cache/sparkles-nsc/data,
-#                     shared with scripts/nsc-bench.sh)
+#   --data-dir DIR    cache of generated datasets (default ~/.cache/sparkles-screen/data,
+#                     shared with scripts/bench-remote.sh)
 #   --port P          server port (default 4181, below the ephemeral port range)
 #   --commit REV      the commit the binary was built from, for the record
 #   --build-config J  the binary's build configuration, the output of
@@ -72,7 +72,7 @@ ROUNDS=2
 REPS=10
 WARMUP=3
 QUERIES=
-DATA_DIR=${SPARKLES_NSC_CACHE:-$HOME/.cache/sparkles-nsc}/data
+DATA_DIR=${SPARKLES_SCREEN_CACHE:-$HOME/.cache/sparkles-screen}/data
 PORT=4181
 COMMIT=
 BUILD_CONFIG=
@@ -306,7 +306,7 @@ for people in $SCALES; do
     d=$OUT/$cell
     mkdir -p "$d"
     cp -r "$OUT/queries" "$d/queries"
-    cp "$ROOT/scripts/nsc-bench-remote.sh" "$d/"
+    cp "$ROOT/scripts/screen-query-worker.sh" "$d/"
     ln -s "$data" "$d/data.nt.zst"
     if [ -n "$BASE" ]; then
       zstd -q -1 -f "$BASE" -o "$d/bin-A.zst"
@@ -355,12 +355,12 @@ ENV
     } > "$d/manifest.txt"
     log "$cell: start, load $(cut -d' ' -f1-3 /proc/loadavg)"
     env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-C.UTF-8}" \
-      bash "$d/nsc-bench-remote.sh" > "$d/remote.log" 2>&1 || die "$cell failed, see $d/results/progress.log"
+      bash "$d/screen-query-worker.sh" > "$d/remote.log" 2>&1 || die "$cell failed, see $d/results/progress.log"
     grep -q '^ok' "$d/results/done" || die "$cell did not finish: $(cat "$d/results/done")"
     rm -rf "$d/stores" "$d/srv" "$d/data.nt" "$d"/bin-*.zst "$d/A" "$d/B" "$d/resp.json" "$d/ans.tsv"
     # the two-variant summary describes A against B, which is the whole cell only for two
     # arms; the record's summary covers every arm
-    if [ ${#ARMS[@]} = 2 ]; then python3 "$ROOT/scripts/nsc-bench-summary.py" "$d" > "$d/summary.md"; fi
+    if [ ${#ARMS[@]} = 2 ]; then python3 "$ROOT/scripts/screen-query-summary.py" "$d" > "$d/summary.md"; fi
     log "$cell: done"
   done
 done

@@ -86,16 +86,27 @@ def check_openapi(generated, source, version):
     require(difference is None, f"generated OpenAPI differs from source at {difference}")
 
 
-def parse_elf(header, program, dynamic, versions):
+def parse_elf(header, program, dynamic, versions, arch="x86_64", kind="gnu"):
     """Reject newer glibc, non-system libraries and build-host loader paths."""
-    require("ELF64" in header and "Advanced Micro Devices X86-64" in header,
-            "candidate must be ELF64 x86_64")
+    machine, loader = {
+        "x86_64": ("Advanced Micro Devices X86-64", "/lib64/ld-linux-x86-64.so.2"),
+        "aarch64": ("AArch64", "/lib/ld-linux-aarch64.so.1"),
+    }[arch]
+    require("ELF64" in header and machine in header, f"candidate must be ELF64 {arch}")
     interpreter = re.findall(r"Requesting program interpreter: ([^\]]+)", program)
-    require(interpreter == ["/lib64/ld-linux-x86-64.so.2"], "unexpected GNU interpreter")
     require(not re.search(r"\((?:RPATH|RUNPATH)\)", dynamic), "runtime search path is forbidden")
+    if kind == "musl":
+        require("INTERP" not in program and not interpreter and "(NEEDED)" not in dynamic
+                and "GLIBC_" not in versions, "musl server must be static")
+        return {"arch": arch, "static": True}
+    if kind == "jvm":
+        require("DYN" in header and not interpreter and "INTERP" not in program,
+                "JVM native must be a shared library")
+    else:
+        require(interpreter == [loader], "unexpected GNU interpreter")
     needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic)
     allowed = {"libgcc_s.so.1", "libm.so.6", "libc.so.6", "libpthread.so.0",
-               "libdl.so.2", "librt.so.1", "ld-linux-x86-64.so.2"}
+               "libdl.so.2", "librt.so.1", Path(loader).name}
     require(needed and set(needed) <= allowed, f"non-baseline runtime dependencies: {needed}")
     glibc = sorted(set(re.findall(r"\bGLIBC_([A-Za-z0-9_.]+)", versions)))
     require(glibc, "missing GLIBC requirements")
@@ -103,13 +114,13 @@ def parse_elf(header, program, dynamic, versions):
                 tuple(map(int, v.split("."))) <= (2, 28) for v in glibc),
             f"requires GLIBC outside 2.28 baseline: {glibc}")
     require("/nix/store/" not in header + program + dynamic + versions, "Nix dependency")
-    return {"interpreter": interpreter[0], "needed": sorted(needed), "glibc": glibc}
+    return {"interpreter": interpreter[0] if interpreter else None, "needed": sorted(needed), "glibc": glibc}
 
 
-def audit_elf(binary):
+def audit_elf(binary, arch="x86_64", kind="gnu"):
     arguments = ("-h", "-l", "-d", "--version-info")
     reports = [run(["readelf", "--wide", flag, binary], text=True) for flag in arguments]
-    return parse_elf(*reports), dict(zip(("header", "program", "dynamic", "versions"), reports))
+    return parse_elf(*reports, arch=arch, kind=kind), dict(zip(("header", "program", "dynamic", "versions"), reports))
 
 
 def ui_inputs(source):
@@ -367,6 +378,8 @@ def main():
     assembly.add_argument("--builder", required=True)
     auditing = commands.add_parser(
         "audit", help="check a built binary against the glibc 2.28 baseline and print the report")
+    auditing.add_argument("--kind", choices=("gnu", "musl", "jvm"), default="gnu")
+    auditing.add_argument("--arch", choices=("x86_64", "aarch64"), default="x86_64")
     auditing.add_argument("--binary", type=Path, required=True)
     checking = commands.add_parser("verify")
     checking.add_argument("--archive", type=Path, required=True)
@@ -377,7 +390,7 @@ def main():
     if args.command == "pack":
         pack(args.binary, args.source, args.out, args.builder)
     elif args.command == "audit":
-        print(json.dumps(audit_elf(args.binary)[0], sort_keys=True))
+        print(json.dumps(audit_elf(args.binary, args.arch, args.kind)[0], sort_keys=True))
     else:
         verify(args.archive, args.checksums, args.out, args.version)
 

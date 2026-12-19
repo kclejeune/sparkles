@@ -624,6 +624,23 @@ class RuntimeTrustAndReadiness(unittest.TestCase):
 
 
 class ElfContracts(unittest.TestCase):
+    def test_linux_candidate_architecture_linkage_and_versions(self):
+        header = "ELF64 AArch64 DYN"
+        program = "[Requesting program interpreter: /lib/ld-linux-aarch64.so.1]"
+        needed = "(NEEDED) Shared library: [libc.so.6]"
+        artifact.parse_elf(header, program, needed, "GLIBC_2.28", "aarch64")
+        artifact.parse_elf(header, "", needed, "GLIBC_2.17", "aarch64", "jvm")
+        artifact.parse_elf(header, "", "", "", "aarch64", "musl")
+        for kind, interp, dynamic, versions in (
+                ("gnu", "", needed, "GLIBC_2.28"), ("jvm", program, needed, "GLIBC_2.17"),
+                ("jvm", "", needed, "GLIBC_2.30"), ("musl", program, "", ""),
+                ("musl", "", needed, ""), ("musl", "", "", "GLIBC_2.28")):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                artifact.parse_elf(header, interp, dynamic, versions, "aarch64", kind)
+        with self.assertRaises(ValueError):
+            artifact.parse_elf(header, "", "", "", "x86_64", "musl")
+
+
     def test_gnu_floor_and_dependency_audit(self):
         header = "ELF64 Advanced Micro Devices X86-64"
         program = "[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]"
@@ -787,6 +804,47 @@ esac
         _, failure = self.preflight(machine="aarch64")
         self.assertIn("Linux x86_64", failure)
 
+    def test_hosted_linux_job_limits_and_pinned_smoke_images(self):
+        rocky = set()
+        with tempfile.TemporaryDirectory() as temp:
+            scripts = Path(temp) / "scripts"
+            scripts.mkdir()
+            for name in ("ci-linux-artifact.sh", "server-artifact-images.json"):
+                shutil.copy(ROOT / "scripts" / name, scripts)
+            (scripts / "server-artifact.py").touch()
+            # Record Docker arguments without executing the build or smoke test.
+            (scripts / "docker").write_text("""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+print(json.dumps(sys.argv[1:]))
+for arg in sys.argv:
+    if arg.endswith(":/out"):
+        out = Path(arg.removesuffix(":/out"))
+        (out / "sparkles").touch()
+        (out / "libsparkles_ffi.so").touch()
+        (out / "uniffi").mkdir()
+""")
+            (scripts / "uname").write_text('#!/usr/bin/env bash\necho "$ARCH"\n')
+            for tool in ("docker", "uname"):
+                (scripts / tool).chmod(0o755)
+            for arch in ("x86_64", "aarch64"):
+                env = dict(os.environ, ARCH=arch, JVM_PROFILE="dev",
+                           PATH=str(scripts) + os.pathsep + os.environ["PATH"])
+                for kind, abi in (("server", "gnu"), ("server", "musl"), ("jvm", "gnu")):
+                    result = subprocess.run(["bash", scripts / "ci-linux-artifact.sh", kind, abi],
+                                            env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    calls = [json.loads(line) for line in result.stdout.splitlines()]
+                    self.assertIn("CARGO_BUILD_JOBS=2" if kind == "jvm" else "CARGO_BUILD_JOBS=1", calls[0])
+                    if kind == "server":
+                        runtime = calls[1][-3]
+                        if abi == "gnu":
+                            self.assertRegex(runtime, r"^docker.io/library/rockylinux@sha256:[0-9a-f]{64}$")
+                            rocky.add(runtime)
+                        else:
+                            self.assertIn(runtime, calls[0])
+        self.assertEqual(len(rocky), 2)
+
     def test_main_ref_and_resource_limits_are_exact_and_precede_builds(self):
         workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
         branches = re.search(r"^    branches: \[([^\]]+)\]$", workflow, re.M).group(1)
@@ -798,7 +856,7 @@ esac
         self.assertIn("|| '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048'", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}", workflow)
-        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["90", "10"])
+        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["90", "90", "10"])
         self.assertLess(workflow.index("# BEGIN SERVER ARTIFACT PREFLIGHT"),
                         workflow.index("actions-rust-lang/setup-rust-toolchain"))
         self.assertLess(workflow.index("# BEGIN SERVER ARTIFACT PREFLIGHT"),

@@ -1045,20 +1045,39 @@ fn measures_follow_commits_and_compactions() {
 
 #[test]
 fn a_build_can_be_held_to_a_write_rate() {
-    let s = Store::in_memory(StoreOptions::default());
+    // The final pacing check in the reference builder accounts for the
+    // build directory. Publication adds files that are outside that budget.
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), StoreOptions::default()).unwrap();
     s.load(&[nt(2000, 0)]).unwrap();
-    let t = std::time::Instant::now();
+    let root = dir.path().to_owned();
+    let (send, recv) = std::sync::mpsc::channel();
+    s.set_failpoint(
+        "compact-built",
+        Some(Arc::new(move |_| {
+            let name = gens(&root).pop().unwrap();
+            assert_ne!(name, current(&root));
+            send.send(dir_size(&root.join(name))).unwrap();
+        })),
+    );
+    let rate = 200 << 10;
     let r = s
         .compact_with(&CompactOptions {
             threads: Some(1),
-            io_bytes_per_sec: Some(200 << 10),
+            partial: Some(PartialMode::Off),
+            force_reference_full: true,
+            io_bytes_per_sec: Some(rate),
             ..Default::default()
         })
         .unwrap();
-    // the generation is about 100 KB or more: at 200 KiB/s it takes a while
-    let bytes = s.snapshot().generation.disk_bytes();
-    let due = bytes as f64 / (200 << 10) as f64;
-    assert!(t.elapsed().as_secs_f64() >= due * 0.5, "{r:?} {bytes}");
+    let bytes = recv.try_recv().unwrap();
+    assert!(bytes > 0);
+    // This is a lower bound on the reported build time. Descheduling can
+    // only increase it. No estimate of the published generation is involved.
+    assert!(
+        r.build_ms >= 1000.0 * bytes as f64 / rate as f64,
+        "{r:?} {bytes}"
+    );
 }
 
 #[cfg(feature = "text")]

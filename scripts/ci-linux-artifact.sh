@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Build with native compilers on the matching architecture. The container
+# gets a read-only checkout, a fresh managed target and one output directory.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+kind=${1:?expected server or jvm}
+abi=${2:?expected gnu or musl}
+arch=$(uname -m)
+target=$arch-unknown-linux-$abi
+# Server ThinLTO needs the container's full memory allowance on hosted runners.
+case $kind in
+  server) jobs=1 ;;
+  jvm) jobs=2 ;;
+  *) exit 2 ;;
+esac
+case $target in
+  x86_64-unknown-linux-gnu)
+    image=$(python3 -c 'import json; print(json.load(open("scripts/server-artifact-images.json"))["builder"])')
+    runtime=docker.io/library/rockylinux@sha256:d4eb7e54a7d6ca9b6409975c94fea6f03b351f9da7806808601f548b2a881d5b
+    ;;
+  aarch64-unknown-linux-gnu)
+    image=quay.io/pypa/manylinux_2_28_aarch64@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
+    runtime=docker.io/library/rockylinux@sha256:4b688b12e955d25067b5c6830420e7cf62fb103b05df6fda48fa1b44d671655a
+    ;;
+  x86_64-unknown-linux-musl | aarch64-unknown-linux-musl)
+    image=alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+    runtime=$image
+    ;;
+  *) exit 2 ;;
+esac
+out=$PWD/.artifacts/$kind-$target
+mkdir -p .artifacts
+mkdir "$out"
+docker run --rm -i --memory 13g --memory-swap 15g --pids-limit 2048 \
+  -v "$PWD:/src:ro" -v "$out:/out" -w /build -e kind="$kind" -e abi="$abi" -e target="$target" -e JVM_PROFILE \
+  -e CARGO_BUILD_JOBS="$jobs" -e CARGO_INCREMENTAL=0 \
+  "$image" sh -ec '
+    if [ "$abi" = musl ]; then
+      apk add --no-cache bash build-base cmake perl curl git linux-headers python3
+    fi
+    exec bash -s
+  ' << 'BUILD'
+set -euo pipefail
+# The archive excludes cached runner targets and mutable compiler state.
+git -c safe.directory=/src -C /src archive HEAD | tar -x
+export PATH=/opt/python/cp313-cp313/bin:$HOME/.cargo/bin:$PWD/scripts:$PATH
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path --default-toolchain none
+# shellcheck source=scripts/install-mbx-container.sh
+source scripts/install-mbx-container.sh
+export MBX_TARGET_VIEWS=1
+case $kind in
+  server)
+    test -s /src/ui/build/index.html
+    cp -r /src/ui/build ui/build
+    mbx sparkles-task -- bash -ec '
+      mbx build --locked --release -p sparkles-server --bin sparkles --target "$target"
+      cp "target/$target/release/sparkles" /out/
+    '
+    ;;
+  jvm)
+    scripts/jvm-native.sh
+    dir=release
+    [ "$JVM_PROFILE" != dev ] || dir=debug
+    cp "target/$dir/libsparkles_ffi.so" /out/
+    cp -r target/jvm/uniffi /out/
+    ;;
+  *) exit 2 ;;
+esac
+BUILD
+if [ "$kind" = jvm ]; then
+  dir=release
+  [ "$JVM_PROFILE" != dev ] || dir=debug
+  python3 scripts/server-artifact.py audit --arch "$arch" --kind jvm --binary "$out/libsparkles_ffi.so"
+  mkdir -p "target/$dir" target/jvm
+  cp "$out/libsparkles_ffi.so" "target/$dir/"
+  cp -r "$out/uniffi" target/jvm/
+else
+  python3 scripts/server-artifact.py audit --arch "$arch" --kind "$abi" --binary "$out/sparkles"
+  docker run --rm -v "$out:/candidate:ro" "$runtime" /candidate/sparkles --version
+  (cd "$out" && tar -czf "sparkles-$target.tar.gz" sparkles)
+fi

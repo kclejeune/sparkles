@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The remote half of scripts/nsc-writes.sh: runs on the Namespace instance, in the directory
-# that holds it, with bash, busybox, curl and zstd only.
+# The remote half of scripts/writes-remote.sh: runs on the worker, in the directory
+# that holds it, with bash, busybox, Python 3, curl and zstd.
 #
-#   bash nsc-writes-remote.sh   (settings come from ./run.env)
+#   bash screen-write-worker.sh   (settings come from ./run.env)
 #
 # Expects bin-<id>.zst (the binaries), data.nt.zst and write-bench next to it. Each binary
 # loads its own store from the same data. Then ROUNDS rounds run, in which every variant of
@@ -33,14 +33,14 @@ fail() {
 trap 'fail "line $LINENO"' ERR
 
 loader() { # <dynamic flag> <path>
-  if [ "$1" = 1 ]; then echo "/lib64/ld-linux-x86-64.so.2 $2"; else echo "$2"; fi
+  if [ "$1" = 1 ] && [ "${NATIVE:-0}" != 1 ]; then echo "/lib64/ld-linux-x86-64.so.2 $2"; else echo "$2"; fi
 }
 {
   echo "kernel: $(uname -r)"
   echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')"
   echo "cpus: $NCPU"
   echo "memory: $(free -m | awk '/Mem:/ {print $2}') MiB"
-  echo "loader: $(/lib64/ld-linux-x86-64.so.2 --version | head -1)"
+  [ "${NATIVE:-0}" = 1 ] || echo "loader: $(/lib64/ld-linux-x86-64.so.2 --version | head -1)"
   echo "root file system: $(df -T / | awk 'NR==2 {print $2, $1}')"
 } > "$R/env.txt"
 
@@ -119,6 +119,31 @@ scenario_args() { # <scenario> -> write-bench arguments
   esac
 }
 
+# A ready response can come from an older server while this one is starting.
+# Match the IPv4 listener's socket inode to an open descriptor of our child.
+owns_listener() {
+  python3 - "$SPID" "$PORT" << 'PY'
+import os
+from pathlib import Path
+import sys
+
+pid, port = sys.argv[1:]
+address = f"0100007F:{int(port):04X}"
+with open("/proc/net/tcp") as tcp:
+    listeners = [row[9] for row in map(str.split, tcp)
+                 if row[1] == address and row[3] == "0A"]
+if len(listeners) != 1:
+    sys.exit(1)
+for fd in Path(f"/proc/{pid}/fd").glob("*"):
+    try:
+        if os.readlink(fd) == f"socket:[{listeners[0]}]":
+            sys.exit(0)
+    except FileNotFoundError:
+        continue  # A short-lived connection closed during the scan.
+sys.exit(1)
+PY
+}
+
 SPID=
 trap '[ -n "$SPID" ] && kill "$SPID" 2> /dev/null; true' EXIT
 printf 'round\tvariant\tscenario\tresult\n' > "$R/runs.tsv"
@@ -129,6 +154,7 @@ for round in $(seq "$ROUNDS"); do
     order=$(echo "$VARIANTS" | tr ' ' '\n' | tac | tr '\n' ' ')
   fi
   for sc in $SCENARIOS; do
+    args=$(scenario_args "$sc") || fail "unknown scenario $sc"
     for v in $order; do
       run=$((run + 1))
       b=V_${v}_BIN
@@ -154,17 +180,23 @@ for round in $(seq "$ROUNDS"); do
       taskset -c "$SERVER_CPUS" env ${venv[@]+"${venv[@]}"} $(loader "${!d}" "$b/sparkles") --result-cache-mb 0 $flags serve --data srv \
         --loc bench=work/store --port "$PORT" --timeout 600 --no-access-log $sflags > "$R/server-$run.log" 2>&1 &
       SPID=$!
+      ready=0
       for _ in $(seq 300); do
-        curl -sf -o /dev/null "localhost:$PORT/\$/ready" && break
+        curl --noproxy '*' --max-time 1 -sf -o /dev/null "127.0.0.1:$PORT/\$/ready" && {
+          ready=1
+          break
+        }
         kill -0 "$SPID" 2> /dev/null || fail "server $v exited, see server-$run.log"
         sleep 0.1
       done
+      [ "$ready" = 1 ] || fail "server $v did not become ready"
+      owns_listener || fail "server $v (pid $SPID) does not own 127.0.0.1:$PORT, see server-$run.log"
       # shellcheck disable=SC2046,SC2086 # scenario_args is a list of arguments
-      out=$(taskset -c "$CLIENT_CPUS" $(loader "$DYNAMIC_CLIENT" ./write-bench) --addr "127.0.0.1:$PORT" --ds bench --people "$PEOPLE" $(scenario_args "$sc") | tail -1) || {
+      out=$(taskset -c "$CLIENT_CPUS" $(loader "$DYNAMIC_CLIENT" ./write-bench) --addr "127.0.0.1:$PORT" --ds bench --people "$PEOPLE" $args | tail -1) || {
         log "run $run ($v $sc) FAILED: $out"
         out="{\"error\":true}"
       }
-      curl -s "localhost:$PORT/\$/metrics" | grep -E '^sparkles_(group_commit|commit_sync)' > "$R/metrics-$run.txt" || true
+      curl --noproxy '*' -s "127.0.0.1:$PORT/\$/metrics" | grep -E '^sparkles_(group_commit|commit_sync)' > "$R/metrics-$run.txt" || true
       # the server's peak resident memory, which includes the speculative index state
       grep -E '^VmHWM' "/proc/$SPID/status" >> "$R/metrics-$run.txt" 2> /dev/null || true
       kill "$SPID"

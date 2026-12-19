@@ -130,7 +130,7 @@ def record_refusal(io,phase,error=None,result=None,code=None,failed=()):
 # provider session, every installer, shell or build tool and every descendant of
 # those. That covers detached work such as a partition share under setsid. An mbx
 # lease lives only as long as its mbx process, so the process check covers it.
-JOB_UNIT_PREFIXES=('sparkles-screen-','nsc-build-','gate-')
+JOB_UNIT_PREFIXES=('sparkles-screen-','screen-build-','gate-')
 JOB_CLOSURE_ENTRY='''
 if __name__=='__main__':
     bind_profile(json.loads(sys.argv[1]));prefixes=tuple(json.loads(sys.argv[2]));uid=os.getuid()

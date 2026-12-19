@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Starts one gate run on a gate host for a commit already pushed to ~/gate/repo.git.
 # scripts/gate/gate.sh installs this file and gate-inner.sh into ~/gate/bin/v-<hash>/ on
-# the host and calls it over ssh. It creates the detached worktree ~/gate/wt-<name> and
-# the systemd user unit gate-<name>, which survives the ssh session because linger is on,
+# the host and calls it over ssh. It queues the systemd user unit gate-<name>, which survives the ssh session because linger is on,
 # prints the unit name and returns at once.
 #
 # Usage: gate-start.sh <full-sha> [--name NAME] [--part all|ci|conformance|link] [--jobs N]
@@ -134,7 +133,6 @@ esac
 
 bin=$(cd "$(dirname "$0")" && pwd)
 G=$HOME/gate
-wt=$G/wt-$name
 out=$G/out/$name
 unit=gate-$name
 
@@ -155,19 +153,9 @@ if [ "$executor" = boat ]; then
     echo "gate-start.sh: under ${min_free:-110} GiB free after the cleanup; not starting (see $out/disk-clean-start.json)" >&2
     exit 4
   fi
-  # The worktree exists before its unit does, so the start holds the cleanup's lock until
-  # the unit runs, and a cleanup from the worker's timer cannot remove it meanwhile.
-  exec 7>> "$G/.disk-clean.lock"
-  flock -w 300 7
 fi
 git -C "$G/repo.git" cat-file -e "$full^{commit}"
 [ -z "$base" ] || git -C "$G/repo.git" cat-file -e "$base^{commit}"
-git -C "$G/repo.git" worktree prune
-# A failed run keeps its worktree for inspection. Recreate it, so that nothing left there
-# can change a rerun.
-if [ -d "$wt" ]; then git -C "$G/repo.git" worktree remove --force "$wt" 2> /dev/null || rm -rf "$wt"; fi
-git -C "$G/repo.git" worktree prune
-git -C "$G/repo.git" worktree add -q --detach "$wt" "$full"
 date +%s > "$out/queued_at"
 if [ -n "$note" ]; then echo "$(date -u +%FT%TZ) $note" >> "$out/progress.log"; fi
 
@@ -218,5 +206,4 @@ systemd-run --user --unit "$unit" --collect -q "${forward[@]}" \
   --setenv=GATE_CARGO_JOBS="$cargo_jobs" --setenv=GATE_BASE="$base" --setenv=GATE_FULL="$all_checks" \
   --setenv=GATE_MIN_FREE_GIB="${min_free:-110}" \
   timeout --signal=TERM --kill-after=30s "$runtime" "$bin/gate-inner.sh" "$full" "$name" "$part" "$jobs"
-[ "$executor" != boat ] || exec 7>&-
 echo "$unit"

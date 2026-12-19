@@ -709,7 +709,8 @@ def summary(out, threshold, large_threshold=0.25, ignore_coverage=False):
     not fully counted or the answers differ."""
     rows = load_samples(out)
     try:
-        man = json.load(open(os.path.join(out, "manifest.json")))
+        with open(os.path.join(out, "manifest.json")) as stream:
+            man = json.load(stream)
     except OSError:
         man = {}
     lines = ["# Per-request instruction counts", ""]

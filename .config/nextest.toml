@@ -42,13 +42,6 @@ test-group = "timing"
 threads-required = "num-cpus"
 slow-timeout = { period = "300s", terminate-after = 4 }
 
-# The JSON-LD lint must stop soon after a 25 ms deadline on a 7 MiB document. On a
-# loaded runner the passes between two deadline checks take longer than the slack.
-[[profile.default.overrides]]
-filter = "test(a_large_json_ld_document_keeps_to_a_short_deadline)"
-test-group = "timing"
-threads-required = "num-cpus"
-
 # This functional test imports a 5 MiB transcript through real HTTP requests. Give
 # it the runner's test slots so concurrent heavy tests do not consume its server's
 # query deadline. Keep the production timeout and all assertions unchanged.
@@ -77,24 +70,23 @@ max-threads = 1
 [[profile.default.overrides]]
 filter = """\
 (package(sparkles-fmt) & test(=lint::tests_embedded::many_holders_of_one_query_keep_to_the_deadline)) | \
-(package(sparkles-core) & test(=store::backup::tests::captures_are_consistent_under_concurrent_writes)) | \
 (package(sparkles-core) & test(=store::family_tests::cohort_waits_cover_earlier_permits_only)) | \
-(package(sparkles-backup) & test(=restore::tests::backups_under_concurrent_writes_restore_to_their_commits)) | \
 (package(sparkles) & binary(nesting) & test(=a_basic_graph_pattern_past_the_plan_limit_is_refused))\
 """
 test-group = "host-timing"
 
-# Known flaky tests, and only these, get retries. Each has a roadmap item to make it
-# deterministic, and the entry goes once that item ships. A retry prints a TRY line as it
-# happens, the final summary lists the test as FLAKY, and `mise run test` writes the tests
-# that passed only on a retry to .artifacts/ci/flaky-tests.txt, which scripts/ci.sh repeats
-# in its summary. A test that fails every attempt still fails the run.
-#
-# a_build_can_be_held_to_a_write_rate times a rate-limited compaction against the wall
-# clock, and a loaded host can stretch or shorten its sleeps (item 563).
+# These exercises share disk bandwidth and start multiple server processes.
+# Bound their concurrency under load without changing the per-test timeout.
+[test-groups.storage-intensive]
+max-threads = 2
+
 [[profile.default.overrides]]
-filter = "package(sparkles-core) & test(=store::compaction_tests::a_build_can_be_held_to_a_write_rate)"
-retries = 2
+filter = "binary(power_loss) & test(/crash_images_/)"
+test-group = "storage-intensive"
+
+[[profile.default.overrides]]
+filter = "binary(integration) & test(cli_memory::memory_import_sync_and_brief)"
+threads-required = "num-test-threads"
 
 # The slowest tests start first in two priority tiers so a shard does not end with a
 # multi-minute test running alone after the shorter tests have finished. Tier 1 (priority 75)

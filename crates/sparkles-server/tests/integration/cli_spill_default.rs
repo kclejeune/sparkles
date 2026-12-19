@@ -75,7 +75,18 @@ impl Server {
 
 #[test]
 fn spill_is_on_by_default_and_an_unusable_directory_only_fails_an_explicit_request() {
-    let dir = tempfile::tempdir().unwrap();
+    // A tmpfs is intentionally refused by spill. Prefer the system temp
+    // directory and fall back to the checkout on hosts with tmpfs /tmp.
+    let dir = [std::env::temp_dir(), env!("CARGO_MANIFEST_DIR").into()]
+        .into_iter()
+        .filter(|base| {
+            !sparkles::disk::special_file_system(base)
+                .ok()
+                .flatten()
+                .is_some_and(sparkles::disk::in_memory_file_system)
+        })
+        .find_map(|base| tempfile::tempdir_in(base).ok())
+        .expect("spill requires a writable directory on disk");
     let data = dir.path().join("data");
     let log = dir.path().join("server.log");
     // A plain file where the spill directory should go cannot be used.

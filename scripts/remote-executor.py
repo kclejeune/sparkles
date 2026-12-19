@@ -151,7 +151,7 @@ test "$version" = {rust} || refuse "rustdoc reports $version, pinned {rust}"
 
 # Commands the query, write and Jena screens and the remote build run on the worker,
 # including gzip for tar -z
-# and the dynamic loader that nsc-bench-remote.sh starts the server binary through.
+# and the dynamic loader that screen-query-worker.sh starts the server binary through.
 # Admission names the first missing one, so a job never stops partway through for a
 # tool the worker lacks. mbx and rustc are checked by tool_check, and test_remote_executor
 # derives the external commands of the worker scripts to keep this list complete.

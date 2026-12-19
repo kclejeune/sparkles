@@ -1,5 +1,5 @@
-"""Where scripts/nsc-bench.sh and scripts/nsc-writes.sh build a revision (--build-host,
-scripts/nsc-build-host.sh): the choice of host, the remote build and its cleanup.
+"""Where scripts/bench-remote.sh and scripts/writes-remote.sh build a revision (--build-host,
+scripts/build-host.sh): the choice of host, the remote build and its cleanup.
 
 A fake ssh runs each remote command in its own session with HOME set to the host's
 directory under hosts/, so the "remote" processes outlive an interrupted ssh as they would
@@ -21,8 +21,8 @@ import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS = ["remote-executor.sh", "remote-executor.py", "remote-screen.sh", "nsc-bench.sh", "nsc-writes.sh", "nsc-build.sh", "nsc-build-host.sh",
-           "nsc-build-remote.sh", "nsc-writes-remote.sh", "cargo-sparkles-task", "gate/config.sh"]
+SCRIPTS = ["remote-executor.sh", "remote-executor.py", "remote-screen.sh", "bench-remote.sh", "writes-remote.sh", "screen-build.sh", "build-host.sh",
+           "screen-build-worker.sh", "screen-write-worker.sh", "cargo-sparkles-task", "gate/config.sh"]
 
 TOOLS = {
     "ssh": """#!/usr/bin/env python3
@@ -122,7 +122,6 @@ pathlib.Path('target/release/sparkles').write_text('built in '+os.environ['HOME'
 pathlib.Path('target/release/sparkles').chmod(0o755)
 """,
     "readelf": "#!/bin/sh\nexit 0\n",
-    "nsc": "#!/bin/sh\necho 'nsc must not run' >&2\nexit 99\n",
     "cargo": "#!/bin/sh\necho 'cargo test'\n",
     "rustc": "#!/bin/sh\necho 'rustc test'\n",
     "cc": "#!/bin/sh\necho 'cc test'\n",
@@ -144,13 +143,16 @@ shutil.copyfile([x for x in a if not x.startswith('-') and x!=a[a.index('-o')+1]
 
 class BuildHost(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="sparkles-nsc-host-")
+        temporary = tempfile.TemporaryDirectory(prefix="sparkles-screen-host-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.repo = self.root / "repo"
         for name in SCRIPTS:
             (self.repo / "scripts" / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / "scripts" / name, self.repo / "scripts" / name)
+        # Exercise staging and stop before contacting any real worker.
+        with (self.repo / "scripts/remote-screen.sh").open("a") as script:
+            script.write("\nscreen_check() { :; }\nscreen_create() { return 1; }\n")
         shutil.copytree(ROOT / "scripts/boat", self.repo / "scripts/boat", ignore=shutil.ignore_patterns("__pycache__"))
         (self.repo / "mise.toml").write_text('[tools]\nmr-boxington = "9.9.9"\n')
         git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t",
@@ -174,16 +176,16 @@ class BuildHost(unittest.TestCase):
         self.builds_log = self.root / "builds.jsonl"
         self.ssh_log = self.root / "ssh.log"
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
-                        HOME=str(self.home), SPARKLES_NSC_CACHE=str(self.cache),
+                        HOME=str(self.home), SPARKLES_SCREEN_CACHE=str(self.cache),
                         FAKE_HOSTS=str(self.hosts), FAKE_BUILDS=str(self.builds_log),
                         FAKE_SSH_LOG=str(self.ssh_log), SPARKLES_BENCH_HOST="bench",
                         SPARKLES_GATE_CONFIG=str(self.root / "no-gate.env"),
-                        SPARKLES_NSC_BUILD_MIN_FREE_GB="0", SPARKLES_NSC_BUILD_POLL_SECONDS="0.1",
-                        SPARKLES_NSC_BUILD_RETRY_SECONDS="0.1")
-        for name in ("CARGO_TARGET_DIR", "MBX_CACHE_DIR", "CARGO_BUILD_TARGET", "SPARKLES_NSC_BUILD_HOSTS",
-                     "SPARKLES_NSC_BUILD_CONFIG", "CARGO_BUILD_JOBS", "SPARKLES_NSC_BUILD_RETRIES",
-                     "SPARKLES_NSC_BUILD_MEMORY_MAX", "FAKE_SSH_DROP", "FAKE_SSH_DROP_BYTES", "FAKE_SCOPE_DELAY", "FAKE_SCOPE_FAIL",
-                     "FAKE_BUILD_LOG_LINES", "SPARKLES_NSC_BUILD_DEADLINE", "SPARKLES_NSC_BUILD_RUNTIME"):
+                        SPARKLES_SCREEN_BUILD_MIN_FREE_GB="0", SPARKLES_SCREEN_BUILD_POLL_SECONDS="0.1",
+                        SPARKLES_SCREEN_BUILD_RETRY_SECONDS="0.1")
+        for name in ("CARGO_TARGET_DIR", "MBX_CACHE_DIR", "CARGO_BUILD_TARGET", "SPARKLES_SCREEN_BUILD_HOSTS",
+                     "SPARKLES_SCREEN_BUILD_CONFIG", "CARGO_BUILD_JOBS", "SPARKLES_SCREEN_BUILD_RETRIES",
+                     "SPARKLES_SCREEN_BUILD_MEMORY_MAX", "FAKE_SSH_DROP", "FAKE_SSH_DROP_BYTES", "FAKE_SCOPE_DELAY", "FAKE_SCOPE_FAIL",
+                     "FAKE_BUILD_LOG_LINES", "SPARKLES_SCREEN_BUILD_DEADLINE", "SPARKLES_SCREEN_BUILD_RUNTIME"):
             self.env.pop(name, None)
         self.runs = 0
         self.holders = []
@@ -259,7 +261,7 @@ class BuildHost(unittest.TestCase):
     def bench(self, *args, env=None, ok_stop=True):
         self.runs += 1
         out = self.root / f"out-{self.runs}"
-        result = subprocess.run(["bash", str(self.repo / "scripts/nsc-bench.sh"), "--out", str(out),
+        result = subprocess.run(["bash", str(self.repo / "scripts/bench-remote.sh"), "--out", str(out),
                                  *args, self.sha, self.sha], env=env or self.env,
                                 capture_output=True, text=True, timeout=300)
         self.assertNotEqual(result.returncode, 0)
@@ -277,7 +279,7 @@ class BuildHost(unittest.TestCase):
         return self.cache / "bin" / self.sha
 
     def scratch(self, host):
-        d = self.hosts / host / "lanes" / "nsc-build"
+        d = self.hosts / host / "lanes" / "screen-build"
         return sorted(p.name for p in d.iterdir()) if d.exists() else []
 
     def test_without_configuration_the_build_stays_local(self):
@@ -297,15 +299,15 @@ class BuildHost(unittest.TestCase):
 
     def test_auto_skips_a_held_host_and_the_entry_is_reused(self):
         self.hold_lock("h1")
-        env = dict(self.env, SPARKLES_NSC_BUILD_HOSTS="h1 h2")
+        env = dict(self.env, SPARKLES_SCREEN_BUILD_HOSTS="h1 h2")
         result, out = self.bench(env=env)
         self.assertIn("build host h1: busy (heavy lock held", result.stdout)
         self.assertIn("build host: h2", result.stdout)
         [build] = self.builds()
         self.assertEqual(Path(build["home"]), self.hosts / "h2")
         # The build runs at the stable path of its commit, and its tree returns to the scratch.
-        self.assertEqual(build["cwd"], str(self.hosts / "h2" / "lanes" / "nsc-build-work" / self.sha / "src"))
-        self.assertEqual(list((self.hosts / "h2" / "lanes" / "nsc-build-work").iterdir()), [])
+        self.assertEqual(build["cwd"], str(self.hosts / "h2" / "lanes" / "screen-build-work" / self.sha / "src"))
+        self.assertEqual(list((self.hosts / "h2" / "lanes" / "screen-build-work").iterdir()), [])
         self.assertEqual(build["args"], ["build", "--release", "-p", "sparkles-server"])
         self.assertEqual((self.entry() / "sparkles").read_text(), f"built in {self.hosts / 'h2'} with ")
         record = (self.entry() / "build.txt").read_text()
@@ -314,7 +316,7 @@ class BuildHost(unittest.TestCase):
         self.assertIn("rustc test", record)
         self.assertIn("built on h2", (out / "manifest.txt").read_text())
         log = (out / "logs" / "build-A.log").read_text()
-        self.assertIn(f"scope nsc-build-{self.sha[:12]}-", log)
+        self.assertIn(f"scope screen-build-{self.sha[:12]}-", log)
         self.assertIn("MemoryMax=", log)
         self.assertEqual(self.scratch("h2"), [], "the remote scratch directory must go")
         self.assertEqual(list((self.cache / "src").iterdir()), [])
@@ -338,21 +340,21 @@ class BuildHost(unittest.TestCase):
 
     def test_a_gate_unit_makes_a_host_busy_and_short_disk_skips_it(self):
         (self.hosts / "h1" / "gate-units").write_text("1")
-        env = dict(self.env, SPARKLES_NSC_BUILD_HOSTS="h1 h2")
+        env = dict(self.env, SPARKLES_SCREEN_BUILD_HOSTS="h1 h2")
         result, _ = self.bench(env=env)
         self.assertIn("build host h1: busy (heavy lock free, 1 gate units)", result.stdout)
         self.assertEqual(Path(self.builds()[0]["home"]), self.hosts / "h2")
         (self.entry() / "build.txt").unlink()
-        env = dict(env, SPARKLES_NSC_BUILD_MIN_FREE_GB="999999999")
+        env = dict(env, SPARKLES_SCREEN_BUILD_MIN_FREE_GB="999999999")
         result, _ = self.bench(env=env, ok_stop=False)
         self.assertIn("is reachable with 999999999 GiB free", result.stderr)
 
     def test_the_benchmark_host_never_builds(self):
         # A list of the benchmark host alone does not fall back to a local build.
-        result, _ = self.bench(env=dict(self.env, SPARKLES_NSC_BUILD_HOSTS=" bench "), ok_stop=False)
+        result, _ = self.bench(env=dict(self.env, SPARKLES_SCREEN_BUILD_HOSTS=" bench "), ok_stop=False)
         self.assertIn("lists no host but the benchmark host", result.stderr)
         self.assertEqual(self.builds(), [])
-        env = dict(self.env, SPARKLES_NSC_BUILD_HOSTS="bench h1")
+        env = dict(self.env, SPARKLES_SCREEN_BUILD_HOSTS="bench h1")
         result, _ = self.bench(env=env)
         self.assertIn("build host bench: skipped", result.stdout)
         self.assertEqual(Path(self.builds()[0]["home"]), self.hosts / "h1")
@@ -373,7 +375,7 @@ class BuildHost(unittest.TestCase):
         # The lock outlasts the copies and the start, so the build finds it held.
         self.hold_lock("h1", seconds=6)
         self.hold_lock("h2")
-        env = dict(self.env, SPARKLES_NSC_BUILD_HOSTS="h1 h2")
+        env = dict(self.env, SPARKLES_SCREEN_BUILD_HOSTS="h1 h2")
         started = time.monotonic()
         result, out = self.bench(env=env)
         self.assertGreater(time.monotonic() - started, 1.0)
@@ -384,7 +386,7 @@ class BuildHost(unittest.TestCase):
 
     def test_no_reachable_host_stops_the_run(self):
         (self.hosts / "h1" / "unreachable").touch()
-        env = dict(self.env, SPARKLES_NSC_BUILD_HOSTS="h1 nohost")
+        env = dict(self.env, SPARKLES_SCREEN_BUILD_HOSTS="h1 nohost")
         result, _ = self.bench(env=env, ok_stop=False)
         self.assertIn("build host h1: unreachable", result.stdout)
         self.assertIn("pass --build-host local", result.stderr)
@@ -396,10 +398,23 @@ class BuildHost(unittest.TestCase):
         self.assertEqual(self.builds()[0]["home"], str(self.home))
 
     def test_the_config_file_supplies_the_hosts(self):
-        config = self.root / "nsc-build.env"
-        config.write_text("SPARKLES_NSC_BUILD_HOSTS=h2\nOTHER=ignored\n")
-        self.bench(env=dict(self.env, SPARKLES_NSC_BUILD_CONFIG=str(config)))
+        config = self.root / "screen-build.env"
+        config.write_text("SPARKLES_SCREEN_BUILD_HOSTS=h2\nOTHER=ignored\n")
+        self.bench(env=dict(self.env, SPARKLES_SCREEN_BUILD_CONFIG=str(config)))
         self.assertEqual(Path(self.builds()[0]["home"]), self.hosts / "h2")
+
+    def test_legacy_config_warns_until_the_new_file_exists(self):
+        config = self.home / ".config/sparkles"
+        config.mkdir(parents=True)
+        (config / "nsc-build.env").write_text("SPARKLES_NSC_BUILD_HOSTS=h1\n")
+        command = ["bash", "-c", 'source "$1"; bh_load_config', "bash", self.repo / "scripts/build-host.sh"]
+        result = subprocess.run(command, env=self.env, check=True, capture_output=True, text=True)
+        self.assertIn("nsc-build.env is ignored", result.stderr)
+        self.assertIn("screen-build.env", result.stderr)
+        self.assertIn("SPARKLES_SCREEN_BUILD_", result.stderr)
+        (config / "screen-build.env").touch()
+        result = subprocess.run(command, env=self.env, check=True, capture_output=True, text=True)
+        self.assertEqual(result.stderr, "")
 
     def test_a_failed_remote_build_leaves_no_scratch_and_no_entry(self):
         result, out = self.bench("--build-host", "h1", env=dict(self.env, FAKE_BUILD_FAIL="1"),
@@ -427,7 +442,7 @@ class BuildHost(unittest.TestCase):
         and the one build that started finishes and is fetched."""
         # The start command alone names the scratch directory right after the script. A lost
         # start reply is resolved by one status query, which finds the build started.
-        for text, drops in (("nsc-build-remote.sh /", "1"), ("--status", "2")):
+        for text, drops in (("screen-build-worker.sh /", "1"), ("--status", "2")):
             with self.subTest(drop=text):
                 (self.hosts / "drops").unlink(missing_ok=True)
                 (self.entry() / "build.txt").unlink(missing_ok=True)
@@ -468,7 +483,7 @@ class BuildHost(unittest.TestCase):
 
     def test_lost_contact_fails_after_bounded_retries_and_stops_the_build(self):
         env = dict(self.env, FAKE_SSH_DROP="--status:1000", FAKE_BUILD_DELAY="30",
-                   SPARKLES_NSC_BUILD_RETRIES="3")
+                   SPARKLES_SCREEN_BUILD_RETRIES="3")
         started = time.monotonic()
         result, out = self.bench("--build-host", "h1", env=env, ok_stop=False)
         self.assertLess(time.monotonic() - started, 20)
@@ -482,7 +497,7 @@ class BuildHost(unittest.TestCase):
         self.assertFalse((self.entry() / "build.txt").exists())
 
     def test_a_refused_start_fails_at_once_without_retries(self):
-        env = dict(self.env, SPARKLES_NSC_BUILD_MEMORY_MAX="lots")
+        env = dict(self.env, SPARKLES_SCREEN_BUILD_MEMORY_MAX="lots")
         result, out = self.bench("--build-host", "h1", env=env, ok_stop=False)
         log = (out / "logs" / "build-A.log").read_text()
         self.assertIn("not a whole number of G", log)
@@ -494,7 +509,7 @@ class BuildHost(unittest.TestCase):
     def test_a_boat_screen_reuses_only_binaries_built_on_its_worker(self):
         """A Boat worker may have an older glibc than the host that built a cached binary."""
         record = self.root / "build.txt"
-        program = '. "$1/scripts/nsc-build-host.sh"; BH_ARG=$2; bh_entry_host_ok "$3"'
+        program = '. "$1/scripts/build-host.sh"; BH_ARG=$2; bh_entry_host_ok "$3"'
         def ok(arg):
             return subprocess.run(["bash", "-c", program, "bash", str(self.repo), arg, str(record)],
                                   env=self.env, capture_output=True, text=True).returncode == 0
@@ -506,12 +521,12 @@ class BuildHost(unittest.TestCase):
             self.assertTrue(ok("h2"), host)
         record.unlink()
         self.assertFalse(ok("boat:bx_worker"))
-        self.assertIn("bh_entry_host_ok", (self.repo / "scripts/nsc-bench.sh").read_text())
+        self.assertIn("bh_entry_host_ok", (self.repo / "scripts/bench-remote.sh").read_text())
 
     def test_a_boat_build_gets_the_cap_and_a_bounded_jobs_count(self):
         """A Boat build takes the admitted 12G cap by default, and a dedicated screen worker sets 13G."""
         # bh_rx is stubbed, so the test sees the exact command that would reach the host.
-        program = ('. "$1/scripts/nsc-build-host.sh"; die() { echo "die: $*" >&2; exit 9; }; '
+        program = ('. "$1/scripts/build-host.sh"; die() { echo "die: $*" >&2; exit 9; }; '
                    'bh_rx() { echo "$3"; }; bh_start "$2" /scratch unit-x --locked')
         def start(host, jobs=None, mem=None):
             env = dict(self.env)
@@ -523,22 +538,22 @@ class BuildHost(unittest.TestCase):
                 env["SPARKLES_BOAT_BUILD_MEMORY_MAX"] = mem
             return subprocess.run(["bash", "-c", program, "bash", str(self.repo), host],
                                   env=env, capture_output=True, text=True)
-        tail = "bash /scratch/bin/nsc-build-remote.sh /scratch unit-x "
+        tail = "bash /scratch/bin/screen-build-worker.sh /scratch unit-x "
         default = start("boat:bx_worker")
         self.assertEqual(default.returncode, 0, default.stderr)
-        self.assertIn("\nSPARKLES_NSC_BUILD_MEMORY_MAX=12G CARGO_BUILD_JOBS=6 " + tail, default.stdout)
+        self.assertIn("\nSPARKLES_SCREEN_BUILD_MEMORY_MAX=12G CARGO_BUILD_JOBS=6 " + tail, default.stdout)
         override = start("boat:bx_worker", "3", "13G")
-        self.assertIn("\nSPARKLES_NSC_BUILD_MEMORY_MAX=13G CARGO_BUILD_JOBS=3 " + tail, override.stdout)
+        self.assertIn("\nSPARKLES_SCREEN_BUILD_MEMORY_MAX=13G CARGO_BUILD_JOBS=3 " + tail, override.stdout)
         # An ssh host derives its own cap and jobs, and the caller's override does not reach it.
         ssh = start("h1", "3", "13G")
         self.assertEqual(ssh.returncode, 0, ssh.stderr)
         self.assertIn("\n" + tail, ssh.stdout)
         self.assertNotIn("CARGO_BUILD_JOBS", ssh.stdout)
-        self.assertNotIn("SPARKLES_NSC_BUILD_MEMORY_MAX", ssh.stdout)
+        self.assertNotIn("SPARKLES_SCREEN_BUILD_MEMORY_MAX", ssh.stdout)
         # A bad value is refused by the argument check, before the Boat admission is validated
         # and before either entry point admits its executor.
         spy = self.root / "admission-calls"
-        check = ('. "$1/scripts/nsc-build-host.sh"; die() { echo "die: $*" >&2; exit 9; }; '
+        check = ('. "$1/scripts/build-host.sh"; die() { echo "die: $*" >&2; exit 9; }; '
                  'SPY=$3; python3() { echo "$*" >> "$SPY"; }; BH_ARG=$2; bh_check_arg')
         for bad in ("1", "9", "5x", "03"):
             env = dict(self.env, SPARKLES_BOAT_BUILD_JOBS=bad)
@@ -558,27 +573,27 @@ class BuildHost(unittest.TestCase):
                                   env=dict(self.env, SPARKLES_BOAT_BUILD_JOBS="2"), capture_output=True, text=True)
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertIn("validate boat:bx_worker", spy.read_text())
-        for script in ("nsc-bench.sh", "nsc-writes.sh"):
+        for script in ("bench-remote.sh", "writes-remote.sh"):
             text = (self.repo / "scripts" / script).read_text()
-            self.assertLess(text.index("\nbh_check_arg\n"), text.index("\nscreen_check"), script)
+            self.assertLess(text.index("\nbh_check_arg\n"), text.index("screen_check"), script)
         result, out = self.bench("--build-host", "boat:bx_worker",
                                  env=dict(self.env, SPARKLES_BOAT_BUILD_JOBS="9"), ok_stop=False)
         self.assertIn("not a whole number from 2 to 8", result.stderr)
         self.assertEqual(self.builds(), [])
         # The remote build takes the forwarded jobs over the count its cap implies.
         d = self.remote_dir()
-        env = dict(self.env, SPARKLES_NSC_BUILD_MEMORY_MAX="12G", CARGO_BUILD_JOBS="2")
-        started = self.remote(str(d), "nsc-build-test-jobs", self.expiry(), env=env)
+        env = dict(self.env, SPARKLES_SCREEN_BUILD_MEMORY_MAX="12G", CARGO_BUILD_JOBS="2")
+        started = self.remote(str(d), "screen-build-test-jobs", self.expiry(), env=env)
         self.assertEqual(started.returncode, 0, started.stderr)
         self.assertIn("MemoryMax=12G, CARGO_BUILD_JOBS=2,", started.stdout)
-        self.assertEqual(self.remote("--cancel", str(d), "nsc-build-test-jobs").returncode, 0)
+        self.assertEqual(self.remote("--cancel", str(d), "screen-build-test-jobs").returncode, 0)
 
     def remote_dir(self):
         """A scratch directory on h1 with the scripts and a source tree, as bh_build leaves it."""
-        d = self.hosts / "h1" / "lanes" / "nsc-build" / f"{self.sha}.direct"
+        d = self.hosts / "h1" / "lanes" / "screen-build" / f"{self.sha}.direct"
         (d / "bin").mkdir(parents=True)
         (d / "src").mkdir()
-        for name in ("nsc-build.sh", "nsc-build-remote.sh", "cargo-sparkles-task"):
+        for name in ("screen-build.sh", "screen-build-worker.sh", "cargo-sparkles-task"):
             shutil.copy(self.repo / "scripts" / name, d / "bin" / name)
         return d
 
@@ -586,7 +601,7 @@ class BuildHost(unittest.TestCase):
         return str(int(time.time()) + seconds)
 
     def remote(self, *args, env=None):
-        return subprocess.run(["bash", str(self.repo / "scripts/nsc-build-remote.sh"), *args],
+        return subprocess.run(["bash", str(self.repo / "scripts/screen-build-worker.sh"), *args],
                               env=dict(env or self.env, HOME=str(self.hosts / "h1")),
                               capture_output=True, text=True, timeout=60)
 
@@ -595,7 +610,7 @@ class BuildHost(unittest.TestCase):
         then stops the scope, and a start after the cancellation starts nothing."""
         d = self.remote_dir()
         env = dict(self.env, FAKE_SCOPE_DELAY="1.5", FAKE_BUILD_DELAY="60")
-        start = subprocess.Popen(["bash", str(self.repo / "scripts/nsc-build-remote.sh"), str(d), "u-fence", self.expiry()],
+        start = subprocess.Popen(["bash", str(self.repo / "scripts/screen-build-worker.sh"), str(d), "u-fence", self.expiry()],
                                  env=dict(env, HOME=str(self.hosts / "h1")), stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True, start_new_session=True)
         deadline = time.monotonic() + 10
@@ -635,7 +650,7 @@ class BuildHost(unittest.TestCase):
         self.assertEqual(self.scratch("h1"), [])
 
     def test_a_build_without_runtime_left_is_not_started(self):
-        env = dict(self.env, SPARKLES_NSC_BUILD_DEADLINE=str(int(time.time()) + 200))
+        env = dict(self.env, SPARKLES_SCREEN_BUILD_DEADLINE=str(int(time.time()) + 200))
         result, out = self.bench("--build-host", "h1", env=env, ok_stop=False)
         log = (out / "logs" / "build-A.log").read_text()
         self.assertIn("too little time to start it", log)
@@ -645,7 +660,7 @@ class BuildHost(unittest.TestCase):
         self.assertEqual(self.scratch("h1"), [])
         # A deadline further away caps the scope's runtime, so that the scope stops, its
         # stop included, by the deadline.
-        env = dict(self.env, SPARKLES_NSC_BUILD_DEADLINE=str(int(time.time()) + 1000))
+        env = dict(self.env, SPARKLES_SCREEN_BUILD_DEADLINE=str(int(time.time()) + 1000))
         result, out = self.bench("--build-host", "h1", env=env)
         [unit] = list((self.hosts / "units").iterdir())
         runtime = int(unit.read_text().split("RuntimeMaxSec=")[1].split()[0])
@@ -668,7 +683,7 @@ class BuildHost(unittest.TestCase):
         """A start whose scope does not begin within the activation limit cancels the build, so
         the scope that the delayed launcher creates afterwards ends at once."""
         d = self.remote_dir()
-        env = dict(self.env, SPARKLES_NSC_BUILD_ACTIVATION_SECONDS="1", FAKE_SCOPE_DELAY="2.5")
+        env = dict(self.env, SPARKLES_SCREEN_BUILD_ACTIVATION_SECONDS="1", FAKE_SCOPE_DELAY="2.5")
         result = self.remote(str(d), "u-slow", self.expiry(), env=env)
         self.assertEqual(result.returncode, 75, result.stderr)
         self.assertIn("did not start within 1 seconds", result.stderr)
@@ -689,7 +704,7 @@ class BuildHost(unittest.TestCase):
 
     def test_the_build_stops_at_its_expiry_however_late_its_scope_began(self):
         d = self.remote_dir()
-        script = str(d / "bin" / "nsc-build-remote.sh")
+        script = str(d / "bin" / "screen-build-worker.sh")
         env = dict(self.env, HOME=str(self.hosts / "h1"), FAKE_BUILD_DELAY="60")
         self.reaper_skip.update({"u-past.scope", "u-exp.scope"})
         # A scope that begins after the expiry builds nothing.
@@ -714,7 +729,7 @@ class BuildHost(unittest.TestCase):
         d = self.remote_dir()
         shutil.rmtree(d / "src")
         (d / "bin" / "ui-index.html").write_text("<!doctype html>")
-        program = ('. "$1/scripts/nsc-build-host.sh"; BH_SEND_ATTEMPT=$4; bh_send_source h1 "$2" "$3"')
+        program = ('. "$1/scripts/build-host.sh"; BH_SEND_ATTEMPT=$4; bh_send_source h1 "$2" "$3"')
         def send(attempt):
             return subprocess.run(["bash", "-c", program, "bash", str(self.repo), str(d), self.sha, str(attempt)],
                                   env=self.env, capture_output=True, text=True, timeout=30)
@@ -742,14 +757,14 @@ class BuildHost(unittest.TestCase):
 
     def test_cleanup_of_an_unreachable_host_gives_up_within_its_budget(self):
         (self.hosts / "h1" / "unreachable").touch()
-        program = ('. "$1/scripts/nsc-build-host.sh"; BH_RHOST=h1 BH_RDIR=/nowhere/lanes/nsc-build/x.y '
-                   'BH_RUNIT=nsc-build-x-y; code=0; bh_cleanup || code=$?; echo "code $code"')
+        program = ('. "$1/scripts/build-host.sh"; BH_RHOST=h1 BH_RDIR=/nowhere/lanes/screen-build/x.y '
+                   'BH_RUNIT=screen-build-x-y; code=0; bh_cleanup || code=$?; echo "code $code"')
         result = subprocess.run(["bash", "-c", program, "bash", str(self.repo)],
-                                env=dict(self.env, SPARKLES_NSC_BUILD_RETRIES="8"),
+                                env=dict(self.env, SPARKLES_SCREEN_BUILD_RETRIES="8"),
                                 capture_output=True, text=True, timeout=60)
         self.assertIn("code 97", result.stdout, result.stderr)
-        self.assertIn("stopping nsc-build-x-y.scope failed 4 times", result.stderr)
-        self.assertIn("reconcile nsc-build-x-y.scope", result.stderr)
+        self.assertIn("stopping screen-build-x-y.scope failed 4 times", result.stderr)
+        self.assertIn("reconcile screen-build-x-y.scope", result.stderr)
         self.assertEqual(self.ssh_log.read_text().count("--cancel"), 4)
         self.assertNotIn("rm -rf", self.ssh_log.read_text())
 
@@ -766,7 +781,7 @@ class BuildHost(unittest.TestCase):
 
     def test_a_log_larger_than_one_poll_is_copied_whole(self):
         lines = 200000
-        env = dict(self.env, FAKE_BUILD_LOG_LINES=str(lines), SPARKLES_NSC_BUILD_RETRIES="2")
+        env = dict(self.env, FAKE_BUILD_LOG_LINES=str(lines), SPARKLES_SCREEN_BUILD_RETRIES="2")
         result, out = self.bench("--build-host", "h1", env=env)
         log = (out / "logs" / "build-A.log").read_text()
         self.assertNotIn("polling the build on h1 failed", log)
@@ -776,18 +791,18 @@ class BuildHost(unittest.TestCase):
         self.assertIn("built on h1, sha256", log)
 
     def test_only_a_boat_build_host_that_runs_the_screen_keeps_its_binaries(self):
-        program = '. "$1/scripts/nsc-build-host.sh"; BH_ARG=$2; EXECUTOR=$3; bh_keep_on_worker'
+        program = '. "$1/scripts/build-host.sh"; BH_ARG=$2; EXECUTOR=$3; bh_keep_on_worker'
         for arg, executor, keep in (("boat:bx_worker", "boat:bx_worker", True),
                                     ("boat:bx_worker", "boat:bx_other", False),
-                                    ("boat:bx_worker", "nsc", False), ("h1", "h1", False),
-                                    ("local", "nsc", False), ("", "nsc", False)):
+                                    ("boat:bx_worker", "local", False), ("h1", "h1", False),
+                                    ("local", "local", False), ("", "local", False)):
             result = subprocess.run(["bash", "-c", program, "bash", str(self.repo), arg, executor],
                                     env=self.env, capture_output=True, text=True)
             self.assertEqual(result.returncode == 0, keep, (arg, executor))
 
     def keep_on(self, host):
         """Make the fixture's predicate keep binaries on HOST, an ssh host the fakes can reach."""
-        path = self.repo / "scripts/nsc-build-host.sh"
+        path = self.repo / "scripts/build-host.sh"
         text = path.read_text()
         old = 'case $BH_ARG in boat:bx_*) [ "${EXECUTOR:-}" = "$BH_ARG" ] ;; *) return 1 ;; esac'
         self.assertIn(old, text)
@@ -803,7 +818,7 @@ class BuildHost(unittest.TestCase):
         record = (self.kept_entry() / "build.txt").read_text()
         kept = next(line[6:] for line in record.splitlines() if line.startswith("kept: "))
         remote = Path(kept)
-        self.assertTrue(remote.is_relative_to(self.hosts / "h1" / "lanes" / "nsc-build"), kept)
+        self.assertTrue(remote.is_relative_to(self.hosts / "h1" / "lanes" / "screen-build"), kept)
         self.assertEqual(remote.read_text(), f"built in {self.hosts / 'h1'} with ")
         digest = hashlib.sha256(remote.read_bytes()).hexdigest()
         self.assertIn(f"kept sha256: {digest}\n", record)
@@ -833,14 +848,14 @@ class BuildHost(unittest.TestCase):
         self.assertEqual(len(self.builds()), 3)
         # A host that cannot be asked stops the run instead of building again.
         (self.hosts / "h1" / "unreachable").touch()
-        env = dict(self.env, SPARKLES_NSC_BUILD_RETRIES="2")
+        env = dict(self.env, SPARKLES_SCREEN_BUILD_RETRIES="2")
         result, _ = self.bench("--build-host", "h1", env=env, ok_stop=False)
         self.assertIn("could not check the binary kept on h1", result.stderr)
         self.assertEqual(len(self.builds()), 3)
 
     def test_kept_checks_refuse_paths_and_hashes_of_another_shape(self):
-        program = '. "$1/scripts/nsc-build-host.sh"; bh_rx() { echo "rx: $*" >&2; }; bh_kept_check h1 "$2" "$3"'
-        good_path = f"/home/user/lanes/nsc-build/{self.sha}.AbC123/out/sparkles"
+        program = '. "$1/scripts/build-host.sh"; bh_rx() { echo "rx: $*" >&2; }; bh_kept_check h1 "$2" "$3"'
+        good_path = f"/home/user/lanes/screen-build/{self.sha}.AbC123/out/sparkles"
         good_sha = "a" * 64
         for path, digest in ((good_path + "; rm -rf ~", good_sha), ("/tmp/sparkles", good_sha),
                              (good_path, "a" * 63), (good_path, "$(true)" + "a" * 57), ("", "")):
@@ -852,7 +867,7 @@ class BuildHost(unittest.TestCase):
 
     def test_a_kept_build_needs_the_tools_that_read_the_binary_on_the_host(self):
         # bh_rx runs the host's command under a PATH with only the named tools.
-        program = ('. "$1/scripts/nsc-build-host.sh"; bh_rx() { env PATH="$TOOLS" "$BASH" -c "$3"; }; '
+        program = ('. "$1/scripts/build-host.sh"; bh_rx() { env PATH="$TOOLS" "$BASH" -c "$3"; }; '
                    'bh_tools_kept h1')
         bash = shutil.which("bash")
         for missing in ("readelf", "ldd", "sha256sum", None):
@@ -870,41 +885,41 @@ class BuildHost(unittest.TestCase):
             else:
                 self.assertEqual(result.returncode, 0, result.stderr)
         # The check runs before the scratch directory, the source copy and the build.
-        text = (self.repo / "scripts/nsc-build-host.sh").read_text()
+        text = (self.repo / "scripts/build-host.sh").read_text()
         steps = text[text.index("\nbh_build_steps() {"):]
         self.assertLess(steps.index("bh_tools_kept"), steps.index("bh_scratch"))
 
     def test_the_remote_run_takes_a_kept_binary_and_records_what_it_runs(self):
         d = self.root / "screen"
         (d / "queries").mkdir(parents=True)
-        shutil.copy(ROOT / "scripts/nsc-bench-remote.sh", d)
+        shutil.copy(ROOT / "scripts/screen-query-worker.sh", d)
         (d / "run.env").write_text("SERVER_CPU=0\nCLIENT_CPU=0\nSPIN=0\nDYNAMIC_A=0\nDYNAMIC_B=0\n")
         (d / "bin-A").write_text("kept A\n")
         (d / "bin-B.zst").write_text("uploaded B\n")
         (d / "data.nt.zst").write_text("")
-        subprocess.run(["bash", str(d / "nsc-bench-remote.sh")], env=self.env, capture_output=True, text=True, timeout=60)
+        subprocess.run(["bash", str(d / "screen-query-worker.sh")], env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual((d / "A" / "sparkles").read_text(), "kept A\n")
         self.assertEqual((d / "B" / "sparkles").read_text(), "uploaded B\n")
         recorded = dict(reversed(line.split()) for line in (d / "results/binaries.sha256").read_text().splitlines())
         self.assertEqual(recorded, {"A/sparkles": hashlib.sha256(b"kept A\n").hexdigest(),
                                     "B/sparkles": hashlib.sha256(b"uploaded B\n").hexdigest()})
         # The bench compares that record with its manifest after the run and the rerun.
-        text = (self.repo / "scripts/nsc-bench.sh").read_text()
+        text = (self.repo / "scripts/bench-remote.sh").read_text()
         self.assertEqual(text.count('check_ran "$OUT"\n'), 1)
         self.assertEqual(text.count('check_ran "$OUT/rerun"\n'), 1)
 
     def test_a_boat_write_screen_keeps_entries_of_its_own_worker(self):
-        program = '. "$1/scripts/nsc-build-host.sh"; BH_ARG=$2; echo "[$(bh_entry_key_suffix)]"'
+        program = '. "$1/scripts/build-host.sh"; BH_ARG=$2; echo "[$(bh_entry_key_suffix)]"'
         for arg, suffix in (("boat:bx_worker", "-bx_worker"), ("h1", ""), ("local", ""), ("", "")):
             result = subprocess.run(["bash", "-c", program, "bash", str(self.repo), arg], env=self.env,
                                     capture_output=True, text=True)
             self.assertEqual(result.stdout.strip(), f"[{suffix}]", arg)
-        self.assertIn("key=$sha-$args_hash$(bh_entry_key_suffix)", (self.repo / "scripts/nsc-writes.sh").read_text())
+        self.assertIn("key=$sha-$args_hash$(bh_entry_key_suffix)", (self.repo / "scripts/writes-remote.sh").read_text())
 
     def test_an_interrupt_stops_the_scope_and_removes_the_scratch(self):
         out = self.root / "out-interrupted"
         process = subprocess.Popen(
-            ["bash", str(self.repo / "scripts/nsc-bench.sh"), "--out", str(out), "--build-host", "h1",
+            ["bash", str(self.repo / "scripts/bench-remote.sh"), "--out", str(out), "--build-host", "h1",
              self.sha, self.sha], env=dict(self.env, FAKE_BUILD_DELAY="60"),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         # A failed wait or assertion below still ends and reaps the run and its scope, so no
@@ -954,7 +969,7 @@ class BuildHost(unittest.TestCase):
         (self.repo/'crates/sparkles-core/tests/support').mkdir(parents=True)
         for index,flags in enumerate(('--features text --locked','--no-default-features')):
             out=self.root/f'local-writes-{index}'
-            result=subprocess.run(['bash',str(self.repo/'scripts/nsc-writes.sh'),'--out',str(out),
+            result=subprocess.run(['bash',str(self.repo/'scripts/writes-remote.sh'),'--out',str(out),
                                    '--build-host','local','--cargo-args',flags,f'a={self.sha}',f'b={self.sha}'],
                                   env=self.env,capture_output=True,text=True,timeout=30)
             self.assertIn('executor acquire failed',result.stderr,result.stderr)
@@ -973,8 +988,8 @@ class BuildHost(unittest.TestCase):
         self.assertFalse((self.cache/'writes-v2/target').exists())
         self.assertEqual(list((self.cache/'writes-v2/src').iterdir()),[])
 
-    def test_nsc_writes_builds_on_the_host_and_records_it(self):
-        # nsc-writes stops when it tries to create the instance, after staging the binaries.
+    def test_screen_writes_builds_on_the_host_and_records_it(self):
+        # screen-write stops when it tries to create the instance, after staging the binaries.
         (self.cache / "data").mkdir(parents=True)
         (self.cache / "data" / "people-100000.nt.zst").write_text("data")
         (self.repo / "crates/sparkles-core/tests/support").mkdir(parents=True)
@@ -982,7 +997,7 @@ class BuildHost(unittest.TestCase):
         def writes(*args):
             self.runs += 1
             out = self.root / f"writes-{self.runs}"
-            result = subprocess.run(["bash", str(self.repo / "scripts/nsc-writes.sh"), "--out", str(out),
+            result = subprocess.run(["bash", str(self.repo / "scripts/writes-remote.sh"), "--out", str(out),
                                      *args, f"a={self.sha}", f"b={self.sha}:--flag"], env=self.env,
                                     capture_output=True, text=True, timeout=60)
             self.assertIn("executor acquire failed", result.stderr, result.stderr)

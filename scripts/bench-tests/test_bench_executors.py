@@ -1,4 +1,4 @@
-"""Tests of scripts/bench-executors.sh and its arms through scripts/nsc-bench-remote.sh,
+"""Tests of scripts/bench-executors.sh and its arms through scripts/screen-query-worker.sh,
 with a stub server in place of sparkles, and of `bench-gate.py compare --best-of`.
 
     python3 -m unittest discover -s scripts/bench-tests -p test_bench_executors.py
@@ -177,13 +177,13 @@ class RemoteRunnerTests(unittest.TestCase):
     def runner(self, env):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
-        shutil.copy(SCRIPTS / "nsc-bench-remote.sh", d)
+        shutil.copy(SCRIPTS / "screen-query-worker.sh", d)
         (d / "queries").mkdir()
         (d / "run.env").write_text("SERVER_CPU=0\nCLIENT_CPU=0\nSPIN=0\nDYNAMIC_A=0\nDYNAMIC_B=0\n" + env)
         (d / "bin-A").write_text("a\n")
         (d / "bin-B").write_text("b\n")
         (d / "data.nt.zst").write_text("")
-        subprocess.run(["bash", str(d / "nsc-bench-remote.sh")], capture_output=True, text=True, timeout=60)
+        subprocess.run(["bash", str(d / "screen-query-worker.sh")], capture_output=True, text=True, timeout=60)
         return (d / "results" / "done").read_text() if (d / "results" / "done").exists() else ""
 
     def test_the_runner_refuses_inconsistent_arms(self):
@@ -196,7 +196,7 @@ class RemoteRunnerTests(unittest.TestCase):
     def test_three_variants_with_their_own_stores_load_each(self):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
-        shutil.copy(SCRIPTS / "nsc-bench-remote.sh", d)
+        shutil.copy(SCRIPTS / "screen-query-worker.sh", d)
         (d / "queries").mkdir()
         (d / "queries" / "q.rq").write_text("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }")
         (d / "run.env").write_text('SERVER_CPU=0\nCLIENT_CPU=0\nSPIN=0\nDYNAMIC_A=0\nDYNAMIC_B=0\nDYNAMIC_C=0\n'
@@ -204,7 +204,7 @@ class RemoteRunnerTests(unittest.TestCase):
         for v in "ABC":
             (d / f"bin-{v}").write_text(STUB.read_text().replace('IDENTITY = "stub"', f'IDENTITY = "{v}"'))
         subprocess.run(["zstd", "-q", "-o", str(d / "data.nt.zst")], input=b"", check=True)
-        subprocess.run(["bash", str(d / "nsc-bench-remote.sh")], capture_output=True, text=True, timeout=120)
+        subprocess.run(["bash", str(d / "screen-query-worker.sh")], capture_output=True, text=True, timeout=120)
         self.assertEqual((d / "results" / "done").read_text().strip(), "ok")
         loads = [l.split("\t")[0] for l in (d / "results" / "load.tsv").read_text().splitlines()]
         self.assertEqual(loads, ["A", "B", "C"])
@@ -217,7 +217,7 @@ class RequestClientTests(unittest.TestCase):
     def run_client(self, client, extra="", close_every=0):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
-        shutil.copy(SCRIPTS / "nsc-bench-remote.sh", d)
+        shutil.copy(SCRIPTS / "screen-query-worker.sh", d)
         (d / "queries").mkdir()
         (d / "queries" / "count.rq").write_text("SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }\n")
         (d / "queries" / "ask.rq").write_text("ASK { ?s <http://e/p> \"a b&c=d+é\" }\n")
@@ -232,7 +232,7 @@ class RequestClientTests(unittest.TestCase):
                                         .replace("EXEC_MS = 1.0", "EXEC_MS = 2.5")
                                         .replace("CLOSE_EVERY = 0", f"CLOSE_EVERY = {close_every}"))
         subprocess.run(["zstd", "-q", "-o", str(d / "data.nt.zst")], input=b"", check=True)
-        r = subprocess.run(["bash", str(d / "nsc-bench-remote.sh")], capture_output=True, text=True, timeout=120)
+        r = subprocess.run(["bash", str(d / "screen-query-worker.sh")], capture_output=True, text=True, timeout=120)
         self.assertEqual((d / "results" / "done").read_text().strip(), "ok", r.stdout + r.stderr)
         return d
 
@@ -269,7 +269,7 @@ class RequestClientTests(unittest.TestCase):
         d = self.run_client("persistent")
         (d / "results" / "done").unlink()
         (d / "run.env").write_text((d / "run.env").read_text() + "REQUEST_CLIENT=wget\n")
-        subprocess.run(["bash", str(d / "nsc-bench-remote.sh")], capture_output=True, text=True, timeout=60)
+        subprocess.run(["bash", str(d / "screen-query-worker.sh")], capture_output=True, text=True, timeout=60)
         self.assertIn("REQUEST_CLIENT is curl or persistent, not wget for A", (d / "results" / "done").read_text())
 
     def test_a_connection_the_server_closed_is_reopened(self):
@@ -298,7 +298,7 @@ class RequestClientTests(unittest.TestCase):
         for client in ("curl", "persistent"):
             d = Path(tempfile.mkdtemp())
             self.addCleanup(shutil.rmtree, d, True)
-            shutil.copy(SCRIPTS / "nsc-bench-remote.sh", d)
+            shutil.copy(SCRIPTS / "screen-query-worker.sh", d)
             (d / "queries").mkdir()
             (d / "queries" / "slow.rq").write_text("SELECT * WHERE { ?s ?p ?o } #sleep\n")
             (d / "run.env").write_text("SERVER_CPU=0\nCLIENT_CPU=0\nSPIN=0\nDYNAMIC_A=0\nDYNAMIC_B=0\nROUNDS=1\n"
@@ -306,7 +306,7 @@ class RequestClientTests(unittest.TestCase):
             for v in "AB":
                 (d / f"bin-{v}").write_text(STUB.read_text().replace('IDENTITY = "stub"', f'IDENTITY = "{v}"'))
             subprocess.run(["zstd", "-q", "-o", str(d / "data.nt.zst")], input=b"", check=True)
-            r = subprocess.run(["bash", str(d / "nsc-bench-remote.sh")], capture_output=True, text=True, timeout=120)
+            r = subprocess.run(["bash", str(d / "screen-query-worker.sh")], capture_output=True, text=True, timeout=120)
             self.assertEqual((d / "results" / "done").read_text().strip(), "ok", r.stdout + r.stderr)
             runs[client] = d
         for client, d in runs.items():
@@ -395,7 +395,7 @@ def answer(body=b'{"execMs":1.5}', headers=b"", trickle=None, delay=0.0):
 
 
 class RequestClientDeadlineTests(unittest.TestCase):
-    """The persistent client of nsc-bench-remote.sh, run directly against scripted servers."""
+    """The persistent client of screen-query-worker.sh, run directly against scripted servers."""
 
     # Runs the client with a threading.Timer whose callbacks never fire on their own. Each
     # new timer first runs every earlier timer's callback, cancelled or not, as a watchdog
@@ -420,7 +420,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     def client(self, server, max_time, reps=1, late_watchdogs=False):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
-        text = (SCRIPTS / "nsc-bench-remote.sh").read_text()
+        text = (SCRIPTS / "screen-query-worker.sh").read_text()
         start = text.index("cat > bench-client.py << 'PY'\n") + len("cat > bench-client.py << 'PY'\n")
         (d / "bench-client.py").write_text(text[start:text.index("\nPY\n", start) + 1])
         (d / "late.py").write_text(self.LATE_WATCHDOGS)

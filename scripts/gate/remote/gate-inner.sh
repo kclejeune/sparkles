@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs inside the systemd user unit gate-<name> on a gate host, after gate-start.sh has made
-# the worktree. Holds ~/gate/.lock, a symlink to ~/lanes/.heavy.lock, for the whole run, so
+# Runs inside the systemd user unit gate-<name> on a gate host, creating the worktree under
+# the heavy lock. Holds ~/gate/.lock, a symlink to ~/lanes/.heavy.lock, for the whole run, so
 # gates and lane heavy runs on the same host take turns.
 #
 # Usage: gate-inner.sh <full-sha> <name> <all|ci|conformance|link> <ci-jobs>
@@ -54,7 +54,7 @@ ssh_admit() {
 
 exec 9> "$G/.lock"
 log "waiting for lock $(readlink -f "$G/.lock")"
-flock 9
+flock 9 || exit 3
 log "lock acquired"
 date +%s > "$out/started_at"
 
@@ -72,24 +72,31 @@ cg=/sys/fs/cgroup$(cut -d: -f3 < /proc/self/cgroup)
   done
 ) &
 watcher=$!
-trap 'kill $watcher 2> /dev/null' EXIT
+disk_watcher=
+stop_watchers() {
+  kill "$watcher" 2> /dev/null || true
+  if [ -n "$disk_watcher" ]; then
+    kill "$disk_watcher" 2> /dev/null || true
+    wait "$disk_watcher" 2> /dev/null || true
+    disk_watcher=
+    rm -f "$out/.reserve"
+  fi
+}
+trap stop_watchers EXIT
 
 finish() {
   local code=$1
+  stop_watchers
+  trap - EXIT
+  if [ -f "$out/disk-breach" ]; then
+    echo disk-below-floor > "$out/outcome"
+    code=5
+  fi
   date +%s > "$out/done_at"
   if [ "$part" = all ] || [ "$part" = link ]; then echo "$code" > "$out/gate.exit"; else echo "$code" > "$out/part.exit"; fi
   exit "$code"
 }
 
-cd "$wt" || {
-  log "no worktree $wt"
-  finish 3
-}
-test "$(git rev-parse HEAD)" = "$full" || {
-  echo "HEAD is not $full" > "$out/abort"
-  log abort
-  finish 3
-}
 # On a Boat worker the start checked the free space before the gate queued, and another build
 # may have used it since, so the check runs again under the heavy lock before the build.
 if [ "${SPARKLES_REMOTE_EXECUTOR:-ssh}" = boat ] &&
@@ -105,6 +112,50 @@ if [ "${SPARKLES_REMOTE_EXECUTOR:-ssh}" = ssh ] && ! ssh_admit "${GATE_MIN_FREE_
   finish 4
 fi
 
+# The worker's independent timer is a last resort. Check the gate filesystem
+# throughout this unit, including checkout, installs and long-running steps.
+disk_watch() {
+  local free
+  while :; do
+    free=$(free_kib)
+    if [ "${free:-0}" -lt 4194304 ]; then
+      rm -f "$out/.reserve"
+      echo "${free:-unknown}" > "$out/disk-breach"
+      log "disk below 4 GiB or unreadable during gate, stopping gate-$name"
+      echo disk-below-floor > "$out/outcome"
+      date +%s > "$out/done_at"
+      if [ "$part" = all ] || [ "$part" = link ]; then echo 5 > "$out/gate.exit"; else echo 5 > "$out/part.exit"; fi
+      systemctl --user stop --no-block "gate-$name" || kill -TERM "$$"
+      return
+    fi
+    sleep 5
+  done
+}
+if [ "${SPARKLES_REMOTE_EXECUTOR:-ssh}" = boat ]; then
+  dd if=/dev/zero of="$out/.reserve" bs=1M count=1 status=none || finish 4
+  disk_watch 9>&- &
+  disk_watcher=$!
+fi
+
+# A cleanup that listed active units before this one started must finish
+# before the checkout appears. Subsequent cleanups see the active unit.
+exec 7>> "$G/.disk-clean.lock" || finish 3
+flock -w 300 7 || finish 3
+if [ -d "$wt" ]; then
+  git -C "$G/repo.git" worktree remove --force "$wt" || rm -rf "$wt" || finish 3
+fi
+git -C "$G/repo.git" worktree prune || finish 3
+git -C "$G/repo.git" worktree add -q --detach "$wt" "$full" || finish 3
+exec 7>&-
+cd "$wt" || {
+  log "no worktree $wt"
+  finish 3
+}
+test "$(git rev-parse HEAD)" = "$full" || {
+  echo "HEAD is not $full" > "$out/abort"
+  log abort
+  finish 3
+}
 export PATH="$G/py-venv/bin:$HOME/.local/bin:$PATH"
 export CARGO_BUILD_JOBS=${GATE_CARGO_JOBS:-4}
 export CARGO_INCREMENTAL=0

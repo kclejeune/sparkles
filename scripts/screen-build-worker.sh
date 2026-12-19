@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Builds one benchmark revision on a build host for scripts/nsc-build-host.sh, which copies
-# this file, scripts/nsc-build.sh and scripts/cargo-sparkles-task into DIR/bin and the
+# Builds one benchmark revision on a build host for scripts/build-host.sh, which copies
+# this file, scripts/screen-build.sh and scripts/cargo-sparkles-task into DIR/bin and the
 # revision's `git archive` into DIR/src before it calls it over ssh.
 #
-#   nsc-build-remote.sh DIR UNIT EXPIRY [feature and dependency-resolution flags...]
-#   nsc-build-remote.sh --status DIR UNIT OFFSET
-#   nsc-build-remote.sh --cancel DIR UNIT
-#   nsc-build-remote.sh --run DIR UNIT EXPIRY [flags...]
+#   screen-build-worker.sh DIR UNIT EXPIRY [feature and dependency-resolution flags...]
+#   screen-build-worker.sh --status DIR UNIT OFFSET
+#   screen-build-worker.sh --cancel DIR UNIT
+#   screen-build-worker.sh --run DIR UNIT EXPIRY [flags...]
 #
 # The first form checks the host and starts the build detached, and returns once the build
 # runs in the transient systemd user scope UNIT. The scope can be listed and stopped by name,
 # an out-of-memory kill ends the build alone, and a dropped ssh connection does not end it.
 # EXPIRY is the Unix time by which the scope has stopped, its stop included, read on this
 # host's clock, which must agree with the caller's. The scope has the gate's memory cap, the
-# smaller of 24G and the host's RAM less 2G, with 2G of swap (SPARKLES_NSC_BUILD_MEMORY_MAX
+# smaller of 24G and the host's RAM less 2G, with 2G of swap (SPARKLES_SCREEN_BUILD_MEMORY_MAX
 # overrides it). Inside it the build holds ~/lanes/.heavy.lock, which gates and other heavy work on the
 # host share, and waits for it when another process holds it. CARGO_BUILD_JOBS defaults to
 # the gate's value for the cap. The host's own Boxington cache serves the build, with the
@@ -26,7 +26,7 @@
 # systemd-run fails, records its exit status in DIR/start.exit. The scope's RuntimeMaxSec
 # and TimeoutStopSec of 30 seconds are computed at the launch from EXPIRY, and a start with
 # less than 300 seconds left is refused. The start waits
-# SPARKLES_NSC_BUILD_ACTIVATION_SECONDS (default 30) of elapsed time, with each query
+# SPARKLES_SCREEN_BUILD_ACTIVATION_SECONDS (default 30) of elapsed time, with each query
 # bounded, for the scope to hold the build. When it does not, the start cancels the build
 # itself, stops any scope that appeared meanwhile and is refused with 75. The build checks
 # DIR/cancelled and EXPIRY when its scope begins, so a scope that a delayed launcher
@@ -40,7 +40,7 @@
 # scope is no longer active.
 #
 # --run is the build inside the scope. Holding the heavy lock, it moves DIR/src to the stable
-# path ~/lanes/nsc-build-work/<commit>[-<hash of the flags>]/src, builds there and moves the
+# path ~/lanes/screen-build-work/<commit>[-<hash of the flags>]/src, builds there and moves the
 # tree back when it ends. Every process of the build inherits the lock, so the lock lasts as
 # long as any of them. The binary goes to DIR/out/sparkles with its SHA-256 in
 # DIR/out/sha256. DIR/out/info.txt gets the host's cc, c++ and rustc versions in the form of
@@ -49,13 +49,13 @@
 set -euo pipefail
 
 fail() {
-  echo "nsc-build-remote ($(uname -n)): $*" >&2
+  echo "screen-build-remote ($(uname -n)): $*" >&2
   exit 3
 }
 lock=$HOME/lanes/.heavy.lock
 
 if [ "${1:-}" = --status ]; then
-  [ "$#" = 4 ] || fail 'usage: nsc-build-remote.sh --status DIR UNIT OFFSET'
+  [ "$#" = 4 ] || fail 'usage: screen-build-worker.sh --status DIR UNIT OFFSET'
   dir=$2 unit=$3 offset=$4
   case $offset in '' | *[!0-9]*) fail "bad log offset $offset" ;; esac
   # A start in progress holds the lock, so its state is read once it has finished.
@@ -80,7 +80,7 @@ if [ "${1:-}" = --status ]; then
 fi
 
 if [ "${1:-}" = --cancel ]; then
-  [ "$#" = 3 ] || fail 'usage: nsc-build-remote.sh --cancel DIR UNIT'
+  [ "$#" = 3 ] || fail 'usage: screen-build-worker.sh --cancel DIR UNIT'
   dir=$2 unit=$3
   exec 8>> "$dir/launch.lock"
   flock -w 60 8 || fail "the start in $dir holds its lock"
@@ -120,7 +120,7 @@ if [ "${1:-}" = --run ]; then
   key=${dir##*/}
   key=${key%.*}
   [ "$#" = 0 ] || key=$key-$(printf '%s\n' "$@" | sha256sum | cut -c1-16)
-  work=$HOME/lanes/nsc-build-work/$key
+  work=$HOME/lanes/screen-build-work/$key
   # shellcheck disable=SC2329 # the EXIT trap calls it
   finish() {
     local code=$?
@@ -144,7 +144,7 @@ if [ "${1:-}" = --run ]; then
   mv -T "$dir/src" "$work/src"
   echo "building in $work/src"
   cd "$work/src"
-  bash "$dir/bin/nsc-build.sh" "$dir/out/sparkles" "$@"
+  bash "$dir/bin/screen-build.sh" "$dir/out/sparkles" "$@"
   {
     echo "cc: $(cc --version 2> /dev/null | head -1)"
     echo "c++: $(c++ --version 2> /dev/null | head -1)"
@@ -161,7 +161,7 @@ if [ "${1:-}" = --run ]; then
 fi
 
 if [ "$#" -lt 3 ]; then
-  echo 'usage: nsc-build-remote.sh DIR UNIT EXPIRY [cargo flags...]' >&2
+  echo 'usage: screen-build-worker.sh DIR UNIT EXPIRY [cargo flags...]' >&2
   exit 2
 fi
 dir=$1
@@ -184,20 +184,20 @@ trap refused EXIT
 [ ! -e "$dir/cancelled" ] || fail "the build in $dir was cancelled"
 [ -d "$dir/src" ] || fail "$dir has no src directory"
 case $expiry in '' | *[!0-9]*) fail "bad expiry $expiry" ;; esac
-activation=${SPARKLES_NSC_BUILD_ACTIVATION_SECONDS:-30}
-case $activation in '' | *[!0-9]* | 0) fail "bad SPARKLES_NSC_BUILD_ACTIVATION_SECONDS $activation" ;; esac
+activation=${SPARKLES_SCREEN_BUILD_ACTIVATION_SECONDS:-30}
+case $activation in '' | *[!0-9]* | 0) fail "bad SPARKLES_SCREEN_BUILD_ACTIVATION_SECONDS $activation" ;; esac
 cd "$dir/src"
-# The copied scripts come first, so the build uses the caller's nsc-build.sh and finds the
+# The copied scripts come first, so the build uses the caller's screen-build.sh and finds the
 # cargo subcommand behind `mbx sparkles-task`.
 export PATH="$dir/bin:$PATH"
 for t in mbx rustc cargo flock systemd-run systemctl setsid nohup sha256sum zstd; do command -v "$t" > /dev/null || fail "$t is not on PATH"; done
 have=$(mbx --version | awk '{print $2}')
 systemd-run --user --scope -q --collect true 2> /dev/null || fail "systemd-run --user --scope does not work"
 
-if [ -n "${SPARKLES_NSC_BUILD_MEMORY_MAX:-}" ]; then
-  mem=$SPARKLES_NSC_BUILD_MEMORY_MAX
+if [ -n "${SPARKLES_SCREEN_BUILD_MEMORY_MAX:-}" ]; then
+  mem=$SPARKLES_SCREEN_BUILD_MEMORY_MAX
   mem_g=${mem%G}
-  case $mem_g in '' | *[!0-9]*) fail "SPARKLES_NSC_BUILD_MEMORY_MAX is $mem, not a whole number of G" ;; esac
+  case $mem_g in '' | *[!0-9]*) fail "SPARKLES_SCREEN_BUILD_MEMORY_MAX is $mem, not a whole number of G" ;; esac
 else
   mem_g=$(awk '$1 == "MemTotal:" { m = int($2 / 1048576) - 2; if (m > 24) m = 24; print m }' /proc/meminfo)
   mem=${mem_g}G
@@ -216,7 +216,7 @@ echo "building in scope $unit on $(uname -n): MemoryMax=$mem, CARGO_BUILD_JOBS=$
 # setsid runs in place, so its PID becomes the build's process inside the scope.
 setsid nohup systemd-run --user --scope -q --collect --unit "$unit" \
   -p MemoryMax="$mem" -p MemorySwapMax=2G -p OOMPolicy=continue -p RuntimeMaxSec="$runtime" -p TimeoutStopSec=30 -- \
-  env CARGO_BUILD_JOBS="$jobs" bash "$dir/bin/nsc-build-remote.sh" --run "$dir" "$unit" "$expiry" "$@" \
+  env CARGO_BUILD_JOBS="$jobs" bash "$dir/bin/screen-build-worker.sh" --run "$dir" "$unit" "$expiry" "$@" \
   > "$dir/build.log" 2>&1 < /dev/null 8>&- &
 launcher=$!
 # Return once the scope holds the build, so that the end of this connection's session can

@@ -62,7 +62,7 @@ class Clean(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / 'home'
         for d in ['gate/repo.git', 'gate/wt-06ca04ef/src', 'gate/wt-ci-1234abcd/src', 'gate/wt-live/src', 'gate/out/06ca04ef',
-                  'lanes/nsc-build-work/aaaa/src', '.local/share/mbx-cache/objects']:
+                  'lanes/screen-build-work/aaaa/src', '.local/share/mbx-cache/objects']:
             (self.home / d).mkdir(parents=True)
         (self.home / '.local/share/mbx-cache/objects/x').write_text('store entry')
         self.outside = Path(self.tmp.name) / 'outside'; (self.outside / 'keep').mkdir(parents=True)
@@ -89,7 +89,7 @@ class Clean(unittest.TestCase):
         self.assertEqual(removed, {('gate-worktree', 'wt-06ca04ef'), ('gate-worktree', 'wt-ci-1234abcd')})
         # A build moves its sources into its checkout before its scope is listed, so build
         # checkouts always stay.
-        self.assertTrue(self.exists('lanes/nsc-build-work/aaaa/src'))
+        self.assertTrue(self.exists('lanes/screen-build-work/aaaa/src'))
         self.assertFalse(self.exists('gate/wt-06ca04ef')); self.assertTrue(self.exists('gate/wt-live/src'))
         # Results, the bare repository, the store and anything behind a link stay.
         self.assertTrue(self.exists('gate/out/06ca04ef')); self.assertTrue(self.exists('gate/repo.git'))

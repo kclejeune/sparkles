@@ -1,4 +1,4 @@
-# Unpublished GNU x86_64 candidates. No registry/release/tag operations.
+# Unpublished Linux candidates. No registry/release/tag operations.
 #
 # mbx builds in local mode with no remote cache and no saved store. A saved store took
 # about 3.4 GB of GitHub's 10 GB repository cache, which pushed the CI test build's caches
@@ -11,6 +11,8 @@ on:
     paths: &paths
       - '.github/workflows/server-artifacts.yml'
       - 'scripts/server-artifact*'
+      - 'scripts/ci-linux-artifact.sh'
+      - 'scripts/install-mbx-container.sh'
       - 'scripts/server-installed-smoke.py'
       - 'scripts/cargo-sparkles-task'
       - 'scripts/build-fmt-wasm.sh'
@@ -149,6 +151,36 @@ jobs:
         with:
           name: server-candidate-x86_64-unknown-linux-gnu
           path: .artifacts/server-candidate/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-ui
+          path: ui/build/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  linux:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: aarch64, runner: ubuntu-24.04-arm, abi: gnu}
+          - {arch: aarch64, runner: ubuntu-24.04-arm, abi: musl}
+          - {arch: x86_64, runner: ubuntu-24.04, abi: musl}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {name: server-ui, path: ui/build}
+      - run: scripts/ci-linux-artifact.sh server ${{ matrix.abi }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-candidate-${{ matrix.arch }}-unknown-linux-${{ matrix.abi }}
+          path: .artifacts/server-*/sparkles-*.tar.gz
           if-no-files-found: error
 
   installed:

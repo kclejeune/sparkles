@@ -246,7 +246,12 @@
                 # the JVM bindings (`mise run jvm:test`): a Java 17 toolchain and Gradle 9
                 pkgs.jdk17
                 pkgs.gradle_9
-                pkgs.mise
+                # Keep the Playwright revision on the workspace pin. Only mise
+                # needs newer nixpkgs for the minimum version in mise.toml.
+                (import (builtins.fetchTarball {
+                  url = "https://github.com/NixOS/nixpkgs/archive/f13cc2263db2091fb4650f8029eb334455cbde33.tar.gz";
+                  sha256 = "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA=";
+                }) { inherit system; }).mise
               ];
             };
 
