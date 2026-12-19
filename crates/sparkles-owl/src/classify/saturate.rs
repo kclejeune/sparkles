@@ -1958,6 +1958,73 @@ impl SuccessorProofs {
     }
 }
 
+/// Frozen proof rows and R3 filler lists mostly contain distinct ids.
+/// Partition by swapping each id with the first one at or above the
+/// pivot, even on a miss. Two such ids can trade places freely. This
+/// avoids a branch on every comparison. Recurse on the shorter half
+/// and fall back to the three-way sort for duplicates or deep partitions.
+pub(super) fn sort_expression_ids(
+    row: &mut [Ex],
+    tick: &mut impl FnMut(usize) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let depth = 2 * (usize::BITS - row.len().leading_zeros());
+    partition_ids(row, depth, tick)
+}
+
+fn partition_ids(
+    mut row: &mut [Ex],
+    mut depth: u32,
+    tick: &mut impl FnMut(usize) -> Result<(), ()>,
+) -> Result<(), ()> {
+    while row.len() > 12 {
+        let last = row.len() - 1;
+        let mid = row.len() / 2;
+        let (a, b, c) = (row[0], row[mid], row[last]);
+        if depth == 0 || a == b || b == c || a == c {
+            return super::dl_rules::sort_polled_keys(row, tick);
+        }
+        depth -= 1;
+        let pivot = a.max(b).min(a.min(b).max(c));
+        row.swap(
+            if pivot == b {
+                mid
+            } else if pivot == a {
+                0
+            } else {
+                last
+            },
+            last,
+        );
+        let mut boundary = 0;
+        for i in 0..last {
+            tick(1)?;
+            let small = row[i] < pivot;
+            row.swap(boundary, i);
+            boundary += usize::from(small);
+        }
+        row.swap(boundary, last);
+        let (left, right) = row.split_at_mut(boundary);
+        let right = &mut right[1..];
+        let (small, large) = if left.len() < right.len() {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        partition_ids(small, depth, tick)?;
+        row = large;
+    }
+    for i in 1..row.len() {
+        tick(1)?;
+        let mut j = i;
+        while j > 0 && row[j - 1] > row[j] {
+            tick(1)?;
+            row.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    Ok(())
+}
+
 impl Run<'_> {
     fn proof_poll(&self) -> bool {
         if self.stopped() {
@@ -2148,7 +2215,7 @@ impl Run<'_> {
             } else if expand && matches!(self.ix.head(i as Ex).node, Node::Fresh(_)) {
                 visit(i as Ex, &mut tick, &mut |e| proofs.labels.push(e)).ok()?;
             }
-            dl_rules::sort_polled_keys(&mut proofs.labels[start..], &mut tick).ok()?;
+            sort_expression_ids(&mut proofs.labels[start..], &mut tick).ok()?;
         }
         proofs.at.push(proofs.labels.len());
         held.bytes = 0;
@@ -2461,6 +2528,10 @@ impl Drop for OutboxRetirement<'_, '_> {
         let credit = std::mem::take(&mut self.outbox.local_credit);
         if credit > 0 {
             self.run.credit(credit);
+        }
+        if !self.outbox.fillers.is_empty() {
+            drop(std::mem::take(&mut self.outbox.fillers));
+            self.run.credit(super::horn_rules::FILLER_BYTES);
         }
         let comp = std::mem::take(&mut self.marks.comp_charged);
         if comp > 0 {
@@ -4019,6 +4090,9 @@ struct Outbox {
     local_credit: usize,
     /// whether this outbox is owned by `worker_body` under `OutboxRetirement` and may cache slabs
     use_credit_slab: bool,
+    /// Only worker outboxes have a retirement guard to return this reservation.
+    cache_fillers: bool,
+    fillers: Vec<super::horn_rules::FillerEntry>,
 }
 
 /// The bits of a destination that one pass of the outbox's radix sort reads.
@@ -4213,6 +4287,9 @@ pub trait Sink {
     /// over an index with the Horn normalization and the tests send as before.
     fn real_from_start(&self, _ix: &Index, _n: Ex) -> bool {
         false
+    }
+    fn filler_entry(&mut self, _slot: usize) -> Option<&mut super::horn_rules::FillerEntry> {
+        None
     }
     /// Positive proofs from the first settled stratum, if this run froze one.
     fn proven(&self, _e: Ex) -> Option<&[Ex]> {
@@ -4461,13 +4538,28 @@ impl<'r, 'a> Out<'r, 'a> {
 
     #[inline]
     fn reserve(&mut self, bytes: usize, memory_only: bool) -> bool {
+        self.reserve_inner::<false>(bytes, memory_only)
+    }
+
+    /// Optional worker storage competes with queued messages and dynamic
+    /// contexts. Decide and debit under the same lock as a slab refill.
+    #[inline]
+    fn reserve_inner<const OPTIONAL: bool>(&mut self, bytes: usize, memory_only: bool) -> bool {
+        if OPTIONAL {
+            debug_assert!(memory_only && self.run.bounds.charge.is_none());
+        }
         if bytes > isize::MAX as usize {
             self.speculative_overflow();
             return false;
         }
         if !self.run.serialized_admission {
             let waiting = (!memory_only).then(|| self.run.queued.load(Ordering::Relaxed));
-            let Some(held) = self.run.debit_or_stop(bytes) else {
+            let debit = if OPTIONAL {
+                self.run.try_debit(bytes)
+            } else {
+                self.run.debit_or_stop(bytes)
+            };
+            let Some(held) = debit else {
                 return false;
             };
             let mut debit = ReservationDebit {
@@ -4486,7 +4578,7 @@ impl<'r, 'a> Out<'r, 'a> {
             debit.bytes = 0;
             return true;
         }
-        if self.outbox.use_credit_slab && bytes <= self.outbox.local_credit {
+        if !OPTIONAL && self.outbox.use_credit_slab && bytes <= self.outbox.local_credit {
             if memory_only {
                 if self.run.stopped() {
                     return false;
@@ -4541,6 +4633,9 @@ impl<'r, 'a> Out<'r, 'a> {
                     need
                 };
                 let Some(next_committed) = ledger.committed.checked_add(want) else {
+                    if OPTIONAL {
+                        return false;
+                    }
                     let won = self.run.publish_stop_if_running(STOP_MEMORY);
                     if won {
                         self.run.peak.fetch_max(usize::MAX, Ordering::Relaxed);
@@ -4552,6 +4647,9 @@ impl<'r, 'a> Out<'r, 'a> {
                     return false;
                 };
                 let Some(used) = self.run.estimate_memory(next_committed, ledger.queued) else {
+                    if OPTIONAL {
+                        return false;
+                    }
                     let won = self.run.publish_stop_if_running(STOP_MEMORY);
                     if won {
                         self.run.peak.fetch_max(usize::MAX, Ordering::Relaxed);
@@ -4564,6 +4662,14 @@ impl<'r, 'a> Out<'r, 'a> {
                 };
                 #[cfg(test)]
                 super::admission_test::hit(super::admission_test::Point::Observed);
+                if OPTIONAL
+                    && self.run.bounds.max_memory.is_some_and(|m| {
+                        used.checked_add(WORKER_CREDIT_HEADROOM)
+                            .is_none_or(|u| u > m)
+                    })
+                {
+                    return false;
+                }
                 if self.run.bounds.max_memory.is_some_and(|m| used > m) {
                     let won = self.run.publish_stop_if_running(STOP_MEMORY);
                     if won {
@@ -4832,6 +4938,20 @@ impl Sink for Out<'_, '_> {
         }
     }
 
+    fn filler_entry(&mut self, slot: usize) -> Option<&mut super::horn_rules::FillerEntry> {
+        use super::horn_rules::{FILLER_BYTES, FILLER_SLOTS, FillerEntry};
+        if !self.outbox.cache_fillers {
+            return None;
+        }
+        if self.outbox.fillers.is_empty() {
+            if !self.reserve_inner::<true>(FILLER_BYTES, true) {
+                self.outbox.cache_fillers = false;
+                return None;
+            }
+            self.outbox.fillers = vec![FillerEntry::default(); FILLER_SLOTS];
+        }
+        self.outbox.fillers.get_mut(slot)
+    }
     fn proven(&self, e: Ex) -> Option<&[Ex]> {
         self.run.proofs.get().map(|p| p.row(e))
     }
@@ -6821,6 +6941,12 @@ impl<'a> Run<'a> {
         let mut local: Vec<Concl> = Vec::new();
         let mut outbox = Outbox {
             use_credit_slab: self.credit_slab > 0,
+            cache_fillers: self.horn
+                && self.ctx.len() >= 10_000
+                && self.bounds.charge.is_none()
+                && self.bounds.dl.is_none()
+                && self.bounds.cancelled.is_none()
+                && self.bounds.deadline.is_none(),
             ..Outbox::default()
         };
         let mut marks = Marks::default();
@@ -11999,6 +12125,64 @@ mod horn_accounting_tests {
     }
 
     #[test]
+    fn worker_filler_table_respects_headroom_and_releases_its_grant() {
+        let f = fixture();
+        let ctx = Contexts::new();
+        let minimum = super::super::horn_rules::FILLER_BYTES + WORKER_CREDIT_HEADROOM;
+        let queued = (64 << 20) / size_of::<Concl>() + 1;
+        for (headroom, waiting, admitted) in [
+            (minimum, 1, false),
+            (minimum + size_of::<Concl>(), 1, true),
+            (64 << 20, queued, false),
+            (minimum + queued * size_of::<Concl>(), queued, true),
+        ] {
+            let b = Bounds {
+                base_memory: 1024,
+                max_memory: Some(1024 + headroom),
+                ..bounds(false)
+            };
+            let run = &run(&f.ix, &ctx, &b);
+            run.admission.lock().queued = waiting as isize;
+            run.queued.store(waiting as isize, Ordering::Relaxed);
+            let root = f.root;
+            let mut outbox = Outbox {
+                cache_fillers: true,
+                ..Outbox::default()
+            };
+            let retirement = OutboxRetirement {
+                run,
+                outbox: &mut outbox,
+                tally: &mut Tally::default(),
+                marks: &mut Marks::default(),
+            };
+            let mut out = Out {
+                run,
+                me: root,
+                local: &mut Vec::new(),
+                woke: &mut VecDeque::new(),
+                outbox: &mut *retirement.outbox,
+                marks: &mut Marks::default(),
+                pending: false,
+                sent: 0,
+                work: 0,
+                kept: 0,
+                wake_split: false,
+                already_panicking: std::thread::panicking(),
+                meter: Default::default(),
+            };
+            for slot in [0, 1] {
+                assert_eq!(out.filler_entry(slot).is_some(), admitted);
+                let bytes = usize::from(admitted) * super::super::horn_rules::FILLER_BYTES;
+                assert_eq!(run.memory.load(Ordering::Relaxed), 1024 + bytes);
+            }
+            drop(out);
+            drop(retirement);
+            assert_eq!(run.memory.load(Ordering::Relaxed), 1024);
+            assert!(!run.stopped());
+        }
+    }
+
+    #[test]
     fn local_refunds_respect_the_slab_headroom_boundary() {
         let f = fixture();
         let ctx = Contexts::new();
@@ -15187,8 +15371,8 @@ mod hot_loop_opt_tests {
             let mut row: Vec<Ex> = (0..n).map(|x: Ex| x.wrapping_mul(0x9e37_79b9)).collect();
             let mut expected = row.clone();
             expected.sort_unstable();
-            for _ in 0..2 {
-                dl_rules::sort_polled_keys(&mut row, &mut |_| Ok::<_, ()>(())).unwrap();
+            for depth in [32, 1] {
+                partition_ids(&mut row, depth, &mut |_| Ok(())).unwrap();
                 assert_eq!(row, expected);
                 row.reverse();
             }
@@ -15196,12 +15380,12 @@ mod hot_loop_opt_tests {
         let mut repeats: Vec<Ex> = (0..256).map(|i| (i * 7) % 17).collect();
         let mut reference = repeats.clone();
         reference.sort_unstable();
-        dl_rules::sort_polled_keys(&mut repeats, &mut |_| Ok::<_, ()>(())).unwrap();
+        sort_expression_ids(&mut repeats, &mut |_| Ok(())).unwrap();
         assert_eq!(repeats, reference);
         let mut row: Vec<Ex> = (0..256).rev().collect();
         let mut visits = 0;
         assert!(
-            dl_rules::sort_polled_keys(&mut row, &mut |_| {
+            partition_ids(&mut row, 16, &mut |_| {
                 visits += 1;
                 if visits == 32 { Err(()) } else { Ok(()) }
             })

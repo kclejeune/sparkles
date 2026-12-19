@@ -245,3 +245,24 @@ fn c29_render_formats_once_and_transfers_live_capacity() {
     drop(held);
     assert_eq!(limits.read.used(), before);
 }
+
+#[test]
+fn c29_render_fits_a_large_literal_in_tight_headroom() {
+    let limits = Limits::of(&QueryOptions {
+        max_memory_bytes: Some(4 << 20),
+        ..Default::default()
+    })
+    .unwrap();
+    let read = &limits.read;
+    let _other = read.reserve(read.available_bytes() - (768 << 10)).unwrap();
+    let before = read.used();
+    let mut held = read.reserve(0).unwrap();
+    let term = Term::Literal(oxrdf::Literal::new_simple_literal("x".repeat(512 << 10)));
+    let text = render(&term, read, &mut held).unwrap();
+    assert_eq!(text, term.to_string());
+    assert_eq!(held.bytes(), (512 << 10) + 2);
+    assert_eq!(read.used(), before + text.capacity() as u64);
+    drop(text);
+    drop(held);
+    assert_eq!(read.used(), before);
+}

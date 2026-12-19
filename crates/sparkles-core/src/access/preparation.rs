@@ -2168,11 +2168,82 @@ pub struct Text {
 
 impl Text {
     pub fn new(preparation: &Preparation) -> Result<Self> {
+        Self::with_capacity(preparation, 0)
+    }
+
+    fn with_capacity(preparation: &Preparation, capacity: usize) -> Result<Self> {
+        let held = preparation.reserve(capacity as u64)?;
+        let mut value = String::new();
+        value
+            .try_reserve_exact(capacity)
+            .map_err(|_| preparation.exhausted())?;
+        if value.capacity() != capacity {
+            return Err(preparation.exhausted());
+        }
         Ok(Self {
-            value: String::new(),
-            held: preparation.reserve(0)?,
+            value,
+            held,
             failure: None,
         })
+    }
+
+    /// Format once when growth fits. If relocation would exceed the allowance,
+    /// finish counting the output, release the partial allocation, and replay
+    /// the display into one exactly sized, admitted buffer.
+    pub fn render(
+        preparation: &Preparation,
+        value: &impl std::fmt::Display,
+    ) -> Result<(String, Reservation)> {
+        use std::fmt::{self, Write};
+
+        struct Key {
+            text: Text,
+            exact: Option<usize>,
+        }
+        impl Write for Key {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                if self.text.failure.is_some() {
+                    return Err(fmt::Error);
+                }
+                let len = match self.exact {
+                    Some(len) => len,
+                    None => match self.text.push_str(s) {
+                        Ok(()) => return Ok(()),
+                        Err(Error::BudgetExceeded(Budget {
+                            kind: BudgetKind::Memory | BudgetKind::ServerMemory,
+                            ..
+                        })) => self.text.value.len(),
+                        Err(error) => {
+                            self.text.failure = Some(error);
+                            return Err(fmt::Error);
+                        }
+                    },
+                };
+                let read = &self.text.held.preparation;
+                if let Err(error) = read.check() {
+                    self.text.failure = Some(error);
+                    return Err(fmt::Error);
+                }
+                self.exact = Some(len.checked_add(s.len()).ok_or(fmt::Error)?);
+                Ok(())
+            }
+        }
+
+        let mut key = Key {
+            text: Self::new(preparation)?,
+            exact: None,
+        };
+        let mut result = write!(&mut key, "{value}");
+        if result.is_ok()
+            && let Some(bytes) = key.exact
+        {
+            drop(key.text);
+            key.text = Self::with_capacity(preparation, bytes)?;
+            result = write!(&mut key.text, "{value}");
+        }
+        let output = key.text.finish()?;
+        result.map_err(|_| preparation.exhausted())?;
+        Ok(output)
     }
 
     pub(crate) fn push_str(&mut self, text: &str) -> Result<()> {
@@ -2190,18 +2261,9 @@ impl Text {
                 .checked_mul(2)
                 .map(|n| n.max(needed).max(32))
                 .ok_or_else(|| preparation.exhausted())?;
-            let held = preparation.reserve(capacity as u64)?;
-            let mut value = String::new();
-            value
-                .try_reserve_exact(capacity)
-                .map_err(|_| preparation.exhausted())?;
-            if value.capacity() != capacity {
-                return Err(preparation.exhausted());
-            }
-            copy_str(&mut value, &self.value, preparation)?;
-            let old = std::mem::replace(&mut self.value, value);
-            drop(old);
-            self.held = held;
+            let mut next = Self::with_capacity(preparation, capacity)?;
+            copy_str(&mut next.value, &self.value, preparation)?;
+            *self = next;
         }
         copy_str(&mut self.value, text, &self.held.preparation)
     }
@@ -2313,7 +2375,8 @@ pub(crate) fn sort_by<T>(
     preparation: &Preparation,
     compare: impl FnMut(&T, &T) -> Result<std::cmp::Ordering>,
 ) -> Result<()> {
-    sparkles_budget::sort_checked_by(values, || preparation.check(), compare)
+    sparkles_budget::sort_checked_by(values, || preparation.check(), compare)?;
+    preparation.check()
 }
 
 pub(crate) fn compare_text(

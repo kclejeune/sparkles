@@ -1706,12 +1706,7 @@ fn render(
     read: &Preparation,
     held: &mut Reservation,
 ) -> Result<String> {
-    use std::fmt::Write;
-    let mut text = Text::new(read)?;
-    let result = write!(&mut text, "{value}");
-    // Recover the original refusal before handling a formatter's own error.
-    let (key, charge) = text.finish()?;
-    result.map_err(|_| read.exhausted())?;
+    let (key, charge) = Text::render(read, value)?;
     held.merge(charge);
     Ok(key)
 }

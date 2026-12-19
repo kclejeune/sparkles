@@ -564,3 +564,14 @@ fn child_with_control_enforces_parent_limit_after_expiry_and_bounds_concurrent_c
     drop(grant);
     assert_eq!(pool.granted(), 0);
 }
+
+#[test]
+fn c29_sorted_final_comparison_observes_cancellation() {
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let preparation = Preparation::new(Control::with_cancel(flag.clone()), 4096).unwrap();
+    let result = sort_by(&mut [1, 2], &preparation, |a, b| {
+        flag.store(true, Ordering::Relaxed);
+        Ok(a.cmp(b))
+    });
+    assert!(matches!(result, Err(Error::Cancelled)));
+}

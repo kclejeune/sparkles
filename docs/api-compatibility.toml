@@ -16,6 +16,11 @@ schema_version = 1
 #   and retire are new, and svccache exports CACHE_LS, CACHE_RM and UNLISTED_ENDPOINT.
 # - Item 1430 removed the unpublished classifier mode fields in
 #   sparkles_owl::classify::Limits, including the hidden tierd_data field from item 768.
+# - sparkles::store::StoreOptions::replay_progress is a new public field. Callers
+#   using struct literals can set it to None or use ..Default::default().
+#   DegradedIndex::index and the index argument of Snapshot::check_index_config
+#   now use sparkles::store::AuxiliaryIndex. Its as_str method preserves the
+#   existing lower-case names (CHANGELOG).
 enforced = ["http", "cli"]
 pending = ["rust", "bindings", "mcp", "metrics", "cli-json-exit", "deprecation", "release-install"]
 
