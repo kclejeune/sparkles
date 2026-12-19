@@ -9,7 +9,7 @@
 //! member the model leaves out. Lengths are enforced after the answer is validated,
 //! because constrained decoders differ in which length keywords they honour.
 
-use crate::models::{OutputSchema, Part, fenced};
+use crate::models::{OutputSchema, Part, Prompt, fenced};
 use serde_json::{Value, json};
 
 pub const SYSTEM: &str = "You translate a person's question about one RDF dataset into one SPARQL 1.1 query. You have no tools. Answer with one JSON object in the required format and nothing else.
@@ -345,14 +345,54 @@ fn escape_data(body: &str) -> String {
     body.replace("</data>", "<\\/data>")
 }
 
-/// Only the first part of `draft_user` is shared across questions. The next
-/// cache breakpoint includes question text and is specific to one repair chain.
-pub(super) fn draft_cache_key(dataset: &str, prompt: &crate::models::Prompt) -> String {
+/// OpenAI caches the complete system message. Only the common dataset text
+/// belongs there, inside its own escaped data block. The ordinary user layout
+/// retains the original Anthropic breakpoints and Gemini fallback text.
+pub(super) fn draft_prompt(
+    question: &str,
+    ground: &super::Ground,
+    notes: &[String],
+    repair: Option<&str>,
+    scoped: bool,
+    keyed: bool,
+) -> Prompt {
+    let mut system = SYSTEM.to_owned();
+    if ground.scope.named {
+        system.push('\n');
+        system.push_str(NAMED_GRAPHS);
+    }
+    let stable = if keyed {
+        system.push_str("\n\nCommon dataset context:\n");
+        system.push_str(&data_block(&ground.stable));
+        ""
+    } else {
+        &ground.stable
+    };
+    let context = &ground.context.ordinary;
+    let mut user = draft_user(question, stable, context, notes, repair);
+    if scoped {
+        // A repair uses a different schema and cannot reuse the question.
+        user[1].cache = false;
+        user[2].text.push_str(SCOPE_FORMAT);
+    }
+    let follow = repair
+        .filter(|_| !scoped)
+        .map(|r| draft_follow(question, stable, context, notes, r));
+    Prompt {
+        system: vec![Part::cached(system)],
+        user,
+        follow,
+    }
+}
+
+/// Route by dataset and the exact system text that OpenAI receives. No part
+/// of a user message, including the question or repair, contributes to the key.
+pub(super) fn draft_cache_key(dataset: &str, prompt: &Prompt) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
 
     let mut digest = Sha256::new();
-    for part in [dataset, &prompt.system[0].text, &prompt.user[0].text] {
+    for part in [dataset, &prompt.system.first()?.text] {
         digest.update((part.len() as u64).to_be_bytes());
         digest.update(part.as_bytes());
     }
@@ -360,7 +400,7 @@ pub(super) fn draft_cache_key(dataset: &str, prompt: &crate::models::Prompt) -> 
     for byte in &digest.finalize()[..12] {
         write!(key, "{byte:02x}").unwrap();
     }
-    key
+    Some(key)
 }
 
 /// The user message of a draft or a repair, in three parts (C18 §3.6). The first holds
@@ -668,13 +708,22 @@ SELECT * WHERE {
     }
 
     #[test]
-    fn cache_keys_distinguish_datasets_with_identical_vocabulary() {
-        let prompt = crate::models::Prompt {
-            system: vec![Part::cached(SYSTEM)],
-            user: draft_user("Who?", "stable\n", "ctx", &[], None),
-            follow: None,
-        };
-        assert_ne!(draft_cache_key("a", &prompt), draft_cache_key("b", &prompt));
+    fn cache_key_hashes_the_dataset_and_system_message_only() {
+        let mut prompt = Prompt::plain(
+            "instructions\n\nCommon dataset context:\n<data>\nstable\n</data>",
+            "Who?",
+        );
+        let key = draft_cache_key("a", &prompt);
+        // SHA-256 of the two length-prefixed fields, truncated to 96 bits.
+        assert_eq!(
+            key.as_deref(),
+            Some("sparkles-ask-0f091e294c9a1105ab6da13d")
+        );
+        assert_ne!(key, draft_cache_key("b", &prompt));
+        prompt.user.clear();
+        assert_eq!(key, draft_cache_key("a", &prompt));
+        prompt.system.clear();
+        assert_eq!(draft_cache_key("a", &prompt), None);
     }
 
     #[test]
