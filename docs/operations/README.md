@@ -40,6 +40,12 @@ curl -sS -i 'http://127.0.0.1:3030/$/ready/books'
 3. `/$/ready` checks all datasets; failed datasets mark unready unless `--ready-ignore-failed` is set (`--require-all-datasets` aborts startup).
 4. Drain traffic, send SIGTERM/SIGINT, and wait for exit. Readiness returns `503` during shutdown; after `--shutdown-grace`, in-flight requests cancel while committing writes may finish (check history before retrying; [startup](../API.md#startup), [shutdown](../API.md#shutdown)).
 
+During startup, [readiness](../API.md#startup) reports how many bytes of the
+write-ahead log each dataset has scanned. A dataset with an unavailable full-text,
+vector or spatial index reports `degraded` and continues serving RDF. Check
+`degradedIndexes` with server administrator access for the reason before routing
+requests that depend on those indexes.
+
 ### Settings and notifications
 
 Set defaults and locks via `serve --settings FILE` (locked values override dataset edits). Read [settings](../API.md#settings) at `/$/settings/{ds}/{kind}` and update with `If-Match`; loads cannot overwrite [declared prefixes](../USAGE.md#declared-prefixes).

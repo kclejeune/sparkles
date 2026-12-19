@@ -180,6 +180,21 @@ pub fn call(iri: &str, args: &[Expr], row: &Row<'_>, ctx: &Ctx) -> Option<EvalRe
     })
 }
 
+/// Shared by GeoSPARQL and Jena expressions. A failed configuration read
+/// must abort the query even where SPARQL would turn a type error into an
+/// unbound result or discard the row.
+pub(super) fn distance_model(ctx: &Ctx) -> EvalResult<DistanceModel> {
+    ctx.snap.check_index_config("geo").map_err(|error| {
+        ctx.fail_memory(&error);
+        TypeError
+    })?;
+    Ok(ctx
+        .snap
+        .geo
+        .as_ref()
+        .map_or_else(DistanceModel::default, |v| v.config.distance))
+}
+
 /// The arguments of one call.
 struct Call<'a, 'r> {
     args: &'a [Expr],
@@ -261,15 +276,6 @@ impl Call<'_, '_> {
         }
     }
 
-    /// The distance model of the dataset's geo configuration (geodesic by default).
-    fn model(&self) -> DistanceModel {
-        self.ctx
-            .snap
-            .geo
-            .as_ref()
-            .map_or_else(DistanceModel::default, |v| v.config.distance)
-    }
-
     /// Refuse inputs larger than one operation may take.
     fn sized(&self, gs: &[&GeomRef]) -> EvalResult<()> {
         let gs: Vec<&Geom> = gs.iter().map(|g| &***g).collect();
@@ -321,7 +327,7 @@ impl Call<'_, '_> {
             Some(i) => self.unit(i)?,
             None => METRE,
         };
-        double(distance::distance(&a, &b, &u, self.model()).map_err(op)?)
+        double(distance::distance(&a, &b, &u, distance_model(self.ctx)?).map_err(op)?)
     }
 
     /// `buffer(g, radius, unit)` or `metricBuffer(g, radius)`.
@@ -425,7 +431,7 @@ impl Call<'_, '_> {
         self.arity(unit_arg.map_or(1, |i| i + 1))?;
         if let Some(entry) = self.column_entry(0)?
             && let Some(meta) = entry.meta()
-            && let Some(si_val) = from_meta(&meta, self.model())
+            && let Some(si_val) = from_meta(&meta, distance_model(self.ctx)?)
         {
             memo::note_entry_crs(self.ctx, &entry);
             let u = match unit_arg {
@@ -446,7 +452,7 @@ impl Call<'_, '_> {
             None => metric,
         };
         self.sized(&[&g])?;
-        double(f(&g, &u, self.model()).map_err(op)?)
+        double(f(&g, &u, distance_model(self.ctx)?).map_err(op)?)
     }
 
     fn accessor(&self, f: impl FnOnce(&Geom) -> EvalResult<Val>) -> EvalResult<Val> {

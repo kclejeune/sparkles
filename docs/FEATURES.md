@@ -161,6 +161,10 @@ a one-shot input requires explicit staging.
 
 ## Deployment and operations
 
+[Readiness](operations/README.md#startup-and-shutdown) reports log replay progress
+and identifies unavailable full-text, vector and spatial indexes. Affected datasets
+continue serving ordinary RDF reads and writes.
+
 An [asynchronous replica](operations/README.md#replication) follows one
 dataset’s `main` branch and can lag behind the primary. An operator must
 promote the replica during failover. [Incremental backups](operations/README.md#backups)

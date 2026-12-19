@@ -189,6 +189,7 @@ pub(crate) fn spatial_knn_materialized<'ctx>(
     template: &Node,
     vars: &[VarId],
 ) -> Result<(Materialized<'ctx>, Counters, Vec<PlanInfo>)> {
+    ctx.snap.check_index_config("geo")?;
     let shape = ScanShape::of(&spec.scan)
         .ok_or_else(|| Error::invalid("nearest-neighbour search of an unexpected pattern"))?;
     let subj = match shape.subj {
@@ -1309,6 +1310,7 @@ fn consider_row<'ctx>(
 /// The right input is packed once, independently of the number of probe rows.
 /// Only geometries certified in the measurement frame participate in pruning.
 pub(crate) struct KnnBuild {
+    model: DistanceModel,
     placed: Vec<RightItem>,
     exceptional: Vec<RightItem>,
     error_right_rows: Vec<usize>,
@@ -1335,6 +1337,7 @@ impl KnnBuild {
         right: &Table,
         col: usize,
     ) -> Result<Self> {
+        ctx.snap.check_index_config("geo")?;
         let n = right.len();
         let _order = ctx.charge(slots::<(Id, usize)>(n)?)?;
         let mut order = Vec::with_capacity(n);
@@ -1401,6 +1404,7 @@ impl KnnBuild {
             .and_then(|n| n.checked_add(tree.as_ref().map_or(0, PackedTree::bytes)))
             .ok_or_else(|| Error::invalid("nearest-neighbour index size overflow"))?;
         Ok(Self {
+            model: config(ctx).distance,
             placed,
             exceptional,
             error_right_rows,
@@ -1452,7 +1456,7 @@ impl KnnBuild {
             ..
         } = self;
         let max_placed_vertices = *max_placed_vertices;
-        let model = config(ctx).distance;
+        let model = self.model;
         let op_vertices = ctx.geo.op_vertices();
         let need = spec.offset.saturating_add(spec.limit).min(right.len());
         let mut local_cands = 0u64;

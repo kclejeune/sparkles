@@ -141,14 +141,16 @@ The server exposes [health checks and metrics](specs/C01-observability-and-budge
 
 ```ts
 type ReadyInfo = {
-  // starting: datasets are opening; degraded: a dataset failed to open (see Startup);
+  // Degraded covers failed datasets and unavailable auxiliary indexes.
   // draining: shutting down (SIGINT / SIGTERM, see Shutdown)
   status: "starting" | "ready" | "degraded" | "draining";
   ready: boolean;
   uptimeSeconds: number;
   datasets: {
     name: string; type: "persistent" | "mem";
-    state: "open" | "opening" | "failed"; ready: boolean;
+    state: "open" | "opening" | "failed" | "degraded"; ready: boolean;
+    replay?: { bytesScanned: number; totalBytes: number };
+    degradedIndexes?: { index: "text" | "vector" | "geo"; name?: string; reason: string }[];
     generation?: string;   // open persistent datasets: the index generation in use
     walBytes?: number;     // open datasets: size of the write-ahead log (0 for mem)
     deltaQuads?: number;   // open datasets: inserts + deletes not yet compacted
@@ -176,6 +178,33 @@ request reads or writes it before its configuration is installed. Creating, rena
 deleting or restoring a dataset under the name of one that is opening, or of one that
 startup attaches, is refused with `409` or `503`. A request that arrives while a
 dataset is published finds it open or opening, never missing.
+
+During write-ahead log replay, an opening dataset reports `replay.bytesScanned` and
+`replay.totalBytes` on both readiness routes. The total is the physical file length
+when replay begins. The scan can stop early at a preallocated or torn tail. Progress
+updates every 65,536 records and disappears when the dataset opens or fails. Readers
+with access to only some graphs receive no byte counts.
+
+An open dataset reports `state: "degraded"` while an auxiliary index is unavailable.
+Readiness, dataset listings, dataset information and statistics include
+`degradedIndexes`. Each entry identifies full-text search as `text`, vector search as
+`vector` or spatial search as `geo`. Only a server administrator receives the detailed
+reason and the affected vector index name when known. The server reports `degraded`
+but stays ready if the indexes are its only problem. The failed-dataset flags apply
+only to datasets that did not open.
+
+Ordinary reads and writes continue. A request that needs unreadable index settings
+returns `503` with `code: "index-degraded"`, `state: "degraded"` and `index`.
+Full-text searches during background recovery return `503` with `code: "text-unavailable"`.
+Vector searches need readable settings to resolve the predicate's metric, dimension
+and embedding provider. This includes searches with literal vectors or bound text,
+hybrid searches and indexed top-k plans. Spatial property functions, topological
+triples subject to query rewriting and measurements that use the dataset's distance
+model also require readable settings. The same checks apply to retained commits.
+Scalar calculations independent of those settings, such as `spk:dot` and
+`geof:sfEquals`, still work. Automatic rebuilds clear the diagnostic when the index
+becomes available. For unreadable settings, preserve the files, repair the
+configuration and reopen the dataset.
 
 A registered dataset that fails to open stays registered and closed, and startup
 continues with the others. Its state is `failed`, with `error` and `errorKind`, and a
@@ -8546,7 +8575,8 @@ not limited.
   searches with the result. A variable bound to a string works the same way, and so does
   the vector list of `spk:hybridSearch`. The last 4096 inputs and query texts are cached
   per dataset. A predicate without an embedding index, or with `queryText: false`, gives
-  `400`, and a provider failure gives `502`, as a failed SERVICE call does.
+  `400`, and a provider failure gives `502`, as a failed SERVICE call does. Unreadable
+  vector settings give `503` with `index-degraded` for literal and bound text alike.
 * **Memory.** The record takes about 32 bytes per subject and graph, a waiting subject
   about 100 bytes, and the cache up to 4096 vectors (12 MiB at 768 dimensions). This
   memory buys restarts and repeated texts that send nothing to the provider.

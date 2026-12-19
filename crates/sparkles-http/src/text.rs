@@ -3,11 +3,19 @@
 use super::*;
 
 #[cfg(feature = "text")]
-pub(super) async fn text_status(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
+pub(super) async fn text_status(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Json<J>> {
     let ds = dataset(&st, &name)?;
     Ok(Json(match ds.dataset.indexes().text().status() {
         Some(s) => serde_json::to_value(s).unwrap(),
-        None => json!({ "enabled": false }),
+        None => {
+            let mut doc = json!({ "enabled": false });
+            sparkles_runtime::obs::index_health(&mut doc, &ds, &p, Some("text"));
+            doc
+        }
     }))
 }
 
@@ -61,6 +69,7 @@ pub(super) async fn text_rebuild(State(st): St, Path(name): Path<String>) -> Api
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
+    ds.store.snapshot().check_index_config("text")?;
     if !ds.dataset.indexes().text().enabled() {
         return Err(err(
             StatusCode::BAD_REQUEST,

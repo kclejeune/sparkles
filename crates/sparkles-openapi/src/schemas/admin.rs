@@ -6,9 +6,14 @@
 
 use super::*;
 
-/// `{enabled: false}`, the answer when a feature is off.
+/// A disabled index can have diagnostics when its settings failed to load.
+/// Keep these fields on this variant so clients can narrow by `enabled`.
 fn disabled() -> J {
-    obj_schema! { *"enabled": const_val(false) }
+    obj_schema! {
+        *"enabled": const_val(false),
+        "state": string(),
+        "degradedIndexes": sref_array("DegradedIndex"),
+    }
 }
 
 /// `{include?, exclude?}` of the indexes' graph scopes.
@@ -458,6 +463,8 @@ fn indexes(put: &mut dyn FnMut(&str, J)) {
         *"usedBytes": int(),
         *"generation": string(),
         *"indexes": sref_array("VectorIndexStatus"),
+        "state": string(),
+        "degradedIndexes": sref_array("DegradedIndex"),
         *"predicates": array(obj_schema! {
             *"predicate": string(),
             *"bytes": int(),

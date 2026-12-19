@@ -116,14 +116,17 @@ pub fn computed_predicate(iri: &str, rewrite: bool) -> bool {
                 || MetricProperty::from_property(iri).is_some()))
 }
 
-/// Whether the snapshot's dataset rewrites topological properties.
+/// Route potential rewrites through the planner even when the setting is
+/// unreadable. Treating that case as disabled would silently read asserted
+/// triples only, including in shortcuts for EXISTS and lateral joins.
 pub fn rewrite_enabled(ctx: &Ctx) -> bool {
-    cfg!(feature = "geo")
-        && ctx
-            .snap
-            .geo
-            .as_ref()
-            .is_some_and(|v| v.config.query_rewrite)
+    ctx.snap.index_failure("geo").is_some()
+        || (cfg!(feature = "geo")
+            && ctx
+                .snap
+                .geo
+                .as_ref()
+                .is_some_and(|v| v.config.query_rewrite))
 }
 
 /// Take the topological triples (when the dataset rewrites them) and `spatial:equals`

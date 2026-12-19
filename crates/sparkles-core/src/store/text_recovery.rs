@@ -341,6 +341,7 @@ impl Recovery {
                 index.store(Some(Arc::new(ti)));
                 let mut snapshot = (*head).clone();
                 snapshot.text = Some(view);
+                snapshot.clear_index_failure("text");
                 current.store(Arc::new(snapshot));
                 self.ready.store(true, Ordering::Release);
                 *self.journal.lock() = Journal::default();
@@ -1496,8 +1497,25 @@ mod tests {
         let root = dir.path();
         populate(root);
         let pending = root.join("text.pending.json");
-        std::fs::write(&pending, br#"{"format":999}"#).unwrap();
-        assert!(Store::open(root, Default::default()).is_err());
+        let unknown = br#"{"format":999}"#;
+        std::fs::write(&pending, unknown).unwrap();
+        {
+            let store = Store::open(root, Default::default()).unwrap();
+            let snap = store.snapshot();
+            assert_eq!(snap.len(), 1);
+            let failure = snap.index_failure("text").unwrap();
+            assert!(failure.reason.contains("999"), "{}", failure.reason);
+            assert!(matches!(
+                query(snap, QUERY, &Default::default()),
+                Err(e) if e.code() == "index-degraded"
+            ));
+        }
+        assert!(matches!(
+            crate::formats::check_dataset_dir(root),
+            Err(Error::Unsupported(message)) if message.contains("999")
+        ));
+        assert_eq!(std::fs::read(&pending).unwrap(), unknown);
+
         let cfg = TextConfig {
             max_hits: 7,
             ..Default::default()

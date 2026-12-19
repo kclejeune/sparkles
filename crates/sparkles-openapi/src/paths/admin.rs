@@ -84,7 +84,7 @@ pub(super) fn server(p: &mut Paths) {
             .ok("The memory state.", "ServerMemory");
 
         GET "/$/ready" => "ready", "Readiness check"
-            .doc("`200` when the server is ready and `503` otherwise, both with `ReadyInfo`. The server is `starting` while datasets open and `degraded` when one failed to open, which is not ready unless `--ready-ignore-failed` is set. Without `metrics`, only readable datasets are listed.")
+            .doc("`200` when the server is ready and `503` otherwise, both with `ReadyInfo`. The server is `starting` while datasets open. A failed dataset makes the server `degraded` and unready unless `--ready-ignore-failed` is set. An unavailable auxiliary index alone makes it `degraded` and ready. Without `metrics`, only readable datasets are listed.")
             .see("server")
             .ok("Ready.", "ReadyInfo")
             .json("503", "Starting, degraded or draining.", "ReadyInfo");

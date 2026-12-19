@@ -3394,8 +3394,9 @@ struct ExactTest {
 }
 
 impl ExactTest {
-    fn new(ctx: &Ctx, test: &JoinTest) -> Self {
-        Self {
+    fn new(ctx: &Ctx, test: &JoinTest) -> Result<Self> {
+        test.check_config(ctx)?;
+        Ok(Self {
             test: test.clone(),
             transposed: match test {
                 JoinTest::Relate(p) => Some(transpose(p)),
@@ -3403,7 +3404,7 @@ impl ExactTest {
             },
             model: config(ctx).distance,
             op_vertices: ctx.geo.op_vertices(),
-        }
+        })
     }
 
     fn sized(&self, a: &Geom, b: &Geom) -> bool {
@@ -4228,7 +4229,7 @@ impl SpatialJoinEngine {
         spec: &SpatialJoinSpec,
         vars: &[VarId],
     ) -> Result<Self> {
-        let exact = ExactTest::new(ctx, &spec.test);
+        let exact = ExactTest::new(ctx, &spec.test)?;
         let state_name = state(ctx).to_string();
         let l = OwnedIndexSide::of(&spec.left)?;
         let r = OwnedIndexSide::of(&spec.right)?;
@@ -4317,7 +4318,7 @@ impl SpatialJoinEngine {
         vars: &[VarId],
         child_vars: &[VarId],
     ) -> Result<Self> {
-        let exact = ExactTest::new(ctx, &spec.test);
+        let exact = ExactTest::new(ctx, &spec.test)?;
         let state_name = state(ctx).to_string();
         let (child_idx, geom_var, plan_is_left, ix) = match (&spec.left, &spec.right) {
             (JoinSide::Plan { child, geom_var }, JoinSide::Index { .. }) => {
@@ -4371,7 +4372,7 @@ impl SpatialJoinEngine {
         build_is_left: bool,
         build_table_fn: &mut dyn FnMut(usize, &mut BatchSink<'_>) -> Result<()>,
     ) -> Result<Self> {
-        let exact = ExactTest::new(ctx, &spec.test);
+        let exact = ExactTest::new(ctx, &spec.test)?;
         let state_name = state(ctx).to_string();
         let (
             JoinSide::Plan {
@@ -6401,7 +6402,7 @@ mod tests {
         let ctx = Arc::new(ctx);
         let mut charge = OwnedCharge::new(&ctx, side_bytes).unwrap();
         let relation = JoinTest::Relation(Relation::SfIntersects);
-        let exact = ExactTest::new(&ctx, &relation);
+        let exact = ExactTest::new(&ctx, &relation).unwrap();
         let mut prep_cache = PreparedCache::disabled();
         let mut prep_charge = None;
         let mut prep_charged = 0u64;
@@ -7389,7 +7390,7 @@ mod tests {
         assert_eq!(geom_a.vertices, 21);
         let pt_a = Arc::new(super::super::parse("POINT(0 0)", vocab::WKT_LITERAL).unwrap());
         let pt_b = Arc::new(super::super::parse("POINT(20 0)", vocab::WKT_LITERAL).unwrap());
-        let exact = ExactTest::new(&ctx, &JoinTest::Relation(Relation::SfIntersects));
+        let exact = ExactTest::new(&ctx, &JoinTest::Relation(Relation::SfIntersects)).unwrap();
         let mut cache = PreparedCache::new_budget(256 * 1024);
         let prep_charge = ctx.charge(0).unwrap();
         let mut prep_charged = 0u64;

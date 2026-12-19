@@ -3049,9 +3049,7 @@ impl<'a> Planner<'a> {
                     | crate::vector::VECTOR_SEARCH
                     | super::hybrid::HYBRID_SEARCH
                     | super::svcfn::CACHE_LS
-                    | super::georewrite::SPATIAL_EQUALS
-            ) || crate::geo::SpatialPfKind::from_iri(iri).is_some()
-                || rewrite && crate::geo::Relation::from_property(iri).is_some()
+            ) || super::georewrite::computed_predicate(iri, rewrite)
             {
                 return Ok(false);
             }
@@ -3188,6 +3186,9 @@ impl<'a> Planner<'a> {
                     items.push(Item::Node(super::hybrid::hybrid_leaf(
                         self, subjects, args, g,
                     )?))?;
+                }
+                if !scalls.is_empty() || !rcalls.is_empty() {
+                    self.ctx.snap.check_index_config("geo")?;
                 }
                 for c in scalls {
                     items.push(Item::Node(super::geopf::spatial_leaf(self, c, g)?))?;
@@ -3606,6 +3607,11 @@ impl<'a> Planner<'a> {
             vars.push(gv);
         }
         let dedup = graph_var.is_none() && graph.multi();
+        // Without a predicate id, execution would return no rows before
+        // resolving a configured embedding provider.
+        if metric.is_none() || pred.is_none() {
+            self.ctx.snap.check_index_config("vector")?;
+        }
         // the metric of the predicate's configured index, else cosine
         let metric = metric.unwrap_or_else(|| {
             pred.and_then(|p| {
@@ -3668,6 +3674,7 @@ impl<'a> Planner<'a> {
     /// A text query needs an index on `pred` with an embedding provider that embeds
     /// query text.
     fn check_text_query(&self, pred: &str) -> Result<()> {
+        self.ctx.snap.check_index_config("vector")?;
         let configured = self.ctx.snap.generation.vectors.configured();
         let emb = configured
             .values()
@@ -3767,6 +3774,7 @@ impl<'a> Planner<'a> {
 
     /// A `text:query` call as a search leaf.
     pub(super) fn text_leaf(&self, c: super::textpf::TextCall, g: &ActiveGraph) -> Result<Node> {
+        self.ctx.snap.check_index_config("text")?;
         let slot = |t: &Option<TermPattern>| -> Option<VarId> {
             match t.as_ref().map(|t| self.term_pattern(t)) {
                 Some(PT::V(v)) => Some(v),

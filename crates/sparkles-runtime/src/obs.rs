@@ -2179,13 +2179,14 @@ pub fn render_prometheus(st: &AppState) -> String {
         &mut o,
         "sparkles_datasets",
         "gauge",
-        "Declared datasets by state: open, opening, or failed to open.",
+        "Declared datasets by state: open, degraded, opening, or failed to open.",
     );
     let states = dataset_states(st);
     for (state, n) in [
         ("open", states.0),
         ("opening", states.1),
         ("failed", states.2),
+        ("degraded", states.3),
     ] {
         let _ = writeln!(o, "sparkles_datasets{{state=\"{state}\"}} {n}");
     }
@@ -3007,6 +3008,7 @@ pub fn metrics_otel_snapshot(st: &AppState) -> OtelMetricsSnapshot {
             "open": states.0,
             "opening": states.1,
             "failed": states.2,
+            "degraded": states.3,
         },
         "processResidentBytes": resident_bytes(),
         "io": sparkles::ioacct::IoSnapshot::now().report(),
@@ -3111,6 +3113,39 @@ impl Phase {
     }
 }
 
+/// Add the same auxiliary index diagnostics to readiness, information and
+/// statistics. Only administrators may see paths, settings or named index details.
+pub fn index_health(
+    doc: &mut J,
+    ds: &crate::state::Dataset,
+    p: &crate::auth::Principal,
+    only: Option<&str>,
+) {
+    let admin = p.has(crate::auth::ServerPerm::ServerAdmin);
+    let mut details = Vec::new();
+    for failure in ds.store.degraded_indexes() {
+        if only.is_some_and(|index| index != failure.index) {
+            continue;
+        }
+        let mut entry = json!({ "index": failure.index });
+        if admin {
+            entry["reason"] = failure.reason.into();
+            if let Some(name) = failure.name {
+                entry["name"] = name.into();
+            }
+        } else {
+            entry["reason"] = "The index is unavailable.".into();
+        }
+        details.push(entry);
+    }
+    if !details.is_empty() {
+        doc["state"] = "degraded".into();
+        doc["degradedIndexes"] = details.into();
+    } else if only.is_none() {
+        doc["state"] = "open".into();
+    }
+}
+
 /// [`dataset_ready`] for `p`: without the sizes, which count every graph, when its
 /// grants cover only some of the dataset's graphs.
 fn dataset_ready_for(
@@ -3119,6 +3154,7 @@ fn dataset_ready_for(
     p: &crate::auth::Principal,
 ) -> (bool, J) {
     let (rep_ok, mut v) = dataset_ready(st, d);
+    index_health(&mut v, d, p, None);
     if p.restricted(&d.name)
         && let Some(m) = v.as_object_mut()
     {
@@ -3134,8 +3170,6 @@ fn dataset_ready(st: &AppState, d: &crate::state::Dataset) -> (bool, J) {
     let mut v = json!({
         "name": d.name,
         "type": d.kind,
-        // registered datasets are open: registration follows a successful open
-        "state": "open",
         "ready": rep.ready,
         "walBytes": d.store.wal_bytes(),
         "deltaQuads": snap.delta.inserts() + snap.delta.deletes(),
@@ -3147,10 +3181,16 @@ fn dataset_ready(st: &AppState, d: &crate::state::Dataset) -> (bool, J) {
     (rep.ready, v)
 }
 
-/// The numbers of declared datasets that are open, opening and failed, each counted
+fn dataset_degraded(st: &AppState, name: &str) -> bool {
+    st.catalog
+        .get(name)
+        .is_some_and(|d| !d.store().degraded_indexes().is_empty())
+}
+
+/// Counts of open, opening, failed and degraded datasets. Each dataset counts
 /// once by the state a request sees: a dataset that startup still holds back is
 /// opening, even once the catalog has it.
-fn dataset_states(st: &AppState) -> (usize, usize, usize) {
+fn dataset_states(st: &AppState) -> (usize, usize, usize, usize) {
     let unavailable = st.unavailable_datasets();
     let opening = unavailable
         .iter()
@@ -3158,13 +3198,18 @@ fn dataset_states(st: &AppState) -> (usize, usize, usize) {
         .count();
     let failed = unavailable.len() - opening;
     let held = st.startup_pending.lock().clone();
-    let open = st
-        .catalog
-        .list()
-        .iter()
-        .filter(|d| !held.contains_key(&d.name))
-        .count();
-    (open, opening, failed)
+    let (mut open, mut degraded) = (0, 0);
+    for ds in st.catalog.list() {
+        if held.contains_key(&ds.name) {
+            continue;
+        }
+        if dataset_degraded(st, &ds.name) {
+            degraded += 1;
+        } else {
+            open += 1;
+        }
+    }
+    (open, opening, failed, degraded)
 }
 
 /// The server's readiness status and whether it is ready (spec C01 §4.1). A server whose
@@ -3172,8 +3217,18 @@ fn dataset_states(st: &AppState) -> (usize, usize, usize) {
 /// unless `--ready-ignore-failed` is set.
 pub fn server_status(st: &AppState) -> (&'static str, bool) {
     match st.phase() {
-        Phase::Ready if st.catalog.refusals().is_empty() => ("ready", true),
-        Phase::Ready => ("degraded", st.ready_ignore_failed),
+        Phase::Ready if !st.catalog.refusals().is_empty() => ("degraded", st.ready_ignore_failed),
+        // A derived index failure leaves the dataset open and serving RDF.
+        Phase::Ready
+            if st
+                .catalog
+                .list()
+                .iter()
+                .any(|d| dataset_degraded(st, &d.name)) =>
+        {
+            ("degraded", true)
+        }
+        Phase::Ready => ("ready", true),
         p => (p.as_str(), false),
     }
 }
@@ -3181,6 +3236,7 @@ pub fn server_status(st: &AppState) -> (&'static str, bool) {
 /// The `ReadyInfo` entry of a dataset that is opening or failed to open. Only a server
 /// administrator reads the reason of a failure, which names paths.
 fn unavailable_ready(
+    st: &AppState,
     name: &str,
     kind: DbType,
     u: &crate::state::Unavailable,
@@ -3199,6 +3255,13 @@ fn unavailable_ready(
             crate::state::redacted_refusal(r.kind).into()
         };
         v["errorKind"] = r.kind.into();
+    } else if !p.restricted(name)
+        && let Some((scanned, total)) = st
+            .catalog
+            .replay_progress(name)
+            .and_then(|progress| progress.bytes())
+    {
+        v["replay"] = json!({ "bytesScanned": scanned, "totalBytes": total });
     }
     v
 }
@@ -3249,7 +3312,7 @@ fn ready_for(st: &AppState, p: &crate::auth::Principal) -> (bool, J) {
             .into_iter()
             .filter(|(n, _, _)| all || p.can(n, crate::auth::Level::Read))
             .map(|(n, k, u)| {
-                let v = unavailable_ready(&n, k, &u, p);
+                let v = unavailable_ready(st, &n, k, &u, p);
                 (n, v)
             }),
     );
@@ -3311,7 +3374,7 @@ pub async fn ready_dataset(
                     .get(&name)
                     .copied()
                     .unwrap_or(DbType::Persistent);
-                (false, unavailable_ready(&name, kind, &u, &p))
+                (false, unavailable_ready(&st, &name, kind, &u, &p))
             }
             _ => {
                 if let Some(fh) = st.replication.follower(&name) {

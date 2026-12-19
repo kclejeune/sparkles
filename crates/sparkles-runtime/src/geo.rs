@@ -73,14 +73,22 @@ pub fn create_option(v: &J) -> ApiResult<Option<GeoConfig>> {
 }
 
 /// `GET /$/geo/{ds}`: the index status, or `{"enabled": false}`.
-async fn status(State(st): St, Path(name): Path<String>) -> ApiResult<Json<J>> {
+async fn status(
+    State(st): St,
+    Path(name): Path<String>,
+    axum::Extension(p): axum::Extension<crate::auth::Principal>,
+) -> ApiResult<Json<J>> {
     if !cfg!(feature = "geo") {
         return Err(not_built());
     }
     let ds = dataset(&st, &name)?;
     Ok(Json(match ds.dataset.indexes().geo().status() {
         Some(s) => serde_json::to_value(s).unwrap(),
-        None => json!({ "enabled": false }),
+        None => {
+            let mut doc = json!({ "enabled": false });
+            crate::obs::index_health(&mut doc, &ds, &p, Some("geo"));
+            doc
+        }
     }))
 }
 
@@ -135,6 +143,7 @@ async fn rebuild(State(st): St, Path(name): Path<String>) -> ApiResult {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
+    ds.store.snapshot().check_index_config("geo")?;
     if !ds.dataset.indexes().geo().enabled() {
         return Err(err(StatusCode::BAD_REQUEST, "spatial index is not enabled"));
     }

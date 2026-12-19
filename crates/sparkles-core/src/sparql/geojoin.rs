@@ -43,6 +43,18 @@ pub enum JoinTest {
     Within { metres: f64, inclusive: bool },
 }
 
+#[cfg(feature = "geo")]
+impl JoinTest {
+    /// The join replaces the scalar distance call and must enforce the same
+    /// configuration check. Topological tests do not use the distance model.
+    pub(crate) fn check_config(&self, ctx: &Ctx) -> crate::error::Result<()> {
+        if matches!(self, Self::Within { .. }) {
+            ctx.snap.check_index_config("geo")?;
+        }
+        Ok(())
+    }
+}
+
 /// One input of a spatial join.
 #[derive(Clone)]
 pub enum JoinSide {
@@ -416,6 +428,7 @@ mod on {
                     continue;
                 }
             };
+            shape.test.check_config(ctx)?;
             let conj = filters.remove(i);
             let hi = parts.remove(x.max(y));
             let lo = parts.remove(x.min(y));
@@ -1057,6 +1070,7 @@ mod on {
                 return Ok(n);
             }
         };
+        ctx.snap.check_index_config("geo")?;
         let w = dist.w;
         let knn = if *asc {
             knn_node(child, key, call, dist, k, ctx)?
@@ -2126,6 +2140,10 @@ mod on {
             }
             rest_order.push((compiled, asc));
         }
+
+        // The per-row search replaces the distance expression, including
+        // its configured model, even when the right side has no index.
+        ctx.snap.check_index_config("geo")?;
 
         // 12. Compute output variables, certainty, cardinality, cost, cache key and description.
         let mut vars = left.vars.clone();

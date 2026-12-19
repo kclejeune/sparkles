@@ -55,6 +55,8 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         "code": string() => "A machine-readable reason, such as `precondition-failed`, `history-gone`, `dataset-restoring` or a backup error code.",
         "commit": int0() => "The resolved commit for a history-gone error. Omitted when pruned time metadata leaves the sequence unknown.",
         "at": string() => "The canonical original selector when a history-gone error cannot resolve its commit.",
+        "index": string() => "The unavailable auxiliary index for an index-dependent operation.",
+        "state": string() => "The index state, `degraded` when unavailable.",
         "requestId": string() => "The response's `X-Request-Id`.",
     };
     put_open! { put, "Error", "The body of every non-2xx response. Some errors add members of their own." => {
@@ -142,6 +144,11 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         }),
         "openingDatasets": strings() => "The datasets the caller may read that startup has not opened yet.",
     }};
+    put_obj! { put, "DegradedIndex" => {
+        *"index": string() => "The index family, `text`, `geo` or `vector`.",
+        "name": string() => "The affected vector index when known, for server administrators.",
+        *"reason": string() => "Only a server administrator receives the full diagnostic.",
+    }};
     put_obj! { put, "ReadyInfo" => {
         *"status": string_enum(&["starting", "ready", "draining", "degraded"]),
         *"ready": boolean(),
@@ -149,7 +156,12 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         *"datasets": array(obj_schema! {
             *"name": string(),
             *"type": string_enum(&["persistent", "mem"]),
-            *"state": string() => "`open`, `opening` while startup opens it, or `failed` when it did not open.",
+            *"state": string() => "`open`, `degraded` when serving without an auxiliary index, `opening` during startup or `failed` when the dataset did not open.",
+            "degradedIndexes": sref_array("DegradedIndex"),
+            "replay": obj_schema! {
+                *"bytesScanned": int0(),
+                *"totalBytes": int0() => "Physical WAL extent including any preallocated tail.",
+            } => "Only during startup replay, omitted for graph-restricted readers.",
             *"ready": boolean(),
             "error": string() => "Why a failed dataset did not open. Only a server administrator reads the whole message, which names paths.",
             "errorKind": string_enum(refused_kinds),
@@ -182,6 +194,8 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
 
     // ---------------------------------------------------------------- datasets --
     put_open! { put, "DatasetInfo" => {
+        "state": string() => "`open` or `degraded` while an auxiliary index is unavailable.",
+        "degradedIndexes": sref_array("DegradedIndex"),
         *"name": string(),
         *"type": string_enum(&["persistent", "mem"]),
         "id": uuid() => "The dataset id.",
@@ -275,6 +289,8 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
     put(
         "DatasetStats",
         open_schema! {
+            "state": string() => "`open` or `degraded` while an auxiliary index is unavailable.",
+            "degradedIndexes": sref_array("DegradedIndex"),
             *"name": string(),
             *"quads": int(),
             "baseQuads": int(),

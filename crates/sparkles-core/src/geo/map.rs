@@ -59,6 +59,7 @@ pub fn features_in_box_of(
     q: &BoxQuery,
     graphs: Option<&crate::access::GraphAccess>,
 ) -> Result<Value> {
+    snap.check_index_config("geo")?;
     let empty = |truncated: bool| json!({"type": "FeatureCollection", "features": [], "truncated": truncated});
     // a view that hides triples (or is subject to support-aware projection visibility)
     // maps only the features it sees

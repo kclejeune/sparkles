@@ -32,6 +32,8 @@ mod cursor_service;
 mod cursor_spatial;
 #[cfg(feature = "text")]
 mod cursor_text;
+#[cfg(all(feature = "geo", feature = "text"))]
+mod degraded_indexes;
 mod describe;
 mod diff;
 mod diff_groups;

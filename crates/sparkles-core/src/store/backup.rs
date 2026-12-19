@@ -1499,6 +1499,7 @@ impl Store {
             None,
             super::OpenMode::Existing(Some(expected)),
             None,
+            None,
             false,
         )?;
         let current = store.snapshot();

@@ -89,6 +89,7 @@ fn prepare<'a>(
         )));
     }
     let Some(view) = &snap.text else {
+        snap.check_index_config("text")?;
         return Err(Error::invalid(
             "dataset has no full-text index; enable it with `sparkles text-index` or --text",
         ));

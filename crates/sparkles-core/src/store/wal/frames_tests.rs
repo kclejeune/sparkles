@@ -191,7 +191,10 @@ fn measure_wal_frames_and_sequential_reads() {
 fn zero_header_replay_checks_only_the_captured_extent_and_polls() {
     let store = Store::in_memory(StoreOptions::default());
     let snap = store.snapshot();
+    let progress = ReplayProgress::default();
+    assert_eq!(progress.bytes(), None);
     let from = ReplayFrom {
+        progress: Some(&progress),
         generation: &snap.generation,
         cache: &snap.cache,
         results: &snap.results,
@@ -211,7 +214,8 @@ fn zero_header_replay_checks_only_the_captured_extent_and_polls() {
             &from,
             std::io::Cursor::new(&bytes),
             size,
-            &mut |_, _| {
+            &mut |records, _| {
+                assert_eq!(progress.bytes(), Some((records * WAL_REC as u64, extent)));
                 if cancel {
                     Err(Error::Cancelled)
                 } else {
@@ -222,6 +226,9 @@ fn zero_header_replay_checks_only_the_captured_extent_and_polls() {
         )
     };
     assert_eq!(run(extent, false).unwrap().good, 0);
+    // The first record precedes the zero-filled blocks. The block that
+    // crosses the poll boundary also covers the last record in this file.
+    assert_eq!(progress.bytes(), Some((extent, extent)));
     assert!(matches!(run(extent, true), Err(Error::Cancelled)));
     assert!(matches!(run(extent + 1, false), Err(Error::Corrupt(_))));
 }

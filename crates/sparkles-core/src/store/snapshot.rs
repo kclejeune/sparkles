@@ -61,6 +61,7 @@ impl SnapshotBuilder {
             cacheable: true,
             dvocab_len,
             commit,
+            index_failures: None,
             text: None,
             geo: None,
             union_default_graph: shared.union_default_graph,
@@ -98,6 +99,7 @@ impl SnapshotBuilder {
             cacheable: true,
             dvocab_len: base.generation.dvocab.len(),
             commit: base.commit,
+            index_failures: base.index_failures.clone(),
             text: base.text.clone(),
             geo: base.geo.clone(),
             union_default_graph: base.union_default_graph,
@@ -163,6 +165,11 @@ impl SnapshotBuilder {
         self
     }
 
+    pub(super) fn index_failures(mut self, failures: Option<Arc<Vec<DegradedIndex>>>) -> Self {
+        self.0.index_failures = failures;
+        self
+    }
+
     pub(crate) fn geo(mut self, geo: Option<Arc<crate::geo::GeoView>>) -> SnapshotBuilder {
         self.0.geo = geo;
         self
@@ -206,5 +213,6 @@ impl Store {
     /// [`SnapshotBuilder::of_generation`] for a generation of this store.
     pub(super) fn snapshot_of(&self, generation: Arc<Generation>, commit: u64) -> SnapshotBuilder {
         SnapshotBuilder::of_generation(self.shared(), generation, commit)
+            .index_failures(self.current.load().index_failures.clone())
     }
 }

@@ -1118,9 +1118,16 @@ API.md](../API.md#startup) is the reference.
   with `/$/ready/{ds}`. The Helm chart's startup probe moved from `/$/ready` to `/$/ping`,
   because a degraded server never became ready and Kubernetes restarted it once the
   startup allowance ran out.
-- Not built: the per-dataset `degraded(reason)` state for an unavailable full-text,
-  vector or spatial index, and replay progress in the dataset's state. Item 402 tracks
-  them.
+- Item 402 adds `degraded` for a dataset that opened without a usable full-text,
+  vector or spatial index. It remains ready for RDF traffic. The failure policies
+  still apply only when opening the dataset itself fails. Readiness, dataset
+  information and statistics list `degradedIndexes`, with detailed reasons visible
+  only to server administrators. Prometheus and JSON count this state separately.
+- Both readiness routes report `replay.bytesScanned` and `replay.totalBytes` during
+  WAL replay for callers with whole-dataset access. The reader uses its existing
+  file extent and publishes the count at its existing 65,536-record checks.
+  Publication or refusal removes the progress entry. A preallocated tail can leave
+  the scanned count below the physical file size.
 
 *Startup time.* The time from spawning `serve` to the first answer of a dataset query
 was measured on a 16-core Intel Core Ultra X7 358H laptop that other builds kept at a
@@ -1151,7 +1158,8 @@ measurement on a quiet Intel host and removes the cost if it holds.
   [X08 Outcome](X08-disk-spill-and-server-memory.md#outcome) records the differences. Phase 3's
   concurrency limit stays with the rate limiter's per-class caps, as written above.
 * Item 64 delivered bind-before-open with opening, open and failed dataset
-  states. Item 402 tracks degraded derived-index state and WAL replay progress.
+  states. Item 402 added degraded derived-index state and WAL replay progress.
+  The quiet-host startup timing check remains open.
   The [Outcome](#outcome) records startup behavior and item 342 metrics parity.
 
 ### Metrics parity

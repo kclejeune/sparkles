@@ -18,6 +18,7 @@
 //! Every argument error is a type error, as for the `geof:` functions.
 
 use super::crs::{self, CRS84, CrsRef, EPSG_4326};
+use super::functions::distance_model;
 use super::geom::Geom;
 use super::ops::{self, distance, relate};
 use super::units::{Unit, UnitKind, unit};
@@ -144,14 +145,6 @@ impl Call<'_, '_> {
         unit(&self.uri(i)?).ok_or(TypeError)
     }
 
-    fn model(&self) -> DistanceModel {
-        self.ctx
-            .snap
-            .geo
-            .as_ref()
-            .map_or_else(DistanceModel::default, |v| v.config.distance)
-    }
-
     fn sized(&self, gs: &[&GeomRef]) -> EvalResult<()> {
         let gs: Vec<&Geom> = gs.iter().map(|g| &***g).collect();
         memo::check_op_vertices(self.ctx, &gs)
@@ -231,7 +224,7 @@ impl Call<'_, '_> {
         let radius = self.number(2)?;
         let u = self.unit(3)?;
         self.sized(&[&a, &b])?;
-        let d = distance::distance(&a, &b, &u, self.model()).map_err(op)?;
+        let d = distance::distance(&a, &b, &u, distance_model(self.ctx)?).map_err(op)?;
         boolean(d < radius)
     }
 
@@ -240,7 +233,7 @@ impl Call<'_, '_> {
         let (a, b) = (self.geom(0)?, self.geom(1)?);
         let u = self.unit(2)?;
         self.sized(&[&a, &b])?;
-        double(distance::distance(&a, &b, &u, self.model()).map_err(op)?)
+        double(distance::distance(&a, &b, &u, distance_model(self.ctx)?).map_err(op)?)
     }
 
     /// A length unit (great-circle distances are lengths only, as in Jena).
@@ -267,7 +260,7 @@ impl Call<'_, '_> {
         if p.y.abs() > 90.0 || q.y.abs() > 90.0 {
             return Err(TypeError);
         }
-        let m = match self.model() {
+        let m = match distance_model(self.ctx)? {
             DistanceModel::Geodesic => distance::geodesic(p, q),
             DistanceModel::Haversine => distance::haversine(p, q),
         };
@@ -287,7 +280,7 @@ impl Call<'_, '_> {
             }
             None => return Err(TypeError),
         };
-        double(u.from_base(distance::distance_m(&a, &b, self.model()).map_err(op)?))
+        double(u.from_base(distance::distance_m(&a, &b, distance_model(self.ctx)?).map_err(op)?))
     }
 
     /// A function of four numbers giving a double.

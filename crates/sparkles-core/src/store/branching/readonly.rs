@@ -889,7 +889,23 @@ impl Store {
                 first_bound_own,
             });
         }
-        let geo = historical_geo_controlled(&root, &set.opts, &mut budget)?;
+        // Only configuration failures degrade the index. Read controls and
+        // memory admission remain hard failures for the entire request.
+        let (geo, failures) = match historical_geo_controlled(&root, &set.opts, &mut budget) {
+            Ok(view) => (view, None),
+            Err(error) => {
+                let reason = match error {
+                    Error::Corrupt(_) => "malformed geo.json",
+                    Error::Invalid(_) => "invalid geo.json settings",
+                    Error::Io(_) => "could not read geo.json",
+                    other => return Err(other),
+                };
+                // Keep a bounded diagnostic, independent of any invalid IRI's length.
+                budget.charge(256)?;
+                let failure = DegradedIndex::new("geo", reason.into());
+                (None, Some(Arc::new(vec![failure])))
+            }
+        };
         let loaded = match link::read_link_with(&selected.value.dir, &mut budget)? {
             Some(file) => Generation::open_linked_with(
                 &selected.value.dir,
@@ -1018,6 +1034,7 @@ impl Store {
             .delta(delta)
             .dvocab_len(terms)
             .geo(geo)
+            .index_failures(failures)
             .historical(true)
             .build(),
         );
@@ -1258,7 +1275,7 @@ fn generation_end(
 }
 
 /// Match ordinary past-state provider semantics without mutable provider startup.
-/// Invalid spatial configuration disables the index at ordinary Store open too.
+/// Only a missing file means the index is disabled.
 fn historical_geo_controlled(
     root: &Path,
     options: &StoreOptions,
@@ -1282,19 +1299,11 @@ fn historical_geo_controlled(
                 }
                 Err(error) => return Err(error),
             };
-            let mut config: Loaded<crate::geo::GeoConfig> = match budget.json(&bytes) {
-                Ok(config) => config,
-                Err(Error::Corrupt(_)) => return Ok(None),
-                Err(error) => return Err(error),
-            };
+            let mut config: Loaded<crate::geo::GeoConfig> = budget.json(&bytes)?;
             budget.drop_vec(bytes);
             // Validation can format an offending configured IRI. Its diagnostic is
             // covered by the retained parser charge, including owned strings.
-            match config.value.validate_controlled(|| budget.check()) {
-                Ok(()) => {}
-                Err(Error::Invalid(_)) => return Ok(None),
-                Err(error) => return Err(error),
-            }
+            config.value.validate_controlled(|| budget.check())?;
             config.value.query_rewrite &= options.geo_query_rewrite;
             let view = crate::store::geo::historical_geo_view(Arc::new(config.value), 1);
             budget.check()?;

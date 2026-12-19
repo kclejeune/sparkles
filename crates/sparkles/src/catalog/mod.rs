@@ -301,10 +301,10 @@ pub(crate) struct Inner {
     /// Registered persistent datasets that a deferred open
     /// ([`open_deferred`](Catalog::open_deferred)) has not opened yet. They are also in
     /// `detached`, so saves keep them registered and their names stay taken.
-    opening: Mutex<BTreeSet<String>>,
+    opening: Mutex<BTreeMap<String, Arc<crate::store::ReplayProgress>>>,
     /// Names that a program will attach once its registered datasets are open
     /// ([`expect`](Catalog::expect)); nothing else may take them meanwhile.
-    expected: Mutex<BTreeSet<String>>,
+    expected: Mutex<BTreeMap<String, Arc<crate::store::ReplayProgress>>>,
     /// Serializes management calls (see the `gate` module).
     manage: gate::ManageGate,
     /// Serializes reads and writes of `delete.json` (leaf lock, also taken by post-delete
@@ -511,8 +511,8 @@ impl Catalog {
                 reservations: Mutex::new(BTreeMap::new()),
                 detached: Mutex::new(BTreeMap::new()),
                 refused: Mutex::new(BTreeMap::new()),
-                opening: Mutex::new(BTreeSet::new()),
-                expected: Mutex::new(BTreeSet::new()),
+                opening: Mutex::new(BTreeMap::new()),
+                expected: Mutex::new(BTreeMap::new()),
                 manage: gate::ManageGate::new(),
                 delete_intents: Mutex::new(()),
                 pending_registry_commits: Mutex::new(BTreeSet::new()),
@@ -537,7 +537,11 @@ impl Catalog {
                             .map_or_else(|| None.into(), DetachedReasoning::Registry),
                     },
                 );
-                catalog.inner.opening.lock().insert(e.name.clone());
+                catalog
+                    .inner
+                    .opening
+                    .lock()
+                    .insert(e.name.clone(), Default::default());
                 pending.push(e.name);
                 continue;
             }
@@ -577,7 +581,7 @@ impl Catalog {
         // A call from a close callback of this catalog is refused before anything
         // changes, so the name stays opening for the opener that owns it.
         self.check_manageable()?;
-        if !self.inner.opening.lock().contains(name) {
+        if !self.inner.opening.lock().contains_key(name) {
             return Err(Error::Conflict(format!(
                 "dataset /{name} is not waiting to open"
             )));
@@ -684,11 +688,21 @@ impl Catalog {
     /// The registered datasets that wait to be opened by
     /// [`open_registered`](Self::open_registered).
     pub fn opening(&self) -> Vec<String> {
-        self.inner.opening.lock().iter().cloned().collect()
+        self.inner.opening.lock().keys().cloned().collect()
     }
+    /// The progress of a registered or explicitly attached dataset's startup replay.
+    pub fn replay_progress(&self, name: &str) -> Option<Arc<crate::store::ReplayProgress>> {
+        self.inner
+            .opening
+            .lock()
+            .get(name)
+            .cloned()
+            .or_else(|| self.inner.expected.lock().get(name).cloned())
+    }
+
     /// Whether `name` waits to be opened by [`open_registered`](Self::open_registered).
     pub fn is_opening(&self, name: &str) -> bool {
-        self.inner.opening.lock().contains(name)
+        self.inner.opening.lock().contains_key(name)
     }
 
     /// Take `name` for a dataset that [`attach_expected`](Self::attach_expected) will
@@ -698,12 +712,15 @@ impl Catalog {
     pub fn expect(&self, name: &str) -> Result<()> {
         let _g = self.manage()?;
         self.available(name, false)?;
-        self.inner.expected.lock().insert(name.into());
+        self.inner
+            .expected
+            .lock()
+            .insert(name.into(), Default::default());
         Ok(())
     }
     /// Whether `name` is taken by [`expect`](Self::expect) and not attached yet.
     pub fn is_expected(&self, name: &str) -> bool {
-        self.inner.expected.lock().contains(name)
+        self.inner.expected.lock().contains_key(name)
     }
     /// Attach a dataset under a name that [`expect`](Self::expect) took. The name is
     /// released whether the attach succeeds or not, and only after the dataset is
@@ -712,7 +729,7 @@ impl Catalog {
     /// for the program that expects it.
     pub fn attach_expected(&self, name: &str, source: Attach) -> Result<Dataset> {
         let _g = self.manage()?;
-        if !self.inner.expected.lock().contains(name) {
+        if !self.inner.expected.lock().contains_key(name) {
             return Err(Error::Conflict(format!("dataset /{name} is not expected")));
         }
         let result = self.attach_locked(name, source);
@@ -733,8 +750,8 @@ impl Catalog {
                 reservations: Mutex::new(BTreeMap::new()),
                 detached: Mutex::new(BTreeMap::new()),
                 refused: Mutex::new(BTreeMap::new()),
-                opening: Mutex::new(BTreeSet::new()),
-                expected: Mutex::new(BTreeSet::new()),
+                opening: Mutex::new(BTreeMap::new()),
+                expected: Mutex::new(BTreeMap::new()),
                 manage: gate::ManageGate::new(),
                 delete_intents: Mutex::new(()),
                 pending_registry_commits: Mutex::new(BTreeSet::new()),
@@ -1096,10 +1113,11 @@ impl Catalog {
                     Some(p) => p.to_path_buf(),
                     None => self.database_dir(name)?,
                 };
-                let store = Store::open_with_index_settings(
+                let store = Store::open_with_index_settings_and_progress(
                     &root,
                     opts.opening_store(),
                     self.index_settings_source(name),
+                    self.replay_progress(name).as_deref(),
                 )?;
                 Dataset::try_from_store_with(store, opts)
             }
@@ -1135,7 +1153,12 @@ impl Catalog {
         if let Some(caches) = &self.inner.caches {
             opts.store.shared = Some(caches.scope());
         }
-        let store = Store::open_existing(root, opts.opening_store(), expected)?;
+        let store = Store::open_existing_and_progress(
+            root,
+            opts.opening_store(),
+            expected,
+            self.replay_progress(name).as_deref(),
+        )?;
         self.apply_index_settings_source(name, &store);
         Dataset::try_from_store_with(store, opts)
     }
@@ -1163,7 +1186,7 @@ impl Catalog {
                 }
             )));
         }
-        if self.is_opening(name) || self.inner.expected.lock().contains(name) {
+        if self.is_opening(name) || self.inner.expected.lock().contains_key(name) {
             return Err(Error::Conflict(format!("dataset /{name} is opening")));
         }
         if self.inner.detached.lock().contains_key(name) {
@@ -1276,7 +1299,7 @@ impl Catalog {
         let (id, trash) = {
             let _g = self.manage()?;
             self.require_determinate_registry(name)?;
-            if self.is_opening(name) || self.inner.expected.lock().contains(name) {
+            if self.is_opening(name) || self.inner.expected.lock().contains_key(name) {
                 return Err(Error::Conflict(format!("dataset /{name} is opening")));
             }
             if let Some(holder) = self.reserved_by(name) {
@@ -1842,7 +1865,7 @@ impl Catalog {
         let _g = self.manage()?;
         self.require_determinate_registry(from)?;
         self.available(to, true)?;
-        if self.is_opening(from) || self.inner.expected.lock().contains(from) {
+        if self.is_opening(from) || self.inner.expected.lock().contains_key(from) {
             return Err(Error::Conflict(format!("dataset /{from} is opening")));
         }
         if self.reserved_by(from).is_some() {

@@ -22,9 +22,18 @@ datasets = {{ wiki = "read" }}
 name = "reader-b"
 hash = "{}"
 datasets = {{ bad = "read", slow = "read" }}
+
+[[users]]
+name = "limited"
+password = "{}"
+[[users.grants]]
+dataset = "slow"
+level = "read"
+graphs = ["http://ex/open"]
 "#,
         token_hash(&tok(READER_A)),
-        token_hash(&tok(READER_B))
+        token_hash(&tok(READER_B)),
+        user_pw("limited")
     );
     let s = build(Fixture {
         extra: tokens,
@@ -88,7 +97,7 @@ fn names(r: &R) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_states_follow_the_callers_access() {
     let gate = Gate::holding(&["slow"]);
-    let (s, _st, app, opening) = starting_server(&gate);
+    let (s, st, app, opening) = starting_server(&gate);
     let dir = s.dir.path().to_str().unwrap().to_string();
 
     // anonymous callers and readers of other datasets learn nothing of bad or slow
@@ -184,6 +193,82 @@ async fn startup_states_follow_the_callers_access() {
     let r = get_as(&app, "/$/metrics", Some(&rb)).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
 
+    // An empty store can have an entirely preallocated WAL. Pause its actual
+    // extent scan and check that a limited reader sees no whole-store sizes.
+    let root = s.dir.path().join("databases/slow");
+    let generation = std::fs::read_to_string(root.join("CURRENT")).unwrap();
+    std::fs::File::create(root.join(generation.trim()).join("wal.log"))
+        .unwrap()
+        .set_len(3 << 20)
+        .unwrap();
+    let replay = Gate::holding(&["slow"]);
+    let pause = replay.hook();
+    st.catalog
+        .replay_progress("slow")
+        .unwrap()
+        .on_progress(move || pause("slow"));
     gate.release("slow");
+    replay.wait_entered("slow");
+    let full = get_as(&app, "/$/ready/slow", Some(&rb)).await;
+    let limited = get_as(&app, "/$/ready/slow", Some(&b("limited"))).await;
+    replay.release("slow");
     opening.stop_and_join();
+    assert_eq!(full.json()["datasets"][0]["replay"]["totalBytes"], 3 << 20);
+    let doc = limited.json();
+    assert_eq!(doc["datasets"][0]["state"], "opening", "{doc}");
+    assert!(doc["datasets"][0].get("replay").is_none(), "{doc}");
+}
+
+#[tokio::test]
+async fn degraded_index_details_follow_dataset_and_admin_permissions() {
+    let tokens = format!(
+        r#"
+[[tokens]]
+name = "reader-a"
+hash = "{}"
+datasets = {{ wiki = "read" }}
+
+[[tokens]]
+name = "reader-b"
+hash = "{}"
+datasets = {{ degraded = "read" }}
+"#,
+        token_hash(&tok(READER_A)),
+        token_hash(&tok(READER_B))
+    );
+    let s = build_extra(tokens);
+    let ds = s.state.create("degraded", DbType::Persistent).unwrap();
+    std::fs::write(
+        ds.store.root().unwrap().join("vector.json"),
+        r#"{"formatVersion":98765}"#,
+    )
+    .unwrap();
+    drop(ds);
+    let s = s.restart();
+    let a = bearer(&tok(READER_A));
+    let reader = bearer(&tok(READER_B));
+    for path in [
+        "/$/ready/degraded",
+        "/$/datasets/degraded",
+        "/$/vector/degraded",
+    ] {
+        let r = get_as(&s.app, path, Some(&a)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path} {}", r.text());
+        let r = get_as(&s.app, path, Some(&reader)).await;
+        assert!(!r.text().contains("98765"), "{}", r.text());
+        assert!(
+            r.text().contains("The index is unavailable."),
+            "{}",
+            r.text()
+        );
+        let r = get_as(&s.app, path, Some(&b("alice"))).await;
+        assert!(r.text().contains("98765"), "{path} {}", r.text());
+    }
+    for path in ["/$/ready", "/$/server", "/$/datasets"] {
+        let r = get_as(&s.app, path, Some(&a)).await;
+        assert!(!names(&r).contains(&"degraded".to_string()));
+        let r = get_as(&s.app, path, Some(&reader)).await;
+        assert!(names(&r).contains(&"degraded".to_string()));
+        assert!(!r.text().contains("98765"));
+    }
 }
