@@ -1345,12 +1345,13 @@ fn prepared_term_binding_rejects_multi_term_prefix_expansion_before_parse() {
     // before invoking the parser.
     {
         let before = REAL_PREFIX_PARSES.load(Ordering::Relaxed);
+        let fresh_store = self::store();
         let dense = "0 ".repeat(1600);
         let params = given(json!({ "v": dense }));
         let prep = Preparation::new(Control::none(), 64 * 1024).unwrap();
         let mut held = prep.reserve(0).unwrap();
         let err = definition
-            .bind_prepared(&params, &store, &mut held)
+            .bind_prepared(&params, &fresh_store, &mut held)
             .unwrap_err();
         assert!(
             matches!(err, Error::BudgetExceeded(_)),
