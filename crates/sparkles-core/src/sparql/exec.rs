@@ -1683,7 +1683,10 @@ fn run_node<'ctx>(
             }
             super::plan::GroupCountSource::Metadata(c) => metadata_counts(c, &n.vars, counts.len()),
             super::plan::GroupCountSource::Index => {
-                group_count_scan(ctx, spec, &n.vars, counts.len())?
+                let output = group_count_scan(ctx, spec, &n.vars)?;
+                let (table, credit) = output.into_fast_parts()?;
+                output_fast = Some(credit);
+                table
             }
         },
         Kind::CountJoinRuns { var } => {
@@ -2855,26 +2858,28 @@ fn metadata_counts(c: &super::stats::Counts, vars: &[VarId], naggs: usize) -> Ta
 
 /// Count runs of the first free key column of a scan (graph filter / repeated variables /
 /// union-graph dedup applied row by row; plain blocks counted directly).
-fn group_count_scan(ctx: &Ctx, spec: &ScanSpec, vars: &[VarId], naggs: usize) -> Result<Table> {
-    let (keys, counts) = key_runs(ctx, spec)?;
-    let mut t = Table::new(vars.to_vec());
-    let cnt: Vec<Id> = counts
-        .iter()
-        .map(|&c| Id::from_i64(c as i64).unwrap_or(Id::UNDEF))
-        .collect();
-    t.len = keys.len();
-    t.cols[0] = keys;
-    if naggs == 1 {
-        t.cols[1] = cnt;
-    } else {
-        for a in 0..naggs {
-            t.cols[1 + a] = cnt.clone();
+fn group_count_scan<'ctx>(
+    ctx: &'ctx Ctx,
+    spec: &ScanSpec,
+    vars: &[VarId],
+) -> Result<Materialized<'ctx>> {
+    let held = ctx.charge(0)?;
+    let runs = key_run_parts(ctx, spec, &held)?;
+    let mut out = Materialized::empty_fast(ctx, vars, &vars[..1])?;
+    out.reserve_rows(ctx, runs.runs)?;
+    for (keys, counts) in &runs.parts {
+        ctx.check()?;
+        out.table.cols[0].extend_from_slice(keys);
+        for col in &mut out.table.cols[1..] {
+            col.extend(
+                counts
+                    .iter()
+                    .map(|&n| Id::from_i64(n as i64).unwrap_or(Id::UNDEF)),
+            );
         }
     }
-    if let Some(&key) = vars.first() {
-        t.sorted.push(key);
-    }
-    Ok(t)
+    out.table.len = runs.runs;
+    Ok(out)
 }
 
 /// Length of the run of `v` at the start of the sorted slice `col`: a short linear probe
@@ -5054,6 +5059,9 @@ fn topk_rest<'ctx>(
     // only their first k can be among the first k of all rows (the order of two rows
     // does not depend on the others)
     if rest.table.len() > spec.k {
+        // The scan was reordered on the ORDER key. Restore the generic
+        // permutation before the stable cut, including lexical variants.
+        topk_tie_order(ctx, &mut rest.table, spec)?;
         let (input, _input_charge) = rest.into_fast_parts()?;
         let credit = ctx.charge(topk_table_bytes(spec.k, vars.len()))?;
         let sorted = order_by(ctx, input, &keys, Some(spec.k), &mut ExprReport::default())?.0;
@@ -5092,6 +5100,63 @@ fn rest_total(
     Ok(true)
 }
 
+fn topk_tie_order(ctx: &Ctx, table: &mut Table, spec: &OrderedTopK) -> Result<()> {
+    let sort_cols = spec.tie_order.len() as u64 * size_of::<usize>() as u64;
+    let sort_rows = table.len as u64 * size_of::<usize>() as u64;
+    let _ties = ctx.charge(
+        topk_table_bytes(table.len, table.width())
+            .saturating_add(sort_cols)
+            .saturating_add(sort_rows),
+    )?;
+    table.sorted.clear();
+    table.sort_by_vars(&spec.tie_order);
+    Ok(())
+}
+
+fn rest_heap<P>(spec: &OrderedTopK) -> TopK<P> {
+    let mut asc = vec![true; 1 + spec.tie_order.len()];
+    asc[0] = spec.asc;
+    TopK::new(spec.k, asc)
+}
+
+/// Rank both within and across morsels by the original scan's ID order
+/// when values tie. Arrival order alone is the reordered scan's order.
+fn offer_rest<P>(
+    ctx: &Ctx,
+    spec: &OrderedTopK,
+    heap: &mut TopK<P>,
+    table: &Table,
+    rows: &mut impl HeapRows<P>,
+) -> Result<()> {
+    let _column = ctx.charge(table.len as u64 * size_of::<SortKey>() as u64 + 128)?;
+    let values =
+        key_column(ctx, table, &Expr::Var(spec.var), &mut ExprReport::default())?.map(SortKey::new);
+    let ties: Vec<_> = spec
+        .tie_order
+        .iter()
+        .filter_map(|v| table.col_of(*v))
+        .collect();
+    for i in 0..table.len {
+        if i.is_multiple_of(1024) {
+            ctx.check()?;
+        }
+        let first = values.get(i);
+        if heap.screen(first) == Screen::Reject {
+            heap.skip();
+            continue;
+        }
+        rows.reserve_key_slots(((1 + ties.len()) * size_of::<SortKey>()) as u64)?;
+        let mut keys = Vec::with_capacity(1 + ties.len());
+        keys.push(first.clone());
+        keys.extend(ties.iter().map(|&c| SortKey::scan_id(table.cols[c][i])));
+        let payload = rows.keep(i, &keys, &mut None)?;
+        if let Some(evicted) = heap.offer(keys, payload) {
+            rows.release(evicted)?;
+        }
+    }
+    Ok(())
+}
+
 /// The rows of one morsel offered to the heap of [`topk_rest_morsels`].
 struct RestOffer<'a> {
     slots: &'a mut super::sortkey::RowSlots,
@@ -5100,7 +5165,8 @@ struct RestOffer<'a> {
 
 impl HeapRows<u32> for RestOffer<'_> {
     fn reserve_key_slots(&mut self, _bytes: u64) -> Result<()> {
-        unreachable!("ordered top-k only offers a single key")
+        // The wave reservation includes the primary key and all scan IDs.
+        Ok(())
     }
 
     fn keep(
@@ -5148,11 +5214,9 @@ fn topk_morsel_waves<T: Send>(
 }
 
 /// [`topk_rest`] with a heap. The pieces are split into morsels of whole index blocks,
-/// which are read in parallel. Each morsel keeps its rows that have fewer than k rows of
-/// the morsel ahead of them, ties broken by arrival, in arrival order, and those rows are
-/// then offered in order to one heap of the best k. A row that a morsel drops has k rows
-/// of the same morsel at least as good that arrived before it, so the heap keeps the
-/// rows that [`order_by`] keeps over the concatenated pieces. The query holds a morsel
+/// which are read in parallel. Each morsel keeps its best k in original scan
+/// tie order. The global heap uses the same comparison, so a discarded row has
+/// at least k better rows in its own morsel. The query holds a morsel
 /// per worker thread and the rows they keep, instead of every row of the pieces. A morsel
 /// is checked for values that are not totally ordered before it ranks its rows, and one
 /// such value sends the whole query to the generic plan, as it does eagerly.
@@ -5226,10 +5290,10 @@ fn topk_rest_morsels<'ctx>(
     if let Some(h) = &mut morsel_list {
         h.resize((morsels.capacity() * std::mem::size_of::<Morsel>()) as u64)?;
     }
-    let mut heap: TopK<u32> = TopK::new(spec.k, vec![spec.asc]);
+    let mut heap: TopK<u32> = rest_heap(spec);
     let mut slots = super::sortkey::RowSlots::new(vars.len());
     let entry_bytes = std::mem::size_of::<Entry<u32>>() as u64
-        + std::mem::size_of::<SortKey>() as u64
+        + (1 + spec.tie_order.len() as u64) * std::mem::size_of::<SortKey>() as u64
         + vars.len() as u64 * 8;
     let mut held = ctx.retained_charge(1024)?;
     // The last row the scan of the previous morsel of the same piece produced, when the
@@ -5272,14 +5336,7 @@ fn topk_rest_morsels<'ctx>(
                 slots: &mut slots,
                 table: &t.table,
             };
-            offer_rows(
-                ctx,
-                &mut heap,
-                &t.table,
-                &keys,
-                &mut ExprReport::default(),
-                &mut offer,
-            )?;
+            offer_rest(ctx, spec, &mut heap, &t.table, &mut offer)?;
         }
     }
     ctx.check()?;
@@ -5395,15 +5452,8 @@ fn morsel_best<'ctx>(
     drop(decoded);
     if t.table.len() > spec.k {
         let mut heap_rows = EagerHeapRows::new(ctx)?;
-        let mut heap: TopK<usize> = TopK::new(spec.k, vec![spec.asc]);
-        offer_rows(
-            ctx,
-            &mut heap,
-            &t.table,
-            keys,
-            &mut ExprReport::default(),
-            &mut heap_rows,
-        )?;
+        let mut heap: TopK<usize> = rest_heap(spec);
+        offer_rest(ctx, spec, &mut heap, &t.table, &mut heap_rows)?;
         let mut rows: Vec<usize> = heap.into_sorted().into_iter().map(|e| e.payload).collect();
         drop(heap_rows);
         rows.sort_unstable();
@@ -5548,13 +5598,7 @@ fn ordered_topk_run(
             }
             cand.len += run.kept.table.len();
         }
-        cand.sorted.clear();
-        {
-            let sort_cols = spec.tie_order.len() as u64 * size_of::<usize>() as u64;
-            let sort_rows = n as u64 * size_of::<usize>() as u64;
-            let _ties = ctx.charge(cand_est.saturating_add(sort_cols).saturating_add(sort_rows))?;
-            cand.sort_by_vars(&spec.tie_order);
-        }
+        topk_tie_order(ctx, &mut cand, spec)?;
         let top_charge = ctx.charge(topk_table_bytes(n.min(spec.k), vars.len()))?;
         let (top, _) = order_by(ctx, cand, &keys, Some(spec.k), &mut ExprReport::default())?;
         drop(cand_charge);
@@ -8358,12 +8402,7 @@ fn evaluate_mask_batch(
     let t0 = Instant::now();
     let nested = super::exists::nested_batch(ctx, t, &exprs.iter().collect::<Vec<_>>(), warmup)?;
     let exists = nested.as_ref().map(|n| &n.answers);
-    let var_map_len = ctx
-        .nvars()
-        .max(t.vars.iter().map(|&v| v as usize + 1).max().unwrap_or(0));
-    let _var_map_charge = ctx
-        .charge((var_map_len as u64).saturating_mul(std::mem::size_of::<Option<usize>>() as u64))?;
-    let map = t.var_map(ctx.nvars());
+    let (_var_map_charge, map) = t.charged_var_map(ctx)?;
     let test = |i: usize| {
         let row = Row {
             table: t,
@@ -9380,7 +9419,7 @@ pub(super) fn column_rows_split_optional(
     debug_assert!(nested.is_none(), "an optional cache admits no EXISTS");
     let exists = nested.as_ref().map(|n| &n.answers);
     let dec = decode_for(ctx, t, &[e])?;
-    let map = t.var_map(ctx.nvars());
+    let (_var_map_charge, map) = t.charged_var_map(ctx)?;
     let refused = std::sync::atomic::AtomicBool::new(false);
     let f = |i: usize| {
         if refused.load(AtomicOrdering::Relaxed) {
@@ -9439,7 +9478,7 @@ pub(super) fn with_row_eval<R>(
 ) -> Result<R> {
     let nested = super::exists::nested(ctx, t, &[e])?;
     let exists = nested.as_ref().map(|n| &n.answers);
-    let map = t.var_map(ctx.nvars());
+    let (_var_map_charge, map) = t.charged_var_map(ctx)?;
     let f = |i: usize| match eval(
         e,
         &Row {
@@ -10480,15 +10519,11 @@ pub(super) fn spill_order_keys<'c>(
 /// The bytes an ORDER key's value holds beyond its slot.
 fn key_payload(value: &Option<Value>) -> u64 {
     match value {
-        Some(Value::Iri(s) | Value::BNode(s) | Value::Str(s)) => s.len() as u64 + 64,
-        Some(Value::Lang(s, lang) | Value::LangDir(s, lang, _)) => {
-            (s.len() + lang.len()) as u64 + 128
-        }
-        Some(Value::Other { lex, dt }) => (lex.len() + dt.len()) as u64 + 128,
         Some(Value::BigInteger(i)) => i.heap_bytes() + 32,
         Some(Value::BigDecimal(d)) => d.heap_bytes() + 32,
         Some(Value::Triple(triple)) => super::graph_triple_bytes(triple),
-        _ => 0,
+        Some(value) => value.text_heap_bytes().unwrap_or(0),
+        None => 0,
     }
 }
 
@@ -10892,19 +10927,13 @@ fn sort_rows(
         ctx.check_output(idx.len(), t.width())?;
         return Ok(t.take_rows(&idx));
     }
-    // A spill run already holds its input on the cursor ledger. The position
-    // vector overlaps comparison scratch or the reordered copy, never both.
-    // Radix sort admits its additional buffers separately.
-    let scratch = if run {
-        (t.len() as u64)
-            .saturating_mul(size_of::<usize>() as u64)
-            .saturating_add(t.mem_bytes())
-            .saturating_add(t.width() as u64 * 40)
-    } else {
-        (t.len() as u64)
-            .saturating_mul(24)
-            .saturating_add(t.mem_bytes().saturating_mul(2))
-    };
+    // The input is already held by the caller. Positions coexist with
+    // either the stable sort's temporary positions or the reordered
+    // columns. Radix sort admits its additional buffers separately.
+    let positions = (t.len() as u64).saturating_mul(size_of::<usize>() as u64);
+    let scratch = positions
+        .saturating_add(positions.max(t.mem_bytes()))
+        .saturating_add(t.width() as u64 * 40);
     let metadata = keys.len() as u64 * 128 + 1024;
     let sort_charge = ctx.charge(if run {
         metadata

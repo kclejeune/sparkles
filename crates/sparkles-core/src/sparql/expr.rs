@@ -1208,9 +1208,23 @@ impl Expr {
             }
         }
         let mut text = Count(0);
+        self.write_filter_description(ctx, &mut text)?;
+        Ok(text.0)
+    }
+
+    /// Speculative FILTER planning owns the output string separately. Only the
+    /// current term and dictionary scratch need decode credit while writing it.
+    pub(super) fn filter_description(&self, ctx: &Ctx) -> Result<String> {
+        let mut text = String::new();
+        self.write_filter_description(ctx, &mut text)?;
+        Ok(text)
+    }
+
+    fn write_filter_description(&self, ctx: &Ctx, text: &mut impl std::fmt::Write) -> Result<()> {
         let mut error = None;
-        let written = self.write_description_with(ctx, &mut text, &mut |id, text| {
+        let written = self.write_description_with(ctx, text, &mut |id, text| {
             let rendered = (|| {
+                ctx.check()?;
                 let scratch = ctx.charge(0)?;
                 let term = ctx.covered_batch_term(id, |bytes| scratch.add(bytes))?;
                 Ok(match term {
@@ -1229,8 +1243,8 @@ impl Expr {
         if let Some(error) = error {
             return Err(error);
         }
-        written.expect("counting filter description bytes");
-        Ok(text.0)
+        written.expect("writing to a string or byte counter");
+        Ok(())
     }
 
     pub(super) fn write_description<W: std::fmt::Write + ?Sized>(
@@ -4437,6 +4451,28 @@ pub(super) fn compile_expression<T>(
 #[cfg(test)]
 mod exists_admission_tests {
     use super::*;
+
+    #[test]
+    fn filter_description_releases_each_term_and_propagates_refusal() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        let id = ctx.intern_term(&Term::Literal(oxrdf::Literal::new_simple_literal(
+            "x".repeat(8192),
+        )));
+        let expr = Expr::Eq(Box::new(Expr::Const(id)), Box::new(Expr::Const(id)));
+        ctx.mem_limit = ctx.live_bytes() + 80 * 1024;
+        let before = ctx.live_bytes();
+        let rendered = expr.filter_description(&ctx).unwrap();
+        assert_eq!(rendered.len(), expr.description_bytes(&ctx).unwrap());
+        assert_eq!(ctx.live_bytes(), before);
+        let held = ctx.charge(64 * 1024).unwrap();
+        assert!(matches!(
+            expr.filter_description(&ctx),
+            Err(crate::Error::BudgetExceeded(_))
+        ));
+        drop(held);
+        assert_eq!(ctx.live_bytes(), before);
+    }
 
     #[test]
     fn deep_exists_nested_variable_rehash_refuses_before_allocating_the_new_table() {

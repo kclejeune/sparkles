@@ -196,12 +196,10 @@ impl External {
             len
         };
         let data = (capacity as u64).saturating_mul(width * 8).max(paid);
-        let peak = data
-            .saturating_mul(3)
-            .saturating_add(1024)
-            .saturating_add((len as u64).saturating_mul(
-                32 + 24 * self.hidden.len() as u64 + 160 * self.key_count() as u64,
-            ));
+        let peak = data.saturating_mul(3).saturating_add(1024).saturating_add(
+            (len as u64)
+                .saturating_mul(32 + 24 * self.hidden.len() as u64 + self.key_work_bytes(len)),
+        );
         let room = ctx.memory_room().saturating_add(paid);
         let spill_room = room
             .saturating_sub(self.writer_bytes())
@@ -215,6 +213,20 @@ impl External {
             spill_room.max(room / 2)
         };
         data > 256 << 20 || peak >= self.threshold.min(available)
+    }
+
+    /// Run sizing is a hint. Each decoder separately admits any heap
+    /// payloads, and falls back to smaller pieces under pressure.
+    fn key_work_bytes(&self, len: usize) -> u64 {
+        // A short run evaluates row by row and keeps its original
+        // per-key allowance. Only bulk sorts use the distinct decoder.
+        if len < crate::sparql::exprcache::MIN_ROWS {
+            return 160 * self.key_count() as u64;
+        }
+        let slot = size_of::<Option<crate::sparql::value::Value>>();
+        let ids = 2 * size_of::<Id>() + size_of::<u32>();
+        let lookup = size_of::<(u8, u64)>() + size_of::<crate::vocab::numeric::Numeric>();
+        (slot + ids + lookup) as u64 * self.key_count() as u64
     }
 
     fn raw_scratch_bytes(bytes: u64, rows: usize) -> u64 {
@@ -238,8 +250,14 @@ impl External {
 
     fn run_bytes(&self) -> u64 {
         // Include the Arc header and capacity for run handles during Vec growth.
-        let handles = size_of::<SpillRun>() + 2 * size_of::<usize>() + 4 * size_of::<Run>();
-        handles as u64 + self.query.file_key_bytes()
+        self.merge_run_bytes() + 3 * size_of::<Run>() as u64
+    }
+
+    /// During a merge the pass admits the old and new vectors separately.
+    /// Each file needs only one handle for the group or final run list.
+    fn merge_run_bytes(&self) -> u64 {
+        let bytes = size_of::<SpillRun>() + 2 * size_of::<usize>() + size_of::<Run>();
+        bytes as u64 + self.query.file_key_bytes()
     }
 
     /// The bytes a decoded row of a run takes in the merge, with its key values.
@@ -274,7 +292,7 @@ impl External {
             table.cols.push(column);
         }
         charge.resize(capacity_bytes(&table))?;
-        let per_row = (self.columns.len() as u64 * 24 + 32 + 160 * self.key_count() as u64).max(1);
+        let per_row = (self.columns.len() as u64 * 24 + 32 + self.key_work_bytes(table.len)).max(1);
         let mut piece = usize::MAX;
         let mut at = 0;
         while at < table.len {
@@ -398,7 +416,8 @@ impl External {
                 .saturating_add((rows as u64).saturating_mul(width as u64 * 8))
         };
         let mut rows = 0u64;
-        let mut now = Merger::structure_bytes(group.len()).saturating_add(largest as u64 * 8);
+        let mut now = Merger::structure_bytes(group.len())
+            .saturating_add(SpillReader::decode_scratch_bytes(largest));
         for run in group {
             rows = rows.saturating_add(run.file.rows());
             let n = run.file.max_frame_rows();
@@ -410,14 +429,14 @@ impl External {
         }
         let compact = rows.min(self.frame_rows as u64) as usize;
         // Bound every future head by the largest frame we could be
-        // introducing. One reader at a time needs a temporary decode
-        // column alongside the IDs and retained compressed payloads.
+        // introducing. One reader at a time needs varints and a temporary
+        // decode column alongside the IDs and retained compressed payloads.
         let bound = compact.max(original);
         let payload = self.query.frame_payload_bytes(width, bound);
         let later = output(original)
             .saturating_add(Merger::structure_bytes(fan_in))
             .saturating_add(head(bound, payload).saturating_mul(fan_in as u64))
-            .saturating_add(bound as u64 * 8);
+            .saturating_add(SpillReader::decode_scratch_bytes(bound));
         let room = ctx.memory_room();
         if later <= room && now.saturating_add(output(compact)) <= room {
             compact
@@ -466,12 +485,17 @@ impl External {
                     .saturating_add(outputs)
                     .saturating_mul(size_of::<Run>()) as u64,
             )?;
+            // The run list no longer grows by doubling. Return its growth
+            // allowance only after admitting the full capacity above.
+            for run in &mut runs {
+                run._credit.resize(self.merge_run_bytes())?;
+            }
             let mut old = std::mem::take(&mut runs).into_iter();
             runs.try_reserve_exact(outputs)
                 .map_err(|_| ctx.memory_exceeded(u64::MAX))?;
             while old.len() > 1 {
                 let group: Vec<_> = old.by_ref().take(fan_in).collect();
-                let credit = OwnedCharge::new(ctx, self.run_bytes())?;
+                let credit = OwnedCharge::new(ctx, self.merge_run_bytes())?;
                 let short = group
                     .iter()
                     .map(|r| usize::from(r.file.source_frame_rows))

@@ -2139,3 +2139,30 @@ fn geo_search_join_knn_and_spatialf_cumulative_credit_strict_decode() {
         } ORDER BY ?d LIMIT 1";
     run_select_both_modes(&knn_store, knn_q, 64 * 1024, "geo knn refusal", false);
 }
+
+#[test]
+fn history_commit_is_admitted_even_when_the_pattern_rejects_every_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), Default::default()).unwrap();
+    store.change_log().unwrap().set_background(false);
+    super::update::update(
+        &store,
+        &format!(
+            "INSERT DATA {{ <urn:s> <urn:p> \"{}\" }}",
+            "x".repeat(1 << 20)
+        ),
+        &Default::default(),
+    )
+    .unwrap();
+    store.flush_change_log().unwrap();
+    let q = "PREFIX hist: <urn:x-sparkles:history#>
+        SELECT ?s { SERVICE hist:changes { << ?s <urn:p> ?s >> hist:op ?op } }";
+    run_select_both_modes(
+        &store,
+        q,
+        128 << 10,
+        "filtered oversized history commit",
+        false,
+    );
+    run_select_both_modes(&store, q, 32 << 20, "filtered history control", true);
+}

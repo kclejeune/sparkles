@@ -5,10 +5,9 @@
 //! is a finding: heap above the ledger is an undercharge and ledger above the heap an
 //! overcharge.
 //!
-//! The allowances are the measured excess of each fixture rounded up, so a change that
-//! drops a charge or charges past an allocation's free fails the fixture. A fixture
-//! whose finding is known and owned by a roadmap item names the item beside its
-//! allowance. `AUDIT_PRINT=1` prints every reading.
+//! Every operator uses the same exact allowance. The optional exact
+//! realloc meter also distinguishes growth that the allocator does in place.
+//! Set `AUDIT_PRINT=1` to print each reading.
 
 use super::common::heap::{self, Allowance, Audit};
 use oxrdfio::RdfFormat;
@@ -272,123 +271,6 @@ fn spilled(plan: &str, operator: &str) -> Result<u64, String> {
     }
 }
 
-/// The allowance of each fixture. An operator whose charges follow its allocations
-/// gets [`Allowance::EXACT`]. A fixture with a known finding gets the measured excess
-/// rounded up, under the roadmap item that owns it, so a change that makes the finding
-/// worse fails and one that fixes it shows as a lower reading with `AUDIT_PRINT=1`.
-fn allowance(name: &str) -> Allowance {
-    const K: i64 = 1 << 10;
-    let exact = Allowance::EXACT;
-    match name {
-        // item 1184: a leaf scan charges about 1 MiB that an in-memory store never
-        // allocates
-        "leaf scan" => Allowance {
-            over: 1100 * K,
-            peak: 1100 * K,
-            ..exact
-        },
-        // item 1192: the filter's charge for a batch of 4,096 rows stands several times
-        // above what it allocates
-        "filter" => Allowance {
-            peak: 600 * K,
-            ..exact
-        },
-        // item 1187: the filter's expression charges the decode of its values at the
-        // bound of `Ctx::decoded_bytes`, several times what it allocates
-        "filter expression" => Allowance {
-            peak: 2400 * K,
-            ..exact
-        },
-        // item 1185: the grouping's state is charged after it grows, and its charge and
-        // a string aggregate's stay above what they hold
-        // and a table that the allocator grows in place, which `AUDIT_REALLOC=exact`
-        // counts at its larger size alone, leaves its charge for the old and new tables
-        // above five quarters of the heap's peak
-        "group by" => Allowance {
-            under: 96 * K,
-            over: 460 * K,
-            peak: if exact_realloc() { 256 * K } else { exact.peak },
-        },
-        "group count" => Allowance {
-            under: 128 * K,
-            ..exact
-        },
-        "ordered group" => Allowance {
-            under: 800 * K,
-            ..exact
-        },
-        "group concat" => Allowance {
-            under: 20 * K,
-            over: 1100 * K,
-            peak: 420 * K,
-        },
-        // item 1320: cursor BIND reuse charges a batch that its map answers 68 bytes a
-        // row for vectors and pending entries it sizes by the batch, and rounds the
-        // map's retained charge up to a reservation step, several times what a map of
-        // 97 dense integers holds
-        "bind" => Allowance {
-            over: 64 * K,
-            peak: 352 * K,
-            ..exact
-        },
-        // item 1186: top-k keeps a charge for slots it no longer holds
-        "top k" => Allowance {
-            over: 72 * K,
-            ..exact
-        },
-        // item 1187: the in-memory sort's decode of its keys charges each distinct value
-        // 128 bytes and its term eight times the key's length and 128 bytes more,
-        // several times what it allocates for these keys
-        "sort" => Allowance {
-            peak: 8000 * K,
-            ..exact
-        },
-        // item 1188: a transitive path holds state outside its ledger inside a pull
-        "transitive path" => Allowance {
-            under: 52 * K,
-            ..exact
-        },
-        // items 1190 and 1192: the streamed change-log reader stays within its ledger
-        // except for small uncharged scratch, and overcharges per-change quad_bytes
-        // that count term Arcs shared with the record (bounded per page)
-        "history" => Allowance {
-            under: 16 * K,
-            over: 260 * K,
-            ..exact
-        },
-        // The reader charges the heap and its sorted output together, then
-        // releases the heap. A single 256-hit page holds the term columns and
-        // transient decode buffers. Tantivy also has small searcher scratch.
-        "text" => Allowance {
-            under: 24 * K,
-            over: 112 * K,
-            peak: 96 * K,
-        },
-        // X19's growth rule charges a block that the allocator grows in place as a
-        // move, its old and new bytes together, and `AUDIT_REALLOC=exact` counts such
-        // a block once, at its larger size. The row arena of DISTINCT grows in place
-        // at its peak here, so only that mode reads the rule's cost.
-        "distinct two columns" if exact_realloc() => Allowance {
-            peak: 192 * K,
-            ..exact
-        },
-        // item 1185: the spilling grouping holds its partitions' state outside its
-        // ledger inside a pull and keeps a charge above what it holds after it
-        "group spilled" => Allowance {
-            under: 24 * K,
-            over: 140 * K,
-            ..exact
-        },
-        // item 1192: the spilling hash join holds a few KiB beyond the exact allowance
-        // inside a pull
-        "hash join spilled" => Allowance {
-            under: 24 * K,
-            ..exact
-        },
-        _ => exact,
-    }
-}
-
 /// Whether the meter counts a block grown in place at its larger size alone.
 fn exact_realloc() -> bool {
     std::env::var("AUDIT_REALLOC").is_ok_and(|v| v == "exact")
@@ -396,16 +278,6 @@ fn exact_realloc() -> bool {
 
 fn run(s: &Store, q: &str, granted: bool, batch: usize) -> Audit {
     run_under_with_opt(s, q, granted, batch, 256 << 20, None, None)
-}
-
-fn run_with_opt(
-    s: &Store,
-    q: &str,
-    granted: bool,
-    batch: usize,
-    optimizations: Option<Optimizations>,
-) -> Audit {
-    run_under_with_opt(s, q, granted, batch, 256 << 20, None, optimizations)
 }
 
 /// [`run`] under a budget of `budget` bytes, spilling to `spill` when it is given.
@@ -481,23 +353,64 @@ fn every_cursor_operator_holds_its_ledger_and_no_more() {
             half_join_lower: false,
             ..Optimizations::ALL
         });
+        // Audit the leaf's owned rows. A shared batch pins cache columns
+        // allocated before this window. The root scan unit test checks their
+        // charge directly against the decoded columns under a finite cap.
+        let budget = if operator == "IndexScan" {
+            512 << 10
+        } else {
+            256 << 20
+        };
         for (granted, mode) in [(false, "local"), (true, "granted")] {
             for batch in [256, 4096] {
                 // Two runs warm what the store keeps between queries.
-                let mut a = run_with_opt(&s, q, granted, batch, opt);
-                for _ in 0..2 {
-                    a = run_with_opt(&s, q, granted, batch, opt);
-                }
+                let audit = || run_under_with_opt(&s, q, granted, batch, budget, None, opt);
+                audit();
+                audit();
+                let a = audit();
                 print(name, &format!("{mode}/{batch}"), &a);
                 assert!(a.rows > 0, "{name}: no rows");
                 if let Err(e) = target(&a.plan, operator, native) {
                     panic!("{name}: {e}");
                 }
-                found.extend(a.check(&format!("{name} ({mode}, batch {batch})"), &allowance(name)));
+                found.extend(a.check(
+                    &format!("{name} ({mode}, batch {batch})"),
+                    &Allowance::EXACT,
+                ));
             }
         }
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// Check the eager row count and that the ledger peak stays within the
+/// budget. D10 item 453 tracks heap parity for the eager arithmetic FILTER.
+#[test]
+fn eager_order_and_filter_fit_their_decoded_keys() {
+    let _serial = heap::serial();
+    let s = store(20_000);
+    for (name, rows, budget) in [
+        ("sort", 20_000, 5 << 20),
+        ("filter expression", 9_476, 2 << 20),
+    ] {
+        let q = FIXTURES.iter().find(|f| f.0 == name).unwrap().1;
+        let opts = QueryOptions {
+            no_cache: true,
+            max_memory_bytes: Some(budget),
+            ..Default::default()
+        };
+        let measure = || {
+            let result = sparkles_core::sparql::query(s.snapshot(), q, &opts).unwrap();
+            (result.len(), result.mem_peak_bytes)
+        };
+        measure();
+        let ((count, ledger), peak) = heap::peak(measure);
+        assert_eq!(count, rows);
+        assert!(ledger <= budget);
+        if std::env::var_os("AUDIT_PRINT").is_some() {
+            println!("EAGER {name} rows={count} peak={peak} ledger={ledger}");
+        }
+    }
 }
 
 fn audit_spill() -> (tempfile::TempDir, Arc<Spill>) {
@@ -543,7 +456,7 @@ const SPILLED: &[(&str, &str, u64, &str, bool)] = &[
     (
         "group spilled",
         "SELECT ?o (COUNT(*) AS ?c) (SUM(?v) AS ?t) { ?s <urn:q> ?o . ?s <urn:p> ?v } GROUP BY ?o",
-        1 << 20,
+        640 << 10,
         "GroupBy",
         false,
     ),
@@ -673,7 +586,10 @@ fn audit_spills(sort: bool) {
                 if let Err(e) = spilled(&a.plan, operator) {
                     panic!("{name} ({mode}, batch {batch}): {e}");
                 }
-                found.extend(a.check(&format!("{name} ({mode}, batch {batch})"), &allowance(name)));
+                found.extend(a.check(
+                    &format!("{name} ({mode}, batch {batch})"),
+                    &Allowance::EXACT,
+                ));
                 if name == "sort spilled" {
                     // Stop at the first frame checksum, before decoding merge keys.
                     // A large merge heap must not hide excessive run-writing credit.
@@ -698,7 +614,7 @@ fn audit_spills(sort: bool) {
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
-/// Pin the pre-change budgets of the sorter and check every output key.
+/// Pin the admitted budgets of the sorter and check every output key.
 /// The fixture's multiplier is odd, so the 4096 names form a permutation.
 #[test]
 fn spilled_sort_keeps_its_order_and_budget() {
@@ -737,8 +653,8 @@ fn spilled_sort_keeps_its_order_and_budget() {
         Ok(())
     });
     assert_eq!(spill.reserved_bytes(), 0);
-    // At 55cfccef0 the sorter fitted every step from 64 KiB.
-    assert_eq!(fit, (64..=512).step_by(16).collect::<Vec<_>>());
+    // The settled keys leave room for the next merge head at 48 KiB.
+    assert_eq!(fit, (48..=512).step_by(16).collect::<Vec<_>>());
 }
 
 /// The plan checks fail a spill counted only on a child, a target whose counter is zero,
@@ -820,7 +736,7 @@ fn the_history_reader_holds_its_ledger_and_no_more() {
         }
         print("history", if granted { "granted" } else { "local" }, &a);
         assert_eq!(a.rows, 640);
-        found.extend(a.check("history", &allowance("history")));
+        found.extend(a.check("history", &Allowance::EXACT));
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
@@ -855,7 +771,7 @@ fn the_text_reader_holds_its_ledger_and_no_more() {
         }
         print("text", if granted { "granted" } else { "local" }, &a);
         assert!(a.rows > 0);
-        found.extend(a.check("text", &allowance("text")));
+        found.extend(a.check("text", &Allowance::EXACT));
         // All 5,000 documents tie on the same term. The global top eight must
         // fit without allocating all matches, even for single-row pulls.
         let ranked = q.replace("text:query \"fox\"", "text:query (\"fox\" 8)");

@@ -17,6 +17,24 @@ use crate::store::diff::{key_quad, visible_key};
 use crate::store::history_query::{HistoryChange, HistoryQuery};
 use std::cell::Cell;
 
+/// The quad is stored inline in the page. Retain its strings and boxes
+/// after decoding, releasing the temporary key conversion allowance.
+fn quad_payload(quad: &oxrdf::Quad) -> u64 {
+    let subject = match &quad.subject {
+        oxrdf::NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+        oxrdf::NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+    };
+    let graph = match &quad.graph_name {
+        oxrdf::GraphName::NamedNode(n) => n.as_str().len(),
+        oxrdf::GraphName::BlankNode(b) => b.as_str().len(),
+        oxrdf::GraphName::DefaultGraph => 0,
+    };
+    (subject
+        + quad.predicate.as_str().len()
+        + graph
+        + crate::access::preparation::term_heap_bytes(&quad.object)) as u64
+}
+
 /// A history reader's hold on the commits from `at` on (see [`ChangeLog`]'s `pins`).
 pub(crate) struct LogPin {
     log: Arc<ChangeLog>,
@@ -316,7 +334,8 @@ impl HistoryPages {
                     return Ok(true);
                 }
             }
-            let mut add_bytes = quad_bytes(k);
+            let bound = quad_bytes(k);
+            let mut add_bytes = bound;
             if changes.last().is_none_or(|l| !Arc::ptr_eq(&l.commit, c)) {
                 // the commit's metadata stays with the page once its record is gone
                 add_bytes += arc_slice_bytes(std::mem::size_of::<ChangeCommit>())
@@ -347,12 +366,17 @@ impl HistoryPages {
             held.admit()?;
             check()?;
             if let Some(quad) = key_quad(k) {
+                let retained = quad_payload(&quad);
+                debug_assert!(retained <= bound);
+                held.page.set(held.page.get() - bound + retained);
                 changes.push(HistoryChange {
                     commit: c.clone(),
                     op,
                     quad,
                 });
                 held.len.set(changes.len());
+            } else {
+                held.page.set(held.page.get() - add_bytes);
             }
             // a page that reaches its limit stops at once: the caller refuses it
             if changes.len() >= limit {
@@ -390,7 +414,11 @@ impl HistoryPages {
                     full: &mut full,
                 }),
                 &mut visit,
-            )?;
+            ).map_err(|err| match err {
+                Error::Io(io) if io.kind() == std::io::ErrorKind::NotFound && self.pin.is_some() =>
+                    Error::Conflict("a pinned history segment was deleted during the read, possibly by branch or dataset deletion".into()),
+                other => other,
+            })?;
             false
         };
         drop(visit);

@@ -918,6 +918,28 @@ fn schema_of_graph_with(
     RdfsSchema::from_triples_controlled(&triples, check)
 }
 
+/// A caller may supply names that the SPARQL grammar cannot spell. Only
+/// variables in the original algebra can receive a substitution. In
+/// particular, a renamed blank node may still be a list head and the
+/// subject of a stored triple after the rewrite splits their patterns.
+pub(super) fn initial_bindings<'a>(
+    ctx: &Ctx,
+    original: &GraphPattern,
+    bindings: &'a [(String, Term)],
+) -> impl Iterator<Item = &'a (String, Term)> {
+    let names =
+        (!bindings.is_empty() && ctx.rdfs.as_ref().is_some_and(|s| !s.is_empty())).then(|| {
+            let mut names = HashSet::new();
+            collect_all_var_names(original, &mut names);
+            names
+        });
+    bindings.iter().filter(move |(name, _)| {
+        names
+            .as_ref()
+            .is_none_or(|names| names.contains(name.trim_start_matches(['?', '$'])))
+    })
+}
+
 /// The query pattern with RDFS on read applied, when the context has a schema.
 /// `initial_bindings` names are reserved so freshly generated variables never collide with
 /// externally bound variables.

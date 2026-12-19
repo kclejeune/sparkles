@@ -202,8 +202,8 @@ fn root_scan_answers_at_every_larger_budget() {
     }
 }
 
-/// 40,000 subjects with one value each, the first a literal of 300 KiB.
-fn large_literal() -> Store {
+/// 40,000 subjects with one value each, the first a literal of `literal_kib` KiB.
+fn large_literal(literal_kib: usize) -> Store {
     let store = Store::in_memory(StoreOptions {
         result_cache_bytes: 0,
         ..StoreOptions::default()
@@ -211,7 +211,7 @@ fn large_literal() -> Store {
     let mut data = String::new();
     for i in 0..40_000 {
         let value = if i == 0 {
-            "x".repeat(300 << 10)
+            "x".repeat(literal_kib << 10)
         } else {
             format!("v{i}")
         };
@@ -236,7 +236,7 @@ fn large_literal() -> Store {
 /// 1,280 KiB.
 #[test]
 fn root_scan_decoding_a_large_literal_answers_at_every_larger_budget() {
-    let store = large_literal();
+    let store = large_literal(300);
     for mode in [ExecutionMode::Streaming, ExecutionMode::Auto] {
         let answered = monotone(
             &store,
@@ -247,4 +247,67 @@ fn root_scan_decoding_a_large_literal_answers_at_every_larger_budget() {
         );
         assert!(answered > 0, "{mode:?}");
     }
+}
+
+/// A 1,344 KiB literal crosses the fixed block-plus-batch sharing threshold (~1,157 KiB).
+/// Bounding the shared-block headroom by the store's maximum row decode size keeps
+/// streaming and automatic execution monotone across the sharing transition.
+#[test]
+fn root_scan_decoding_a_very_large_literal_answers_at_every_larger_budget() {
+    let store = large_literal(1_344);
+    for mode in [ExecutionMode::Streaming, ExecutionMode::Auto] {
+        let answered = monotone(
+            &store,
+            "SELECT ?s ?v WHERE { ?s <urn:p> ?v }",
+            mode,
+            (1_536..=4_096).step_by(128),
+            false,
+        );
+        assert!(answered > 0, "{mode:?}");
+    }
+}
+
+/// Single-column native JSON streaming holds vocabulary reconstruction scratch beside
+/// term decode credit. Bounding headroom by both keeps one-column scans monotone across
+/// the sharing transition for a 1,344 KiB literal.
+#[test]
+fn root_scan_single_column_native_json_writer_answers_at_every_larger_budget() {
+    let store = large_literal(1_344);
+    let query = "SELECT ?v WHERE { ?s <urn:p> ?v }";
+    let mut first: Option<u64> = None;
+    for kib in (2_048..=20_480).step_by(1_024) {
+        let options = QueryOptions {
+            max_memory_bytes: Some(kib * KIB),
+            no_cache: true,
+            ..Default::default()
+        };
+        let result = query_execution(
+            store.snapshot(),
+            query,
+            &options,
+            &CursorOptions::default(),
+            ExecutionMode::Streaming,
+        )
+        .and_then(|exec| match exec {
+            QueryExecution::Select(mut cursor) => {
+                sparkles_core::sparql::results::write_cursor_native_json(
+                    &mut cursor,
+                    std::io::sink(),
+                    None,
+                    None,
+                )
+                .map(|_| ())
+            }
+            _ => unreachable!("streaming SELECT returns Select cursor"),
+        });
+        match (first, result) {
+            (None, Ok(())) => first = Some(kib),
+            (None, Err(_)) => continue,
+            (Some(_), Ok(())) => {}
+            (Some(at), Err(e)) => {
+                panic!("native JSON writer answered at {at} KiB and was refused at {kib} KiB: {e}")
+            }
+        }
+    }
+    assert!(first.is_some(), "expected single-column writer to answer");
 }

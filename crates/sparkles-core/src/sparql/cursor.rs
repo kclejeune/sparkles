@@ -599,14 +599,6 @@ impl QueryBatch {
         super::output::OutputBudget::new(self.inner.ctx.clone())
     }
 
-    /// Legacy uncredited encoder decode. This does not return a retained query
-    /// output owner and cannot be used as a bounded output helper. Its native
-    /// caller must retain separately admitted encoding storage through the actual
-    /// foreign copy/free point; use [`QueryBatch::term`] for retained cells.
-    pub fn transient_term(&self, key: u64) -> Option<Term> {
-        self.inner.ctx.transient_batch_term(Id(key))
-    }
-
     /// A key of the cell's term that is the same for every cell of the query that holds
     /// the same internal id, so that a writer can encode each term once without decoding
     /// it first. UNDEF is None. Two keys can still name equal terms.
@@ -6209,11 +6201,13 @@ impl Operator {
                                 .saturating_add(b.table.width() as u64 * 40 + 128),
                         )?;
                     }
-                    // Scratch vectors and a possible new BIND column coexist with input.
-                    let scratch = OwnedCharge::new(
-                        ctx,
-                        b.table.len as u64 * 16 + ctx.nvars() as u64 * 16 + 128,
-                    )?;
+                    // FILTER admits its own variable map, distinct slots
+                    // and decode buffers. Keep the final mask through compaction.
+                    let scratch = if matches!(node.kind, Kind::Filter(_)) {
+                        b.table.len as u64 + 128
+                    } else {
+                        b.table.len as u64 * 16 + ctx.nvars() as u64 * 16 + 128
+                    };
                     let mut report = ExprReport::default();
                     let reused = match (&mut self.bind_reuse, &node.kind) {
                         (Some(reuse), Kind::Extend(target, expr)) => {
@@ -6228,6 +6222,7 @@ impl Operator {
                         _ => false,
                     };
                     if !reused {
+                        let _scratch = OwnedCharge::new(ctx, scratch)?;
                         if let (Some(reuse), Kind::Extend(target, expr)) =
                             (&mut self.bind_reuse, &node.kind)
                         {
@@ -6249,7 +6244,6 @@ impl Operator {
                         }
                     }
                     b.reconcile()?;
-                    drop(scratch);
                     self.done = self.children[0].done;
                     if self.done
                         && let Some(reuse) = &mut self.bind_reuse
@@ -6818,6 +6812,19 @@ impl Scan {
             // The batches of one block share it and one charge of its decoded columns,
             // which last while any of them is held.
             let bytes = block.decoded_bytes() + 512;
+            // Leave room for another block and one batch after pinning this
+            // block. Subsequent batches already include its charge in live bytes.
+            let pin = if base.shared.is_some() { 0 } else { bytes };
+            let output_bytes =
+                cap as u64 * (vars.len() as u64 * 8 + 16) + ctx.nvars() as u64 * 16 + 4096;
+            let room = crate::index::BLOCK_ROWS as u64 * 32 + 512;
+            let decode_headroom = ctx.max_row_decode_headroom(vars.len());
+            if ctx.memory_room().saturating_sub(pin)
+                < room.max(decode_headroom).saturating_add(output_bytes)
+            {
+                base.unshare();
+                return Ok(SharedAttempt::Unsupported);
+            }
             let batch = match &base.shared {
                 Some(shared) => {
                     let shared = shared.clone();
@@ -6830,16 +6837,6 @@ impl Scan {
                     }
                 }
                 None => {
-                    // Leave room for consumers' decoding scratch and an owned fallback.
-                    // The room asked for is a whole block's columns, whatever this block
-                    // decoded, so that sharing starts at the budgets it always did and
-                    // never holds more than it did there.
-                    let output_bytes =
-                        cap as u64 * (vars.len() as u64 * 8 + 16) + ctx.nvars() as u64 * 16 + 4096;
-                    let room = crate::index::BLOCK_ROWS as u64 * 32 + 512;
-                    if ctx.memory_remaining() < room.saturating_add(output_bytes) {
-                        return Ok(SharedAttempt::Unsupported);
-                    }
                     let Ok(charge) = OwnedCharge::new(ctx, bytes) else {
                         return Ok(SharedAttempt::Unsupported);
                     };
@@ -8048,6 +8045,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bounded_root_scan_leaves_room_for_a_large_first_term() {
+        use crate::io::Source;
+        let store = crate::store::Store::in_memory(Default::default());
+        let mut data = format!("<urn:s00000> <urn:p> \"{}\" .\n", "v".repeat(600 << 10));
+        for i in 1..40_000 {
+            data.push_str(&format!("<urn:s{i:05}> <urn:p> \"v\" .\n"));
+        }
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                oxrdfio::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        store.compact().unwrap();
+        for kib in [1152, 1216, 1280, 1344] {
+            let opts = QueryOptions {
+                max_memory_bytes: Some(kib << 10),
+                no_cache: true,
+                ..Default::default()
+            };
+            let mut cursor = select_cursor(
+                store.snapshot(),
+                "SELECT ?s ?v { ?s <urn:p> ?v }",
+                &opts,
+                &CursorOptions {
+                    batch_rows: 4096,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let batch = cursor.next_batch().unwrap().unwrap();
+            assert!(matches!(batch.inner.buffer, BatchBuffer::Owned(_)));
+            let value = batch.term(0, 1).unwrap().unwrap();
+            assert!(
+                matches!(value.as_term(), oxrdf::Term::Literal(l) if l.value().len() == 600 << 10)
+            );
+        }
+    }
+
     /// A root scan that hands out shared batches keeps the block it reads, charged, while
     /// a writer drops each batch before it pulls the next, charges it once per block, and
     /// gives the charge back when the cursor stops inside the block (item 1039).
@@ -8078,25 +8116,38 @@ mod tests {
         let mut cursor = select_cursor(
             store.snapshot(),
             "SELECT ?s ?v WHERE { ?s <urn:name> ?v }",
-            &QueryOptions::default(),
+            &QueryOptions {
+                max_memory_bytes: Some(8 << 30),
+                no_cache: true,
+                ..Default::default()
+            },
             &options,
         )
         .unwrap();
         let baseline = cursor.ctx.live_bytes();
-        let block = BLOCK_ROWS as u64 * 32 + 512;
-        let mut held = Vec::new();
+        let mut first = None;
         for _ in 0..3 {
             let batch = cursor.next_batch().unwrap().unwrap();
-            assert!(matches!(batch.inner.buffer, BatchBuffer::Shared(_)));
+            let BatchBuffer::Shared(view) = &batch.inner.buffer else {
+                panic!("an ordinary finite cap should share the block");
+            };
+            let pinned = view
+                .shared
+                .block
+                .cols
+                .iter()
+                .map(|col| col.len() * size_of::<Id>())
+                .sum::<usize>() as u64;
+            assert!(pinned >= BLOCK_ROWS as u64 * 8);
+            assert_eq!(view.shared._charge.bytes(), pinned + 512);
+            let handle = Arc::downgrade(&view.shared);
+            assert!(std::sync::Weak::ptr_eq(
+                first.get_or_insert_with(|| handle.clone()),
+                &handle
+            ));
             drop(batch);
-            held.push(cursor.ctx.live_bytes() - baseline);
+            assert_eq!(cursor.ctx.live_bytes() - baseline, pinned + 512);
         }
-        // The scan reads two columns of the block, 16 bytes a row.
-        assert!(
-            held[0] >= BLOCK_ROWS as u64 * 8 && held[0] <= block,
-            "the block's charge between batches: {held:?}"
-        );
-        assert!(held.iter().all(|&h| h == held[0]), "{held:?}");
         cursor.close();
         assert!(
             cursor.ctx.live_bytes() <= baseline,

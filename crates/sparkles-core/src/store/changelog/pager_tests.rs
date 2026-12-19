@@ -1457,6 +1457,30 @@ fn newest_page_skips_an_oversized_older_body_and_accounts_for_offset_growth() {
     store.flush_change_log().unwrap();
     assert_eq!(normal.status().segments, 1);
     let ro = read_only(dir.path(), normal, 35, 35);
+    // The newest two rows exhaust the row budget before the large
+    // record is reached. Walking the prefix must not decode that body.
+    use crate::sparql::{CursorOptions, QueryOptions, select_cursor};
+    let snapshot = |log| {
+        Arc::new(
+            crate::store::SnapshotBuilder::of_base(&store.snapshot())
+                .change_log(Some(log))
+                .build(),
+        )
+    };
+    let query = "PREFIX hist: <urn:x-sparkles:history#>
+        SELECT ?op { SERVICE hist:changes { << ?s ?p ?o >> hist:op ?op ; hist:order hist:descending } }";
+    let opts = QueryOptions {
+        max_rows: Some(1),
+        max_memory_bytes: Some(512 << 10),
+        no_cache: true,
+        ..Default::default()
+    };
+    let mut cursor =
+        select_cursor(snapshot(ro.clone()), query, &opts, &Default::default()).unwrap();
+    assert!(
+        matches!(cursor.next_batch(), Err(Error::BudgetExceeded(b)) if b.kind == crate::error::BudgetKind::Rows)
+    );
+    drop(cursor);
     let mut retained = 0;
     for to in [16, 17, 33] {
         let q = HistoryQuery {
@@ -1485,4 +1509,53 @@ fn newest_page_skips_an_oversized_older_body_and_accounts_for_offset_growth() {
             Err(Error::BudgetExceeded(_))
         ));
     }
+    // One full page ends inside this same segment. Only the offsets,
+    // not the page's records, must survive until the following pull.
+    let body: String = (0..4096)
+        .map(|i| format!("<urn:x{i}> <urn:p> {i} . "))
+        .collect();
+    upd(&store, &format!("INSERT DATA {{ {body} }}"));
+    store.flush_change_log().unwrap();
+    assert_eq!(normal.status().segments, 1);
+    let ro = read_only(dir.path(), normal, 36, 36);
+    let q = query.replace("hist:order", "hist:from 2 ; hist:order");
+    let mut cursor = select_cursor(
+        snapshot(ro),
+        &q,
+        &QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        },
+        &CursorOptions {
+            batch_rows: 4096,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let meter = cursor.memory_meter();
+    assert_eq!(cursor.next_batch().unwrap().unwrap().len(), 4096);
+    let between = meter.live_bytes();
+    assert_eq!(cursor.next_batch().unwrap().unwrap().len(), 34);
+    assert!(cursor.next_batch().unwrap().is_none());
+    assert!(between >= meter.live_bytes() + retained);
+}
+
+#[test]
+fn deletion_during_a_pinned_read_reports_a_history_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), options()).unwrap();
+    fill(&store);
+    let log = store.change_log().unwrap();
+    let mut pages = log.pages(HistoryQuery::default(), 36).unwrap();
+    assert!(
+        !pages
+            .next(1, usize::MAX, &mut |_| Ok(()))
+            .unwrap()
+            .changes
+            .is_empty()
+    );
+    // Remove the log as a dataset deletion would while the store is live.
+    std::fs::rename(dir.path().join(CHANGES_DIR), dir.path().join("deleted")).unwrap();
+    assert!(matches!(pages.next(4096, usize::MAX, &mut |_| Ok(())),
+        Err(Error::Conflict(message)) if message.contains("deleted")));
 }

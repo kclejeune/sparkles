@@ -2568,11 +2568,12 @@ fn run_delete_insert(
     if let Some(r) = &req.opts.rdfs {
         ctx.rdfs = Some(r.schema_in_ctx(&ctx)?);
     }
+    let initial = crate::sparql::rdfs::initial_bindings(&ctx, pattern, &req.opts.initial_bindings);
     let pattern = super::rdfs::apply(&ctx, pattern, &req.opts.initial_bindings);
     // list bindings were joined by the parser (see `parse_update`)
     let mut planner = Planner::new(&ctx);
     // initial bindings: substitute variables in the WHERE clause
-    for (name, term) in &req.opts.initial_bindings {
+    for (name, term) in initial {
         planner.bind_initial(name, term);
     }
     let node = planner.plan(&pattern, &ActiveGraph::Default, Vec::new())?;
@@ -3905,9 +3906,14 @@ mod hoist_stream_differential_tests {
                 if let Some(r) = &req.opts.rdfs {
                     ctx.rdfs = Some(r.schema_in_ctx(&ctx)?);
                 }
+                let initial = crate::sparql::rdfs::initial_bindings(
+                    &ctx,
+                    pattern,
+                    &req.opts.initial_bindings,
+                );
                 let pattern = crate::sparql::rdfs::apply(&ctx, pattern, &req.opts.initial_bindings);
                 let mut planner = Planner::new(&ctx);
-                for (name, term) in &req.opts.initial_bindings {
+                for (name, term) in initial {
                     planner.bind_initial(name, term);
                 }
                 let node = planner.plan(&pattern, &ActiveGraph::Default, Vec::new())?;

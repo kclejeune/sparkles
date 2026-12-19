@@ -47,6 +47,7 @@
 
 use crate::error::{Budget, BudgetKind, Error, Result};
 use crate::id::Id;
+use crate::sparql::ctx::{Ctx, RetainedCharge};
 use parking_lot::Mutex;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -755,6 +756,21 @@ impl QuerySpill {
         frame.saturating_mul(3).saturating_add(scratch as u64)
     }
 
+    /// Reserve the key before creating it and the finished run before
+    /// publishing it. The last reader may outlive every partition handle.
+    pub(crate) fn create_charged(
+        self: &Arc<Self>,
+        ctx: &Ctx,
+        kind: SpillKind,
+        columns: usize,
+    ) -> Result<SpillWriter> {
+        let run = (size_of::<SpillRun>() + 2 * size_of::<usize>()) as u64;
+        let credit = ctx.retained_charge(run + self.file_key_bytes())?;
+        let mut writer = self.create(kind, columns)?;
+        writer.file_credit = credit;
+        Ok(writer)
+    }
+
     /// Start a spill file of `columns` columns.
     pub fn create(self: &Arc<Self>, kind: SpillKind, columns: usize) -> Result<SpillWriter> {
         let columns_u32 =
@@ -808,6 +824,7 @@ impl QuerySpill {
             buffer: Vec::new(),
             scratch: Vec::new(),
             frame_rows: FRAME_ROWS,
+            file_credit: None,
         };
         writer.bytes = HEADER_BYTES as u64;
         writer.write_bytes(&header)?;
@@ -842,9 +859,17 @@ pub struct SpillWriter {
     scratch: Vec<u8>,
     /// The most rows a frame holds, which bounds what a reader decodes at once.
     frame_rows: usize,
+    file_credit: Option<RetainedCharge>,
 }
 
 impl SpillWriter {
+    /// Release a partition writer's scratch before another partition
+    /// borrows the same frame reservation.
+    pub(crate) fn release_buffers(&mut self) {
+        self.buffer = Vec::new();
+        self.scratch = Vec::new();
+    }
+
     /// Write frames of at most `rows` rows, between 1 and [`FRAME_ROWS`], so that a
     /// merge reading many files at once holds a smaller frame of each.
     pub fn set_frame_rows(&mut self, rows: usize) {
@@ -956,6 +981,7 @@ impl SpillWriter {
             max_frame_rows: self.max_frame_rows,
             source_frame_rows: self.max_frame_rows as u16,
             bytes: std::mem::take(&mut self.bytes),
+            _file_credit: self.file_credit.take(),
         })
     }
 }
@@ -1067,6 +1093,8 @@ pub struct SpillRun {
     /// layout stays available independently of the actual reader bound.
     pub(crate) source_frame_rows: u16,
     bytes: u64,
+    /// Released after the file and its key, including the native context.
+    _file_credit: Option<RetainedCharge>,
 }
 
 impl std::fmt::Debug for SpillRun {
@@ -1186,6 +1214,11 @@ pub struct SpillReader {
 }
 
 impl SpillReader {
+    /// The decompressed varints and one column of decoded deltas coexist.
+    pub(crate) fn decode_scratch_bytes(rows: usize) -> u64 {
+        (rows as u64).saturating_mul(size_of::<u64>() as u64 + 10)
+    }
+
     /// Bytes currently retained in this reader's reusable compressed-frame buffer.
     pub(crate) fn buffer_capacity(&self) -> u64 {
         self.payload.capacity() as u64
@@ -1228,7 +1261,10 @@ impl SpillReader {
         let col_ids = (self.run.columns as u64)
             .saturating_mul(rows as u64)
             .saturating_mul(8);
-        let decode_scratch = (rows as u64).saturating_mul(8);
+        // The decompressed varints coexist with the decoded u64s. Both
+        // buffers are local to this frame and reused across columns.
+        let scratch_rows = if self.run.columns == 0 { 0 } else { rows };
+        let decode_scratch = Self::decode_scratch_bytes(scratch_rows);
         admit(
             reader_bytes
                 .saturating_add(col_meta)
@@ -1237,7 +1273,10 @@ impl SpillReader {
                 .saturating_add(256),
         )?;
         if len > self.payload.capacity() {
-            self.payload.reserve_exact(len - self.payload.len());
+            // The previous payload has been consumed. Free it first so growth
+            // never holds two reader buffers against a single admission.
+            self.release_buffer();
+            self.payload.reserve_exact(len);
         }
         self.payload.resize(len, 0);
         read_at(
@@ -1263,6 +1302,8 @@ impl SpillReader {
         } else {
             len
         };
+        let mut values = vec![0u64; scratch_rows];
+        let mut raw = Vec::with_capacity(scratch_rows * 10);
         let mut columns = Vec::with_capacity(self.run.columns);
         let mut at = 0usize;
         for _ in 0..self.run.columns {
@@ -1275,7 +1316,7 @@ impl SpillReader {
                 .payload
                 .get(at + 4..at + 4 + size)
                 .ok_or_else(|| Error::Corrupt("spill frame: short column".into()))?;
-            let values = crate::index::decode_column(bytes, rows)?;
+            crate::index::decode_frame_with_scratch(bytes, &mut values, &mut raw)?;
             columns.push(values.iter().map(|&v| Id(v)).collect());
             at += 4 + size;
         }
@@ -1338,6 +1379,51 @@ mod tests {
             all.extend_from_slice(&columns[0]);
         }
         Ok(all)
+    }
+
+    #[test]
+    fn cold_full_frame_admits_incompressible_varints_beside_decoded_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill = encrypted_spill(dir.path());
+        let query = Arc::new(spill.query(None));
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut id = 0u64;
+        let column: Vec<_> = (0..FRAME_ROWS)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                // Every positive delta needs ten bytes after zigzag encoding.
+                id = id.wrapping_add((seed >> 2) | (1 << 62));
+                Id(id)
+            })
+            .collect();
+        let mut writer = query.create(SpillKind::SortRun, 1).unwrap();
+        writer.write(&[&column], FRAME_ROWS).unwrap();
+        let run = Arc::new(writer.finish().unwrap());
+        let mut reader = run.reader().unwrap();
+        let mut admitted = 0;
+        let (decoded, stats) = crate::test_alloc::record_alloc_stats(|| {
+            reader
+                .next_frame_with(|bytes| {
+                    admitted = bytes;
+                    Ok(())
+                })
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(decoded.0[0], column);
+        assert_eq!(decoded.1, FRAME_ROWS);
+        assert!(reader.buffer_capacity() > (FRAME_ROWS * 9) as u64);
+        assert!(admitted >= reader.buffer_capacity() + (FRAME_ROWS * (8 + 8 + 10)) as u64);
+        assert!(
+            stats.peak_live as u64 <= admitted,
+            "{stats:?} vs {admitted}"
+        );
+        assert_eq!(
+            stats.net_live as u64,
+            reader.buffer_capacity() + (FRAME_ROWS * size_of::<Id>() + size_of::<Vec<Id>>()) as u64
+        );
     }
 
     #[test]

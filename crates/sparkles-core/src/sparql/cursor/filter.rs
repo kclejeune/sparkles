@@ -149,10 +149,7 @@ impl Filter {
             let Some(mut buffer) = child.next(ctx, &input_options, demand)? else {
                 return Ok(None);
             };
-            let scratch = OwnedCharge::new(
-                ctx,
-                buffer.table.len as u64 * 16 + ctx.nvars() as u64 * 16 + 128,
-            )?;
+            let scratch = OwnedCharge::new(ctx, buffer.table.len as u64 + 128)?;
             buffer.table =
                 exec::apply_unary(ctx, &self.node, buffer.table, &mut Report::default())?;
             buffer.reconcile()?;

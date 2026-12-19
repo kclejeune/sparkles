@@ -154,6 +154,19 @@ impl Table {
         super::ctx::table_bytes(self.len, self.width()) + 64
     }
 
+    /// Admit the same map we allocate, even if a concurrent EXISTS plan
+    /// interns more variables between the reservation and the allocation.
+    pub(super) fn charged_var_map<'a>(
+        &self,
+        ctx: &'a super::ctx::Ctx,
+    ) -> crate::error::Result<(super::ctx::Charge<'a>, Vec<Option<usize>>)> {
+        let len = ctx
+            .nvars()
+            .max(self.vars.iter().map(|&v| v as usize + 1).max().unwrap_or(0));
+        let charge = ctx.charge((len as u64).saturating_mul(size_of::<Option<usize>>() as u64))?;
+        Ok((charge, self.var_map(len)))
+    }
+
     /// Map from variable id to column (indexed by var id).
     pub fn var_map(&self, nvars: usize) -> Vec<Option<usize>> {
         let mut m =

@@ -1751,6 +1751,17 @@ fn an_in_process_call_charges_its_callers_query() {
     assert_eq!(cursor.next_batch().unwrap().unwrap().len(), 64);
     let peak = cursor.stats().mem_peak_bytes;
     assert!(peak >= alone / 2, "caller {peak}, callee alone {alone}");
+    drop(cursor);
+    let callee = query(remote.snapshot(), inner, &o).unwrap();
+    let caller = query(snap.clone(), &q, &o).unwrap();
+    assert!(caller.mem_peak_bytes >= callee.mem_peak_bytes / 2);
+    let tight = QueryOptions {
+        max_memory_bytes: Some(callee.mem_peak_bytes / 4),
+        ..o
+    };
+    assert!(
+        matches!(query(snap, &q, &tight), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory)
+    );
 }
 
 /// A cache hit of nested triple terms is charged the box of every triple at every level,
@@ -2323,4 +2334,40 @@ fn strict_service_streams_first_row_after_chunked_large_head_number_with_open_bo
     );
     gate.open();
     assert!(cursor.next_batch().unwrap().is_none());
+}
+
+#[test]
+fn oversized_remote_solution_is_fatal_in_service_silent_and_lateral() {
+    let s = store();
+    let snap = s.snapshot();
+    let body = format!(r#"{{"head":{{"vars":["o"]}},"results":{{"bindings":[{{"o":{{"type":"literal","value":"{}"}}}}]}}}}"#, "v".repeat(1 << 20)).into_bytes();
+    let ep = Endpoint::start(Arc::new(move || (200, vec![Part::Bytes(body.clone())])));
+    let tight = QueryOptions {
+        max_memory_bytes: Some(512 << 10),
+        ..opts()
+    };
+    for pattern in [
+        "SERVICE <ENDPOINT> { ?s <urn:p> ?o }",
+        "SERVICE SILENT <ENDPOINT> { ?s <urn:p> ?o }",
+        "VALUES ?s { <urn:s> } LATERAL { SELECT ?o WHERE { SERVICE <ENDPOINT> { ?s <urn:p> ?o } } LIMIT 1 }",
+    ] {
+        let q = format!(
+            "SELECT ?o WHERE {{ {} }}",
+            pattern.replace("ENDPOINT", &ep.url)
+        );
+        assert_eq!(eager(&snap, &q, &opts()).unwrap().len(), 1, "{q}");
+        let before = ep.calls.load(Ordering::SeqCst);
+        assert!(
+            matches!(eager(&snap, &q, &tight), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+            "{q}"
+        );
+        assert!(
+            ep.calls.load(Ordering::SeqCst) > before,
+            "refusal before remote read: {q}"
+        );
+        assert!(
+            matches!(streamed(&snap, &q, &tight, &CursorOptions::default()), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
+            "{q}"
+        );
+    }
 }

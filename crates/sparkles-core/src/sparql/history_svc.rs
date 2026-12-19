@@ -574,16 +574,32 @@ fn lookup(ctx: &Ctx, spec: &HistorySpec, vars: &[VarId]) -> Result<Table> {
     if spec.limit == Some(0) {
         return Ok(Table::empty(vars.to_vec()));
     }
-    let r = log.query(&q, ctx.snap.commit)?;
-    ctx.check_rows(r.changes.len())?;
+    // Read through the same pinned pager as the cursor. Keep only the output
+    // table across pages, and stop before a record beyond the caller's limit.
+    let mut remaining = q.limit;
+    let page_credit = ctx.charge(0)?;
+    let mut pages = log.pages_checked(q, ctx.snap.commit, &|| ctx.check())?;
     let mut t = Table::new(vars.to_vec());
     let rows = RowMaker::new(spec, vars);
+    let _row = ctx.charge((vars.len() * size_of::<Id>()) as u64)?;
     let mut row = vec![Id::UNDEF; vars.len()];
-    for c in &r.changes {
-        ctx.check()?;
-        if rows.fill(ctx, c, &mut row) {
-            t.push_row(&row);
+    let mut total = 0usize;
+    while remaining > 0 && !pages.done() {
+        let page = pages.next_checked(4096, remaining, Some(&|| ctx.check()), &mut |b| {
+            page_credit.resize(b)
+        })?;
+        total = total.saturating_add(page.changes.len());
+        ctx.check_rows(total)?;
+        remaining -= page.changes.len();
+        for c in &page.changes {
+            ctx.check()?;
+            if rows.fill(ctx, c, &mut row) {
+                t.push_row(&row);
+            }
+            ctx.check()?;
         }
+        drop(page);
+        pages.page_dropped(&mut |b| page_credit.resize(b))?;
     }
     Ok(t)
 }

@@ -802,6 +802,23 @@ pub(crate) fn decode_column(bytes: &[u8], rows: usize) -> Result<Col> {
 /// Decode the frame `bytes` (a size prefix, then LZ4 of zig-zag delta varints starting
 /// from 0) into all of `out`, with the checks of [`decode_column`].
 pub(crate) fn decode_frame_into(bytes: &[u8], out: &mut [u64]) -> Result<()> {
+    // The varints are decompressed into a buffer each thread keeps. A fresh one per
+    // column made every cold block decode fault in new pages, which was a tenth of a
+    // cold point lookup. A thread keeps at most one column's varints, BLOCK_ROWS * 10
+    // bytes and usually far less.
+    thread_local! {
+        static RAW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    RAW.with_borrow_mut(|raw| decode_frame_with_scratch(bytes, out, raw))
+}
+
+/// A spill reader supplies its own admitted storage for up to ten bytes
+/// per delta, so no thread-local allocation survives the frame charge.
+pub(crate) fn decode_frame_with_scratch(
+    bytes: &[u8],
+    out: &mut [u64],
+    raw: &mut Vec<u8>,
+) -> Result<()> {
     let rows = out.len();
     let bad = |m: &str| Error::Corrupt(format!("block column: {m}"));
     let size = bytes
@@ -814,27 +831,18 @@ pub(crate) fn decode_frame_into(bytes: &[u8], out: &mut [u64]) -> Result<()> {
             "decompressed size {size} is too large for {rows} rows"
         )));
     }
-    // The varints are decompressed into a buffer each thread keeps. A fresh one per
-    // column made every cold block decode fault in new pages, which was a tenth of a
-    // cold point lookup. A thread keeps at most one column's varints, BLOCK_ROWS * 10
-    // bytes and usually far less.
-    thread_local! {
-        static RAW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    if raw.len() < size {
+        raw.resize(size, 0);
     }
-    RAW.with_borrow_mut(|raw| {
-        if raw.len() < size {
-            raw.resize(size, 0);
-        }
-        let raw = &mut raw[..size];
-        let n = lz4_flex::block::decompress_into(&bytes[4..], raw)
-            .map_err(|e| Error::Corrupt(format!("block decompression: {e}")))?;
-        if n != size {
-            return Err(Error::Corrupt(format!(
-                "block decompression: {n} bytes instead of {size}"
-            )));
-        }
-        decode_varints_into(raw, out)
-    })
+    let raw = &mut raw[..size];
+    let n = lz4_flex::block::decompress_into(&bytes[4..], raw)
+        .map_err(|e| Error::Corrupt(format!("block decompression: {e}")))?;
+    if n != size {
+        return Err(Error::Corrupt(format!(
+            "block decompression: {n} bytes instead of {size}"
+        )));
+    }
+    decode_varints_into(raw, out)
 }
 
 /// Decode the same LZ4/zigzag-varint format with admitted local storage. The

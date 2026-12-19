@@ -4477,10 +4477,9 @@ impl Ctx {
         id
     }
 
-    /// A term for plan text, which no answer depends on. It is decoded without the
-    /// decode envelope in both accounting modes, as eager decoding always was, so that
-    /// describing a plan, such as a constant the planner substituted for a variable,
-    /// never fails the query it describes.
+    /// Decode a term for plan text without growing the query's decode envelope.
+    /// The checked FILTER description path reserves its own temporary storage
+    /// before rendering constants and can refuse a large description.
     pub(super) fn plan_term(&self, id: Id) -> Option<Term> {
         match id.tag() {
             Tag::Local => self.local.read().get(id.payload()).map(id::key_to_term),
@@ -5232,16 +5231,6 @@ impl Ctx {
         self.local.read().get(id).map(f)
     }
 
-    /// The term of an id as eager execution decodes it, without charging the scratch of
-    /// a vocabulary block or the term, for a caller that drops the term at once.
-    pub(super) fn transient_batch_term(&self, id: Id) -> Option<Term> {
-        match id.tag() {
-            Tag::Local => self.local.read().get(id.payload()).map(id::key_to_term),
-            Tag::Undef | Tag::Special => None,
-            _ => self.snap.term(id),
-        }
-    }
-
     /// The term of an id as a cursor batch resolves it, for a caller that has already
     /// reserved [`Ctx::decoded_bytes`] for the term, as the result writers do for a
     /// row's cells. Batch resolution is independent of a producer's sticky failure, so
@@ -5294,12 +5283,29 @@ impl Ctx {
     }
 
     fn batch_key_decode_bytes(&self, key: &[u8]) -> Result<u64> {
+        self.key_decode_bound(key, false)
+    }
+
+    pub(super) fn value_key_decode_bytes(&self, key: &[u8]) -> Result<u64> {
+        self.key_decode_bound(key, true)
+    }
+
+    fn key_decode_bound(&self, key: &[u8], clone_triple: bool) -> Result<u64> {
         let envelope = (key.len() as u64).saturating_mul(8).saturating_add(128);
         if id::is_key_triple(key) {
             // Compact triple keys can hide a component vector and boxed triple
             // at each level, even when there is very little lexical text, while
             // wide triple terms still need the legacy eightfold envelope floor.
-            Ok(output_key_bytes(self, key)?.max(envelope))
+            let mut structural = output_key_bytes(self, key)?;
+            if clone_triple {
+                // Value::from_term clones the triple into an Arc while the
+                // decoded Term and all its nested boxes are still live.
+                structural = structural
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_add(2 * size_of::<usize>() as u64))
+                    .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
+            }
+            Ok(structural.max(envelope))
         } else {
             Ok(envelope)
         }
@@ -5324,6 +5330,30 @@ impl Ctx {
             _ => None,
         };
         bytes.unwrap_or(Ok(128))
+    }
+
+    /// Upper bound on the memory needed to decode one row of `cols` columns from the
+    /// snapshot's vocabularies, so a shared root-scan block never pins memory that
+    /// prevents decoding a large term that would fit with owned rows.
+    pub(super) fn max_row_decode_headroom(&self, cols: usize) -> u64 {
+        let vocab = &self.snap.generation.vocab;
+        let base_max = vocab.max_key_bound();
+        let (delta_max, delta_triples) = self
+            .snap
+            .generation
+            .dvocab
+            .with(|v| (v.max_key_len(), v.has_triples()));
+        let max_key = base_max.max(delta_max);
+        // Non-triple fallback decoding (e.g. native JSON / Thrift writers) can
+        // simultaneously hold 2x reconstruction scratch beside 8x term credit;
+        // 12x covers both with margin while staying tiny on ordinary stores.
+        let factor = if vocab.has_triples() || delta_triples {
+            64u64
+        } else {
+            12u64
+        };
+        let per_col = max_key.saturating_mul(factor).saturating_add(256);
+        (cols as u64).saturating_mul(per_col)
     }
 
     /// The value of a base vocabulary id from the numeric column, when it holds one.
@@ -5500,7 +5530,13 @@ impl Ctx {
             return Ok(());
         }
         let need = used - reserved;
-        let step = self.reservation_step();
+        // A query may keep just one literal or a handful of decoded keys
+        // across pulls. Start small, then amortize repeated growth as usual.
+        let mut step = self.reservation_step();
+        // Optional caches must still leave the last step to required work.
+        if reserved == 0 && used < 4096 && (exact || self.memory_room() >= step) {
+            step = step.min(4096);
+        }
         // When a required (`exact`) reservation grows under tight remaining budget, cap
         // speculative lookahead slack so a small interning charge cannot swallow the
         // headroom left for batch publication or row decoding.
@@ -6260,7 +6296,7 @@ fn copied_output_key(key: &[u8]) -> Term {
     }
 }
 
-fn decode_value_key(key: &[u8]) -> Value {
+pub(super) fn decode_value_key(key: &[u8]) -> Value {
     if key.first() == Some(&b'(') {
         super::depth::with_stack(crate::nesting::MAX_TRIPLE_TERMS, || Value::from_key(key))
     } else {

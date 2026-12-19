@@ -346,6 +346,16 @@ impl<T, A: Account> Charged<Vec<T>, A> {
         Ok(())
     }
 
+    pub(super) fn pop(&mut self) -> Option<T> {
+        self.value.pop()
+    }
+
+    pub(super) fn insert(&mut self, index: usize, item: T) -> Result<()> {
+        self.reserve(1)?;
+        self.value.insert(index, item);
+        Ok(())
+    }
+
     /// Add `items`, growing the vector first when they do not fit.
     #[inline]
     #[allow(dead_code, reason = "the operators of item 1192 use it")]
@@ -608,13 +618,23 @@ impl Rows {
     /// Whether the set holds `key`, whose hash is `hash`.
     #[inline]
     pub(super) fn contains(&self, key: &[Id], hash: u64) -> bool {
+        self.slot(key, hash).is_some()
+    }
+
+    pub(super) fn cell(&self, row: usize, column: usize) -> Id {
+        self.ids[row * self.width + column]
+    }
+
+    /// Stable insertion order is the slot used by the group accumulators.
+    #[inline]
+    pub(super) fn slot(&self, key: &[Id], hash: u64) -> Option<u32> {
         let (ids, width) = (&self.ids, self.width);
         self.table
             .find(hash, |&r| {
                 let r = r as usize;
                 ids[r * width..(r + 1) * width] == *key
             })
-            .is_some()
+            .copied()
     }
 
     /// What a growth for `more` rows makes: whether the table and the arena grow, the
