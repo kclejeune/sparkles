@@ -56,26 +56,58 @@ impl Drop for Registration {
     }
 }
 
-/// Retire the previous proofs before attempting to keep the new closure.
-/// Without a replacement, the store stays closed to supported inference reads.
-pub fn publish(snapshot: &Snapshot) -> Option<Registration> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let store = snapshot.results.uid();
-    let mut providers = PROVIDERS.lock();
-    let Some(key) = GuardSnapshot::new(snapshot).content_key() else {
-        providers.remove(&store);
-        return None;
-    };
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    providers.insert(
-        store,
-        Publication {
-            key,
-            id,
-            provider: None,
-        },
-    );
-    Some(Registration { store, id })
+/// A materialization's place in writer order, independent of the RDF commit.
+/// Dropping a reservation on commit failure leaves the previous proofs intact.
+pub struct Reservation<'s> {
+    store: &'s crate::store::Store,
+    id: u64,
+}
+
+pub enum PublicationResult {
+    /// A later writer has already published, possibly without a cache.
+    Superseded,
+    /// A snapshot without a content key cannot serve proofs.
+    Current(Option<Registration>),
+}
+
+impl<'s> Reservation<'s> {
+    pub(crate) fn new(store: &'s crate::store::Store) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            store,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// Retire the previous proofs before attempting to keep the new closure.
+    pub fn publish(self, snapshot: &Snapshot) -> PublicationResult {
+        let store = self.store.result_cache().uid();
+        let id = self.id;
+        let mut providers = PROVIDERS.lock();
+        // The registry lock serializes the comparison and replacement. Keep the
+        // latest order on the store so even dropping an uncached registration
+        // cannot make an earlier writer current again.
+        if id <= self.store.proof_publication.load(Ordering::Relaxed) {
+            return PublicationResult::Superseded;
+        }
+        self.store.proof_publication.store(id, Ordering::Relaxed);
+        let Some(key) = GuardSnapshot::new(snapshot)
+            .content_key()
+            .filter(|k| k.results_uid == store)
+        else {
+            providers.remove(&store);
+            return PublicationResult::Current(None);
+        };
+        providers.insert(
+            store,
+            Publication {
+                key,
+                id,
+                provider: None,
+            },
+        );
+        PublicationResult::Current(Some(Registration { store, id }))
+    }
 }
 
 /// A mask keeps the results identity of its source. Look up that identity
@@ -183,27 +215,54 @@ mod tests {
         }
     }
 
+    fn publish(store: &Store) -> Registration {
+        let txn = store.write();
+        let order = txn.reserve_proof_publication();
+        let (_, snapshot) = txn.commit_with_snapshot().unwrap();
+        let PublicationResult::Current(Some(registration)) = order.publish(&snapshot) else {
+            panic!("expected the current publication");
+        };
+        registration
+    }
+
+    #[test]
+    fn delayed_publication_cannot_replace_or_clear_newer_proofs() {
+        let store = Store::in_memory(StoreOptions::default());
+        let txn = store.write();
+        let older = txn.reserve_proof_publication();
+        let (_, snapshot) = txn.commit_with_snapshot().unwrap();
+        let current = publish(&store);
+        let provider: Arc<dyn Supports> = Arc::new(Proofs);
+        current.set_provider(Some(&provider));
+        assert!(matches!(
+            older.publish(&snapshot),
+            PublicationResult::Superseded
+        ));
+        let access = GraphAccess::graphs(Graphs::All.supported(), Graphs::none());
+        assert_eq!(generation(&access, &snapshot), Some(current.id));
+    }
+
     #[test]
     fn uncached_publication_retires_only_its_store_and_cannot_be_undone_by_restore() {
-        let a = Store::in_memory(StoreOptions::default()).snapshot();
-        let b = Store::in_memory(StoreOptions::default()).snapshot();
+        let a = Store::in_memory(StoreOptions::default());
+        let b = Store::in_memory(StoreOptions::default());
         let access = GraphAccess::graphs(Graphs::All.supported(), Graphs::none());
         let provider: Arc<dyn Supports> = Arc::new(Proofs);
-        let old = publish(&a).unwrap();
-        let other = publish(&b).unwrap();
+        let old = publish(&a);
+        let other = publish(&b);
         old.set_provider(Some(&provider));
         other.set_provider(Some(&provider));
-        assert_eq!(generation(&access, &a), Some(old.id));
+        assert_eq!(generation(&access, &a.snapshot()), Some(old.id));
 
         drop(publish(&a));
         old.set_provider(Some(&provider));
-        assert_eq!(generation(&access, &a), Some(0));
-        assert_eq!(generation(&access, &b), Some(other.id));
+        assert_eq!(generation(&access, &a.snapshot()), Some(0));
+        assert_eq!(generation(&access, &b.snapshot()), Some(other.id));
 
-        let current = publish(&a).unwrap();
+        let current = publish(&a);
         current.set_provider(Some(&provider));
         old.set_provider(None);
         drop(old);
-        assert_eq!(generation(&access, &a), Some(current.id));
+        assert_eq!(generation(&access, &a.snapshot()), Some(current.id));
     }
 }

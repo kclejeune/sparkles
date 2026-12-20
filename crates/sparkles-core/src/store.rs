@@ -3845,6 +3845,8 @@ pub struct Store {
     /// write transactions waiting for the writer lock
     writers_waiting: AtomicUsize,
     reasoning_writer_ns: AtomicU64,
+    /// Latest successful proof publication, including runs with no retained proofs.
+    pub(crate) proof_publication: AtomicU64,
     reasoning_sample: Mutex<Option<Arc<AtomicU64>>>,
     /// the newest published commit, for waiters on new commits (change feeds)
     commits: tokio::sync::watch::Sender<u64>,
@@ -4537,6 +4539,7 @@ impl Store {
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
             reasoning_writer_ns: AtomicU64::new(0),
+            proof_publication: AtomicU64::new(0),
             reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(0),
@@ -5318,6 +5321,7 @@ impl Store {
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
             reasoning_writer_ns: AtomicU64::new(0),
+            proof_publication: AtomicU64::new(0),
             reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(wal_len),
@@ -12236,6 +12240,14 @@ impl Drop for OrdinarySyncObservation<'_> {
             self.store.commit_stats.synced(path, took);
             ordinary_sync_probe::published(self.store, path);
         }
+    }
+}
+
+impl<'s> WriteTxn<'s> {
+    /// Reserve proof publication order while this transaction owns the writer.
+    /// Only publish the reservation after a successful commit, including a no-op.
+    pub fn reserve_proof_publication(&self) -> crate::access::triples::support::Reservation<'s> {
+        crate::access::triples::support::Reservation::new(self.store)
     }
 }
 

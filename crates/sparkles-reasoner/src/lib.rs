@@ -84,6 +84,7 @@ use budget::{Budget, Held, WorkingWarnings};
 use incremental::Fallback;
 use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::{FxHashMap, FxHashSet};
+use sparkles_core::access::triples::support::PublicationResult;
 use sparkles_core::builder::{
     DEFAULT_MAX_BLOCK_ROWS, DEFAULT_MAX_MERGE_FAN_IN, DEFAULT_MAX_RUN_QUADS,
     DEFAULT_MERGE_IO_BUF_BYTES, QuadRunOptions, SortedQuadRuns, SortedQuadSpooler,
@@ -4705,18 +4706,22 @@ fn finish(
         }
     };
     laps.lap("checks");
-    // Capture the exact published snapshot atomically before the writer lock is released.
+    // Identical inferred RDF need not advance the commit. Reserve writer
+    // order before releasing the lock, but retire proofs only on success.
+    let order = txn.reserve_proof_publication();
     let (receipt, committed_snap) = txn.commit_with_snapshot()?;
-    // A different program may produce identical RDF without advancing the
-    // commit. Its publication supersedes even proofs held by another cache.
-    let registration = sparkles_core::access::triples::support::publish(&committed_snap);
-    drop(done.written.staging_held.take());
-    if let Some(guard) = cache_guard {
-        guard.disarm();
-    }
     #[cfg(any(test, feature = "failpoints"))]
     if let Some(hook) = TEST_POST_COMMIT_HOOK.with(|slot| slot.borrow().clone()) {
         hook();
+    }
+    let (registration, cache, closure) = match order.publish(&committed_snap) {
+        PublicationResult::Current(registration) => (registration, inc.cache, done.closure),
+        // Do not save, replace or clear the newer writer's closure.
+        PublicationResult::Superseded => (None, None, None),
+    };
+    drop(done.written.staging_held.take());
+    if let Some(guard) = cache_guard {
+        guard.disarm();
     }
     laps.lap("commit");
     let committed_epoch = contract::DerivationEpoch::from_store(store, &committed_snap);
@@ -4820,10 +4825,10 @@ fn finish(
     let graphs = resolved.graph_set();
     let mut kept = false;
     let witness_report = done.witnesses.as_ref().map(|w| w.report.clone());
-    if let Some(ClosureState::ShaclAf(state, _)) = done.closure {
+    if let Some(ClosureState::ShaclAf(state, _)) = closure {
         kept = maintain::keep_shacl(
             store,
-            inc.cache,
+            cache,
             &receipt,
             snap,
             &committed_snap,
@@ -4832,7 +4837,7 @@ fn finish(
             *state,
         );
         laps.lap("keep");
-    } else if let Some(state) = done.closure {
+    } else if let Some(state) = closure {
         let saved = maintain::save(
             store,
             &receipt,
@@ -4851,7 +4856,7 @@ fn finish(
         laps.lap("save");
         // keeping the closure after the commit is charged strictly: a closure that does
         // not fit is not kept, and the run still succeeds
-        if let Some(cache) = inc.cache
+        if let Some(cache) = cache
             && done
                 .written
                 .inferred
@@ -4862,7 +4867,7 @@ fn finish(
             match maintain::keep(
                 store,
                 registration,
-                inc.cache,
+                Some(cache),
                 &receipt,
                 snap,
                 &committed_snap,
@@ -4880,7 +4885,7 @@ fn finish(
             }
         }
     }
-    if !kept && let Some(c) = inc.cache {
+    if !kept && let Some(c) = cache {
         c.clear();
     }
     laps.lap("keep");

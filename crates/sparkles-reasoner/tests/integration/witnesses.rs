@@ -1064,37 +1064,49 @@ fn review_swrl_ground_witnesses() {
     check_hidden_swrl(Some(8), true);
 }
 
+fn replace_rule(store: &Store, predicate: &str, cache: Option<&Cache>) {
+    let profile = Profile::Rules(format!(
+        "@prefix ex: <http://ex.org/>. [r: (?x ex:{predicate} ?y) -> (?x ex:result ?y)]"
+    ));
+    let opts = ReasonOptions {
+        inputs: Inputs {
+            data_graphs: vec![
+                GraphRef::Default,
+                GraphRef::Named(iri("agent").into_string()),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    materialize_incremental(
+        store,
+        &profile,
+        &Extras::default(),
+        Incremental { since: None, cache },
+        &opts,
+    )
+    .unwrap();
+}
+
 #[test]
 fn review_mask_follows_proof_replacement_at_the_same_commit() {
+    check_proof_replacement(false);
+}
+
+#[test]
+fn older_cached_publication_cannot_overtake_an_uncached_writer() {
+    check_proof_replacement(true);
+}
+
+fn check_proof_replacement(delay_public_writer: bool) {
     use sparkles_core::access::{GraphAccess, Graphs, Preparation};
     use sparkles_core::task::Control;
-    let store = Store::in_memory(StoreOptions::default());
+    use std::sync::Arc;
+    let store = Arc::new(Store::in_memory(StoreOptions::default()));
     change(&store, None, &[t("a", "public", "b")], &[]);
     change(&store, Some("agent"), &[t("a", "hidden", "b")], &[]);
     let cache = Cache::default();
-    let replace = |predicate: &str, cache: Option<&Cache>| {
-        let profile = Profile::Rules(format!(
-            "@prefix ex: <http://ex.org/>. [r: (?x ex:{predicate} ?y) -> (?x ex:result ?y)]"
-        ));
-        let opts = ReasonOptions {
-            inputs: Inputs {
-                data_graphs: vec![
-                    GraphRef::Default,
-                    GraphRef::Named(iri("agent").into_string()),
-                ],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        materialize_incremental(
-            &store,
-            &profile,
-            &Extras::default(),
-            Incremental { since: None, cache },
-            &opts,
-        )
-        .unwrap();
-    };
+    let replace = |predicate: &str, cache: Option<&Cache>| replace_rule(&store, predicate, cache);
     replace("public", Some(&cache));
     let snap = store.snapshot();
     let id = |name: &str| snap.lookup_iri(iri(name).as_str()).unwrap();
@@ -1140,7 +1152,26 @@ fn review_mask_follows_proof_replacement_at_the_same_commit() {
     assert!(live.contains(&q).unwrap() && seen(&live_checked));
     // A second materializer need not own the old cache. Its no-op RDF
     // commit still replaces the rule program that justified this result.
-    replace("hidden", None);
+    let delayed_cache = Cache::default();
+    if delay_public_writer {
+        // Park the older writer between releasing the lock and publishing
+        // its proofs until the newer uncached writer has fully returned.
+        let other = store.clone();
+        let ran = Arc::new(std::sync::OnceLock::new());
+        let finished = ran.clone();
+        sparkles_reasoner::test_set_post_commit_hook(Some(Arc::new(move || {
+            let other = other.clone();
+            std::thread::spawn(move || replace_rule(&other, "hidden", None))
+                .join()
+                .unwrap();
+            finished.set(()).unwrap();
+        })));
+        replace("public", Some(&delayed_cache));
+        sparkles_reasoner::test_set_post_commit_hook(None);
+        assert!(ran.get().is_some());
+    } else {
+        replace("hidden", None);
+    }
     assert_eq!(snap.commit, store.snapshot().commit);
     assert!(cache.kept().is_some());
     let (uncached, uncached_checked) = masks();
