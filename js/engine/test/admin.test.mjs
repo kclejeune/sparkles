@@ -1689,3 +1689,25 @@ test('individual pages preserve graph scope, empty cursors and retained revision
     [ex + 'Person'],
   );
 });
+
+test('manual branch transactions refuse dependent administration before mutation', async (t) => {
+  const ds = t.resource(Dataset.memory());
+  await ds.branches.create('parent');
+  await ds.branches.create('child', { from: 'parent' });
+  await ds.branches.create('peer');
+  const parent = t.resource(await ds.branch('parent'));
+  const other = t.resource(Dataset.memory());
+  const tx = await parent.beginTransaction();
+  try {
+    await assert.rejects(ds.branches.list(), ConflictError);
+    await assert.rejects(ds.branches.get('child'), ConflictError);
+    await assert.rejects(ds.branches.note('child', 'bad'), ConflictError);
+    await assert.rejects(ds.branches.delete('peer', { force: true }), ConflictError);
+    await ds.branches.note('peer', 'allowed');
+    await other.branches.list();
+  } finally {
+    await tx.rollback();
+  }
+  assert.equal((await ds.branches.get('child')).note ?? null, null);
+  assert.equal((await ds.branches.get('peer')).note, 'allowed');
+});

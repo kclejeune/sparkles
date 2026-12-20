@@ -838,11 +838,13 @@ impl NativeDataset {
         let memory = shared.ds.store().root().is_none();
         let dataset = Arc::downgrade(&shared);
         let write = write_options(&v, flag.clone()).map_err(err)?;
+        let caller = std::thread::current().id();
         env.spawn_future(async move {
             let permit = permit_until(shared.writers.clone(), &v, &flag, write.deadline).await?;
-            let worker = blocking(move || TxnWorker::begin_with(&shared.ds, None, write))
-                .await?
-                .ok_or_else(|| invalid("transaction precondition failed"))?;
+            let worker =
+                blocking(move || TxnWorker::begin_for_caller(&shared.ds, None, write, caller))
+                    .await?
+                    .ok_or_else(|| invalid("transaction precondition failed"))?;
             let inner = Arc::new(Mutex::new(Some(worker)));
             let weak = Arc::downgrade(&inner);
             let cleanup_marker = Arc::new(());

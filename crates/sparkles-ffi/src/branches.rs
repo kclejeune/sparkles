@@ -184,6 +184,7 @@ impl FfiDataset {
         note: Option<String>,
     ) -> FfiResult<BranchInfo> {
         self.inner.check_writable()?;
+        self.inner.ds.store().check_transaction_caller(None)?;
         Ok(info(self.inner.ds.create_branch(
             &name,
             &sparkles::branch::BranchOptions {
@@ -224,6 +225,7 @@ impl FfiDataset {
     ) -> FfiResult<RelinkInfo> {
         self.inner.check_writable()?;
         operation.control.check()?;
+        self.inner.ds.store().check_transaction_caller(None)?;
         let r = self
             .inner
             .ds
@@ -272,6 +274,7 @@ impl FfiDataset {
         operation: Arc<FfiOperation>,
     ) -> FfiResult<MergeInfo> {
         operation.control.check()?;
+        self.inner.ds.store().check_transaction_caller(None)?;
         let opts = options(s, &operation)?;
         if preview {
             Ok(report(
@@ -296,6 +299,7 @@ impl FfiDataset {
         operation: Arc<FfiOperation>,
     ) -> FfiResult<MergeInfo> {
         operation.control.check()?;
+        self.inner.ds.store().check_transaction_caller(None)?;
         let opts = options(s, &operation)?;
         if preview {
             Ok(report(
@@ -316,6 +320,7 @@ impl FfiDataset {
         operation: Arc<FfiOperation>,
     ) -> FfiResult<MergeInfo> {
         operation.control.check()?;
+        self.inner.ds.store().check_transaction_caller(None)?;
         let opts = options(s, &operation)?;
         if preview {
             Ok(report(
@@ -329,5 +334,48 @@ impl FfiDataset {
                 self.inner.ds.cherry_pick(&source, commit, &target, &opts)?,
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_administration_refuses_the_transactions_caller_across_handles() {
+        let options = crate::DatasetOptions {
+            blank_node_labels: crate::BlankNodeMode::Dataset,
+            read_only: false,
+            term_cache_size: 0,
+        };
+        let ds = FfiDataset::memory(options.clone());
+        for (name, from) in [("parent", "main"), ("child", "parent"), ("peer", "main")] {
+            ds.branches_create(name.into(), from.into(), "head".into(), false, None)
+                .unwrap();
+        }
+        let branch = ds.branch("parent".into()).unwrap();
+        let tx = branch.begin_write(None, false).unwrap().unwrap();
+        let alias = FfiDataset::new(ds.inner.ds.clone(), options.clone());
+        for err in [
+            alias.branches_list().unwrap_err(),
+            alias.branches_get("child".into()).unwrap_err(),
+            alias
+                .branches_note("child".into(), Some("blocked".into()))
+                .unwrap_err(),
+            alias.branches_protect("parent".into(), true).unwrap_err(),
+            alias
+                .branches_delete("peer".into(), true, false)
+                .unwrap_err(),
+        ] {
+            assert_eq!(err.kind(), ErrorKind::Conflict);
+        }
+        alias
+            .branches_note("peer".into(), Some("allowed".into()))
+            .unwrap();
+        FfiDataset::memory(options).branches_list().unwrap();
+        tx.abort();
+        assert_eq!(ds.branches_list().unwrap().len(), 4);
+        assert_eq!(ds.branches_get("child".into()).unwrap().note, None);
+        assert!(!ds.branches_get("parent".into()).unwrap().protected);
     }
 }

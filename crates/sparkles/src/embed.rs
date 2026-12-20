@@ -434,6 +434,17 @@ impl TxnWorker {
         expect_commit: Option<u64>,
         opts: crate::guard::WriteOptions,
     ) -> Result<Option<TxnWorker>> {
+        Self::begin_for_caller(ds, expect_commit, opts, std::thread::current().id())
+    }
+
+    /// Begin on behalf of the host thread that dispatched this blocking job.
+    #[doc(hidden)]
+    pub fn begin_for_caller(
+        ds: &Dataset,
+        expect_commit: Option<u64>,
+        opts: crate::guard::WriteOptions,
+        caller: std::thread::ThreadId,
+    ) -> Result<Option<TxnWorker>> {
         if let Some(c) = expect_commit
             && ds.snapshot().commit != c
         {
@@ -453,7 +464,17 @@ impl TxnWorker {
         let worker_lending = lending.clone();
         let thread = std::thread::Builder::new()
             .name("sparkles-txn".into())
-            .spawn(move || work(ds, expect_commit, opts, jobs_rx, started_tx, worker_lending))?;
+            .spawn(move || {
+                work(
+                    ds,
+                    expect_commit,
+                    opts,
+                    jobs_rx,
+                    started_tx,
+                    worker_lending,
+                    caller,
+                )
+            })?;
         match started_rx.recv() {
             Ok(Ok(Some(base))) => Ok(Some(TxnWorker {
                 jobs: Some(jobs_tx),
@@ -600,6 +621,7 @@ fn work(
     jobs: Receiver<Msg>,
     started: Sender<Result<Option<u64>>>,
     lending: Arc<Lending>,
+    caller: std::thread::ThreadId,
 ) {
     let mut reply: Option<Sender<Result<Receipt>>> = None;
     let mut moved = false;
@@ -611,6 +633,7 @@ fn work(
             return Err(Error::Cancelled);
         }
         began = true;
+        let _registration = ds.store().register_transaction_caller(caller);
         lending.lend(tx);
         let _ = started.send(Ok(Some(base)));
         loop {
@@ -798,6 +821,56 @@ mod tests {
             .unwrap();
         assert_eq!(removed, 2);
         assert_eq!(ds.len(), 3);
+    }
+
+    #[test]
+    fn branch_admin_checks_the_worker_caller_before_mutating() {
+        let ds = data();
+        ds.create_branch("work", &Default::default()).unwrap();
+        ds.create_branch("peer", &Default::default()).unwrap();
+        ds.create_branch(
+            "child",
+            &crate::branch::BranchOptions {
+                from: "work".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let work = ds.branch("work").unwrap();
+        let worker = TxnWorker::begin(&work, None).unwrap().unwrap();
+        assert!(matches!(ds.branches(), Err(Error::Conflict(_))));
+        for name in ["work", "child"] {
+            assert!(matches!(ds.branch_info(name), Err(Error::Conflict(_))));
+            assert!(matches!(
+                ds.set_branch_note(name, Some("bad".into())),
+                Err(Error::Conflict(_))
+            ));
+        }
+        assert!(matches!(
+            ds.delete_branch_with("peer", &Default::default()),
+            Err(Error::Conflict(_))
+        ));
+        ds.set_branch_note("peer", Some("ok".into())).unwrap();
+        data().branches().unwrap();
+        let other = ds.clone();
+        let (send, recv) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || send.send(other.branch_info("work")).unwrap());
+        assert!(matches!(
+            recv.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        worker.abort();
+        assert!(
+            recv.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .note
+                .is_none()
+        );
+        join.join().unwrap();
+        assert!(ds.branch_info("child").unwrap().note.is_none());
+        assert_eq!(ds.branch_info("peer").unwrap().note.as_deref(), Some("ok"));
+        ds.delete_branch_with("peer", &Default::default()).unwrap();
     }
 
     #[test]

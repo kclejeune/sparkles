@@ -106,9 +106,10 @@ impl PyTransaction {
         let defaults = ds.query_options();
         let (req_tx, req_rx) = channel::<Req>();
         let (resp_tx, resp_rx) = channel::<Resp>();
+        let owner = std::thread::current().id();
         let worker = std::thread::Builder::new()
             .name("sparkles-txn".into())
-            .spawn(move || run(ds, req_rx, resp_tx, options))
+            .spawn(move || run(ds, req_rx, resp_tx, options, owner))
             .map_err(pyo3::PyErr::from)?;
         // the first answer comes once the worker holds the writer lock
         let (resp_rx, started) = py.detach(move || {
@@ -130,7 +131,6 @@ impl PyTransaction {
                 ));
             }
         }
-        let owner = std::thread::current().id();
         *writer.lock().unwrap() = Some(owner);
         Ok(PyTransaction {
             slot: Mutex::new(Slot::Open(Chan {
@@ -578,9 +578,11 @@ fn run(
     req: Receiver<Req>,
     resp: Sender<Resp>,
     options: sparkles::guard::WriteOptions,
+    owner: std::thread::ThreadId,
 ) {
     let mut rolled_back = false;
     let r = ds.transaction_receipt_with(options, |tx| {
+        let _registration = ds.store().register_transaction_caller(owner);
         let _ = resp.send(Resp::Done);
         // set by a failure that may have left part of its changes behind
         let mut aborted: Option<String> = None;

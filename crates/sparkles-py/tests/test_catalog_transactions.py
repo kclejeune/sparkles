@@ -210,6 +210,8 @@ with Catalog(path / "catalog") as cat:
     other = cat.create("other", kind=kind)
     ds.branches.create("work", note="original")
     ds.branches.create("peer")
+    if operation == "nested":
+        ds.branches.create("child", from_branch="work")
     aliases = []
     opened = threading.Barrier(3)
     def open_alias():
@@ -232,6 +234,9 @@ with Catalog(path / "catalog") as cat:
         "delete": lambda: alias.branches.delete("work"),
         "force": lambda: alias.branches.delete("work", force=True),
         "get": lambda: alias.branches.get("work"),
+        "nested": lambda: alias.branches.update("child", note="bad"),
+        "list": lambda: alias.branches.list(),
+        "cleanup": lambda: alias.branches.delete("peer", force=True),
     }
     with work.transaction() as tx:
         tx.update("INSERT DATA { <urn:pending> <urn:p> 3 }")
@@ -286,6 +291,8 @@ with Catalog(path / "catalog") as cat:
     else:
         assert ds.branches.get("work")["note"] == "original"
         assert work.ask("ASK { <urn:continued> <urn:p> 4 }")
+        if operation == "nested":
+            assert ds.branches.get("child")["note"] is None
         if operation in ("delete", "force"):
             old_id = work.dataset_id
             ds.branches.delete("work", force=True)
@@ -308,7 +315,7 @@ with Catalog(path / "catalog") as cat:
 @pytest.mark.parametrize("kind", ["mem", "persistent"])
 @pytest.mark.parametrize(
     "operation",
-    ["omitted", "note", "none", "delete", "force", "get", "thread-note", "thread-none", "thread-delete"],
+    ["omitted", "note", "none", "delete", "force", "get", "list", "nested", "cleanup", "thread-note", "thread-none", "thread-delete"],
 )
 def test_branch_transaction_owner(tmp_path: Path, kind: str, operation: str) -> None:
     result = subprocess.run(
