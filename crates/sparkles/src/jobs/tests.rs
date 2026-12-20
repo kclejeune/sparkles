@@ -4307,3 +4307,54 @@ fn recovery_counts_every_paused_run_beyond_the_scan_limit() {
     );
     assert!(!status.ended);
 }
+
+#[test]
+fn idle_close_refuses_recurring_outbox_retry_and_retention_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cat = crate::Catalog::open(dir.path(), Default::default()).unwrap();
+    let (due, retry, open) = {
+        let ds = cat.create("ds", &Default::default()).unwrap();
+        let jobs = ds.jobs();
+        jobs.configure(&delivery_settings()).unwrap();
+        let due = jobs
+            .put_recurring("nightly", &interval(Overlap::Skip, 1), &admin())
+            .unwrap()
+            .next_ms;
+        submit(&ds, "k");
+        let worker = worker("alice");
+        let run = claim(&ds, &worker);
+        let mut p = publication(Uuid::new_v4(), 1);
+        p.deliveries.push(event("sink"));
+        jobs.publish(run.run, &run.token, &p, &worker).unwrap();
+        let claim = jobs.claim_delivery(&admin()).unwrap().unwrap();
+        let retry = jobs
+            .finish_delivery(
+                &claim,
+                &admin(),
+                DeliveryOutcome::Retry {
+                    after_ms: Some(10_000),
+                },
+            )
+            .unwrap()
+            .next_eligible_ms;
+        (due, retry, ds.state().open_id)
+    };
+    assert!(!cat.unload_idle("ds", open, |_, _| panic!()).unwrap());
+    drop(cat);
+    let (cat, _) = crate::Catalog::open_deferred(dir.path(), Default::default()).unwrap();
+    assert!(!cat.defer_registered("ds").unwrap());
+    cat.open_registered("ds").unwrap();
+    let open = {
+        let ds = cat.get("ds").unwrap();
+        let jobs = ds.jobs();
+        assert!(jobs.claim_delivery_at(&admin(), retry).unwrap().is_some());
+        assert_eq!(
+            jobs.schedule_at(due + 5000, |_| Some(admin()))
+                .unwrap()
+                .len(),
+            1
+        );
+        ds.state().open_id
+    };
+    assert!(!cat.unload_idle("ds", open, |_, _| panic!()).unwrap());
+}

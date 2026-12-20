@@ -205,6 +205,7 @@ pub struct DatasetState {
     /// Process-local monotonic identifier assigned once per opened store instance.
     pub open_id: u64,
     pub(crate) branches: Mutex<BTreeMap<String, Dataset>>,
+    pub(crate) branch_gates: Mutex<BTreeMap<uuid::Uuid, std::sync::Weak<Mutex<()>>>>,
     pub(crate) branch_handles: Mutex<Vec<StateReference>>,
     pub(crate) owner: Option<StateReference>,
     pub(crate) reference: StateReference,
@@ -278,7 +279,19 @@ pub struct DatasetState {
     /// the incremental views and live queries (spec F13)
     pub views: Arc<crate::incr::Runtime>,
     /// the thread that runs the views' passes, once started
-    pub(crate) views_worker: std::sync::OnceLock<()>,
+    pub(crate) views_worker: std::sync::OnceLock<Arc<ViewsWorker>>,
+}
+
+/// Keep the handle separate from the dataset so idle close can join the
+/// worker after releasing its pause, including after the store has dropped.
+pub(crate) struct ViewsWorker(pub Mutex<Option<std::thread::JoinHandle<()>>>);
+
+impl ViewsWorker {
+    pub(crate) fn join(&self) {
+        if let Some(handle) = self.0.lock().take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Drop for DatasetState {
@@ -847,6 +860,7 @@ impl Dataset {
             views,
             views_worker: std::sync::OnceLock::new(),
             branches: Mutex::new(BTreeMap::new()),
+            branch_gates: Default::default(),
             branch_handles: Mutex::new(Vec::new()),
             owner,
             closure_cache_triples: opts.closure_cache_triples,
@@ -961,6 +975,22 @@ impl Dataset {
         }
         let mut out = Vec::new();
         collect(&self.inner, until, &mut out).then_some(out)
+    }
+
+    /// The paused views worker owns one commit receiver. Every other
+    /// receiver and every live view subscription is an independent pin.
+    #[doc(hidden)]
+    pub fn idle_pinned(&self) -> bool {
+        let worker = self.inner.views_worker.get().is_some_and(|worker| {
+            worker
+                .0
+                .lock()
+                .as_ref()
+                .is_some_and(|handle| !handle.is_finished())
+        });
+        self.inner.views.live_count() != 0
+            || self.inner.read_reasoning().is_some()
+            || self.store().idle_pinned(worker)
     }
 
     pub(crate) fn in_use_without_self(&self) -> bool {
