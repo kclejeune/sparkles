@@ -1339,11 +1339,13 @@ fn ill_typed_controlled(
         let end = snap.dvocab_len.min(at + DELTA_CHUNK);
         generation.dvocab.with(|v| {
             for i in at..end {
-                if delta.len() < room && v.get(i).and_then(ill_typed_key).is_some() {
+                let key = v.get(i).ok_or_else(missing_diagnostic_key)?;
+                if delta.len() < room && ill_typed_key(key).is_some() {
                     delta.push(i);
                 }
             }
-        });
+            Ok::<_, Error>(())
+        })?;
         #[cfg(test)]
         DELTA_CHUNK_HOOK.with(|h| {
             if let Some(f) = h.borrow_mut().as_mut() {
@@ -1375,11 +1377,16 @@ fn scan_base(
         let end = hi.min(at + (1 << 16));
         ids.clear();
         ids.extend(at..end);
+        let mut decoded = 0;
         vocab.get_sorted(&ids, |id, key| {
+            decoded += 1;
             if found.len() < max && ill_typed_key(key).is_some() {
                 found.push(id);
             }
         });
+        if decoded != ids.len() {
+            return Err(missing_diagnostic_key());
+        }
         if found.len() >= max {
             return Ok((found, false));
         }
@@ -1388,9 +1395,16 @@ fn scan_base(
     Ok((found, true))
 }
 
+fn missing_diagnostic_key() -> Error {
+    Error::invalid("missing OWL RL diagnostic vocabulary key")
+}
+
 /// The ill-typed literals of `ids`, a batch of [`IllTyped::ids`], in its order. Each is
 /// judged again, so an id whose key is not an ill-typed literal is left out.
-fn ill_typed_literals(snap: &Snapshot, ids: &[sparkles_core::id::Id]) -> Vec<Literal> {
+fn ill_typed_literals(
+    snap: &Snapshot,
+    ids: &[sparkles_core::id::Id],
+) -> sparkles_core::Result<Vec<Literal>> {
     use sparkles_core::id::Tag;
     let mut out = Vec::with_capacity(ids.len());
     let base: Vec<u64> = ids
@@ -1398,13 +1412,20 @@ fn ill_typed_literals(snap: &Snapshot, ids: &[sparkles_core::id::Id]) -> Vec<Lit
         .filter(|i| i.tag() == Tag::Vocab)
         .map(|i| i.payload())
         .collect();
-    snap.generation
-        .vocab
-        .get_sorted(&base, |_, key| out.extend(ill_typed_key(key)));
+    let mut decoded = 0;
+    snap.generation.vocab.get_sorted(&base, |_, key| {
+        decoded += 1;
+        out.extend(ill_typed_key(key));
+    });
     for i in ids.iter().filter(|i| i.tag() == Tag::Delta) {
-        out.extend(snap.key(*i).and_then(|k| ill_typed_key(&k)));
+        let key = snap.key(*i).ok_or_else(missing_diagnostic_key)?;
+        decoded += 1;
+        out.extend(ill_typed_key(&key));
     }
-    out
+    if decoded != ids.len() {
+        return Err(missing_diagnostic_key());
+    }
+    Ok(out)
 }
 
 /// Tests only: what [`ill_typed`] calls after each chunk of the delta vocabulary.
@@ -1788,7 +1809,7 @@ impl Run<'_> {
         let ids: Vec<sparkles_core::id::Id> = found.ids().take(max).collect();
         let via = oxrdf::TermRef::Literal(oxrdf::LiteralRef::new_simple_literal("datatype"));
         for batch in ids.chunks(ILL_TYPED_BATCH) {
-            let values: Vec<String> = ill_typed_literals(self.snap, batch)
+            let values: Vec<String> = ill_typed_literals(self.snap, batch)?
                 .iter()
                 .map(Literal::to_string)
                 .collect();

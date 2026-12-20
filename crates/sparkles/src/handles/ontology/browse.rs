@@ -459,7 +459,7 @@ impl Ontologies {
             }
         };
         let readable = |g: Id| access.as_ref().is_none_or(|a| a.readable_id(&snap, g));
-        let (resolved, _) = req.resolve(&view, &readable);
+        let (resolved, _) = req.resolve(&view, &readable, &opts)?;
         let mut graphs = FxHashMap::default();
         for (n, g) in resolved.graphs.iter().enumerate() {
             if let Some(id) = g.id(&view).filter(|id| readable(*id)) {

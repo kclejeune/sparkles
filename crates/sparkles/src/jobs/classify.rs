@@ -473,8 +473,8 @@ fn prepare(
     let mut p = Publication::new(uuid::Uuid::new_v4());
     p.checkpoint = Some(serde_json::to_string(&checkpoint).expect("a checkpoint serializes"));
     p.message = Some(format!("jobs: classification of commit {commit}"));
-    // the publication replaces the graph's content under the writer, so a quad written
-    // there meanwhile, or a blank-node quad, does not survive it
+    // Publication computes a snapshot difference and verifies it under the
+    // writer, including any late writes and stored blank nodes.
     if let Some(g) = def.graphs.first() {
         let graph =
             NamedNode::new(g.as_str()).map_err(|e| Error::invalid(format!("graph <{g}>: {e}")))?;

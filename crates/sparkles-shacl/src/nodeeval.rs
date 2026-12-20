@@ -79,13 +79,15 @@ impl Engine<'_> {
         Ok(Self::fresh_result_term(ctx, id, &format!("q{call}"))?.map(|t| self.lit_id(&t)))
     }
 
-    fn is_true(&self, id: Id) -> bool {
-        matches!(self.data.term(id), Some(Term::Literal(l)) if l.datatype() == xsd::BOOLEAN && matches!(l.value(), "true" | "1"))
+    fn is_true(&self, id: Id) -> Result<bool> {
+        Ok(
+            matches!(self.term(id)?, Term::Literal(l) if l.datatype() == xsd::BOOLEAN && matches!(l.value(), "true" | "1")),
+        )
     }
 
     /// Is `ids` exactly the list `( true )`?
-    pub(crate) fn only_true(&self, ids: &[Id]) -> bool {
-        matches!(ids, [x] if self.is_true(*x))
+    pub(crate) fn only_true(&self, ids: &[Id]) -> Result<bool> {
+        Ok(matches!(ids, [x] if self.is_true(*x)?))
     }
 
     /// The single node of an evaluation that may give at most one (the arguments of list
@@ -216,7 +218,7 @@ impl Engine<'_> {
             }
             Expr::If { cond, then, els } => {
                 let c = self.eval(*cond, focus, scope, cx)?;
-                let branch = if self.only_true(&c) { then } else { els };
+                let branch = if self.only_true(&c)? { then } else { els };
                 match branch {
                     Some(b) => self.eval(*b, focus, scope, cx),
                     None => Ok(Vec::new()),
@@ -371,7 +373,7 @@ impl Engine<'_> {
                 let mut seen = FxHashSet::default();
                 for t in types {
                     self.check_limits()?;
-                    if !matches!(self.data.term(t), Some(Term::NamedNode(_))) {
+                    if !matches!(self.term(t)?, Term::NamedNode(_)) {
                         return fail(format!(
                             "shnex:instancesOf expects classes that are IRIs, found {}",
                             self.show(t)
@@ -406,9 +408,7 @@ impl Engine<'_> {
                 let (Some(n), Some(s)) = (n, s) else {
                     return Ok(Vec::new());
                 };
-                let Some(term) = self.data.term(s) else {
-                    return fail("shnex:conformsToShape: the shape is not a node");
-                };
+                let term = self.term(s)?;
                 if !matches!(term, Term::NamedNode(_) | Term::BlankNode(_)) {
                     return fail(format!("shnex:conformsToShape: {term} is not a shape"));
                 }
@@ -601,7 +601,7 @@ impl Engine<'_> {
         match shape.deactivated_expr {
             Some(e) => {
                 let r = self.eval(e, focus, &Scope::default(), cx)?;
-                Ok(self.only_true(&r))
+                self.only_true(&r)
             }
             None => Ok(false),
         }

@@ -61,12 +61,9 @@
 //! ShEx SPARQL selectors read the validation data as their default graph and have
 //! no named graphs.
 //!
-//! An unsatisfiable-classes check parses, has a revision and can be named in a suite, but
-//! no build runs it. Its result is an error with the code `check-unavailable`, so a
-//! required one blocks the suite and an advisory one reports the error. The check is
-//! deferred because the OWL reader cannot yet read a terminology with the guarantee that no
-//! axiom is lost, and a check that dropped an axiom could pass on a terminology with an
-//! unsatisfiable class (roadmap item 1207). A contradiction among assertions, such as an
+//! The unsatisfiable-classes check requires the ontology feature. Mapping errors
+//! and missing imports fail the check. A complete classification is required when
+//! the suite sets `chk:requireComplete`. A contradiction among assertions, such as an
 //! individual of two disjoint classes, is found by a `chk:DiagnosticsCheck` when it matches
 //! a contradiction pattern the diagnostics support, or by a SHACL check whose shapes
 //! describe it.
@@ -216,7 +213,7 @@ pub enum CheckKind {
     },
     /// the unsatisfiable classes of the asserted terminology of `graphs` (empty: the
     /// default graph) and their imports, with `require_complete`
-    /// (`chk:requireComplete true`). No build runs it (see [`CheckKind::available`]).
+    /// (`chk:requireComplete true`).
     UnsatisfiableClasses {
         graphs: Vec<NamedNode>,
         require_complete: bool,
@@ -238,14 +235,12 @@ impl CheckKind {
     }
 
     /// Whether this build can run the check: the cargo feature it needs is compiled in.
-    /// An unsatisfiable-classes check is unavailable in every build until the OWL reader
-    /// can read a terminology without losing an axiom (roadmap item 1207).
     pub fn available(&self) -> bool {
         match self {
             CheckKind::Shacl { .. } => cfg!(feature = "shacl"),
             CheckKind::Shex { .. } => cfg!(feature = "shex"),
             CheckKind::Diagnostics { .. } => cfg!(feature = "reasoning"),
-            CheckKind::UnsatisfiableClasses { .. } => false,
+            CheckKind::UnsatisfiableClasses { .. } => cfg!(feature = "ontology"),
             CheckKind::Query(_) => true,
         }
     }

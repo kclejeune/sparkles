@@ -362,6 +362,14 @@ fn missing_stored_ids_are_errors_not_missing_matches() {
             regex: None,
         }],
     );
+    // Even a constraint with no facets must validate the id.
+    let any = crate::nc::NcPlan::new(
+        &snap,
+        &[crate::ir::NcIr {
+            nc: Default::default(),
+            regex: None,
+        }],
+    );
     let output = crate::shapemap::output_root(&snap, &Default::default(), None).unwrap();
     for bad in [Id::delta(99999), Id::vocab(99999)] {
         let mut walk = Walk::new(1, 0, &|| Ok(()));
@@ -370,6 +378,7 @@ fn missing_stored_ids_are_errors_not_missing_matches() {
                 .join(&ShapeMap(vec![]), &snap, &graph, [bad], &mut walk)
                 .is_err()
         );
+        assert!(any.check(crate::ir::NcId(0), bad).is_err());
         assert!(nc.check(crate::ir::NcId(0), bad).is_err());
         assert!(nc.explain(crate::ir::NcId(0), bad).is_err());
     }

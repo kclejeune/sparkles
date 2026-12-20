@@ -53,7 +53,7 @@
 use crate::Dataset;
 use crate::commit::{CommitKind, Receipt};
 use crate::error::{Error, Result};
-use crate::history::{At, HistoryOptions};
+use crate::history::At;
 use crate::id::Id;
 use crate::index::Perm;
 use crate::sparql::QueryOptions;
@@ -155,13 +155,18 @@ impl OntologyRequest {
         &self,
         view: &Snapshot,
         readable: &dyn Fn(Id) -> bool,
-    ) -> (sparkles_reasoner::inputs::Resolved, Vec<ImportEdge>) {
-        sparkles_reasoner::inputs::resolve_closure(
+        opts: &QueryOptions,
+    ) -> Result<(sparkles_reasoner::inputs::Resolved, Vec<ImportEdge>)> {
+        let memory = std::cell::RefCell::new(crate::reasoning::memory::Memory::query(opts));
+        sparkles_reasoner::inputs::resolve_closure_admitted(
             view,
             &self.inputs(),
             readable,
             &self.import_targets,
+            &|| check(opts),
+            &|bytes| memory.borrow_mut().grow(bytes as u64),
         )
+        .map_err(crate::handles::from_anyhow)
     }
 
     fn inputs(&self) -> Inputs {
@@ -1603,7 +1608,7 @@ impl Ontologies {
         opts: &QueryOptions,
     ) -> Result<(Arc<Snapshot>, QueryOptions)> {
         let defaults = self.ds.with_query_defaults(opts);
-        let opts = crate::overview::one_deadline(&defaults)?.into_owned();
+        let mut opts = crate::overview::one_deadline(&defaults)?.into_owned();
         if let Some(snap) = self.pin()? {
             Self::check_pinned_selector(snap, req.at.as_ref())?;
             return Ok((snap.clone(), opts));
@@ -1611,11 +1616,12 @@ impl Ontologies {
         let snap = match &req.at {
             None => self.ds.store().snapshot(),
             Some(at) => {
-                let o = HistoryOptions {
-                    cancel: opts.cancel.clone(),
-                    deadline: opts.deadline,
-                };
-                self.ds.store().snapshot_at(at, &o)?.0
+                let prep = crate::access::Preparation::for_request(&opts)?;
+                let snap = self.ds.store().snapshot_at_controlled(at, &prep)?;
+                opts.max_memory_bytes = opts
+                    .max_memory_bytes
+                    .map(|cap| cap.saturating_sub(prep.used()));
+                snap
             }
         };
         Ok((snap, opts))
@@ -1688,6 +1694,24 @@ impl Ontologies {
         self.open_unchecked_with(snap, req, opts, true)
     }
 
+    fn lock_cache(
+        &self,
+        opts: &QueryOptions,
+    ) -> Result<parking_lot::MutexGuard<'_, Vec<CacheEntry>>> {
+        loop {
+            check(opts)?;
+            if let Some(cache) = self
+                .ds
+                .state()
+                .ontology_cache
+                .try_lock_for(std::time::Duration::from_millis(5))
+            {
+                check(opts)?;
+                return Ok(cache);
+            }
+        }
+    }
+
     fn open_unchecked_with(
         &self,
         snap: &Arc<Snapshot>,
@@ -1725,12 +1749,18 @@ impl Ontologies {
         };
         let req_key = req.req_key(record.is_some());
         let key = format!("{}|{req_key}", snap.commit);
-        if !allow_warm_after_stop {
-            check(opts)?;
-        }
         if keep {
-            let mut cache = self.ds.state().ontology_cache.lock();
+            let mut cache = if allow_warm_after_stop {
+                // An immediately available kept result costs no new work.
+                match self.ds.state().ontology_cache.try_lock() {
+                    Some(cache) => cache,
+                    None => self.lock_cache(opts)?,
+                }
+            } else {
+                self.lock_cache(opts)?
+            };
             if let Some(i) = cache.iter().position(|e| e.key == key) {
+                check_size(opts, cache[i].ontology.triples.len())?;
                 let e = cache.remove(i);
                 let mut opened = Opened {
                     ontology: e.ontology.clone(),
@@ -1795,7 +1825,7 @@ impl Ontologies {
         // or reification main triples), reuse the cached terminology and Inner in O(delta).
         if keep {
             let candidate = {
-                let cache = self.ds.state().ontology_cache.lock();
+                let cache = self.lock_cache(opts)?;
                 cache
                     .iter()
                     .rev()
@@ -1815,8 +1845,9 @@ impl Ontologies {
             if let Some((prev_commit, prev_ontology, prev_inner)) = candidate
                 && self.try_reuse_terminology(&prev_inner, prev_commit, &view, opts, &mut memory)?
             {
+                check_size(opts, prev_ontology.triples.len())?;
                 drop(memory);
-                let mut cache = self.ds.state().ontology_cache.lock();
+                let mut cache = self.lock_cache(opts)?;
                 let retired = cache
                     .iter()
                     .position(|entry| entry.key == key)
@@ -1865,6 +1896,7 @@ impl Ontologies {
             req.mode,
             opts,
             Some(&mut memory),
+            false,
         )?;
         check(opts)?;
         // the triples of SWRL rules that a classification finds and keeps with the
@@ -1885,7 +1917,7 @@ impl Ontologies {
         });
         let inner = Arc::new(inner);
         if keep {
-            let mut cache = self.ds.state().ontology_cache.lock();
+            let mut cache = self.lock_cache(opts)?;
             let retired = cache
                 .iter()
                 .position(|entry| entry.key == key)
@@ -2907,6 +2939,76 @@ pub fn check_opened(o: &Opened, req: &CheckRequest, opts: &QueryOptions) -> Resu
     Ok(c.finish())
 }
 
+/// Classify just the asserted terminology of the candidate and its local imports.
+/// The reader rejects lost roots even when incomplete classification is allowed.
+pub(crate) fn check_terminology(
+    snap: &Arc<Snapshot>,
+    graphs: &[oxrdf::NamedNode],
+    opts: &QueryOptions,
+) -> Result<sparkles_owl::classify::Classification> {
+    let work = classify::file_working(opts);
+    work.lock().grow(
+        1024 + graphs
+            .iter()
+            .map(|g| 128 + g.as_str().len() as u64)
+            .sum::<u64>(),
+    )?;
+    let req = OntologyRequest {
+        graphs: graphs
+            .iter()
+            .map(|g| GraphRef::Named(g.as_str().to_owned()))
+            .collect(),
+        mode: Mode::Strict,
+        ..Default::default()
+    };
+    let (resolved, _) = sparkles_reasoner::inputs::resolve_closure_admitted(
+        snap,
+        &req.inputs(),
+        &|_| true,
+        &req.import_targets,
+        &|| check(opts),
+        &|bytes| work.lock().grow(bytes as u64),
+    )
+    .map_err(crate::handles::from_anyhow)?;
+    if resolved.imports.iter().any(|i| i.graph.is_none()) || !resolved.warnings.is_empty() {
+        return Err(Error::invalid("the terminology has unresolved imports"));
+    }
+    let ids: Vec<_> = resolved.graphs.iter().map(|g| g.id(snap)).collect();
+    if !graphs.is_empty() {
+        for id in &ids {
+            check(opts)?;
+            let id = id.ok_or_else(|| Error::invalid("a selected terminology graph is missing"))?;
+            if snap.count(Perm::Gspo, &[id.0])? == 0 {
+                return Err(Error::invalid("a selected terminology graph is missing"));
+            }
+        }
+    }
+    let (o, _inner) = read_store(
+        snap,
+        &ids,
+        req.graphs().len(),
+        req.mode,
+        opts,
+        Some(&mut work.lock()),
+        true,
+    )?;
+    if o.error_count != 0 {
+        return Err(Error::invalid(format!(
+            "the terminology has {} mapping errors",
+            o.error_count
+        )));
+    }
+    classify::stage_axioms(&work, o.axioms.len())?;
+    let axioms = classify::logical_axioms(&o);
+    let request = classify::ClassifyRequest {
+        assertions: false,
+        ..Default::default()
+    };
+    let (answer, _) =
+        classify::classify_once_working(&axioms, &request, opts, None, &Default::default, &work)?;
+    Ok(answer)
+}
+
 /// Read the terminology of the graphs `graph_ids` (`None`: a graph without quads or one
 /// the caller cannot read) from `snap`.
 fn read_store(
@@ -2916,6 +3018,7 @@ fn read_store(
     mode: Mode,
     opts: &QueryOptions,
     memory: Option<&mut crate::reasoning::memory::Memory>,
+    terminology_check: bool,
 ) -> Result<(read::Ontology, Inner)> {
     let mut memory = memory;
     let base = memory.as_ref().map_or(0, |memory| memory.bytes());
@@ -3026,6 +3129,7 @@ fn read_store(
         }
     }
     let (ontology, inner) = c.finish(
+        terminology_check,
         graph_ids.len(),
         requested,
         mode,
@@ -3065,11 +3169,26 @@ struct Collect<'a> {
     memory: Option<&'a mut crate::reasoning::memory::Memory>,
 }
 
+fn check_size(opts: &QueryOptions, count: usize) -> Result<()> {
+    let limit = opts.max_ontology_triples.unwrap_or(5_000_000);
+    if count > limit {
+        return Err(Error::Component(Box::new(
+            crate::error::ComponentError::new(
+                "owl",
+                "ontology-size",
+                format!("ontology terminology exceeds the limit of {limit} triples"),
+            ),
+        )));
+    }
+    Ok(())
+}
+
 impl Collect<'_> {
     fn push(&mut self, quad: [Id; 4]) -> Result<bool> {
         if self.seen.contains(&quad) {
             return Ok(false);
         }
+        check_size(self.opts, self.quads.len() + 1)?;
         if let Some(memory) = &mut self.memory {
             memory.grow(512)?;
         }
@@ -3106,6 +3225,7 @@ impl Collect<'_> {
     #[allow(clippy::type_complexity)]
     fn finish(
         self,
+        terminology_check: bool,
         graph_count: usize,
         requested: usize,
         mode: Mode,
@@ -3137,6 +3257,8 @@ impl Collect<'_> {
                 triples.push(t);
                 graph_of.push(graph_of_id[&q[3]]);
                 kept.push(q);
+            } else if terminology_check {
+                return Err(Error::invalid("a terminology triple cannot be decoded"));
             }
         }
         let primary: Vec<u32> = (0..requested.min(graph_count) as u32).collect();
@@ -3145,27 +3267,34 @@ impl Collect<'_> {
             terminology_only: true,
             max_diagnostics: 0,
         };
-        let o =
-            if let Some(memory) = memory {
-                let memory = std::cell::RefCell::new(memory);
-                let refused = std::cell::RefCell::new(None);
-                let admitted =
-                    read::read_admitted(triples, graph_of, &primary, read_opts, &|bytes| {
-                        match check(opts).and_then(|()| memory.borrow_mut().grow(bytes as u64)) {
-                            Ok(()) => true,
-                            Err(error) => {
-                                *refused.borrow_mut() = Some(error);
-                                false
-                            }
-                        }
-                    });
-                match admitted {
-                    Some(ontology) => ontology,
-                    None => return Err(refused.into_inner().expect("reader refused by admission")),
-                }
+        let o = if let Some(memory) = memory {
+            let memory = std::cell::RefCell::new(memory);
+            let refused = std::cell::RefCell::new(None);
+            let reader = if terminology_check {
+                read::read_terminology_admitted
             } else {
-                read::read(triples, graph_of, &primary, read_opts)
+                read::read_admitted
             };
+            let admitted = reader(
+                triples,
+                graph_of,
+                &primary,
+                read_opts,
+                &|bytes| match check(opts).and_then(|()| memory.borrow_mut().grow(bytes as u64)) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        *refused.borrow_mut() = Some(error);
+                        false
+                    }
+                },
+            );
+            match admitted {
+                Some(ontology) => ontology,
+                None => return Err(refused.into_inner().expect("reader refused by admission")),
+            }
+        } else {
+            read::read(triples, graph_of, &primary, read_opts)
+        };
         let graph_ids = {
             let mut ids = vec![None; graph_count];
             for (id, n) in graph_of_id {
@@ -3231,7 +3360,7 @@ impl Ontologies {
             None => snap.clone(),
         };
         let readable = |g: Id| access.as_ref().is_none_or(|a| a.readable_id(snap, g));
-        Ok(req.resolve(&view, &readable).0.graphs)
+        Ok(req.resolve(&view, &readable, opts)?.0.graphs)
     }
 
     /// The axioms that differ between the states `from` and `to` of the ontology `req`
@@ -3257,16 +3386,16 @@ impl Ontologies {
                 "a diff compares the asserted axioms: leave out 'inferences'",
             ));
         }
-        let opts = self.anchored(opts)?;
+        let mut opts = self.anchored(opts)?;
         let store = self.ds.store();
-        let hist = HistoryOptions {
-            cancel: opts.cancel.clone(),
-            deadline: opts.deadline,
-        };
+        let hist = crate::access::Preparation::for_request(&opts)?;
         // both selectors resolve once, and the triple diff reads those two commits, so a
         // commit that lands meanwhile does not mix into the answer
-        let (a, _) = store.snapshot_at(from, &hist)?;
-        let (b, _) = store.snapshot_at(to, &hist)?;
+        let a = store.snapshot_at_controlled(from, &hist)?;
+        let b = store.snapshot_at_controlled(to, &hist)?;
+        opts.max_memory_bytes = opts
+            .max_memory_bytes
+            .map(|cap| cap.saturating_sub(hist.used()));
         let mut req = req.clone();
         req.at = None;
         // the graphs a read of either state covers: the requested ones and their imports
@@ -3280,12 +3409,13 @@ impl Ontologies {
             GraphRef::Default => oxrdf::GraphName::DefaultGraph,
             GraphRef::Named(n) => oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(n)),
         };
-        let triples = store.diff(
+        let triples = store.diff_controlled(
             &At::Commit(a.commit),
             &At::Commit(b.commit),
             &crate::store::DiffOptions {
                 max_quads: DIFF_MAX_QUADS,
                 cancel: opts.cancel.clone(),
+                cancellation: opts.cancellation.clone(),
                 deadline: opts.deadline,
                 graphs: opts.graphs.clone(),
                 // one graph is selected in the store's diff, which then holds only its
@@ -3293,6 +3423,7 @@ impl Ontologies {
                 graph: (covered.len() == 1).then(|| graph_name(&covered[0])),
                 ..Default::default()
             },
+            &hist,
         )?;
         let mut out = OntologyDiff {
             from: a.commit,
@@ -3594,6 +3725,7 @@ pub fn rl_warnings(
         Mode::Lenient,
         opts,
         Some(&mut memory),
+        false,
     )?;
     check(opts)?;
     let part = sparkles_owl::profiles::partition(&ontology, Profile::Rl);

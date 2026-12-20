@@ -311,6 +311,12 @@ pub struct ServeArgs {
     /// (0: unlimited; default 8192, `small`: 1024)
     #[arg(long, help_heading = "Memory and spill")]
     pub query_memory_mb: Option<u64>,
+    /// Maximum memory in MiB for each durable classification, defaulting to the query limit.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=17592186044415), help_heading = "Memory and spill")]
+    pub classify_memory_mb: Option<u64>,
+    /// Maximum number of triples in an ontology terminology read.
+    #[arg(long, default_value_t = 5_000_000, help_heading = "Memory and spill")]
+    pub max_ontology_triples: usize,
     /// Estimated memory that all queries and updates may hold together, in MiB: the
     /// query memory pool. A request waits for a share of it before it runs, and a
     /// query whose state outgrows what is left fails with `503`. The default is
@@ -1019,6 +1025,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         mut metrics_fuseki_names,
         metrics_addr,
         query_memory_mb,
+        classify_memory_mb,
+        max_ontology_triples,
         total_query_memory_mb,
         query_admission_wait,
         spill,
@@ -1366,6 +1374,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     st.compaction = auto_compact.state()?;
     let mib = |m: u64| (m > 0).then_some(m << 20);
     st.limits = state::Limits {
+        classify_memory_bytes: classify_memory_mb.map(|m| m << 20),
+        max_ontology_triples,
         query_memory_bytes: mib(
             query_memory_mb.unwrap_or_else(|| cli_memory_profile.query_memory_mb())
         ),

@@ -2036,7 +2036,7 @@ impl<'a> Engine<'a> {
                 let source = Some(self.shapes.expr_nodes[*e].clone());
                 for &v in values {
                     let r = self.eval(*e, focus, &Scope::with_var("value", v), cx)?;
-                    if !self.only_true(&r) {
+                    if !self.only_true(&r)? {
                         self.report(
                             out,
                             si,

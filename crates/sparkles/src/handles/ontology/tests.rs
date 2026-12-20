@@ -4226,3 +4226,31 @@ fn classification_is_rooted_by_default() {
             .is_subclass(&Class::new(ex("K")), &Class::new(ex("Ans")))
     );
 }
+
+#[test]
+fn ontology_size_limits_cold_and_cached_reads_and_honours_composed_cancellation() {
+    let ds = dataset(":A a owl:Class . :B a owl:Class .");
+    let req = OntologyRequest::default();
+    let mut options = opts();
+    for cached in [false, true] {
+        options.max_ontology_triples = Some(1);
+        assert!(
+            matches!(ds.ontology().open(&req, &options), Err(Error::Component(e)) if e.code == "ontology-size")
+        );
+        options.max_ontology_triples = Some(2);
+        assert_eq!(ds.ontology().open(&req, &options).unwrap().cached, cached);
+    }
+    options.cancellation = Some(crate::task::Cancellation::from_check(|| true));
+    assert!(matches!(
+        ds.ontology().open(&req, &options),
+        Err(Error::Cancelled)
+    ));
+    let historical = OntologyRequest {
+        at: Some(At::Head),
+        ..req
+    };
+    assert!(matches!(
+        ds.ontology().open(&historical, &options),
+        Err(Error::Cancelled)
+    ));
+}

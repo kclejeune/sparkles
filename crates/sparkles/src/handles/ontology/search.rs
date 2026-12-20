@@ -385,7 +385,7 @@ impl Ontologies {
             None => snap.clone(),
         };
         let readable = |g: crate::id::Id| access.as_ref().is_none_or(|a| a.readable_id(&snap, g));
-        let (resolved, _) = req.resolve(&view, &readable);
+        let (resolved, _) = req.resolve(&view, &readable, &opts)?;
         let mut graphs = vec![false; ix.graphs.len()];
         for g in &resolved.graphs {
             let Some(id) = g.id(&view) else { continue };

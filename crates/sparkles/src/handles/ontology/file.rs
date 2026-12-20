@@ -392,7 +392,7 @@ impl OntologyFile {
             match (ax, t) {
                 (Some(ax), _) => axioms.push(ax.into_owned()),
                 (None, Some(t)) => unread.push(t),
-                (None, None) => unread.count += 1,
+                (None, None) => unread.omit(1),
             }
             Ok(true)
         })?;
@@ -474,7 +474,22 @@ impl OntologyFile {
                 Ok(true)
             })?;
         }
-        Ok(c.finish())
+        // A prior ROBOT step may have discarded the source graph. Its
+        // unmapped triples still prevent a clean profile report, even
+        // when the next check omits the assertion stream.
+        for triple in &self.carried.triples {
+            c.unmapped(triple, None);
+        }
+        let mut reports = c.finish();
+        let omitted = self.carried.count - self.carried.triples.len();
+        if omitted != 0 {
+            for report in &mut reports {
+                report.total = report.total.saturating_add(omitted);
+                report.truncated = true;
+                report.conforms = false;
+            }
+        }
+        Ok(reports)
     }
 
     /// Classify the ontology by OWL 2 EL, as
@@ -500,7 +515,7 @@ impl OntologyFile {
                     (Some(ax), _) if logical(&ax.kind) => owned.push(ax.into_owned()),
                     (Some(_), _) => {}
                     (None, Some(t)) => unread.push(t),
-                    (None, None) => unread.count += 1,
+                    (None, None) => unread.omit(1),
                 }
                 Ok(true)
             })?;

@@ -3103,6 +3103,44 @@ mod classify_kind {
     }
 
     #[test]
+    fn a_classification_rechecks_the_submitter_before_publication() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        submit_classify(&ds, "revoked", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        let head = ds.store().snapshot().commit;
+        let checked = AtomicBool::new(false);
+        let result = ds
+            .jobs()
+            .run_classify_with_fence(
+                &claimed,
+                &worker,
+                Default::default(),
+                &Arc::new(AtomicBool::new(false)),
+                |_, graphs| {
+                    assert_eq!(graphs, [TAXONOMY]);
+                    checked.store(true, std::sync::atomic::Ordering::Release);
+                    Err::<(), _>(Error::NotPermitted("classification grant revoked".into()))
+                },
+            )
+            .unwrap();
+        assert!(checked.load(std::sync::atomic::Ordering::Acquire));
+        assert!(matches!(
+            result,
+            ClassifyRun::Failed {
+                transient: false,
+                ..
+            }
+        ));
+        assert_eq!(ds.store().snapshot().commit, head);
+        assert!(!in_taxonomy(&ds, "A", "B"));
+    }
+
+    #[test]
     fn a_write_to_the_graph_during_a_run_is_replaced() {
         let ds = Dataset::memory();
         ds.jobs()

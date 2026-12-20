@@ -127,7 +127,7 @@ impl Ontologies {
             None
         };
         let readable = |g: Id| access.as_ref().is_none_or(|a| a.readable_id(snap, g));
-        let (resolved, closure) = req.resolve(&view, &readable);
+        let (resolved, closure) = req.resolve(&view, &readable, opts)?;
         let mut graphs = resolved.graphs.clone();
         let inferred = GraphRef::Named(INFERRED_GRAPH.to_string());
         if record.is_some()

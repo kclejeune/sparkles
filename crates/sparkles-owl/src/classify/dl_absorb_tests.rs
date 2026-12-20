@@ -1437,29 +1437,33 @@ fn role_coverage_completes_rooted_in_every_arm() {
     }
 }
 
-/// The review's fixture of 512 guarded rows under a memory limit of 1,530,000 bytes,
-/// which the plain postings finish within and the directory's admission passed. The
-/// directory is optional: a refused admission keeps the plain postings, so every arm
-/// completes under the limit with the plain arm's answer and peak.
+/// The 512 guarded rows have just enough room for the plain postings.
+/// A refused directory admission keeps those postings, so every arm
+/// completes with the plain arm's answer and peak.
 #[test]
 fn guard_memory_completes_under_the_cap_of_the_plain_postings() {
     let text = include_str!("../../tests/fixtures/dl_absorb/guard-memory.ofn");
-    const CAP: usize = 1_530_000;
+    // Use the actual footprint so changes to shared tables do not
+    // inadvertently leave enough space for the optional directory.
+    let cap = classify_file(text, &limits(0, 1, Expansion::Cautious))
+        .unwrap()
+        .stats
+        .peak_memory;
     let capped = |mode: u8| Limits {
-        max_memory: Some(CAP),
+        max_memory: Some(cap),
         ..limits(mode, 1, Expansion::Cautious)
     };
     let (plain, none) = watching(|| classify_file(text, &capped(0)));
     let plain = plain.expect("the plain postings finish under the cap");
     assert_eq!(none, Directory::default());
-    assert!(plain.complete && plain.stats.peak_memory <= CAP);
+    assert!(plain.complete && plain.stats.peak_memory <= cap);
     let want = answer(&plain);
     // without a limit the default arm builds the directory, which the cap has no room for
     let (free, built) =
         watching(|| classify_file(text, &limits(LOCAL | GROUND, 1, Expansion::Cautious)));
     let free = free.unwrap();
     assert_eq!(built.built, 1);
-    assert!(free.stats.peak_memory > CAP, "{}", free.stats.peak_memory);
+    assert!(free.stats.peak_memory > cap, "{}", free.stats.peak_memory);
     for mode in [
         LOCAL,
         GROUND,
@@ -1472,7 +1476,7 @@ fn guard_memory_completes_under_the_cap_of_the_plain_postings() {
         assert!(out.complete, "mode {mode}");
         assert_eq!(answer(&out), want, "mode {mode}");
         assert!(
-            out.stats.peak_memory <= CAP,
+            out.stats.peak_memory <= cap,
             "mode {mode}: {}",
             out.stats.peak_memory
         );
@@ -1488,7 +1492,7 @@ fn guard_memory_completes_under_the_cap_of_the_plain_postings() {
         (4, Expansion::Eager),
     ] {
         let l = |mode: u8| Limits {
-            max_memory: Some(CAP),
+            max_memory: Some(cap),
             ..limits(mode, threads, expansion)
         };
         if let Ok(p) = classify_file(text, &l(0)) {

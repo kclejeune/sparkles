@@ -4875,6 +4875,9 @@ impl Ctx {
             }
         };
         self.check_memory_failure()?;
+        if term.is_none() && !id.is_undef() && id != Id::DEFAULT_GRAPH {
+            return Err(Error::invalid("missing SPARQL result term"));
+        }
         Ok(term)
     }
 
@@ -4932,7 +4935,7 @@ impl Ctx {
             "output credit belongs to its query"
         );
         match id.tag() {
-            Tag::Undef => push(None),
+            Tag::Undef | Tag::Special if id.is_undef() || id == Id::DEFAULT_GRAPH => push(None),
             Tag::Local => {
                 // Keys are append-only. Read the estimate, leave the vocabulary lock,
                 // then admit before taking the lock again to allocate the term.
@@ -4945,9 +4948,11 @@ impl Ctx {
                 if let Some(bytes) = bytes {
                     row.add(bytes)?;
                 }
-                push(
-                    bytes.and_then(|_| self.local.read().get(id.payload()).map(copied_output_key)),
-                );
+                push(Some(
+                    bytes
+                        .and_then(|_| self.local.read().get(id.payload()).map(copied_output_key))
+                        .ok_or_else(|| Error::invalid("missing local SPARQL result term"))?,
+                ));
             }
             Tag::Delta => {
                 let bytes = self
@@ -4963,12 +4968,16 @@ impl Ctx {
                 if let Some(bytes) = bytes {
                     row.add(bytes)?;
                 }
-                push(bytes.and_then(|_| {
-                    self.snap
-                        .generation
-                        .dvocab
-                        .with(|vocab| vocab.get(id.payload()).map(copied_output_key))
-                }));
+                push(Some(
+                    bytes
+                        .and_then(|_| {
+                            self.snap
+                                .generation
+                                .dvocab
+                                .with(|vocab| vocab.get(id.payload()).map(copied_output_key))
+                        })
+                        .ok_or_else(|| Error::invalid("missing delta SPARQL result term"))?,
+                ));
             }
             // Reconstruction scratch is query-owned even when the vocabulary is mapped.
             // Twice the requested size covers old and new buffers during reallocation.
@@ -4990,14 +4999,16 @@ impl Ctx {
                 )?;
                 match found {
                     Some(pushed) => pushed?,
-                    None => (push.take().expect("vocab miss runs once"))(None),
+                    None => return Err(Error::invalid("missing vocabulary SPARQL result term")),
                 }
             }
             // Inline numbers/calendar values and blank-node labels have bounded
             // formatted text. This covers their strings and construction overlap.
             _ => {
                 row.add(256)?;
-                push(self.snap.term(id));
+                push(Some(self.snap.term(id).ok_or_else(|| {
+                    Error::invalid("missing SPARQL result term")
+                })?));
             }
         }
         Ok(())

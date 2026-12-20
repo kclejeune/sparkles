@@ -3113,8 +3113,14 @@ pub(super) fn unmapped_bytes(unmapped: &Unmapped) -> usize {
     unmapped
         .triples
         .iter()
-        .map(|triple| triple_copy_bytes(triple) as usize)
-        .sum()
+        .map(sparkles_owl::read::triple_payload)
+        .fold(
+            unmapped
+                .triples
+                .capacity()
+                .saturating_mul(size_of::<Triple>()),
+            usize::saturating_add,
+        )
 }
 
 fn stage_unmapped(
@@ -3260,7 +3266,7 @@ impl FileRules {
         if !extra_collides {
             return;
         }
-        let (rule_part, rest) = out.triples.split_at_mut(rules_len);
+        let (rule_part, rest) = out.triples_mut().split_at_mut(rules_len);
         assign_fresh_labels(
             rule_part,
             &self.fresh[..rules_len],
@@ -3406,8 +3412,7 @@ pub(crate) fn file_rule_triples_for_report(
             work.lock().grow(triple_copy_bytes(t))?;
             out.push(t);
         }
-        out.count = rules.count;
-        out.truncated = rules.count > out.triples.len();
+        out.omit(rules.count.saturating_sub(out.triples.len()));
         // the sample of indices is dropped here, and the copies stay charged
         let mut work = work.lock();
         let kept = work.bytes().saturating_sub(RuleTriples::BYTES);
@@ -3459,7 +3464,7 @@ pub(crate) fn file_rule_triples_for_report(
     work.shrink_to(kept);
     drop(work);
     let len = out.triples.len();
-    assign_fresh_labels(&mut out.triples, &fresh_subjects[..len], avoid);
+    assign_fresh_labels(out.triples_mut(), &fresh_subjects[..len], avoid);
     Ok(FileRules {
         unmapped: out,
         fresh: fresh_subjects,
@@ -3572,9 +3577,8 @@ impl<'a, 'o> AxiomRules<'a, 'o> {
             self.reserve_seen()?;
             self.seen.insert(t);
         }
-        self.out.count += 1;
         if self.out.triples.len() >= UNMAPPED_LISTED {
-            self.out.truncated = true;
+            self.out.omit(1);
             return Ok(());
         }
         let subject_bytes = match s {
@@ -3595,8 +3599,7 @@ impl<'a, 'o> AxiomRules<'a, 'o> {
         #[cfg(test)]
         RULE_COPIES.with(|n| n.set(n.get() + 1));
         self.out
-            .triples
-            .push(Triple::new(subject, p.into_owned(), o.into_owned()));
+            .push_owned(Triple::new(subject, p.into_owned(), o.into_owned()));
         Ok(())
     }
 
@@ -3650,8 +3653,7 @@ impl<'a, 'o> AxiomRules<'a, 'o> {
         for walked in 1..times {
             if self.out.triples.len() >= UNMAPPED_LISTED {
                 let rest = (times - walked).saturating_mul(each);
-                self.out.count = self.out.count.saturating_add(rest);
-                self.out.truncated = true;
+                self.out.omit(rest);
                 break;
             }
             let node = self.node();
@@ -3758,8 +3760,7 @@ pub(super) fn classified_unmapped<'a>(
         out.push(t);
         shown += 1;
     }
-    out.count += rules.saturating_sub(shown);
-    out.truncated |= rules > shown;
+    out.omit(rules.saturating_sub(shown));
     out.merge(unread).extend(seen.borrow().as_ref())
 }
 

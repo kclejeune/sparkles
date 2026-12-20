@@ -1453,7 +1453,15 @@ fn ctx_checked_decoders_propagate_live_cancel_timeout_missing_and_latched_refusa
     let missing_delta = Id::delta(999_999);
     let missing_local = Id::local(999_999);
 
-    // 1. Genuine missing IDs return Ok(None) across all checked decoders.
+    // Result rows may carry an unbound slot, but a bound slot must decode.
+    let ctx = Ctx::new(store.snapshot());
+    let credit = ctx.charge(0).unwrap();
+    assert!(ctx.output_term(Id::UNDEF, &credit).unwrap().is_none());
+    for id in [Id(1), missing_vocab, missing_delta, missing_local] {
+        assert!(ctx.output_term(id, &credit).is_err());
+    }
+
+    // 1. Low-level lookup probes can still return Ok(None).
     assert_eq!(
         snap.term_controlled(missing_vocab, &mut |_| Ok(()), &mut || Ok(()))
             .unwrap(),

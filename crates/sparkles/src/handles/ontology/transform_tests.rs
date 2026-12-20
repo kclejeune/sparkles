@@ -190,6 +190,19 @@ fn a_file_of_the_working_ontology_counts_the_unmapped_triples() {
     .unwrap();
     let file = w.to_file().unwrap();
     for assertions in [false, true] {
+        let reports = file
+            .check(
+                &super::super::CheckRequest {
+                    assertions,
+                    max_violations: 1,
+                    ..Default::default()
+                },
+                &QueryOptions::default(),
+            )
+            .unwrap();
+        assert!(!reports[0].conforms);
+        assert_eq!(reports[0].total, 2);
+        assert!(reports[0].truncated);
         let c = ClassifyRequest {
             assertions,
             ..Default::default()

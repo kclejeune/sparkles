@@ -413,6 +413,9 @@ impl From<Error> for ApiError {
                 StatusCode::from_u16(m.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
             }
             Error::Component(c) if c.component == "views" => views::status(&c.code),
+            Error::Component(c) if c.component == "owl" && c.code == "ontology-size" => {
+                StatusCode::INSUFFICIENT_STORAGE
+            }
             // Manchester text that does not parse
             Error::Component(c) if c.component == "owl" => StatusCode::BAD_REQUEST,
             // query-time reasoning past a limit, or with rules it cannot evaluate
@@ -471,6 +474,9 @@ impl From<Error> for ApiError {
             }
             Error::Component(c) if c.component == "classifier" => {
                 json!({ "error": msg, "code": c.code })
+            }
+            Error::Component(c) if c.component == "owl" && c.code == "ontology-size" => {
+                json!({"error": msg, "code": c.code, "budget": c.code})
             }
             #[cfg(feature = "ontology")]
             Error::Component(c) if c.component == "owl" => c
@@ -666,6 +672,20 @@ mod tests {
                 assert!(json.get("writeOutcome").is_none());
             }
         }
+    }
+
+    #[test]
+    fn ontology_size_is_a_storage_budget_refusal() {
+        use super::{ApiError, Error, StatusCode};
+        let e = Error::Component(Box::new(sparkles::error::ComponentError::new(
+            "owl",
+            "ontology-size",
+            "too many terminology triples",
+        )));
+        let ApiError(status, body) = ApiError::from(e);
+        assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(body["code"], "ontology-size");
+        assert_eq!(body["budget"], "ontology-size");
     }
 
     #[test]
