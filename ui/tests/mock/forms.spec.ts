@@ -517,3 +517,49 @@ for (const action of ['Preview', 'Save']) {
     await expect(email).toHaveValue(value);
   });
 }
+
+test('a stale Save asks for confirmation when the refreshed guard only warns', async ({
+  page,
+  request,
+}) => {
+  const guard = `/$/validation/${DS}`;
+  const shapes = {
+    inline: `@prefix sh: <http://www.w3.org/ns/shacl#> .
+      <urn:PersonShape> a sh:NodeShape ; sh:targetClass <${W}Person> ;
+        sh:property [ sh:path <${W}worksFor> ; sh:class <${W}Company> ] .`,
+    syntax: 'text/turtle',
+  };
+  expect((await request.put(guard, { data: { mode: 'reject', shapes } })).ok()).toBe(true);
+  try {
+    const form = await openEdit(page, 'valentina');
+    // A city in place of the employer violates a class constraint only the server checks.
+    await form.getByRole('button', { name: 'Clear Works for' }).click();
+    await form.getByRole('combobox', { name: 'Works for' }).fill(`<${W}lima>`);
+    await page.getByRole('option', { name: /Use/ }).click();
+    await expect(form.getByText(/^0 problems · 1 change/)).toBeVisible();
+
+    expect((await request.put(guard, { data: { mode: 'warn', shapes } })).ok()).toBe(true);
+    await update(request, 'INSERT DATA { ex:other ex:change "guard relaxed" }');
+    let saves = 0;
+    page.on('request', (r) => {
+      if (r.url().endsWith(`/$/forms/${DS}/save`)) saves++;
+    });
+    const checks: number[] = [];
+    page.on('response', (r) => {
+      if (r.url().endsWith(`/$/forms/${DS}/check`)) checks.push(r.status());
+    });
+    await form.getByRole('button', { name: 'Save', exact: true }).click();
+    const confirm = form.getByRole('button', { name: 'Save with problems' });
+    await expect(confirm.or(page.getByText(/Saved commit \d+ to main/))).toBeVisible();
+    expect(checks).toEqual([412, 200]);
+    expect(saves).toBe(0);
+    await expect(form.locator('[data-field$="worksFor>"]')).toContainText(
+      'Value does not have class',
+    );
+    await confirm.click();
+    await expect(page.getByText(/Saved commit \d+ to main/)).toBeVisible();
+    expect(saves).toBe(1);
+  } finally {
+    await request.delete(guard);
+  }
+});

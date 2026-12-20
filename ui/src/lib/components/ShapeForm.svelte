@@ -504,7 +504,9 @@
       if (!a && conflicts?.length) return;
       if (!a) return showSummary(checkError ?? 'The changes could not be checked.');
       if (a.conflicts?.length) return;
-      p = a.preview.outcome === 'rejected' ? 'blocked' : 'save';
+      // A stale check can refresh the guard as well as the validation results.
+      p = a.preview.outcome === 'rejected' ? 'blocked' : plan;
+      if (p === 'check') return;
     }
     if (p === 'blocked')
       return showSummary(
