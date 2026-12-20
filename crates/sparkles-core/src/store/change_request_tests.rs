@@ -468,7 +468,7 @@ fn branch_resolution_and_opening_respect_deadline() {
     drop(table_guard);
 
     // 2. Holding `opening` on a cold non-main branch bounds listed_branch_by_id_until.
-    let opening_guard = set.opening.lock();
+    let opening_guard = set.opening.write();
     let t0 = std::time::Instant::now();
     let res = s.listed_branch_by_id_until(cold_id, &short());
     assert!(

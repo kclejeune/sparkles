@@ -4372,7 +4372,104 @@ fn check_existing_root(
     Ok(())
 }
 
+impl Snapshot {
+    pub(crate) fn reader_lease(&self) -> Option<Arc<()>> {
+        self.history_origin
+            .as_ref()?
+            .upgrade()
+            .map(|origin| origin.readers.clone())
+    }
+}
+
+// Fail closed on unreadable settings. In particular jobs.json owns the
+// recurring schedule, delivery retries and terminal retention even when no
+// worker is currently running. A disabled owner may still have durable work.
+fn background_files(root: &Path) -> Result<bool> {
+    for name in [
+        "jobs.json",
+        "replication.json",
+        "git-sync.json",
+        "compaction.json",
+        "maintenance.json",
+        "graphrag.json",
+        "ontology-classify.json",
+        "text.pending.json",
+        "memory.json",
+        "vector.json",
+        "reasoning.json",
+        "managed.json",
+    ] {
+        if reject_symlink_if_exists(&root.join(name), name)?.is_some() {
+            return Ok(true);
+        }
+    }
+    let views = root.join("views");
+    if reject_symlink_if_exists(&views, "views")?.is_some() {
+        return Ok(std::fs::read_dir(views)?.next().transpose()?.is_some());
+    }
+    Ok(false)
+}
+
+fn history_timers(root: &Path, id: uuid::Uuid) -> Result<bool> {
+    let h = crate::history::read_file(root, id)?;
+    Ok(!h.schedules.is_empty()
+        || h.retention.is_on()
+        || h.catalog.is_on()
+        || h.pins.values().any(|p| p.warm || p.expires_ms.is_some()))
+}
+
 impl Store {
+    /// Local identity and deadline discovery only. Never create a missing
+    /// generation or contact a segment backend on the discovery path.
+    #[doc(hidden)]
+    pub fn can_defer(root: &Path, expected: Option<uuid::Uuid>) -> Result<bool> {
+        check_existing_root(root, expected, false)?;
+        let Some(id) = commit::read_dataset_file(root)? else {
+            return Ok(false);
+        };
+        Ok(expected == Some(id)
+            && !background_files(root)?
+            && !history_timers(root, id)?
+            && branching::background_members(root, id)?.is_empty())
+    }
+
+    #[doc(hidden)]
+    pub fn background_branches(&self) -> Result<Vec<String>> {
+        match self.root() {
+            Some(root) if !self.is_branch() => {
+                branching::background_members(root, self.dataset_id())
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Caller must still prove exclusive ownership before disposal.
+    #[doc(hidden)]
+    pub fn idle_pinned(&self, owns_views_worker: bool) -> bool {
+        self.root()
+            .is_none_or(|root| background_files(root).unwrap_or(true))
+            || self.has_reader_leases(owns_views_worker)
+    }
+
+    fn has_reader_leases(&self, owns_views_worker: bool) -> bool {
+        Arc::strong_count(&self.history_origin.readers) != 1
+            || self.replay_fences.has_any()
+            || self.commits.receiver_count() > usize::from(owns_views_worker)
+            || self.history.as_ref().is_some_and(|history| {
+                history.try_lock().is_none_or(|h| {
+                    !h.leases.is_empty()
+                        || !h.schedules.is_empty()
+                        || h.retention.is_on()
+                        || h.catalog.is_on()
+                        || h.pins.values().any(|p| p.warm || p.expires_ms.is_some())
+                        || h.cache
+                            .iter()
+                            .any(|entry| Arc::strong_count(&entry.snap) > 1)
+                })
+            })
+            || (!self.is_branch() && self.branch_set().is_some_and(|set| set.has_residents()))
+    }
+
     /// A fresh in-memory store (Jena `DatasetGraphFactory.createTxnMem()` equivalent).
     pub fn in_memory(opts: StoreOptions) -> Store {
         let root = CommitInfo {

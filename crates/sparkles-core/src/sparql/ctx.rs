@@ -1316,6 +1316,7 @@ struct BNodeMemo {
 }
 
 pub struct Ctx {
+    _reader_lease: Option<Arc<()>>,
     pub extensions: Option<Arc<super::extensions::ExtensionRegistry>>,
     /// what query-time reasoning derived for this query (see [`super::reasoning`])
     pub reasoning: Option<Arc<super::reasoning::Applied>>,
@@ -2022,6 +2023,7 @@ impl Ctx {
     pub fn new(snap: Arc<Snapshot>) -> Ctx {
         let aggregate_errors = snap.aggregate_errors;
         Ctx {
+            _reader_lease: snap.reader_lease(),
             reasoning: None,
             description: None,
             read_warning: None,

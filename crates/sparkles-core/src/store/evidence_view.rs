@@ -1132,6 +1132,9 @@ impl HistoryOriginHandle {
 /// `ev:StoredFact` references against retained history without retaining `Family` or its
 /// process lock.
 pub(crate) struct HistoryOrigin {
+    // Counts query contexts across head changes without retaining the
+    // origin, mutable history or a process lock after explicit disposal.
+    pub(super) readers: Arc<()>,
     dataset_id: uuid::Uuid,
     branch_id: uuid::Uuid,
     is_cold: bool,
@@ -1160,6 +1163,7 @@ impl HistoryOrigin {
         Self {
             dataset_id,
             branch_id,
+            readers: Arc::default(),
             is_cold: false,
             root: None,
             managed_root: None,
@@ -1195,6 +1199,7 @@ impl HistoryOrigin {
         Self {
             dataset_id,
             branch_id,
+            readers: Arc::default(),
             is_cold: false,
             root: Some(root),
             managed_root: Some(managed_root),
@@ -1228,6 +1233,7 @@ impl HistoryOrigin {
         Self {
             dataset_id,
             branch_id,
+            readers: Arc::default(),
             is_cold: true,
             root: Some(root),
             managed_root: Some(managed_root),
