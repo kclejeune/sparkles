@@ -94,10 +94,39 @@ pub fn inference(state: &DatasetState) -> Option<Inference> {
 /// Answers `SERVICE view:read` for a dataset's queries.
 #[derive(Debug)]
 pub(crate) struct Source {
+    pub(crate) evaluated: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) state: crate::dataset::StateReference,
 }
 
+/// Install request-local tracking for a historical query.
+#[doc(hidden)]
+pub fn tracked_source(
+    ds: &Dataset,
+    evaluated: Arc<std::sync::atomic::AtomicBool>,
+) -> Arc<dyn ViewSource> {
+    Arc::new(Source {
+        state: ds.state_reference(),
+        evaluated: Some(evaluated),
+    })
+}
+
 impl ViewSource for Source {
+    fn support_rows(
+        &self,
+        open: &ViewOpen<'_>,
+        triple: Option<&oxrdf::Triple>,
+        check: &dyn Fn() -> Result<()>,
+        admit: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<ViewRows> {
+        let state = self
+            .state
+            .try_upgrade()?
+            .ok_or_else(|| Error::invalid("the dataset is closed"))?;
+        start(&state, None);
+        let rt = state.views.clone();
+        drop(state);
+        rt.support_rows(open, triple, check, admit)
+    }
     fn read_view(&self, r: &ViewRead<'_>) -> Result<ViewRows> {
         let state = self
             .state
@@ -121,7 +150,7 @@ impl ViewSource for Source {
         start(&state, None);
         let rt = state.views.clone();
         drop(state);
-        rt.read_controlled(r, check, cancellation)
+        rt.read_tracked(r, check, cancellation, self.evaluated.as_deref())
     }
     fn streams_views(&self) -> bool {
         true
@@ -139,7 +168,13 @@ impl ViewSource for Source {
         start(&state, None);
         let rt = state.views.clone();
         drop(state);
-        rt.open_view(open, check, admit)
+        let opened = rt.open_view(open, check, admit)?;
+        if matches!(opened, OpenedView::Rebuild(_))
+            && let Some(flag) = &self.evaluated
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(opened)
     }
     fn view_reading(
         &self,
@@ -319,7 +354,7 @@ impl Views {
         if matches!(self.ds.inner.store, StoreHandle::Branch(_)) {
             return Err(crate::incr::error(
                 "unsupported-option",
-                "views on a branch are not supported yet (spec F13 Phase 2)",
+                "view definitions belong to main",
             ));
         }
         self.rt().put(&self.ds.inner.store, name, def)

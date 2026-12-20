@@ -135,12 +135,16 @@ fn document_is_consistent() {
             used_tags.insert(tag);
             assert!(!o["summary"].as_str().unwrap().is_empty(), "{what}");
             let responses = o["responses"].as_object().unwrap();
-            assert!(
-                responses
-                    .keys()
-                    .any(|k| k.starts_with('2') || k.starts_with('3')),
-                "{what} has no success response"
-            );
+            if method == "get" && path == "/{ds}/live/ws" {
+                assert!(responses.contains_key("101"), "{what} must upgrade");
+            } else {
+                assert!(
+                    responses
+                        .keys()
+                        .any(|k| k.starts_with('2') || k.starts_with('3')),
+                    "{what} has no success response"
+                );
+            }
             assert!(
                 o.get("security")
                     .is_none_or(|s| s.is_array() && *s != doc["security"]),

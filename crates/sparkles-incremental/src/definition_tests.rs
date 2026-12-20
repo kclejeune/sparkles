@@ -403,7 +403,7 @@ fn failed_paused_view_uses_only_its_own_sidecar_and_never_resumes_the_placeholde
         assert_eq!(std::fs::read(dir.join("view.json")).unwrap(), paused);
     }
     let mut edited = ViewDef::table(query(10));
-    edited.keep_commits = 2;
+    edited.maintenance = super::views::Maintenance::Commit;
     let edited = super::views::to_bytes(&edited, Some(&pause)).unwrap();
     std::fs::write(dir.join("view.json"), &edited).unwrap();
     let (store, rt) = open(tmp.path());

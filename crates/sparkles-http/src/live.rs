@@ -82,6 +82,7 @@ fn page(
     checkpoint: Option<u64>,
     meter: &Meter,
     needed: &mut usize,
+    id: Option<&str>,
 ) -> Option<(Bytes, Option<usize>)> {
     use std::io::Write;
     let mut credit = meter
@@ -90,16 +91,28 @@ fn page(
         .ok()?;
     let mut out = Vec::new();
     let mut next = None;
+    let event = match &answer.event {
+        LiveEvent::Snapshot { reset: true, .. } => "reset",
+        LiveEvent::Snapshot { .. } => "snapshot",
+        LiveEvent::Value { .. } | LiveEvent::Diff { .. } => "diff",
+        LiveEvent::Error { .. } => "error",
+    };
+    if let Some(id) = id {
+        out.extend_from_slice(b"{\"id\":");
+        serde_json::to_writer(&mut out, id).ok()?;
+        write!(out, ",\"event\":\"{event}\",\"data\":").ok()?;
+    } else {
+        write!(out, "event: {event}\ndata: ").ok()?;
+    }
     match &answer.event {
         LiveEvent::Snapshot {
             commit,
             vars,
             rows,
             value,
-            reset,
+            ..
         } => {
-            let name = if *reset { "reset" } else { "snapshot" };
-            write!(out, "event: {name}\ndata: {{\"commit\":{commit},").ok()?;
+            write!(out, "{{\"commit\":{commit},").ok()?;
             if let Some(value) = value {
                 write!(out, "\"value\":{value}}}").ok()?;
             } else {
@@ -163,11 +176,7 @@ fn page(
             added,
         } => {
             let from = checkpoint.unwrap_or(*from);
-            write!(
-                out,
-                "event: diff\ndata: {{\"commit\":{commit},\"from\":{from}"
-            )
-            .ok()?;
+            write!(out, "{{\"commit\":{commit},\"from\":{from}").ok()?;
             for (field, rows) in [("removed", removed), ("added", added)] {
                 write!(out, ",\"{field}\":[").ok()?;
                 for (i, row) in rows.iter().enumerate() {
@@ -192,7 +201,7 @@ fn page(
             let from = checkpoint.unwrap_or(*from);
             write!(
                 out,
-                "event: diff\ndata: {{\"commit\":{commit},\"from\":{from},\"value\":{value}}}"
+                "{{\"commit\":{commit},\"from\":{from},\"value\":{value}}}"
             )
             .ok()?;
         }
@@ -200,16 +209,20 @@ fn page(
             if code.len().saturating_add(message.len()) > PAGE_BYTES / 8 {
                 return None;
             }
-            out.extend_from_slice(b"event: error\ndata: ");
+
             serde_json::to_writer(&mut out, &json!({"code":code, "error":message})).ok()?;
         }
     }
-    if next.is_none()
-        && let Some(commit) = answer.event.commit()
-    {
-        write!(out, "\nid: {commit}").ok()?;
+    if id.is_some() {
+        out.push(b'}');
+    } else {
+        if next.is_none()
+            && let Some(commit) = answer.event.commit()
+        {
+            write!(out, "\nid: {commit}").ok()?;
+        }
+        out.extend_from_slice(b"\n\n");
     }
-    out.extend_from_slice(b"\n\n");
     Some((credit.attach(out.into_boxed_slice().into()), next))
 }
 
@@ -227,6 +240,7 @@ fn access_changed() -> QueuedEvent {
 }
 
 struct Stream {
+    id: Option<String>,
     st: Arc<AppState>,
     ds: Arc<Dataset>,
     live: Arc<LiveQuery>,
@@ -309,7 +323,14 @@ impl Stream {
                 let attempt = tokio::time::timeout(self.st.stream_idle_timeout, async {
                     loop {
                         let mut needed = 0;
-                        let result = page(&mut answer, start, self.checkpoint, &meter, &mut needed);
+                        let result = page(
+                            &mut answer,
+                            start,
+                            self.checkpoint,
+                            &meter,
+                            &mut needed,
+                            self.id.as_deref(),
+                        );
                         if result.is_some() || needed == 0 || !meter.wait_for_room(needed).await {
                             break result;
                         }
@@ -340,6 +361,10 @@ impl Stream {
                     self.done = true;
                     self.live.close();
                     self.pending = None;
+                    if let Some(id) = &self.id {
+                        let error = json!({"id":id, "event":"error", "data":{"code":"over-budget","error":"live page expired; reconnect for a new snapshot"}});
+                        return Some((Ok(Bytes::from(error.to_string())), self));
+                    }
                     return Some((Ok(Bytes::from_static(b"event: error\ndata: {\"code\":\"over-budget\",\"error\":\"live page expired; reconnect for a new snapshot\"}\n\n")), self));
                 };
                 if let Some(at) = next {
@@ -433,6 +458,38 @@ pub(super) async fn live(
             Err(_) => return Err(bad("coalesceMs must be a number of milliseconds")),
         },
     };
+    let stream = subscribe(st, ds, p, query, after, coalesce, None).await?;
+    let events = futures_util::stream::unfold(stream, Stream::next);
+    // Keep the pending receive future alive between keep-alives. Cancelling
+    // it could lose a coalesced change or the remainder of a pinned snapshot.
+    let frames = futures_util::stream::unfold(Box::pin(events), |mut events| async move {
+        let frame = match tokio::time::timeout(Duration::from_secs(15), events.next()).await {
+            Ok(frame) => frame?,
+            Err(_) => Ok(Bytes::from_static(b":\n\n")),
+        };
+        Some((frame, events))
+    });
+    let mut resp = Response::new(axum::body::Body::from_stream(frames));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/event-stream"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
+async fn subscribe(
+    st: Arc<AppState>,
+    ds: Arc<Dataset>,
+    p: Principal,
+    query: String,
+    after: Option<u64>,
+    coalesce: Duration,
+    id: Option<String>,
+) -> ApiResult<Stream> {
     let access = p.view(&ds.name, sparkles_runtime::auth::Endpoint::Query);
     let restricted = access.as_ref().is_some_and(|a| !a.reads_everything());
     let (managed_gen, evidence_key) = if restricted {
@@ -456,7 +513,8 @@ pub(super) async fn live(
     let ds2 = ds.clone();
     let (live, subscriber) =
         blocking(move || Ok((ds2.dataset.live_paged_as(&query, access, &o)?, subscriber))).await?;
-    let stream = Stream {
+    Ok(Stream {
+        id,
         st: st.clone(),
         ds: ds.clone(),
         live: Arc::new(live),
@@ -470,28 +528,12 @@ pub(super) async fn live(
         evidence_key,
         done: false,
         pending: None,
-    };
-    let events = futures_util::stream::unfold(stream, Stream::next);
-    // Keep the pending receive future alive between keep-alives. Cancelling
-    // it could lose a coalesced change or the remainder of a pinned snapshot.
-    let frames = futures_util::stream::unfold(Box::pin(events), |mut events| async move {
-        let frame = match tokio::time::timeout(Duration::from_secs(15), events.next()).await {
-            Ok(frame) => frame?,
-            Err(_) => Ok(Bytes::from_static(b":\n\n")),
-        };
-        Some((frame, events))
-    });
-    let mut resp = Response::new(axum::body::Body::from_stream(frames));
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("text/event-stream"),
-    );
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    Ok(resp)
+    })
 }
+
+pub(super) mod provenance;
+mod ws;
+pub(super) use ws::websocket;
 
 #[tokio::test]
 async fn an_oversized_diff_does_not_discard_a_coalesced_terminal_error() {
@@ -522,6 +564,7 @@ async fn an_oversized_diff_does_not_discard_a_coalesced_terminal_error() {
     };
     let principal = Principal::local();
     let stream = Stream {
+        id: None,
         _subscriber: st
             .admission
             .subscribe(principal.rate_key(), 1)

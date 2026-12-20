@@ -2690,7 +2690,7 @@ impl<'a> Planner<'a> {
                 self.apply_filters(n, filters)
             }
             GP::Service { inner, name, .. } if super::viewsvc::is_read(name) => {
-                let n = super::viewsvc::view_leaf(self, inner)?;
+                let n = super::viewsvc::view_leaf(self, name, inner)?;
                 self.apply_filters(n, filters)
             }
             GP::Service { inner, name, .. } if super::history_svc::is_changes(name) => {

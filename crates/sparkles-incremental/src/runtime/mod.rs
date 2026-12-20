@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 
 mod attach;
 mod auth;
+mod branches;
 mod catalog;
 mod cell;
 mod chunks;
@@ -51,7 +52,9 @@ pub use chunks::ViewChunks;
 mod contain;
 mod internal;
 pub(crate) mod key;
+mod pool;
 mod read;
+pub use pool::ViewPool;
 mod registry;
 mod round;
 #[cfg(test)]
@@ -67,6 +70,7 @@ pub(crate) use round::PASS_CANCEL;
 mod stats;
 mod subscribe;
 pub(crate) mod support;
+mod witnesses;
 mod worker;
 
 use cell::*;
@@ -82,7 +86,7 @@ use internal::InternalCell;
 pub use internal::InternalCircuit;
 #[cfg(test)]
 pub(crate) use key::COMPILER;
-pub use key::{access_fingerprint, covers, whole_reason};
+pub use key::{access_fingerprint, covers, whole_reason, whole_reason_on};
 #[cfg(test)]
 pub(crate) fn checkpoint_fingerprint_for_compiler(compiler: &str, q: &Query, text: &str) -> u64 {
     checkpoint_fingerprint_for_compiler_with(compiler, q, text, None)
@@ -170,6 +174,8 @@ pub const PASS_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0
 /// The runtime's settings (spec F13 §2.3, §3.4, §8.2, §8.4).
 #[derive(Clone, Debug)]
 pub struct RuntimeOptions {
+    /// Shared executor for independent passes and large join deltas.
+    pub pass_pool: ViewPool,
     /// how often a changed view's state is checkpointed (`checkpointSeconds`)
     pub checkpoint_seconds: u64,
     /// a pass running longer suspends its view with `pass-timeout`
@@ -194,6 +200,7 @@ pub struct RuntimeOptions {
 impl Default for RuntimeOptions {
     fn default() -> RuntimeOptions {
         RuntimeOptions {
+            pass_pool: ViewPool::default(),
             checkpoint_seconds: 60,
             pass_timeout: Duration::from_secs(30),
             view_wait: Duration::from_millis(2000),
@@ -269,10 +276,14 @@ impl Host for OpenHost {
 #[cfg(test)]
 type TestHook = Arc<dyn Fn() + Send + Sync>;
 #[cfg(test)]
+type PassHook = Arc<dyn Fn(&Cell) + Send + Sync>;
+#[cfg(test)]
 type WaitHook = Arc<dyn Fn(Instant) + Send + Sync>;
 
 /// The views and live queries of one dataset.
 pub struct Runtime {
+    branch: std::sync::OnceLock<branches::Branch>,
+    followers: Mutex<Vec<Weak<Runtime>>>,
     opts: RwLock<RuntimeOptions>,
     root: Option<PathBuf>,
     dataset: uuid::Uuid,
@@ -336,7 +347,7 @@ pub struct Runtime {
     #[cfg(test)]
     wait_info_hook: Mutex<Option<TestHook>>,
     #[cfg(test)]
-    note_pass_hook: Mutex<Option<TestHook>>,
+    note_pass_hook: Mutex<Option<PassHook>>,
     #[cfg(test)]
     retirement_wait_hook: Mutex<Option<TestHook>>,
     /// Test counter incremented whenever `round` waits on a busy cell in Pass 2.
@@ -372,6 +383,8 @@ impl Runtime {
         let reg = Registry::load(root.as_deref());
         let defs = RwLock::new(reg.defs());
         Arc::new(Runtime {
+            branch: Default::default(),
+            followers: Default::default(),
             opts: RwLock::new(opts),
             root,
             dataset,

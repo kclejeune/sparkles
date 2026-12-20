@@ -47,7 +47,9 @@ impl Runtime {
     /// A worker round already defers close and retains its store until cleanup.
     #[doc(hidden)]
     pub fn defer_close(&self, close: impl FnOnce() + 'static) {
-        if self.worker.is_owned_by_current_thread() && self.worker_round.load(Ordering::Acquire) {
+        if (self.worker.is_owned_by_current_thread() || self.on_pass_thread())
+            && self.worker_round.load(Ordering::Acquire)
+        {
             // Runtime::close defers cleanup until WorkerRound drops. Do not retain
             // another owner in TLS beyond the worker gate's release.
             close();
@@ -59,7 +61,9 @@ impl Runtime {
     /// Stop the rounds and checkpoint every view (a clean close).
     pub fn close(&self, store: &Store) {
         let _operation = Operation::enter();
-        if self.worker.is_owned_by_current_thread() && self.worker_round.load(Ordering::Acquire) {
+        if (self.worker.is_owned_by_current_thread() || self.on_pass_thread())
+            && self.worker_round.load(Ordering::Acquire)
+        {
             self.deferred_close.store(true, Ordering::Release);
             return;
         }

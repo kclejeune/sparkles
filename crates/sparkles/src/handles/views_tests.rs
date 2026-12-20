@@ -2,10 +2,9 @@ use super::*;
 use crate::incr::LiveOptions;
 use crate::sparql::rdfs::{RdfsOnRead, SchemaSource};
 
-/// With RDFS on read, a view and a live query evaluate the whole query again with
-/// it, so they answer as the query does.
+/// A view and live query compile the same RDFS rewrite as an ordinary read.
 #[test]
-fn rdfs_on_read_views_and_live_queries_recompute() {
+fn rdfs_on_read_views_and_live_queries_compile_the_rewrite() {
     let ds = Dataset::memory();
     ds.update(
         "INSERT DATA { <urn:D> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:C> . \
@@ -14,9 +13,9 @@ fn rdfs_on_read_views_and_live_queries_recompute() {
     .unwrap();
     *ds.state().rdfs.write() = Some(Arc::new(RdfsOnRead::new(SchemaSource::Graph(None))));
     let q = "SELECT ?s WHERE { ?s a <urn:C> }";
-    let v = ds.views().put("v", ViewDef::table(q)).unwrap();
-    assert_eq!(v.evaluation_reason.as_deref(), Some("RDFS on read"));
+    ds.views().put("v", ViewDef::table(q)).unwrap();
     ds.views().wait_built("v", Duration::from_secs(10)).unwrap();
+    assert_eq!(ds.views().get("v").unwrap().evaluation_reason, None);
     assert_eq!(ds.views().read("v").unwrap().rows.len(), 1);
     let live = ds.live(q, &LiveOptions::default()).unwrap();
     let first = live.next_timeout(Duration::from_secs(10));
@@ -565,4 +564,55 @@ fn a_dataset_with_views_reopens_at_once() {
         assert!(v.commit.is_some());
         assert_eq!(ds.views().read("v").unwrap().rows.len(), i + 1);
     }
+}
+
+#[test]
+fn branch_views_follow_main_definitions_and_keep_independent_results() {
+    let main = Dataset::memory();
+    main.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+    let mut def = ViewDef::table("SELECT ?s WHERE { ?s <urn:p> ?o }");
+    def.branches = vec!["main".into(), "dev*".into()];
+    main.views().put("v", def.clone()).unwrap();
+    main.create_branch("dev1", &Default::default()).unwrap();
+    let branch = main.branch("dev1").unwrap();
+    assert_eq!(branch.views().read("v").unwrap().rows.len(), 1);
+    branch
+        .update("INSERT DATA { <urn:new> <urn:p> 2 }")
+        .unwrap();
+    assert_eq!(branch.views().read("v").unwrap().rows.len(), 2);
+    assert_eq!(main.views().read("v").unwrap().rows.len(), 1);
+    assert!(branch.views().delete("v").is_err());
+    def.query = Some("SELECT ?s WHERE { ?s <urn:p> 2 }".into());
+    main.views().put("v", def).unwrap();
+    assert_eq!(branch.views().read("v").unwrap().rows.len(), 1);
+    main.views().delete("v").unwrap();
+    assert!(branch.views().get("v").is_none());
+}
+
+#[test]
+fn branch_views_share_only_the_exact_fork_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = Dataset::open(dir.path()).unwrap();
+    main.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+    let mut def = ViewDef::table("SELECT ?s WHERE { ?s <urn:p> ?o }");
+    def.branches = vec!["*".into()];
+    main.views().put("forked", def).unwrap();
+    assert_eq!(main.views().read("forked").unwrap().rows.len(), 1);
+    main.state().views.checkpoint(main.store());
+    main.create_branch("child", &Default::default()).unwrap();
+    let child = main.branch("child").unwrap();
+    assert_eq!(child.views().read("forked").unwrap().rows.len(), 1);
+    assert_eq!(child.state().views.stats(child.store()).loaded, 1);
+    main.update("INSERT DATA { <urn:main> <urn:p> 2 }").unwrap();
+    child
+        .update("INSERT DATA { <urn:child> <urn:p> 3 }")
+        .unwrap();
+    let read = |ds: &Dataset| {
+        let mut rows = ds.views().read("forked").unwrap().rows;
+        rows.sort_by_key(|(r, _)| r[0].as_ref().unwrap().to_string());
+        rows
+    };
+    assert_ne!(read(&main), read(&child));
+    child.state().views.checkpoint(child.store());
+    assert_eq!(read(&main).len(), 2);
 }

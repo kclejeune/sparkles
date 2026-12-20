@@ -176,7 +176,19 @@ impl Runtime {
         check: &dyn Fn() -> Result<()>,
         cancellation: &dyn Fn() -> sparkles_core::task::Cancellation,
     ) -> Result<ViewRows> {
-        match self.read_source(r, check, cancellation, None)? {
+        self.read_tracked(r, check, cancellation, None)
+    }
+
+    /// Report snapshot evaluation to the request that owns this read.
+    #[doc(hidden)]
+    pub fn read_tracked(
+        &self,
+        r: &ViewRead<'_>,
+        check: &dyn Fn() -> Result<()>,
+        cancellation: &dyn Fn() -> sparkles_core::task::Cancellation,
+        evaluated: Option<&AtomicBool>,
+    ) -> Result<ViewRows> {
+        match self.read_source(r, check, cancellation, None, evaluated)? {
             ReadSource::Decoded(rows) => Ok(rows),
             ReadSource::Snapshot(mut chunks) => chunks.decode(&|| {
                 if r.deadline.is_some_and(|d| Instant::now() >= d) {
@@ -197,6 +209,7 @@ impl Runtime {
             &|| Ok(()),
             &sparkles_core::task::Cancellation::default,
             Some(chunk_rows),
+            None,
         )? {
             ReadSource::Snapshot(chunks) => Ok(chunks),
             ReadSource::Decoded(_) => Err(crate::error("view-failed", "expected a view snapshot")),
@@ -209,6 +222,7 @@ impl Runtime {
         check: &dyn Fn() -> Result<()>,
         cancellation: &dyn Fn() -> sparkles_core::task::Cancellation,
         chunk_rows: Option<usize>,
+        evaluated: Option<&AtomicBool>,
     ) -> Result<ReadSource> {
         let open = ViewOpen {
             read: ViewRead {
@@ -251,6 +265,9 @@ impl Runtime {
             OpenedView::Rows(rows) => return Ok(ReadSource::Decoded(rows)),
             OpenedView::Rewound(rewound) => rewound,
             OpenedView::Rebuild(rebuild) => {
+                if let Some(evaluated) = evaluated {
+                    evaluated.store(true, Ordering::Release);
+                }
                 let cancellation = cancellation();
                 let check_fallback = || {
                     cancellation.check()?;
@@ -363,6 +380,16 @@ impl Runtime {
         check: &dyn Fn() -> Result<()>,
         admit: &mut dyn FnMut(u64) -> Result<()>,
     ) -> Result<OpenedView> {
+        self.open_with_support(open, check, admit, None)
+    }
+
+    fn open_with_support(
+        &self,
+        open: &ViewOpen<'_>,
+        check: &dyn Fn() -> Result<()>,
+        admit: &mut dyn FnMut(u64) -> Result<()>,
+        support: Option<Option<&oxrdf::Triple>>,
+    ) -> Result<OpenedView> {
         let _operation = Operation::enter();
         let r = &open.read;
         let wait = Instant::now() + self.opts.read().view_wait;
@@ -432,8 +459,11 @@ impl Runtime {
                 // Decided on the entry just read, before its state is reported and
                 // before any wait, evaluation or allocation for the read. After a wait, decide again on the
                 // attachment whose rows this iteration may return.
-                let decided =
-                    self.decide_cached(r.name, r.caller, &grants, generation, r.deadline, check);
+                let decided = if support.is_some() {
+                    self.decide_support(r.caller, &grants, r.deadline, check)
+                } else {
+                    self.decide_cached(r.name, r.caller, &grants, generation, r.deadline, check)
+                };
                 let proof = grants
                     .publication()
                     .filter(|_| decided.0 == ViewDecision::Allow(ViewAllow::Contained));
@@ -524,6 +554,12 @@ impl Runtime {
                         // view's query at the reader's snapshot without touching
                         // the view's state
                         if let Some(m) = r.aggregate_errors.filter(|m| *m != held) {
+                            if support.is_some() {
+                                return Err(crate::error(
+                                    "unsupported-option",
+                                    "support requires the view’s aggregate error mode",
+                                ));
+                            }
                             return self.open_evaluate_under(st, open, m, admit);
                         }
                         let Some(status) = cell.info.try_lock().map(|i| i.status.clone()) else {
@@ -565,6 +601,27 @@ impl Runtime {
                                 } else {
                                     false
                                 };
+                                if let Some(triple) = support {
+                                    if ev_mismatch {
+                                        return Err(super::auth::refused(r.name));
+                                    }
+                                    if st.circuit.applied == r.at || r.allow_stale {
+                                        let control = Control {
+                                            deadline: r.deadline,
+                                            ..Control::none()
+                                        };
+                                        return st
+                                            .circuit
+                                            .support_rows(triple, &control, check, admit)
+                                            .map(OpenedView::Rows);
+                                    }
+                                    if st.circuit.applied > r.at {
+                                        return Err(crate::error(
+                                            "view-ahead",
+                                            "the view does not retain historical witnesses",
+                                        ));
+                                    }
+                                }
                                 if ev_mismatch && proof.is_some() {
                                     break 'observe;
                                 }
@@ -650,7 +707,10 @@ impl Runtime {
                 || r.snap
                     .or(st.circuit.snap.as_ref())
                     .is_some_and(|s| s.has_evidence_projection_or_unavailable()));
-        let parts = if ev_active {
+        let beyond_retention = st.view_limits.get(r.name).is_some_and(|&(_, keep)| {
+            keep != 0 && st.circuit.applied.saturating_sub(r.at) > keep as u64
+        });
+        let parts = if ev_active || beyond_retention {
             None
         } else {
             st.history_rows_since(r.at, check, admit)?
@@ -850,6 +910,18 @@ impl Runtime {
 }
 
 impl ViewSource for Runtime {
+    fn support_rows(
+        &self,
+        open: &ViewOpen<'_>,
+        triple: Option<&oxrdf::Triple>,
+        check: &dyn Fn() -> Result<()>,
+        admit: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<ViewRows> {
+        match self.open_with_support(open, check, admit, Some(triple))? {
+            OpenedView::Rows(rows) => Ok(rows),
+            _ => Err(crate::error("view-failed", "no support rows")),
+        }
+    }
     fn read_view(&self, r: &ViewRead<'_>) -> Result<ViewRows> {
         self.read(r)
     }

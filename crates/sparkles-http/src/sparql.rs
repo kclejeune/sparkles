@@ -386,7 +386,24 @@ async fn run_query_text(
         .options(&params, sparkles_runtime::auth::Endpoint::Query);
     query_reasoning(&st, &ds, &params, &mut opts)?;
     let scope = graph_scope(&ds, &opts);
+    let evaluated = params.get("at").map(|_| {
+        let flag = Arc::new(AtomicBool::new(false));
+        opts.views = Some(sparkles::handles::views::tracked_source(
+            &ds.dataset,
+            flag.clone(),
+        ));
+        flag
+    });
     let with_scope = |mut resp: Response| {
+        if evaluated
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+        {
+            resp.headers_mut().insert(
+                "sparkles-view",
+                header::HeaderValue::from_static("evaluated"),
+            );
+        }
         resp.headers_mut().insert(SPARKLES_GRAPH_SCOPE, scope);
         resp
     };
@@ -408,6 +425,17 @@ async fn run_query_text(
     let limit = asked.result_limit(st.limits.max_result_bytes);
     let formats = negotiation::Formats::new(&params, &headers);
     let sfmt = formats.solutions();
+    if params.get("provenance").is_some() {
+        if sfmt != SolutionsFormat::Json || formats.thrift() || !bindings.is_empty() {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "provenance requires SPARQL JSON and no initial bindings",
+            ));
+        }
+        return blocking(move || live::provenance::query(&st, &ds, &query, &opts, &params, limit))
+            .await
+            .map(with_scope);
+    }
     let thrift = formats.thrift();
     let (rfmt, native_graph) = formats.graph();
     // Only the Sparkles formats carry the plan, in the answer or in the body of an error.

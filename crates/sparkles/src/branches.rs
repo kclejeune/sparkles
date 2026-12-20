@@ -139,6 +139,7 @@ impl Dataset {
                 store: self.store().options().clone(),
                 name: self.name().map(str::to_string),
                 closure_cache_triples: self.state().closure_cache_triples,
+                views: self.state().views.options(),
                 pool: self.state().pool.clone(),
                 ..Default::default()
             },
@@ -158,6 +159,17 @@ impl Dataset {
                 .transpose()?;
             ds.set_write_guard(guard);
         }
+        let fork_root = ds.store().root().and_then(|_| {
+            let fork = ds.store().branch_from()?;
+            let upstream = self.store().upstream_store(fork.branch_id).ok()?;
+            upstream.root().map(std::path::Path::to_path_buf)
+        });
+        self.state().views.follow_branch(
+            &ds.state().views,
+            &ds.store().branch_name(),
+            ds.store().root().map(std::path::Path::to_path_buf),
+            fork_root,
+        )?;
         Ok(ds)
     }
 
@@ -378,6 +390,9 @@ impl Dataset {
         let info = self.store().rename_branch(name, new)?;
         let mut branches = self.state().branches.lock();
         if let Some(ds) = branches.remove(name) {
+            self.state()
+                .views
+                .rename_view_branch(&ds.state().views, new);
             branches.insert(new.to_string(), ds);
         }
         Ok(info)
@@ -399,6 +414,9 @@ impl Dataset {
         let info = self.store().rename_branch_id(name, expected_id, new)?;
         let mut branches = self.state().branches.lock();
         if let Some(ds) = branches.remove(name) {
+            self.state()
+                .views
+                .rename_view_branch(&ds.state().views, new);
             branches.insert(new.to_string(), ds);
         }
         Ok(info)

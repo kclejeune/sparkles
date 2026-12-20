@@ -309,6 +309,8 @@ pub struct Circuit {
     /// what the dataset's queries read beyond the stored quads: the circuit is then one
     /// `recompute` node evaluated with it
     pub inference: Option<Arc<Inference>>,
+    pub(crate) inferred_query: Option<Arc<spargebra::Query>>,
+    pub(crate) inferred_plan: bool,
     /// how the circuit's aggregates treat errors (`None`: the snapshot's reading); a
     /// runtime sets the dataset's
     pub aggregate_errors: Option<sparkles_core::sparql::AggregateErrors>,
@@ -567,6 +569,8 @@ impl Circuit {
             max_memory_bytes: None,
             base: c.base,
             inference: None,
+            inferred_query: None,
+            inferred_plan: false,
             aggregate_errors: None,
             pattern: c.pattern,
             dataset: c.dataset,
@@ -1537,7 +1541,9 @@ impl Circuit {
         p.budget = Some(budget_handle);
         p.pool = pool;
         p.base = self.base.clone();
-        p.inference = self.inference.clone();
+        if !self.inferred_plan {
+            p.inference = self.inference.clone();
+        }
         if let Some(m) = self.aggregate_errors {
             p.aggregate_errors = m;
         }
@@ -1729,6 +1735,34 @@ impl Circuit {
         result
     }
 
+    /// Install the schema-dependent tree before either building or decoding
+    /// its state. Recovery only uses a schema at the checkpoint's own commit.
+    pub(crate) fn prepare_inference(&mut self, snap: &Snapshot, control: &Control) -> Result<()> {
+        if let (Some(query), Some(inf)) = (&self.inferred_query, &self.inference) {
+            let plan = crate::inference::inferred_plan(query, inf, snap, control)?;
+            self.inferred_plan = plan.is_some();
+            let plan = match plan {
+                Some(plan) => plan,
+                None => crate::compile(query, Some(inf.reason()))?,
+            };
+            let planned = Self::new(plan, self.access.clone());
+            if self.columns() != planned.columns() {
+                return Err(crate::error(
+                    "view-failed",
+                    "inference changed the result columns",
+                ));
+            }
+            self.vars = planned.vars;
+            self.root = planned.root;
+            self.template_columns = planned.template_columns;
+            self.footprint = planned.footprint;
+            if !self.prov.is_none() {
+                self.set_provenance(self.prov)?;
+            }
+        }
+        Ok(())
+    }
+
     fn build_state(
         &mut self,
         snap: Arc<Snapshot>,
@@ -1745,6 +1779,7 @@ impl Circuit {
         self.version = None;
         self.slots = None;
         self.publication_installed();
+        self.prepare_inference(&snap, control)?;
         // the schema may have changed in changes no pass saw
         self.resolved = None;
         self.schema_resolved = None;
@@ -2529,7 +2564,28 @@ impl Circuit {
         // change what they hide: every change runs the pass. Inference makes the whole
         // query one `recompute` node too, which runs when the changes touch its
         // footprint over the inferred data.
-        if whole || self.inference.is_some() {
+        if self.inferred_query.is_some()
+            && let Some(inf) = &self.inference
+            && inf.rdfs.is_some()
+        {
+            if !self
+                .schema_resolved
+                .as_ref()
+                .is_some_and(|r| r.current(&snap))
+            {
+                self.schema_resolved = Some(inf.schema_footprint().resolve(&snap));
+            }
+            if self
+                .schema_resolved
+                .as_ref()
+                .unwrap()
+                .touches(d.added.iter().chain(&d.removed))
+            {
+                let (diff, lease) = self.reset_charged(d, control)?;
+                return Ok(ChargedAdvance::Reset(diff, lease));
+            }
+        }
+        if whole || (self.inference.is_some() && !self.inferred_plan) {
             let skip = match &self.inference {
                 Some(inf) if !whole => {
                     if d.added.is_empty() && d.removed.is_empty() {

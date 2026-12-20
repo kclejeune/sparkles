@@ -4657,7 +4657,9 @@ directory as `views/{name}/view.json`, and the state is checkpointed beside them
 | `storedQuery` | The name of a stored query, in place of `query`. The view follows its current version when the view is attached. |
 | `principal` | The user whose view of the dataset the query reads. The default is the definer. A definer whose grants cover every graph defines a view without a principal, which reads every quad. |
 | `memoryBytes` | The budget of the view's state, 256 MiB by default. A view over its budget is suspended. |
-| `mode`, `graph`, `provenance`, `maintenance`, `onFailure`, `declassify`, `branches`, `keepCommits` | The server accepts only `table`, no `graph`, `none`, `async`, `suspend`, `false`, `["main"]` and `0`, respectively. Other values return `400 unsupported-option`. |
+| `mode`, `graph`, `maintenance`, `onFailure`, `declassify` | Sparkles accepts asynchronous table views with no output graph, suspension on failure and no graph declassification. |
+| `branches`, `keepCommits` | Branch names and globs select separate results. The defaults are `["main"]` and zero additional commits of in-memory history. |
+| `provenance` | The default is `none`. The other modes are `count`, `lineage` and `why`. See [reading witnesses](querying/incremental-views.md#reading-witnesses). |
 
 If a stored `view.json` uses an unsupported value, the server lists the view as failed
 with `unsupported-option`. It cannot run until it is defined again.
@@ -4665,13 +4667,10 @@ with `unsupported-option`. It cannot run until it is defined again.
 Unknown members are refused. A query outside the incremental fragment is refused with
 `400 not-incremental` and names the construct: `NOW`, `RAND`, `UUID`, `STRUUID`, `BNODE`,
 any `SERVICE`, full-text, vector and spatial search, `DESCRIBE`, and a `GRAPH` block in a
-CONSTRUCT template. On a dataset with RDFS on read, or whose materialized inferences
-join the default graph, a view or live query evaluates its whole query again with them,
-as a one-off query with the dataset's defaults runs. It runs at each commit that changes
-a pattern of the query rewritten for the current schema, the inferred graph, or a schema
-triple in the schema's graph. Turning either setting on or off switches the existing
-views and live queries between the two modes. A view stays attached, and a live query
-receives the difference as a diff or a `reset`. Views and live queries never read the graphs that a disclosure guard
+CONSTRUCT template. Eligible views and live queries compile the RDFS rewrite and
+read materialized inferences through the merged default graph. Schema changes
+rebuild the circuit. Other queries retain whole-query evaluation with the
+dataset's inference settings. Views and live queries never read the graphs that a disclosure guard
 protects. `ORDER BY` without `LIMIT` does not change a view's rows and is
 ignored. Operators that the circuit cannot maintain run as
 `recompute` nodes, which evaluate their subtree again at each commit that touches it and
@@ -4779,8 +4778,8 @@ Backups and persistent clones carry the view definitions but not their checkpoin
 restored or cloned view is suspended with the reason `restored` or `cloned`, answers
 reads with `503 view-suspended`, and stays suspended across restarts until
 `POST /$/views/{ds}/{name}/rebuild` or a new definition resumes it. A suspended
-definition is kept as `view.json` format 2, which releases from before backups of views
-refuse, so they never run it. A `--read-only` server refuses rebuilds with `403`. The view then
+definition uses `view.json` format 2 unless branch selection, retained history or
+provenance requires format 3. Both formats preserve the suspension. A `--read-only` server refuses rebuilds with `403`. The view then
 resolves its principal and its stored query under the server's current policy, and is
 `failed` when either no longer resolves. In-memory clones carry no views.
 
@@ -4811,6 +4810,9 @@ keys name at the circuit's commit, and `conditions()` describes each condition's
 operator and pattern. An accumulator does not take a provenance setting.
 
 ## Live queries
+
+`GET /{ds}/live/ws` multiplexes [WebSocket subscriptions](querying/incremental-views.md#websocket-subscriptions)
+on one connection with the same events and subscription limits as SSE.
 
 `GET /{ds}/live?query=…` runs a SELECT, ASK or CONSTRUCT query that a view could be and
 streams its result and its changes as server-sent events. It needs `read` on the dataset,

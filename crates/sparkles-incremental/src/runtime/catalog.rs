@@ -7,6 +7,7 @@ impl Runtime {
     /// evaluation runs on the next round. Returns the view with its plan.
     pub fn put(&self, store: &Store, name: &str, def: ViewDef) -> Result<ViewInfo> {
         let _operation = Operation::enter();
+        self.main_only()?;
         if !views::valid_name(name) {
             return Err(crate::error(
                 "invalid-view",
@@ -85,12 +86,14 @@ impl Runtime {
             self.gc();
         }
         res?;
+        self.notify_branches();
         self.kick();
         self.get(store, name)
     }
 
     /// Remove view `name` and its state.
     pub fn delete(&self, name: &str) -> Result<()> {
+        self.main_only()?;
         let _operation = Operation::enter();
         let mut deferred = DeferredDrops::default();
         let mut need_gc = false;
@@ -115,6 +118,7 @@ impl Runtime {
         if need_gc {
             self.gc();
         }
+        self.notify_branches();
         self.kick();
         Ok(())
     }
@@ -123,6 +127,7 @@ impl Runtime {
     /// suspension. A restored or cloned view resumes: it attaches on the next round,
     /// which resolves its principal and its stored query under the current policy.
     pub fn rebuild(&self, name: &str) -> Result<()> {
+        self.main_only()?;
         let mut reg = self.reg.lock();
         let e = reg.views.get_mut(name).ok_or_else(|| not_found(name))?;
         // a resumed view's definition is written as it runs, durably, before the
@@ -144,6 +149,7 @@ impl Runtime {
             c.info.lock().status = Status::Building;
         }
         drop(reg);
+        self.notify_branches();
         self.kick();
         Ok(())
     }

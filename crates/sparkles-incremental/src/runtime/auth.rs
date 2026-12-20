@@ -384,6 +384,41 @@ impl ViewPrincipal {
 }
 
 impl Runtime {
+    /// Witnesses disclose input facts. A named grant or a proof about the
+    /// published answer alone cannot authorize a support read.
+    pub(super) fn decide_support(
+        &self,
+        caller: Option<&Arc<GraphAccess>>,
+        principal: &ViewPrincipal,
+        deadline: Option<Instant>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> (ViewDecision, bool) {
+        if unrestricted(caller) {
+            return (ViewDecision::Allow(ViewAllow::Unrestricted), false);
+        }
+        let caller = caller.expect("restricted caller");
+        let view = match principal {
+            ViewPrincipal::Attached(grants, _) => grants.as_ref(),
+            ViewPrincipal::Detached { .. } => None,
+        };
+        let control = self.control();
+        let running = || {
+            control.check().is_ok()
+                && deadline.is_none_or(|d| Instant::now() < d)
+                && check().is_ok()
+        };
+        (
+            decide_restricted(
+                None,
+                &caller.guards_closed(),
+                caller.binds_guards(),
+                view,
+                &mut Search::new(&running),
+            ),
+            false,
+        )
+    }
+
     /// Decide whether `caller` may read view `name`, whose principal reads `view`,
     /// through the cache, and whether the cache held the decision. `generation` is the
     /// cache's [generation](AuthCache::generation) when the registry entry was read.

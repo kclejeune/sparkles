@@ -35,8 +35,10 @@ pub const NS: &str = "urn:x-sparkles:view#";
 /// The IRI of the service.
 pub const READ: &str = "urn:x-sparkles:view#read";
 
+pub const WHY: &str = "urn:x-sparkles:view#why";
+
 pub fn is_read(name: &NamedNodePattern) -> bool {
-    matches!(name, NamedNodePattern::NamedNode(n) if n.as_str() == READ)
+    matches!(name, NamedNodePattern::NamedNode(n) if matches!(n.as_str(), READ | WHY))
 }
 
 /// Lazy supplier for a reading query's upstream memory parent, invoked only when
@@ -995,6 +997,16 @@ pub fn view_rows_retained_bytes(rows: &ViewRows) -> u64 {
 
 /// What answers `SERVICE view:read`: a dataset's views.
 pub trait ViewSource: Send + Sync + std::fmt::Debug {
+    /// Return support only after checking access to the underlying facts.
+    fn support_rows(
+        &self,
+        _open: &ViewOpen<'_>,
+        _triple: Option<&oxrdf::Triple>,
+        _check: &dyn Fn() -> Result<()>,
+        _admit: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<ViewRows> {
+        Err(bad("this source does not provide witnesses"))
+    }
     fn read_view(&self, r: &ViewRead<'_>) -> Result<ViewRows>;
 
     /// Like [`read_view`](Self::read_view), polling `check` cooperatively while waiting
@@ -1055,6 +1067,8 @@ pub(super) fn evaluated(name: &str, m: super::AggregateErrors) -> super::ctx::Pl
 
 #[derive(Clone, Debug)]
 pub struct ViewSpec {
+    pub support: bool,
+    pub triple: Option<oxrdf::Triple>,
     pub name: String,
     /// each bound variable and the view column it reads
     pub bind: Vec<(String, VarId)>,
@@ -1067,11 +1081,18 @@ pub(super) fn bad(msg: impl Into<String>) -> Error {
 }
 
 /// Plan `SERVICE view:read { … }`.
-pub(super) fn view_leaf(p: &Planner<'_>, inner: &GraphPattern) -> Result<Node> {
+pub(super) fn view_leaf(
+    p: &Planner<'_>,
+    service: &NamedNodePattern,
+    inner: &GraphPattern,
+) -> Result<Node> {
     let GraphPattern::Bgp { patterns } = inner else {
         return Err(bad("the block holds view: properties of one subject"));
     };
+    let why = matches!(service, NamedNodePattern::NamedNode(n) if n.as_str()==WHY);
     let mut spec = ViewSpec {
+        support: why,
+        triple: None,
         name: String::new(),
         bind: Vec::new(),
         commit: None,
@@ -1094,6 +1115,23 @@ pub(super) fn view_leaf(p: &Planner<'_>, inner: &GraphPattern) -> Result<Node> {
                 TermPattern::Literal(l) => spec.name = l.value().to_string(),
                 _ => return Err(bad("view:name takes a string")),
             },
+            "triple" if why && spec.triple.is_none() => {
+                let TermPattern::Triple(triple) = &t.object else {
+                    return Err(bad("view:triple takes a ground triple term"));
+                };
+                spec.triple = Some(
+                    oxrdf::Triple::try_from(*triple.clone())
+                        .map_err(|_| bad("view:triple takes a ground triple term"))?,
+                );
+            }
+            "witness" | "supportSubject" | "supportPredicate" | "supportObject"
+            | "supportGraph" | "support" | "witnessesTruncated" | "count" => {
+                let TermPattern::Variable(v) = &t.object else {
+                    return Err(bad("support properties take variables"));
+                };
+                spec.support = true;
+                spec.bind.push((format!("@{local}"), p.ctx.var(v.as_str())));
+            }
             "bind" => match &t.object {
                 TermPattern::Variable(v) => spec
                     .bind
@@ -1113,12 +1151,18 @@ pub(super) fn view_leaf(p: &Planner<'_>, inner: &GraphPattern) -> Result<Node> {
             other => return Err(bad(format!("unknown property view:{other}"))),
         }
     }
+    if why && spec.triple.is_none() {
+        return Err(bad("view:why requires view:triple"));
+    }
     if spec.name.is_empty() {
         return Err(bad("view:name is required"));
     }
     let mut vars: Vec<VarId> = spec.bind.iter().map(|b| b.1).collect();
     if let Some(c) = spec.commit {
         vars.push(c);
+    }
+    if spec.support && vars.iter().enumerate().any(|(i, v)| vars[..i].contains(v)) {
+        return Err(bad("support properties need distinct variables"));
     }
     vars.dedup();
     // a read under another reading than the view's evaluates the view's query
@@ -1245,7 +1289,17 @@ pub(super) fn run(ctx: &Ctx, spec: &ViewSpec, vars: &[VarId]) -> Result<Table> {
         }
     };
     let read = build_read(ctx, spec, &get_parent);
-    let rows = source.read_view_with_check(&read, &|| ctx.check(), &cancellation)?;
+    let charge = ctx.charge(0)?;
+    let rows = if spec.support {
+        source.support_rows(
+            &ViewOpen { read },
+            spec.triple.as_ref(),
+            &|| ctx.check(),
+            &mut |bytes| charge.resize(bytes),
+        )?
+    } else {
+        source.read_view_with_check(&read, &|| ctx.check(), &cancellation)?
+    };
     if let Some(m) = rows.evaluated_under {
         ctx.warn(evaluated(&spec.name, m));
     }
