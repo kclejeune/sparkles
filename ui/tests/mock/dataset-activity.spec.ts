@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { openPalette, paletteOption, visitPage } from '../helpers/shell';
 import { openExplore, openEmbeddingMap } from '../helpers/explore';
-import { selectDataset, setEditorText } from '../helpers/query';
+import { runQuery, selectDataset, setEditorText } from '../helpers/query';
 test.setTimeout(45000);
 test.use({ actionTimeout: 12000 });
 test('running queries use the execution registration, including duplicate IDs', async ({
@@ -98,14 +98,15 @@ test('job retry sends an idempotency key and delivery retries never discard', as
     state: 'paused',
     attempts: 1,
   };
-  let retried = false,
-    delivered = false;
+  const keys: string[] = [];
+  let delivered = false;
   await page.route('**/$/jobs/uni**', (r) => {
     const req = r.request(),
       path = new URL(req.url()).pathname;
     if (path.endsWith('/retry')) {
       expect(req.postDataJSON().idempotencyKey).toBeTruthy();
-      retried = true;
+      keys.push(req.postDataJSON().idempotencyKey);
+      if (keys.length === 1) return r.abort();
     }
     if (path.endsWith('/event-1')) {
       expect(req.postDataJSON()).toEqual({ discard: false });
@@ -123,7 +124,12 @@ test('job retry sends an idempotency key and delivery retries never discard', as
   await page.getByRole('button', { name: 'Jobs', exact: true }).click();
   page.on('dialog', (d) => d.accept());
   await page.getByRole('button', { name: 'Retry job' }).click();
-  await expect.poll(() => retried).toBe(true);
+  await expect(page.getByText(/Cannot reach the Sparkles server/)).toBeVisible();
+  await page.reload();
+  await page.getByRole('button', { name: 'Jobs', exact: true }).click();
+  await page.getByRole('button', { name: 'Retry job' }).click();
+  await expect.poll(() => keys.length).toBe(2);
+  expect(keys[1]).toBe(keys[0]);
   await page.getByRole('button', { name: 'Deliveries', exact: true }).click();
   await page.getByText(/updated → report/).click();
   await page.getByRole('button', { name: 'Retry delivery' }).click();
@@ -271,4 +277,92 @@ test('Explore changes the map and facets to the selected branch', async ({ page,
   await page.keyboard.press('Shift+M');
   await expect(page.locator('.arcmap')).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test('switching Explore branches leaves the previous diff and its grouping', async ({
+  page,
+  request,
+}) => {
+  const branch = 'diff-switch';
+  expect((await request.post('/$/branches/world', { data: { name: branch } })).status()).toBe(201);
+  await visitPage(
+    page,
+    '/ui/explore?ds=world&diff=commit%3A1&diffFrom=commit%3A0&diffBranch=main&group=class',
+  );
+  await expect(page.locator('.diff-host')).toBeVisible();
+  await page
+    .getByRole('combobox', { name: 'Branch', exact: true })
+    .filter({ has: page.getByRole('option', { name: branch }) })
+    .first()
+    .selectOption(branch);
+  await expect(page).toHaveURL(/branch=diff-switch/);
+  for (const key of ['diff', 'diffFrom', 'diffBranch', 'group'])
+    expect(new URL(page.url()).searchParams.has(key)).toBe(false);
+  await expect(page.locator('.diff-host')).toHaveCount(0);
+});
+
+test('a failed view list cannot turn Create into a replacement', async ({ page }) => {
+  const methods: string[] = [];
+  await page.route('**/$/views/uni**', (route) => {
+    const request = route.request();
+    methods.push(request.method());
+    return request.url().endsWith('/people')
+      ? route.fulfill({ json: { name: 'people', definition: { query: 'ASK {}' } } })
+      : route.fulfill({ status: 503, json: { error: 'List unavailable' } });
+  });
+  await visitPage(page, '/ui/datasets/uni');
+  await page.getByRole('button', { name: 'Views', exact: true }).click();
+  await expect(page.getByText('List unavailable')).toBeVisible();
+  await page.getByLabel('View name').fill('people');
+  await page.getByRole('button', { name: 'Create view' }).click();
+  await expect(page.getByText(/A view named people already exists/)).toBeVisible();
+  expect(methods).toEqual(['GET', 'GET']);
+});
+
+test('row explanations use the completed query profile after a selector change', async ({
+  page,
+}) => {
+  await selectDataset(page, 'uni');
+  const s = { type: 'uri', value: 'urn:alice' },
+    p = { type: 'uri', value: 'urn:knows' },
+    o = { type: 'uri', value: 'urn:bob' };
+  await page.route('**/uni/sparql*', (route) =>
+    route.fulfill({
+      json: {
+        queryType: 'SELECT',
+        vars: ['s', 'o'],
+        rows: [[s, o]],
+        meta: {
+          sentRows: 1,
+          totalRows: 1,
+          timing: { totalMs: 3 },
+          plan: { operator: 'Derive', description: '?s <urn:knows> ?o as bff', children: [] },
+        },
+      },
+    }),
+  );
+  await page.route('**/$/reason/uni/explain', (route) =>
+    route.fulfill({ status: 404, json: { error: 'No proof' } }),
+  );
+  await visitPage(page, '/ui/query');
+  const options = page.getByRole('button', { name: /^Options/ });
+  await options.click();
+  await page.getByRole('combobox', { name: 'Reasoning', exact: true }).selectOption('demand');
+  const profile = page.getByRole('combobox', { name: 'Reasoning profile' });
+  await profile.selectOption('owl-rl');
+  await options.click();
+  await runQuery(page, 'SELECT ?s ?o WHERE { ?s <urn:knows> ?o }');
+  const why = page.getByRole('button', { name: 'Why?', exact: true });
+  await expect(why).toBeVisible();
+  await options.click();
+  await profile.selectOption('rdfs');
+  await options.click();
+  const request = page.waitForRequest('**/$/reason/uni/explain');
+  await why.click();
+  expect((await request).postDataJSON()).toMatchObject({
+    triple: { s, p, o },
+    mode: 'why',
+    source: 'demand',
+    profile: 'owl-rl',
+  });
 });

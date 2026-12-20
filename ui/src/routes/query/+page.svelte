@@ -79,7 +79,7 @@
   import Modal from '$components/Modal.svelte';
   import LiveQuery from '$components/LiveQuery.svelte';
   let liveOpen = $state(false);
-  import { rowExplanations } from '$lib/result-why';
+  import { rowExplanations, rowWhyContext } from '$lib/result-why';
   import ResultTable from '$components/ResultTable.svelte';
   import ValidTime from '$components/ValidTime.svelte';
   import { clearTemporalInputs, temporalInputs } from '$lib/temporal';
@@ -4896,6 +4896,10 @@
                   (whyTarget = {
                     kind: 'triple',
                     triple,
+                    context: rowWhyContext(
+                      outcome?.reasoning,
+                      outcome?.reasoningProfile ?? outcome?.evidence?.profile,
+                    ),
                     opener,
                     past: !!r.at?.historical,
                     badge: activeRuleBadge ?? 'Query result',

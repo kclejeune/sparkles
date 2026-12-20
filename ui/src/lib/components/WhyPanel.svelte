@@ -20,6 +20,7 @@
     type Derivation,
     type MaterializationPin,
     type RelationAtom,
+    type WhyContext,
     type WhyResult,
     type WhyTriple,
   } from '$lib/why';
@@ -29,6 +30,7 @@
   let {
     ds,
     triple,
+    context,
     prefixes,
     past = false,
     pinnedMaterialization = null,
@@ -40,6 +42,7 @@
     /** The dataset, as `name@branch` on a branch. */
     ds: string;
     triple: WhyTriple;
+    context?: WhyContext;
     prefixes: PrefixMap;
     /**
      * The canvas shows a past state. The route explains the current inferences only, so
@@ -86,7 +89,7 @@
     expanding = new Set();
   }
 
-  async function load(t: WhyTriple, pin: MaterializationPin | null) {
+  async function load(t: WhyTriple, pin: MaterializationPin | null, read?: WhyContext) {
     stopAll();
     const c = (ctl = new AbortController());
     result = null;
@@ -98,7 +101,8 @@
     try {
       const r = await explainTriple(ds, t, {
         maxTrees: MAX_TREES,
-        source: pin ? 'materialized' : undefined,
+        source: pin ? 'materialized' : read?.source,
+        profile: read?.profile,
         signal: c.signal,
       });
       if (c.signal.aborted) return;
@@ -126,8 +130,9 @@
     void ds;
     const atPast = past;
     const pin = pinnedMaterialization;
+    const read = context;
     untrack(() => {
-      if (!atPast) return void load(t, pin);
+      if (!atPast) return void load(t, pin, read);
       stopAll();
       trees = [];
       index = 0;
@@ -188,6 +193,7 @@
       const r = await explainTriple(ds, triple, {
         maxTrees: MAX_TREES,
         maxDepth: depth,
+        profile: context?.profile,
         source: source === 'rdfsOnRead' ? undefined : source,
         signal: c.signal,
       });
@@ -232,6 +238,7 @@
       const expected = explanation ? readFor(d, explanation) : null;
       const r = await explainTriple(ds, d.triple, {
         maxTrees: 1,
+        profile: context?.profile,
         source: expected?.source === 'rdfsOnRead' ? undefined : expected?.source,
         signal: c.signal,
       });

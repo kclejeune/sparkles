@@ -855,8 +855,9 @@ implementation status. This spec's status and Outcome describe its delivery.
 ## Outcome
 
 Dataset administrators can page through jobs and deliveries, inspect status,
-cancel work and retry a job or delivery. A repeated job retry after an uncertain
-response uses the same idempotency key.
+cancel work and retry a job or delivery. The UI derives the retry key from the
+failed or cancelled run ID. Retrying that run after a lost response or page reload
+uses the same key. A new run has its own retry key.
 
 Item 339 delivered the generic durable ledger, transactional delivery outbox
 and recurring definitions. [Ontology classification](../API.md#automatic-classification)

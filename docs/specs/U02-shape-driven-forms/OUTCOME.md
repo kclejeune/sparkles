@@ -35,8 +35,11 @@ has unit tests, mock Playwright tests and real-server Playwright tests of the SK
 The browser also checks node-level alternatives against the chosen property
 constraints and saves a switch in one request. Blank-named graphs remain
 read-only. Checks and saves on the opened branch include the model ETag.
-A stale editor can compare conflicting fields at a fresh revision of the same
-branch. It never resubmits a write automatically. Complex nested paths and
+After a `412`, an unscoped resource form rechecks its edits against a new
+revision of the same branch. Unrelated changes refresh the ETag, commit and
+preview without discarding edits. Overlapping changes require a choice for each
+affected field, including hidden alternatives. The form never resubmits a write
+automatically. Scoped edits and replacement branches require a reload. Complex nested paths and
 the remaining target producers stay under items 613 and 615.
 
 ## Nested library read models

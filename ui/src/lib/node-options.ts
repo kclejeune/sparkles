@@ -1,3 +1,4 @@
+import type { FieldConflict } from './forms-api';
 import type { Term } from './api';
 import { checkField, fieldKey, type Constraints, type FormField, type Widget } from './forms';
 
@@ -14,6 +15,17 @@ export type NodeChoice = {
 };
 export type ChoiceModel = { fields: FormField[]; alternatives?: NodeChoice[] };
 export type Selection = Record<string, number[]>;
+
+// The visible option can hide a field or copy it to specialize the widget.
+// changeSet reads the original fields on the root or the stored child.
+export function conflictField(
+  model: ChoiceModel | null,
+  nodes: Record<string, ChoiceModel>,
+  conflict: FieldConflict,
+) {
+  const owner = conflict.node?.type === 'bnode' ? nodes[conflict.node.value] : model;
+  return owner?.fields.find((field) => field.id === conflict.id);
+}
 
 function specialize(field: FormField, member: Member): FormField {
   return {

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
   import { json, errorMessage } from '$lib/api';
+  import { retryKey } from '$lib/dataset-operations';
   import ViewsPanel from './ViewsPanel.svelte';
   let {
     name,
@@ -45,7 +46,6 @@
     more = $state(false),
     detail = $state<Run>();
   let ctl: AbortController | undefined;
-  const keys = new Map<string, string>();
   async function load(next = false) {
     ctl?.abort();
     const c = (ctl = new AbortController());
@@ -104,7 +104,6 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      keys.delete(path);
       if (owner === ctl) await load();
     } catch (e) {
       if (owner === ctl) error = errorMessage(e);
@@ -114,14 +113,7 @@
   }
   function retry(id: string) {
     const path = root + '/' + enc(id) + '/retry';
-    if (!keys.has(path))
-      keys.set(
-        path,
-        Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
-          b.toString(16).padStart(2, '0'),
-        ).join(''),
-      );
-    void act('Retry job ' + id, path, { idempotencyKey: keys.get(path) });
+    void act('Retry job ' + id, path, { idempotencyKey: retryKey(id) });
   }
   $effect(() => {
     const selected = tab;

@@ -1132,12 +1132,16 @@ hierarchies. The server tests cover the input fields, the recorded status, stale
 from named graphs before and after a restart, re-runs, fetched imports under
 `--load-dir` with a refresh, and `/$/rdfs/{ds}` with persistence.
 
-The dataset panel selects data and ontology graphs, sets import mode, loads JSON
-location mappings and refreshes imports. It displays input and watched graphs,
-fetches and run details. The RDFS card sets a graph or uploaded schema, reports
-counts and warnings and turns the reader off. The Python
-bindings lacked them at first and have them now, as `inputs` on `reasoning.run` and the
-`reasoning.rdfs` setting. Inside `*`, `+` and `?`, an `rdf:type` link and a negated property set match
+The dataset panel selects data graphs, ontology graphs, import mode and JSON
+location mappings for a materialization run. **Refresh imports** reruns the
+recorded configuration. The panel lists input and watched graphs and fetched
+imports. The RDFS card sets a graph or uploaded schema, reports counts and
+warnings and turns the reader off. Read-only mode disables these controls.
+The [C19 lock](C19-layered-settings.md#outcome) on `queryReasoning` protects
+the saved query-time policy. The server exposes no individual C19 locks for
+materialization inputs or the RDFS schema.
+The Python bindings expose `inputs` on `reasoning.run` and the `reasoning.rdfs`
+setting. Inside `*`, `+` and `?`, an `rdf:type` link and a negated property set match
 stored triples only, and Graph Store reads and DESCRIBE's descriptions show stored
 triples. Diagnostics still include the inferences by default only when the default graph
 is checked. Jena's ontology document manager also reads an `ont-policy.rdf`, can skip

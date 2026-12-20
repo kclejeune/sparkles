@@ -6,6 +6,8 @@ import * as api from './api';
 import type { Term } from './api';
 import { termKey } from './rdf';
 
+export type WhyContext = { source: 'materialized' | 'demand'; profile?: string };
+
 export type WhyTriple = { s: Term; p: Term; o: Term };
 
 export type ReadContext = {
@@ -72,10 +74,9 @@ const BUDGET = 'The derivation is deeper than the search limit.';
 export async function explainTriple(
   ds: string,
   triple: WhyTriple,
-  opts: {
+  opts: Partial<WhyContext> & {
     maxTrees?: number;
     maxDepth?: number;
-    source?: 'materialized' | 'demand';
     signal?: AbortSignal;
   } = {},
 ): Promise<WhyResult> {
@@ -88,7 +89,8 @@ export async function explainTriple(
         mode: 'why',
         maxTrees: opts.maxTrees ?? MAX_TREES,
         ...(opts.maxDepth ? { maxDepth: opts.maxDepth } : {}),
-        ...(opts.source ? { source: opts.source } : {}),
+        source: opts.source,
+        profile: opts.source === 'demand' ? opts.profile : undefined,
       }),
       signal: opts.signal,
     });

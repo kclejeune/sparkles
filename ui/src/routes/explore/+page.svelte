@@ -2821,7 +2821,18 @@
             const name = event.currentTarget.value;
             if (name === 'main') params.delete('branch');
             else params.set('branch', name);
-            for (const key of ['at', 'from', 'against', 'to']) params.delete(key);
+            for (const key of [
+              'at',
+              'from',
+              'against',
+              'to',
+              'diff',
+              'diffFrom',
+              'diffBranch',
+              'group',
+            ])
+              params.delete(key);
+            diffView = null;
             exAt = exFrom = exAgainst = '';
             exCompare = false;
             selection.clear();

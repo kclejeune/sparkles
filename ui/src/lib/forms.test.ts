@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Term } from './api';
 import {
   changeCount,
@@ -26,6 +26,7 @@ import {
   type FormModel,
   type FormNode,
 } from './forms';
+import { saveForm } from './forms-api';
 import { XSD } from './xsd';
 
 const EX = 'http://example.org/';
@@ -611,6 +612,7 @@ describe('nested children', () => {
 
 import {
   initialOptions,
+  conflictField,
   optionChecks,
   optionFields as nodeFields,
   type ChoiceModel,
@@ -654,4 +656,47 @@ it('projects a chosen subform, keeps common constraints and saves the switch in 
     ],
     expect: { street: [old], email: [] },
   });
+});
+
+it('keeps edits across conflicts on hidden and specialized fields in one conditional save', async () => {
+  const m: ChoiceModel = {
+    fields: [
+      field({ id: 'street', values: [{ graph: null, term: lit('before') }] }),
+      field({ id: 'email' }),
+    ],
+    alternatives: [
+      {
+        kind: 'xone',
+        options: ['street', 'email'].map((id) => ({
+          shape: id,
+          fields: [{ id, common: false, widget: 'text', constraints: { minCount: 1 } }],
+        })),
+      },
+    ],
+  };
+  const values = { street: [], email: [lit('mine@example.org')] };
+  expect(nodeFields(m, [1]).map((f) => f.id)).toEqual(['email']);
+  const now = { street: [lit('after')], email: [lit('stored@example.org')] };
+  for (const [id, terms] of Object.entries(now)) {
+    const f = conflictField(m, {}, { id, now: terms })!;
+    f.values = terms.map((term) => ({ term, graph: null }));
+  }
+  const changes = changeSet(m as FormModel, values);
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    expect(body.expect).toEqual(now);
+    expect(body.changes).toEqual([
+      { field: 'street', remove: now.street, add: [] },
+      { field: 'email', remove: now.email, add: values.email },
+    ]);
+    expect(new Headers(init?.headers).get('If-Match')).toBe('W/"branch:2:ttl"');
+    return Response.json({ committed: true });
+  });
+  try {
+    await expect(
+      saveForm('ds', { focus: 'urn:person', ifMatch: 'W/"branch:2:ttl"', ...changes }),
+    ).resolves.toEqual({ saved: { committed: true } });
+  } finally {
+    fetch.mockRestore();
+  }
 });

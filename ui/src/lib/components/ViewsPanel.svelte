@@ -1,17 +1,10 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { request, json, errorMessage } from '$lib/api';
+  import { createView, listViews, type View } from '$lib/dataset-operations';
   import LiveQuery from './LiveQuery.svelte';
   import { fmtBytes } from '$lib/format';
   let { name, canEdit, head }: { name: string; canEdit: boolean; head?: number } = $props();
-  type View = {
-    name: string;
-    state: string;
-    definition: { query?: string; storedQuery?: string };
-    commit?: number;
-    rows?: number;
-    stateBytes?: number;
-  };
   const root = $derived('/$/views/' + encodeURIComponent(name));
   let views = $state<View[]>([]),
     detail = $state<View>(),
@@ -26,8 +19,7 @@
     message = '';
     try {
       if (action) await action();
-      views = (await json<{ views: View[] }>(root, { signal: ctl.signal, cache: 'no-store' }))
-        .views;
+      views = await listViews(root, ctl.signal);
     } catch (e) {
       message = errorMessage(e);
     } finally {
@@ -84,7 +76,7 @@
         }}>Delete</button
       >{/if}
   </div>
-{:else}{#if !busy}<p class="faint">No views.</p>{/if}{/each}
+{:else}{#if !busy && !message}<p class="faint">No views.</p>{/if}{/each}
 {#if detail}<details open>
     <summary>{detail.name} definition and status</summary>
     <pre>{JSON.stringify(detail, null, 2)}</pre>
@@ -108,11 +100,7 @@
         views.some((v) => v.name === title.trim())}
       onclick={() =>
         run(async () => {
-          detail = await json<View>(root + '/' + encodeURIComponent(title.trim()), {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ query }),
-          });
+          detail = await createView(root, title.trim(), query, ctl.signal);
         })}>Create view</button
     >
   {/if}

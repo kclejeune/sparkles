@@ -1,6 +1,6 @@
-import type { PlanNode, Term } from './api';
+import type { PlanNode, Reasoning, Term } from './api';
 import { parseTermText } from './forms';
-import type { WhyTriple } from './why';
+import type { WhyContext, WhyTriple } from './why';
 
 /** Derive operators name an RDF triple followed by the binding adornment.
  * Path steps, DESCRIBE probes and unprojected terms have no row-local proof target. */
@@ -29,4 +29,12 @@ export function rowExplanations(plan: PlanNode | undefined, vars: string[]) {
         ? [{ s, p, o }]
         : [];
     });
+}
+
+// A Derive row comes from demand evaluation even when auto selected it.
+// Use the completed read's settings, since the controls may have changed since then.
+export function rowWhyContext(reasoning?: Reasoning | null, profile?: string): WhyContext {
+  return reasoning === 'materialized' || reasoning === true
+    ? { source: 'materialized' }
+    : { source: 'demand', profile };
 }

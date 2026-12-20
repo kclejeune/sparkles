@@ -427,18 +427,39 @@ test('node choices validate in the browser and switch fields in a single conditi
   await form.getByRole('button', { name: 'Preview' }).click();
   expect(tag).toBeTruthy();
   expect((await preview).headers()['if-match']).toBe(tag);
+  await expect(form.getByRole('region', { name: 'Preview' })).toBeVisible();
+  const previous = tag;
+  await update(
+    request,
+    'DELETE DATA { ex:choice ex:age 25 } ; INSERT DATA { ex:choice ex:age 26 ; ex:email "other@example.org" }',
+  );
+  const submit = form.getByRole('button', { name: 'Save', exact: true });
+  await submit.click();
+  const conflicts = form.getByRole('region', { name: 'Conflicting changes' });
+  await expect(conflicts).toContainText('Age');
+  await expect(conflicts).toContainText('other@example.org');
+  const keep = conflicts.getByRole('button', { name: 'Keep mine' });
+  await expect(keep).toHaveCount(2);
+  await keep.first().click();
+  await keep.click();
+  await expect(conflicts).toHaveCount(0);
+  const fresh = tag;
+  expect(fresh).not.toBe(previous);
   const save = page.waitForRequest((r) => r.url().endsWith('/forms/' + DS + '/save'));
-  await form.getByRole('button', { name: 'Save', exact: true }).click();
+  await submit.click();
   const req = await save;
-  expect(req.headers()['if-match']).toBe(tag);
+  expect(req.headers()['if-match']).toBe(fresh);
+  const age = '<' + W + 'age>',
+    email = '<' + W + 'email>';
+  const storedAge = [expect.objectContaining({ value: '26' })];
+  const storedEmail = [expect.objectContaining({ value: 'other@example.org' })];
+  expect(req.postDataJSON().expect).toMatchObject({ [age]: storedAge, [email]: storedEmail });
   expect(req.postDataJSON().changes).toEqual(
     expect.arrayContaining([
+      expect.objectContaining({ field: age, remove: storedAge }),
       expect.objectContaining({
-        field: '<' + W + 'age>',
-        remove: [expect.objectContaining({ value: '25' })],
-      }),
-      expect.objectContaining({
-        field: '<' + W + 'email>',
+        field: email,
+        remove: storedEmail,
         add: [expect.objectContaining({ value: 'choice@example.org' })],
       }),
     ]),
@@ -466,3 +487,33 @@ test('blank-named graph values stay visible and read-only on an otherwise editab
   await expect(form.getByLabel('Age', { exact: true })).toHaveCount(0);
   await expect(form.getByLabel('Email', { exact: true })).toBeEditable();
 });
+
+for (const action of ['Preview', 'Save']) {
+  test('unrelated commits keep edits during ' + action, async ({ page, request }) => {
+    const form = await openEdit(page, 'amira');
+    const email = form.getByLabel('Email', { exact: true });
+    const value = action.toLowerCase() + '@example.org';
+    await email.fill(value);
+    await update(request, 'INSERT DATA { ex:other ex:change "' + action + '" }');
+    const responses: string[] = [];
+    page.on('request', (r) => {
+      if (r.url().endsWith('/forms/' + DS + '/save')) responses.push(r.headers()['if-match']);
+    });
+    const checked = page.waitForResponse(
+      (r) => r.url().endsWith('/forms/' + DS + '/check') && r.ok(),
+    );
+    await form.getByRole('button', { name: action, exact: true }).click();
+    const fresh = (await checked).request().headers()['if-match'];
+    expect(fresh).toBeTruthy();
+    await expect(form.getByRole('region', { name: 'Preview' })).toContainText(
+      'The save would commit.',
+    );
+    await expect(email).toHaveValue(value);
+    await expect(form.getByText('Reload form and discard edits')).toHaveCount(0);
+    expect(responses).toHaveLength(action === 'Save' ? 1 : 0);
+    await form.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByText(/Saved commit \d+ to main/)).toBeVisible();
+    expect(responses.at(-1)).toBe(fresh);
+    await expect(email).toHaveValue(value);
+  });
+}

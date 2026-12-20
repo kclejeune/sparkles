@@ -54,7 +54,13 @@
   import FormField from './FormField.svelte';
   import Icon from './Icon.svelte';
   import NodeOptions from './NodeOptions.svelte';
-  import { initialOptions, optionFields, optionChecks, type Selection } from '$lib/node-options';
+  import {
+    conflictField,
+    initialOptions,
+    optionFields,
+    optionChecks,
+    type Selection,
+  } from '$lib/node-options';
   import NodeFields from './NodeFields.svelte';
   import TermView from './TermView.svelte';
 
@@ -113,7 +119,7 @@
   let nodes = $state<Record<string, FormNode>>({});
   let newNodes = 0;
   let message = $state('');
-  let check = $state<{ answer: FormCheckAnswer; key: string } | null>(null);
+  let check = $state<{ answer: FormCheckAnswer; key: string; saveAgain?: boolean } | null>(null);
   let checking = $state(false);
   let checkError = $state<string | null>(null);
   let saving = $state(false);
@@ -376,10 +382,15 @@
     };
   }
 
-  // A stale check can still show the three-way conflict on the same branch.
+  // Recheck the exact same edits against a newer revision of the same branch.
   // Only a deliberate choice for every conflicting field unblocks another save.
   // Never retry the write, rebase a scoped edit or follow a replacement branch.
-  async function reviewConflict(e: unknown, owner: AbortController | undefined, key: string) {
+  async function reviewConflict(
+    e: unknown,
+    owner: AbortController | undefined,
+    key: string,
+    saveAgain = false,
+  ) {
     if (
       !(e instanceof api.ApiError) ||
       e.status !== 412 ||
@@ -389,11 +400,11 @@
       cls ||
       owner !== ctl
     )
-      return false;
+      return null;
     const original = model;
     const identity = (tag?: string) => tag?.match(/^W\/"(.+):[0-9]+:ttl"$/)?.[1];
     const id = identity(original.etag);
-    if (!id) return false;
+    if (!id) return null;
     try {
       const latest = await getForm(ds, iri, {
         branch,
@@ -410,17 +421,33 @@
         latest.save.branch !== original.branch ||
         identity(latest.etag) !== id
       )
-        return false;
+        return null;
       const preview = await checkForm(ds, { ...body(), ifMatch: latest.etag }, owner?.signal);
-      if (owner !== ctl || key !== changeKey || !preview.conflicts?.length) return false;
+      if (
+        owner !== ctl ||
+        owner?.signal.aborted ||
+        key !== changeKey ||
+        preview.branch !== original.branch ||
+        preview.preview.outcome === 'precondition-failed'
+      )
+        return null;
       original.etag = latest.etag;
       original.commit = latest.commit;
-      conflicts = preview.conflicts;
-      check = null;
-      showSummary('Some of these fields changed since you opened the form.');
-      return true;
+      original.guard = latest.guard;
+      confirmed = null;
+      if (preview.conflicts?.length) {
+        conflicts = preview.conflicts;
+        check = null;
+        showSummary('Some of these fields changed since you opened the form.');
+      } else {
+        conflicts = null;
+        check = { answer: preview, key, saveAgain };
+        checkError = saveError = blockedWhy = null;
+        summaryShown = false;
+      }
+      return preview;
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -442,7 +469,8 @@
       }
       return answer;
     } catch (e) {
-      if (await reviewConflict(e, owner, key)) return null;
+      const preview = await reviewConflict(e, owner, key);
+      if (preview) return preview;
       if (owner === ctl) checkError = failure(e);
       return null;
     } finally {
@@ -521,7 +549,7 @@
         () => {},
       );
     } catch (e) {
-      if ((await reviewConflict(e, owner, key)) || owner !== ctl) return;
+      if ((await reviewConflict(e, owner, key, true)) || owner !== ctl) return;
       saveError = failure(e);
       showSummary(saveError);
     } finally {
@@ -537,7 +565,7 @@
   /** Resolve a conflict: the stored values become the loaded ones, and `take` copies them. */
   function resolveConflict(c: FieldConflict, take: boolean) {
     const key = conflictKey(c);
-    const f = fieldOf(key);
+    const f = conflictField(model, nodes, c);
     if (!f || !model) return;
     if (!take && f.constraints.node?.length) {
       // the person keeps a child that another commit removed: it is saved as a new child
@@ -573,7 +601,9 @@
           },
         ]
       : c.now.map((term) => ({ term, graph }));
-    if (take) entries[key] = entriesOf(f, model);
+    if (take) entries[key] = entriesOf(fieldOf(key) ?? f, model);
+    confirmed = null;
+    check = null;
     conflicts = (conflicts ?? []).filter((x) => conflictKey(x) !== key);
     if (!conflicts.length) conflicts = null;
   }
@@ -814,7 +844,7 @@
           {#each conflicts ?? [] as c (conflictKey(c))}
             <li>
               <a href="#conflict-{fieldDomId(conflictKey(c))}"
-                >{fieldOf(conflictKey(c))?.label}: changed since you opened the form</a
+                >{conflictField(model, nodes, c)?.label ?? c.id}: changed since you opened the form</a
               >
             </li>
           {/each}
@@ -826,7 +856,7 @@
       <section class="conflicts" aria-label="Conflicting changes">
         <h3>Changed since you opened the form</h3>
         {#each conflicts as c (conflictKey(c))}
-          {@const f = fieldOf(conflictKey(c))}
+          {@const f = conflictField(model, nodes, c)}
           <div class="conflict" id="conflict-{fieldDomId(conflictKey(c))}" tabindex="-1">
             <strong>{f?.label ?? c.id}</strong>
             <dl>
@@ -922,6 +952,12 @@
       {#if checkCurrent && check}
         {@const a = check.answer}
         <section class="preview small" aria-label="Preview" aria-live="polite">
+          {#if check.saveAgain}
+            <p>
+              The branch changed elsewhere. Review this updated preview and save again to apply your
+              edits.
+            </p>
+          {/if}
           <p>
             <strong>{OUTCOME[a.preview.outcome] ?? a.preview.outcome}</strong>
             {#if a.preview.commit}

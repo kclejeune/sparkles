@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  import type { MaterializationPin, WhyTriple } from '$lib/why';
+  import type { MaterializationPin, WhyContext, WhyTriple } from '$lib/why';
   import type { DiagnosticFinding, JustificationInputs } from '$lib/api';
 
   import type { KeptClause } from '$lib/classification-read';
@@ -8,6 +8,7 @@
     | {
         kind: 'triple';
         triple: WhyTriple;
+        context?: WhyContext;
         title?: string;
         badge?: string;
         pinnedMaterialization?: MaterializationPin | null;
@@ -228,6 +229,7 @@
         <WhyPanel
           {ds}
           triple={target.triple}
+          context={target.context}
           {prefixes}
           past={target.past}
           pinnedMaterialization={target.pinnedMaterialization ?? null}
