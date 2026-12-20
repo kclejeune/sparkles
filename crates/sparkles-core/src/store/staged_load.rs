@@ -942,6 +942,9 @@ impl Store {
                     if stage.rows.len().is_multiple_of(INTERRUPT_EVERY as usize) {
                         o.check()?;
                     }
+                    if s.skip_dump_record(&q) {
+                        return Ok(());
+                    }
                     // Allow for both forks, copied keys and the merge buffers.
                     // Count repeated terms too, before interning any of them.
                     let subject = match &q.subject {

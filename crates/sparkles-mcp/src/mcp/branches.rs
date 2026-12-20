@@ -215,6 +215,7 @@ fn store_error(e: Error, request_id: &str) -> ToolError {
         Error::Branch(b) => ToolError::new(b.code, b.status(), b.message.clone()),
         Error::NotPermitted(m) => forbidden(m),
         Error::PreconditionFailed(m) => ToolError::new("precondition-failed", 412, m),
+        Error::BudgetExceeded(b) => ToolError::new("budget-exceeded", 413, b.to_string()),
         Error::Timeout => ToolError::new("timeout", 408, "the call exceeded its timeout"),
         Error::StorageFull(m) => ToolError::new("storage-full", 507, m),
         Error::Rejected(r) => ToolError::new("validation-failed", 422, r.to_string()),
@@ -765,7 +766,13 @@ impl Tools<'_> {
             deadline: Some(deadline),
             cancel: Some(self.call.cancel.clone()),
             squash: a.squash.unwrap_or(false),
-            gate_limits: crate::http::branches::gate_limits(&self.server.state),
+            gate_limits: sparkles::guard::GateLimits {
+                settings: Some(
+                    sparkles_runtime::settings::gate::effective(&self.server.state, &ds)
+                        .map_err(|e| ToolError::new("gate-settings-unavailable", 503, e))?,
+                ),
+                ..crate::http::branches::gate_limits(&self.server.state)
+            },
             expect_source_id: Some(source_info.id),
             ..Default::default()
         };

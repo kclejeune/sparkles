@@ -1241,3 +1241,111 @@ fn lowering_the_memo_bound_forgets_what_passes_it() {
     assert_eq!(stale.memo_bytes(), 0);
     assert!(stale.of(&record).unwrap().is_empty());
 }
+
+#[test]
+fn gated_dumps_load_without_importing_history_and_forks_can_clear_user_graphs() {
+    use sparkles_core::guard::RUNS_GRAPH;
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+    let (dir, ds) = gated();
+    ds.branch("dev")
+        .unwrap()
+        .update("INSERT DATA { GRAPH <urn:data> { <urn:x> a <urn:Good> } }")
+        .unwrap();
+    ds.merge("dev", MAIN, &Default::default()).unwrap();
+    let mut dump = Vec::new();
+    ds.store().dump_nquads(&mut dump).unwrap();
+    assert!(std::str::from_utf8(&dump).unwrap().contains(RUNS_GRAPH));
+    dump.extend(format!("<urn:legacy> <urn:forged> <urn:proof> <{RUNS_GRAPH}> .\n").as_bytes());
+    for threshold in [1, u64::MAX] {
+        let store = Store::open(
+            &dir.path().join(threshold.to_string()),
+            StoreOptions {
+                bulk_threshold: threshold,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .load(&[Source::from_bytes(dump.clone(), RdfFormat::NQuads, None)])
+            .unwrap();
+        assert!(runs(&store.snapshot()).unwrap().is_empty());
+        // On a populated generation a second bulk load takes the staged path.
+        let mut again = dump.clone();
+        again.extend_from_slice(b"<urn:second> <urn:p> <urn:o> .\n");
+        store
+            .load(&[Source::from_bytes(again, RdfFormat::NQuads, None)])
+            .unwrap();
+        assert!(runs(&store.snapshot()).unwrap().is_empty());
+        let mut copy = Vec::new();
+        store.dump_nquads(&mut copy).unwrap();
+        let data = std::str::from_utf8(&copy).unwrap();
+        assert!(data.contains("urn:Good"));
+        assert!(data.contains("urn:second"));
+        assert!(!data.contains(RUNS_GRAPH));
+    }
+    for (branch, op) in [
+        ("all", "CLEAR ALL"),
+        ("named", "CLEAR NAMED"),
+        ("drop", "DROP ALL"),
+    ] {
+        ds.create_branch(branch, &Default::default()).unwrap();
+        let fork = ds.branch(branch).unwrap();
+        fork.update(op).unwrap();
+        let mut data = Vec::new();
+        fork.store().dump_nquads(&mut data).unwrap();
+        let data = std::str::from_utf8(&data).unwrap();
+        assert!(!data.contains("urn:Good"));
+        assert!(data.contains(RUNS_GRAPH));
+        assert!(fork.update(&format!("CLEAR GRAPH <{RUNS_GRAPH}>")).is_err());
+    }
+}
+
+#[test]
+fn merge_request_source_advancing_inside_gate_cannot_change_the_reviewed_parent() {
+    use std::sync::Arc;
+    let (_dir, ds) = gated();
+    let dev = ds.branch("dev").unwrap();
+    dev.update("INSERT DATA { <urn:reviewed> a <urn:Good> }")
+        .unwrap();
+    let reviewed = dev.store().head_commit().seq;
+    let opts = MergeOptions {
+        expect_source: Some(reviewed),
+        expect_target: Some(ds.store().head_commit().seq),
+        expect_source_id: Some(dev.store().branch_id()),
+        expect_target_id: Some(ds.store().branch_id()),
+        reviewed_suites: Some(ds.store().required_suites(MAIN).unwrap()),
+        ..Default::default()
+    };
+    let mut gate = super::merge::SuiteGate::new(ds.store().root());
+    let advancing = dev.clone();
+    gate.before_admit = Some(Arc::new(move || {
+        advancing
+            .update("INSERT DATA { <urn:unreviewed> a <urn:Bad> }")
+            .unwrap();
+    }));
+    ds.store().set_merge_gate(Some(Arc::new(gate)));
+    ds.merge("dev", MAIN, &opts).unwrap();
+    ds.store().set_merge_gate(None);
+    assert!(dev.store().head_commit().seq > reviewed);
+    let snap = ds.store().snapshot();
+    assert!(snap.lookup_iri("urn:reviewed").is_some());
+    assert!(snap.lookup_iri("urn:unreviewed").is_none());
+    assert_eq!(runs(&snap).unwrap()[0].source_commit, reviewed);
+    let parent = sparkles_core::branch::CommitRef {
+        branch_id: dev.store().branch_id(),
+        seq: reviewed,
+    };
+    assert_eq!(
+        ds.store()
+            .merge_commits_of(
+                ds.store().branch_id(),
+                snap.commit,
+                parent,
+                opts.expect_target,
+                true
+            )
+            .unwrap(),
+        vec![snap.commit]
+    );
+}

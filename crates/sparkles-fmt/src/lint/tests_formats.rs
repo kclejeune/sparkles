@@ -303,7 +303,42 @@ fn positions_are_found_within_the_deadline() {
     assert_eq!(d.len(), 1);
     let mut d = d;
     let past = Some(std::time::Instant::now() - std::time::Duration::from_millis(1));
-    assert_eq!(locate(&text, &mut d, past), Err(LintError::Timeout));
-    assert_eq!(locate(&text, &mut d, None), Ok(()));
+    assert_eq!(
+        locate(
+            &text,
+            &mut d,
+            &LintOptions {
+                deadline: past,
+                ..Default::default()
+            }
+        ),
+        Err(LintError::Timeout)
+    );
+    assert_eq!(locate(&text, &mut d, &Default::default()), Ok(()));
     assert_eq!((d[0].line, d[0].column), crate::line_col(&text, d[0].start));
+}
+
+#[test]
+fn gate_cancellation_interrupts_an_active_lint_pass_without_a_deadline() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let flag = Arc::new(AtomicBool::new(false));
+    let opts = LintOptions {
+        cancel: Some(flag.clone()),
+        ..Default::default()
+    };
+    let mut out = Out::new("ASK {}", &opts, Vec::new());
+    out.tick().unwrap();
+    flag.store(true, Ordering::Relaxed);
+    assert!((0..TICKS).any(|_| out.tick() == Err(LintError::Timeout)));
+    assert!(matches!(
+        lint("ASK {}", Language::Sparql, &opts),
+        Err(LintError::Timeout)
+    ));
+    assert_eq!(
+        lint_shapes(&[], &opts, |_, _| true),
+        Err(LintError::Timeout)
+    );
 }

@@ -1244,15 +1244,14 @@ pub fn gate_limits(st: &AppState) -> sparkles::guard::GateLimits {
 }
 
 pub(crate) fn configure_gate(st: &AppState, ds: &Dataset, o: &mut MergeOptions) -> ApiResult<()> {
-    use sparkles_runtime::settings::{gate, try_effective};
-    let settings: gate::Settings = try_effective(st, ds, &gate::GATE).map_err(|e| {
+    let settings = sparkles_runtime::settings::gate::effective(st, ds).map_err(|e| {
         err_code(
             StatusCode::SERVICE_UNAVAILABLE,
             "gate-settings-unavailable",
             e,
         )
     })?;
-    o.gate_limits.settings = Some(settings.0);
+    o.gate_limits.settings = Some(settings);
     Ok(())
 }
 

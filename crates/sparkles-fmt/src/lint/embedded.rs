@@ -411,7 +411,7 @@ pub(super) fn turtle(
     let Some(quads) = quads else {
         return Ok(());
     };
-    let facts = Facts::new(&quads, out.opts.deadline)?;
+    let facts = Facts::new(&quads, out.opts)?;
     run(sites, prefixes, &facts, sources, out)
 }
 
@@ -475,7 +475,7 @@ pub(super) fn query_text(t: &Term) -> Option<&str> {
 
 impl Facts {
     /// The facts of `quads`, with the deadline checked every so many quads.
-    pub fn new(quads: &[Quad], deadline: Option<std::time::Instant>) -> Result<Facts, LintError> {
+    pub fn new(quads: &[Quad], opts: &super::LintOptions) -> Result<Facts, LintError> {
         let mut f = Facts {
             by_subject: HashMap::new(),
             parents: HashMap::new(),
@@ -483,7 +483,7 @@ impl Facts {
         };
         for (i, q) in quads.iter().enumerate() {
             if i % 1024 == 0 {
-                crate::check::deadline(deadline).map_err(|_| LintError::Timeout)?;
+                opts.check()?;
             }
             let p = q.predicate.as_str();
             let g = q.graph_name.clone();
@@ -754,8 +754,12 @@ pub fn lint_shapes(
     opts: &super::LintOptions,
     mut visit: impl FnMut(&Quad, &[super::Diagnostic]) -> bool,
 ) -> Result<(), LintError> {
-    let facts = Facts::new(quads, opts.deadline)?;
-    for q in quads {
+    opts.check()?;
+    let facts = Facts::new(quads, opts)?;
+    for (i, q) in quads.iter().enumerate() {
+        if i % 1024 == 0 {
+            opts.check()?;
+        }
         if !matches!(
             q.predicate.as_str().strip_prefix(SH),
             Some("select" | "ask")
@@ -765,7 +769,7 @@ pub fn lint_shapes(
         let Some(text) = query_text(&q.object) else {
             continue;
         };
-        super::out_of_time(opts.deadline)?;
+        opts.check()?;
         let (prelude, prebound) = context(&facts, &(q.graph_name.clone(), q.subject.clone()), &[]);
         let mut found = super::lint_embedded(&format!("{prelude}{text}"), opts, prebound)?;
         found.retain_mut(|d| {
@@ -777,7 +781,8 @@ pub fn lint_shapes(
             d.fix = None;
             true
         });
-        super::locate(text, &mut found, opts.deadline)?;
+        super::locate(text, &mut found, opts)?;
+        opts.check()?;
         if !visit(q, &found) {
             break;
         }

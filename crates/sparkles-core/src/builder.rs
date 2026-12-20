@@ -770,12 +770,16 @@ impl Builder {
         src: &Source,
         documents: usize,
     ) -> std::result::Result<BTreeMap<String, String>, AddSourceError> {
-        struct TrackedSink<S> {
+        struct TrackedSink<'a, S> {
+            src: &'a Source,
             inner: S,
             sink_err: Arc<Mutex<Option<Error>>>,
         }
-        impl<S: QuadSink> QuadSink for TrackedSink<S> {
+        impl<S: QuadSink> QuadSink for TrackedSink<'_, S> {
             fn quad(&mut self, q: Quad) -> Result<()> {
+                if self.src.skip_dump_record(&q) {
+                    return Ok(());
+                }
                 self.inner.quad(q).map_err(|e| {
                     self.sink_err.lock().get_or_insert(e);
                     Error::Cancelled
@@ -796,6 +800,7 @@ impl Builder {
         ));
         let sink_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
         match lines::parse(src, self.memory, documents, || TrackedSink {
+            src,
             inner: {
                 // Successful parsers explicitly finish their sinks. On an
                 // error, discard any incomplete batch without retrying I/O.

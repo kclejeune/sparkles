@@ -720,8 +720,12 @@ fn run_op_staged(
                 // with a graph view: the graphs it sees, each of which must be writable
                 GraphTarget::NamedGraphs | GraphTarget::AllGraphs => {
                     let view = txn.view();
+                    // Broad clears cover user graphs. Only the gate owns run history,
+                    // including records inherited when a branch was forked.
+                    let runs = view.lookup_iri(crate::guard::RUNS_GRAPH);
                     if let Some(a) = req.opts.graphs.as_ref().filter(|a| !a.read.is_all()) {
                         let mut v = a.visible_named(&view)?.to_vec();
+                        v.retain(|g| Some(*g) != runs);
                         if matches!(graph, GraphTarget::AllGraphs) && a.read.default_graph() {
                             v.push(Id::DEFAULT_GRAPH);
                         }
@@ -731,6 +735,7 @@ fn run_op_staged(
                         v
                     } else {
                         let mut v = view.graph_ids()?;
+                        v.retain(|g| Some(*g) != runs);
                         if matches!(graph, GraphTarget::AllGraphs) {
                             v.push(Id::DEFAULT_GRAPH);
                         }

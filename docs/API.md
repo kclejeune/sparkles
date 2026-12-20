@@ -5997,9 +5997,9 @@ refuses the merge.
 Each gated merge writes one run record per required suite into the graph
 `urn:x-sparkles:checks:runs` in the merge commit itself. A record names the suite and its
 revision, the source and target heads, the report, the digests of the shapes graphs the
-suite read and any override. Merges never carry the runs graph from one branch to
-another, so a record exists only on the branch whose gated merge wrote it.
-A replay carries no runs-graph changes either. `GET /$/gate/{ds}/{name}/runs` lists
+suite read and any override. Forks inherit the graph at the fork point. Merges
+and replays omit changes to it. Broad `CLEAR ALL`, `CLEAR NAMED`, `DROP ALL` and
+`DROP NAMED` operations preserve the graph. Direct writes to it are refused. `GET /$/gate/{ds}/{name}/runs` lists
 the records of the gated merges into the branch, oldest first, leaving out the records
 it inherited from its upstream. It answers one page of at least `limit` records (100 by
 default, at most 1,000) in whole merges, and `next`, when set, is the `after` parameter
@@ -6022,8 +6022,9 @@ with `Prefer: respond-async` is visible only to callers who may read both branch
 without graph restrictions, since its detail holds the verdict and any conflicts. The
 task names the incarnations of both branches, and the queued merge is bound to them. Once
 a branch is deleted or renamed and another is listed under the name, only server admins
-see the task, including the caller who started it. Merges through MCP and the CLI run
-the same gate, and an override is given through the HTTP API. An MCP caller whose access
+see the task, including the caller who started it. MCP merges and dry runs use the same
+server and dataset gate limits as HTTP merges. CLI merges also run the gate.
+An override is given through the HTTP API. An MCP caller whose access
 is limited to some graphs or triples cannot merge into a branch that requires gate
 suites. The merge answers `forbidden`, also when the suites were required after the
 merge started, and the gate does not run.
@@ -6052,17 +6053,28 @@ individual request.
 | POST | `/reviews` | A target writer submits `verdict` and optional `body`. The verdict is `approve`, `changes`, `reject` or `comment`. A comment requires text. |
 | POST | `/merge` | A target writer merges an approved revision. The body also accepts `timeout` and an administrator's `gateOverride`. |
 
-With authentication, another principal must review the author's proposal. A request
-for changes returns it to draft. Rejection and merge close the request. A changed
-head, branch identity or suite requirement needs a new proposal. Publication checks
+With authentication, another principal must review the author's proposal. For OIDC
+and trusted proxy identities, the approver must also perform the merge. The server
+can recheck a different approver's grants only for a configured user.
+A request for changes returns the proposal to draft. Rejection and merge close it.
+A changed head, branch identity or suite requirement needs a new proposal. A stale
+request can still be rejected while both branch identities exist. Publication checks
 the approval again, runs the current gate and applies ordinary merge permissions.
+If the source advances during the gate, only the reviewed commit can land.
 A governed vocabulary still requires its own [change request](#change-requests).
 
 The dataset stores up to 4,096 requests in 16 MiB, with a 1 MiB limit per request
-including its reviews and verdict. Backups and clones preserve the format 1 files
-under `merge-requests/{id}/merge-request.json`. A new lineage or a missing branch identity archives a request.
-Only dataset-wide administrators can read archived requests. Their approvals cannot
-authorize a merge there.
+including its reviews and verdict. The registry reserves space for approval and
+closure. When space runs short it removes the oldest merged, rejected or archived
+requests first. If open requests alone fill the registry, creation fails until a
+request closes.
+
+Repository backups and clones preserve the format 1 files under
+`merge-requests/{id}/merge-request.json`. An HTTP clone copies only revisions the
+caller could read on the source dataset when starting the clone. New or changed
+revisions during capture are omitted. A new lineage or a missing branch identity
+archives a request. Only dataset-wide administrators can read archived requests.
+Their approvals cannot authorize a merge there.
 
 ### Change requests
 
@@ -7322,7 +7334,11 @@ Backups are made, listed, restored and verified per dataset under `/$/backups/{d
 Repositories are registered and maintained under `/$/repositories`. Lifecycle policies,
 which hold schedules and retention, live under `/$/backup-policies`. The web UI has a
 Backups page for all three. The older `POST /$/backup/{ds}`, which writes an N-Quads dump
-in the data directory, is unchanged and works for in-memory datasets too.
+in the data directory, also works for in-memory datasets. N-Quads dumps include
+`urn:x-sparkles:checks:runs` for inspection. Dataset loads of current and older
+N-Quads dumps skip every quad in that graph, even if a record names the current
+namespace. Importing RDF cannot establish trusted merge history. Use a repository
+backup to retain the dataset's history.
 
 Fuseki uses `POST /$/backups/{ds}` as another name for `POST /$/backup/{ds}`, and its
 clients send no body. So a `POST /$/backups/{ds}` is a backup into a repository only when

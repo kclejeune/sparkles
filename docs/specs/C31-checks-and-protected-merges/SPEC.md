@@ -138,7 +138,8 @@ the read writes it as the next writer would. A budget too small for the compact
 verdicts refuses the merge, a gate budget is at most 64 MiB, and a gate past its own
 deadline at its last record refuses. Item 1455 adds server and dataset settings for
 the gate, check, query, result and report limits. The defaults are five minutes per
-gate and sixty seconds per check. ShEx polls inside lexing, parsing, structural
+gate and sixty seconds per check. MCP and HTTP resolve the same dataset settings.
+ShEx polls inside lexing, parsing, structural
 checking and compilation. A request merge stops when its client disconnects. A merge's
 dry run, through HTTP or MCP, returns the verdict it would merge under, and its merge
 fields describe the same source head. The task of a merge is visible only to callers who may read both branches
@@ -160,28 +161,39 @@ without its record. Three-way merges leave both sides' changes to the runs graph
 the plan, so a record never reaches another branch and a source branch cannot forge one.
 The managed registry reserves the graph on every branch. Format 8 of `branches.json`
 records a fresh namespace on the first gated publication. The history API excludes
-older triples because ordinary writers could have created them. A record keeps the digest of
+older triples because ordinary writers could have created them. Forks inherit
+the graph and broad SPARQL clears and drops leave it intact. N-Quads dumps
+include the graph for inspection. Dataset loads skip all its quads in both old
+and new N-Quads dumps so imports cannot create trusted records.
+A record keeps the digest of
 each shapes graph its suite read, and a record is stale when the suite's revision or one
 of those digests differs on the branch now, or when a stored query that the suite pins no
 longer resolves to its digest. Replays leave the runs graph out as three-way merges do.
 The run history reads a page of the branch's records by their IRIs without decoding the
 rest of the graph, so it stays available past the gate's graph read cap. Reverts and cherry-picks never reach a gated branch,
 since a protected branch refuses them. Item 1375 runs the gate on complete preview candidates and
-returns even a failing verdict without publishing. A dry run also judges the candidate.
+returns even a failing verdict without publishing. The preview rolls back interned
+terms and blank node allocations on every exit. A dry run also judges the candidate.
 On other surfaces the CLI, MCP and bindings run the gate on their
 merges but cannot require suites or override ([item 1376](../../ROADMAP-DETAILS.md#tier-3-big-bets)). Commits of
 the embedding worker, which a protected branch accepts beside merges, are not gated.
 
 Item 1138 adds `chk:LintCheck` for a stored query pinned by version and digest or
 for the `sh:select` and `sh:ask` literals of a pinned target shapes graph. The linter
-uses the holder's SHACL prefixes and prebound variables.
+uses the holder's SHACL prefixes and prebound variables. Its deadline checks
+also poll the merge cancellation flag.
 
 Item 1139 adds [merge requests](../../API.md#merge-requests) for protected branches.
 The proposal binds both branch identities, their heads, required suites, the preview
 verdict and a revisioned review history. A target writer reviews the proposal.
-Publication verifies approval and runs the ordinary merge checks again. Format 1
-definitions travel with backups and clones. A new dataset lineage keeps them as
-read-only history. Unknown versions prevent opening the dataset.
+Publication verifies approval and runs the ordinary merge checks again. An OIDC
+or proxy approver must perform the merge. The candidate and second parent use
+the reviewed source commit even when the branch advances during the gate. Recovery
+checks the request marker, target slot and source parent. The registry reserves
+space for closure and prunes the oldest merged, rejected or archived requests
+under count or byte pressure. Format 1 definitions travel with repository backups
+and clones. HTTP clones include only authorized source revisions. A new dataset
+lineage keeps them as read-only history. Unknown versions prevent opening the dataset.
 
 The Rust gate runner evaluates standalone queries and supported SHACL and ShEx checks
 against the candidate. These checks refuse `SERVICE` even inside an expression. SHACL

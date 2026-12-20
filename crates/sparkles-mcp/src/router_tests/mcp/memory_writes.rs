@@ -1708,28 +1708,8 @@ endpoints = ["query", "update", "gsp-rw", "info", "branches"]
 /// verdict (C31).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gated_dry_run_merge_pins_its_preview_to_the_judged_source() {
-    const SUITE: &str = "urn:example:mcp-release";
-    let s = mem_server(&["--mcp-allow-update"]);
+    let s = gated_merge_server();
     let ds = s.state.get("mem").unwrap();
-    ds.dataset
-        .update(&format!(
-            "PREFIX chk: <urn:x-sparkles:checks#>
-             INSERT DATA {{ GRAPH <{SUITE}> {{
-               <{SUITE}> a chk:Suite ; chk:check <{SUITE}#no-bad> .
-               <{SUITE}#no-bad> a chk:QueryCheck ; chk:query \"SELECT ?s WHERE {{ ?s a <urn:Bad> }}\" .
-             }} }}"
-        ))
-        .unwrap();
-    ds.dataset.set_branch_protected("main", true).unwrap();
-    sparkles::gate::merge::require(&ds.store, "main", &[SUITE.to_string()]).unwrap();
-    ds.dataset
-        .create_branch("race", &Default::default())
-        .unwrap();
-    ds.dataset
-        .branch("race")
-        .unwrap()
-        .update("INSERT DATA { <urn:judged> <urn:p> <urn:o> }")
-        .unwrap();
     // between the gated dry run and the preview of its merge fields, the source moves
     let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hook = {
@@ -1758,4 +1738,56 @@ async fn a_gated_dry_run_merge_pins_its_preview_to_the_judged_source() {
         "the hook ran"
     );
     assert_eq!(tool_error(&r), "head-moved", "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gated_mcp_merge_honors_the_dataset_report_budget() {
+    let s = gated_merge_server();
+    let ds = s.state.get("mem").unwrap();
+    let before = head(&s);
+    sparkles_runtime::settings::store_runtime(
+        &s.state,
+        &ds,
+        &sparkles_runtime::settings::gate::GATE,
+        &json!({"gateReportBytes":1}),
+    )
+    .unwrap();
+    let source = ds.store.branch("race").unwrap().head_commit().seq;
+    for dry in [true, false] {
+        let r = tool(
+            &s.app,
+            "merge_branch",
+            json!({"source":"race", "dryRun":dry, "expect":{"source":source,"target":before}}),
+            &[],
+        )
+        .await;
+        assert_eq!(tool_error(&r), "budget-exceeded", "{r}");
+        assert_eq!(head(&s), before);
+    }
+}
+
+fn gated_merge_server() -> Server {
+    const SUITE: &str = "urn:example:mcp-release";
+    let s = mem_server(&["--mcp-allow-update"]);
+    let ds = s.state.get("mem").unwrap();
+    ds.dataset
+        .update(&format!(
+            "PREFIX chk: <urn:x-sparkles:checks#>
+             INSERT DATA {{ GRAPH <{SUITE}> {{
+               <{SUITE}> a chk:Suite ; chk:check <{SUITE}#no-bad> .
+               <{SUITE}#no-bad> a chk:QueryCheck ; chk:query \"SELECT ?s WHERE {{ ?s a <urn:Bad> }}\" .
+             }} }}"
+        ))
+        .unwrap();
+    ds.dataset.set_branch_protected("main", true).unwrap();
+    sparkles::gate::merge::require(&ds.store, "main", &[SUITE.to_string()]).unwrap();
+    ds.dataset
+        .create_branch("race", &Default::default())
+        .unwrap();
+    ds.dataset
+        .branch("race")
+        .unwrap()
+        .update("INSERT DATA { <urn:judged> <urn:p> <urn:o> }")
+        .unwrap();
+    s
 }

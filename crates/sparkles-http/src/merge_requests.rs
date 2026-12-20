@@ -9,7 +9,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sparkles::branch::{CommitRef, MAIN};
+use sparkles::branch::MAIN;
 use sparkles::guard::{PublishHook, WriteOptions};
 use sparkles::store::merge_requests::{MergeRequest, Review, Status};
 use sparkles_runtime::auth::{Endpoint, Level, Principal};
@@ -60,12 +60,10 @@ fn access(p: &Principal, name: &str, source: &str, target: &str, write: bool) ->
 }
 
 fn archived(ds: &Dataset, r: &MergeRequest) -> bool {
-    r.dataset_id != ds.store.dataset_id()
-        || ds.store.branch_id_of(&r.source).ok() != Some(r.source_id)
-        || ds.store.branch_id_of(&r.target).ok() != Some(r.target_id)
+    r.archived(&ds.store)
 }
 
-fn visible(ds: &Dataset, p: &Principal, r: &MergeRequest) -> bool {
+pub(crate) fn visible(ds: &Dataset, p: &Principal, r: &MergeRequest) -> bool {
     if archived(ds, r) {
         return p.admin_everywhere(&ds.name);
     }
@@ -335,8 +333,8 @@ async fn change(
     let by = who(&p)?;
     let (cancel, _guard) = cancel_on_drop();
     blocking(move || {
-        let mut r = (*load(&ds, &p, id)?).clone();
-        if !current(&ds, &r)
+        let mut r = (*reconciled(&ds, load(&ds, &p, id)?)?).clone();
+        if archived(&ds, &r)
             || r.revision != revision
             || matches!(r.status, Status::Merged | Status::Rejected)
         {
@@ -346,6 +344,9 @@ async fn change(
             check(&p, &name, &r.source, Level::Write, Some(Endpoint::Branches))?;
         }
         f(&mut r, by)?;
+        if r.status != Status::Rejected && !current(&ds, &r) {
+            return Err(refused("proposal stale"));
+        }
         r.revision += 1;
         let doc = document(&ds, &r);
         ds.store.save_merge_request(
@@ -450,27 +451,9 @@ async fn merge(
 // match before a retry can attribute a commit to this proposal.
 fn completed_request(ds: &Dataset, r: &MergeRequest) -> ApiResult<Option<MergeRequest>> {
     let target = ds.store.branch(&r.target)?;
-    let seq = r.target_head + 1;
-    if target.branch_id() != r.target_id
-        || target.snapshot().commit < seq
-        || target.annotation(seq).and_then(|a| a.message).as_deref()
-            != Some(&format!("merge request {}", r.id))
-        || ds
-            .store
-            .merge_commits_of(
-                r.target_id,
-                seq,
-                CommitRef {
-                    branch_id: r.source_id,
-                    seq: r.source_head,
-                },
-                Some(r.target_head),
-                true,
-            )?
-            .is_empty()
-    {
+    let Some(seq) = r.merged_commit(&ds.store, &target)? else {
         return Ok(None);
-    }
+    };
     let mut completed = r.clone();
     completed.revision += 1;
     completed.status = Status::Merged;

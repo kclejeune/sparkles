@@ -9813,6 +9813,9 @@ impl Store {
                 let mut sink_err: Option<Error> = None;
                 let res = crate::io::parse_source_into(s, |q| {
                     let step = (|| -> Result<()> {
+                        if s.skip_dump_record(&q) {
+                            return o.check();
+                        }
                         parsed = parsed
                             .checked_add(1)
                             .ok_or_else(|| Error::invalid("load input count overflow"))?;
@@ -10047,7 +10050,7 @@ impl Store {
         let mut prefixes = BTreeMap::new();
         for s in sources {
             o.check()?;
-            let (quads, p) = if hook.is_some() {
+            let (mut quads, p) = if hook.is_some() {
                 let mut quads = Vec::new();
                 let prefixes = crate::io::parse_source_into(s, |q| {
                     if quads.len().is_multiple_of(1024) {
@@ -10060,6 +10063,7 @@ impl Store {
             } else {
                 crate::io::parse_to_vec(s)?
             };
+            quads.retain(|q| !s.skip_dump_record(q));
             prefixes.extend(p);
             parsed.push(quads);
         }

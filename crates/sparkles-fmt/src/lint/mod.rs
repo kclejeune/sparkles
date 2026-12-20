@@ -264,15 +264,42 @@ pub fn rule(id: &str) -> Option<&'static Rule> {
 }
 
 /// Which rules run, and at what severity.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct LintOptions {
+    /// Stop at the next deadline check when this flag is set.
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// per-rule severities over the defaults; `None` turns a rule off
     pub levels: BTreeMap<String, Option<Severity>>,
     /// give up with [`LintError::Timeout`] after this instant
     pub deadline: Option<Instant>,
 }
 
+impl PartialEq for LintOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.levels == other.levels
+            && self.deadline == other.deadline
+            && match (&self.cancel, &other.cancel) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for LintOptions {}
+
 impl LintOptions {
+    fn check(&self) -> Result<(), LintError> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(LintError::Timeout);
+        }
+        out_of_time(self.deadline)
+    }
+
     /// Set rule `id` to `level` (`error`, `warning`, `info`, `hint` or `off`).
     pub fn set(&mut self, id: &str, level: &str) -> Result<(), String> {
         let r = rule(id).ok_or_else(|| format!("{id}: unknown lint rule"))?;
@@ -394,9 +421,9 @@ pub fn lint(text: &str, lang: Language, opts: &LintOptions) -> Result<Linted, Li
     let mut diagnostics = out.found;
     diagnostics.sort_by(|a, b| (a.start, a.end, a.rule).cmp(&(b.start, b.end, b.rule)));
     diagnostics.dedup_by(|a, b| a.rule == b.rule && a.start == b.start && a.end == b.end);
-    locate(text, &mut diagnostics, opts.deadline)?;
+    locate(text, &mut diagnostics, opts)?;
     // whatever path the pass took, nothing is returned once the deadline has passed
-    out_of_time(opts.deadline)?;
+    opts.check()?;
     Ok(Linted {
         language: lang,
         diagnostics,
@@ -657,11 +684,7 @@ const LOCATE_CHUNK: usize = 1 << 16;
 /// `text`, so many findings cost no more than one scan, with the deadline checked every
 /// [`LOCATE_CHUNK`] bytes. The positions are those of [`crate::line_col`]: a leading BOM
 /// is not counted, and columns are Unicode scalar values.
-fn locate(
-    text: &str,
-    diagnostics: &mut [Diagnostic],
-    deadline: Option<Instant>,
-) -> Result<(), LintError> {
+fn locate(text: &str, diagnostics: &mut [Diagnostic], opts: &LintOptions) -> Result<(), LintError> {
     let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
     let clamp = |o: usize| floor_char(text, o.max(bom).min(text.len()));
     // every start and end, in order of offset
@@ -674,7 +697,7 @@ fn locate(
     let (mut pos, mut line, mut column) = (bom, 1u32, 1u32);
     for (offset, slot) in at {
         while pos < offset {
-            out_of_time(deadline)?;
+            opts.check()?;
             let end = floor_char(text, offset.min(pos + LOCATE_CHUNK));
             let end = if end <= pos { offset } else { end };
             let chunk = &text[pos..end];
@@ -755,7 +778,7 @@ impl<'a> Out<'a> {
     }
 
     pub fn deadline(&self) -> Result<(), LintError> {
-        crate::check::deadline(self.opts.deadline).map_err(|_| LintError::Timeout)
+        self.opts.check()
     }
 
     /// One step of a pass over the document: every [`TICKS`] steps, the deadline.
@@ -795,7 +818,9 @@ fn next_char_end(text: &str, offset: usize) -> usize {
 }
 
 fn lint_sparql(text: &str, out: &mut Out<'_>) -> Result<(), LintError> {
+    out.deadline()?;
     let tokens = lex(text, LexMode::Sparql);
+    out.deadline()?;
     if let Err(e) = crate::sparql::nesting(text, &tokens) {
         out.syntax(&e);
         return Ok(());
@@ -814,6 +839,7 @@ fn lint_sparql(text: &str, out: &mut Out<'_>) -> Result<(), LintError> {
         };
         crate::sparql::parse::parse(text, tokens.clone(), other).map_err(|_| e)
     });
+    out.deadline()?;
     match (reference, tree) {
         (Ok(_), Ok(tree)) => {
             let c = Cst::new(&tree);

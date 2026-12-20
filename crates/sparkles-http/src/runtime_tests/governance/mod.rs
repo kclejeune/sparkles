@@ -58,6 +58,19 @@ fn auth_config() -> String {
             h(&format!("{name}-pw"))
         ));
     }
+    s.push_str(&format!(
+        r#"
+[[users]]
+name = "cloner"
+password = "{}"
+datasets = {{ copy = "admin" }}
+[[users.grants]]
+dataset = "ds"
+level = "admin"
+branches = ["main"]
+"#,
+        h("cloner-pw")
+    ));
     s.push_str("\n[roles.stewards]\ndatasets = { ds = \"write\" }\n");
     s
 }
@@ -1247,4 +1260,119 @@ async fn merge_requests_refuse_a_new_source_head() {
     assert!(code.is_client_error(), "{code} {r}");
     assert_eq!(s.head("main"), before);
     assert_eq!(s.call("GET", &path, "rev", J::Null).await.1["stale"], true);
+    let (code, r) = s
+        .call(
+            "PATCH",
+            &path,
+            "ed",
+            json!({"revision":2,"status":"rejected"}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+}
+
+#[tokio::test]
+async fn merge_requests_hidden_on_the_source_are_absent_from_a_clone() {
+    let s = server();
+    s.edit("ed", "dev", "urn:New").await;
+    let (code, r) = s
+        .call(
+            "POST",
+            "/$/merge-requests/ds",
+            "ed",
+            json!({"title":"Private","source":"dev","review":true}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{r}");
+    let (code, task) = s
+        .call("POST", "/$/datasets/ds/clone?name=copy", "cloner", J::Null)
+        .await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{task}");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let state =
+                s.st.tasks
+                    .lock()
+                    .iter()
+                    .find(|t| t.id == task["id"].as_str().unwrap())
+                    .unwrap()
+                    .clone();
+            if !state.active() {
+                assert_eq!(state.state, "done", "{state:?}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s.st.get("ds")
+            .unwrap()
+            .store
+            .merge_requests()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        s.st.get("copy")
+            .unwrap()
+            .store
+            .merge_requests()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn merge_request_recovery_requires_the_reviewed_source_even_with_a_matching_marker() {
+    for moved_first in [false, true] {
+        let s = server();
+        s.edit("ed", "dev", "urn:Reviewed").await;
+        let (_, r) = s
+            .call(
+                "POST",
+                "/$/merge-requests/ds",
+                "ed",
+                json!({"title":"Class","source":"dev","review":true}),
+            )
+            .await;
+        let id = r["id"].as_str().unwrap();
+        let path = format!("/$/merge-requests/ds/{id}");
+        let (code, r) = s
+            .call(
+                "POST",
+                &format!("{path}/reviews"),
+                "rev",
+                json!({"revision":1,"verdict":"approve"}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK, "{r}");
+        if moved_first {
+            s.edit("ed", "dev", "urn:Newer").await;
+        }
+        // Simulate loss of the definition write after an ordinary merge in the
+        // expected slot. A matching annotation alone cannot reconcile a proposal.
+        let mut o = sparkles::branch::MergeOptions::default();
+        o.write.message = Some(format!("merge request {id}").into());
+        s.st.get("ds")
+            .unwrap()
+            .store
+            .merge("dev", "main", &o)
+            .unwrap();
+        if !moved_first {
+            s.edit("ed", "dev", "urn:Newer").await;
+        }
+        let (code, r) = s.call("GET", &path, "rev", J::Null).await;
+        assert_eq!(code, StatusCode::OK, "{r}");
+        if moved_first {
+            assert_eq!(r["status"], "approved", "{r}");
+            assert_eq!(r["stale"], true);
+            assert!(r["commit"].is_null());
+        } else {
+            assert_eq!(r["status"], "merged", "{r}");
+            assert_eq!(r["commit"], s.head("main"));
+        }
+    }
 }

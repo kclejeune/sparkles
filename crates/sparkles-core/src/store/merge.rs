@@ -840,6 +840,11 @@ impl Store {
         }
         o.progress.report(0.7, "committing");
         let mut wo = o.write.clone();
+        // The candidate interns source terms in the live target vocabulary.
+        // Drop rolls back a dry transaction after the candidate on every exit.
+        if preview {
+            wo.dry_run.get_or_insert_with(Default::default);
+        }
         if wo.message.is_none() {
             wo.message = Some(w.message.into());
         }

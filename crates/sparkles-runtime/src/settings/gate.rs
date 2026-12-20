@@ -29,6 +29,11 @@ pub static GATE: Kind = Kind {
 #[serde(transparent)]
 pub struct Settings(pub GateSettings);
 
+/// Merge entry points must fail closed if the runtime layer cannot be read.
+pub fn effective(st: &super::AppState, ds: &super::Dataset) -> Result<GateSettings, String> {
+    super::try_effective::<Settings>(st, ds, &GATE).map(|s| s.0)
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self(GateSettings {

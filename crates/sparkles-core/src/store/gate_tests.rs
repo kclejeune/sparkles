@@ -23,6 +23,8 @@ fn revision() -> String {
 #[derive(Default)]
 struct Fake {
     calls: AtomicUsize,
+    cancel: bool,
+    error: bool,
 }
 
 impl MergeGate for Fake {
@@ -41,6 +43,16 @@ impl MergeGate for Fake {
         let bad = dump_snap(candidate)
             .iter()
             .any(|l| l.starts_with("<urn:bad>"));
+        if self.cancel {
+            _opts
+                .cancel
+                .as_ref()
+                .unwrap()
+                .store(true, Ordering::Relaxed);
+        }
+        if self.error {
+            return Err(Error::Timeout);
+        }
         let suites: Vec<SuiteVerdict> = required
             .iter()
             .map(|r| SuiteVerdict {
@@ -800,4 +812,51 @@ fn a_pick_checks_its_pinned_source_identity() {
         ..Default::default()
     };
     s.cherry_pick("dev", seq, MAIN, &same).unwrap();
+}
+
+#[test]
+fn gated_previews_discard_candidate_terms_on_every_exit() {
+    let (_dir, s) = gated();
+    let dev = s.branch("dev").unwrap();
+    let len = || s.snapshot().generation.dvocab.len();
+    let before = len();
+    apply(&dev, "+<urn:fresh> <urn:new> <urn:uncommitted> .");
+    s.set_merge_gate(Some(Arc::new(Fake::default())));
+    assert!(
+        s.preview_merge("dev", MAIN, &heads(&s))
+            .unwrap()
+            .gate
+            .unwrap()
+            .passed
+    );
+    assert_eq!(len(), before);
+    apply(&dev, "+<urn:bad> <urn:new> <urn:more> .");
+    assert!(
+        !s.preview_merge("dev", MAIN, &heads(&s))
+            .unwrap()
+            .gate
+            .unwrap()
+            .passed
+    );
+    assert_eq!(len(), before);
+    s.set_merge_gate(Some(Arc::new(Fake {
+        cancel: true,
+        ..Default::default()
+    })));
+    let mut opts = heads(&s);
+    opts.cancel = Some(Default::default());
+    assert!(matches!(
+        s.preview_merge("dev", MAIN, &opts),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(len(), before);
+    s.set_merge_gate(Some(Arc::new(Fake {
+        error: true,
+        ..Default::default()
+    })));
+    assert!(matches!(
+        s.preview_merge("dev", MAIN, &heads(&s)),
+        Err(Error::Timeout)
+    ));
+    assert_eq!(len(), before);
 }

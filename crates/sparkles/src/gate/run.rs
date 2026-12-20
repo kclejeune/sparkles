@@ -839,6 +839,7 @@ pub(super) fn resolve_stored(
 fn lint(kind: &CheckKind, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
     use sparkles_fmt::lint::{self, Diagnostic, LintOptions};
     let opts = LintOptions {
+        cancel: bound.controls.cancel.clone(),
         deadline: bound.deadline,
         ..Default::default()
     };

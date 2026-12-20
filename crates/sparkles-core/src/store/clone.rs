@@ -89,6 +89,9 @@ impl CloneMethod {
 /// What [`Store::clone_to`] copies, how, and how it reports progress.
 #[derive(Clone, Default)]
 pub struct CloneOptions {
+    /// When present, copy only these authorized proposal revisions. A new or
+    /// changed request between authorization and capture fails closed.
+    pub merge_request_revisions: Option<std::collections::BTreeMap<uuid::Uuid, u64>>,
     /// graphs to leave out (e.g. the materialized inferences)
     pub exclude_graphs: Vec<NamedNode>,
     /// copy only these graphs: the default graph, graph IRIs and IRI patterns with `*`,
@@ -677,7 +680,14 @@ impl Store {
             // under the same lock as the snapshot: a definition changed after it is
             // not the clone's. Read before the lease is taken, so that a failure
             // leaves no lease behind.
-            let definitions = self.capture_definitions()?;
+            let mut definitions = self.capture_definitions()?;
+            if let Some(allowed) = &opts.merge_request_revisions {
+                definitions.retain(|d| {
+                    d.kind != super::merge_requests::KIND
+                        || super::merge_requests::decode(&d.path, &d.bytes)
+                            .is_ok_and(|r| allowed.get(&r.id) == Some(&r.revision))
+                });
+            }
             let (managed, locked_activated) = if self.configuration_activated() {
                 let state = self.managed_state_shared();
                 let is_installed = matches!(
