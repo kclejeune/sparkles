@@ -4723,11 +4723,15 @@ fn normalize_core(
                 pass2_class_axioms += 1;
                 emit_per_holder_phase(PerHolderPhase::ClassAxiom(pass2_class_axioms));
             }
-            if budget.is_bounded() {
-                budget.check(it, it.scope_axiom_growth(k).unwrap_or(usize::MAX))?;
+            // A data range is converted directly into the datatype table.
+            // No fresh class needs an owned copy of its enumeration as a key.
+            if !matches!(k, AxiomKind::DataPropertyRange(..)) {
+                if budget.is_bounded() {
+                    budget.check(it, it.scope_axiom_growth(k).unwrap_or(usize::MAX))?;
+                }
+                let scope = Scope::Dl(it.scope_axiom(k));
+                it.begin_scope(scope);
             }
-            let scope = Scope::Dl(it.scope_axiom(k));
-            it.begin_scope(scope);
             let mut n = Norm {
                 it,
                 out: Out::default(),

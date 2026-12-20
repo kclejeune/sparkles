@@ -5080,7 +5080,8 @@
                   "rows-produced",
                   "dataset-bytes",
                   "server-memory",
-                  "spill"
+                  "spill",
+                  "ontology-size"
                 ],
                 "type": "string"
               },
@@ -18933,8 +18934,11 @@
         "type": "object"
       },
       "Limits": {
-        "description": "The server's per-request budgets. 0 means unlimited.",
+        "description": "The server's budgets. Zero means unlimited except for `maxOntologyTriples`, where zero allows only an empty terminology.",
         "properties": {
+          "classifyMemoryBytes": {
+            "type": "integer"
+          },
           "maxAdminBodyBytes": {
             "type": "integer"
           },
@@ -18942,6 +18946,9 @@
             "type": "integer"
           },
           "maxExportBytes": {
+            "type": "integer"
+          },
+          "maxOntologyTriples": {
             "type": "integer"
           },
           "maxQueryBodyBytes": {

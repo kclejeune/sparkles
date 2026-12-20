@@ -4144,11 +4144,7 @@ mod tests {
                     .unwrap();
                 phase_only_adm.cover(&kinds, &excluded, None).unwrap();
                 phase_only_adm
-                    .leave_out_unmapped(crate::classify::Unmapped {
-                        count: 1,
-                        triples: Vec::new(),
-                        truncated: false,
-                    })
+                    .leave_out_unmapped(crate::classify::Unmapped::from_sample(1, Vec::new()))
                     .unwrap();
                 let phase_only_peak = phase_only_lease.lock().bytes() as usize;
                 assert!(phase_only_peak >= base_mem.saturating_add(cov_peak));
@@ -4191,11 +4187,7 @@ mod tests {
                     "deferred cover must not double-debit live cache leases against the pool",
                 );
                 admitted
-                    .leave_out_unmapped(crate::classify::Unmapped {
-                        count: 1,
-                        triples: Vec::new(),
-                        truncated: false,
-                    })
+                    .leave_out_unmapped(crate::classify::Unmapped::from_sample(1, Vec::new()))
                     .expect(
                         "leave_out_unmapped must not double-debit live cache leases against the pool",
                     );

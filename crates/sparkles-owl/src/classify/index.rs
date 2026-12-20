@@ -4110,7 +4110,7 @@ impl Axioms {
     /// Like [`Axioms::bytes`], polling `tick` across variable-length tables.
     pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
         let mut total = self.subs.capacity() * 8
-            + self.disjoint.capacity() * 24
+            + self.disjoint.capacity() * std::mem::size_of::<Vec<Ex>>()
             + self.role_subs.capacity() * 8
             + self.chains.capacity() * std::mem::size_of::<(Vec<Role>, Role)>()
             + self.reflexive.capacity() * 4
@@ -4126,7 +4126,7 @@ impl Axioms {
             #[cfg(test)]
             super::admission_test::hit(super::admission_test::Point::DisjointBytes);
             tick(1)?;
-            total += 24 + d.capacity() * 4;
+            total += d.capacity() * std::mem::size_of::<Ex>();
         }
         for (c, _) in &self.chains {
             tick(1)?;

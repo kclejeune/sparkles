@@ -1263,10 +1263,7 @@ fn bare_coverage_mutators_preserve_memory_estimates() {
     assert!(out.incomplete.contains(&Class::new(format!("{EX}X"))));
     assert!(!out.incomplete.contains(&Class::new(format!("{EX}Y"))));
 
-    out.leave_out_unmapped(Unmapped {
-        count: 1,
-        ..Unmapped::default()
-    });
+    out.leave_out_unmapped(Unmapped::from_sample(1, Vec::new()));
     assert!(out.incomplete.contains(&Class::new(format!("{EX}Y"))));
     assert_eq!(out.consistency, Consistency::Unknown);
     assert_eq!(out.stats.unmapped, 1);

@@ -1791,11 +1791,13 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
         check(opts)?;
         unmapped_triples.push(r.read_triple(&mut mem, opts, 0)?);
     }
-    let unmapped = Unmapped {
-        count: unmapped_count,
-        triples: unmapped_triples,
-        truncated: unmapped_truncated,
-    };
+    let unmapped = Unmapped::from_sample(unmapped_count, unmapped_triples);
+    if unmapped.count != unmapped_count
+        || unmapped.count != stats_unmapped
+        || unmapped.truncated != unmapped_truncated
+    {
+        return Err(Error::Corrupt("inconsistent kept unmapped sample".into()));
+    }
 
     let incomplete_count = r.read_count(1)?;
     mem.grow(checked_mul_u64(incomplete_count, size_of::<Class>())?)?;

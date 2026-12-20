@@ -52,9 +52,8 @@ impl Mode {
 
 /// Which axioms a read maps.
 ///
-/// The terminology scope is experimental and crate-private: it is not yet a fail-closed
-/// reader (roadmap item 1207), so only this crate's tests construct it, and [`read`]
-/// always reads with [`Scope::All`].
+/// Ordinary reads select every axiom. A terminology check accounts separately
+/// for each logical root and the support that completes its mapping.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Scope {
     /// Every axiom the mapping defines.
@@ -87,8 +86,6 @@ pub(crate) enum Scope {
     /// It composes with [`ReadOptions::terminology_only`], which says what the input
     /// holds, and with either [`Mode`]: a strict read also reports the unmapped triples of
     /// the structures the roots reach.
-    // constructed only by the tests until the reader is fail-closed (item 1207)
-    #[cfg_attr(not(test), allow(dead_code))]
     Terminology,
 }
 
@@ -801,6 +798,27 @@ pub fn read_admitted(
     read_inner(triples, graph_of, primary, opts, Scope::All, Some(admit))
 }
 
+/// Read just the terminology under the caller's admission. Each structural
+/// root must be accounted for. Callers must reject a nonzero error count.
+/// Repeated operands in a union or intersection reduce to the single
+/// remaining operand. Disjoint properties require two distinct members.
+pub fn read_terminology_admitted(
+    triples: Vec<Triple>,
+    graph_of: Vec<u32>,
+    primary: &[u32],
+    opts: ReadOptions,
+    admit: &dyn Fn(usize) -> bool,
+) -> Option<Ontology> {
+    read_inner(
+        triples,
+        graph_of,
+        primary,
+        opts,
+        Scope::Terminology,
+        Some(admit),
+    )
+}
+
 /// Bound each structural list before copying any atoms. A repeated call
 /// can share one long argument list across every position in a rule.
 /// Leave malformed lists, including cycles, to the usual reader diagnostics.
@@ -921,18 +939,6 @@ fn read_inner(
     admit: Option<&dyn Fn(usize) -> bool>,
 ) -> Option<Ontology> {
     assert_eq!(triples.len(), graph_of.len());
-    let (triples, graph_of) = if scope == Scope::Terminology {
-        // a triple and its copy in another graph are one statement of the terminology,
-        // and two copies of a structure's triple would make it unreadable
-        let mut seen: FxHashSet<Triple> = FxHashSet::default();
-        triples
-            .into_iter()
-            .zip(graph_of)
-            .filter(|(t, _)| seen.insert(t.clone()))
-            .unzip()
-    } else {
-        (triples, graph_of)
-    };
     // The indexes, typing, diagnostics and flat axiom/origin inventory each
     // scale with the RDF input. Structural expansion is charged as it happens.
     if let Some(admit) = admit {
@@ -946,6 +952,18 @@ fn read_inner(
             }
         }
     }
+    let (triples, graph_of) = if scope == Scope::Terminology {
+        // a triple and its copy in another graph are one statement of the terminology,
+        // and two copies of a structure's triple would make it unreadable
+        let mut seen: FxHashSet<Triple> = FxHashSet::default();
+        triples
+            .into_iter()
+            .zip(graph_of)
+            .filter(|(t, _)| seen.insert(t.clone()))
+            .unzip()
+    } else {
+        (triples, graph_of)
+    };
     let mut p = Parser::new(&triples, &graph_of, opts, scope, admit);
     p.run(primary);
     if p.refused.get() || (!p.axioms.is_empty() && !p.admit(0)) {
@@ -1549,6 +1567,12 @@ impl<'a> Parser<'a> {
             }
             let k = KeyRef::BlankNode(b);
             for &j in self.idx.about(k) {
+                if matches!(
+                    role_of(&self.idx.t[j]),
+                    None | Some(Role::Assertion | Role::Header)
+                ) {
+                    continue;
+                }
                 self.reach[j] = true;
                 if let Term::BlankNode(o) = &self.idx.t[j].object
                     && !seen.contains(&o.as_ref())
@@ -1556,6 +1580,12 @@ impl<'a> Parser<'a> {
                     queue.push(o.as_ref());
                 }
             }
+        }
+        // An assertion may point into a terminology list. Only incoming
+        // references within the terminology count toward list sharing.
+        let _ = self.idx.blank_refs();
+        for refs in self.idx.refs.get_mut().unwrap().values_mut() {
+            refs.retain(|&i| self.reach[i]);
         }
     }
 
@@ -1744,22 +1774,28 @@ impl<'a> Parser<'a> {
                     .add(k);
             }
         }
-        // declarations that only an owl:Axiom node states
-        for &i in self.idx.pred(v::OWL_ANNOTATED_PROPERTY) {
-            if !matches!(&self.idx.t[i].object, Term::NamedNode(p) if p.as_str() == v::RDF_TYPE) {
-                continue;
-            }
-            let x = self.idx.t[i].subject.as_ref();
-            if let (Some((_, Term::NamedNode(s))), Some((_, Term::NamedNode(o)))) = (
-                self.idx.one(x, v::OWL_ANNOTATED_SOURCE),
-                self.idx.one(x, v::OWL_ANNOTATED_TARGET),
-            ) && let Some(k) = EntityKind::of_rdf_type(o.as_str())
-            {
-                self.typing
-                    .declared
-                    .entry(s.as_str().to_string())
-                    .or_default()
-                    .add(k);
+        // A reification is not evidence for an absent declaration. The main
+        // triple, if present, has already been processed above.
+        // Preserve the recovery behaviour of ordinary reads.
+        if !self.terms {
+            // declarations that only an owl:Axiom node states
+            for &i in self.idx.pred(v::OWL_ANNOTATED_PROPERTY) {
+                if !matches!(&self.idx.t[i].object, Term::NamedNode(p) if p.as_str() == v::RDF_TYPE)
+                {
+                    continue;
+                }
+                let x = self.idx.t[i].subject.as_ref();
+                if let (Some((_, Term::NamedNode(s))), Some((_, Term::NamedNode(o)))) = (
+                    self.idx.one(x, v::OWL_ANNOTATED_SOURCE),
+                    self.idx.one(x, v::OWL_ANNOTATED_TARGET),
+                ) && let Some(k) = EntityKind::of_rdf_type(o.as_str())
+                {
+                    self.typing
+                        .declared
+                        .entry(s.as_str().to_string())
+                        .or_default()
+                        .add(k);
+                }
             }
         }
         // remove implied declarations that an explicit declaration repeats
@@ -2568,6 +2604,10 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let tr = &self.idx.t[i];
+            if self.terms && role_of(tr).is_some() {
+                // Structural support must be consumed by the constructor itself.
+                continue;
+            }
             if self.is_ap(tr.predicate.as_str()) {
                 self.ann_triples
                     .entry(tr.subject.as_ref())
@@ -2923,7 +2963,9 @@ impl<'a> Parser<'a> {
                     triples.extend(r.triples);
                     set.insert(r.value);
                 }
-                if p == v::OWL_INTERSECTION_OF {
+                if set.len() == 1 {
+                    set.pop_first().unwrap()
+                } else if p == v::OWL_INTERSECTION_OF {
                     DataRange::IntersectionOf(set)
                 } else {
                     DataRange::UnionOf(set)
@@ -3094,7 +3136,6 @@ impl<'a> Parser<'a> {
                 let list = self.list(l.as_ref())?;
                 triples.push(i);
                 triples.extend(list.triples);
-                let len = list.value.len();
                 let mut set = BTreeSet::new();
                 for item in list.value {
                     let c = self.class_expression(item)?;
@@ -3106,7 +3147,7 @@ impl<'a> Parser<'a> {
                     // Table 15: OWL 1 lists of zero or one member
                     0 if intersection => ClassExpression::Class(Class::thing()),
                     0 => ClassExpression::Class(Class::nothing()),
-                    1 if len == 1 => set.into_iter().next().unwrap(),
+                    1 => set.into_iter().next().unwrap(),
                     _ if intersection => ClassExpression::ObjectIntersectionOf(set),
                     _ => ClassExpression::ObjectUnionOf(set),
                 }
@@ -3963,11 +4004,25 @@ impl<'a> Parser<'a> {
                 }
                 if ops.len() == list.value.len() {
                     ts.extend(opts);
+                    if self.terms {
+                        ops.sort_unstable();
+                        ops.dedup();
+                        if ops.len() < 2 {
+                            return None;
+                        }
+                    }
                     AxiomKind::DisjointObjectProperties(ops.into())
                 } else {
                     let mut dps = Vec::with_capacity(list.value.len());
                     for item in list.value {
                         dps.push(self.dpe(item)?);
+                    }
+                    if self.terms {
+                        dps.sort_unstable();
+                        dps.dedup();
+                        if dps.len() < 2 {
+                            return None;
+                        }
                     }
                     AxiomKind::DisjointDataProperties(dps.into())
                 }

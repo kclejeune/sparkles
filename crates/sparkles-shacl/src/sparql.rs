@@ -1461,11 +1461,13 @@ impl Engine<'_> {
     }
 
     pub(crate) fn result_term(ctx: &Ctx, id: Id) -> Result<Option<Term>> {
-        if id.is_undef() {
+        if id.is_undef() || id == Id::DEFAULT_GRAPH {
             return Ok(None);
         }
         match id.tag() {
-            Tag::Undef | Tag::Special => Ok(None),
+            Tag::Undef | Tag::Special => {
+                Err(sparkles_core::Error::invalid("invalid SHACL query result id").into())
+            }
             _ => Ok(Some(ctx.term_checked(id)?.ok_or_else(|| {
                 sparkles_core::Error::invalid("missing SHACL query result term")
             })?)),

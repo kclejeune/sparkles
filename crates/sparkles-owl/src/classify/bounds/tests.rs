@@ -1752,6 +1752,36 @@ fn shaped(rng: &mut Rng, classes: usize, body: &mut String) {
     }
 }
 
+const UNION_SUCCESSOR: &str =
+    "SubClassOf(:Body ObjectAllValuesFrom(:part ObjectUnionOf(:Arm :Leg)))
+    SubClassOf(:Arm :Limb) SubClassOf(:Leg :Limb)
+    ClassAssertion(:Body :b) ObjectPropertyAssertion(:part :b :x)";
+
+#[test]
+fn union_universal_realizes_common_successor_type() {
+    let axioms = ontology(UNION_SUCCESSOR);
+    let rows: Vec<_> = axioms.iter().map(|a| &a.kind).collect();
+    for limits in [
+        Limits {
+            bounds: false,
+            threads: 1,
+            ..Default::default()
+        },
+        tight(),
+    ] {
+        let (out, sat) = classify(&rows, &limits);
+        assert!(out.complete);
+        let real = sat.realization().unwrap();
+        let (_, types) = real
+            .types
+            .iter()
+            .find(|(i, _)| i.as_str() == "urn:bounds:x")
+            .unwrap();
+        assert!(types.contains(&class("Limb")), "{real:?} {:?}", out.stats);
+        assert!(!types.contains(&class("Arm")) && !types.contains(&class("Leg")));
+    }
+}
+
 #[test]
 fn seeded_alchoiq_answers_match_the_unbounded_run() {
     let seeds: u64 = std::env::var("SPARKLES_BOUNDS_SEEDS")
@@ -1772,6 +1802,12 @@ fn seeded_alchoiq_answers_match_the_unbounded_run() {
         let mut generator = Alchoiq::new(seed);
         let mut body = generator.body();
         if seed % 16 == 0 {
+            differential(
+                seed,
+                &format!("{body} {UNION_SUCCESSOR}"),
+                &tight(),
+                &mut Met::default(),
+            );
             let range = format!(
                 "{body} DisjointUnion(:SlotUnion :SlotL :SlotR)
                  ObjectPropertyRange(:slotRole :SlotTag)

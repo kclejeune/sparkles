@@ -143,6 +143,8 @@ pub struct QueryOptions {
     /// preparation of a guarded query's read view. Exceeding this limit
     /// returns [`Error::BudgetExceeded`]. `None` sets no local byte limit.
     pub max_memory_bytes: Option<u64>,
+    /// Maximum terminology triples in an ontology read. None uses the F21 default.
+    pub max_ontology_triples: Option<usize>,
     /// The query's reservation in a server-wide memory pool (see [`pool`]). The server
     /// admits the request and passes the grant it got, and the query grows and shrinks
     /// it with its charges. An update's WHERE clauses share it, one at a time.

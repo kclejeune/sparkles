@@ -679,7 +679,7 @@ impl NcPlan {
         let ok = plan.first_failure(&stored).is_none();
         // A failed lazy decode must never become a cached negative verdict.
         // Tag and id-only tests can also reject a missing vocabulary slot.
-        if stored.term.get().is_some_and(Option::is_none) || stored.kind() == TermKind::Other {
+        if stored.kind() == TermKind::Other || stored.term().is_none() {
             return Err(sparkles_core::Error::invalid("missing ShEx node constraint term").into());
         }
         if let Some(c) = cache {

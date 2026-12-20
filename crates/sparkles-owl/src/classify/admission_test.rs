@@ -171,6 +171,10 @@ pub(super) enum Point {
     DlTableCompared,
     DlClauseKeysBuilt,
     DlClauseDifferenceWalked,
+    GrowthTables {
+        other: usize,
+        live: usize,
+    },
     CompareAdmit {
         live_base: usize,
         old_ix_bytes: usize,

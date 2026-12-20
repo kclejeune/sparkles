@@ -1541,8 +1541,11 @@ impl<'a> Reader<'a> {
 
     fn data_range(&mut self) -> Result<DataRange, ParseError> {
         enum DrFrame {
-            Intersection(BTreeSet<DataRange>),
-            Union(BTreeSet<DataRange>),
+            Combine {
+                intersection: bool,
+                items: BTreeSet<DataRange>,
+                operands: usize,
+            },
             Complement,
         }
 
@@ -1556,20 +1559,14 @@ impl<'a> Reader<'a> {
                 match k {
                     "DataIntersectionOf" | "DataUnionOf" => {
                         if self.at_close()? {
-                            self.close()?;
-                            if k == "DataIntersectionOf" {
-                                DataRange::IntersectionOf(BTreeSet::new())
-                            } else {
-                                DataRange::UnionOf(BTreeSet::new())
-                            }
-                        } else {
-                            frames.push(if k == "DataIntersectionOf" {
-                                DrFrame::Intersection(BTreeSet::new())
-                            } else {
-                                DrFrame::Union(BTreeSet::new())
-                            });
-                            continue;
+                            return Err(self.error(format!("{k} needs at least 2 operands")));
                         }
+                        frames.push(DrFrame::Combine {
+                            intersection: k == "DataIntersectionOf",
+                            items: BTreeSet::new(),
+                            operands: 0,
+                        });
+                        continue;
                     }
                     "DataComplementOf" => {
                         frames.push(DrFrame::Complement);
@@ -1603,23 +1600,36 @@ impl<'a> Reader<'a> {
                     return Ok(dr);
                 };
                 match frame {
-                    DrFrame::Intersection(mut rs) => {
-                        rs.insert(dr);
+                    DrFrame::Combine {
+                        intersection,
+                        mut items,
+                        operands,
+                    } => {
+                        items.insert(dr);
                         if !self.at_close()? {
-                            frames.push(DrFrame::Intersection(rs));
+                            frames.push(DrFrame::Combine {
+                                intersection,
+                                items,
+                                operands: operands + 1,
+                            });
                             break;
                         }
-                        self.close()?;
-                        dr = DataRange::IntersectionOf(rs);
-                    }
-                    DrFrame::Union(mut rs) => {
-                        rs.insert(dr);
-                        if !self.at_close()? {
-                            frames.push(DrFrame::Union(rs));
-                            break;
+                        if operands == 0 {
+                            let name = if intersection {
+                                "DataIntersectionOf"
+                            } else {
+                                "DataUnionOf"
+                            };
+                            return Err(self.error(format!("{name} needs at least 2 operands")));
                         }
                         self.close()?;
-                        dr = DataRange::UnionOf(rs);
+                        dr = if items.len() == 1 {
+                            items.pop_first().unwrap()
+                        } else if intersection {
+                            DataRange::IntersectionOf(items)
+                        } else {
+                            DataRange::UnionOf(items)
+                        };
                     }
                     DrFrame::Complement => {
                         self.close()?;

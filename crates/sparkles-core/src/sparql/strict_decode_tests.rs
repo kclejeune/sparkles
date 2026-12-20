@@ -1453,7 +1453,15 @@ fn ctx_checked_decoders_propagate_live_cancel_timeout_missing_and_latched_refusa
     let missing_delta = Id::delta(999_999);
     let missing_local = Id::local(999_999);
 
-    // 1. Genuine missing IDs return Ok(None) across all checked decoders.
+    // Result rows may carry an unbound slot, but a bound slot must decode.
+    let ctx = Ctx::new(store.snapshot());
+    let credit = ctx.charge(0).unwrap();
+    assert!(ctx.output_term(Id::UNDEF, &credit).unwrap().is_none());
+    for id in [Id(1), missing_vocab, missing_delta, missing_local] {
+        assert!(ctx.output_term(id, &credit).is_err());
+    }
+
+    // 1. Low-level lookup probes can still return Ok(None).
     assert_eq!(
         snap.term_controlled(missing_vocab, &mut |_| Ok(()), &mut || Ok(()))
             .unwrap(),
@@ -3082,5 +3090,39 @@ fn rdfs_explain_leaf_does_not_clone_held_candidate_before_graph_name_decode() {
             peak_live < 4096,
             "resolver asserted_leaf must refuse BEFORE cloning 12 KiB triple (peak_live={peak_live})"
         );
+    }
+}
+
+#[test]
+fn result_decoders_reject_delta_ids_appended_after_the_snapshot() {
+    let store = store_with_turtle("<urn:s> <urn:p> <urn:o> .", false);
+    let old = store.snapshot();
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:new> <urn:p> <urn:o> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let now = store.snapshot();
+    assert!(Arc::ptr_eq(&old.generation, &now.generation));
+    let id = now.lookup_iri("urn:new").unwrap();
+    assert_eq!(id.tag(), Tag::Delta);
+    assert!(id.payload() >= old.dvocab_len);
+    for (snapshot, visible) in [(old, false), (now, true)] {
+        let ctx = Ctx::new(snapshot);
+        let row = super::ctx::RowCredit::new(&ctx);
+        let keys = super::ctx::RowCredit::new(&ctx);
+        let mut out = Vec::new();
+        let owned = ctx.output_term(id, &ctx.charge(0).unwrap());
+        let streamed = ctx.output_term_into(id, &row, &keys, &mut Vec::new(), &mut out);
+        if visible {
+            streamed.unwrap();
+            assert_eq!(out, [owned.unwrap()]);
+            assert!(out[0].is_some());
+        } else {
+            assert!(owned.is_err() && streamed.is_err());
+            assert!(out.is_empty());
+        }
     }
 }

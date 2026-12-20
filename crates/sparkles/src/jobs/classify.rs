@@ -26,11 +26,12 @@
 //! classification is not retained.
 
 use super::{Caller, Claimed, Failure, Jobs, Publication, Published, State};
+use crate::access::{Preparation, Reservation};
 use crate::error::{Error, Result};
 use crate::handles::ontology::classify::ClassifyRequest;
 use crate::handles::ontology::{INFERRED_GRAPH, OntologyRequest, wire};
 use crate::sparql::QueryOptions;
-use oxrdf::{GraphName, Literal, NamedNode, Quad, Term};
+use oxrdf::{Literal, NamedNode, Quad, Term};
 use serde_json::Value as J;
 use sparkles_core::jobs::Definition;
 use sparkles_owl::classify::{Consistency, Expansion};
@@ -246,6 +247,9 @@ impl Jobs {
         opts.timeout = None;
         opts.deadline = None;
         opts.graphs = None;
+        if opts.pool.is_none() && opts.grant.is_none() {
+            opts.pool = self.ds.pool().cloned();
+        }
         // a worker that is already stopping does not start the classifier
         watch
             .cancel
@@ -266,7 +270,7 @@ impl Jobs {
                 .ds
                 .ontology()
                 .classify(&payload.request, &c, &opts)
-                .and_then(|classified| prepare(def, &payload, claimed, classified));
+                .and_then(|classified| prepare(def, &payload, claimed, classified, &opts));
             // a stop during the test's pause stops the run as it would stop the classifier
             #[cfg(any(test, feature = "failpoints"))]
             let r = if self.test_pause(&watch) {
@@ -280,8 +284,8 @@ impl Jobs {
                 // a stop or a lost lease while the publication was prepared ends the run
                 // before it publishes
                 Ok(Ok(_)) if stopped() => Outcome::Failed(Error::Cancelled),
-                Ok(Ok((checkpoint, mut p))) => {
-                    p.stop = Some(stop.clone());
+                Ok(Ok(mut prepared)) => {
+                    prepared.publication.stop = Some(stop.clone());
                     let fence = |scope: Option<(&NamedNode, &[String])>| {
                         if stopped() {
                             Err(Error::Cancelled)
@@ -289,15 +293,16 @@ impl Jobs {
                             scope.map(|(id, graphs)| authorize(id, graphs)).transpose()
                         }
                     };
-                    let published = self.publish_with_delivery_fence(
+                    let published = self.publish_inner(
                         claimed.run,
                         &claimed.token,
-                        &p,
+                        &prepared.publication,
                         caller,
                         &super::DeliveryReadAccess::All,
                         fence,
+                        Some(&prepared.prep),
                     );
-                    Outcome::Published(checkpoint, published)
+                    Outcome::Published(prepared.checkpoint, published)
                 }
             };
             *watch.done.lock() = true;
@@ -338,7 +343,10 @@ impl Jobs {
             // a refused publication fails for good, and another error leaves the attempt to
             // its lease
             return match e {
-                Error::Invalid(_) | Error::NotPermitted(_) => {
+                Error::Conflict(_) | Error::WriterBusy => {
+                    self.end(claimed, caller, true, e.to_string())
+                }
+                Error::Invalid(_) | Error::NotPermitted(_) | Error::BudgetExceeded(_) => {
                     self.end(claimed, caller, false, e.to_string())
                 }
                 e => Err(e),
@@ -432,6 +440,29 @@ impl Jobs {
     }
 }
 
+// Keep the output's reservation until the worker has applied the change
+// or abandoned publication. Digest and difference scratch use the same root.
+struct Prepared {
+    checkpoint: Checkpoint,
+    publication: Publication,
+    prep: Preparation,
+    _held: Reservation,
+}
+
+/// The classifier already holds pool credit for its result. Include that
+/// overlap in the local check only until the worker drops the result.
+fn check_projection(prep: &Preparation, overlap: u64, bytes: usize) -> Result<()> {
+    if prep
+        .used()
+        .saturating_add(overlap)
+        .saturating_add(bytes as u64)
+        > prep.limit()
+    {
+        return Err(prep.exhausted());
+    }
+    Ok(())
+}
+
 /// The checkpoint and the publication of the classification `classified` of a run of
 /// `def`, or the reason the run fails for good.
 fn prepare(
@@ -439,7 +470,14 @@ fn prepare(
     payload: &ClassifyPayload,
     claimed: &Claimed,
     classified: crate::handles::ontology::classify::Classified,
-) -> Result<std::result::Result<(Checkpoint, Publication), String>> {
+    opts: &QueryOptions,
+) -> Result<std::result::Result<Prepared, String>> {
+    let prep = Preparation::for_request(opts)?;
+    // Checkpoint JSON, message, digest, metadata and fixed provenance terms,
+    // including copies of the output IRI and its JSON escaping.
+    let metadata = 4096 + def.graphs.first().map_or(0, String::len) * 16;
+    check_projection(&prep, classified.request_bytes(), metadata)?;
+    let mut held = prep.reserve(metadata as u64)?;
     // An import can resolve to the definition's graph, which the publication replaces.
     if let Some(g) = def.graphs.first()
         && classified
@@ -473,15 +511,20 @@ fn prepare(
     let mut p = Publication::new(uuid::Uuid::new_v4());
     p.checkpoint = Some(serde_json::to_string(&checkpoint).expect("a checkpoint serializes"));
     p.message = Some(format!("jobs: classification of commit {commit}"));
-    // the publication replaces the graph's content under the writer, so a quad written
-    // there meanwhile, or a blank-node quad, does not survive it
+    // Publication computes a snapshot difference and verifies it under the
+    // writer, including any late writes and stored blank nodes.
     if let Some(g) = def.graphs.first() {
         let graph =
             NamedNode::new(g.as_str()).map_err(|e| Error::invalid(format!("graph <{g}>: {e}")))?;
-        p.insert = taxonomy_quads(&classified, &graph, claimed.run, commit);
+        p.insert = taxonomy_quads(&classified, &graph, claimed.run, commit, &prep, &mut held)?;
         p.replace = vec![g.clone()];
     }
-    Ok(Ok((checkpoint, p)))
+    Ok(Ok(Prepared {
+        checkpoint,
+        publication: p,
+        prep,
+        _held: held,
+    }))
 }
 
 /// Whether `e` says the lease is no longer the caller's: lost, expired, fenced or
@@ -498,23 +541,87 @@ fn taxonomy_quads(
     graph: &NamedNode,
     run: uuid::Uuid,
     commit: u64,
-) -> Vec<Quad> {
-    let g = GraphName::NamedNode(graph.clone());
-    let mut fresh = sparkles_owl::write::counter("t");
-    let mut out: Vec<Quad> = c
-        .classification
-        .taxonomy
-        .axioms()
-        .iter()
-        .flat_map(|ax| sparkles_owl::write::axiom_triples(ax, &mut fresh))
-        .map(|t| t.in_graph(g.clone()))
-        .collect();
+    prep: &Preparation,
+    held: &mut Reservation,
+) -> Result<Vec<Quad>> {
+    use sparkles_owl::classify::BOTTOM_NODE;
+    use sparkles_owl::vocab;
+
+    // Taxonomy::axioms emits one chain per equivalence group and one
+    // representative edge per parent. These edges are already unique, as
+    // are the resolved input graphs. Avoid owning an axiom list or a second
+    // copy of every quad in a deduplication table.
+    let t = &c.classification.taxonomy;
+    let mut count = 4usize;
+    let mut width = 0;
+    for (i, n) in t.nodes().iter().enumerate() {
+        prep.check()?;
+        count = count.saturating_add(n.classes.len().saturating_sub(1));
+        if i != BOTTOM_NODE {
+            count = count.saturating_add(n.parents.len());
+        }
+        width = width.max(n.classes.len());
+    }
+    for r in &c.opened.graphs {
+        prep.check()?;
+        count = count.saturating_add(usize::from(matches!(r, GraphRef::Named(_))));
+    }
+    let overlap = c.request_bytes();
+    let headers = count.saturating_mul(size_of::<Quad>());
+    let scratch = width.saturating_mul(size_of::<&str>());
+    check_projection(prep, overlap, headers.saturating_add(scratch))?;
+    held.grow_by(headers as u64)?;
+    let _scratch = prep.reserve(scratch as u64)?;
+    let mut members = Vec::with_capacity(width);
+    let mut out = Vec::with_capacity(count);
+    let name = graph.as_str();
+    let mut edge = |s: &str, p: &str, o: &str| -> Result<()> {
+        let bytes = s.len() + p.len() + o.len() + name.len();
+        check_projection(prep, overlap, bytes)?;
+        held.grow_by(bytes as u64)?;
+        out.push(Quad::new(
+            NamedNode::new_unchecked(s),
+            NamedNode::new_unchecked(p),
+            NamedNode::new_unchecked(o),
+            graph.clone(),
+        ));
+        Ok(())
+    };
+    for (i, n) in t.nodes().iter().enumerate() {
+        prep.check()?;
+        if n.classes.len() > 1 {
+            // The OWL writer walks the ordered operand set. Top and bottom
+            // store their built-in representative first, even out of order.
+            members.clear();
+            for class in &n.classes {
+                prep.check()?;
+                members.push(class.as_str());
+            }
+            members.sort_unstable();
+            for pair in members.windows(2) {
+                edge(pair[0], vocab::OWL_EQUIVALENT_CLASS, pair[1])?;
+            }
+        }
+        if i != BOTTOM_NODE
+            && let Some(rep) = n.classes.first()
+        {
+            for &parent in &n.parents {
+                if let Some(sup) = t.node(parent).classes.first() {
+                    edge(rep.as_str(), vocab::RDFS_SUB_CLASS_OF, sup.as_str())?;
+                }
+            }
+        }
+    }
+    let derived = format!("{PROV}wasDerivedFrom");
+    for r in &c.opened.graphs {
+        if let GraphRef::Named(n) = r {
+            edge(name, &derived, n)?;
+        }
+    }
+    // Fixed header terms were admitted with the checkpoint.
     let node = |s: &str| Term::NamedNode(NamedNode::new_unchecked(s));
-    let mut header: Vec<(String, Term)> = vec![
-        (
-            sparkles_owl::vocab::RDF_TYPE.into(),
-            node(sparkles_owl::vocab::OWL_ONTOLOGY),
-        ),
+    for (p, o) in [
+        (vocab::RDF_TYPE.to_owned(), node(vocab::OWL_ONTOLOGY)),
         (
             format!("{PROV}wasGeneratedBy"),
             node(&format!("urn:uuid:{run}")),
@@ -527,27 +634,60 @@ fn taxonomy_quads(
             )),
         ),
         (
-            sparkles_owl::vocab::RDFS_COMMENT.into(),
+            vocab::RDFS_COMMENT.to_owned(),
             Term::Literal(Literal::new_simple_literal(format!(
                 "{}{commit}",
                 crate::handles::ontology::classify::COMMENT
             ))),
         ),
-    ];
-    for r in &c.opened.graphs {
-        if let GraphRef::Named(n) = r {
-            header.push((format!("{PROV}wasDerivedFrom"), node(n)));
-        }
-    }
-    for (p, o) in header {
+    ] {
         out.push(Quad::new(
             graph.clone(),
             NamedNode::new_unchecked(p),
             o,
-            g.clone(),
+            graph.clone(),
         ));
     }
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|q| seen.insert(q.clone()));
-    out
+    Ok(out)
+}
+
+#[test]
+fn publication_edges_match_the_owl_writer_including_builtin_representatives() {
+    let ds = crate::Dataset::memory();
+    ds.update(
+        "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         INSERT DATA {
+           <aaa:top> owl:equivalentClass owl:Thing .
+           <aaa:bottom> owl:equivalentClass owl:Nothing .
+           <urn:A> owl:equivalentClass <urn:B>, <urn:C> .
+           <urn:C> rdfs:subClassOf <urn:D> .
+         }",
+    )
+    .unwrap();
+    let opts = QueryOptions::default();
+    let c = ds
+        .ontology()
+        .classify(
+            &OntologyRequest::default(),
+            &ClassifyRequest::default(),
+            &opts,
+        )
+        .unwrap();
+    let graph = NamedNode::new_unchecked("urn:taxonomy");
+    let prep = Preparation::for_request(&opts).unwrap();
+    let mut held = prep.reserve(4096).unwrap();
+    let quads = taxonomy_quads(&c, &graph, uuid::Uuid::nil(), 0, &prep, &mut held).unwrap();
+    let mut fresh = sparkles_owl::write::counter("t");
+    let expected: Vec<_> = c
+        .classification
+        .taxonomy
+        .axioms()
+        .iter()
+        .flat_map(|ax| sparkles_owl::write::axiom_triples(ax, &mut fresh))
+        .map(|triple| triple.in_graph(graph.clone()))
+        .collect();
+    assert!(expected.len() >= 5);
+    assert_eq!(quads.len(), expected.len() + 4);
+    assert_eq!(quads[..expected.len()], expected);
 }

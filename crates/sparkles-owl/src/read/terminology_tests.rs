@@ -1,6 +1,4 @@
-//! Reads of the terminology ([`Scope::Terminology`](super::Scope)), an experimental,
-//! crate-private scope that is not yet a fail-closed reader (roadmap item 1207). Its
-//! tests live in the crate, since nothing outside it can construct the scope.
+//! Root, support and typing checks for terminology reads.
 
 use crate::read::{self, Mode, ReadOptions};
 use crate::*;
@@ -387,4 +385,91 @@ fn functional_terminology_uses_only_reachable_evidence() {
     let conflict = terminology(":p a owl:AnnotationProperty, owl:FunctionalProperty .");
     assert_eq!(conflict.error_count, 1);
     assert!(conflict.diagnostics.iter().any(|d| d.code == "unmapped"));
+}
+
+#[test]
+fn structural_support_and_typing_are_not_annotations() {
+    let bad = terminology(
+        "owl:intersectionOf a owl:AnnotationProperty .
+        :r a owl:ObjectProperty . :C rdfs:subClassOf [ a owl:Restriction ;
+        owl:onProperty :r ; owl:someValuesFrom :A ; owl:intersectionOf rdf:nil ] .",
+    );
+    assert!(bad.error_count > 0);
+    let strict = |body| {
+        read::read_graph_scoped(
+            ttl(body),
+            ReadOptions {
+                mode: Mode::Strict,
+                ..Default::default()
+            },
+            read::Scope::Terminology,
+        )
+    };
+    let missing = strict(
+        ":C a owl:Class ; rdfs:subClassOf :A .
+        [] a owl:Axiom ; owl:annotatedSource :A ; owl:annotatedProperty rdf:type ;
+        owl:annotatedTarget owl:Class .",
+    );
+    assert!(missing.error_count > 0);
+    let shared = strict(
+        ":A a owl:Class . :C a owl:Class ; owl:unionOf _:l .
+        _:l rdf:first :A ; rdf:rest ( :A ) . :x :p _:l .",
+    );
+    assert_eq!(shared.error_count, 0, "{:?}", shared.diagnostics);
+}
+
+#[test]
+fn repeated_operands_reduce_to_their_distinct_members() {
+    for kind in ["ObjectProperty", "DatatypeProperty"] {
+        let props = format!(
+            ":r a owl:{kind} . :s a owl:{kind} . [] a owl:AllDisjointProperties ; owl:members "
+        );
+        let read = |list| terminology(&format!("{props} ( {list} ) ."));
+        assert!(read(":r :r").error_count > 0);
+        let repeated = read(":r :r :s");
+        assert_eq!(repeated.error_count, 0);
+        assert_eq!(tbox(&repeated), tbox(&read(":r :s")));
+    }
+    for op in ["unionOf", "intersectionOf"] {
+        let o = terminology(&format!(":C rdfs:subClassOf [ a owl:Class ; owl:{op} ( :A :A ) ] .
+            :d a owl:DatatypeProperty ; rdfs:range [ a rdfs:Datatype ; owl:{op} ( xsd:integer xsd:integer ) ] ."));
+        assert_eq!(o.error_count, 0, "{:?}", o.diagnostics);
+        assert_eq!(
+            tbox(&o),
+            tbox(&terminology(
+                ":C rdfs:subClassOf :A . :d a owl:DatatypeProperty ; rdfs:range xsd:integer ."
+            ))
+        );
+    }
+    for op in ["UnionOf", "IntersectionOf"] {
+        let ofn = |item| {
+            ofn_read::parse(&format!(
+                "Ontology(DataPropertyRange(<urn:p> Data{op}({item})))"
+            ))
+        };
+        assert!(ofn("").is_err());
+        assert!(ofn("<urn:a>").is_err());
+        assert!(matches!(
+            ofn("<urn:a> <urn:a>").unwrap().axioms[0].kind,
+            AxiomKind::DataPropertyRange(_, DataRange::Datatype(_))
+        ));
+        for (prefix, element, ax, subject) in [
+            ("Object", "Class", "SubClassOf", "Class"),
+            ("Data", "Datatype", "DataPropertyRange", "DataProperty"),
+        ] {
+            let xml = |n| {
+                let children = format!("<{element} IRI=\"urn:a\"/>").repeat(n);
+                owx::parse(&format!(
+                    "<Ontology xmlns=\"http://www.w3.org/2002/07/owl#\"><{ax}><{subject} IRI=\"urn:p\"/><{prefix}{op}>{children}</{prefix}{op}></{ax}></Ontology>"
+                ))
+            };
+            assert!(xml(0).is_err());
+            assert!(xml(1).is_err());
+            assert!(matches!(
+                xml(2).unwrap().axioms[0].kind,
+                AxiomKind::DataPropertyRange(_, DataRange::Datatype(_))
+                    | AxiomKind::SubClassOf(_, ClassExpression::Class(_))
+            ));
+        }
+    }
 }

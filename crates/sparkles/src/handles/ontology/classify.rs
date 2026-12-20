@@ -273,6 +273,18 @@ impl Classified {
     pub fn retained(&self) -> bool {
         self.retained
     }
+
+    /// Caller-owned input and output still live while a worker projects the
+    /// taxonomy. Cache-owned storage has its own admission.
+    pub(crate) fn request_bytes(&self) -> u64 {
+        let mut bytes = self.opened.request_bytes;
+        if !self.retained {
+            bytes = bytes
+                .saturating_add(self.publication.auxiliary_bytes as u64)
+                .saturating_add(self.classification.stats.taxonomy_memory as u64);
+        }
+        bytes
+    }
 }
 
 /// A completed run still obeys the caller's stop controls during projection.
@@ -1566,12 +1578,7 @@ impl Ontologies {
         if c.target.is_some() {
             self.check_unpinned("a classification that writes")?;
         }
-        let (snap, mut opts) = self.state(req, opts)?;
-        let caller_graphs = opts.graphs.clone();
-        // Decide data-dependent graph guards once on the ORIGINAL snapshot.
-        // Projection names read the already triple-masked snapshot, where policy
-        // triples can be absent. Re-deciding there could widen the graph grant.
-        opts.graphs = opts.graphs.as_ref().map(|access| access.bound(&snap));
+        let (snap, opts) = self.state(req, opts)?;
         if !opts.no_cache && opts.graphs.is_none() && snap.cacheable && !c.skip_coverage {
             let expected = InputKey::of(self, req, &snap);
             self.ensure_kept_loaded(
@@ -1735,14 +1742,7 @@ impl Ontologies {
             written: None,
         };
         if let Some(target) = &c.target {
-            // Preserve the writer's existing authorization path with the original
-            // caller rules. A bound projection read is not a write capability.
-            let write_opts = QueryOptions {
-                graphs: caller_graphs,
-                ..opts
-            };
-            classified.written =
-                Some(self.write_taxonomy(req, &classified, target, c, &write_opts)?);
+            classified.written = Some(self.write_taxonomy(req, &classified, target, c, &opts)?);
         }
         Ok(classified)
     }
@@ -2922,6 +2922,41 @@ pub(crate) fn classify_once(
     classify_once_working(axioms, c, opts, dropped, unmapped, &work)
 }
 
+/// The gate checks the terminology alone. A successfully mapped assertion
+/// contributes no premise or missing witness here. Keep walking past it to
+/// detect unmapped assertions and SWRL triples anywhere in the stream.
+pub(super) fn check_terminology(
+    o: &Opened,
+    opts: &QueryOptions,
+    work: &Working,
+) -> Result<Classification> {
+    stage_axioms(work, o.ontology.axioms.len())?;
+    let axioms = logical_axioms(&o.ontology);
+    let rules = o.ontology.rule_triples(opts)?;
+    let unread = Unmapped::default();
+    stage_unmapped(o, rules, &unread, work)?;
+    let seen = RefCell::new(None);
+    let refused = RefCell::new(None);
+    let mut dropped = |_: &mut dyn FnMut(&AxiomKind) -> bool| {
+        visit_assertions(o, opts, &seen, work, &refused, |_| Ok(true))
+    };
+    let unmapped = || {
+        let listed = rules.sample.iter().map(|i| &o.ontology.triples[*i]);
+        classified_unmapped(&o.ontology, rules.count, listed, &unread, &seen)
+    };
+    let request = ClassifyRequest {
+        assertions: false,
+        ..Default::default()
+    };
+    let answer =
+        classify_once_working(&axioms, &request, opts, Some(&mut dropped), &unmapped, work);
+    if let Some(error) = refused.borrow_mut().take() {
+        return Err(error);
+    }
+    check(opts)?;
+    Ok(answer?.0)
+}
+
 pub(crate) fn classify_once_working(
     axioms: &[&AxiomKind],
     c: &ClassifyRequest,
@@ -3057,29 +3092,40 @@ pub(super) fn dropped_assertions<'o>(
     refused: &'o RefCell<Option<Error>>,
 ) -> impl FnMut(&mut dyn FnMut(&AxiomKind) -> bool) -> bool + 'o {
     move |f| {
-        let result = o.assertions_with_memory(opts, Some(work), |ax, t, _| {
-            Ok(match classified(ax, t) {
-                Some(ax) => {
-                    if logical(&ax.kind) && !matches!(&ax.kind, AxiomKind::Declaration(_)) {
-                        // Coverage may keep one cloned logical axiom as its witness.
-                        stage_assertion(work, &ax)?;
-                    }
-                    f(&ax.kind)
-                }
-                None => {
-                    work.lock().grow(triple_copy_bytes(t) * 3)?;
-                    *unmapped.borrow_mut() = Some(t.clone());
-                    false
-                }
-            })
-        });
-        match result {
-            Ok(()) => true,
-            Err(Error::Cancelled | Error::Timeout) => false,
-            Err(error) => {
-                *refused.borrow_mut() = Some(error);
-                false
+        visit_assertions(o, opts, unmapped, work, refused, |ax| {
+            if logical(&ax.kind) && !matches!(&ax.kind, AxiomKind::Declaration(_)) {
+                // Coverage may keep one cloned logical axiom as its witness.
+                stage_assertion(work, ax)?;
             }
+            Ok(f(&ax.kind))
+        })
+    }
+}
+
+/// Both coverage and the gate need the first unmapped triple. Only coverage
+/// keeps a witness for a successfully mapped assertion.
+fn visit_assertions(
+    o: &Opened,
+    opts: &QueryOptions,
+    unmapped: &RefCell<Option<Triple>>,
+    work: &Working,
+    refused: &RefCell<Option<Error>>,
+    mut mapped: impl FnMut(&Axiom) -> Result<bool>,
+) -> bool {
+    let result = o.assertions_with_memory(opts, Some(work), |ax, t, _| {
+        if let Some(ax) = classified(ax, t) {
+            return mapped(&ax);
+        }
+        work.lock().grow(triple_copy_bytes(t) * 3)?;
+        *unmapped.borrow_mut() = Some(t.clone());
+        Ok(false)
+    });
+    match result {
+        Ok(()) => true,
+        Err(Error::Cancelled | Error::Timeout) => false,
+        Err(error) => {
+            *refused.borrow_mut() = Some(error);
+            false
         }
     }
 }
@@ -3113,8 +3159,14 @@ pub(super) fn unmapped_bytes(unmapped: &Unmapped) -> usize {
     unmapped
         .triples
         .iter()
-        .map(|triple| triple_copy_bytes(triple) as usize)
-        .sum()
+        .map(sparkles_owl::read::triple_payload)
+        .fold(
+            unmapped
+                .triples
+                .capacity()
+                .saturating_mul(size_of::<Triple>()),
+            usize::saturating_add,
+        )
 }
 
 fn stage_unmapped(
@@ -3260,7 +3312,7 @@ impl FileRules {
         if !extra_collides {
             return;
         }
-        let (rule_part, rest) = out.triples.split_at_mut(rules_len);
+        let (rule_part, rest) = out.triples_mut().split_at_mut(rules_len);
         assign_fresh_labels(
             rule_part,
             &self.fresh[..rules_len],
@@ -3406,8 +3458,7 @@ pub(crate) fn file_rule_triples_for_report(
             work.lock().grow(triple_copy_bytes(t))?;
             out.push(t);
         }
-        out.count = rules.count;
-        out.truncated = rules.count > out.triples.len();
+        out.omit(rules.count.saturating_sub(out.triples.len()));
         // the sample of indices is dropped here, and the copies stay charged
         let mut work = work.lock();
         let kept = work.bytes().saturating_sub(RuleTriples::BYTES);
@@ -3459,7 +3510,7 @@ pub(crate) fn file_rule_triples_for_report(
     work.shrink_to(kept);
     drop(work);
     let len = out.triples.len();
-    assign_fresh_labels(&mut out.triples, &fresh_subjects[..len], avoid);
+    assign_fresh_labels(out.triples_mut(), &fresh_subjects[..len], avoid);
     Ok(FileRules {
         unmapped: out,
         fresh: fresh_subjects,
@@ -3572,9 +3623,8 @@ impl<'a, 'o> AxiomRules<'a, 'o> {
             self.reserve_seen()?;
             self.seen.insert(t);
         }
-        self.out.count += 1;
         if self.out.triples.len() >= UNMAPPED_LISTED {
-            self.out.truncated = true;
+            self.out.omit(1);
             return Ok(());
         }
         let subject_bytes = match s {
@@ -3595,8 +3645,7 @@ impl<'a, 'o> AxiomRules<'a, 'o> {
         #[cfg(test)]
         RULE_COPIES.with(|n| n.set(n.get() + 1));
         self.out
-            .triples
-            .push(Triple::new(subject, p.into_owned(), o.into_owned()));
+            .push_owned(Triple::new(subject, p.into_owned(), o.into_owned()));
         Ok(())
     }
 
@@ -3650,8 +3699,7 @@ impl<'a, 'o> AxiomRules<'a, 'o> {
         for walked in 1..times {
             if self.out.triples.len() >= UNMAPPED_LISTED {
                 let rest = (times - walked).saturating_mul(each);
-                self.out.count = self.out.count.saturating_add(rest);
-                self.out.truncated = true;
+                self.out.omit(rest);
                 break;
             }
             let node = self.node();
@@ -3758,8 +3806,7 @@ pub(super) fn classified_unmapped<'a>(
         out.push(t);
         shown += 1;
     }
-    out.count += rules.saturating_sub(shown);
-    out.truncated |= rules > shown;
+    out.omit(rules.saturating_sub(shown));
     out.merge(unread).extend(seen.borrow().as_ref())
 }
 

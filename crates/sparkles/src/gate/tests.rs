@@ -648,7 +648,8 @@ fn a_check_past_its_bound_never_passes() {
 }
 
 #[test]
-fn the_unsatisfiable_classes_check_is_unavailable_in_every_build() {
+#[cfg(not(feature = "ontology"))]
+fn the_unsatisfiable_classes_check_requires_ontology() {
     // a valid, consistent terminology with no exclusions or imports, which a classifier
     // would pass
     let ds = Dataset::memory();
@@ -685,8 +686,6 @@ fn the_unsatisfiable_classes_check_is_unavailable_in_every_build() {
             assert_eq!(u.code, Some("check-unavailable"), "{case}: {u:?}");
             assert_eq!(u.findings, 0, "{case}: {u:?}");
             assert!(u.notes.is_empty(), "{case}: {u:?}");
-            assert!(u.messages[0].contains("deferred"), "{case}: {u:?}");
-            assert!(!u.messages[0].contains("cargo feature"), "{case}: {u:?}");
             assert_eq!(u.blocks(), blocks, "{case}: {u:?}");
             assert_eq!(r.passed(), !blocks, "{case}");
             // the ordinary check beside it still runs
@@ -696,23 +695,6 @@ fn the_unsatisfiable_classes_check_is_unavailable_in_every_build() {
                 "{case}: {:?}",
                 r.results[1]
             );
-            // no bound replaces the deferral: a spent one, and one too large to add
-            for timeout in [std::time::Duration::ZERO, std::time::Duration::MAX] {
-                let r = run(
-                    &s,
-                    &Inputs {
-                        before: &before,
-                        after: &after,
-                        stored: None,
-                        timeout: Some(timeout),
-                    },
-                );
-                let u = &r.results[0];
-                let at = format!("{case} {timeout:?}");
-                assert_eq!(u.code, Some("check-unavailable"), "{at}: {u:?}");
-                assert!(u.messages[0].contains("deferred"), "{at}: {u:?}");
-                assert_eq!(u.blocks(), blocks, "{at}: {u:?}");
-            }
         }
     }
     refused(
@@ -1948,4 +1930,82 @@ fn the_report_budget_stops_a_suite_before_it_retains_more() {
     let ran = run_charged(&s, &inputs, &GateControls::default(), &mut budget).unwrap_err();
     assert_eq!(ran, 3);
     assert!(budget < one, "{budget}");
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn unsatisfiable_classes_accounts_for_the_whole_terminology() {
+    let suite = suite(
+        "<urn:s> a chk:Suite ; chk:check <urn:u> .
+        <urn:u> a chk:UnsatisfiableClassesCheck ; chk:requireComplete true .",
+    )
+    .unwrap();
+    for (body, status) in [
+        ("<urn:C> rdfs:subClassOf <urn:A> .", Status::Passed),
+        ("<urn:C> rdfs:subClassOf owl:Nothing .", Status::Failed),
+        (
+            "<urn:C> rdfs:subClassOf [ a owl:Class ; owl:unionOf ( owl:Nothing owl:Nothing ) ] .",
+            Status::Failed,
+        ),
+        (
+            "owl:intersectionOf a owl:AnnotationProperty . <urn:r> a owl:ObjectProperty .
+            <urn:C> rdfs:subClassOf [ a owl:Restriction ; owl:onProperty <urn:r> ;
+            owl:someValuesFrom <urn:A> ; owl:intersectionOf rdf:nil ] .",
+            Status::Error,
+        ),
+        (
+            "<urn:r> a owl:ObjectProperty . [] a owl:AllDisjointProperties ; owl:members ( <urn:r> <urn:r> ) .",
+            Status::Error,
+        ),
+        (
+            "<urn:r> a owl:ObjectProperty . <urn:s> a owl:ObjectProperty .
+             [] a owl:AllDisjointProperties ; owl:members ( <urn:r> <urn:r> <urn:s> ) .",
+            Status::Passed,
+        ),
+        ("<urn:x> a owl:Nothing .", Status::Passed),
+        (
+            "<http://www.w3.org/2003/11/swrl#body> a owl:AnnotationProperty .
+          <urn:rule> <http://www.w3.org/2003/11/swrl#body> rdf:nil .",
+            Status::Error,
+        ),
+        (
+            "<urn:a> a <urn:A> . <urn:rule> a <http://www.w3.org/2003/11/swrl#Imp> .",
+            Status::Error,
+        ),
+        ("<urn:x> <urn:undeclared> <urn:y> .", Status::Error),
+        ("<urn:A> rdfs:subClassOf _:missing .", Status::Error),
+        (
+            "<urn:C> rdfs:subClassOf <urn:absent> .
+            [] a owl:Axiom ; owl:annotatedSource <urn:absent> ;
+            owl:annotatedProperty rdf:type ; owl:annotatedTarget owl:Class .",
+            Status::Error,
+        ),
+        (
+            "<urn:C> owl:unionOf _:list . _:list rdf:first <urn:A> ; rdf:rest ( <urn:A> ) .
+            <urn:p> a owl:ObjectProperty . <urn:x> <urn:p> _:list .",
+            Status::Passed,
+        ),
+        (
+            "<urn:o> a owl:Ontology ; owl:imports <urn:absent> .",
+            Status::Error,
+        ),
+    ] {
+        let ds = Dataset::memory();
+        let (before, after) = states(
+            &ds,
+            "",
+            &format!(
+                "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+            PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+            PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+            INSERT DATA {{ <urn:A> a owl:Class . <urn:C> a owl:Class . {body} }}"
+            ),
+        );
+        let report = run_on(&suite, &before, &after);
+        assert_eq!(
+            report.results[0].status, status,
+            "{body}: {:?}",
+            report.results
+        );
+    }
 }

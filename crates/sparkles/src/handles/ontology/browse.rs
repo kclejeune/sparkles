@@ -400,6 +400,7 @@ impl TermPage {
 /// The view of the graphs a request reads: the snapshot through the caller's grants and
 /// the ids of the readable graphs, numbered in the order of the request.
 pub(super) struct Scope {
+    _prepared: Option<crate::access::PreparedView>,
     inference_source: Option<MaterializationSource>,
     snap: Arc<Snapshot>,
     graphs: FxHashMap<Id, u32>,
@@ -434,7 +435,7 @@ impl Ontologies {
         }
         let (snap, opts) = self.state(req, opts)?;
         let mut scope =
-            Self::browse_scope_at(req, languages, snap, opts, false, self.ds.prefixes())?;
+            Self::browse_scope_at(req, languages, snap, opts, None, self.ds.prefixes())?;
         if req.inferences {
             self.include_materialization(&mut scope, req, source_id, continuation)?;
         }
@@ -445,21 +446,16 @@ impl Ontologies {
         req: &OntologyRequest,
         languages: &[String],
         snap: Arc<Snapshot>,
-        opts: QueryOptions,
-        already_scoped: bool,
+        mut opts: QueryOptions,
+        prepared: Option<&crate::access::PreparedView>,
         prefixes: BTreeMap<String, String>,
     ) -> Result<Scope> {
-        let access = opts.graphs.as_ref().map(|a| a.bound(&snap));
-        let view = if already_scoped {
-            snap.clone()
-        } else {
-            match &access {
-                Some(a) => a.masked(&snap)?,
-                None => snap.clone(),
-            }
+        let (access, view, _) = match prepared {
+            Some(policy) => (Some(policy.clone()), snap.clone(), 0),
+            None => super::read_view(&snap, &mut opts)?,
         };
         let readable = |g: Id| access.as_ref().is_none_or(|a| a.readable_id(&snap, g));
-        let (resolved, _) = req.resolve(&view, &readable);
+        let (resolved, _) = req.resolve(&view, &readable, &opts)?;
         let mut graphs = FxHashMap::default();
         for (n, g) in resolved.graphs.iter().enumerate() {
             if let Some(id) = g.id(&view).filter(|id| readable(*id)) {
@@ -467,6 +463,7 @@ impl Ontologies {
             }
         }
         Ok(Scope {
+            _prepared: access,
             inference_source: None,
             snap: view,
             graphs,
@@ -488,8 +485,10 @@ impl Ontologies {
         iris: &[String],
         languages: &[String],
         opts: QueryOptions,
+        prepared: Option<&crate::access::PreparedView>,
     ) -> Result<Vec<Name>> {
-        let mut scope = Self::browse_scope_at(req, languages, snap, opts, true, BTreeMap::new())?;
+        let mut scope =
+            Self::browse_scope_at(req, languages, snap, opts, prepared, BTreeMap::new())?;
         scope.prefixes.clear();
         let mut names = Vec::with_capacity(iris.len());
         for iri in iris {

@@ -269,11 +269,6 @@ impl Bound<'_> {
     }
 }
 
-/// Why `chk:UnsatisfiableClassesCheck` does not run in any build (roadmap item 1207).
-pub(super) const UNSATISFIABLE_DEFERRED: &str = "chk:UnsatisfiableClassesCheck is deferred, \
-     so no build runs it: the OWL reader cannot yet read a terminology with the guarantee \
-     that no axiom is lost";
-
 fn timed_out() -> (&'static str, String) {
     (
         "check-timeout",
@@ -301,11 +296,6 @@ fn expired_at(deadline: Option<Instant>, now: Instant) -> bool {
 
 fn run_check(c: &Check, inputs: &Inputs<'_>, controls: &GateControls) -> CheckResult {
     let t0 = Instant::now();
-    // the deferral comes before the bound, so no timeout can replace its code
-    if matches!(c.kind, CheckKind::UnsatisfiableClasses { .. }) {
-        let deferred = Err(("check-unavailable", UNSATISFIABLE_DEFERRED.to_string()));
-        return result(c, deferred, t0);
-    }
     if cancelled(controls) {
         return result(c, Err(cancelled_error()), t0);
     }
@@ -376,10 +366,6 @@ fn within_deadline(
 
 fn dispatch(c: &Check, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
     match &c.kind {
-        // (run_check answers it before its bound; this keeps dispatch total)
-        CheckKind::UnsatisfiableClasses { .. } => {
-            Err(("check-unavailable", UNSATISFIABLE_DEFERRED.to_string()))
-        }
         kind if !kind.available() => Err((
             "check-unavailable",
             format!(
@@ -397,6 +383,51 @@ fn dispatch(c: &Check, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
             diagnostics,
             inferences,
         } => diagnostics_check(diagnostics.clone(), *inferences, inputs, bound),
+        CheckKind::UnsatisfiableClasses {
+            graphs,
+            require_complete,
+        } => {
+            #[cfg(feature = "ontology")]
+            {
+                let answer = crate::handles::ontology::check_terminology(
+                    inputs.after,
+                    graphs,
+                    &bound.query_options(),
+                )
+                .map_err(|e| failure(&e.into()))?;
+                if !answer.consistent {
+                    return Ok((
+                        1,
+                        vec!["the terminology is inconsistent".into()],
+                        Vec::new(),
+                    ));
+                }
+                if *require_complete && !answer.complete {
+                    return Err((
+                        "input-invalid",
+                        "the terminology classification is incomplete".into(),
+                    ));
+                }
+                let mut messages = Vec::new();
+                let mut found = 0;
+                for class in answer.taxonomy.unsatisfiable() {
+                    bound.check()?;
+                    found += 1;
+                    if messages.len() < MAX_MESSAGES {
+                        messages.push(format!("<{}> is unsatisfiable", class.as_str()));
+                    }
+                }
+                if !answer.complete && messages.len() < MAX_MESSAGES {
+                    messages.push("the terminology classification is incomplete".into());
+                }
+                Ok((found, messages, Vec::new()))
+            }
+            #[cfg(not(feature = "ontology"))]
+            {
+                let _ = (graphs, require_complete);
+                unreachable!("an unavailable check does not run")
+            }
+        }
         CheckKind::Query(q) => query(q, inputs, bound),
     }
 }

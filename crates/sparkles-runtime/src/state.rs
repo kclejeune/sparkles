@@ -1229,6 +1229,10 @@ pub fn now() -> String {
 pub struct Limits {
     /// estimated memory of a query's (or update WHERE clause's) intermediate results
     pub query_memory_bytes: Option<u64>,
+    /// Memory for a durable classification. An absent override uses the query limit.
+    pub classify_memory_bytes: Option<u64>,
+    /// Maximum triples selected by one ontology terminology read.
+    pub max_ontology_triples: usize,
     /// serialized body of a query response
     pub max_result_bytes: Option<u64>,
     /// serialized body of a Graph Store GET (a graph or whole-dataset export)
@@ -1266,6 +1270,8 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits {
             query_memory_bytes: Some(8 << 30),
+            classify_memory_bytes: None,
+            max_ontology_triples: 5_000_000,
             max_result_bytes: Some(1 << 30),
             max_export_bytes: None,
             max_rows: 200_000_000,
@@ -1296,6 +1302,8 @@ impl Limits {
             "updateTimeoutSeconds": secs(self.update_timeout),
             "maxTimeoutSeconds": secs(self.max_timeout.map(|m| m.max(timeout))),
             "queryMemoryBytes": self.query_memory_bytes.unwrap_or(0),
+            "classifyMemoryBytes": self.classify_memory_bytes.or(self.query_memory_bytes).unwrap_or(0),
+            "maxOntologyTriples": self.max_ontology_triples,
             "maxResultBytes": self.max_result_bytes.unwrap_or(0),
             "maxExportBytes": self.max_export_bytes.unwrap_or(0),
             "maxRows": self.max_rows,

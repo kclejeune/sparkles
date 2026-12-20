@@ -640,6 +640,12 @@ impl<'a> Engine<'a> {
         }
     }
 
+    pub(crate) fn value(&self, id: Id) -> Result<value::Value> {
+        self.data
+            .value(id)
+            .ok_or_else(|| anyhow::anyhow!("cannot decode id {id:?}"))
+    }
+
     #[cfg(test)]
     pub(crate) fn run_all_for_test(&self) -> Result<ValidationReport> {
         self.run(None)
@@ -1568,10 +1574,7 @@ impl<'a> Engine<'a> {
                 };
                 each_value!(
                     v,
-                    match self.data.value(v) {
-                        Some(val) => matches!(value::compare(&val, p), Ok(Some(o)) if accept(o)),
-                        None => false,
-                    },
+                    matches!(value::compare(&self.value(v)?, p), Ok(Some(o)) if accept(o)),
                     format!("{name}[{t}]: value {} not in range", self.show(v))
                 );
             }
@@ -1686,14 +1689,11 @@ impl<'a> Engine<'a> {
                 let others = self.objects(focus, self.id(*p))?;
                 let pt = self.shapes.term(*p);
                 for &v in values {
-                    let vv = self.data.value(v);
+                    let vv = self.value(v)?;
                     for &o in &others {
-                        let ok = match (&vv, self.data.value(o)) {
-                            (Some(a), Some(b)) => match value::compare(a, &b) {
-                                Ok(Some(Ordering::Less)) => true,
-                                Ok(Some(Ordering::Equal)) => or_eq,
-                                _ => false,
-                            },
+                        let ok = match value::compare(&vv, &self.value(o)?) {
+                            Ok(Some(Ordering::Less)) => true,
+                            Ok(Some(Ordering::Equal)) => or_eq,
                             _ => false,
                         };
                         if !ok {
@@ -2036,7 +2036,7 @@ impl<'a> Engine<'a> {
                 let source = Some(self.shapes.expr_nodes[*e].clone());
                 for &v in values {
                     let r = self.eval(*e, focus, &Scope::with_var("value", v), cx)?;
-                    if !self.only_true(&r) {
+                    if !self.only_true(&r)? {
                         self.report(
                             out,
                             si,

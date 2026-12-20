@@ -5781,6 +5781,32 @@ impl Store {
         Ok((snap, resolved))
     }
 
+    /// Resolve the same local revision as snapshot_at under a request's full
+    /// controls. Reserve the available allowance before cold decoding and keep
+    /// the retained charge with every clone of the selected snapshot.
+    pub fn snapshot_at_controlled(
+        &self,
+        at: &crate::history::At,
+        preparation: &crate::access::Preparation,
+    ) -> Result<Arc<Snapshot>> {
+        preparation.check()?;
+        let (allowance, mut held) = preparation.reserve_available()?;
+        let (mut snap, resolved, charge) =
+            self.snapshot_at_inner(at, preparation, Some(allowance))?;
+        held.release_to(charge.total());
+        if !matches!(at, crate::history::At::Head) && self.configuration_activated() {
+            let (pinned, pin) =
+                self.pin_historical_evidence(self, at, resolved.commit.seq, snap, preparation)?;
+            held.merge(pin);
+            snap = pinned;
+        }
+        preparation.check()?;
+        let snapshot = Arc::make_mut(&mut snap);
+        Arc::make_mut(snapshot.overlay_holds.get_or_insert_with(Default::default))
+            .push(Arc::new(held));
+        Ok(snap)
+    }
+
     /// Maximum memory capacity available for historical replay/cache entries on this store.
     pub fn history_cache_capacity(&self) -> u64 {
         self.opts
@@ -18798,6 +18824,34 @@ mod ordinary_sync_tests {
         store.compact().unwrap();
         insert(&store, "third").unwrap();
         let at = crate::history::At::Commit(r1.commit.seq);
+        // A composed stop must reach cold generation preparation while
+        // the primary flag stays clear. Failure releases the snapshot reservation.
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls = checks.clone();
+        let opts = crate::sparql::QueryOptions {
+            cancel: Some(Arc::new(AtomicBool::new(false))),
+            cancellation: Some(crate::task::Cancellation::from_check(move || {
+                polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 5
+            })),
+            max_memory_bytes: Some(64 << 20),
+            ..Default::default()
+        };
+        let prep = crate::access::Preparation::for_request(&opts).unwrap();
+        let baseline = prep.used();
+        assert!(matches!(
+            store.snapshot_at_controlled(&at, &prep),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(prep.used(), baseline);
+        let opts = crate::sparql::QueryOptions {
+            cancel: opts.cancel.clone(),
+            max_memory_bytes: Some(baseline + 1),
+            ..Default::default()
+        };
+        let prep = crate::access::Preparation::for_request(&opts).unwrap();
+        let baseline = prep.used();
+        assert!(store.snapshot_at_controlled(&at, &prep).is_err());
+        assert_eq!(prep.used(), baseline);
         assert!(store.snapshot_at(&at, &Default::default()).is_ok());
 
         let cancel_opts = crate::history::HistoryOptions {

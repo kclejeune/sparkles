@@ -160,9 +160,14 @@ type ReadyInfo = {
   }[];
 };
 
-// 0 means unlimited
-type Limits = { timeoutSeconds: number; updateTimeoutSeconds: number; maxTimeoutSeconds: number; queryMemoryBytes: number; maxResultBytes: number; maxExportBytes: number; maxRows: number; maxRowsProduced: number; maxDatasetBytes: number; maxQueryBodyBytes: number; maxUpdateBodyBytes: number; maxAdminBodyBytes: number; maxUploadBytes: number };
+// 0 means unlimited except for maxOntologyTriples
+type Limits = { timeoutSeconds: number; updateTimeoutSeconds: number; maxTimeoutSeconds: number; queryMemoryBytes: number; classifyMemoryBytes: number; maxOntologyTriples: number; maxResultBytes: number; maxExportBytes: number; maxRows: number; maxRowsProduced: number; maxDatasetBytes: number; maxQueryBodyBytes: number; maxUpdateBodyBytes: number; maxAdminBodyBytes: number; maxUploadBytes: number };
 ```
+
+Durable classification uses `classifyMemoryBytes`, set by `--classify-memory-mb`.
+It defaults to the query memory limit and draws from the shared query memory pool.
+`maxOntologyTriples` limits the number of terminology triples in a read. Zero allows
+only an empty terminology.
 
 ### Startup
 
@@ -12183,6 +12188,9 @@ fails the request with `507 Insufficient Storage` and a body like this:
   at once, at 8 bytes per value. It is checked before large intermediate results are
   built, so an oversized query fails fast. It is an estimate, not a limit on the
   process's memory.
+* `ontology-size` limits terminology reads to `--max-ontology-triples` triples,
+  by default 5,000,000. A larger read returns `507` with both `code` and
+  `budget` set to `ontology-size`.
 * `server-memory` is not one of the request's own budgets. It reports that the server's
   [query memory pool](#query-memory-pool) is in use. It answers `503 Service Unavailable`
   with `Retry-After: 1`, because a retry can succeed once other queries finish. A request
