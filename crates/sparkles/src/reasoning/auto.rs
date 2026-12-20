@@ -93,6 +93,14 @@ impl AutoReasoner {
         {
             return derive("the caller cannot read the inferred graph".to_string());
         }
+        // Stale reads require a readable materialization on this exact view.
+        if record.storage.is_some()
+            && (record.storage.as_deref() != Some("layer")
+                || record.commit != Some(req.snap.commit)
+                || req.snap.derived_layer().is_none())
+        {
+            return derive("the derived layer is unavailable for this snapshot".into());
+        }
         let f = checked_snapshot_freshness(&record, self.dataset.store(), &req.snap, &*req.stop)?;
         Ok(match f.stale {
             Some(false) => (Materialization::Fresh, None),
@@ -1726,6 +1734,38 @@ mod tests {
                 .any(|w| w.message.contains("outside OWL 2 RL"))
         );
         assert_eq!(res.read_warning(), None);
+    }
+
+    #[test]
+    fn stale_allow_derives_when_the_layer_was_invalidated() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.load_str("<urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> . <urn:x> a <urn:A> .",crate::io::RdfFormat::Turtle).unwrap();
+        ds.set_query_reasoning(Some(QuerySetting {
+            default: Some("auto".into()),
+            profile: Some("rdfs-simple".into()),
+            stale: Some("allow".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        ds.reasoning()
+            .run(&ReasonRequest {
+                storage: sparkles_reasoner::Storage::Layer,
+                profile: Profile::RdfsSimple,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(ds.store().snapshot().derived_layer().is_some());
+        ds.load_str("<urn:y> a <urn:A> .", crate::io::RdfFormat::Turtle)
+            .unwrap();
+        assert!(ds.store().snapshot().derived_layer().is_none());
+        let opts = ds
+            .inference_view(ds.default_reasoning_mode())
+            .unwrap()
+            .query_options();
+        let result = ds.query_with("ASK { <urn:y> a <urn:B> }", &opts).unwrap();
+        assert!(result.boolean);
+        assert_eq!(result.read_warning(), None);
     }
 
     #[test]

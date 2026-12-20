@@ -567,6 +567,16 @@ pub const SERVICE_CACHE: FileKind = FileKind {
     reads: &[1],
 };
 
+/// Disposable reasoning cache. A refused file leaves only assertions available.
+pub const DERIVED_LAYER: FileKind = FileKind {
+    id: "derived-layer",
+    files: "derived-*.bin",
+    marker: "the version digit in the SPKDRV1 magic",
+    class: Class::Derived,
+    writes: 1,
+    reads: &[1],
+};
+
 /// The persisted kept OWL classification of a dataset or branch (spec F24, roadmap item 1495):
 /// one file per `(assertions, el_only)` slot under `kept-classification/` in the store's
 /// directory, pinned to the dataset, branch, generation, commit and input scope. A file of
@@ -862,6 +872,7 @@ pub const KINDS: &[&FileKind] = &[
     &INTERNAL_CIRCUIT_STATE,
     &PREWARM,
     &SERVICE_CACHE,
+    &DERIVED_LAYER,
     &KEPT_CLASSIFICATION,
     &SPILL,
     &BACKUP_LAYOUT,

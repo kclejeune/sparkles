@@ -200,7 +200,11 @@ impl Morsels {
     /// sorted on the one variable the filter reads, every range is exact, no delta key
     /// can interleave with the blocks and no union-graph dedup compares neighbours.
     fn new(ctx: &Ctx, node: &Node, child: &Operator) -> Option<Self> {
-        if !ctx.opt.filter_scan_runs || !ctx.snap.delta.is_empty() || child.rows != 0 {
+        if !ctx.opt.filter_scan_runs
+            || ctx.snap.derived_layer().is_some()
+            || !ctx.snap.delta.is_empty()
+            || child.rows != 0
+        {
             return None;
         }
         let (State::Scan(scan), Kind::Filter(exprs)) = (&child.state, &node.kind) else {

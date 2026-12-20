@@ -1910,7 +1910,7 @@ impl Store {
             } else {
                 self.managed_files_at(state.as_deref())?
             };
-            let snap = self.snapshot().without_cache_fill();
+            let snap = self.snapshot().asserted().without_cache_fill();
             snapshot_sources = capture_snapshot_sources(self, &snap, true, &control)?;
             let (binding, branch_capture) = if history {
                 let adm_prep = super::managed_history::administrative_preparation_with(

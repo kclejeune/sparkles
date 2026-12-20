@@ -245,7 +245,7 @@ pub(super) fn degree_above_shared(
                 }
                 None => std::slice::from_ref(&x),
             };
-            upper += snap.count(s.lane.perm, key)?;
+            upper += snap.count_checked(s.lane.perm, key, &|| ctx.check())?;
         }
     }
     if upper <= limit {
@@ -266,16 +266,20 @@ pub(super) fn degree_above_shared(
                     Perm::Pos
                 };
                 for &pe in excl {
-                    less += snap.count(by, &[pe, x])?;
+                    less += snap.count_checked(by, &[pe, x], &|| ctx.check())?;
                 }
             }
             if s.skip_self {
                 less += match lane.p {
-                    Some(p) => snap.count(Perm::Pso, &[p, x, x])?,
+                    Some(p) => snap.count_checked(Perm::Pso, &[p, x, x], &|| ctx.check())?,
                     None => {
-                        let mut loops = snap.count(Perm::Sop, &[x, x])?;
+                        let mut loops = snap.count_checked(Perm::Sop, &[x, x], &|| ctx.check())?;
                         for &pe in excl {
-                            loops = loops.saturating_sub(snap.count(Perm::Pso, &[pe, x, x])?);
+                            loops = loops.saturating_sub(snap.count_checked(
+                                Perm::Pso,
+                                &[pe, x, x],
+                                &|| ctx.check(),
+                            )?);
                         }
                         loops
                     }

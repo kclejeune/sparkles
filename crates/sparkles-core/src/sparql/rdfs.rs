@@ -499,7 +499,7 @@ impl RdfsOnRead {
         };
         // A transaction's view keeps the committed version and commit while its data
         // differs, so its schema is neither read from nor kept in the cache.
-        if !snap.cacheable {
+        if !snap.cacheable || snap.derived_layer().is_some() {
             self.builds.fetch_add(1, Ordering::Relaxed);
             return Ok(Arc::new(schema_of_graph_with(
                 snap,

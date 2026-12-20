@@ -844,6 +844,11 @@ pub(super) fn write_view_key(ctx: &Ctx, mut s: impl std::fmt::Write) -> std::fmt
         // a request may override the store's union default graph
         ctx.snap.union_default_graph
     )?;
+    // The generation and commit above identify one immutable layer. The
+    // asserted view of the very same commit must have a distinct key.
+    if ctx.snap.derived_layer().is_some() {
+        s.write_str("layer|")?;
+    }
     // a view that hides triples reads other data than the commit holds
     if let Some(m) = &ctx.snap.mask {
         write!(s, "m{}|", m.key)?;
@@ -1473,6 +1478,7 @@ impl Footprint {
 /// configuration or linked upstream generation, and not a past state.
 pub(crate) fn plain(snap: &Snapshot) -> bool {
     snap.cacheable
+        && snap.derived_layer().is_none()
         && !snap.historical
         && snap.mask.is_none()
         && snap.overlay_holds.is_none()

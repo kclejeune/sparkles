@@ -1477,3 +1477,45 @@ fn changed_ids_with_admission_charges_live_peak_across_filtered_out_wide_wal_txn
         "charged {err_held} exceeded {below_peak}"
     );
 }
+
+#[test]
+fn cross_generation_diff_never_reports_the_live_layer() {
+    use sparkles_core::{commit::CommitKind, store::DerivedFacts};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path(),
+        StoreOptions {
+            change_log: false,
+            history_max_generations: 8,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store.set_retention(keep_all()).unwrap();
+    update(
+        &store,
+        "INSERT DATA { <urn:a> <urn:p> <urn:b> }",
+        &Default::default(),
+    )
+    .unwrap();
+    update(
+        &store,
+        "INSERT DATA { <urn:a> <urn:p> <urn:c> }",
+        &Default::default(),
+    )
+    .unwrap();
+    store.compact().unwrap();
+    let mut tx = store.write_as(CommitKind::Reason);
+    let row = ["urn:b", "urn:p", "urn:a"].map(|s| tx.base().lookup_iri(s).unwrap().0);
+    tx.stage_derived(DerivedFacts {
+        rows: vec![row],
+        ..Default::default()
+    })
+    .unwrap();
+    tx.commit().unwrap();
+    for (a, b) in [(At::Commit(1), At::Head), (At::Head, At::Commit(1))] {
+        let diff = store.diff(&a, &b, &Default::default()).unwrap();
+        let quads: Vec<_> = diff.iter().map(|(_, q)| nquads_line(&q)).collect();
+        assert_eq!(quads, ["<urn:a> <urn:p> <urn:c> ."]);
+    }
+}

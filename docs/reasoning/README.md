@@ -108,8 +108,9 @@ storage. Writes to the active virtual graph fail with `derived-graph`.
 
 The layer belongs to one snapshot. A later write, compaction or restore
 can leave it unavailable. Status then reports stale inferences until a
-refresh. Clones and backups omit the layer. A pinned reader keeps its
-image. Restricted reads exclude the image even when the inferred graph
+refresh. Automatic reasoning evaluates on demand when the selected
+snapshot lacks a readable layer, even with stale reads enabled. Clones
+and backups omit the layer. A pinned reader keeps its image. Restricted reads exclude the image even when the inferred graph
 itself is readable. Demand reasoning can still use the caller's visible
 premises.
 

@@ -3168,7 +3168,7 @@ fn materialize_admitted(
         }
     };
     drop(staging);
-    let snap = txn.base().clone();
+    let snap = txn.worker_snapshot();
     let touches_footprint = match pre_lock_touches {
         Some(t) => Some(t),
         None => controls.prior_state.as_ref().and_then(|prev| {
@@ -4794,7 +4794,9 @@ fn finish(
         Err(e) => {
             // Roll back any terms interned during the uncommitted run so failed runs
             // never leave orphan IRIs or blank-node ids in the delta vocabulary.
-            if (!done.rule_groups.is_empty() || done.method == Method::Full)
+            if (opts.storage == Storage::Layer
+                || !done.rule_groups.is_empty()
+                || done.method == Method::Full)
                 && let Err(r) = txn.discard_terms()
             {
                 tracing::error!("a failed reasoning run could not remove its terms: {r}");
@@ -6165,6 +6167,11 @@ fn update_closure(
             telemetry,
         ))
     })();
+    if post_advance.is_err() && opts.storage == Storage::Layer {
+        // A full retry may reuse this transaction. It must start at the
+        // original vocabulary and blank-node mark even after partial staging.
+        txn.discard_terms()?;
+    }
     attempted_out.peak_bytes = attempted_out.peak_bytes.max(budget.peak() as u64);
     post_advance
 }

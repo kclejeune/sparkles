@@ -1192,7 +1192,7 @@ fn apply_derive(
         let estimates: Vec<u64> = group
             .iter()
             .zip(&intensional)
-            .map(|(t, &int)| match stored_count(&ctx.snap, t) {
+            .map(|(t, &int)| match stored_count(ctx, t) {
                 0 if int => u64::MAX,
                 n => n,
             })
@@ -1421,7 +1421,7 @@ fn apply_derive(
             return None;
         }
         let info = &infos[d];
-        let rows = stored_count_of(&ctx.snap, &demands[d]);
+        let rows = stored_count_of(ctx, &demands[d]);
         let (c, read, derive) = choose(info, rows);
         Some(Decision {
             reason: decision_reason(&c, true),
@@ -1676,7 +1676,7 @@ fn drop_extra_graphs(ctx: &mut Ctx, extra: &[String]) {
 }
 
 /// [`stored_count`] of a demand's constants.
-fn stored_count_of(snap: &Snapshot, d: &Demand) -> u64 {
+fn stored_count_of(ctx: &Ctx, d: &Demand) -> u64 {
     let term = |x: &DemandTerm| match x {
         DemandTerm::Const(Term::NamedNode(n)) => TermPattern::NamedNode(n.clone()),
         DemandTerm::Const(Term::Literal(l)) => TermPattern::Literal(l.clone()),
@@ -1690,7 +1690,7 @@ fn stored_count_of(snap: &Snapshot, d: &Demand) -> u64 {
         },
         object: term(&d.o),
     };
-    match stored_count(snap, &t) {
+    match stored_count(ctx, &t) {
         u64::MAX => 0,
         n => n,
     }
@@ -1698,7 +1698,8 @@ fn stored_count_of(snap: &Snapshot, d: &Demand) -> u64 {
 
 /// The stored facts that match the constants of `t`, in all graphs, as the index counts
 /// them (`u64::MAX` when it has none).
-fn stored_count(snap: &Snapshot, t: &TriplePattern) -> u64 {
+fn stored_count(ctx: &Ctx, t: &TriplePattern) -> u64 {
+    let snap = &ctx.snap;
     let id = |x: Option<Term>| x.map(|t| snap.lookup_term(&t).map(|i| i.0));
     let (s, p, o) = (
         id(const_term(&t.subject)),
@@ -1719,7 +1720,8 @@ fn stored_count(snap: &Snapshot, t: &TriplePattern) -> u64 {
         (None, None, Some(o)) => (Perm::Osp, vec![o]),
         (None, None, None) => return u64::MAX,
     };
-    snap.count(perm, &prefix).unwrap_or(u64::MAX)
+    snap.count_checked(perm, &prefix, &|| ctx.check())
+        .unwrap_or(u64::MAX)
 }
 
 /// The distinct values of `var` over the patterns `chosen`, read from the view with the

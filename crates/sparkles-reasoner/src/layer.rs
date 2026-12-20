@@ -157,6 +157,26 @@ pub(crate) fn stage(
     generalized: &mut FxHashSet<[u64; 3]>,
     generalized_held: &mut Held,
 ) -> anyhow::Result<Written> {
+    // The per-round ceiling only bounds this update's additions. Check
+    // surviving evaluator triples before projecting any equality products.
+    if g.live() > opts.max_inferred {
+        let mut retained = 0;
+        for row in g.offset()..g.len() {
+            if row % 256 == 0 {
+                check_run_controls(opts)?;
+            }
+            if g.alive(row) && !g.flagged(row) && !ir::lower::is_key(g.triple(row)[1]) {
+                retained += 1;
+                if retained > opts.max_inferred {
+                    return Err(InferredLimitExceeded {
+                        limit: opts.max_inferred,
+                        context: " (retained inferred triples)".into(),
+                    }
+                    .into());
+                }
+            }
+        }
+    }
     let (mut f, held) = collect(g, terms, independent, &|| check_run_controls(opts), |t| {
         maintain::insert_generalized(generalized, generalized_held, t)?;
         Ok(())

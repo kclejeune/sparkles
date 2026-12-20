@@ -450,6 +450,7 @@ pub fn class_sets(
         || ctx.graphs.is_some()
         || snap.mask.is_some()
         || snap.historical
+        || snap.derived_layer().is_some()
         || !snap.delta.is_empty()
     {
         return Ok(None);

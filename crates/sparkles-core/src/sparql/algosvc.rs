@@ -2922,16 +2922,19 @@ fn build_graph_in_graph(
         // graph once between them, instead of every graph's edges once per graph.
         let graph_first = match filter {
             GraphFilter::One(g) => {
-                let in_graph = ctx.snap.count(Perm::Gspo, &[*g])?;
+                let in_graph = ctx.snap.count_checked(Perm::Gspo, &[*g], &|| ctx.check())?;
                 let mut by_predicate = 0u64;
                 if proj.predicates.is_some() {
                     for d in dirs.iter() {
                         work.tick("projection-predicates")?;
-                        by_predicate =
-                            by_predicate.saturating_add(ctx.snap.count(Perm::Pso, &[d.0])?);
+                        by_predicate = by_predicate.saturating_add(ctx.snap.count_checked(
+                            Perm::Pso,
+                            &[d.0],
+                            &|| ctx.check(),
+                        )?);
                     }
                 } else {
-                    by_predicate = ctx.snap.count(Perm::Pso, &[])?;
+                    by_predicate = ctx.snap.count_checked(Perm::Pso, &[], &|| ctx.check())?;
                 }
                 (in_graph < by_predicate).then_some(*g)
             }

@@ -122,15 +122,14 @@ fn reopen_clear_clone_and_refuse_future_versions() {
     drop(store);
     let file = dir.path().join(format!("derived-{seq}.bin"));
     let mut data = std::fs::read(&file).unwrap();
-    data[6] = b'9';
-    std::fs::write(file, data).unwrap();
-    assert!(
-        open()
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("unknown derived layer version")
-    );
+    for index in [6, data.len() - 1] {
+        data[index] ^= 1;
+        std::fs::write(&file, &data).unwrap();
+        let reopened = open().unwrap();
+        assert_eq!(reopened.snapshot().len(), base);
+        assert!(reopened.snapshot().derived_layer().is_none());
+        data[index] ^= 1;
+    }
 }
 
 #[test]
@@ -584,4 +583,290 @@ fn diagnostics_see_all_three_equality_conflicts_through_the_layer() {
     for name in ["eq-diff1", "eq-diff2", "eq-diff3"] {
         assert!(found.contains(name), "{name}: {found:?}");
     }
+}
+
+fn copy_rule() -> Profile {
+    Profile::Rules("[copy: (?s <urn:ex:p> ?o) -> (?s <urn:ex:q> ?o)]".into())
+}
+
+#[test]
+fn compacted_scans_joins_filters_and_aggregates_match_graph_storage() {
+    use sparkles_core::sparql::{CursorOptions, Optimizations, select_cursor};
+    let stores = [Storage::Graph, Storage::Layer].map(|storage| {
+        let store = Store::in_memory(Default::default());
+        load(&store, ":a :p :b . :b :p :c . :c :p :a .");
+        store.compact().unwrap();
+        materialize(&store, &copy_rule(), &ReasonOptions { storage, ..opts() }).unwrap();
+        store
+    });
+    let view = stores[1].snapshot();
+    assert!(view.delta.is_empty());
+    let prep =
+        sparkles_core::access::Preparation::new(sparkles_core::task::Control::none(), 64 << 20)
+            .unwrap();
+    for perm in Perm::ALL {
+        let mut keys = Vec::new();
+        prep.scan(&view, perm, &[], |q| {
+            assert!(prep.contains(&view, &q)?);
+            keys.push(perm.to_key(&q));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(keys, view.scan_keys(perm, &[]).unwrap());
+    }
+    let mut graphs = Vec::new();
+    prep.scan_graph_ids(&view, |id| {
+        graphs.push(id);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(graphs.len(), 2);
+    let options = QueryOptions {
+        no_cache: true,
+        optimizations: Some(Optimizations {
+            multiway_join: true,
+            gallop_index_join: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for (select, pattern) in [
+        ("?s ?o", "?s :q ?o"),
+        ("?s ?o", "VALUES ?s { :a :c } ?s :q ?o"),
+        ("?s ?o", "?s :q ?m . ?m :q ?o . ?o :q ?s"),
+        ("?s", "?s :q ?o FILTER(?o != :b)"),
+        ("(COUNT(*) AS ?n)", "?s :q ?o"),
+    ] {
+        let text = format!(
+            "PREFIX : <urn:ex:> SELECT {select} WHERE {{ GRAPH <{INFERRED_GRAPH}> {{ {pattern} }} }}"
+        );
+        let rows = |store: &Store| {
+            let r = query(store.snapshot(), &text, &options).unwrap();
+            let mut out: Vec<_> = r
+                .rows()
+                .unwrap()
+                .iter()
+                .map(|r| format!("{:?}", r.values()))
+                .collect();
+            out.sort();
+            out
+        };
+        let expected = rows(&stores[0]);
+        assert!(!expected.is_empty(), "{text}");
+        assert_eq!(rows(&stores[1]), expected, "{text}");
+        let mut cursor = select_cursor(
+            stores[1].snapshot(),
+            &text,
+            &options,
+            &CursorOptions::default(),
+        )
+        .unwrap();
+        let mut streamed = Vec::new();
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            for i in 0..batch.len() {
+                streamed.push(format!("{:?}", batch.row(i).unwrap().values()));
+            }
+        }
+        streamed.sort();
+        assert_eq!(streamed, expected, "{text}");
+    }
+}
+
+#[test]
+fn cached_joins_and_counts_follow_publication_clear_and_invalidation() {
+    let store = Store::in_memory(StoreOptions {
+        result_cache_bytes: 16 << 20,
+        result_cache_min_ms: 0.,
+        ..Default::default()
+    });
+    load(&store, ":a :p :b . :b :p :c . :c :p :a . :d :q :d .");
+    let check = |expected| {
+        for select in ["?s ?o", "(COUNT(*) AS ?n)"] {
+            let text = format!(
+                "PREFIX : <urn:ex:> SELECT {select} {{ ?s :p ?o . GRAPH <{INFERRED_GRAPH}> {{ ?s :q ?o }} }}"
+            );
+            for _ in 0..2 {
+                let r = query(store.snapshot(), &text, &QueryOptions::default()).unwrap();
+                let rows = r.rows().unwrap();
+                if select.starts_with('(') {
+                    assert_eq!(
+                        rows.iter().next().unwrap().values()[0]
+                            .as_ref()
+                            .unwrap()
+                            .to_string()
+                            .split('"')
+                            .nth(1)
+                            .unwrap(),
+                        format!("{expected}")
+                    );
+                } else {
+                    assert_eq!(rows.len(), expected);
+                }
+            }
+        }
+    };
+    check(0);
+    materialize(&store, &copy_rule(), &opts()).unwrap();
+    let hits = store.snapshot().results.hits();
+    check(3);
+    assert!(store.snapshot().results.hits() > hits);
+    clear(&store).unwrap();
+    check(0);
+    materialize(&store, &copy_rule(), &opts()).unwrap();
+    check(3);
+    load(&store, ":other :unrelated :value .");
+    check(0);
+}
+
+#[test]
+fn incremental_layer_limits_retained_facts_across_small_updates() {
+    let store = Store::in_memory(Default::default());
+    let cache = Cache::default();
+    let run = |since| {
+        materialize_incremental(
+            &store,
+            &copy_rule(),
+            &Extras::default(),
+            Incremental {
+                since,
+                cache: Some(&cache),
+            },
+            &ReasonOptions {
+                max_inferred: 2,
+                ..opts()
+            },
+        )
+    };
+    load(&store, ":a :p :o .");
+    let first = run(None).unwrap().receipt.unwrap().commit.seq;
+    load(&store, ":b :p :o .");
+    let second = run(Some(first)).unwrap();
+    assert_eq!(second.method, Method::Incremental);
+    load(&store, ":c :p :o .");
+    let before = store.snapshot().commit;
+    let err = run(Some(second.receipt.unwrap().commit.seq)).err().unwrap();
+    assert!(
+        err.downcast_ref::<sparkles_reasoner::InferredLimitExceeded>()
+            .is_some(),
+        "{err:#}"
+    );
+    assert_eq!(store.snapshot().commit, before);
+    assert!(store.snapshot().derived_layer().is_none());
+}
+
+#[test]
+fn failed_incremental_preparation_restores_vocabulary_and_blank_node_mark() {
+    use sparkles_reasoner::materialize_incremental_prepared;
+    let store = Store::in_memory(Default::default());
+    let cache = Cache::default();
+    let profile = Profile::Rules("[new: (?s <urn:ex:new> ?o) -> (?s <urn:ex:fresh> ?o)]".into());
+    load(&store, ":a :p :o .");
+    let first = materialize_incremental(
+        &store,
+        &profile,
+        &Extras::default(),
+        Incremental {
+            since: None,
+            cache: Some(&cache),
+        },
+        &opts(),
+    )
+    .unwrap();
+    load(&store, ":a :new :o .");
+    let mark = || {
+        let mut tx = store.write();
+        let id = tx
+            .intern(&oxrdf::NamedNode::new("urn:marker").unwrap().into())
+            .unwrap();
+        let blank = tx.new_bnode();
+        tx.discard_terms().unwrap();
+        (id, blank)
+    };
+    let before = mark();
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let staged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let progress = staged.clone();
+    let result = materialize_incremental_prepared(
+        &store,
+        &profile,
+        &Extras::default(),
+        Incremental {
+            since: Some(first.receipt.unwrap().commit.seq),
+            cache: Some(&cache),
+        },
+        &ReasonOptions {
+            cancel: Some(cancelled.clone()),
+            progress: Some(std::sync::Arc::new(move |_, message| {
+                if message == "writing inferred graph (incremental)" {
+                    progress.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })),
+            ..opts()
+        },
+        |_, _| {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        },
+    );
+    assert!(result.err().unwrap().to_string().contains("cancel"));
+    assert!(staged.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(store.snapshot().lookup_iri("urn:ex:fresh").is_none());
+    assert_eq!(before, mark());
+    assert!(store.snapshot().derived_layer().is_none());
+}
+
+#[test]
+fn range_rank_polls_cancellation_while_counting_canonical_rows() {
+    use std::cell::Cell;
+    let store = Store::in_memory(Default::default());
+    let data: String = (0..700).map(|n| format!(":s{n} :p :o . ")).collect();
+    load(&store, &data);
+    materialize(&store, &copy_rule(), &opts()).unwrap();
+    let snap = store.snapshot();
+    let p = snap.lookup_iri("urn:ex:q").unwrap();
+    let polls = Cell::new(0);
+    let result = snap.count_checked(Perm::Pso, &[p.0], &|| {
+        polls.set(polls.get() + 1);
+        if polls.get() == 3 {
+            return Err(sparkles_core::Error::Cancelled);
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(sparkles_core::Error::Cancelled)));
+}
+
+#[test]
+fn commit_refusal_after_staging_rolls_back_fresh_terms_and_blank_nodes() {
+    use sparkles_core::{commit::CommitKind, guard::WriteOptions, store::DerivedFacts};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let store = Store::in_memory(Default::default());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut txn = store.write_with(
+        CommitKind::Reason,
+        WriteOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        },
+    );
+    let term = oxrdf::NamedNode::new("urn:fresh").unwrap().into();
+    let id = txn.intern(&term).unwrap();
+    let blank = txn.new_bnode();
+    txn.stage_derived(DerivedFacts {
+        rows: vec![[blank.0, id.0, id.0]],
+        ..Default::default()
+    })
+    .unwrap();
+    cancel.store(true, Ordering::SeqCst);
+    assert!(matches!(txn.commit(), Err(sparkles_core::Error::Cancelled)));
+    let mut next = store.write();
+    assert_eq!(next.new_bnode(), blank);
+    assert_eq!(
+        next.intern(&oxrdf::NamedNode::new("urn:other").unwrap().into())
+            .unwrap(),
+        id
+    );
+    next.discard_terms().unwrap();
 }

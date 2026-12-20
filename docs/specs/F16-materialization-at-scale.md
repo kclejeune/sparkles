@@ -725,8 +725,10 @@ arrays in memory. A disposable `derived-<commit>.bin` file starts with
 `SPKDRV1` and a newline. Version 1 stores a JSON image of canonical IDs,
 classes, equality diagonals and exact asserted exclusions with a SHA-256
 trailer. Reopening checks the dataset, branch, generation, graph and head
-commit before installing it. An unknown version or invalid checksum fails
-the open. A missing file leaves the layer unavailable. Graph records keep
+commit before installing it. A missing file, unknown version or invalid
+checksum leaves the layer unavailable. The asserted store still opens.
+Automatic reasoning derives on demand whenever the selected snapshot
+lacks its layer, even when stale reads are allowed. Graph records keep
 reasoning format 3 unless the caller selects an equality mode. Layer records
 and records with an explicit equality choice use format 4.
 

@@ -2335,8 +2335,17 @@ impl Snapshot {
 
     /// Exact number of quads with a key prefix.
     pub fn count(&self, perm: Perm, prefix: &[u64]) -> Result<u64> {
+        self.count_checked(perm, prefix, &|| Ok(()))
+    }
+
+    pub fn count_checked(
+        &self,
+        perm: Perm,
+        prefix: &[u64],
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<u64> {
         if self.derived_layer().is_some() {
-            return self.count_between(perm, pad(prefix, 0), pad(prefix, u64::MAX));
+            return self.count_between_checked(perm, pad(prefix, 0), pad(prefix, u64::MAX), check);
         }
         let base = self.perm(perm).count(&self.cache, prefix)?;
         let pi = perm.index();
@@ -2394,24 +2403,40 @@ impl Snapshot {
 
     /// Never subtract deletes from a midpoint estimate. An underestimated
     /// boundary block must not make the planner discard a nonempty interval.
-    pub(crate) fn planning_count_between(&self, perm: Perm, lo: Key, hi: Key) -> Result<u64> {
+    pub(crate) fn planning_count_between(
+        &self,
+        perm: Perm,
+        lo: Key,
+        hi: Key,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<u64> {
         if self.derived_layer().is_none() && self.perm(perm).has_cold_ranges() {
             return Ok(self
                 .perm(perm)
                 .estimate_between(&lo, &hi)
                 .saturating_add(self.delta.ins[perm.index()].count_between(&lo, &hi) as u64));
         }
-        self.count_between(perm, lo, hi)
+        self.count_between_checked(perm, lo, hi, check)
     }
 
     /// Exact number of quads with keys in `[lo, hi]` (at most two block decodes).
     pub fn count_between(&self, perm: Perm, lo: Key, hi: Key) -> Result<u64> {
+        self.count_between_checked(perm, lo, hi, &|| Ok(()))
+    }
+
+    pub fn count_between_checked(
+        &self,
+        perm: Perm,
+        lo: Key,
+        hi: Key,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<u64> {
         let base = self
             .perm(perm)
             .count_between(&self.cache, &lo, &hi)?
             .saturating_add(
                 self.derived_layer()
-                    .map_or(0, |l| l.range_count(perm, lo, hi)),
+                    .map_or(Ok(0), |l| l.range_count(perm, lo, hi, check))?,
             );
         let pi = perm.index();
         let ins = self.delta.ins[pi].count_between(&lo, &hi) as u64;
@@ -2424,7 +2449,7 @@ impl Snapshot {
         if let Some(layer) = self.derived_layer()
             && layer.graph() == quad[3]
         {
-            return Ok(layer.range_count(Perm::Spo, k, k) != 0);
+            return Ok(layer.range_count(Perm::Spo, k, k, &|| Ok(()))? != 0);
         }
         let pi = Perm::Spo.index();
         if self.delta.ins[pi].contains(&k) {
@@ -5474,7 +5499,10 @@ impl Store {
         ));
         {
             let mut init = (*current.load_full()).clone();
-            init.derived = DerivedLayer::recover(root, &init, &head)?;
+            init.derived = DerivedLayer::recover(root, &init, &head).unwrap_or_else(|error| {
+                tracing::warn!(%error, "ignoring unreadable derived layer");
+                None
+            });
             init.history_origin = Some(evidence_view::HistoryOriginHandle::Resident(
                 Arc::downgrade(&history_origin),
             ));
@@ -11765,7 +11793,7 @@ impl Store {
         builder = builder.with_interrupt(Arc::new(move || {
             crate::disk::Reservation::new(&dir, floor, 0).map(drop)
         }));
-        write_snapshot(&builder, snap, graphs, keep, &[])?;
+        write_snapshot(&builder, &snap.asserted_view(), graphs, keep, &[])?;
         indexing();
         builder.add_prefixes(prefixes);
         builder.finish()
@@ -12594,6 +12622,13 @@ pub struct WriteTxn<'s> {
 
 impl Drop for WriteTxn<'_> {
     fn drop(&mut self) {
+        // A staged layer owns its fresh terms until the commit takes it.
+        if self.layer.is_some() {
+            if let Err(error) = self.discard_terms() {
+                tracing::error!(%error, "failed to roll back derived terms");
+            }
+            return;
+        }
         // a dry run leaves no terms and no blank-node ids behind, however it ended; the
         // writer lock is still held here, and only this transaction's views reached them
         if self.opts.dry_run.is_some() {
@@ -12944,6 +12979,21 @@ impl WriteTxn<'_> {
         &self.base
     }
 
+    /// Carry the writer's cold-tier restriction into worker reads, including
+    /// nested Rayon jobs. The shared cache and other requests keep their policy.
+    #[doc(hidden)]
+    pub fn worker_snapshot(&self) -> Arc<Snapshot> {
+        if !tier::LocalOnly::active() {
+            return self.base.clone();
+        }
+        let mut cache = self.base.cache.read_through();
+        cache.local_only = true;
+        Arc::new(Snapshot {
+            cache: Arc::new(cache),
+            ..(*self.base).clone()
+        })
+    }
+
     /// Snapshot of this transaction's observable mutation counters so callers
     /// can tell whether an operation actually changed any quads, vocabulary
     /// entries, blank-node allocations, deferred write checks, or staged
@@ -12978,6 +13028,9 @@ impl WriteTxn<'_> {
     /// rollback that fails part way poisons the store's writer until it is reopened, as a
     /// failed load does.
     pub fn discard_terms(&mut self) -> Result<()> {
+        if self.layer.take().is_some() {
+            self.force = false;
+        }
         if let Err(e) = self.base.generation.rollback_dvocab(&self.mark) {
             self.guard.poisoned = true;
             return Err(e);

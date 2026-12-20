@@ -6846,7 +6846,7 @@ impl Scan {
     fn reads_base(&mut self, ctx: &Ctx) -> bool {
         if !self.base_checked {
             self.base_checked = true;
-            if ctx.snap.delta.is_empty() {
+            if ctx.snap.delta.is_empty() && ctx.snap.derived_layer().is_none() {
                 self.base = Some(BaseScan::new());
             }
         }

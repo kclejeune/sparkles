@@ -4501,6 +4501,7 @@ impl<'a> Planner<'a> {
         filters: &[Expr],
     ) -> Result<()> {
         if unpacks.is_empty()
+            || self.ctx.snap.derived_layer().is_some()
             || self.ctx.local_facts
             || !self.ctx.snap.generation.reifiers.is_indexed()
         {
@@ -4626,7 +4627,7 @@ impl<'a> Planner<'a> {
                     let (n, _) = snap.count_prepared_with_work(perm, prefix, held.preparation())?;
                     Ok(n)
                 } else {
-                    snap.count(perm, prefix)
+                    snap.count_checked(perm, prefix, &|| self.ctx.check())
                 }
             };
             let selective = match t.t[0] {
@@ -5108,7 +5109,11 @@ impl<'a> Planner<'a> {
             if let Some(preparation) = &self.ctx.source_preparation {
                 return self.ctx.snap.graph_exists_prepared(id, preparation);
             }
-            Ok(self.ctx.snap.count(Perm::Gspo, &[id.0])? > 0)
+            Ok(self
+                .ctx
+                .snap
+                .count_checked(Perm::Gspo, &[id.0], &|| self.ctx.check())?
+                > 0)
         };
         Ok(match g {
             ActiveGraph::Var(v) => match self.subst.get(v) {
@@ -5399,7 +5404,7 @@ impl<'a> Planner<'a> {
             } else if snap.perm(perm).has_cold_ranges() {
                 snap.estimate(perm, prefix) as f64
             } else {
-                snap.count(perm, prefix)? as f64
+                snap.count_checked(perm, prefix, &|| self.ctx.check())? as f64
             };
             if matches!(gf, GraphFilter::Default) && !stats.graphs.is_empty() && perm != Perm::Gspo
             {
@@ -8547,7 +8552,9 @@ fn prefix_rows(n: &Node, exprs: &[Expr], ctx: &Ctx) -> Option<(f64, usize)> {
         let _stage = crate::test_alloc::Stage::enter(8);
         rows += ctx
             .snap
-            .planning_count_between(spec.perm, bound(lo, 0), bound(hi, u64::MAX))
+            .planning_count_between(spec.perm, bound(lo, 0), bound(hi, u64::MAX), &|| {
+                ctx.check()
+            })
             .ok()? as f64;
     }
     Some((rows.min(n.est), ids.len()))
@@ -8949,8 +8956,12 @@ fn push_range(n: Node, exprs: Vec<Expr>, ctx: &Ctx) -> Result<(Node, Vec<Expr>)>
             // the store's reads, which the planner's credit does not cover
             #[cfg(test)]
             let _stage = crate::test_alloc::Stage::enter(8);
-            ctx.snap
-                .planning_count_between(spec.perm, bound(r.lo, 0), bound(r.hi, u64::MAX))
+            ctx.snap.planning_count_between(
+                spec.perm,
+                bound(r.lo, 0),
+                bound(r.hi, u64::MAX),
+                &|| ctx.check(),
+            )
         };
         let Ok(rows) = counted else {
             return Ok((n, rest.into_iter().chain(pushed).collect()));
@@ -9221,10 +9232,12 @@ fn ordered_topk(n: Node, ctx: &Ctx) -> Result<Node> {
             if lo > hi {
                 continue;
             }
-            let Ok(rows) =
-                ctx.snap
-                    .planning_count_between(scan.perm, bound(lo, 0), bound(hi, u64::MAX))
-            else {
+            let Ok(rows) = ctx.snap.planning_count_between(
+                scan.perm,
+                bound(lo, 0),
+                bound(hi, u64::MAX),
+                &|| ctx.check(),
+            ) else {
                 return Ok(n);
             };
             if rows == 0 {

@@ -1877,6 +1877,7 @@ fn should_use_streaming_diff(
 /// Add the difference between states `a` and `b` (as changes from `a` to `b`) to `net`.
 /// Returns the quads read.
 fn compare_states(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> {
+    let (a, b) = (&*a.asserted_view(), &*b.asserted_view());
     let opts = net.opts;
     if Arc::ptr_eq(&a.generation, &b.generation) {
         return compare_deltas(a, b, net);
@@ -3610,6 +3611,7 @@ impl Store {
         };
         let (snap, resolved, _) =
             self.snapshot_at_inner_mode(&At::Commit(seq), control, None, true)?;
+        let snap = snap.asserted();
         let needs_pin =
             (!matches!(orig_at, At::Head) || snap.historical) && self.configuration_activated();
         let snap = if needs_pin {

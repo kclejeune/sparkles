@@ -144,7 +144,7 @@ impl DerivedLayer {
     pub fn class_sizes(&self) -> impl Iterator<Item = usize> + '_ {
         self.image.facts.classes.iter().map(Vec::len)
     }
-    pub(super) fn graph(&self) -> Id {
+    pub(crate) fn graph(&self) -> Id {
         Id(self.image.graph)
     }
 
@@ -241,32 +241,42 @@ impl DerivedLayer {
         Ok(None)
     }
 
-    pub(super) fn range_count(&self, perm: Perm, lo: Key, hi: Key) -> u64 {
+    pub(super) fn range_count(
+        &self,
+        perm: Perm,
+        lo: Key,
+        hi: Key,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<u64> {
+        check()?;
         // Count products over fixed prefixes without enumerating their rows.
         if lo == [0; 4] && hi == [u64::MAX; 4]
             || perm == Perm::Gspo
                 && lo == [self.image.graph, 0, 0, 0]
                 && hi == [self.image.graph, u64::MAX, u64::MAX, u64::MAX]
         {
-            return self.count;
+            return Ok(self.count);
         }
         if perm == Perm::Gspo && !(lo[0]..=hi[0]).contains(&self.image.graph) {
-            return 0;
+            return Ok(0);
         }
         if lo > hi {
-            return 0;
+            return Ok(0);
         }
         if lo == hi {
-            return u64::from(matches!(
-                self.seek(perm, lo, hi, &crate::budgeted::Unlimited),
-                Ok(Some(_))
+            return Ok(u64::from(
+                self.seek(perm, lo, hi, &crate::budgeted::FnControl(check))?
+                    .is_some(),
             ));
         }
         // Lexicographic rank in each Cartesian product. For a fixed prefix
         // every smaller next value contributes the entire suffix product.
         let f = &self.image.facts;
         let mut n = 0u64;
-        for row in &self.keys[perm.index()] {
+        for (i, row) in self.keys[perm.index()].iter().enumerate() {
+            if i % 256 == 0 {
+                check()?;
+            }
             let domains: [&[u64]; 4] = std::array::from_fn(|i| {
                 let one = std::slice::from_ref(&row[i]);
                 if perm.order()[i] == 3 {
@@ -305,13 +315,20 @@ impl DerivedLayer {
             (lo..=hi).contains(&perm.to_key(&[Id(s), Id(p), Id(o), self.graph()]))
         };
         if let Some(same) = f.same_as {
-            n += f
-                .diagonal
-                .iter()
-                .filter(|&&x| in_range([x, same, x]))
-                .count() as u64;
+            for (i, &x) in f.diagonal.iter().enumerate() {
+                if i % 256 == 0 {
+                    check()?;
+                }
+                n += u64::from(in_range([x, same, x]));
+            }
         }
-        n.saturating_sub(f.asserted.iter().filter(|&&t| in_range(t)).count() as u64)
+        for (i, &t) in f.asserted.iter().enumerate() {
+            if i % 256 == 0 {
+                check()?;
+            }
+            n = n.saturating_sub(u64::from(in_range(t)));
+        }
+        Ok(n)
     }
 
     pub(super) fn persist(&self, root: &Path) -> Result<()> {
@@ -403,7 +420,7 @@ impl<R: Read> Read for HashReader<'_, R> {
     }
 }
 
-fn successor(mut k: Key) -> Option<Key> {
+pub(super) fn successor(mut k: Key) -> Option<Key> {
     for x in k.iter_mut().rev() {
         if *x != u64::MAX {
             *x += 1;
@@ -426,12 +443,24 @@ impl Snapshot {
         if self.derived.is_none() {
             return self.clone();
         }
-        Arc::new(Self {
+        Arc::new(self.without_derived())
+    }
+
+    fn without_derived(&self) -> Self {
+        Self {
             derived: None,
             counts: Default::default(),
             cacheable: false,
-            ..(**self).clone()
-        })
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn asserted_view(&self) -> std::borrow::Cow<'_, Self> {
+        if self.derived.is_some() {
+            std::borrow::Cow::Owned(self.without_derived())
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
     }
 
     pub(super) fn scan_layer<C: crate::budgeted::Control>(

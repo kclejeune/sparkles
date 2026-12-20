@@ -662,8 +662,8 @@ impl Lane {
 /// store passes the graph filter, which is one count of the store's graphs per call.
 pub(super) fn degree_count(ctx: &Ctx, graph: &GraphFilter) -> Result<DegreeCount> {
     let snap = &ctx.snap;
-    let total = snap.count(Perm::Gspo, &[])?;
-    if snap.count(Perm::Gspo, &[Id::DEFAULT_GRAPH.0])? == total {
+    let total = snap.count_checked(Perm::Gspo, &[], &|| ctx.check())?;
+    if snap.count_checked(Perm::Gspo, &[Id::DEFAULT_GRAPH.0], &|| ctx.check())? == total {
         return Ok(if graph.accepts(Id::DEFAULT_GRAPH.0) {
             DegreeCount::Index
         } else {
@@ -671,7 +671,7 @@ pub(super) fn degree_count(ctx: &Ctx, graph: &GraphFilter) -> Result<DegreeCount
         });
     }
     if let GraphFilter::One(g) = graph
-        && snap.count(Perm::Gspo, &[*g])? == total
+        && snap.count_checked(Perm::Gspo, &[*g], &|| ctx.check())? == total
     {
         return Ok(DegreeCount::Index);
     }

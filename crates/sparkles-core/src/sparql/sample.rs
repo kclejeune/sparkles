@@ -73,7 +73,8 @@ pub(super) fn prepare(
     budget: Option<&Charge<'_>>,
 ) -> Result<()> {
     ctx.check()?;
-    if leaves.iter().any(|l| matches!(l[0].kind, Kind::Empty)) {
+    if ctx.snap.derived_layer().is_some() || leaves.iter().any(|l| matches!(l[0].kind, Kind::Empty))
+    {
         return Ok(());
     }
     for f in filters {

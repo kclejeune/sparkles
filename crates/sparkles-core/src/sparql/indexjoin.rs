@@ -401,6 +401,7 @@ fn first_rows_fit(
                 }
                 let stats = &ctx.snap.generation.stats;
                 ctx.snap.delta.is_empty()
+                    && ctx.snap.derived_layer().is_none()
                     && stats.quads == ctx.snap.perm(Perm::Pso).rows
                     && matches!(stats.graphs.as_slice(), [(g, n)] if *n == stats.quads && scan.graph.accepts(*g))
             }
@@ -474,7 +475,8 @@ pub(super) fn key_fanout(ctx: &Ctx, scan: &ScanSpec, key: VarId) -> Option<u64> 
         .iter()
         .position(|c| *c == P)
         .filter(|c| *c < scan.prefix.len())?;
-    if !ctx.snap.delta.is_empty()
+    if ctx.snap.derived_layer().is_some()
+        || !ctx.snap.delta.is_empty()
         || ctx
             .snap
             .predicate_count(Perm::Pso, &[scan.prefix[pcol]])
@@ -2017,7 +2019,7 @@ fn read_probes(
         .map(|p| Table::new(p.scan.cols.iter().map(|c| c.1).collect()))
         .collect();
     let mut budget = ProbeBudget::new(&out, admit)?;
-    let gallop = ctx.opt.gallop_index_join;
+    let gallop = ctx.opt.gallop_index_join && ctx.snap.derived_layer().is_none();
     let star = spec.probes.len() > 1 && !all;
     let per_pattern: Vec<Plan> = spec
         .probes

@@ -1122,7 +1122,7 @@ fn order_inner(
     filters: &mut Vec<Expr>,
     multiway: bool,
 ) -> Result<Node> {
-    if multiway && items.len() >= 3 {
+    if multiway && items.len() >= 3 && pl.ctx.snap.derived_layer().is_none() {
         collapse_cyclic_multiway(pl, &mut items, filters)?;
         if items.len() == 1 {
             let only = items
