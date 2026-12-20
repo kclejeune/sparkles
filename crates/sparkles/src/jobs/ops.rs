@@ -266,8 +266,6 @@ pub struct Publication {
     /// included. Only a built-in kind's worker sets it, and the definition's output
     /// bound counts the quads that change.
     pub(crate) replace: Vec<String>,
-    /// The worker's durable allowance and lease watcher. Neither is part of the digest.
-    pub(super) replacement_options: Option<Box<crate::sparql::QueryOptions>>,
     /// The worker's stop, set at a shutdown. The wait for the writer, the replacement's
     /// staging, the validation and the commit's last check before it publishes read it,
     /// so a publication that a stop interrupts writes nothing and a worker that is asked
@@ -286,7 +284,6 @@ impl Publication {
             message: None,
             deliveries: Vec::new(),
             replace: Vec::new(),
-            replacement_options: None,
             stop: None,
         }
     }
@@ -321,6 +318,71 @@ impl Publication {
             frame(&mut bytes, graphs.join("\n").as_bytes());
         }
         digest_hex(&bytes)
+    }
+
+    /// The same v1 framing for the built-in worker. Only the lines needed for
+    /// sorting are materialized. Stream the joined field and checkpoint directly
+    /// into the hash so neither needs a second copy.
+    fn classification_digest(&self, prep: &Preparation) -> Result<String> {
+        use sparkles_core::jobs::Sha256Stream;
+        use std::fmt::Write;
+
+        if !self.delete.is_empty() || !self.deliveries.is_empty() || self.replace.len() > 1 {
+            return Err(Error::invalid(
+                "unexpected classification publication fields",
+            ));
+        }
+        struct Length(usize);
+        impl Write for Length {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
+                Ok(())
+            }
+        }
+
+        let n = self.insert.len();
+        let mut scratch = prep.reserve(n.saturating_mul(size_of::<String>()) as u64)?;
+        let mut lines = Vec::with_capacity(n);
+        let mut joined = n.saturating_sub(1) as u64;
+        for q in &self.insert {
+            let mut len = Length(0);
+            write!(len, "+{q}").map_err(|_| prep.exhausted())?;
+            scratch.grow_by(len.0 as u64)?;
+            joined = joined
+                .checked_add(len.0 as u64)
+                .ok_or_else(|| prep.exhausted())?;
+            let mut line = String::with_capacity(len.0);
+            write!(line, "+{q}").expect("a String accepts formatted text");
+            lines.push(line);
+        }
+        lines.sort_unstable();
+        let mut hash = Sha256Stream::new();
+        hash.update(b"sparkles-jobs-publication-v1\0");
+        hash.update(&joined.to_be_bytes());
+        for (i, line) in lines.iter().enumerate() {
+            prep.check()?;
+            if i != 0 {
+                hash.update(b"\n");
+            }
+            hash.update(line.as_bytes());
+        }
+        fn field(hash: &mut Sha256Stream, bytes: &[u8]) {
+            hash.update(&(bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
+        // The optional field has its own presence byte before the frame.
+        if let Some(checkpoint) = &self.checkpoint {
+            hash.update(&[1]);
+            field(&mut hash, checkpoint.as_bytes());
+        } else {
+            hash.update(&[0]);
+        }
+        if let [graph] = self.replace.as_slice() {
+            field(&mut hash, b"replace");
+            field(&mut hash, graph.as_bytes());
+        }
+        prep.check()?;
+        Ok(format!("sha256:{}", hash.finalize_hex()))
     }
 }
 
@@ -519,7 +581,12 @@ struct Replacement {
 }
 
 impl Replacement {
-    fn prepare<'a>(snapshot: Arc<Snapshot>, p: &'a Publication, bound: u64) -> Result<Self> {
+    fn prepare<'a>(
+        snapshot: Arc<Snapshot>,
+        p: &'a Publication,
+        bound: u64,
+        prep: &Preparation,
+    ) -> Result<Self> {
         let [name] = p.replace.as_slice() else {
             return Err(Error::invalid("a classification replaces one graph"));
         };
@@ -529,11 +596,6 @@ impl Replacement {
             ));
         }
         use sparkles_budget::sizes::{table_bytes_for, table_capacity, table_grown};
-        let opts = p
-            .replacement_options
-            .as_deref()
-            .ok_or_else(|| Error::invalid("classification replacement needs worker controls"))?;
-        let prep = Preparation::for_request(opts)?;
         let stop = || {
             if p.stop
                 .as_ref()
@@ -589,7 +651,7 @@ impl Replacement {
                 Ok(id)
             };
             // Literal values occur only in the provenance header.
-            let mut literals = Buffer::new(&prep)?;
+            let mut literals = Buffer::new(prep)?;
             for (i, q) in p.insert.iter().enumerate() {
                 if i.is_multiple_of(4096) {
                     stop()?;
@@ -2182,10 +2244,29 @@ impl Jobs {
         read: &super::DeliveryReadAccess,
         authorize: impl Fn(Option<(&NamedNode, &[String])>) -> Result<G>,
     ) -> Result<Published> {
+        self.publish_inner(run_id, token, p, caller, read, authorize, None)
+    }
+
+    /// A classification keeps one preparation across its output, digest and
+    /// every attempt to apply the difference. Ordinary publications have none.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_inner<G>(
+        &self,
+        run_id: Uuid,
+        token: &str,
+        p: &Publication,
+        caller: &Caller,
+        read: &super::DeliveryReadAccess,
+        authorize: impl Fn(Option<(&NamedNode, &[String])>) -> Result<G>,
+        preparation: Option<&Preparation>,
+    ) -> Result<Published> {
         let ds = self.main()?;
         self.ensure_epoch()?;
         let _effects = self.runtime().effect_gate.read();
-        let digest = p.digest();
+        let digest = match preparation {
+            Some(prep) => p.classification_digest(prep)?,
+            None => p.digest(),
+        };
         {
             let state = self.published()?;
             let mut l = Ledger::new(&state);
@@ -2224,6 +2305,9 @@ impl Jobs {
                     ds.store().snapshot(),
                     p,
                     def.max_output_quads,
+                    preparation.ok_or_else(|| {
+                        Error::invalid("classification replacement needs worker controls")
+                    })?,
                 )?)
             };
             ds.store().failpoint("jobs-before-publish-writer");
@@ -2804,17 +2888,17 @@ fn classification_difference_is_invalidated_only_by_its_own_graph_or_generation(
     let ds = crate::Dataset::memory();
     let mut publication = Publication::new(Uuid::new_v4());
     publication.replace.push("urn:taxonomy".into());
-    publication.replacement_options = Some(Box::default());
-    let difference = Replacement::prepare(ds.store().snapshot(), &publication, 1).unwrap();
+    let prep = Preparation::for_request(&Default::default()).unwrap();
+    let difference = Replacement::prepare(ds.store().snapshot(), &publication, 1, &prep).unwrap();
     ds.update("INSERT DATA { GRAPH <urn:other> { <urn:a> <urn:p> <urn:b> } }")
         .unwrap();
     assert!(difference.current(&ds.store().snapshot()));
     ds.update("INSERT DATA { GRAPH <urn:taxonomy> { <urn:a> <urn:p> <urn:b> } }")
         .unwrap();
     assert!(!difference.current(&ds.store().snapshot()));
-    let refreshed = Replacement::prepare(ds.store().snapshot(), &publication, 1).unwrap();
+    let refreshed = Replacement::prepare(ds.store().snapshot(), &publication, 1, &prep).unwrap();
     assert_eq!(refreshed.delete.len(), 1);
-    assert!(Replacement::prepare(ds.store().snapshot(), &publication, 0).is_err());
+    assert!(Replacement::prepare(ds.store().snapshot(), &publication, 0, &prep).is_err());
     ds.store().compact().unwrap();
     assert!(!refreshed.current(&ds.store().snapshot()));
 }
@@ -2838,15 +2922,17 @@ fn classification_difference_admits_large_unchanged_graph_and_releases_credit() 
     body.push_str("} }");
     ds.update(&body).unwrap();
     let snap = ds.store().snapshot();
-    let prepare = |p: &Publication| Replacement::prepare(snap.clone(), p, 0);
+    let prepare = |opts: &crate::sparql::QueryOptions| {
+        Replacement::prepare(snap.clone(), &p, 0, &Preparation::for_request(opts)?)
+    };
     for shared in [false, true] {
         let pool = crate::sparql::pool::QueryPool::new(if shared { 16 << 10 } else { 64 << 20 });
-        p.replacement_options = Some(Box::new(crate::sparql::QueryOptions {
+        let opts = crate::sparql::QueryOptions {
             max_memory_bytes: Some(if shared { 64 << 20 } else { 16 << 10 }),
             pool: Some(pool.clone()),
             ..Default::default()
-        }));
-        assert!(matches!(prepare(&p), Err(Error::BudgetExceeded(_))));
+        };
+        assert!(matches!(prepare(&opts), Err(Error::BudgetExceeded(_))));
         assert_eq!(pool.granted(), 0);
     }
     let pool = crate::sparql::pool::QueryPool::new(64 << 20);
@@ -2855,8 +2941,7 @@ fn classification_difference_admits_large_unchanged_graph_and_releases_credit() 
         pool: Some(pool.clone()),
         ..Default::default()
     };
-    p.replacement_options = Some(Box::new(opts.clone()));
-    let change = prepare(&p).unwrap();
+    let change = prepare(&opts).unwrap();
     assert!(change.insert.is_empty() && change.delete.is_empty());
     assert!(pool.granted() > 0);
     drop(change);
@@ -2864,12 +2949,34 @@ fn classification_difference_admits_large_unchanged_graph_and_releases_credit() 
 
     // A lease watcher's cancellation is independent of the server stop flag.
     let calls = std::sync::atomic::AtomicUsize::new(0);
-    p.replacement_options = Some(Box::new(crate::sparql::QueryOptions {
+    let opts = crate::sparql::QueryOptions {
         cancellation: Some(crate::task::Cancellation::from_check(move || {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 64
         })),
         ..opts
-    }));
-    assert!(matches!(prepare(&p), Err(Error::Cancelled)));
+    };
+    assert!(matches!(prepare(&opts), Err(Error::Cancelled)));
     assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn admitted_classification_digest_preserves_publication_replay() {
+    let prep = Preparation::for_request(&Default::default()).unwrap();
+    let mut p = Publication::new(Uuid::new_v4());
+    assert_eq!(p.classification_digest(&prep).unwrap(), p.digest());
+    p.checkpoint = Some(String::new());
+    assert_eq!(p.classification_digest(&prep).unwrap(), p.digest());
+    p.replace.push("urn:taxonomy".into());
+    p.checkpoint = Some(r#"{"commit":17}"#.into());
+    for text in ["z", "a", "é\n\""] {
+        p.insert.push(Quad::new(
+            NamedNode::new_unchecked("urn:c"),
+            NamedNode::new_unchecked("urn:p"),
+            oxrdf::Literal::new_simple_literal(text),
+            NamedNode::new_unchecked("urn:taxonomy"),
+        ));
+    }
+    let initial = prep.used();
+    assert_eq!(p.classification_digest(&prep).unwrap(), p.digest());
+    assert_eq!(prep.used(), initial);
 }

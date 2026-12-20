@@ -273,6 +273,18 @@ impl Classified {
     pub fn retained(&self) -> bool {
         self.retained
     }
+
+    /// Caller-owned input and output still live while a worker projects the
+    /// taxonomy. Cache-owned storage has its own admission.
+    pub(crate) fn request_bytes(&self) -> u64 {
+        let mut bytes = self.opened.request_bytes;
+        if !self.retained {
+            bytes = bytes
+                .saturating_add(self.publication.auxiliary_bytes as u64)
+                .saturating_add(self.classification.stats.taxonomy_memory as u64);
+        }
+        bytes
+    }
 }
 
 /// A completed run still obeys the caller's stop controls during projection.
