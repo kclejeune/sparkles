@@ -2128,3 +2128,13 @@ answer, and without spill the same query fails on memory instead of exceeding it
 A streamed DESCRIBE charges the traversal state it keeps for the rest of the query and
 releases the triples of each batch once the batch is handed on, so a description larger
 than the budget streams through it.
+
+### Cache weight alignment, RSS probes and bounded streaming (2026-12-20)
+
+Wave E1 Part 1 (`4f0f9fa3d`, commits `07a6c32a4`, `937060831` and `3acd1e347`) aligned
+result-cache weights, namespace usage, entry ceilings and retained leases, counted inline
+result-reuse metadata once and removed redundant shared column allocations (items 40 and
+88). RSS probes separate anonymous, file-backed and shared pages after the same idle
+interval, and pending wire decodes plus the HTTP streaming prefix reserve exact switch
+headroom for skewed SP²Bench `q4` streaming under independent query and result limits
+(item 91). Matched Intel RSS, allocator and full 10M `q4` measurements remain open.

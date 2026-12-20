@@ -135,7 +135,9 @@ unfiltered prefixes per group. They admit up to 512 block visits and 16,384
 inspected rows. Before reading a target, the planner checks all sampled keys
 against the remaining block budget using index metadata. A target that needs
 too many blocks leaves the budget intact. A group pins admitted columns for
-reuse. A single-graph base can use prefix counts with a pending delta, checking
+reuse, requiring up to roughly 2 MiB of temporary key-column pin memory across
+the eight single-column interior reads during probe preparation. A single-graph
+base can use prefix counts with a pending delta, checking
 the graph of each relevant insert. Snapshot cache entries store up to 32
 counts and the change in the group's budget, including the admitted columns.
 A hit consumes the same budget as a miss. Graph filters with more than 256

@@ -25,11 +25,11 @@ guarantee. Check the [compatibility boundaries](#compatibility-boundaries) and
 |---|---|---|
 | [SPARQL Query and Update](querying/README.md#standards-conformance) | Complete | The listed SPARQL suites pass. [Graph Store requests](API.md#per-dataset-sparql-protocol-fuseki-compatible) have a separate HTTP contract. |
 | [Formatting, linting and command-line tools](querying/formats-and-tooling.md#formatter-and-editor-support) | Complete | The CLI and language server check SPARQL. [Embedded queries](guides-limitations.md#querying) have narrower editor support. |
-| [Join estimation and algorithms](internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations) | Partial | The planner considers Leapfrog Triejoin for eligible cycles. It can factor some aggregates but cannot keep arbitrary join results in factorized form. |
+| [Join estimation and algorithms](internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations) | Core complete | The planner uses memory-mapped binary statistics, characteristic pairs, bounded key probes, degree caps, Leapfrog Triejoin and factorized join costing. Adaptive replanning and general factorized results remain open. |
 | [Streaming and disk spill](querying/README.md#planning-and-execution) | Partial | Automatic mode normally streams but runs eagerly with initial bindings. Only eligible operators can [spill](querying/README.md#disk-spill). |
-| [Incremental views and live queries](querying/incremental-views.md) | Partial | Clients can follow supported table queries on `main`. Public views do not support graph results, other branches or per-fact provenance. |
-| [Durable commits and dataset identity](storage/README.md#transactions-and-durability) | Complete | A persistent store synchronizes its write-ahead log before acknowledgement. A preview consumes no commit number. |
-| [Storage, loading and compaction](storage/README.md#storage-and-indexes) | Core complete | Loads build compressed indexes. Online compaction still needs a brief writer lock to publish the new generation. |
+| [Incremental views and live queries](querying/incremental-views.md) | Core complete | Asynchronous table and graph views run across branches and inferred data with WebSocket live queries, parallel passes and provenance. MCP, Node, JVM, UI and commit-time views remain open. |
+| [Durable commits and dataset identity](storage/README.md#transactions-and-durability) | Complete | Persistent stores synchronize the write-ahead log before acknowledgement and support ordered small-write feeds with explicit backpressure. Previews consume no commit number. |
+| [Storage, loading and compaction](storage/README.md#storage-and-indexes) | Core complete | Loads build compressed Format 5 indexes by default, with opt-in Format 6 partitioned vocabularies, tiered hot and cold segments, lazy opening and idle unloading. |
 | [Cold reads](internals/OPTIMIZATIONS.md#cold-reads) | Core complete | Vocabulary lookups use a sparse index when it fits in memory. Large [cold exports](specs/X07-cold-sparse-reads.md#dense-reads-at-101b) can still be costly. |
 | [History, snapshots and branches](storage/README.md#versioning-and-history) | Core complete | Read, compare and merge retained revisions. A commit can remain in the catalog after the data needed to read it expires. |
 | [Git export and import](storage/versioning.md#git-serialization-and-export) | Partial | Export a branch or import a Git ref into a separate branch. Sparkles cannot synchronize directly between servers. |
@@ -48,16 +48,16 @@ a write transaction, explicit automatic and streaming requests fail.
 
 | Capability | Scope | What to expect |
 |---|---|---|
-| [Full-text search](search/README.md#full-text-search) | Core complete | BM25 indexes each quad separately. The store cannot rank a subject’s title and description together as one multi-field BM25F document. |
+| [Full-text search](search/README.md#full-text-search) | Core complete | Full-text search indexes quads and multi-field BM25F entity documents with CJK, Thai and Fuseki analyzers under caller-visible scoring. Facets, synonyms and suggestions remain separate extensions. |
 | [Entity search](search/README.md#entity-search) | Core complete | Typeahead tolerates spelling errors and searches the current branch head. It cannot select a past commit or inferred terms. |
-| [Vector search](search/README.md#vector-search-and-embeddings) | Core complete | Choose exact search or approximate HNSW with exact rescoring. Rescoring cannot recover a candidate the graph search missed. |
-| [Hybrid ranking](API.md#hybrid-text-and-vector-search) | Core complete | Reciprocal rank fusion combines text and vector ranks. Typeahead, spatial matches and graph paths do not feed this ranking. |
+| [Vector search](search/README.md#vector-search-and-embeddings) | Core complete | Exact and approximate HNSW search support CLI `--quantization`, generation-scoped result caching, bounded catch-up and query deadlines. Rescoring cannot recover a candidate the graph search missed. |
+| [Hybrid ranking](API.md#hybrid-text-and-vector-search) | Core complete | Reciprocal rank fusion combines authorized text and vector ranks and excludes inferred hits before the limit. Typeahead, spatial matches and graph paths do not feed this ranking. |
 | [Paths and graph algorithms](search/README.md#path-search) | Core complete | Find [weighted or shortest paths](API.md#path-search) and run [graph algorithms](search/README.md#graph-algorithms). Background jobs report stage progress, and Graphalytics checks cover small BFS, WCC and PageRank examples. |
-| [GeoSPARQL](search/README.md#geosparql) | Core complete | Spatial indexes support joins and nearest neighbours. The server CLI lacks a flag to load operator-supplied datum grids. |
+| [GeoSPARQL](search/README.md#geosparql) | Complete | Spatial indexes support joins, nearest neighbours and operator-supplied datum shift grids via `--geo-grids`. Exact curve arithmetic, GML solids and 3D constructions are not adopted. |
 
-The [vector index API](API.md#vector-indexes) accepts a `quantization` field
-for HNSW traversal. Options include `sq8` (the default), `f32`, `f16`, binary
-`bq` and product `pq`. The CLI has no `--quantization` flag.
+The [vector index API](API.md#vector-indexes) and CLI (`--quantization`) accept
+a `quantization` setting for HNSW traversal. Options include `sq8` (the
+default), `f32`, `f16`, binary `bq` and product `pq`.
 
 If a quantization table cannot fit in memory or the data are unsuitable,
 traversal can use full precision and still be approximate. Sparkles caches
@@ -70,15 +70,15 @@ own vectors and distance metric before choosing a mode.
 
 | Capability | Scope | What to expect |
 |---|---|---|
-| [Reasoning](reasoning/README.md#reasoning) | Partial | Sparkles derives facts with RDFS, OWL 2 RL, Jena and Datalog rules and rewrites QL queries. Some edits require full recomputation. |
-| [SHACL rules](reasoning/validation.md#shacl-rules) | Core complete | SHACL-AF and SPIN rules derive triples. Updates revisit affected focus nodes or replay the affected rule orders. |
-| [Explanations](reasoning/README.md#explanations-entailment-diffs-and-justifications) | Partial | Inspect derivations, enforce supported-inference protections and Ask `reviewedOnly` visibility, or ask why a bound fact is missing. C25 evidence read-contract `reviewedOnly` filtering remains open, and hidden SWRL rules fail closed. |
-| [Validation and forms](reasoning/validation.md#write-time-validation) | Core complete | SHACL and ShEx guards can check the same proposed write. [Nested forms](visualization/ontology-workbench.md#nested-forms-lists-and-alternatives) cannot edit every nested path or alternative. |
+| [Reasoning](reasoning/README.md#reasoning) | Core complete | Sparkles derives facts with RDFS, OWL 2 RL, Jena and Datalog rules, opt-in derived-layer storage, canonical `owl:sameAs` representatives, F13-maintained demand tables and QL rewriting. |
+| [SHACL rules](reasoning/validation.md#shacl-rules) | Core complete | Maintained SHACL-AF and SPIN rules compile and update incrementally over F23, falling back to recomputation when rule bodies read outside maintained strata. |
+| [Explanations](reasoning/README.md#explanations-entailment-diffs-and-justifications) | Partial | Inspect derivations, demand-table `why` provenance, supported-inference protections and Ask `reviewedOnly` visibility, or ask why a bound fact is missing. C25 read-contract `reviewedOnly` filtering remains open. |
+| [Validation and forms](reasoning/validation.md#write-time-validation) | Core complete | SHACL and ShEx guards validate proposed writes, including incremental recursive SHACL and non-local SHACL-SPARQL constraints. [Nested forms](visualization/ontology-workbench.md#nested-forms-lists-and-alternatives) cannot edit every nested path or alternative. |
 | [Schema discovery](reasoning/validation.md#schema-discovery-and-drafted-shapes) | Complete | Compare profiles and draft SHACL or ShEx shapes from observed data. Review the [drafting limits](#compatibility-boundaries) before enforcing a shape. |
-| [OWL 2 ontology API](reasoning/owl-classification.md#owl-2-ontologies) | Core complete | Inspect, edit and compare axioms. Live ontology reads can fetch missing imports through the outbound policy. |
+| [OWL 2 ontology API](reasoning/owl-classification.md#owl-2-ontologies) | Core complete | Inspect, edit and compare axioms with narrower head fallbacks and `imports=fetch` across summary, check, entity, axiom, hierarchy and kept reads through the outbound policy. |
 | [OWL 2 classification](reasoning/owl-classification.md#owl-2-classification) | Partial | EL, Horn-SHIQ and bounded DL runs may omit axioms. Check whole-input completeness even when the result covers all accepted axioms. |
 | [Durable and automatic classification](API.md#automatic-classification) | Core complete | Run classification as a durable job with dedicated `--classify-memory-mb` budgets, off-writer snapshot preparation and submitter rechecks. Check the result’s commit before using it for a newer edit. |
-| [Kept classification reads](API.md#reading-a-kept-classification) | Partial | Reuse a result for a matching commit. Restart reload restores the class taxonomy alone, excluding property hierarchies and individual types. |
+| [Kept classification reads](API.md#reading-a-kept-classification) | Core complete | Reuse kept class hierarchies, property hierarchies and direct individual types across restarts with arbitrary-axiom frame justification links. Python and Node kept-classification selectors remain open. |
 | [Ontology browser](visualization/ontology-workbench.md#ontology-browser) | Core complete | Browse hierarchies and edit axioms with write permission. Some property and individual views still rely on materialized facts. |
 | [Ontology editor](visualization/ontology-workbench.md#ontology-editor) | Core complete | Edit Manchester syntax, review changes and collaborate on branches. Schema diagrams are read-only. |
 | [Thesaurus editor](visualization/ontology-workbench.md#thesaurus-editor) | Core complete | Preview changes to SKOS concepts, hierarchies and mappings in scoped graphs. Large concept trees and inverse cross-dataset mappings remain limited. |
@@ -96,10 +96,10 @@ Eligible edits can [reuse prior results](benchmarks/owl-dl.md#incremental-native
 |---|---|---|
 | [Server and Fuseki integration](server/README.md#server-and-protocols) | Core complete | Reuse standard SPARQL requests and translate supported configuration. GraphQL is read-only and the native server cannot load Java plugins. |
 | [Reviewed updates and uploads](API.md#reviewed-updates-and-uploads) | Core complete | Conditional Apply and tagged uploads check the serving branch and head. General conditional SPARQL Update requests remain planned in the [roadmap](ROADMAP.md). |
-| [Protected merges and gate checks](API.md#required-gate-suites) | Partial | Merges enforce gate suites including `chk:UnsatisfiableClassesCheck` over the fail-closed terminology reader and fail-closed damaged-ID checks. Merge requests, lint checks, UI controls and CLI, MCP or binding management remain open. |
-| [Access control and authentication](server/README.md#access-control-and-security) | Core complete | Restrict reads and writes by dataset, graph, branch, endpoint or triple. Change feeds refuse callers with data-dependent triple protections. |
+| [Protected merges and gate checks](API.md#required-gate-suites) | Core complete | Protected branches enforce gate suites, general merge requests, preview verdicts, SPARQL and SHACL lint checks, managed runs-graph registration and configurable bounds. CLI, MCP, binding and UI gate controls remain open. |
+| [Access control and authentication](server/README.md#access-control-and-security) | Core complete | Restrict reads and writes by dataset, graph, branch, endpoint or triple, with partial-grant text scoring and MCP `sparkles:admin` scope challenges. Change feeds refuse data-dependent triple protections. |
 | [Settings and declared prefixes](operations/README.md#settings-and-notifications) | Complete | Operators can lock settings. Declared prefixes supply completion in the CLI, language server and web UI. |
-| [Resource catalog](server/README.md#resource-catalog) | Partial | Register sources and reload their data. The catalog does not automatically mirror remote sources. |
+| [Resource catalog](server/README.md#resource-catalog) | Core complete | Register sources with resumable authenticated downloads, persistent manifests past commit pruning, search and OLS4 licence gates and vocabulary lock-bump proposals. Automatic remote mirroring remains deferred. |
 | [Linked-data publishing](server/README.md#linked-data-publishing) | Complete | Serve HTML and bounded RDF descriptions under the caller’s permissions. The [publishing contract](specs/C32-linked-data-publishing/SPEC.md#outcome) covers server-local resources. |
 | [Backups and operations](operations/README.md#operations) | Partial | Backup encryption is optional. An asynchronous replica follows one dataset’s `main` branch and requires manual promotion. |
 
@@ -107,8 +107,8 @@ Eligible edits can [reuse prior results](benchmarks/owl-dl.md#incremental-native
 
 | Capability | Scope | What to expect |
 |---|---|---|
-| [Ask, ingestion and agent memory](ai/README.md) | Partial | Recall cited facts without a model. Ask needs a provider, and a valid query can still misinterpret the question. |
-| [GraphRAG reports](ai/graphrag-and-ingestion.md#community-reports-graphrag) | Core complete | Generate and refresh community summaries. A dataset cannot keep separate report configurations for different audiences. |
+| [Ask, ingestion and agent memory](ai/README.md) | Core complete | Recall cited facts through C33 shape templates, composite tools and CLI/MCP/Python/TypeScript memory APIs. Ask grounds via redirects, aliases and `about` context with pinned disclosure footprints and prompt-cache billing. |
+| [GraphRAG reports](ai/graphrag-and-ingestion.md#community-reports-graphrag) | Core complete | Generate, route and refresh community summaries for whole-graph questions. A dataset cannot keep separate report configurations for different audiences. |
 | [Web graph, map and editing tools](visualization/explore-and-query.md) | Partial | Explore graphs, maps and query plans. The server does not stream live profiles or cache graph layouts. |
 | [App shell and design system](visualization/ui-tour.md#app-shell-and-command-palette) | Complete | Open the command palette with `Ctrl+K` or `Cmd+K`. The web UI provides light and dark themes. |
 | [Rust, Python, JVM and Node.js APIs](integrations/README.md#libraries-and-bindings) | Core complete | Build embedded libraries and typed HTTP clients from source. Transaction boundaries, administrative coverage and [Jena fallback](USAGE.md#jena-queries-and-updates) vary by binding. |

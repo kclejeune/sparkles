@@ -124,7 +124,8 @@ and merges. Programs that derive equality may require expanded proofs.
 SHACL-AF, generated default geometries, retained witnesses and signed
 inference deltas require graph storage.
 The indexes for explicit `spk:vectorSearch` and full-text search cover
-only asserted triples in the base and delta.
+only asserted triples in the base and delta. Spatial queries on a layered
+snapshot scan visible triples instead of using the spatial index.
 
 #### DL-safe SWRL rules
 
