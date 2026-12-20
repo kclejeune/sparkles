@@ -22,10 +22,12 @@ The recorded dates and measurements below describe their original delivery stage
 
 ## Outcome
 
-**Phase 1 partly built** on 2026-10-24 for roadmap item 22. Everything in Phase 1 is
-built except the PostgreSQL and DuckDB sources, the UI's Mappings page and runs that
-become tasks, which are roadmap items 230, 233 and 234. Phase 2, the virtual graphs, is
-roadmap item 43.
+Stored HTTP writes enter the task queue when the caller has whole-branch
+visibility. The request waits ten seconds before returning a task. Short runs
+also appear in the queue. Progress covers conversion, loading and recording
+the counts. Restricted writes and previews stay synchronous. PostgreSQL and
+DuckDB sources, the mappings page and restricted task access remain under
+items 230, 233 and 234. Virtual graphs are item 43.
 
 * **Engine.** `crates/sparkles-mapping/src/mapping/` holds the model of §3.1 (`model.rs`),
   the R2RML, rml.io and RML-Core reader (`rdf.rs`), the YARRRML translator
@@ -56,11 +58,11 @@ roadmap item 43.
   other join reads the parent into a hash table charged to the run's memory budget, and
   past the budget the run fails with the join's name and the parent's row count. The
   command line runs without a budget, and the server charges the query memory budget.
-* **Functions.** RML function maps and YARRRML `function` entries call 48 functions.
+* **Functions.** RML function maps and YARRRML `function` entries call 72 functions.
   28 are GREL and IDLab functions, with the IRIs and parameter predicates of their
-  published FnO descriptions. The other 20 are Sparkles' own
-  `urn:x-sparkles:fn:KEYWORD` functions, which apply SPARQL 1.1's string, hash and
-  rounding functions to `argN` parameters. §7.3 asked for every SPARQL function by its
+  published FnO descriptions. The other 44 are Sparkles' own
+  `urn:x-sparkles:fn:KEYWORD` functions, which apply string, hash, rounding, date,
+  time and RDF term functions to `argN` parameters. §7.3 asked for every SPARQL function by its
   keyword, and the rest of them are roadmap item 236. An unknown function fails when the
   mapping is read and suggests a CONSTRUCT template. `sparkles map check --functions`
   lists them.
@@ -158,15 +160,14 @@ Decisions this spec left open, made during implementation:
   to itself fails when the mapping is read.
 * A triples map whose graph maps generate no graph for a row generates no triple for
   that row. The default graph applies only when no graph map is declared.
-* A JSON number without a fraction or exponent is an `xsd:integer` with its exact
-  digits. Any other number is an `xsd:double`, and serde_json prints it in its own form,
-  so `1e0` becomes `"1.0"^^xsd:double`. §4.2 asked for the source's lexical form, which
-  roadmap item 239 adds.
+* JSON documents and JSON Lines keep borrowed numeric tokens for the lifetime
+  of a document or line. The token determines the integer, decimal or double
+  datatype. JSONPath numeric comparisons resolve the token before filtering.
 * In CSVW standard mode the tables of one load are written into one N-Triples file, so
   a table group without an `@id` is one blank node for all its tables.
-* A template lookup that binds a blank node of the dataset writes a new blank node,
-  because the loader scopes blank node labels per file. Roadmap item 238 keeps the
-  dataset's nodes.
+* Stored template runs preserve dataset blank nodes from CONSTRUCT lookups.
+  Only server-generated spools supply these labels. New template nodes still
+  receive file-local identities. Item 238 covers the remaining loaders.
 * A Graph Store request's body is the file its mapping reads, named by `source=NAME` or
   the mapping's only file source. A `DELETE` with a body removes the mapped triples and
   cannot remove triples with blank nodes. A request on the default graph refuses a

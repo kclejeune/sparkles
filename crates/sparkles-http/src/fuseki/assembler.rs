@@ -7,19 +7,16 @@
 //!
 //! Everything else is refused with a `400` that names it: other dataset types (text
 //! indexes, inference, GeoSPARQL), data to load (`ja:data`), access control in the
-//! description, contexts, RDF Patch, custom endpoint names, and services without a
+//! description, contexts, custom endpoint names, and services without a
 //! write endpoint. `tdb2:location` is ignored, as Sparkles keeps its databases under its
 //! data directory. `tdb2:unionDefaultGraph` must match `--union-default-graph`.
 
-use oxrdf::{NamedOrBlankNode, Term, Triple};
+use oxrdf::{NamedOrBlankNode, Term};
+use sparkles_runtime::fuseki_config::{
+    endpoints,
+    graph::{ConfigGraph, FUSEKI, JA, RDF_TYPE, RDFS, TDB1, TDB2, as_subject, boolean},
+};
 use sparkles_runtime::state::DbType;
-
-const FUSEKI: &str = "http://jena.apache.org/fuseki#";
-const JA: &str = "http://jena.hpl.hp.com/2005/11/Assembler#";
-const TDB2: &str = "http://jena.apache.org/2016/tdb#";
-const TDB1: &str = "http://jena.hpl.hp.com/2008/tdb#";
-const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
-const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
 
 /// What a description asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,21 +33,17 @@ pub struct Server<'a> {
 
 /// Read a description in `format`.
 pub fn parse(body: &[u8], format: oxrdfio::RdfFormat, server: &Server<'_>) -> Result<Spec, String> {
-    let mut triples = Vec::new();
-    for q in oxrdfio::RdfParser::from_format(format)
-        .with_base_iri("http://base/")
-        .expect("a valid base IRI")
-        .for_slice(body)
-    {
-        let q = q.map_err(|e| format!("Failed to read configuration: {e}"))?;
-        triples.push(Triple::from(q));
-    }
-    Description { triples }.spec(server)
+    let graph = ConfigGraph::parse(
+        body,
+        format,
+        "http://base/",
+        std::path::Path::new("assembler"),
+    )
+    .map_err(|e| format!("Failed to read configuration: {e:#}"))?;
+    Description(graph).spec(server)
 }
 
-struct Description {
-    triples: Vec<Triple>,
-}
+struct Description(ConfigGraph);
 
 fn short(iri: &str) -> String {
     for (p, ns) in [
@@ -74,14 +67,6 @@ fn term_str(t: &Term) -> String {
     match t {
         Term::NamedNode(n) => short(n.as_str()),
         t => t.to_string(),
-    }
-}
-
-fn as_subject(t: &Term) -> Option<NamedOrBlankNode> {
-    match t {
-        Term::NamedNode(n) => Some(n.clone().into()),
-        Term::BlankNode(b) => Some(b.clone().into()),
-        _ => None,
     }
 }
 
@@ -109,36 +94,13 @@ fn served(op: &str, name: &str, server: &Server<'_>) -> Result<&'static [&'stati
 }
 
 impl Description {
-    fn objects<'a>(&'a self, s: &NamedOrBlankNode, p: &str) -> Vec<&'a Term> {
-        self.triples
-            .iter()
-            .filter(|t| &t.subject == s && t.predicate.as_str() == p)
-            .map(|t| &t.object)
-            .collect()
-    }
-
-    fn one<'a>(&'a self, s: &NamedOrBlankNode, p: &str) -> Result<Option<&'a Term>, String> {
-        let mut it = self.objects(s, p).into_iter();
-        let first = it.next();
-        if it.next().is_some() {
-            return Err(format!("{s} has more than one {}", short(p)));
-        }
-        Ok(first)
-    }
-
-    fn types(&self, s: &NamedOrBlankNode) -> Vec<String> {
-        self.objects(s, RDF_TYPE)
-            .into_iter()
-            .filter_map(|t| match t {
-                Term::NamedNode(n) => Some(n.as_str().to_string()),
-                _ => None,
-            })
-            .collect()
+    fn one(&self, s: &NamedOrBlankNode, p: &str) -> Result<Option<&Term>, String> {
+        self.0.one(s, p).map_err(|e| e.to_string())
     }
 
     /// Refuse any property of `s` outside `allowed`.
     fn only(&self, s: &NamedOrBlankNode, what: &str, allowed: &[&str]) -> Result<(), String> {
-        for t in self.triples.iter().filter(|t| &t.subject == s) {
+        for t in self.0.about(s) {
             let p = t.predicate.as_str();
             if !allowed.contains(&p) && !p.starts_with(RDFS) {
                 return Err(format!(
@@ -151,52 +113,10 @@ impl Description {
         Ok(())
     }
 
-    /// The service: the one subject with `fuseki:name`, else the one `fuseki:Service`.
-    fn service(&self) -> Result<NamedOrBlankNode, String> {
-        let name = format!("{FUSEKI}name");
-        let named: Vec<&Triple> = self
-            .triples
-            .iter()
-            .filter(|t| t.predicate.as_str() == name && self.is_service(&t.subject))
-            .collect();
-        if let [t] = named.as_slice() {
-            return Ok(t.subject.clone());
-        }
-        let services: Vec<&NamedOrBlankNode> = self
-            .triples
-            .iter()
-            .filter(|t| {
-                t.predicate.as_str() == RDF_TYPE
-                    && matches!(&t.object, Term::NamedNode(n) if n.as_str() == format!("{FUSEKI}Service"))
-            })
-            .map(|t| &t.subject)
-            .collect();
-        match services.as_slice() {
-            [] if named.is_empty() => Err("No triple rdf:type fuseki:Service found".into()),
-            [s] => Ok((*s).clone()),
-            _ => Err("Multiple Fuseki service descriptions".into()),
-        }
-    }
-
-    /// A subject that is a service: typed `fuseki:Service`, or untyped (Fuseki finds a
-    /// service by its unique `fuseki:name` alone).
-    fn is_service(&self, s: &NamedOrBlankNode) -> bool {
-        let t = self.types(s);
-        t.is_empty() || t.iter().any(|t| *t == format!("{FUSEKI}Service"))
-    }
-
     fn spec(&self, server: &Server<'_>) -> Result<Spec, String> {
-        let svc = self.service()?;
+        let svc = self.0.single_service()?;
         let f = |l: &str| format!("{FUSEKI}{l}");
-        let legacy = [
-            ("serviceQuery", "query"),
-            ("serviceUpdate", "update"),
-            ("serviceUpload", "upload"),
-            ("serviceReadWriteGraphStore", "gsp-rw"),
-            ("serviceReadGraphStore", "gsp-r"),
-            ("serviceReadWriteQuads", "gsp-rw"),
-            ("serviceReadQuads", "gsp-r"),
-        ];
+        let legacy = endpoints::LEGACY;
         let mut allowed: Vec<String> =
             vec![RDF_TYPE.into(), f("name"), f("dataset"), f("endpoint")];
         allowed.extend(legacy.iter().map(|(p, _)| f(p)));
@@ -220,14 +140,29 @@ impl Description {
         // endpoints: (operation, name)
         let mut endpoints: Vec<(String, String)> = Vec::new();
         for (p, op) in legacy {
-            for o in self.objects(&svc, &f(p)) {
+            for o in self.0.objects(&svc, &f(p)) {
                 match o {
                     Term::Literal(l) => endpoints.push((op.into(), l.value().to_string())),
-                    t => return Err(format!("fuseki:{p} {} is not a string", term_str(t))),
+                    t => {
+                        let endpoint =
+                            as_subject(t).ok_or_else(|| format!("invalid fuseki:{p} endpoint"))?;
+                        self.only(&endpoint, "endpoint", &[&f("name")])?;
+                        let name = match self.one(&endpoint, &f("name"))? {
+                            Some(Term::Literal(l)) => l.value().to_owned(),
+                            Some(t) => {
+                                return Err(format!(
+                                    "endpoint name {} is not a string",
+                                    term_str(t)
+                                ));
+                            }
+                            None => String::new(),
+                        };
+                        endpoints.push((op.into(), name));
+                    }
                 }
             }
         }
-        for e in self.objects(&svc, &f("endpoint")) {
+        for e in self.0.objects(&svc, &f("endpoint")) {
             let e = as_subject(e).ok_or("a fuseki:endpoint is not a resource")?;
             self.only(&e, "endpoint", &[&f("operation"), &f("name")])?;
             let op = match self.one(&e, &f("operation"))? {
@@ -269,12 +204,7 @@ impl Description {
                 ));
             }
         }
-        let writes = endpoints.iter().any(|(op, _)| {
-            matches!(
-                op.as_str(),
-                "update" | "gsp-rw" | "upload" | "gsp-direct-rw" | "patch"
-            )
-        });
+        let writes = endpoints.iter().any(|(op, _)| endpoints::is_write(op));
         if !endpoints.is_empty() && !writes {
             return Err(
                 "a read-only service is not supported: Sparkles serves every endpoint of a \
@@ -296,7 +226,7 @@ impl Description {
     }
 
     fn dataset_kind(&self, ds: &NamedOrBlankNode, server: &Server<'_>) -> Result<DbType, String> {
-        let types = self.types(ds);
+        let types = self.0.types(ds);
         let known = [
             format!("{TDB2}DatasetTDB2"),
             format!("{TDB2}DatasetTDB"),
@@ -337,7 +267,7 @@ impl Description {
                 ],
             )?;
             if let Some(u) = self.one(ds, &format!("{ns}unionDefaultGraph"))? {
-                let on = matches!(u, Term::Literal(l) if l.value() == "true" || l.value() == "1");
+                let on = boolean(u).ok_or("unionDefaultGraph must be a boolean")?;
                 if on != server.union_default_graph {
                     return Err(format!(
                         "{}unionDefaultGraph {on} does not match the server, which runs {} --union-default-graph",
@@ -487,6 +417,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.kind, DbType::Mem);
+    }
+
+    #[test]
+    fn legacy_endpoint_resources_and_write_aliases() {
+        for endpoint in [
+            r#"fuseki:serviceUpdateQuads [ fuseki:name "update" ]"#,
+            r#"fuseki:endpoint [ fuseki:operation fuseki:gsp_rw ; fuseki:name "data" ]"#,
+            r#"fuseki:endpoint [ fuseki:operation fuseki:prefixes-rw ; fuseki:name "prefixes" ]"#,
+        ] {
+            let body = format!(
+                r#"[] fuseki:name "x" ; {endpoint} ; fuseki:dataset [ a ja:MemoryDataset ] ."#
+            );
+            assert_eq!(spec(&body).unwrap().name, "x");
+        }
+        let bad = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:serviceUpdate [ fuseki:name "update"; fuseki:allowedUsers "me" ] ; fuseki:dataset [ a ja:MemoryDataset ] ."#).unwrap_err();
+        assert!(bad.contains("allowedUsers"));
+        let bad = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a ja:MemoryDataset ] . [] a fuseki:Service ."#).unwrap_err();
+        assert!(bad.contains("Multiple"));
+        let bad = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a tdb2:DatasetTDB2 ; tdb2:unionDefaultGraph "invalid" ] ."#).unwrap_err();
+        assert!(bad.contains("boolean"));
     }
 
     #[test]

@@ -5,9 +5,9 @@
 //! it has read the head, and only then yields the first solution. Jena and Fuseki write
 //! the head first. The start of a JSON response is therefore read here first, up to its
 //! top-level `results` or `boolean` member, to tell the two orders apart before
-//! sparesults sees a byte. A strict cursor refuses a response whose head comes late, and
-//! a permissive one reads it under a charge for the whole buffered answer. A decoder
-//! that streams either order is roadmap item 1125.
+//! sparesults sees a byte. When results arrive first, keep the charged raw
+//! bindings until the head is known and replay with the head first. This lets
+//! sparesults decode one solution at a time. Strict cursor admission is in exec.
 //!
 //! The charge comes from byte counts alone, reserved in [`Metered::read`] before the
 //! parser has the bytes, so it is in place before the parser builds anything from them.
@@ -998,7 +998,8 @@ pub(super) fn head_factor() -> u64 {
 pub(super) fn buffered_factor() -> u64 {
     let empty = 2 * size_of::<(Vec<String>, Vec<Term>)>();
     let value = 2 * (size_of::<String>() + 8 + size_of::<Term>());
-    (empty as u64).div_ceil(3).max((value as u64).div_ceil(30)) + 2
+    // The replay can also be almost entirely head variables.
+    ((empty as u64).div_ceil(3).max((value as u64).div_ceil(30)) + 2).max(head_factor())
 }
 
 /// What the start of a JSON response says about its order.
@@ -1216,6 +1217,11 @@ fn read_late_json_inner(
         mut in_head,
         ..
     } = start;
+    // The start probe stopped at a root results key. Locate the late
+    // head with parser events, never by matching text inside a binding.
+    let mut head_separator = None;
+    let mut head_end = None;
+    let mut head_has_vars = false;
     let mut expect_links_array = false;
     let mut in_links = false;
     let mut links_depth = 0usize;
@@ -1262,6 +1268,16 @@ fn read_late_json_inner(
                 if target != charge.bytes() {
                     charge.resize(target).map_err(io::Error::other)?;
                 }
+                if let (Some(comma), Some(end), true) = (head_separator, head_end, head_has_vars) {
+                    // Move the complete member in the staging allocation.
+                    // {A,"head":H,B} -> {"head":H,A,B}. No second copy of
+                    // the bindings or decoded solution vector is needed.
+                    let first = bytes.iter().position(|b| *b == b'{').expect("root object") + 1;
+                    ctx.check().map_err(io::Error::other)?;
+                    bytes[comma..end].rotate_left(1);
+                    bytes[first..end].rotate_right(end - comma);
+                    ctx.check().map_err(io::Error::other)?;
+                }
                 return Ok((bytes, incomplete_retries));
             }
             Some(Ok(event)) => {
@@ -1296,10 +1312,25 @@ fn read_late_json_inner(
                 }
                 match event {
                     JsonEvent::EndObject if prev_depth == 2 && in_head => {
+                        head_end = Some(at);
                         in_head = false;
                     }
                     JsonEvent::ObjectKey(key) if prev_depth == 1 => {
                         in_head = key.as_ref() == "head";
+                        if in_head {
+                            if head_separator.is_some() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "duplicate SPARQL JSON head",
+                                ));
+                            }
+                            // The decoded key is exactly "head", so even a
+                            // Unicode-escaped spelling cannot contain a comma.
+                            head_separator = bytes[..at].iter().rposition(|b| *b == b',');
+                        }
+                    }
+                    JsonEvent::ObjectKey(key) if prev_depth == 2 && in_head && key == "vars" => {
+                        head_has_vars = true;
                     }
                     JsonEvent::ObjectKey(key) if prev_depth == 2 && in_head && key == "links" => {
                         expect_links_array = true;
@@ -1535,7 +1566,37 @@ mod tests {
         let start = json_start(&mut cur, &mut ch, &ctx).unwrap();
         assert!(start.late);
         let bytes = read_late_json(start, &mut cur, &mut ch, &ctx).unwrap();
-        assert_eq!(bytes, valid);
+        assert!(bytes.starts_with(br#"{"head":"#));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(valid).unwrap()
+        );
+    }
+
+    #[test]
+    fn late_head_replay_streams_rows_without_parsing_later_terms() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Arc::new(Ctx::new(store.snapshot()));
+        ctx.attach_owner();
+        let body = br#" { "results":{"bindings":[{"s":{"type":"literal","value":"head, }"}},{"s":{"type":"bad","value":"oops"}}]} , "he\u0061d" : {"vars":["s"]} }"#;
+        let mut cur = io::Cursor::new(body.as_slice());
+        let mut charge = eager_charge(&ctx).unwrap();
+        let start = json_start(&mut cur, &mut charge, &ctx).unwrap();
+        let bytes = read_late_json(start, &mut cur, &mut charge, &ctx).unwrap();
+        let parser =
+            sparesults::QueryResultsParser::from_format(sparesults::QueryResultsFormat::Json);
+        let sparesults::ReaderQueryResultsParserOutput::Solutions(mut rows) =
+            parser.for_reader(bytes.as_slice()).unwrap()
+        else {
+            panic!("expected solutions")
+        };
+        assert_eq!(
+            rows.next().unwrap().unwrap().get("s"),
+            Some(&Term::Literal(oxrdf::Literal::new_simple_literal(
+                "head, }"
+            )))
+        );
+        assert!(rows.next().unwrap().is_err());
     }
 
     #[test]
@@ -1797,14 +1858,11 @@ mod tests {
             let start = json_start(&mut cur, &mut staging, &ctx).unwrap();
             assert!(start.late);
             let bytes = read_late_json(start, &mut cur, &mut staging, &ctx).unwrap();
-            assert_eq!(bytes, payload);
+            assert!(bytes.starts_with(br#"{"head":"#));
         }
 
-        // 2. Under ample grant, `sparesults` switches to its buffered iterator as soon as
-        // late `"vars"` closes and stops reading the stream, so both the raw replay buffer
-        // and `parser_reserve` remain charged until `sols` drops. (The direct EOF reduction
-        // to `parser_reserve` is verified in
-        // `charged_cursor_ignores_empty_read_slice_and_keeps_parser_reserve_until_drop`.)
+        // 2. The replay charge covers the parser while it yields solutions.
+        // The raw allocation can be released when the reader reaches EOF.
         {
             let mut raw = Ctx::new(store.snapshot());
             raw.mem_limit = 4 << 20;
@@ -1831,9 +1889,7 @@ mod tests {
             else {
                 panic!("expected solutions");
             };
-            // `sparesults` read the tiny late-head JSON in a single read and stopped once
-            // `"vars"` closed, so the full combined charge (`raw_cap + parser_reserve`)
-            // must remain live until `sols` drops.
+            // The parser has read the head and has not asked for EOF.
             assert_eq!(
                 ctx.live_bytes(),
                 base + raw_cap + parser_reserve,
@@ -1845,7 +1901,7 @@ mod tests {
                 Some(&Term::NamedNode(oxrdf::NamedNode::new("urn:tiny").unwrap()))
             );
             assert!(sols.next().is_none());
-            assert_eq!(ctx.live_bytes(), base + raw_cap + parser_reserve);
+            assert!(ctx.live_bytes() >= base + parser_reserve);
             drop(sols);
             assert_eq!(ctx.live_bytes(), base);
         }
@@ -2090,7 +2146,8 @@ mod tests {
         assert!(start.late);
         let (bytes, incomplete_retries) =
             read_late_json_inner(start, &mut cur, &mut ch, &ctx).unwrap();
-        assert_eq!(bytes, payload.as_bytes());
+        assert_eq!(bytes.len(), payload.len());
+        assert!(bytes.starts_with(br#"{"head":{"vars":["s"]},"results":"#));
         assert!(
             incomplete_retries <= 20,
             "expected logarithmic retries for 2 MiB token, got {incomplete_retries}"

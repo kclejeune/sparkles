@@ -527,10 +527,9 @@ cross-dataset SERVICE.
   loop over an in-process endpoint sends one request at a time. The eager loop now
   holds its answers on a memory charge until it has joined them, where it used to admit
   only the joined rows.
-- A cancelled query sends no later wave, and every solution and dispatch checks for
-  cancellation, but a request already waiting for its response ends only when it
-  arrives or the request's share of time passes, as a plain SERVICE does. Roadmap item
-  1341 passes cancellation to the outbound client.
+- A cancelled query sends no later wave. SERVICE can interrupt an in-flight
+  request. The document reader used by `imports=fetch` still checks between
+  reads. Item 1341 covers interruption during a stalled download.
 - The time to live changes the behaviour of the memory tier, whose entries used to live
   until they were evicted. `--service-cache-ttl 0` keeps that behaviour.
 - A lookup admits a slice copied out of an entry, with its variable names, before it

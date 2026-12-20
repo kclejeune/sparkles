@@ -12,19 +12,6 @@ use anyhow::{Result, bail};
 use oxrdf::{NamedOrBlankNode, Term};
 use std::path::PathBuf;
 
-/// The legacy endpoint properties of a service and their operations.
-const LEGACY: [(&str, &str); 9] = [
-    ("serviceQuery", "query"),
-    ("serviceUpdate", "update"),
-    ("serviceUpload", "upload"),
-    ("serviceShacl", "shacl"),
-    ("serviceReadWriteGraphStore", "gsp-rw"),
-    ("serviceReadGraphStore", "gsp-r"),
-    ("serviceReadWriteQuads", "gsp-rw"),
-    ("serviceReadQuads", "gsp-r"),
-    ("serviceUpdateQuads", "update"),
-];
-
 /// Graph access entries of a registry: user → graphs.
 pub(super) type Registry = Vec<(String, Vec<String>)>;
 
@@ -59,7 +46,7 @@ impl Converter<'_> {
         }
         let mut known: Vec<String> =
             vec![f("name"), f("dataset"), f("endpoint"), f("allowedUsers")];
-        known.extend(LEGACY.iter().map(|(p, _)| f(p)));
+        known.extend(endpoints::LEGACY.iter().map(|(p, _)| f(p)));
         let known: Vec<&str> = known.iter().map(String::as_str).collect();
         for t in unknown(g, svc, &known) {
             self.report.ignored(
@@ -152,7 +139,7 @@ impl Converter<'_> {
     ) -> (Vec<EndpointAccess>, Option<bool>) {
         let mut eps: Vec<EndpointAccess> = Vec::new();
         let mut union = None;
-        for (p, op) in LEGACY {
+        for (p, op) in endpoints::LEGACY {
             for o in g.objects(svc, &f(p)) {
                 match o {
                     Term::Literal(l) => eps.push(EndpointAccess {

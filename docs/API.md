@@ -4648,7 +4648,17 @@ only the net change. A mapping with a template graph map cannot be replaced, whi
 `receipt`, `If-Match` and `Sparkles-Commit-Message` work as on an upload. The commit
 message defaults to `mapping NAME (version V)`. The answer gives the rows read, the quads
 made and the warnings, and the mapping records the run's time, version, mode, commit and
-counts as `lastRun`. A run takes as long as its sources and is not a task.
+counts as `lastRun`. A stored CONSTRUCT run with `lookup=true` keeps the identity of
+dataset blank nodes bound by the query. Blank nodes created by the template
+remain local to the input file and batch.
+
+A caller with unrestricted branch access can follow a write in `/$/tasks`.
+The server queues it once and waits up to ten seconds after receiving the files.
+A completed run returns the usual report. If the run is still queued or running,
+the server returns `202` and a task. Poll `GET /$/tasks/{id}` for progress and
+final counts. A dataset administrator can request cancellation before commit
+with `DELETE /$/tasks/{id}`.
+Previews and requests without whole-branch task visibility wait for the result.
 
 ```sh
 curl -X PUT localhost:3030/$/mappings/ds/people -H 'Content-Type: application/yaml' \

@@ -1506,6 +1506,65 @@ impl Gen<'_> {
             }
             CValue::Fn(iri, args) => {
                 let n = args.iter().map(|(k, _)| k + 1).max().unwrap_or(0);
+                // Evaluate alternatives in parameter order, even when the
+                // mapping lists them in a different order. An unused arm may
+                // contain an invalid expression. Preserve the selected type.
+                if let Some(name @ ("IF" | "COALESCE")) = iri.strip_prefix(functions::SPK) {
+                    let mut first = |index| -> Result<Option<(String, Nat)>> {
+                        for (_, arg) in args.iter().filter(|(k, _)| *k == index) {
+                            let mut values = Vec::new();
+                            self.values(arg, row, map, &mut values)?;
+                            if let Some(v) = values.into_iter().next() {
+                                return Ok(Some(v));
+                            }
+                        }
+                        Ok(None)
+                    };
+                    if name == "IF" {
+                        let Some((condition, _)) = first(0)? else {
+                            return Ok(());
+                        };
+                        let choice = match condition.as_str() {
+                            "true" | "1" => 1,
+                            "false" | "0" => 2,
+                            _ => {
+                                return Err(data_error(
+                                    map,
+                                    row,
+                                    t,
+                                    "IF needs a boolean condition",
+                                ));
+                            }
+                        };
+                        out.extend(first(choice)?);
+                    } else {
+                        for k in 0..n {
+                            match first(k) {
+                                Ok(Some(value)) => {
+                                    out.push(value);
+                                    break;
+                                }
+                                Ok(None) | Err(Error::Invalid(_)) => continue,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                if functions::term_function(iri) {
+                    let mut terms = vec![None; n];
+                    for (k, a) in args {
+                        if terms[*k].is_none() {
+                            let mut values = Vec::new();
+                            self.terms(a, row, map, &mut values)?;
+                            terms[*k] = values.into_iter().next();
+                        }
+                    }
+                    let cells = functions::call_terms(iri, &terms)
+                        .map_err(|e| data_error(map, row, t, e))?;
+                    out.extend(cells.into_iter().map(|c| (c.lex.into_owned(), c.dt)));
+                    return Ok(());
+                }
                 let mut vals: Vec<Vec<String>> = vec![Vec::new(); n];
                 for (k, a) in args {
                     let mut v = Vec::new();

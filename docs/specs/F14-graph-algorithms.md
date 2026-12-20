@@ -966,9 +966,9 @@ bindings, together with further JVM algorithm surfaces and acceptance. See the [
   controls run without an engine. On 2026-10-22 a debug build of Sparkles matched all
   six reference sets, which are BFS, WCC and PageRank on the directed and the undirected
   example. This is a check of the three algorithms on two tiny graphs. It is not the
-  official Graphalytics driver or a certified result. CDLP, LCC and SSSP have no
-  reference run, the larger datasets are not loaded, and X06 has not closed its
-  acceptance item A13.
+  official Graphalytics driver or a certified result. The native Rust harness checks
+  all six algorithms against both examples and accepts external sorted weighted
+  EVLP files. Larger runs and X06 acceptance item A13 remain open.
 * The openCypher procedures, which wait for F01.
 * The web UI: colouring a graph view by community, and `algo:` completions in the
   editor.

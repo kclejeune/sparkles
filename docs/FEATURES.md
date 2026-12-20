@@ -93,9 +93,13 @@ reasoning is disabled.
 
 [Path search](search/README.md#path-search) returns the edges connecting two
 resources. [Graph algorithms](search/README.md#graph-algorithms) find communities
-and rank nodes. [GeoSPARQL](search/README.md#geosparql) answers spatial joins
+and rank nodes. The [Graphalytics tests](../testsuite/graphalytics/README.md)
+compare six algorithms on the directed and undirected examples. [GeoSPARQL](search/README.md#geosparql) answers spatial joins
 and nearest-neighbour queries with operator-supplied datum shift grids loaded
 through `--geo-grids`.
+
+[Stored mappings](API.md#stored-mappings) preserve JSON number spellings.
+Long writes return a cancellable task when the caller can read the whole branch.
 
 ## Reasoning, validation and schema
 

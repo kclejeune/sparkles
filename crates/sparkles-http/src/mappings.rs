@@ -22,7 +22,7 @@ use sparkles::Error;
 use sparkles::mapping::MappingKind;
 use sparkles::stored_mappings::{Change, Definition, LastRun, Stored};
 use sparkles_runtime::auth::Principal;
-use sparkles_runtime::state::Dataset;
+use sparkles_runtime::state::{AppState, Dataset, TaskHandle};
 use std::path::PathBuf;
 
 fn not_found(ds: &str, name: &str) -> ApiError {
@@ -476,7 +476,22 @@ pub(super) async fn run(
     }
     let grant = sparkles_runtime::server_memory::current_grant();
     let author = wopts.author.as_ref().map(|a| a.to_string());
-    blocking(move || {
+    // Previews and callers without whole-branch task visibility need the
+    // response on this connection. Task results are shared with branch readers.
+    let can_follow = dry.is_none()
+        && !restricted
+        && principal.as_ref().is_none_or(|p| {
+            p.can(&ds_name, sparkles_runtime::auth::Level::Read) && !p.restricted(&ds_name)
+        });
+    let branch = (ds.branch_name(), ds.store.branch_id());
+    let owner = ds.store.owner_dataset_id();
+    let state = st.0.clone();
+    let work = move |task: Option<&TaskHandle>| -> ApiResult {
+        if let Some(h) = task {
+            wopts.cancel = Some(h.cancel_flag());
+            h.progress(0.05, "converting mapping sources");
+        }
+        wopts.check()?;
         let lookup = match lookup {
             true => Some(super::tabular_lookup(&ds, lookup_grants)?),
             false => None,
@@ -535,8 +550,15 @@ pub(super) async fn run(
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(h) = task {
+            h.progress(0.6, "loading mapped quads");
+        }
+        wopts.check()?;
         let kind_commit = sparkles::commit::CommitKind::Load;
         let result = match &targets {
+            _ if cx.lookup.is_some() && kind == MappingKind::Template => {
+                load_lookup(&ds, &sources, &wopts, replace, graph.as_ref())
+            }
             None => ds.store.load_with(&sources, kind_commit, &wopts),
             Some(gs) => ds
                 .store
@@ -554,6 +576,16 @@ pub(super) async fn run(
         };
         drop(tmp);
         let commit = receipt.committed.then_some(receipt.commit.seq);
+        if let Some(h) = task {
+            h.set_cancellable(false);
+            h.progress(0.95, "recording mapping run");
+            h.set_detail(json!({
+                "mapping": stored_name, "version": version, "commit": commit,
+                "rows": rows, "quads": quads,
+                "count": if receipt.committed { receipt.commit.inserted } else { 0 },
+                "mode": if replace { "replace" } else { "add" },
+            }));
+        }
         ds.dataset.mappings().record_run(
             &stored_name,
             LastRun {
@@ -587,7 +619,169 @@ pub(super) async fn run(
                 restricted,
             )),
         )
-    })
-    .await
-    .map_err(|e| super::with_timeout(e, timeout))
+    };
+    let result = if can_follow {
+        run_or_task(
+            &state,
+            &ds_name,
+            owner,
+            branch,
+            work,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+    } else {
+        blocking(move || work(None)).await
+    };
+    result.map_err(|e| super::with_timeout(e, timeout))
+}
+
+/// The inputs here are exclusively the server's own N-Triples spools of a
+/// CONSTRUCT with a lookup. Never interpret a client RDF label as a store id.
+fn load_lookup(
+    ds: &Dataset,
+    sources: &[sparkles::io::Source],
+    options: &sparkles::guard::WriteOptions,
+    replace: bool,
+    graph: Option<&oxrdf::NamedNode>,
+) -> sparkles::Result<sparkles::commit::Receipt> {
+    use sparkles::id::Id;
+    let mut txn = ds
+        .store
+        .try_write_with(sparkles::commit::CommitKind::Load, options.clone())?;
+    if replace {
+        let target = match graph {
+            None => Id::DEFAULT_GRAPH,
+            Some(g) => txn.intern(&oxrdf::Term::NamedNode(g.clone()))?,
+        };
+        txn.check_graph_writable(target)?;
+        let read = txn.read_view()?;
+        read.for_each_quad_in(&[target.0], |quad| {
+            options.check()?;
+            txn.delete(*quad)?;
+            Ok(())
+        })?;
+    }
+    for source in sources {
+        options.check()?;
+        let mut labels = std::collections::HashMap::new();
+        sparkles::io::parse_source_into(source, |q| {
+            options.check()?;
+            let mut remember = |b: &oxrdf::BlankNode| -> sparkles::Result<()> {
+                if let Some(id) = sparkles::tabular::template::lookup_id(b) {
+                    if !txn.bnode_allocated(id) {
+                        return Err(Error::invalid(
+                            "the lookup blank node is no longer allocated",
+                        ));
+                    }
+                    labels.insert(b.as_str().to_owned(), id);
+                }
+                Ok(())
+            };
+            let mut subject = &q.subject;
+            let mut object = &q.object;
+            loop {
+                if let oxrdf::NamedOrBlankNode::BlankNode(b) = subject {
+                    remember(b)?;
+                }
+                match object {
+                    oxrdf::Term::Triple(triple) => {
+                        subject = &triple.subject;
+                        object = &triple.object;
+                    }
+                    oxrdf::Term::BlankNode(b) => {
+                        remember(b)?;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            let ids = txn.encode_quad(&q, &mut labels)?;
+            txn.insert(ids)?;
+            Ok(())
+        })?;
+    }
+    txn.commit()
+}
+
+/// Disconnects cancel a queued or running operation until the client has
+/// received ownership of its task. Never resubmit a write on the timeout path.
+struct Pending<'a> {
+    state: &'a AppState,
+    id: Option<String>,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            self.state.cancel_task(id);
+        }
+    }
+}
+
+async fn run_or_task(
+    state: &std::sync::Arc<AppState>,
+    name: &str,
+    owner: uuid::Uuid,
+    branch: (String, uuid::Uuid),
+    work: impl FnOnce(Option<&TaskHandle>) -> ApiResult + Send + 'static,
+    wait: std::time::Duration,
+) -> ApiResult {
+    super::task_start_check(state, None, name)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let held = sparkles_runtime::ratelimit::hold();
+    let task = state.start_task_branches(
+        state.next_task_id(),
+        "mapping",
+        name,
+        owner,
+        vec![branch],
+        move |handle| {
+            let _held = held;
+            let result = work(Some(handle));
+            // The original HTTP error belongs to the requesting caller only.
+            // Task messages must not include uploaded data or connection errors.
+            let status = match &result {
+                Ok(_) => Ok("mapping run complete".to_owned()),
+                Err(_) if handle.is_cancelled() => Err(Error::Cancelled.into()),
+                Err(e) => Err(anyhow::anyhow!("mapping run failed (HTTP {})", e.0)),
+            };
+            let _ = tx.send(result);
+            status
+        },
+    );
+    if !task.active() {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mapping task admission closed",
+        ));
+    }
+    let mut pending = Pending {
+        state,
+        id: Some(task.id.clone()),
+    };
+    let response = tokio::time::timeout(wait, rx).await;
+    pending.id = None;
+    match response {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) if task.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(Error::Cancelled.into())
+        }
+        Ok(Err(_)) => Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "mapping worker stopped",
+        )),
+        Err(_) => {
+            // A task can leave the queue or reach another phase while the
+            // caller waits. Return its current state and progress.
+            let snapshot = state
+                .tasks
+                .lock()
+                .iter()
+                .find(|current| current.id == task.id)
+                .cloned()
+                .unwrap_or(task);
+            Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
+        }
+    }
 }

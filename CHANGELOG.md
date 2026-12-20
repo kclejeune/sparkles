@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Wave F
+
+- Native Graphalytics tests compare BFS, WCC, PageRank, CDLP, LCC and SSSP
+  against the pinned directed and undirected examples.
+- Permissive SERVICE reads replay late-head JSON in place. Fuseki assembler
+  requests and startup configuration share endpoint aliases and write checks.
+- Mapping sources keep JSON numeric spellings and function maps gain 24
+  SPARQL keywords. Stored template runs preserve lookup blank nodes.
+  Long writes return a cancellable task to callers with full branch access.
+
 ### Wave E
 
 All twelve Wave E implementation workstreams (`E1` Part 1 through `E12`) have

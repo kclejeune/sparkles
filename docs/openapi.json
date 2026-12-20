@@ -79176,6 +79176,16 @@
             },
             "description": "The run's counts, with the commit receipt when asked for."
           },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "The mapping is still running after ten seconds. Poll the task for progress and counts. Previews and callers without whole-branch task visibility receive a synchronous response."
+          },
           "400": {
             "$ref": "#/components/responses/BadRequest"
           },

@@ -63,6 +63,11 @@ For [cold reads](../specs/X07-cold-sparse-reads.md), Sparkles batches constant v
 - **Bulk loader:** `sparkles load` reads [RDF formats](../querying/formats-and-tooling.md#rdf-12-and-result-formats) and compressed streams, choosing delta or bulk rebuild by input size and restrictions.
 - **Tabular and RML mappings:** Imports CSV/TSV (default keys, W3C CSVW with 270/270 tests passing, Tarql) and runs R2RML, RML-Core, and YARRRML over CSV, JSON, Parquet, and SQLite via `sparkles map` and stored mappings ([USAGE.md](../USAGE.md#loading-csv-and-tsv), [API.md](../API.md#stored-mappings)).
 
+JSON and JSON Lines mappings keep each numeric token as written. For example,
+`1`, `1.00` and `1E+0` produce an integer, a decimal and a double with those
+lexical forms. Long stored writes expose progress and cancellation through
+[the task API](../API.md#stored-mappings).
+
 ```sh
 sparkles load --loc ./data/org dataset.nq.zst
 sparkles map apply org-import --loc ./data/org --dry-run

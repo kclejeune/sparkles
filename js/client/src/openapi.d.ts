@@ -34045,6 +34045,15 @@ export interface operations {
                     "application/json": components["schemas"]["MappingRun"];
                 };
             };
+            /** @description The mapping is still running after ten seconds. Poll the task for progress and counts. Previews and callers without whole-branch task visibility receive a synchronous response. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Task"];
+                };
+            };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];

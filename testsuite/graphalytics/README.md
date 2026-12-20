@@ -12,6 +12,22 @@ This is part of [F14](../../docs/specs/F14-graph-algorithms.md#outcome) and
 Graphalytics driver, a certified result or a complete implementation of its six
 algorithms and benchmark process.
 
+## Native algorithm tests
+
+Run `mbx test -p sparkles-graph --test graphalytics` to verify all 18 pinned
+file hashes and compare BFS, WCC, PageRank, CDLP, LCC and weighted SSSP on both
+examples. These tests call the Rust kernels directly. They check each vertex,
+compare WCC partitions up to renaming and use a relative tolerance of 0.0001
+for finite scores and distances. Zero must match exactly.
+
+For a local sorted EVLP graph, set `GRAPHALYTICS_PREFIX` to its absolute
+path without a suffix and run
+`mbx test -p sparkles-graph --test graphalytics external_graph -- --ignored`.
+The directory must contain the example layout with a properties file, a
+vertex file, a weighted edge file and six sorted reference files. An undirected
+edge appears once, smaller endpoint first. The graph and edge arrays must fit
+in memory. This checks correctness and collects no benchmark timings.
+
 ## Input provenance
 
 The unchanged files in `upstream/` come from the public

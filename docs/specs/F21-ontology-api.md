@@ -1119,7 +1119,10 @@ deadlines and the client's cancellation bound everything from the wait for the
 import-map lock to the dispatch, the reads of each body, each parse and each write. The
 outbound client checks a cancellation between these steps, so a server that stalls holds
 the download under way until the policy's time for one request or the deadline, and the
-read then fetches nothing more. A document that cannot be retrieved, because its location is not an http or https URL,
+read then fetches nothing more. The outbound regression test cancels after a partial
+body and checks that the reader discards the document when the peer resumes.
+Interrupting the stalled read itself remains under item 1341.
+A document that cannot be retrieved, because its location is not an http or https URL,
 its server answers an error, its connection fails or its own request times out, or
 that does not parse, is a warning and leaves its import unresolved. A refused
 destination, a spent byte budget, a spent time budget (`504` with

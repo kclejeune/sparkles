@@ -1602,8 +1602,9 @@ consumer can expire a transfer that an eager run would finish. In part 2, the st
 refused a SILENT SERVICE, which needed its whole answer before its first row, and a JSON
 response whose results come before its head, which [item 1125](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456) decodes in
 either order; part 3 below moves SILENT SERVICE onto a native budget-buffered cursor. Under
-the permissive policy, a late-head JSON response is buffered under a memory
-charge, and the runtime plan reports and retains `fullInputBeforeOutput` on that SERVICE
+the permissive policy, the reader validates the charged late-head JSON through
+EOF, moves the head before the bindings in the same allocation and lets the parser
+decode one solution at a time. The runtime plan reports and retains `fullInputBeforeOutput` on that SERVICE
 node after the response is released. Its refusal inside an EXISTS fails the query, as it
 does outside one.
 

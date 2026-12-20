@@ -323,6 +323,22 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// Recover a stored blank node from the engine's own template output.
+/// The output budget prefixes labels with the part, batch and query so
+/// generated nodes stay fresh. Only an exact stored label after that prefix
+/// denotes a lookup. This is never a parser for user-supplied RDF labels.
+pub fn lookup_id(node: &oxrdf::BlankNode) -> Option<sparkles_core::id::Id> {
+    let mut rest = node.as_str().strip_prefix('t')?;
+    for separator in ['b', 'q', 'x'] {
+        let (index, suffix) = rest.split_once(separator)?;
+        if index.is_empty() || !index.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        rest = suffix;
+    }
+    sparkles_core::store::parse_bnode_label(rest)
+}
+
 /// Put `values` before the first element of the group `p`: the leftmost operand of the
 /// joins, left joins, minuses, filters and extensions that SPARQL's translation of a
 /// group builds from left to right.

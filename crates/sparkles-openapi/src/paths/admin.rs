@@ -880,6 +880,7 @@ pub(super) fn mappings(p: &mut Paths) {
             )]))
             .pipe(write_params)
             .ok("The run's counts, with the commit receipt when asked for.", "MappingRun")
+            .accepted("The mapping is still running after ten seconds. Poll the task for progress and counts. Previews and callers without whole-branch task visibility receive a synchronous response.", "Task")
             .pipe(write_errors)
             .errors(&[404]);
     }}

@@ -76,6 +76,32 @@ impl ConfigGraph {
         abs.parent().map(Path::to_path_buf).unwrap_or_default()
     }
 
+    /// A name on an endpoint is not a second service. A second typed
+    /// service is ambiguous even when it lacks a name.
+    pub fn single_service(&self) -> Result<NamedOrBlankNode, String> {
+        let mut typed = self.of_type(&format!("{FUSEKI}Service"));
+        match typed.len() {
+            1 => return Ok(typed.pop().unwrap()),
+            0 => {}
+            _ => return Err("Multiple Fuseki service descriptions".into()),
+        }
+        let name = format!("{FUSEKI}name");
+        let mut services = self.triples.iter().filter(|t| {
+            t.predicate.as_str() == name
+                && self.types(&t.subject).is_empty()
+                && !self
+                    .objects(&t.subject, &format!("{FUSEKI}dataset"))
+                    .is_empty()
+        });
+        let service = services
+            .next()
+            .ok_or("No triple rdf:type fuseki:Service found")?;
+        if services.next().is_some() {
+            return Err("Multiple Fuseki service descriptions".into());
+        }
+        Ok(service.subject.clone())
+    }
+
     /// The triples of `s`.
     pub fn about<'a>(&'a self, s: &NamedOrBlankNode) -> impl Iterator<Item = &'a Triple> + 'a {
         self.by_subject

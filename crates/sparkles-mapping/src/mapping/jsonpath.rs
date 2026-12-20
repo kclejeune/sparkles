@@ -71,6 +71,12 @@ impl Path {
 
     /// The nodes the path selects from `root`, in document order.
     pub fn select<'a>(&self, root: &'a J) -> Vec<&'a J> {
+        self.select_with_numbers(root, &[])
+    }
+
+    /// Mapping sources store indexes into a lexical table in numeric nodes.
+    /// Resolve them only for comparisons, never for the emitted cells.
+    pub(super) fn select_with_numbers<'a>(&self, root: &'a J, numbers: &[&str]) -> Vec<&'a J> {
         let mut cur = vec![root];
         for seg in &self.segs {
             let mut next = Vec::new();
@@ -78,7 +84,7 @@ impl Path {
                 Seg::Child(sels) => {
                     for n in &cur {
                         for s in sels {
-                            apply(s, n, &mut next);
+                            apply(s, n, &mut next, numbers);
                         }
                     }
                 }
@@ -88,7 +94,7 @@ impl Path {
                         descendants(n, &mut all);
                         for d in all {
                             for s in sels {
-                                apply(s, d, &mut next);
+                                apply(s, d, &mut next, numbers);
                             }
                         }
                     }
@@ -114,7 +120,7 @@ fn descendants<'a>(n: &'a J, out: &mut Vec<&'a J>) {
     }
 }
 
-fn apply<'a>(s: &Sel, n: &'a J, out: &mut Vec<&'a J>) {
+fn apply<'a>(s: &Sel, n: &'a J, out: &mut Vec<&'a J>, numbers: &[&str]) {
     match s {
         Sel::Name(k) => {
             if let J::Object(o) = n
@@ -167,7 +173,7 @@ fn apply<'a>(s: &Sel, n: &'a J, out: &mut Vec<&'a J>) {
                 _ => Vec::new(),
             };
             for k in kids {
-                if test(f, k) {
+                if test(f, k, numbers) {
                     out.push(k);
                 }
             }
@@ -175,49 +181,66 @@ fn apply<'a>(s: &Sel, n: &'a J, out: &mut Vec<&'a J>) {
     }
 }
 
-fn test(f: &Filter, n: &J) -> bool {
+fn test(f: &Filter, n: &J, numbers: &[&str]) -> bool {
     match f {
-        Filter::Or(a, b) => test(a, n) || test(b, n),
-        Filter::And(a, b) => test(a, n) && test(b, n),
-        Filter::Not(a) => !test(a, n),
-        Filter::Exists(p) => !p.select(n).is_empty(),
+        Filter::Or(a, b) => test(a, n, numbers) || test(b, n, numbers),
+        Filter::And(a, b) => test(a, n, numbers) && test(b, n, numbers),
+        Filter::Not(a) => !test(a, n, numbers),
+        Filter::Exists(p) => !p.select_with_numbers(n, numbers).is_empty(),
         Filter::Cmp(a, op, b) => {
-            let one = |o: &Operand| -> Option<J> {
-                match o {
-                    Operand::Lit(v) => Some(v.clone()),
-                    Operand::Path(p) => {
-                        let v = p.select(n);
-                        (v.len() == 1).then(|| v[0].clone())
-                    }
-                }
-            };
-            let (x, y) = (one(a), one(b));
+            use std::cmp::Ordering::*;
+            let selected = |o| one(o, n, numbers);
+            let order = compare(selected(a), selected(b));
             match op {
-                Op::Eq => eq(x.as_ref(), y.as_ref()),
-                Op::Ne => !eq(x.as_ref(), y.as_ref()),
-                Op::Lt => lt(x.as_ref(), y.as_ref()),
-                Op::Le => lt(x.as_ref(), y.as_ref()) || eq(x.as_ref(), y.as_ref()),
-                Op::Gt => lt(y.as_ref(), x.as_ref()),
-                Op::Ge => lt(y.as_ref(), x.as_ref()) || eq(x.as_ref(), y.as_ref()),
+                Op::Eq => order == Some(Equal),
+                Op::Ne => order != Some(Equal),
+                Op::Lt => order == Some(Less),
+                Op::Le => matches!(order, Some(Less | Equal)),
+                Op::Gt => order == Some(Greater),
+                Op::Ge => matches!(order, Some(Greater | Equal)),
             }
         }
     }
 }
 
-fn eq(a: Option<&J>, b: Option<&J>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(J::Number(x)), Some(J::Number(y))) => x.as_f64() == y.as_f64(),
-        (Some(x), Some(y)) => x == y,
-        _ => false,
+// JSONPath literals contain their actual values. A source node may instead
+// reference a raw number. Keep the origin with the node when comparing
+// arrays and objects as well, without copying an entire selected subtree.
+type Node<'a> = (&'a J, &'a [&'a str]);
+
+fn one<'a>(operand: &'a Operand, n: &'a J, numbers: &'a [&'a str]) -> Option<Node<'a>> {
+    match operand {
+        Operand::Lit(v) => Some((v, &[])),
+        Operand::Path(p) => match p.select_with_numbers(n, numbers).as_slice() {
+            [v] => Some((*v, numbers)),
+            _ => None,
+        },
     }
 }
 
-fn lt(a: Option<&J>, b: Option<&J>) -> bool {
-    match (a, b) {
-        (Some(J::Number(x)), Some(J::Number(y))) => x.as_f64() < y.as_f64(),
-        (Some(J::String(x)), Some(J::String(y))) => x < y,
-        _ => false,
+fn compare(a: Option<Node<'_>>, b: Option<Node<'_>>) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering::Equal;
+    fn number(n: &serde_json::Number, numbers: &[&str]) -> Option<f64> {
+        if numbers.is_empty() {
+            n.as_f64()
+        } else {
+            numbers[n.as_u64()? as usize].parse().ok()
+        }
+    }
+    let (Some((x, xs)), Some((y, ys))) = (a, b) else {
+        return (a.is_none() && b.is_none()).then_some(Equal);
+    };
+    let equal = |u: &J, v: &J| compare(Some((u, xs)), Some((v, ys))) == Some(Equal);
+    match (x, y) {
+        (J::Number(u), J::Number(v)) => number(u, xs)?.partial_cmp(&number(v, ys)?),
+        (J::String(u), J::String(v)) => Some(u.cmp(v)),
+        (J::Array(u), J::Array(v)) => {
+            (u.len() == v.len() && u.iter().zip(v).all(|(a, b)| equal(a, b))).then_some(Equal)
+        }
+        (J::Object(u), J::Object(v)) => (u.len() == v.len()
+            && u.iter().all(|(k, a)| v.get(k).is_some_and(|b| equal(a, b))))
+        .then_some(Equal),
+        _ => (x == y).then_some(Equal),
     }
 }
 

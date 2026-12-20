@@ -394,6 +394,49 @@ mappings:
 }
 
 #[test]
+fn function_maps_only_evaluate_the_selected_branch_and_keep_its_type() {
+    let mapping = r#"
+prefixes:
+  ex: "http://e/"
+  spk: "urn:x-sparkles:fn:"
+mappings:
+  p:
+    sources: [p.csv~csv]
+    s: ex:$(id)
+    po:
+      - p: ex:year
+        o:
+          function: spk:IF
+          parameters:
+            - [spk:arg3, {function: spk:YEAR, parameters: [[spk:arg1, wrong]]}]
+            - [spk:arg1, $(use)]
+            - [spk:arg2, {function: spk:YEAR, parameters: [[spk:arg1, $(date)]]}]
+      - p: ex:fallback
+        o:
+          function: spk:COALESCE
+          parameters:
+            - [spk:arg2, $(id)]
+            - [spk:arg1, {function: spk:YEAR, parameters: [[spk:arg1, wrong]]}]
+"#;
+    let out = run_text(
+        MappingKind::Yarrrml,
+        mapping,
+        &[("p.csv", "id,use,date\n1,true,2024-01-01\n")],
+    )
+    .unwrap();
+    assert!(
+        out.contains(
+            r#"<http://e/1> <http://e/year> "2024"^^<http://www.w3.org/2001/XMLSchema#integer> ."#
+        ),
+        "{out:?}"
+    );
+    assert!(
+        out.contains(r#"<http://e/1> <http://e/fallback> "1" ."#),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn only_graph_redirects_the_default_graph_and_refuses_others() {
     let dir = tempfile::tempdir().unwrap();
     let inputs = files(
@@ -879,38 +922,44 @@ mappings:
 }
 
 #[test]
-fn json_numbers_with_a_fraction_or_exponent_are_doubles() {
+fn json_numbers_keep_their_lexical_form_and_datatype() {
     let m = format!(
         r#"{RML}<http://ex.org/m> a rml:TriplesMap ;
           rml:logicalSource [ rml:source "a.json" ; rml:referenceFormulation rml:JSONPath ; rml:iterator "$[*]" ] ;
           rml:subjectMap [ rml:template "http://ex.org/{{id}}" ] ;
           rml:predicateObjectMap [ rml:predicate ex:v ; rml:objectMap [ rml:reference "v" ] ] ."#
     );
-    let out = run_text(
+    let selected = run_text(
         MappingKind::Rml,
-        &m,
-        &[(
-            "a.json",
-            r#"[{"id":1,"v":1e0},{"id":2,"v":1.5},{"id":3,"v":4}]"#,
-        )],
-    )
-    .unwrap();
-    let dbl = "<http://www.w3.org/2001/XMLSchema#double>";
-    assert!(
-        out.iter()
-            .any(|l| l.starts_with("<http://ex.org/1>") && l.contains(dbl)),
-        "{out:?}"
-    );
-    assert!(
-        out.iter()
-            .any(|l| l.starts_with("<http://ex.org/2>") && l.contains(dbl)),
-        "{out:?}"
-    );
-    assert!(
-        out.iter()
-            .any(|l| l.starts_with("<http://ex.org/3>") && l.contains("#integer>")),
-        "{out:?}"
-    );
+        &m.replace("$[*]", "$[?(@.left == @.right && @.v > 1.79e308)]"),
+        &[("a.json", r#"[{"id":1,"left":[1],"right":[1.0],"v":1e400},{"id":2,"left":[1],"right":[2],"v":1e400}]"#)],
+    ).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert!(selected.first().unwrap().starts_with("<http://ex.org/1>"));
+    for file in ["a.json", "a.jsonl"] {
+        let out = run_text(
+            MappingKind::Rml,
+            &m.replace("a.json", file).replace("$[*]", "$[?(@.id > 0)]"),
+            &[(file, r#"[{"id":1,"v":1E+00},{"id":2,"v":1.500},{"id":3,"v":-0},{"id":4,"v":123456789012345678901234567890},{"id":5,"v":1e400},{"id":0,"v":1}]"#)],
+        ).unwrap();
+        assert_eq!(out.len(), 5);
+        for (id, lex, dt) in [
+            (1, "1E+00", "double"),
+            (2, "1.500", "decimal"),
+            (3, "-0", "integer"),
+            (4, "123456789012345678901234567890", "integer"),
+            (5, "1e400", "double"),
+        ] {
+            assert!(
+                out.iter()
+                    .any(|l| l.starts_with(&format!("<http://ex.org/{id}>"))
+                        && l.contains(&format!(
+                            r#""{lex}"^^<http://www.w3.org/2001/XMLSchema#{dt}>"#
+                        ))),
+                "{out:?}"
+            );
+        }
+    }
 }
 
 #[test]

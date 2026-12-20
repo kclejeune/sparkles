@@ -391,6 +391,11 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The HTTP assembler reads the same configuration graph and legacy endpoint
+vocabulary as startup. It accepts resource-valued legacy endpoints and checks
+write operations after alias resolution. A request still describes one service
+and cannot install arbitrary wrappers or change server permissions.
+
 **Delivered.** All of §2 to §7 landed on 2026-10-03 in
 `crates/sparkles-runtime/src/fuseki_config/`. The conversion is split over more files than
 §10 planned: `service.rs` reads services, endpoints and the dataset wrappers, `parts.rs`
