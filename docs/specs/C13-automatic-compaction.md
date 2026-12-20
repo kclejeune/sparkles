@@ -894,8 +894,7 @@ entry. Compacting the 105,300 quads in memory took 72 ms, against 84 ms before. 
 8.9 s reported for 100,000 quads through the Python plugin did not reproduce, and every
 binding compacts them in 0.07 to 0.14 s.
 
-Per-block scan timing, incremental compaction for interleaved keys, adaptive
-thresholds and automatic compaction in embedded use remain open. A bulk commit still builds the spatial index's base under the writer lock,
+Per-block scan timing and incremental compaction for interleaved keys remain open. A bulk commit still builds the spatial index's base under the writer lock,
 because it holds the lock for its whole rebuild anyway.
 
 A compaction carries a vector index's graph over to the new generation before the switch
@@ -910,6 +909,22 @@ runs through `Store::compact_with` and `compact_inner` in `store/compaction.rs`,
 each of its callers passes a bulk commit. Its path for a rebuild without one is no longer
 reached, so §5.1's manual path for stores that cannot use the background path describes
 the original design and not the code.
+
+### Adaptive thresholds and embedded scheduling
+
+Item 14 uses existing measures and settings for a bounded [adaptive threshold](../API.md#automatic-compaction).
+Deletion counts and estimated growth over one tick can each consume half the
+remaining distance to the floor. The policy needs no scan instrumentation or
+additional work on commit. The status reports the same threshold the scheduler
+uses. Quiet-host measurements remain under item 14.
+
+An embedded Rust host explicitly starts a [scheduler](../USAGE.md#automatic-compaction)
+for a dataset or shared store. Its guard cancels and joins the worker on drop.
+A drop inside the worker's own rekey callback lets publication finish and
+the thread exit without joining itself.
+It shares the server's policy, retry delays, thread defaults, I/O pacing and
+store blockers. The server retains task admission and catalog scheduling.
+The catalog and sampling designs below were proposals.
 
 ### Roadmap follow-ups (2026-10-12)
 

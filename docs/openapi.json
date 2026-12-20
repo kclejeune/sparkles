@@ -26165,6 +26165,101 @@
         ],
         "type": "object"
       },
+      "ProtectedRestoreRequest": {
+        "additionalProperties": false,
+        "description": "Recover one dataset under a new name.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "properties": {
+          "inventory": {
+            "$ref": "#/components/schemas/ProtectedVersions"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "inventory",
+          "target"
+        ],
+        "type": "object"
+      },
+      "ProtectedVersions": {
+        "additionalProperties": false,
+        "description": "A trusted external S3 Object Lock inventory.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "properties": {
+          "backupId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "blobs": {
+            "additionalProperties": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "propertyNames": {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "format": {
+            "const": 1,
+            "type": "integer"
+          },
+          "manifest": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
+          "manifestSha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "name": {
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$",
+            "type": "string"
+          },
+          "repositoryId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "format",
+          "repositoryId",
+          "name",
+          "backupId",
+          "manifest",
+          "manifestSha256",
+          "blobs"
+        ],
+        "type": "object"
+      },
+      "ProtectedVisibility": {
+        "additionalProperties": false,
+        "description": "Keys whose current version differs from the inventory.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "properties": {
+          "shadowedObjects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "shadowedObjects"
+        ],
+        "type": "object"
+      },
       "QueryReasoningSetting": {
         "description": "The dataset's query-time reasoning setting: the mode of a query that names none, the profile and rules that derive on demand, the input graphs, the budget of a derivation and the policy for a stale materialization.",
         "externalDocs": {
@@ -64679,6 +64774,222 @@
           }
         ],
         "summary": "Break a lock",
+        "tags": [
+          "Backup repositories"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
+    "/$/repositories/{repo}/protected/{backup}": {
+      "get": {
+        "description": "Save the inventory outside the repository while the current backup is trusted. Export reserves room for a compact restore request within the admin body limit and 16 MiB.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "operationId": "exportProtectedVersions",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/repo"
+          },
+          {
+            "$ref": "#/components/parameters/backup"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtectedVersions"
+                }
+              }
+            },
+            "description": "The external Object Lock inventory."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Export protected S3 versions",
+        "tags": [
+          "Backup repositories"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
+    "/$/repositories/{repo}/protected/{backup}/check": {
+      "post": {
+        "description": "Verify the pinned manifest and retention metadata and list keys hidden by other versions or delete markers. The JSON body is limited to 16 MiB and the server admin body limit.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "operationId": "checkProtectedVersions",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/repo"
+          },
+          {
+            "$ref": "#/components/parameters/backup"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProtectedVersions"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProtectedVisibility"
+                }
+              }
+            },
+            "description": "Current keys that differ from the inventory."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Check an external Object Lock inventory",
+        "tags": [
+          "Backup repositories"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
+    "/$/repositories/{repo}/protected/{backup}/restore": {
+      "post": {
+        "description": "Restore to a new dataset with a fresh identity and a full check. The JSON body is limited to 16 MiB and the server admin body limit.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
+        },
+        "operationId": "restoreProtectedVersions",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/repo"
+          },
+          {
+            "$ref": "#/components/parameters/backup"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProtectedRestoreRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "$ref": "#/components/responses/TaskStarted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Recover a dataset from protected S3 versions",
         "tags": [
           "Backup repositories"
         ],

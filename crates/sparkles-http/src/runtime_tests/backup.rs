@@ -414,6 +414,8 @@ async fn malformed_bodies_are_invalid_requests() {
     for (method, uri) in [
         ("POST", "/$/repositories"),
         ("PUT", "/$/repositories/local"),
+        ("POST", "/$/repositories/local/protected/good/check"),
+        ("POST", "/$/repositories/local/protected/good/restore"),
         ("POST", "/$/repositories/local/verify"),
         ("POST", "/$/repositories/local/gc"),
         ("POST", "/$/backups/ds"),
@@ -452,6 +454,11 @@ async fn a_read_only_server_changes_no_registration_and_restores_nothing() {
         ("PUT", "/$/repositories/local", fs_repo("local", "/srv/r")),
         ("DELETE", "/$/repositories/local", J::Null),
         ("POST", "/$/backups/ds/local/b1/restore", json!({})),
+        (
+            "POST",
+            "/$/repositories/local/protected/b1/restore",
+            json!({}),
+        ),
     ] {
         let r = call(&s.app, m, uri, None, body).await;
         expect(&r, StatusCode::FORBIDDEN, "server-read-only");
@@ -3394,4 +3401,120 @@ async fn replay_pending_forgets_preserves_live_uuid_during_rename_and_in_flight_
     );
     assert!(body.vocabularies.is_empty(), "{:?}", body.vocabularies);
     assert!(body.requests.is_empty(), "{:?}", body.requests);
+}
+
+#[path = "../../../sparkles-backup/tests/common/protected.rs"]
+mod protected;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protected_inventory_recovers_pinned_objects_only() {
+    let fixture = protected::Fixture::create().await;
+    let s = server(Opts {
+        #[cfg(feature = "auth")]
+        auth: true,
+        ..Default::default()
+    });
+    let admin = cfg!(feature = "auth").then_some("alice");
+    s.b()
+        .registry
+        .replace_config(&config::ConfigFile::parse(&fixture.config).unwrap())
+        .unwrap();
+    let path = "/$/repositories/test/protected/good";
+    let check = format!("{path}/check");
+    let restore = format!("{path}/restore");
+    expect(
+        &call(
+            &s.app,
+            "GET",
+            "/$/repositories/test/protected/absent",
+            admin,
+            J::Null,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+        "no-such-backup",
+    );
+    let r = call(&s.app, "GET", path, admin, J::Null).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.headers["cache-control"], "no-store");
+    let pins = r.body;
+    let current = call(&s.app, "POST", &check, admin, pins.clone()).await;
+    assert_eq!(
+        current.body["shadowedObjects"],
+        json!([]),
+        "{}",
+        current.body
+    );
+    let keys = fixture.shadow(&pins);
+    let r = call(&s.app, "POST", &check, admin, pins.clone()).await;
+    assert_eq!(r.body["shadowedObjects"], json!(keys), "{}", r.body);
+    let mut wrong = pins.clone();
+    wrong["name"] = json!("other");
+    expect(
+        &call(&s.app, "POST", &check, admin, wrong).await,
+        StatusCode::BAD_REQUEST,
+        "invalid-request",
+    );
+    let mut extra = pins.clone();
+    extra["unexpected"] = json!(42);
+    expect(
+        &call(&s.app, "POST", &check, admin, extra).await,
+        StatusCode::BAD_REQUEST,
+        "invalid-request",
+    );
+    let req = json!({"inventory": pins, "target": "recovered"});
+    let r = call(&s.app, "POST", &restore, admin, req.clone()).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+    let task = wait_task(&s.st, r.body["id"].as_str().unwrap()).await;
+    assert_eq!(task.state, "done", "{:?}", task.message);
+    let original = sparkles::Dataset::open(fixture.home.path().join("original")).unwrap();
+    let recovered = s.st.get("recovered").unwrap();
+    assert_ne!(original.dataset_id(), recovered.dataset.dataset_id());
+    assert!(
+        recovered
+            .dataset
+            .ask("ASK { <urn:good> <urn:p> 7 }")
+            .unwrap()
+    );
+    expect(
+        &call(&s.app, "POST", &restore, admin, req).await,
+        StatusCode::CONFLICT,
+        "dataset-exists",
+    );
+    assert_eq!(
+        call(&s.app, "POST", &check, admin, pins).await.body["shadowedObjects"],
+        json!(keys)
+    );
+}
+
+#[cfg(feature = "auth")]
+#[tokio::test]
+async fn protected_inventory_requires_server_admin_before_reading_input() {
+    let s = server(Opts {
+        auth: true,
+        ..Default::default()
+    });
+    for (method, suffix) in [("GET", ""), ("POST", "/check"), ("POST", "/restore")] {
+        let path = format!("/$/repositories/test/protected/good{suffix}");
+        for user in [None, Some("dave"), Some("carol")] {
+            let r = call(&s.app, method, &path, user, json!({})).await;
+            assert!(
+                matches!(r.status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+                "{user:?} {path}: {}",
+                r.status
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn protected_inventory_limits_request_bytes_before_parsing() {
+    let s = server(Opts::default());
+    for suffix in ["check", "restore"] {
+        let uri = format!("/$/repositories/test/protected/good/{suffix}");
+        let response = post(&s.app, &uri, J::Null).await;
+        assert_eq!(response.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let response = post(&s.app, &uri, json!("x".repeat(16 << 20))).await;
+        assert_eq!(response.status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }

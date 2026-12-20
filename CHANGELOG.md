@@ -144,6 +144,15 @@ tracked in `docs/ROADMAP-DETAILS.md`.
 
 ### Wave D
 
+- **Adaptive compaction and embedded scheduling (item 14).** The server and
+  embedded Rust scheduler lower the relative threshold for deletions and
+  sustained writes within the configured limits. A dataset or shared store can
+  opt in to automatic compaction. Dropping the guard cancels the worker.
+  Quiet-host threshold measurements remain under item 14.
+- **Object Lock recovery commands (item 1336).** The CLI and server-admin
+  routes export and check external S3 version inventories and recover the
+  pinned backup even after an overwrite hides the protected versions.
+
 - **F05 backup hardening, Object Lock recovery library, create-only probe and codec
   harnesses (items 442, 1335, 1737; items 1336, 1755 cores).** Landed in
   `8def2b1d9` (`775ed4ee1`, `6dbaf2d5a`). Preserved failed `view.json` definitions
@@ -157,8 +166,7 @@ tracked in `docs/ROADMAP-DETAILS.md`.
   fixed 32 MiB chunking as the default (FastCDC opt-in) and repository zstd reserved
   (item 1755 remains open for running the F11 §6.4 / A11 10.5M-quad upload-byte gate
   and recording comparative zstd evidence), and delivered `ProtectedVersions`,
-  `protected_versions`, `shadowed_objects` and `restore_protected` in `sparkles-backup`
-  (item 1336 remains open for CLI/HTTP operator commands and external inventory workflows).
+  `protected_versions`, `shadowed_objects` and `restore_protected` in `sparkles-backup`.
 - **X14 physical kernel sharing, strict vocabulary scratch, balanced pure-star
   planning and MCP/binding query credit (items 1305, 1306; items 453, 84, 293, 855,
   1195, 1754 cores).** Landed in `e1483a3dc` (`9cf3427f9`–`240f105f8`). Rendered
@@ -199,8 +207,7 @@ tracked in `docs/ROADMAP-DETAILS.md`.
   retry configuration-history and link inspection up to three times across generation
   switches and history retirement without downgrading persistent damage (item 1178),
   added per-block rank delta planning, ordered IRI tail vocabulary extension and
-  Node.js publication progress callbacks (item 14; adaptive thresholds and embedded
-  auto-compaction remain open), added sparse index v2 (`SPKVIDX2`, `vocab-idx-digest`)
+  Node.js publication progress callbacks (item 14), added sparse index v2 (`SPKVIDX2`, `vocab-idx-digest`)
   SHA-256 digest and group boundary checks at open (item 848; 10.5M and billion-scale
   cold-open measurements remain open), and joined covered C29 disclosure rows by
   snapshot ID under the preparation budget (item 409; quiet Intel confirmation remains

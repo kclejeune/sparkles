@@ -159,7 +159,7 @@ impl CompactionSetting {
             enabled: policy.enabled,
             state,
             measures: CompactionReadings {
-                threshold: policy.threshold(m.base_quads),
+                threshold: policy.effective_threshold(&m),
                 generation: m.generation,
                 base_quads: m.base_quads,
                 delta_quads: m.delta_quads,

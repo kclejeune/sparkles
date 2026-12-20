@@ -67,7 +67,7 @@ Compare the graphs before merging, follow the [change feed](storage/versioning.m
 or [export to Git](storage/versioning.md#git-serialization-and-export).
 Account for retained data when setting [storage quotas](storage/README.md#dataset-storage-quotas).
 The [storage guide](storage/README.md#storage-and-indexes) covers loading,
-partial compaction with ordered IRI tail extension, sparse vocabulary digest
+[adaptive and embedded compaction](USAGE.md#automatic-compaction), ordered IRI tail extension, sparse vocabulary digest
 checks and Node.js compaction progress hooks. Opt-in
 [Format 6 partitioned vocabularies](specs/X16-storage-consolidation/README.md)
 and library-level [tiered hot and cold segments](specs/X17-tiered-segments/README.md)
@@ -228,7 +228,7 @@ dataset’s `main` branch and can lag behind the primary. An operator must
 promote the replica during failover. [Incremental backups](operations/README.md#backups)
 cover individual datasets, multi-dataset runs, whole-server state, dataset index policy
 and failed view preservation, optional retained history, verified repository copies,
-create-only object-store conformance probes, S3 Object Lock version-recovery libraries
+create-only object-store conformance probes, [S3 Object Lock recovery](USAGE.md#recover-protected-s3-versions) through Rust, the CLI and HTTP
 and optional encryption, while live data files require host storage encryption.
 
 [Deployment options](operations/README.md#deployment) include NixOS, Docker

@@ -1315,3 +1315,23 @@ node = "planned: F13 Phase 2 adds the Node.js API"
 python = "Dataset.live"
 jvm = "planned: F13 Phase 2 adds a LiveQuery with a listener"
 node = "planned: F13 Phase 2 adds an async iterator with an AbortSignal"
+
+["backup.repository.protected_versions"]
+python = "planned: export S3 Object Lock inventories"
+jvm = "planned: export S3 Object Lock inventories"
+node = "planned: export S3 Object Lock inventories"
+
+["backup.inventory.check_visibility"]
+python = "planned: check protected S3 versions"
+jvm = "planned: check protected S3 versions"
+node = "planned: check protected S3 versions"
+
+["backup.repository.restore_protected"]
+python = "planned: restore protected S3 versions"
+jvm = "planned: restore protected S3 versions"
+node = "planned: restore protected S3 versions"
+
+["dataset.auto_compact"]
+python = "planned: own a cancellable embedded compaction worker"
+jvm = "planned: own a cancellable embedded compaction worker"
+node = "planned: own a cancellable embedded compaction worker"

@@ -2404,9 +2404,10 @@ the MCP server has a `lint` tool.
 ## Automatic compaction
 
 A server compacts each dataset in the background when its delta of updates grows large,
-and writes go on while it does. By default a dataset is compacted when its delta reaches
-10,000 quads plus 5% of its base index, or a million quads, or 512 MiB of memory, or when
-its write-ahead log passes 1 GiB. A delta of at least 10,000 quads is also compacted
+and writes go on while it does. The default relative trigger starts at 10,000
+quads plus 5% of the base and caps that sum at a million quads. Deletions and
+recent writes lower the threshold toward 10,000. The memory and log triggers
+fire independently at 512 MiB of delta memory and 1 GiB of log data. A delta of at least 10,000 quads is also compacted
 after 5 minutes without a commit, and any change is compacted within a day. The build
 runs on a quarter of the cores at a lower priority, and at most one automatic compaction
 runs on the server at a time. [API.md](API.md#automatic-compaction) describes when a due
@@ -2418,8 +2419,8 @@ of the flags below. The others are advanced settings that still parse.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--no-auto-compact` | | Automatic compaction is off for every dataset. |
-| `--auto-compact-min-quads N` | `10000` | The quad-count and idle triggers need a delta at least this large, which the other rows call the floor. |
-| `--auto-compact-ratio R` | `0.05` | A dataset is compacted when its delta reaches the floor plus this share of the base index's quads. |
+| `--auto-compact-min-quads N` | `10000` | The floor applies to the relative and idle triggers. |
+| `--auto-compact-ratio R` | `0.05` | The floor plus this share of the base sets the ceiling of the adaptive trigger. |
 | `--auto-compact-max-quads N` | `1000000` | A dataset is compacted at this delta size, whatever its base. `0` means no limit. |
 | `--auto-compact-max-delta-mb N` | `512` | A dataset is compacted when its delta takes about this much memory. `0` means no limit. |
 | `--auto-compact-max-wal-mb N` | `1024` | A dataset is compacted when its write-ahead log passes this size. `0` means no limit. |
@@ -2430,6 +2431,17 @@ of the flags below. The others are advanced settings that still parse.
 | `--auto-compact-io-mb N` | `0` | An automatic compaction writes its new index at no more than this average rate in MiB per second. `0` means no limit. |
 | `--auto-compact-max-running N` | `1` | At most this many automatic compactions run on the server at once. |
 | `--auto-compact-partial MODE` | `auto` | The mode `auto`, `off` or `always` decides whether a compaction, automatic or not, may rewrite only the index blocks its delta touches. |
+
+Embedded Rust applications opt in with
+`let worker = dataset.auto_compact(Default::default())?;` or
+`CompactionScheduler::start(store.clone(), options)?` for an `Arc<Store>`.
+Both `CompactionScheduler` and `AutoCompactionOptions` are in `sparkles::store`.
+The worker keeps the dataset open and checks it once per second. Dropping
+the guard cancels any build and joins the thread. When a guard callback
+drops the scheduler on its own worker, the thread exits after publication.
+Set `options.policy`,
+`options.threads` and `options.io_bytes_per_sec` before starting it. A disabled
+base policy keeps the worker idle even if the dataset enables compaction.
 
 A dataset can override every setting but the threads, the rate and the running limit.
 The settings are stored in `compaction.json` in its directory:
@@ -2665,6 +2677,28 @@ file. Write it by hand, or run
 `sparkles backup repo add … --credentials-name minio --credentials …` on the same file.
 Start the server with the file, or send it SIGHUP. Then `POST /$/repositories` with
 `"credentials": {"source": "named", "name": "minio"}`.
+
+### Recover protected S3 versions
+
+S3 Object Lock protects versions. An unconditional write can still hide
+them. Export the inventory while the current backup is trusted and keep it
+in a separate location that repository writers cannot change. A new export
+after an incident could record the replacement versions.
+
+```sh
+sparkles backup export-protected --repo archive --name b1 > /safe/b1.json
+sparkles backup check-protected --repo archive --inventory /safe/b1.json --json
+sparkles backup restore-protected --repo archive --inventory /safe/b1.json --to recovered
+```
+
+The inventory is JSON and may occupy up to 16 MiB. The check and
+`restore-protected --dry-run` verify version metadata and report shadowed
+keys. They exit with 0 when all versions are current, 2 for shadowed keys
+and 1 on error. Restore verifies the contents and publishes the dataset or
+complete run in an absent or empty directory. Offline `restore-protected`
+uses `Identity::Auto` and preserves the original dataset ID. A backup of a
+selected branch gets a new ID. The [admin routes](API.md#protected-s3-versions)
+recover a single dataset under a new name and always assign a new ID.
 
 ### Encrypted repositories
 

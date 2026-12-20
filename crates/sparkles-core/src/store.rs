@@ -182,9 +182,10 @@ pub use commit_stats::{
     CommitMetrics, Fallback, HistogramSnapshot, SIZE_BUCKETS, SYNC_BUCKETS, SyncPath,
 };
 pub use compaction::{
-    Blocker, COMPACTION_FILE, CompactOptions, CompactReport, CompactionMeasures, CompactionPolicy,
-    CompactionSettings, REBUILD_BUCKETS, RELINK_CATCHING_UP, RELINK_READING, RELINK_WRITING,
-    RebuildHistogram, RebuildReason, SETTING_NAMES, Trigger, TriggerKind,
+    AutoCompactionOptions, Blocker, COMPACTION_FILE, CompactOptions, CompactReport,
+    CompactionMeasures, CompactionPolicy, CompactionScheduler, CompactionSettings, REBUILD_BUCKETS,
+    RELINK_CATCHING_UP, RELINK_READING, RELINK_WRITING, RebuildHistogram, RebuildReason,
+    SETTING_NAMES, Trigger, TriggerKind,
 };
 pub use definitions::{DefinitionFile, DefinitionSource};
 pub use deltas::{CommitDelta, DeltaPage, DeltaSubscription};

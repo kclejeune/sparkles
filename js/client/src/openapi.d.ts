@@ -3155,6 +3155,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/repositories/{repo}/protected/{backup}": {
+        parameters: EmptyParameters;
+        /**
+         * Export protected S3 versions
+         * @description Save the inventory outside the repository while the current backup is trusted. Export reserves room for a compact restore request within the admin body limit and 16 MiB.
+         */
+        get: operations["exportProtectedVersions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/repositories/{repo}/protected/{backup}/check": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Check an external Object Lock inventory
+         * @description Verify the pinned manifest and retention metadata and list keys hidden by other versions or delete markers. The JSON body is limited to 16 MiB and the server admin body limit.
+         */
+        post: operations["checkProtectedVersions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/repositories/{repo}/protected/{backup}/restore": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Recover a dataset from protected S3 versions
+         * @description Restore to a new dataset with a fresh identity and a full check. The JSON body is limited to 16 MiB and the server admin body limit.
+         */
+        post: operations["restoreProtectedVersions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/repositories/{repo}/test": {
         parameters: EmptyParameters;
         get?: never;
@@ -12729,6 +12774,30 @@ export interface components {
             dataset: string;
             promoted: number;
             target: string;
+        };
+        /** @description Recover one dataset under a new name. */
+        ProtectedRestoreRequest: {
+            inventory: components["schemas"]["ProtectedVersions"];
+            target: string;
+        };
+        /** @description A trusted external S3 Object Lock inventory. */
+        ProtectedVersions: {
+            /** Format: uuid */
+            backupId: string;
+            blobs: {
+                [key: string]: string;
+            };
+            /** @constant */
+            format: 1;
+            manifest: string;
+            manifestSha256: string;
+            name: string;
+            /** Format: uuid */
+            repositoryId: string;
+        };
+        /** @description Keys whose current version differs from the inventory. */
+        ProtectedVisibility: {
+            shadowedObjects: string[];
         };
         /** @description The dataset's query-time reasoning setting: the mode of a query that names none, the profile and rules that derive on demand, the input graphs, the budget of a derivation and the policy for a stale materialization. */
         QueryReasoningSetting: {
@@ -27807,6 +27876,102 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    exportProtectedVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The backup repository. */
+                repo: components["parameters"]["repo"];
+                /** @description The backup's id. */
+                backup: components["parameters"]["backup"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The external Object Lock inventory. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProtectedVersions"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["Unprocessable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    checkProtectedVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The backup repository. */
+                repo: components["parameters"]["repo"];
+                /** @description The backup's id. */
+                backup: components["parameters"]["backup"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProtectedVersions"];
+            };
+        };
+        responses: {
+            /** @description Current keys that differ from the inventory. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProtectedVisibility"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            413: components["responses"]["PayloadTooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
+            422: components["responses"]["Unprocessable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    restoreProtectedVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The backup repository. */
+                repo: components["parameters"]["repo"];
+                /** @description The backup's id. */
+                backup: components["parameters"]["backup"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProtectedRestoreRequest"];
+            };
+        };
+        responses: {
+            202: components["responses"]["TaskStarted"];
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
+            422: components["responses"]["Unprocessable"];
             default: components["responses"]["Error"];
         };
     };

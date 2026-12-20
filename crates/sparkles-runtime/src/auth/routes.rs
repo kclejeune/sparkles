@@ -352,6 +352,12 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     // backup repositories (feature `backup`)
     ("/$/repositories", &["GET", "POST"]),
     ("/$/repositories/{repo}", &["GET", "PUT", "DELETE"]),
+    ("/$/repositories/{repo}/protected/{backup}", &["GET"]),
+    ("/$/repositories/{repo}/protected/{backup}/check", &["POST"]),
+    (
+        "/$/repositories/{repo}/protected/{backup}/restore",
+        &["POST"],
+    ),
     ("/$/repositories/{repo}/test", &["POST"]),
     ("/$/repositories/{repo}/verify", &["POST"]),
     ("/$/repositories/{repo}/backups", &["GET", "POST"]),
@@ -852,6 +858,9 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/$/repositories" if get => Caller,
         "/$/repositories"
         | "/$/repositories/{repo}"
+        | "/$/repositories/{repo}/protected/{backup}"
+        | "/$/repositories/{repo}/protected/{backup}/check"
+        | "/$/repositories/{repo}/protected/{backup}/restore"
         | "/$/repositories/{repo}/test"
         | "/$/repositories/{repo}/verify"
         | "/$/repositories/{repo}/backups"
@@ -2310,6 +2319,7 @@ mod tests {
         for route in [
             "/$/repositories/{repo}",
             "/$/repositories/{repo}/backups",
+            "/$/repositories/{repo}/protected/{backup}",
             "/$/repositories/{repo}/locks",
             "/$/backup-policies",
             "/$/backup-policies/{policy}/runs",
@@ -2317,6 +2327,8 @@ mod tests {
             assert_eq!(n(Method::GET, route), admin, "{route}");
         }
         for route in [
+            "/$/repositories/{repo}/protected/{backup}/check",
+            "/$/repositories/{repo}/protected/{backup}/restore",
             "/$/repositories/{repo}/test",
             "/$/repositories/{repo}/verify",
             "/$/repositories/{repo}/gc",

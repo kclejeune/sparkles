@@ -94,6 +94,10 @@ Trace requests with `X-Request-Id` in access logs and `sparkles::audit` for admi
 
 ### Backups
 
+For S3 Object Lock, [save a protected version inventory](../USAGE.md#recover-protected-s3-versions)
+outside the repository. The CLI and [admin API](../API.md#protected-s3-versions)
+check which keys have been shadowed and recover the recorded versions.
+
 Repositories hold commit-pinned, deduplicated backups on local disk or S3, and manifests alone cannot restore without their blobs. [Repository encryption](../USAGE.md#encrypted-repositories) is optional, so keep and test an independent recovery key. On a running server, **Backups** and `POST /$/backups/{ds}` with repository JSON queue a `202` single-dataset backup task ([API.md](../API.md#backup-routes)), while an empty body on that path writes a Fuseki N-Quads dump. `POST /$/repositories/{repo}/backups` and `POST /$/server/backups` publish multi-dataset and whole-server state as one atomic run ([backup runs](../API.md#backup-runs)), `POST /$/repositories/{repo}/copy` and `sparkles repo copy` transfer verified backups between repositories, and `--server URL` drives the same routes remotely. Repository registrations can require FastCDC vocabulary chunking and S3 storage-class or Object Lock policies, and [lifecycle policies](../API.md#lifecycle-policies) schedule recurring captures and retention.
 
 ### Test a restore

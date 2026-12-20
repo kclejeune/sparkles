@@ -12,6 +12,9 @@
 //! dataset's own settings ([`CompactionSettings`]) live in `compaction.json`. The server
 //! runs the policy; the C13 spec has the design.
 
+mod scheduler;
+pub use scheduler::{AutoCompactionOptions, CompactionScheduler};
+
 use super::link::{LINK_FILE, LinkFile, OVERLAY_FILE, Overlay, Segment};
 use super::partial::{self, PartialMode};
 use super::*;
@@ -244,7 +247,7 @@ impl CompactionPolicy {
         }
     }
 
-    /// The delta size at which the relative trigger fires for a base of `base_quads`
+    /// The upper bound on the relative trigger for a base of `base_quads`
     /// (capped by the absolute trigger).
     pub fn threshold(&self, base_quads: u64) -> u64 {
         let rel = self
@@ -255,6 +258,24 @@ impl CompactionPolicy {
             0 => rel,
             max => rel.min(max),
         }
+    }
+
+    /// Count deletions twice and allow for one more scheduler tick of writes.
+    /// The estimate uses net delta growth since the first pending commit, only
+    /// for a stream of commits still active in the last second. A single large
+    /// transaction or a missing clock is not evidence of sustained pressure.
+    /// Each adjustment can consume at most half the room above the floor.
+    pub fn effective_threshold(&self, m: &CompactionMeasures) -> u64 {
+        let ceiling = self.threshold(m.base_quads);
+        let room = ceiling.saturating_sub(self.min_delta_quads.max(1));
+        let deletes = m.delta_deletes.min(m.delta_quads).min(room / 2);
+        let growth = match (m.oldest_change_ms, m.idle_ms) {
+            (Some(age), Some(idle)) if idle < 1000 && m.head.saturating_sub(m.base_seq) >= 2 => {
+                (u128::from(m.delta_quads) * 1000 / u128::from(age.max(1000))) as u64
+            }
+            _ => 0,
+        };
+        ceiling - deletes - growth.min((room - deletes) / 2)
     }
 
     /// Whether a compaction is due, and why (the first trigger that fires). It does not
@@ -275,13 +296,15 @@ impl CompactionPolicy {
                 ),
             );
         }
-        let threshold = self.threshold(m.base_quads);
+        let threshold = self.effective_threshold(m);
         if delta >= threshold {
             return t(
                 TriggerKind::Ratio,
                 format!(
-                    "delta of {delta} quads reached {threshold} ({} + {} x {} base quads)",
-                    self.min_delta_quads, self.delta_ratio, m.base_quads
+                    "delta of {delta} quads reached {threshold} ({} deletes, {} base quads, ceiling {})",
+                    m.delta_deletes,
+                    m.base_quads,
+                    self.threshold(m.base_quads)
                 ),
             );
         }
@@ -454,6 +477,8 @@ pub(crate) struct Track {
     pub running: AtomicBool,
     /// the generation number a background compaction builds (0: none)
     pub reserved: AtomicU32,
+    /// Only the embedded scheduler holds a strong registration.
+    scheduler: Mutex<std::sync::Weak<()>>,
     /// the dataset's own settings
     pub settings: Mutex<CompactionSettings>,
     /// the published rebuilds since the store was opened
@@ -469,6 +494,7 @@ impl Track {
             rebuilding: AtomicUsize::new(0),
             running: AtomicBool::new(false),
             reserved: AtomicU32::new(0),
+            scheduler: Mutex::default(),
             settings: Mutex::new(CompactionSettings::default()),
             rebuilds: RebuildStats::default(),
         }
@@ -1047,8 +1073,8 @@ impl Store {
         let since = |ms: i64| (ms != NONE).then(|| now.saturating_sub(ms).max(0) as u64);
         // a linked branch counts its own changes, those since its starting commit, for
         // the delta-size triggers: the delta it inherited is not its to compact away
-        let inherited = snap.generation.linked().map_or(0, |l| {
-            (l.base_delta.inserts() + l.base_delta.deletes()) as u64
+        let (inherited_inserts, inherited_deletes) = snap.generation.linked().map_or((0, 0), |l| {
+            (l.base_delta.inserts() as u64, l.base_delta.deletes() as u64)
         });
         CompactionMeasures {
             generation: snap.generation.name.clone(),
@@ -1056,9 +1082,9 @@ impl Store {
             head: snap.commit,
             base_quads: snap.generation.meta.quads,
             delta_quads: ((snap.delta.inserts() + snap.delta.deletes()) as u64)
-                .saturating_sub(inherited),
-            delta_inserts: snap.delta.inserts() as u64,
-            delta_deletes: snap.delta.deletes() as u64,
+                .saturating_sub(inherited_inserts + inherited_deletes),
+            delta_inserts: (snap.delta.inserts() as u64).saturating_sub(inherited_inserts),
+            delta_deletes: (snap.delta.deletes() as u64).saturating_sub(inherited_deletes),
             delta_bytes: delta_bytes(&snap.delta)
                 + snap.generation.dvocab.with(|v| v.bytes()) as u64,
             wal_bytes: self.wal_bytes(),
@@ -5027,6 +5053,46 @@ mod tests {
         assert_eq!(t.kind, TriggerKind::MaxDelta);
         // nothing to compact
         assert_eq!(p.verdict(&m(0, 0)), None);
+    }
+
+    #[test]
+    fn pressure_and_deletions_reduce_only_the_room_above_the_floor() {
+        let p = CompactionPolicy::default();
+        for (base, ceiling) in [(0, 10_000), (1_000_000, 60_000), (1_000_000_000, 1_000_000)] {
+            let mut x = m(base, (10_000 + ceiling) / 2);
+            assert_eq!(p.effective_threshold(&x), ceiling);
+            assert_eq!(p.verdict(&x).is_some(), base == 0);
+            x.delta_deletes = x.delta_quads;
+            assert_eq!(p.effective_threshold(&x), x.delta_quads);
+            assert_eq!(p.verdict(&x).unwrap().kind, TriggerKind::Ratio);
+            x.delta_deletes = 0;
+            x.oldest_change_ms = Some(900);
+            x.idle_ms = Some(0);
+            assert_eq!(p.effective_threshold(&x), ceiling);
+            x.head = 2;
+            assert_eq!(p.effective_threshold(&x), x.delta_quads);
+            assert!(p.verdict(&x).is_some());
+            x.idle_ms = Some(1000);
+            assert_eq!(p.effective_threshold(&x), ceiling);
+        }
+        let mut x = m(u64::MAX, 5);
+        x.delta_deletes = 5;
+        let capped = p.with(&CompactionSettings {
+            max_delta_quads: Some(5),
+            ..Default::default()
+        });
+        assert_eq!(capped.effective_threshold(&x), 5);
+        assert_eq!(capped.verdict(&x).unwrap().kind, TriggerKind::MaxDelta);
+        x.delta_quads = 9_999;
+        assert!(p.verdict(&x).is_none());
+        let unlimited = p.with(&CompactionSettings {
+            max_delta_quads: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(
+            unlimited.effective_threshold(&x),
+            unlimited.threshold(x.base_quads) - 5
+        );
     }
 
     #[test]

@@ -113,7 +113,7 @@ Sparkles provides optional encryption for temporary query spill files (`sparkles
 
 Sparkles compacts generations online and supports copy-on-write cloning and read-only auditing:
 
-- **Online and auto compaction:** Builds `gen-NNNN` while writes continue, rewriting only changed blocks when no new vocabulary terms arrive and swapping `CURRENT` atomically. Auto compaction triggers on delta, WAL, age, or idle thresholds while deferring to loads and backups ([API.md](../API.md#automatic-compaction)).
+- **Online and auto compaction:** Builds `gen-NNNN` while writes continue, rewriting only changed blocks when no new vocabulary terms arrive and swapping `CURRENT` atomically. Server and opt-in embedded workers adapt to deletions and write pressure, respect WAL, age and idle limits and defer to loads and backups ([API.md](../API.md#automatic-compaction)).
 - **Clones, dumps, audits:** `sparkles clone` and `POST /$/datasets/{ds}/clone` fork snapshots with fresh UUIDs via reflink or copy. `sparkles dump` exports compressed N-Quads ([backups](../operations/README.md#backups)); `sparkles check` audits indexes, vocabulary, WAL, and derived indexes read-only ([USAGE.md](../USAGE.md#checking-a-database)).
 
 Crash recovery removes incomplete build directories, renames stray generations above `CURRENT`, and refuses directories missing `CURRENT`.

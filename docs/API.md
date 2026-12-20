@@ -972,8 +972,8 @@ on it.
 
 | Setting | Default | Trigger |
 |---|---|---|
-| `minDeltaQuads` | 10,000 | The floor. The quad-count and idle triggers need a delta at least this large. |
-| `deltaRatio` | 0.05 | The delta (inserted plus deleted quads) reaches `minDeltaQuads + deltaRatio × base quads`. |
+| `minDeltaQuads` | 10,000 | The relative and idle triggers need a delta at least this large. |
+| `deltaRatio` | 0.05 | The relative trigger adapts up to `minDeltaQuads + deltaRatio × base quads`. |
 | `maxDeltaQuads` | 1,000,000 | The delta reaches this size, whatever the base. |
 | `maxDeltaMb` | 512 | The delta and its new terms take about this many MiB of memory. |
 | `maxWalMb` | 1024 | The write-ahead log of the current generation passes this many MiB. |
@@ -983,7 +983,17 @@ on it.
 | `enabled` | `true` | Automatic compaction for the dataset. |
 | `partial` | `auto` | Whether a compaction may rewrite only the blocks its delta touches: `auto`, `off` or `always` (see below). It applies to manual compactions too. |
 
-A `0` turns off the size, idle and age triggers. The server's flags (`--auto-compact-*`,
+The relative threshold starts at the smaller of the ratio formula and the
+enabled absolute limit. Each deletion lowers it by one quad, up to half the
+distance to the floor. If at least two commits are pending and the latest
+arrived less than a second ago, the scheduler also subtracts one second of
+estimated growth, up to half the remaining distance. Growth is the current
+delta divided by the age of its oldest change in seconds, with a minimum
+divisor of one. For example, a million base quads give a ceiling of 60,000
+with the defaults. A delta of 35,000 deletions already reaches the adjusted
+threshold. The absolute trigger still applies if set below the floor.
+
+A `0` turns off the corresponding absolute size, idle or age trigger. The server's flags (`--auto-compact-*`,
 see [USAGE.md](USAGE.md#automatic-compaction)) give the defaults, and a dataset's own
 settings override them. `--no-auto-compact` turns it off for every dataset.
 
@@ -7701,6 +7711,30 @@ in-memory dataset (`409 not-managed`), because it always produces a database dir
 To get the data back into memory, create an in-memory dataset and load a dump of the
 restored one into it. While the in-memory source is still running, it holds the dataset
 id, so `identity: "auto"` gives the restored copy a new id with `forkedFrom`.
+
+### Protected S3 versions
+
+These repository routes require `server-admin`. A scoped token needs the
+unqualified `sparkles:admin` scope. The repository must use S3 Object Lock.
+
+| Method and path | Result |
+|---|---|
+| `GET /$/repositories/{repo}/protected/{backup}` | Returns the current protected version inventory. Save it outside the repository while the backup is trusted. |
+| `POST /$/repositories/{repo}/protected/{backup}/check` | Accepts the inventory and returns `{"shadowedObjects":[]}` with any changed or hidden keys in the array. |
+| `POST /$/repositories/{repo}/protected/{backup}/restore` | Accepts `{"inventory": …, "target":"recovered"}` and returns a cancellable `202` restore task. The target must be a new dataset name. |
+
+POST bodies require `application/json` and fit within both 16 MiB and the
+admin body limit. Export reserves room for a compact restore request with a
+64-character target name. An inventory that cannot fit returns `413 inventory-too-large`.
+A missing manifest or manifest version returns `404 no-such-backup`.
+The inventory records format 1, repository and backup IDs,
+the backup name, the manifest version and stored SHA-256 digest, and a map of
+blob IDs to version IDs. Checking verifies the pinned manifest, exact blob set
+and retention metadata without downloading blob contents. Restore reads the
+pinned versions, verifies payloads and runs a full database check before
+publishing a new identity. It leaves every S3 version in place. A read-only
+server refuses restores. [Offline recovery](USAGE.md#recover-protected-s3-versions)
+also supports whole runs.
 
 ### Backup types
 

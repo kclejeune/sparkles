@@ -293,7 +293,7 @@ pub(super) fn backup_blocked(st: &AppState, ds: &Dataset, commit: u64) -> sparkl
 pub struct RestoreArgs {
     pub repo: String,
     pub backup: String,
-    /// the backup's dataset id
+    pub protected: Option<sparkles_backup::ProtectedVersions>,
     /// the dataset to create, or to replace with `req.replace`
     pub target: String,
     pub req: RestoreRequest,
@@ -367,19 +367,35 @@ fn restore_in(
         .limits
         .min_free_disk_bytes
         .or(store_opts.min_free_disk_bytes);
-    let report = match st.catalog.download_restore(
-        &repo,
-        &a.backup,
-        &a.target,
-        &a.req,
-        &tmp,
-        store_opts,
-        &c.control(),
-    ) {
+    let download = if let Some(pins) = &a.protected {
+        // A protected restore always forks into a new name. Never consult the
+        // current manifest, including during identity checks.
+        let opts = sparkles_backup::RestoreOptions {
+            identity: sparkles_backup::Identity::New,
+            check: sparkles_backup::CheckLevel::Full,
+            store_opts,
+            ctl: c.clone(),
+            ..Default::default()
+        };
+        b.block_on(repo.restore_protected(pins, &tmp, &opts))?
+    } else {
+        st.catalog
+            .download_restore(
+                &repo,
+                &a.backup,
+                &a.target,
+                &a.req,
+                &tmp,
+                store_opts,
+                &c.control(),
+            )
+            .map_err(library_error)
+    };
+    let report = match download {
         Ok(report) => report,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&tmp);
-            return Err(library_error(e));
+            return Err(e);
         }
     };
     // a cancel before the swap leaves everything as it was

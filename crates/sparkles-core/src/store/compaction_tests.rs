@@ -991,6 +991,34 @@ fn settings_are_kept_in_compaction_json() {
 }
 
 #[test]
+fn linked_branch_threshold_discounts_only_its_own_deletions() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = Store::open(dir.path(), Default::default()).unwrap();
+    main.load_base(&[nt(10, 0)]).unwrap();
+    upd(&main, "DELETE DATA { <urn:s0> <urn:q> 0 }");
+    assert_eq!(main.compaction_measures().delta_deletes, 1);
+    main.create_branch("dev", &Default::default()).unwrap();
+    let dev = main.branch("dev").unwrap();
+    assert!(dev.snapshot().generation.linked().is_some());
+    let policy = CompactionPolicy {
+        min_delta_quads: 1,
+        delta_ratio: 0.1,
+        ..Default::default()
+    };
+    upd(&dev, "INSERT DATA { <urn:new> <urn:q> 1, 2, 3 }");
+    let mut m = dev.compaction_measures();
+    m.idle_ms = Some(1000); // Isolate deletion pressure from the write rate.
+    assert_eq!((m.delta_quads, m.delta_deletes), (3, 0));
+    assert_eq!(policy.effective_threshold(&m), 4);
+    assert!(policy.verdict(&m).is_none());
+    upd(&dev, "DELETE DATA { <urn:s1> <urn:q> 1 }");
+    let mut m = dev.compaction_measures();
+    m.idle_ms = Some(1000);
+    assert_eq!((m.delta_quads, m.delta_deletes), (4, 1));
+    assert_eq!(policy.effective_threshold(&m), 3);
+}
+
+#[test]
 fn measures_follow_commits_and_compactions() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");

@@ -80,6 +80,12 @@ pub struct Dataset {
     pub(crate) alias: Option<Arc<str>>,
 }
 
+impl AsRef<Store> for Dataset {
+    fn as_ref(&self) -> &Store {
+        self.store()
+    }
+}
+
 /// Shared only by Dataset handles, never by the views worker or its host.
 pub(crate) struct DatasetLifetime(StateReference);
 
@@ -2251,6 +2257,16 @@ impl Dataset {
     /// Drop the cached query results.
     pub fn clear_cache(&self) {
         self.inner.store.result_cache().clear();
+    }
+
+    /// Start automatic compaction for this dataset. Keep the returned guard
+    /// for as long as the worker should run. Dropping it cancels and joins the
+    /// worker and releases its dataset handle.
+    pub fn auto_compact(
+        &self,
+        options: crate::store::AutoCompactionOptions,
+    ) -> Result<crate::store::CompactionScheduler> {
+        crate::store::CompactionScheduler::start(self.clone(), options)
     }
 
     /// Merge updates into a freshly built index generation (TDB2 compaction).

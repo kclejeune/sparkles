@@ -2709,3 +2709,58 @@ fn restored_server_sends_no_embeddings_until_reinstated() {
     wait_for_request();
     assert_eq!(mock.state().inputs, ["private text"]);
 }
+
+#[path = "../../../sparkles-backup/tests/common/protected.rs"]
+mod protected;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protected_inventory_recovers_shadowed_versions_without_overwriting() {
+    let fixture = protected::Fixture::create().await;
+    let home = fixture.home.path();
+    let config = home.join("backup.toml");
+    std::fs::write(&config, &fixture.config).unwrap();
+    let run = |cmd, args: &[&str], code| {
+        let mut argv = vec![
+            "backup",
+            cmd,
+            "--repo",
+            "test",
+            "--backup-config",
+            s(&config),
+            "--json",
+        ];
+        argv.extend_from_slice(args);
+        expect(home, &argv, code)
+    };
+    let export = run("export-protected", &["--name", "good"], 0);
+    let file = home.join("inventory.json");
+    std::fs::write(&file, &export.stdout).unwrap();
+    let check = || ["--inventory", s(&file)];
+    assert_eq!(
+        json_of(&run("check-protected", &check(), 0))["shadowedObjects"],
+        serde_json::json!([])
+    );
+    let keys = fixture.shadow(&json_of(&export));
+    let output = run("verify-protected", &check(), 2);
+    assert_eq!(json_of(&output)["shadowedObjects"], serde_json::json!(keys));
+    let target = home.join("recovered");
+    let restore = ["--inventory", s(&file), "--to", s(&target)];
+    let mut dry = restore.to_vec();
+    dry.push("--dry-run");
+    run("restore-protected", &dry, 2);
+    assert!(!target.exists());
+    run("restore-protected", &restore, 0);
+    let recovered = sparkles::Dataset::open(&target).unwrap();
+    assert_eq!(
+        recovered.dataset_id(),
+        sparkles::Dataset::open(home.join("original"))
+            .unwrap()
+            .dataset_id()
+    );
+    assert!(recovered.ask("ASK { <urn:good> <urn:p> 7 }").unwrap());
+    drop(recovered);
+    run("restore-protected", &restore, 1);
+    run("check-protected", &check(), 2);
+    std::fs::write(&file, b"{}").unwrap();
+    assert!(stderr(&run("check-protected", &check(), 1)).contains("invalid Object Lock inventory"));
+}
