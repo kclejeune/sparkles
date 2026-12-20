@@ -6065,14 +6065,17 @@ A governed vocabulary still requires its own [change request](#change-requests).
 
 A request merge records `sparkles:merge-request:{id}:{revision}` as its commit
 message. Ordinary writes cannot use that prefix. Recovery checks the approved
-revision, target commit slot and source parent together. If a request update
+revision, target commit slot and source parent together. History retention keeps
+the marker until the registry records completion. A merge still returns success
+if recovery has already completed or pruned its request. If a request update
 meets a busy non-main target writer, the server can return `503 writer-busy`.
 Read the current request before retrying.
 
 The dataset stores up to 4,096 requests in 16 MiB, with a 1 MiB limit per request
 including its reviews and verdict. The registry reserves space for approval and
 closure. Before pruning, it records completed merges whose final request update
-was interrupted. When space runs short it removes the oldest merged, rejected or archived
+was interrupted. Recovery skips targets it cannot open and leaves those requests
+unchanged. When space runs short it removes the oldest merged, rejected or archived
 requests first. If open requests alone fill the registry, creation fails until a
 request closes.
 

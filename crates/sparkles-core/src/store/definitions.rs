@@ -76,7 +76,7 @@ impl Store {
                         kind: kind.id,
                         path: kind.path(&r.id.to_string()),
                         format: 1,
-                        bytes: serde_json::to_vec(&r)
+                        bytes: serde_json::to_vec(r.as_ref())
                             .map_err(|e| Error::invalid(e.to_string()))?
                             .into(),
                     });

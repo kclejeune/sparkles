@@ -249,6 +249,31 @@ pub(super) fn files(root: &Path) -> Result<Vec<DefinitionFile>> {
 }
 
 impl Store {
+    // Retention holds the annotations lock. A rejection can hold the
+    // registry while checking annotations, so defer collection on contention.
+    pub(super) fn pending_request_marker(&self, seq: u64, message: &str) -> bool {
+        let Some(set) = self.branching.set() else {
+            return true;
+        };
+        let Some(requests) = set.requests.try_lock() else {
+            return true;
+        };
+        let Some(id) = message
+            .strip_prefix(ANNOTATION)
+            .and_then(|suffix| suffix.split_once(':'))
+            .and_then(|(id, _)| Uuid::parse_str(id).ok())
+        else {
+            return false;
+        };
+        requests.entries.get(&id).is_some_and(|(r, _)| {
+            r.status == Status::Approved
+                && r.dataset_id == self.owner_dataset_id()
+                && r.target_id == self.branch_id()
+                && r.target_head + 1 == seq
+                && r.marker() == message
+        })
+    }
+
     /// Only a direct merge of the reviewed candidate can produce the reserved
     /// annotation. No public write option carries a trusted commit message.
     pub(super) fn bind_merge_request(
@@ -327,6 +352,63 @@ impl Store {
             .map(|(r, _)| r.clone()))
     }
 
+    /// Finish a reviewed merge from the worker's own publication receipt.
+    /// Pressure recovery may have closed and then pruned the definition
+    /// before the worker resumes. Never recreate it from an old approval.
+    pub fn complete_merge_request(
+        &self,
+        id: Uuid,
+        revision: u64,
+        report: &crate::branch::MergeReport,
+    ) -> Result<()> {
+        let changed = || Error::PreconditionFailed("merge request publication changed".into());
+        let receipt = report.commit.as_ref().ok_or_else(changed)?;
+        let seq = receipt.commit.seq;
+        if !report.merged
+            || !receipt.committed
+            || report.target.seq.checked_add(1) != Some(seq)
+            || receipt.annotation.message.as_deref()
+                != Some(&format!("{ANNOTATION}{id}:{revision}"))
+        {
+            return Err(changed());
+        }
+        let Some(r) = self.merge_request(id)? else {
+            return Ok(());
+        };
+        let matches_proposal = |live: &MergeRequest| {
+            live.dataset_id == self.dataset_id()
+                && live.source_id == report.source.branch_id
+                && live.source_head == report.source.seq
+                && live.target_id == report.target.branch_id
+                && live.target_head == report.target.seq
+        };
+        let completed = |live: &MergeRequest| {
+            matches_proposal(live)
+                && live.status == Status::Merged
+                && live.commit == Some(seq)
+                && Some(live.revision) == revision.checked_add(1)
+        };
+        if completed(&r) {
+            return Ok(());
+        }
+        if r.status != Status::Approved || r.revision != revision || !matches_proposal(&r) {
+            return Err(changed());
+        }
+        let mut done = (*r).clone();
+        done.status = Status::Merged;
+        done.commit = Some(seq);
+        done.revision += 1;
+        self.failpoint("merge-request-before-completion");
+        match self.save_merge_request(done, &Default::default()) {
+            Err(Error::PreconditionFailed(_))
+                if self.merge_request(id)?.is_none_or(|live| completed(&live)) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     // A crash or disconnect can leave an approved definition behind a
     // committed merge. Open targets outside the registry and writer locks.
     // Each repair uses the normal revision check and durable replacement.
@@ -336,7 +418,15 @@ impl Store {
             if r.status != Status::Approved || r.archived(self) {
                 continue;
             }
-            let target = self.branch_until(&r.target, options)?;
+            let target = match self.branch_until(&r.target, options) {
+                Ok(target) => target,
+                Err(error) => {
+                    // Damage to one branch must not block unrelated requests.
+                    options.check()?;
+                    tracing::warn!(%error, request = %r.id, "cannot open merge request target for recovery");
+                    continue;
+                }
+            };
             let Some(seq) = r.merged_commit(self, &target)? else {
                 continue;
             };
@@ -720,6 +810,132 @@ mod tests {
         );
     }
 
+    fn evict_interrupted_merge(s: &Store) -> MergeRequest {
+        use super::super::branch_tests::apply;
+        let r = approved_release(s, 0);
+        publish(s, &r).unwrap();
+        let target = s.branch("release").unwrap();
+        let dev = s.branch("dev").unwrap();
+        if target.root().is_some() {
+            target
+                .set_retention(crate::history::Retention {
+                    keep_commits: Some(1),
+                    keep_age_ms: None,
+                    max_bytes: Some(1),
+                })
+                .unwrap();
+        }
+        for i in 0..5 {
+            apply(&dev, &format!("+<urn:later{i}> <urn:p> <urn:o> ."));
+            s.merge("dev", "release", &Default::default()).unwrap();
+            if target.root().is_some() {
+                target.compact().unwrap();
+            }
+        }
+        if target.root().is_some() {
+            target.history_tick().unwrap();
+            target
+                .set_catalog_horizon(crate::history::CatalogHorizon {
+                    keep_commits: Some(1),
+                    keep_age_ms: None,
+                })
+                .unwrap();
+        }
+        assert!(target.commit(r.target_head + 1).is_none());
+        r
+    }
+
+    fn verify_evicted_merge(s: &Store, r: &MergeRequest) {
+        let target = s.branch("release").unwrap();
+        let seq = r.target_head + 1;
+        assert_eq!(r.merged_commit(s, &target).unwrap(), Some(seq));
+        assert!(matches!(reject(s, r), Err(Error::PreconditionFailed(_))));
+        s.recover_completed_requests(&Default::default()).unwrap();
+        let done = s.merge_request(r.id).unwrap().unwrap();
+        assert_eq!(done.status, Status::Merged);
+        assert_eq!(done.commit, Some(seq));
+        assert_eq!(done.reserve(), 0);
+    }
+
+    #[test]
+    fn merge_request_proof_survives_memory_eviction_until_recovery() {
+        let s = Store::in_memory(StoreOptions {
+            memory_commit_ring: 2,
+            ..Default::default()
+        });
+        let r = evict_interrupted_merge(&s);
+        verify_evicted_merge(&s, &r);
+        let dev = s.branch("dev").unwrap();
+        super::super::branch_tests::apply(&dev, "+<urn:next> <urn:p> <urn:o> .");
+        s.merge("dev", "release", &Default::default()).unwrap();
+        assert!(
+            s.branch("release")
+                .unwrap()
+                .annotation(r.target_head + 1)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn merge_request_proof_survives_catalog_pruning_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ds");
+        let s = Store::open(&path, Default::default()).unwrap();
+        let r = evict_interrupted_merge(&s);
+        drop(s);
+        let reopened = Store::open(&path, Default::default()).unwrap();
+        verify_evicted_merge(&reopened, &r);
+        drop(reopened);
+        let reopened = Store::open(&path, Default::default()).unwrap();
+        assert_eq!(
+            reopened.merge_request(r.id).unwrap().unwrap().status,
+            Status::Merged
+        );
+    }
+
+    #[test]
+    fn merge_request_recovery_skips_a_damaged_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ds");
+        let s = Store::open(&path, Default::default()).unwrap();
+        let damaged = approved_release(&s, 0);
+        let other = proposal(&s, 1);
+        let id = other.id;
+        s.save_merge_request(other.clone(), &Default::default())
+            .unwrap();
+        approve(&s, other);
+        publish(&s, &s.merge_request(id).unwrap().unwrap()).unwrap();
+        let root = s.branch("release").unwrap().root().unwrap().to_owned();
+        drop(s);
+        std::fs::write(root.join("CURRENT"), "invalid").unwrap();
+        let reopened = Store::open(&path, Default::default()).unwrap();
+        assert!(reopened.branch("release").is_err());
+        reopened
+            .recover_completed_requests(&Default::default())
+            .unwrap();
+        assert_eq!(
+            reopened.merge_request(id).unwrap().unwrap().status,
+            Status::Merged
+        );
+        assert_eq!(
+            reopened.merge_request(damaged.id).unwrap().unwrap().status,
+            Status::Approved
+        );
+    }
+
+    #[test]
+    fn merge_request_worker_accepts_only_the_recovered_publication() {
+        let s = Store::in_memory(Default::default());
+        let r = approved_release(&s, 0);
+        let crate::branch::MergeOutcome::Merged(mut report) = publish(&s, &r).unwrap() else {
+            panic!("the reviewed merge must publish");
+        };
+        s.recover_completed_requests(&Default::default()).unwrap();
+        s.complete_merge_request(r.id, r.revision, &report).unwrap();
+        report.source.seq += 1;
+        assert!(s.complete_merge_request(r.id, r.revision, &report).is_err());
+    }
+
     #[test]
     fn merge_request_lost_completion_is_prunable_at_count_limit() {
         let s = Store::in_memory(Default::default());
@@ -732,9 +948,14 @@ mod tests {
             s.save_merge_request(proposal(&s, MAX_REQUESTS), &Default::default())
                 .is_err()
         );
-        publish(&s, &r).unwrap();
+        let crate::branch::MergeOutcome::Merged(mut report) = publish(&s, &r).unwrap() else {
+            panic!("the reviewed merge must publish");
+        };
         s.save_merge_request(proposal(&s, MAX_REQUESTS), &Default::default())
             .unwrap();
+        s.complete_merge_request(r.id, r.revision, &report).unwrap();
+        report.commit.as_mut().unwrap().annotation.message = None;
+        assert!(s.complete_merge_request(r.id, r.revision, &report).is_err());
         assert!(s.merge_request(r.id).unwrap().is_none());
         assert_eq!(s.merge_requests().unwrap().len(), MAX_REQUESTS);
     }

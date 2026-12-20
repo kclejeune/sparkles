@@ -76,6 +76,10 @@ branches = ["main"]
 }
 
 fn server() -> Srv {
+    server_with_kind(DbType::Persistent)
+}
+
+fn server_with_kind(kind: DbType) -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let mut st = AppState::new(
         &dir.path().join("data"),
@@ -92,7 +96,7 @@ fn server() -> Srv {
     ));
     sparkles_runtime::settings::server::start(&mut st, None, &Default::default()).unwrap();
     let st = Arc::new(st);
-    st.create("ds", DbType::Persistent).unwrap();
+    st.create("ds", kind).unwrap();
     st.set_phase(sparkles_runtime::obs::Phase::Ready);
     let store = &st.get("ds").unwrap().store;
     store
@@ -1223,6 +1227,93 @@ async fn protected_merge_requests_bind_the_approval_and_check_branch_access() {
     assert_eq!(r["status"], "merged", "{r}");
     assert_eq!(r["commit"], s.head("main"));
     assert_eq!(r["reviews"][0]["by"], "user:rev");
+}
+
+#[tokio::test]
+async fn merge_request_http_completion_survives_concurrent_recovery_and_pruning() {
+    use sparkles::store::merge_requests::Status;
+    use uuid::Uuid;
+
+    for prune in [false, true] {
+        let s = server_with_kind(DbType::Mem);
+        s.edit("ed", "dev", "urn:New").await;
+        let path = "/$/merge-requests/ds";
+        let (code, proposal) = s
+            .call(
+                "POST",
+                path,
+                "ed",
+                json!({"title":"Class","source":"dev","review":true}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::CREATED, "{proposal}");
+        let id: Uuid = proposal["id"].as_str().unwrap().parse().unwrap();
+        let item = format!("{path}/{id}");
+        let (code, review) = s
+            .call(
+                "POST",
+                &format!("{item}/reviews"),
+                "rev",
+                json!({"revision":1,"verdict":"approve"}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK, "{review}");
+        let ds = s.st.get("ds").unwrap();
+        let store = &ds.store;
+        let mut draft = (*store.merge_request(id).unwrap().unwrap()).clone();
+        let seq = draft.target_head + 1;
+        draft.status = Status::Draft;
+        draft.revision = 1;
+        draft.reviews.clear();
+        draft.created = "9999-01-01".into();
+        for _ in 1..4096 {
+            draft.id = Uuid::new_v4();
+            store
+                .save_merge_request(draft.clone(), &Default::default())
+                .unwrap();
+        }
+        // Interleave another admission after the worker sees the approval
+        // but before its compare-and-replace. Updating only needs recovery,
+        // while inserting also prunes the just-completed request.
+        store.set_failpoint(
+            "merge-request-before-completion",
+            Some(Arc::new(move |store| {
+                let mut next = draft.clone();
+                next.target_head = seq;
+                if prune {
+                    next.id = Uuid::new_v4();
+                } else {
+                    next.revision += 1;
+                    next.status = Status::Rejected;
+                }
+                store.save_merge_request(next, &Default::default()).unwrap();
+                let live = store.merge_request(id).unwrap();
+                if prune {
+                    assert!(live.is_none());
+                } else {
+                    assert_eq!(live.unwrap().status, Status::Merged);
+                }
+            })),
+        );
+        let (code, response) = s
+            .call(
+                "POST",
+                &format!("{item}/merge"),
+                "rev",
+                json!({"revision":2}),
+            )
+            .await;
+        store.set_failpoint("merge-request-before-completion", None);
+        assert_eq!(code, StatusCode::OK, "{response}");
+        assert_eq!(s.head("main"), seq);
+        let live = store.merge_request(id).unwrap();
+        assert_eq!(live.is_none(), prune);
+        if let Some(live) = live {
+            assert_eq!(live.status, Status::Merged);
+            assert_eq!(live.commit, Some(seq));
+            assert_eq!(live.revision, 3);
+        }
+    }
 }
 
 #[tokio::test]

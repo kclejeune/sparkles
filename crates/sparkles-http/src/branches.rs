@@ -2167,6 +2167,11 @@ pub async fn execute(
             ))
         }
         Ok(MergeOutcome::UpToDate(r)) => {
+            if o.merge_request.is_some() {
+                return Err(crate::merge_requests::refused(
+                    "the request's merge could not be verified",
+                ));
+            }
             let mut doc = op.json(&r, None);
             if requested {
                 if r.target.branch_id != tds.store.branch_id() {
@@ -2196,7 +2201,13 @@ pub async fn execute(
             let stale = reasoned && (r.inserted + r.deleted) > 0;
             let seq = r.commit.as_ref().map_or(r.target.seq, |c| c.commit.seq);
             let resp = Json(op.json(&r, Some(stale))).into_response();
-            Ok(with_report(resp, ds.store.owner_dataset_id(), &r, seq))
+            let response = with_report(resp, ds.store.owner_dataset_id(), &r, seq);
+            if let Some((id, revision)) = o.merge_request {
+                // Publication has already been counted and audited. A definition
+                // write failure must not be logged as a refused merge.
+                blocking(move || Ok(ds.store.complete_merge_request(id, revision, &r)?)).await?;
+            }
+            Ok(response)
         }
     }
 }

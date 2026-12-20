@@ -7076,7 +7076,9 @@ impl Store {
         let n = self.catalog.lock().prune_before(cutoff)?;
         {
             let mut a = self.annotations.lock();
-            let pruned = a.prune_before(cutoff, self.dataset_id());
+            let pruned = a.prune_before(cutoff, self.dataset_id(), |seq, message| {
+                self.pending_request_marker(seq, message)
+            });
             let (_, now) = a.take_prealloc();
             self.quota.account_annotations(self.dataset_id(), now, None);
             pruned?;
@@ -7371,12 +7373,16 @@ impl Store {
         crate::annotations::Annotation { message, digest }
     }
 
-    /// In-memory stores keep annotations only for the commits their catalog keeps.
+    /// In-memory stores retain catalog annotations and pending merge request proofs.
     fn forget_annotations(&self, commit: &CommitInfo) {
         if self.root.is_none()
             && let Some(first) = self.catalog.lock().first()
         {
-            self.annotations.lock().forget_before(first.seq, commit);
+            self.annotations
+                .lock()
+                .forget_before(first.seq, commit, |seq, message| {
+                    self.pending_request_marker(seq, message)
+                });
         }
     }
 

@@ -191,7 +191,11 @@ Publication verifies approval and runs the ordinary merge checks again. An OIDC
 or proxy approver must perform the merge. The candidate and second parent use
 the reviewed source commit even when the branch advances during the gate. Recovery
 checks the reserved request ID and revision marker, target slot and source parent.
-Ordinary writes cannot supply the marker. Mutations check the target writer and
+Ordinary writes cannot supply the marker. Memory eviction and catalog pruning
+preserve it for pending approvals. The merge worker checks its receipt so that
+concurrent recovery and pruning cannot turn a published merge into a failed
+revision check. Recovery skips unreadable targets and continues with other
+requests. Mutations check the target writer and
 pending publication before changing a request. A file rename replaces the live
 registry entry before the directory sync, so a sync failure cannot revive an
 earlier approval.

@@ -38,7 +38,7 @@ fn missing() -> ApiError {
     )
 }
 
-fn refused(reason: &str) -> ApiError {
+pub(crate) fn refused(reason: &str) -> ApiError {
     err_code(StatusCode::CONFLICT, "merge-request-state", reason)
 }
 
@@ -422,16 +422,7 @@ async fn merge(
         source: ask.source,
         target: ask.target,
     };
-    let response =
-        branches::execute(&st, &p, &name, ds.clone(), &headers, &value, op, o, false).await?;
-    blocking(move || {
-        let completed = completed_request(&ds, &r)?
-            .ok_or_else(|| refused("the request's merge could not be verified"))?;
-        ds.store
-            .save_merge_request(completed, &Default::default())?;
-        Ok(response)
-    })
-    .await
+    branches::execute(&st, &p, &name, ds, &headers, &value, op, o, false).await
 }
 
 // A merge has one possible slot. Both its source and its request marker must
