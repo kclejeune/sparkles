@@ -1328,3 +1328,40 @@ fn triple_term_keys_name_generated_blank_nodes() {
         "a malformed key"
     );
 }
+
+#[test]
+fn replay_rejects_dataset_and_volatile_reads_in_the_compiled_program() {
+    let blocked = |ttl: &str| {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                format!("{PREFIXES}{ttl}").into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let p = program(&store.snapshot(), &fixpoint(), &[Id::DEFAULT_GRAPH]).unwrap();
+        assert!(p.plan.reason.is_some(), "{ttl}");
+    };
+    for clause in [
+        "FROM <urn:ref> WHERE { $this <urn:p> ?v }",
+        "WHERE { GRAPH ?g { $this <urn:p> ?v } }",
+        "WHERE { FILTER EXISTS { GRAPH <urn:ref> { $this <urn:p> ?x } } BIND(1 AS ?v) }",
+        "WHERE { BIND(NOW() AS ?v) }",
+        "WHERE { BIND(RAND() AS ?v) }",
+        "WHERE { BIND(UUID() AS ?v) }",
+    ] {
+        blocked(&format!("ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+            sh:rule [ a sh:SPARQLRule ; sh:construct '''CONSTRUCT {{ $this <urn:seen> ?v }} {clause}''' ] ."));
+    }
+    blocked("ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+        sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate ex:p ; sh:object ex:b ;
+            sh:condition [ sh:sparql [ sh:select '''SELECT $this WHERE { GRAPH <urn:ref> { $this <urn:p> ?x } }''' ] ] ] .");
+    blocked("ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+        sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate ex:p ; sh:object [ sh:sparqlExpr 'RAND()' ] ] .");
+    blocked(
+        "ex:Person <http://spinrdf.org/spin#rule> ex:rule .
+        ex:rule a <http://spinrdf.org/sp#Construct> ; <http://spinrdf.org/sp#text> '''
+            CONSTRUCT { ?this <urn:seen> ?v } WHERE { GRAPH <urn:ref> { ?this <urn:p> ?v } }''' .",
+    );
+}

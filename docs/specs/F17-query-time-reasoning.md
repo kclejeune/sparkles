@@ -1171,8 +1171,12 @@ A masked view never borrows or publishes this state. A missing checkpoint, a cha
 stage, more than 100,000 changed quads or a refused maintenance attempt can require
 fresh evaluation. Programs with list dependencies, generated values, negation or
 declared relations use ordinary demand evaluation. The request pays for the private
-candidate while the cache holds the old rows. The differential test in `query.rs`
-checks actual advancement and compares every reachable pair with a fresh run.
+candidate and the compacted result while the cache holds the old rows. The
+session keeps its seed graph intact until the entire result and its proof records
+fit. A memory refusal releases the private graphs before ordinary evaluation
+starts. Copying rows and repacking proofs poll the request's cancellation check.
+The differential test in `query.rs` checks actual advancement and compares every
+reachable pair with a fresh run.
 
 ### The OWL 2 QL check
 

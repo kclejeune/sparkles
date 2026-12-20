@@ -429,14 +429,10 @@ pub(super) fn split(
                 stack.push((inner, scope));
             }
             G::Values { .. } => {}
-            // An empty or optional body can observe the existence of the
-            // graph itself. Even an unrelated predicate can create it.
-            G::Graph {
-                name: NamedNodePattern::NamedNode(_),
-                inner,
-            } if matches!(inner.as_ref(), G::Bgp { patterns } if !patterns.is_empty()) => {
-                stack.push((inner, &[]))
-            }
+            // The guard filters its change set to the selected data graphs.
+            // Even a constant GRAPH can read outside that set, including via
+            // the ARQ union and default aliases.
+            G::Graph { .. } => return Err(Fallback::Sparql),
             _ => return Err(Fallback::Sparql),
         }
     }
@@ -452,21 +448,23 @@ mod tests {
     }
 
     #[test]
-    fn graph_existence_cannot_be_decided_by_a_predicate_watch() {
-        for body in ["", "OPTIONAL { ?s <urn:p> ?o }"] {
-            let query = parse(&format!(
-                "SELECT $this WHERE {{ GRAPH <urn:g> {{ {body} }} }}"
-            ));
-            assert!(matches!(
-                split(&query, &[("this", Vec::new())], &mut Vec::new()),
-                Err(Fallback::Sparql)
-            ));
+    fn graph_membership_cannot_be_decided_by_a_predicate_watch() {
+        for name in [
+            "urn:ref",
+            "urn:x-arq:DefaultGraph",
+            "urn:x-arq:UnionGraph",
+            "urn:x-sparkles:inferred",
+        ] {
+            for body in ["", "OPTIONAL { ?s <urn:p> ?o }", "$this <urn:p> ?o"] {
+                let query = parse(&format!(
+                    "SELECT $this WHERE {{ GRAPH <{name}> {{ {body} }} }}"
+                ));
+                assert!(matches!(
+                    split(&query, &[("this", Vec::new())], &mut Vec::new()),
+                    Err(Fallback::Sparql)
+                ));
+            }
         }
-        let query = parse("SELECT $this WHERE { GRAPH <urn:g> { $this <urn:p> ?o } }");
-        let mut watches = Vec::new();
-        split(&query, &[("this", Vec::new())], &mut watches).unwrap();
-        assert_eq!(watches.len(), 1);
-        assert_eq!(watches[0].predicate.as_str(), "urn:p");
     }
 
     #[test]

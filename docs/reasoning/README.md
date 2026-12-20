@@ -140,7 +140,9 @@ Query-time modes evaluate rules or rewrite queries without maintaining a materia
 For positive rules with stable demand seeds, the next query can advance a cached
 table through intervening inserts and deletes. Intermediate facts and proof records
 share the cache limit. A masked request derives from the caller's visible inputs.
-Eviction, changed rules or a changed set of seeds can require a fresh derivation.
+Eviction, changed rules, changed seeds or a memory refusal during restoration
+can require a fresh derivation. The Rust `why_demand` function withholds witnesses
+for `owl-ql` because the compiled rules omit the supporting ontology statements.
 
 ```sh
 curl -G http://localhost:3030/ds/sparql \

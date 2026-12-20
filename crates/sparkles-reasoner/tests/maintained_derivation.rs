@@ -4443,3 +4443,103 @@ fn nested_no_value_and_standalone_parity_use_complete_lower_strata() {
         );
     }
 }
+
+const SPIN_CALL: &str = "
+    @prefix spin: <http://spinrdf.org/spin#> .
+    @prefix spl: <http://spinrdf.org/spl#> .
+    @prefix sp: <http://spinrdf.org/sp#> .
+    ex:Person spin:rule ex:call .
+    ex:a a ex:Person .
+    ex:call a ex:Child ; ex:arg ex:old .
+    ex:Child rdfs:subClassOf ex:First .
+    ex:First a spin:ConstructTemplate ;
+      spin:constraint [ a spl:Argument ; spl:predicate ex:arg ] ;
+      spin:body [ a sp:Construct ; sp:text '''
+          CONSTRUCT { ?this <urn:first> ?arg } WHERE { ?this a <http://ex.org/Person> }''' ] .
+    ex:Second a spin:ConstructTemplate ;
+      spin:constraint [ a spl:Argument ; spl:predicate ex:arg ] ;
+      spin:body [ a sp:Construct ; sp:text '''
+          CONSTRUCT { ?this <urn:second> ?arg } WHERE { ?this a <http://ex.org/Person> }''' ] .";
+
+#[test]
+fn spin_named_template_argument() {
+    let (store, mut m) = shacl_af_after_full_run(SPIN_CALL, shacl_af_fixpoint());
+    let rep = shacl_af_maintained(
+        &store,
+        &mut m,
+        "DELETE DATA { ex:call ex:arg ex:old }; INSERT DATA { ex:call ex:arg ex:new }",
+    );
+    assert_eq!((rep.delta.derived_removed, rep.delta.derived_added), (1, 1));
+}
+
+#[test]
+fn spin_template_superclass() {
+    let (store, mut m) = shacl_af_after_full_run(SPIN_CALL, shacl_af_fixpoint());
+    let rep = shacl_af_maintained(
+        &store,
+        &mut m,
+        "DELETE DATA { ex:Child rdfs:subClassOf ex:First }; INSERT DATA { ex:Child rdfs:subClassOf ex:Second }",
+    );
+    assert_eq!((rep.delta.derived_removed, rep.delta.derived_added), (1, 1));
+}
+
+#[test]
+fn graph_membership_survives_earlier_order() {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, "ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+        sh:rule [ a sh:TripleRule ; sh:order 0 ; sh:subject sh:this ; sh:predicate ex:p ; sh:object ex:b ],
+                [ a sh:SPARQLRule ; sh:order 1 ; sh:construct '''
+                    PREFIX ex: <http://ex.org/>
+                    CONSTRUCT { $this ex:q ex:b } WHERE { GRAPH <urn:B> { $this ex:p ex:b } }''' ] .");
+    sparql_update(
+        &store,
+        "INSERT DATA { GRAPH <urn:B> { ex:x ex:other ex:y } }",
+    );
+    let mut m = ReasonerMaintainer::new(
+        Profile::ShaclAf(shacl_af_fixpoint()),
+        Extras::default(),
+        Inputs {
+            data_graphs: vec![GraphRef::Default, GraphRef::Named("urn:B".into())],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        m.maintain(&store, &parity_request())
+            .unwrap()
+            .inferred_total,
+        1
+    );
+    for op in ["INSERT", "DELETE"] {
+        let rep = shacl_af_maintained(
+            &store,
+            &mut m,
+            &format!("{op} DATA {{ GRAPH <urn:B> {{ ex:a ex:p ex:b }} }}"),
+        );
+        assert_eq!(rep.inferred_total, 1);
+        assert_eq!((rep.delta.derived_removed, rep.delta.derived_added), (1, 1));
+    }
+}
+
+#[test]
+fn external_graph_uses_full_evaluation() {
+    let (store, mut m) = shacl_af_after_full_run(
+        "ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+        sh:rule [ a sh:SPARQLRule ; sh:construct '''
+            PREFIX ex: <http://ex.org/>
+            CONSTRUCT { $this ex:q ex:b } WHERE { GRAPH <urn:ref> { $this ex:p ex:b } }''' ] .",
+        shacl_af_fixpoint(),
+    );
+    for (op, expected) in [("INSERT", 1), ("DELETE", 0)] {
+        let rep = shacl_af_step(
+            &store,
+            &mut m,
+            &format!("{op} DATA {{ GRAPH <urn:ref> {{ ex:a ex:p ex:b }} }}"),
+        );
+        assert_eq!(rep.executed_method, Method::Full);
+        assert_eq!(rep.inferred_total, expected);
+        assert!(matches!(
+            rep.fallback_reason,
+            Some(FallbackReason::RuleBlocker { .. })
+        ));
+    }
+}

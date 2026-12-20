@@ -625,6 +625,9 @@ impl Analyzer<'_, '_> {
         anchors: &[(&str, Vec<PropertyPath>)],
     ) -> Result<Vec<Dep>, Fallback> {
         if self.control.is_none() {
+            if query.dataset().is_some() {
+                return Err(Fallback::Sparql);
+            }
             if let Some(reads) = crate::localize::reads(query, anchors) {
                 return Ok(reads.into_iter().map(Dep::from).collect());
             }

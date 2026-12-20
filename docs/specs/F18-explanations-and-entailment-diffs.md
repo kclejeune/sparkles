@@ -568,8 +568,11 @@ quad keys. The demand session prepares the caller's graph and triple restriction
 before deriving any rows. The witness walk skips internal demand predicates and
 checks each asserted leaf in the selected graphs of the caller's snapshot. A missing
 or cyclic record, or specialization that could omit a schema premise, sends the
-request through the original rule search. A cut tree supplies no witness. The tree
-API retains its depth and alternative-proof semantics. No new HTTP fields are needed.
+request through the original rule search. A cut tree supplies no witness.
+The `owl-ql` translation compiles class and property inclusions into rules that
+omit the ontology premises. For this profile `why_demand` withholds the witness.
+The tree API retains its depth and alternative-proof semantics. No new HTTP fields
+are needed.
 
 The demand tests warm the unrestricted cache, deny the premise by predicate and by
 graph, replace both edges of the proof and remove its final support.

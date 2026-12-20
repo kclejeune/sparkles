@@ -1501,3 +1501,29 @@ fn why_demand_includes_schema_and_moves_between_selected_graphs() {
     update("DELETE DATA { GRAPH ex:other { ex:x a ex:C } }");
     assert!(witness().is_none());
 }
+
+#[test]
+fn owl_ql_does_not_omit_the_inclusion_from_support() {
+    use sparkles_incremental::{FactKey, prov::Atom};
+    let s = store("ex:C a owl:Class ; rdfs:subClassOf ex:B . ex:B a owl:Class . ex:x a ex:C .");
+    let qr = QueryReasoner::new(Profile::OwlQl, &Extras::default(), Inputs::default()).unwrap();
+    let input = DemandInput {
+        reasoner: &qr,
+        snap: s.snapshot(),
+        readable: None,
+    };
+    let root = [ex("x"), a(), ex("B")];
+    let opts = ExplainOptions::default();
+    assert!(matches!(
+        explain_demand(&input, &root, &opts).unwrap(),
+        Explained::Found { .. }
+    ));
+    if let Some(w) = sparkles_reasoner::explain::why_demand(&input, &root, &opts).unwrap() {
+        assert!(w.atoms().contains(&Atom::Fact(FactKey::of_terms(
+            &ex("C"),
+            &n(&format!("{RDFS}subClassOf")),
+            &ex("B"),
+            None,
+        ))));
+    }
+}

@@ -53,8 +53,11 @@ Named shapes graphs track staleness automatically. `spin:rule` requires an outer
 
 Maintained runs update local rules at affected nodes. They replay an order group when
 its rules read farther, use SPIN or property functions, or depend on an absence that
-the same group can change. A shape edit rebuilds the orders. Each group passes its
-net changes to the next one. The cache holds up to 64 orders per program.
+the same group can change. Edits to a named SPIN call or its template hierarchy
+trigger translation again. A later order can read an input graph change even when
+the union stays the same. Dataset clauses, graph reads beyond the inputs and
+volatile or unknown functions require a full run. The cache holds up to 64 orders
+per program.
 
 ## ShEx
 
@@ -102,7 +105,8 @@ With `--grandfather`, unrelated edits commit cleanly when an existing person lac
 The SHACL guard follows recursive references through both versions of the graph.
 A disconnected SPARQL pattern such as `ex:config ex:limit ?n` invalidates all targets
 of its shape when the limit changes. A write to another subject's limit leaves that
-pattern unchanged. Unsupported reads retain full checks.
+pattern unchanged. Explicit `GRAPH` reads retain full checks for the affected
+shape, including on writes outside the configured data graphs.
 
 Guards fail closed when a schema cannot load, localize affected focus nodes and typings on ordinary writes, and fall back to full validation on shape edits, unlocalizable predicates, or wide impact. Copied ShEx schemas verify digests before install or reuse, and local `--no-validate` writes flag the individual commit as `unvalidated`. Validation emits `sparkles_validation_*` metrics, access logs, and `sparkles stats` entries. Shape forms edit nested blank nodes, SHACL 1.2 lists, and `sh:or`/`sh:xone` atomically ([nested forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)), while Explore badges violations and previews dry-run fixes ([USAGE.md](../USAGE.md#the-validation-overlay)).
 

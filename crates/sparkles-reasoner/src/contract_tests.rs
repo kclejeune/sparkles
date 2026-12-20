@@ -334,12 +334,7 @@ fn r4_p1_input_bnode_scan_skips_oversized_ground_and_nested_literals() {
     let snap = store.snapshot();
     let tight = Budget::new(Some(32 << 10));
     let (res, peak, largest) = crate::alloc_probe::peak_and_largest_of(|| {
-        collect_input_bnodes_budgeted(
-            &snap,
-            &Inputs::default(),
-            &Profile::RdfsSimple,
-            Some(&tight),
-        )
+        collect_input_bnodes_budgeted(&snap, &[Id::DEFAULT_GRAPH], Some(&tight))
     });
     let (bnodes, _held) = res.expect("input bnode scan must succeed without decoding literals");
     let expected_bnode = sparkles_core::store::bnode_for(bnode_id);

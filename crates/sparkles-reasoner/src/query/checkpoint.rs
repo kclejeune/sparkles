@@ -157,9 +157,15 @@ impl Session {
             }
             rows.push(t);
         }
-        let Ok(records) = records.copy_rows(0..n, n, &mut held) else {
-            return Ok(());
-        };
+        let records =
+            match records.copy_rows_checked(0..n, n, &mut held, || -> anyhow::Result<()> {
+                (self.stop)()?;
+                Ok(())
+            }) {
+                Ok(records) => records,
+                Err(e) if BudgetFailure::from_anyhow(&e).is_some() => return Ok(()),
+                Err(e) => return Err(session_compile_error(e, "saving demand proofs")),
+            };
         (self.stop)()?;
         self.publish(
             key,
@@ -195,8 +201,16 @@ impl Session {
         let rows = &table.chunks[0];
         let prefix = key.seeds.0;
         let g = self.graph.as_ref().unwrap();
-        if rows.len() < prefix || !g.facts().eq(rows[..prefix].iter().copied()) {
+        if rows.len() < prefix {
             return Ok(false);
+        }
+        for (i, t) in g.facts().enumerate() {
+            if i.is_multiple_of(256) {
+                (self.stop)()?;
+            }
+            if t != rows[i] {
+                return Ok(false);
+            }
         }
         let mut changes = Vec::new();
         let mut held = Held::new(&self.budget);
@@ -277,7 +291,10 @@ impl Session {
                 &self.program.as_ref().unwrap().stages[0].rules
             };
             candidate.enable_records(rules.iter())?;
-            candidate.try_add_batch(rows.iter().copied())?;
+            for chunk in rows.chunks(1024) {
+                stop()?;
+                candidate.try_add_batch(chunk.iter().copied())?;
+            }
             let mut closure = Closure::new(candidate, terms)?;
             for i in 0..rows.len() {
                 if i.is_multiple_of(256) {
@@ -300,50 +317,54 @@ impl Session {
                     None,
                 )?;
             }
-            Ok(closure)
+            // try_add_batch can leave a graph unusable on refusal. Build
+            // the final dense rows and proofs privately too, preserving the
+            // seed graph for a cold run until the last allocation succeeds.
+            let from = closure.graph.offset() + prefix as u32;
+            let mut count = g.facts_since(g.offset());
+            let mut result = g.try_like(closure.graph.live(), &self.budget, true)?;
+            result.set_hidden(Arc::new(self.hidden.clone()));
+            result.enable_records(rules.iter())?;
+            for chunk in rows[..prefix].chunks(1024) {
+                stop()?;
+                result.try_add_batch(chunk.iter().copied())?;
+            }
+            let proofs = closure.graph.tier().records.as_ref().unwrap();
+            for start in (from..closure.graph.len()).step_by(1024) {
+                stop()?;
+                let end = start.saturating_add(1024).min(closure.graph.len());
+                let live = (start..end).filter(|&r| closure.graph.alive(r) && !closure.flagged(r));
+                let dst = result.len();
+                result.try_add_batch(live.clone().map(|r| closure.graph.triple(r)))?;
+                for (dst, r) in (dst..).zip(live) {
+                    count += usize::from(!self.hidden.contains(&closure.graph.triple(r)[1]));
+                    if count > self.shared.max_derived {
+                        return Ok(None);
+                    }
+                    if let Some((ri, vals)) = proofs.instance((r - closure.graph.offset()) as usize)
+                    {
+                        result.record_instance(dst, ri, vals)?;
+                    }
+                }
+            }
+            Ok(Some(result))
         });
         if let Some(e) = stopped {
             return Err(e);
         }
         (self.stop)()?;
-        let closure = match result {
-            Ok(c) => c,
-            Err(e)
-                if e.is::<crate::incremental::Fallback>()
-                    || BudgetFailure::from_anyhow(&e).is_some()
-                    || e.is::<InferredLimitExceeded>() =>
-            {
+        match result {
+            Ok(Some(graph)) => self.graph = Some(graph),
+            Ok(None) => return Ok(false),
+            Err(e) if BudgetFailure::from_anyhow(&e).is_some() => {
+                // Cold evaluation does not need the optional proof columns.
+                self.graph.as_mut().unwrap().discard_records();
+                return Ok(false);
+            }
+            Err(e) if e.is::<crate::incremental::Fallback>() || e.is::<InferredLimitExceeded>() => {
                 return Ok(false);
             }
             Err(e) => return Err(session_compile_error(e, "demand table maintenance")),
-        };
-        let from = closure.graph.offset() + prefix as u32;
-        let live = || {
-            (from..closure.graph.len()).filter(|&r| closure.graph.alive(r) && !closure.flagged(r))
-        };
-        let mut count = g.facts_since(g.offset());
-        for r in live() {
-            if r.is_multiple_of(256) {
-                (self.stop)()?;
-            }
-            count += usize::from(!self.hidden.contains(&closure.graph.triple(r)[1]));
-            if count > self.shared.max_derived {
-                return Ok(false);
-            }
-        }
-        let g = self.graph.as_mut().unwrap();
-        let dst = g.len();
-        g.try_add_batch(live().map(|r| closure.graph.triple(r)))
-            .map_err(|e| memory_error(e, "maintained demand facts"))?;
-        let proofs = closure.graph.tier().records.as_ref().unwrap();
-        for (dst, r) in (dst..).zip(live()) {
-            if dst.is_multiple_of(256) {
-                (self.stop)()?;
-            }
-            if let Some((ri, vals)) = proofs.instance((r - closure.graph.offset()) as usize) {
-                g.record_instance(dst, ri, vals)
-                    .map_err(|e| memory_error(e, "maintained demand proofs"))?;
-            }
         }
         if self.compact {
             self.compact_done = true;

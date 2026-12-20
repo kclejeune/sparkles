@@ -500,15 +500,26 @@ over the new input and the outputs of earlier orders. This covers multi-step pat
 property functions, SPIN and other SPARQL bodies. The same evaluation handles a group
 that infers class hierarchy facts it reads or whose recursive conditions can cease to
 hold. Each round reads the preceding round's facts. The group retains the union of
-outputs across rounds, including a fact that makes its own absence test false. Only
-changes in the union seen by the next order propagate. Replay costs a second set of
-outputs and a temporary overlay charged to the run.
+outputs across rounds, including a fact that makes its own absence test false.
+Replay sees edits to the input graphs even when an earlier order already supplies
+the triple in the union. Replay costs a second set of outputs and a temporary
+overlay charged to the run.
+
+The plan checks compiled SPARQL in translated rules, conditions and expressions.
+A dataset clause, a variable graph, the union graph, a named graph outside the
+inputs or a volatile or unknown function blocks replay. These programs require
+full evaluation. The independent comparison copies the graphs read by embedded
+queries into its isolated store and preserves blank node identity across them.
+It keeps the original selection for the default graph.
 
 A change to a separate shapes graph is detected from the two snapshot deltas. Program
 edits, moves between input graphs and new references to generated blank nodes rebuild
 the orders and compare their ownership with the previous outputs. The comparison
 includes blank nodes inside triple terms. Changes to the class hierarchy invalidate
-the orders that use it. The retained representation supports up to 64 order groups.
+the orders that use it. SPIN translation runs again when types, subclass edges
+or resources reached from rule objects change. These resources include named
+template calls and their arguments. The retained representation supports up to
+64 order groups.
 
 Under `IncrementalOnly` the checks run before the
 kept state changes, and a strict run maintains a copy that shares the parsed shapes and

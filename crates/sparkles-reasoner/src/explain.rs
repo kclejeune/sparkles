@@ -2034,6 +2034,13 @@ pub fn why_demand(
     opts: &ExplainOptions,
 ) -> anyhow::Result<Option<sparkles_incremental::prov::Witness>> {
     use sparkles_incremental::prov::{Atom, Witness};
+    // QL compiles ontology inclusions into rules with no corresponding
+    // premise atom. Neither recorded nor searched proofs can recover the
+    // missing input quads from these rules.
+    if matches!(input.reasoner.profile(), crate::Profile::OwlQl) {
+        check_controls(opts)?;
+        return Ok(None);
+    }
     budget_errors((|| {
         let Some((mut session, root)) = derive_root(input, triple, opts)? else {
             return Ok(None);

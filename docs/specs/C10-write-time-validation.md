@@ -1492,10 +1492,19 @@ target of the shape. The guard validates that shape on both states with reason
 original proposal compared digests of the global relation after every relevant write.
 The guard uses a conservative check that needs no saved query results. A change at
 a different constant leaves the watch untouched. The watch scan shares the write's
-visit limit. Queries with unknown reads, including computed predicates and patterns
-that can depend on the existence of an empty graph, retain full evaluation.
+visit limit. Queries with unknown reads, including computed predicates, retain full
+evaluation.
+
+A predicate watch sees changes only in the configured data graphs. An explicit
+`GRAPH` pattern can read a different graph, including through the ARQ default or
+union graph names. The guard therefore gives these queries a full shape check with
+reason `sparql`. It also checks writes wholly outside the selection when compiled
+queries use `GRAPH` or a dataset clause. This covers changes to excluded graphs
+without adding their triples to the default graph.
 
 The dispatch tests compare counts, decisions and introduced violations with full
 validation in warning and grandfather modes. They change a tail behind a mutual
 cycle, remove and restore the connecting path, and mix local edits with a change
-to a global limit. The guard continues to read only the configured data graphs.
+to a global limit. A guard regression compares a mixed write to the default graph
+and an external named graph with a fresh validation, then removes the external
+triple alone.

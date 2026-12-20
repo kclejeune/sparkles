@@ -402,6 +402,14 @@ pub(crate) fn check_gate_declarations(g: &G<'_>, deadline: Option<Instant>) -> R
 /// Check the actual queries after compilation, including substituted paths and
 /// expressions nested in targets, constraints or custom function bodies.
 pub(crate) fn check_gate_queries(shapes: &Shapes, deadline: Option<Instant>) -> Result<()> {
+    check_compiled_queries(shapes, deadline, check_gate_query)
+}
+
+pub(crate) fn check_compiled_queries(
+    shapes: &Shapes,
+    deadline: Option<Instant>,
+    mut check: impl FnMut(&Query) -> Result<()>,
+) -> Result<()> {
     for shape in &shapes.shapes {
         for constraint in &shape.constraints {
             crate::data::check_deadline(deadline)?;
@@ -410,7 +418,7 @@ pub(crate) fn check_gate_queries(shapes: &Shapes, deadline: Option<Instant>) -> 
                 Constraint::Component(c) => &c.parsed,
                 _ => continue,
             };
-            check_gate_query(query).with_context(|| format!("shape {}", shape.node))?;
+            check(query).with_context(|| format!("shape {}", shape.node))?;
         }
     }
     for (expr, node) in shapes.exprs.iter().zip(&shapes.expr_nodes) {
@@ -420,7 +428,7 @@ pub(crate) fn check_gate_queries(shapes: &Shapes, deadline: Option<Instant>) -> 
             Expr::SparqlFn { query, .. } | Expr::SparqlCall { query, .. } => query.as_ref(),
             _ => continue,
         };
-        check_gate_query(query).with_context(|| format!("node expression {node}"))?;
+        check(query).with_context(|| format!("node expression {node}"))?;
     }
     Ok(())
 }

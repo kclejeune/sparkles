@@ -4386,6 +4386,39 @@ mod owl_ql_session_tests {
     }
 
     #[test]
+    fn checkpoint_refusal_leaves_room_for_cold_derivation() {
+        // Just past a capacity boundary the restored rows and proof pool
+        // cannot coexist with the private candidate at the cold-run peak.
+        let n = 4097;
+        let data = (0..n)
+            .map(|i| format!("ex:s{i} ex:p ex:o . "))
+            .collect::<String>();
+        let store = store(&data);
+        let qr = QueryReasoner::new(
+            Profile::Rules(
+                "@prefix ex: <http://ex.org/> . [copy: (?x ex:p ?y) -> (?x ex:q ?y)]".into(),
+            ),
+            &Extras::default(),
+            Inputs::default(),
+        )
+        .unwrap();
+        let run = |cached, limit| -> Result<_> {
+            let mut request = req(&store);
+            request.max_memory = limit;
+            let mut s = qr.explain_session(request, cached)?;
+            let pred = s.terms.id_for(&iri("q")).unwrap();
+            s.derive_ids(&[[None, Some(pred), None]])?;
+            assert!(holds(&s, [&iri("s4096"), &iri("q"), &iri("o")]));
+            Ok((s.budget.peak(), s.graph().unwrap().derived_len()))
+        };
+        let (cold, count) = run(false, None).unwrap();
+        assert_eq!(run(true, None).unwrap().1, count);
+        let limit = Some(cold as u64);
+        assert_eq!(run(false, limit).unwrap().1, count);
+        assert_eq!(run(true, limit).unwrap().1, count);
+    }
+
+    #[test]
     fn demand_table_advances_through_cycles_and_mixed_commits() {
         let store = store("ex:a ex:p ex:b . ex:b ex:p ex:a . ex:b ex:p ex:c . ex:c ex:q ex:d .");
         let rules = "@prefix ex: <http://ex.org/> .

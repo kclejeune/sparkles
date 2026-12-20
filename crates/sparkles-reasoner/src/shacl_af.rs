@@ -272,7 +272,7 @@ fn program(snap: &Snapshot, cfg: &ShaclAf, graphs: &[Id]) -> Result<Program> {
     let (shapes, schema) = Shapes::for_rules_schema(snap, &shape_graphs, data_type_graphs, &[])
         .context("reading the shapes")?;
     let rules = shapes.rules().context("reading the SHACL rules")?;
-    let plan = Plan::new(&shapes, rules, cfg, schema.spin);
+    let plan = Plan::new(&shapes, rules, cfg, schema.spin, &iris);
     let (schema_nodes, rule_properties) = if cfg.shapes.is_empty() {
         let ids = schema
             .nodes
@@ -304,6 +304,68 @@ fn program(snap: &Snapshot, cfg: &ShaclAf, graphs: &[Id]) -> Result<Program> {
         rule_properties,
         shapes_bytes,
     })
+}
+
+/// The isolated parity run needs the same named graphs as the original
+/// SPARQL evaluation. Copy them without adding them to the default union.
+pub(crate) fn parity_graphs(
+    snap: &Snapshot,
+    cfg: &ShaclAf,
+    inputs: &[Id],
+    graphs: &mut Vec<Id>,
+    held: &mut Held,
+) -> Result<()> {
+    use crate::incremental::push_charged;
+    use spargebra::{Query, algebra::GraphPattern, term::NamedNodePattern};
+    use sparkles_core::sparql::{ctx::UNION_GRAPH_IRI, visit_graph_patterns};
+    let program = program(snap, cfg, inputs)?;
+    let _program_held = Held::try_new(held.budget(), program.heap_bytes())?;
+    let mut all_named = false;
+    let mut add = |iri: Option<&str>| -> Result<()> {
+        let id = match iri {
+            None | Some(UNION_GRAPH_IRI) => {
+                all_named = true;
+                return Ok(());
+            }
+            Some(DEFAULT_GRAPH_IRI) => Some(Id::DEFAULT_GRAPH),
+            Some(name) => snap.lookup_iri_controlled(name, &mut |_| Ok(()), &mut || Ok(()))?,
+        };
+        if let Some(id) = id {
+            push_charged(graphs, id, held)?;
+        }
+        Ok(())
+    };
+    for name in &cfg.shapes {
+        add(Some(name))?;
+    }
+    program.shapes.visit_rule_queries(|q| {
+        if let Some(d) = q.dataset() {
+            for name in d.default.iter().chain(d.named.iter().flatten()) {
+                add(Some(name.as_str()))?;
+            }
+        }
+        let pattern = match q {
+            Query::Select { pattern, .. }
+            | Query::Construct { pattern, .. }
+            | Query::Ask { pattern, .. }
+            | Query::Describe { pattern, .. } => pattern,
+        };
+        visit_graph_patterns(pattern, |gp| {
+            if let GraphPattern::Graph { name, .. } = gp {
+                add(match name {
+                    NamedNodePattern::NamedNode(n) => Some(n.as_str()),
+                    NamedNodePattern::Variable(_) => None,
+                })?;
+            }
+            Ok(())
+        })
+    })?;
+    if all_named {
+        for id in snap.graph_ids()? {
+            push_charged(graphs, id, held)?;
+        }
+    }
+    Ok(())
 }
 
 /// Derive as [`derive_for_cache`] does, without the reason.
@@ -618,10 +680,11 @@ impl Plan {
         rules: &[sparkles_shacl::rules::Rule],
         cfg: &ShaclAf,
         spin: bool,
+        inputs: &[String],
     ) -> Plan {
         let mut plan = Plan {
             groups: Vec::new(),
-            reason: None,
+            reason: shapes.rule_replay_blocker(inputs),
             classes: false,
             spin,
         };
@@ -1187,9 +1250,23 @@ fn needs_reset(
         }
     }
     if kept.program.plan.spin {
-        let ty = all.lookup_iri(oxrdf::vocab::rdf::TYPE.as_str());
-        if changed().any(|t| Some(Id(t[1])) == ty) {
-            return Ok(true);
+        // Translation resolves inherited template bodies and checks typed
+        // arguments, including types supplied in a separate data graph.
+        let ty = all.lookup_iri_controlled(
+            oxrdf::vocab::rdf::TYPE.as_str(),
+            &mut |_| Ok(()),
+            &mut || Ok(()),
+        )?;
+        let sub = all.lookup_iri_controlled(
+            oxrdf::vocab::rdfs::SUB_CLASS_OF.as_str(),
+            &mut |_| Ok(()),
+            &mut || Ok(()),
+        )?;
+        for t in changed() {
+            check()?;
+            if [ty, sub].contains(&Some(Id(t[1]))) {
+                return Ok(true);
+            }
         }
     }
     // a full run names the blank nodes of its rules afresh, so that an input triple that
@@ -1437,7 +1514,9 @@ pub(crate) fn maintain_checked(
         // delta with the old ownership, then readmit only the new derivations.
         let new = program(&snap, cfg, graphs)?;
         if let Some(reason) = &new.plan.reason {
-            return fallback(reason.clone());
+            return Ok(Err(Fallback::typed(FallbackReason::RuleBlocker {
+                detail: reason.clone(),
+            })));
         }
         kept_held.try_grow(
             new.heap_bytes()
@@ -1520,6 +1599,9 @@ pub(crate) fn maintain_checked(
     )?;
     let mut ins: FxHashSet<[u64; 3]> = changes.added.iter().copied().collect();
     let mut del: FxHashSet<[u64; 3]> = changes.removed.iter().copied().collect();
+    // An earlier order can mask a base change in the union without
+    // masking it in a named GRAPH read by a later order.
+    let base_changed = !ins.is_empty() || !del.is_empty();
     let mut report = Vec::with_capacity(plan.groups.len());
     for (gi, gp) in plan.groups.iter().enumerate() {
         if opts
@@ -1535,7 +1617,9 @@ pub(crate) fn maintain_checked(
                 .iter()
                 .chain(&del)
                 .any(|t| Some(t[1]) == cx.kept.sub_class_of);
-        let r = if changes.reset || hierarchy || (gp.replay && !(ins.is_empty() && del.is_empty()))
+        let r = if changes.reset
+            || hierarchy
+            || (gp.replay && (base_changed || !ins.is_empty() || !del.is_empty()))
         {
             Ok(cx.replay(&mut interner, gi, gp)?)
         } else if gp.recursive {

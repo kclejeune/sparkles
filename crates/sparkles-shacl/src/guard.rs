@@ -224,12 +224,16 @@ impl ValidationConfig {
 struct Loaded {
     shapes: Arc<Shapes>,
     model: Arc<Model>,
+    // GRAPH and dataset clauses may read outside the configured data graph.
+    // Their global plans must run even on an entirely out-of-selection write.
+    reads_dataset: bool,
 }
 
 impl Loaded {
     fn new(shapes: Shapes) -> Loaded {
         let model = Model::new(&shapes);
         Loaded {
+            reads_dataset: crate::sparql::check_gate_queries(&shapes, None).is_err(),
             shapes: Arc::new(shapes),
             model: Arc::new(model),
         }
@@ -924,7 +928,7 @@ impl GuardEngine for ShaclEngine {
         } else {
             (data, shapes_changed) = (true, !self.cfg.shapes_graphs().is_empty());
         }
-        if !data && !shapes_changed {
+        if !data && !shapes_changed && !loaded.reads_dataset {
             return Ok(CheckAction::Skipped);
         }
         let unknown = base_baseline.is_none_or(|b| b.conforms.is_none());
@@ -994,7 +998,7 @@ impl GuardEngine for ShaclEngine {
         } else {
             let base_exact = base_exact.filter(|_| !selection_changed);
             // a write no shape can read: with the state of the head known, it carries over
-            if base_exact.is_some() && !self.reads_changes(c, loaded)? {
+            if base_exact.is_some() && !loaded.reads_dataset && !self.reads_changes(c, loaded)? {
                 return Ok(CheckAction::Skipped);
             }
             (self.check_data(c, loaded, base_exact, ctx)?, None)

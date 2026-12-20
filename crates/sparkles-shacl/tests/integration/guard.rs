@@ -899,3 +899,31 @@ fn graph_moves_of_blank_focus_nodes_match_full_validation_even_at_the_change_bou
         }
     }
 }
+
+#[test]
+fn graph_watch_sees_external_edits_in_mixed_writes() {
+    let s = Store::in_memory(StoreOptions::default());
+    upd(&s, r#"INSERT DATA { GRAPH <urn:shapes> {
+        ex:S a <http://www.w3.org/ns/shacl#NodeShape> ;
+            <http://www.w3.org/ns/shacl#targetNode> ex:a ;
+            <http://www.w3.org/ns/shacl#sparql> [
+                <http://www.w3.org/ns/shacl#select> "SELECT $this WHERE { GRAPH <urn:ref> { $this <urn:bad> ?v } }"
+            ] } }"#).unwrap();
+    let config = cfg(GuardMode::Warn);
+    enable(&s, config.clone());
+    for (op, extra, expected) in [("INSERT", "ex:x ex:other ex:y .", 1), ("DELETE", "", 0)] {
+        let v = summary(
+            upd(
+                &s,
+                &format!("{op} DATA {{ {extra} GRAPH <urn:ref> {{ ex:a <urn:bad> 1 }} }}"),
+            )
+            .unwrap(),
+        );
+        let SetOutcome::Installed(_, full) = guard::set_config(&s, Some(config.clone())).unwrap()
+        else {
+            panic!("fresh validation")
+        };
+        assert_eq!(full.blocking, expected);
+        assert_eq!((v.blocking, v.total), (full.blocking, full.total));
+    }
+}

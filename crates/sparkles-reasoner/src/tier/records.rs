@@ -188,6 +188,16 @@ impl Records {
         n: usize,
         held: &mut Held,
     ) -> Result<Self, BudgetFailure> {
+        self.copy_rows_checked(rows, n, held, || Ok(()))
+    }
+
+    pub(crate) fn copy_rows_checked<E: From<BudgetFailure>>(
+        &self,
+        rows: impl Iterator<Item = usize> + Clone,
+        n: usize,
+        held: &mut Held,
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
         held.try_grow(self.schema_bytes)?;
         let mut next = Self {
             schema: self.schema.clone(),
@@ -195,13 +205,20 @@ impl Records {
             ..Self::default()
         };
         next.resize(n, held)?;
-        let size = rows
-            .clone()
-            .filter_map(|row| self.get(row))
-            .map(|(_, v)| v.len())
-            .sum();
+        let mut size = 0;
+        for (i, row) in rows.clone().enumerate() {
+            if i.is_multiple_of(256) {
+                check()?;
+            }
+            if let Some((_, values)) = self.get(row) {
+                size += values.len();
+            }
+        }
         reserve(&mut next.values, size, held)?;
         for (dst, src) in rows.enumerate() {
+            if dst.is_multiple_of(256) {
+                check()?;
+            }
             if let Some((_, values)) = self.get(src) {
                 next.put(dst, usize::from(self.rules[src]), values, held)?;
             }
@@ -279,6 +296,27 @@ mod tests {
             records.resize(rows, &mut held).unwrap();
             assert_eq!(records.bytes(), held.bytes());
             assert_eq!(records.bytes(), 6 * rows.next_power_of_two());
+        }
+    }
+
+    #[test]
+    fn checkpoint_copy_polls_during_sizing_and_repacking() {
+        let budget = Budget::new(None);
+        let mut held = Held::new(&budget);
+        let mut records = Records::default();
+        records.resize(1024, &mut held).unwrap();
+        // Four checks per pass. Interrupt in the middle of each one.
+        for cancel_at in [3, 7] {
+            let mut polls = 0;
+            let mut scratch = Held::new(&budget);
+            let result =
+                records.copy_rows_checked(0..1024, 1024, &mut scratch, || -> anyhow::Result<()> {
+                    polls += 1;
+                    anyhow::ensure!(polls != cancel_at, "cancelled");
+                    Ok(())
+                });
+            assert_eq!(result.err().unwrap().to_string(), "cancelled");
+            assert_eq!(polls, cancel_at);
         }
     }
 
