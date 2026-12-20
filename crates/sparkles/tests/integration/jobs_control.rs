@@ -234,6 +234,81 @@ mod analysis {
     }
 
     #[test]
+    fn cancellation_outlives_private_analysis_inspection_rights() {
+        let other = Caller::admin(NamedNode::new_unchecked("urn:other"));
+        let mut restricted = owner();
+        restricted.read = crate::common::evidence::read_graphs_write_all(&[G]);
+        // The new administrator can cancel after reassignment or removal.
+        // The original submitter can still cancel after losing privileges.
+        for (definition_owner, caller) in [
+            (Some(other.clone()), other.clone()),
+            (None, other),
+            (Some(owner()), Caller::user(owner().principal)),
+            (Some(owner()), restricted),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ds = Dataset::open(dir.path()).unwrap();
+            configure(&ds);
+            let jobs = ds.jobs();
+            let id = jobs
+                .submit_analysis("inventory", &plan(), "private", &owner())
+                .unwrap()
+                .run;
+            let mut settings = jobs.settings().unwrap().settings;
+            settings.definitions.clear();
+            if let Some(principal) = &definition_owner {
+                settings.definitions.insert(
+                    "inventory".into(),
+                    Definition::analysis(principal.principal.as_str().into(), vec![G.into()]),
+                );
+            }
+            jobs.configure(&settings).unwrap();
+            let stranger = Caller::user(NamedNode::new_unchecked("urn:stranger"));
+            assert!(matches!(
+                jobs.cancel(id, &stranger),
+                Err(sparkles::Error::NotFound(_))
+            ));
+            assert!(jobs.get(id, &caller).unwrap().is_none());
+            assert!(jobs.payload(id, &caller).unwrap().is_none());
+            assert_eq!(ds.store().source_holds().unwrap()[0].id, id);
+            let receipt = jobs.cancel(id, &caller).unwrap();
+            assert_eq!(
+                serde_json::to_value(receipt).unwrap(),
+                serde_json::json!({
+                    "id": id, "state": "cancelled", "definition": "", "revision": "", "kind": "",
+                    "kindVersion": 0, "principal": "", "version": 0, "attempts": 0, "generation": 0,
+                    "submittedMs": 0, "submittedCommit": 0, "payloadDigest": "", "operation": Uuid::nil(),
+                    "inputs": []
+                })
+            );
+            assert!(jobs.get(id, &caller).unwrap().is_none());
+            assert!(jobs.payload(id, &caller).unwrap().is_none());
+            assert!(jobs.analysis_status(id, &caller).unwrap().is_none());
+            assert!(ds.store().source_holds().unwrap().is_empty());
+            assert!(matches!(
+                jobs.cancel(id, &caller),
+                Err(sparkles::Error::Conflict(_))
+            ));
+            settings.enabled = false;
+            jobs.configure(&settings).unwrap();
+            let next = definition_owner.unwrap_or_else(owner);
+            settings.enabled = true;
+            settings.definitions.insert(
+                "inventory".into(),
+                Definition::analysis(next.principal.as_str().into(), vec![G.into()]),
+            );
+            jobs.configure(&settings).unwrap();
+            let fresh = jobs
+                .submit_analysis("inventory", &plan(), "new", &next)
+                .unwrap();
+            assert_ne!(id, fresh.run);
+            assert_eq!(ds.store().source_holds().unwrap()[0].id, fresh.run);
+            let full = jobs.cancel(fresh.run, &next).unwrap();
+            assert_eq!(full, jobs.get(fresh.run, &next).unwrap().unwrap());
+        }
+    }
+
+    #[test]
     fn retry_cannot_transfer_an_analysis_plan_to_a_replacement_definition() {
         let dir = tempfile::tempdir().unwrap();
         let ds = Dataset::open(dir.path()).unwrap();

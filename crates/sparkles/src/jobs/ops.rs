@@ -2439,7 +2439,9 @@ impl Jobs {
 
     /// Durably cancel `run`: fence its active attempt and end the run. Work already
     /// committed stays committed, and an external request already sent may still take
-    /// effect. The submitter or an administrator may cancel.
+    /// effect. The submitter or an administrator may cancel. Without inspection
+    /// rights the receipt carries only the run ID and cancelled state. Other
+    /// required fields are empty, zero or the nil UUID.
     pub fn cancel(&self, run_id: Uuid, caller: &Caller) -> Result<RunView> {
         self.ensure_epoch()?;
         let _effects = self.runtime().effect_gate.read();
@@ -2452,26 +2454,33 @@ impl Jobs {
         let Some(run) = l.run(run_id)? else {
             return Err(not_found(run_id));
         };
-        let attempt = match run.current_attempt {
-            Some(a) => l.attempt(a)?,
-            None => None,
-        };
-        if !self.visible(&run, attempt.as_ref(), caller, &mut Some(settings))?
-            || !(caller.admin || run.principal == caller.principal)
-        {
+        // Cancellation authority survives changes to the definition, access
+        // grants and dataset identity. Only the response depends on visibility.
+        if !caller.admin && run.principal != caller.principal {
             return Err(not_found(run_id));
         }
+        let inspect = self.visible(&run, None, caller, &mut Some(settings))?;
         if run.state.terminal() {
-            return Err(Error::Conflict(format!(
-                "run {run_id} is {} and cannot be cancelled",
-                run.state.as_str()
-            )));
+            return Err(Error::Conflict(if inspect {
+                format!(
+                    "run {run_id} is {} and cannot be cancelled",
+                    run.state.as_str()
+                )
+            } else {
+                format!("run {run_id} cannot be cancelled")
+            }));
         }
         let mut ch = Changes::default();
-        if let Some(a) = &attempt
+        let mut attempt = run
+            .current_attempt
+            .map(|id| l.attempt(id))
+            .transpose()?
+            .flatten();
+        if let Some(a) = &mut attempt
             && a.state == AttemptState::Active
         {
-            ch.attempt(a).state = AttemptState::Cancelled;
+            a.state = AttemptState::Cancelled;
+            ch.attempt(a);
         }
         let uncertain = run.state == State::Leased;
         self.transition(
@@ -2498,13 +2507,20 @@ impl Jobs {
             rec.cancelled += 1;
             ch.recovery(Some(&rec));
         }
+        // Build the receipt from the exact transition being committed. A
+        // subsequent inspection can legitimately report this run as unknown.
+        let receipt = if inspect {
+            ch.run(&run).view(attempt.as_ref(), None)
+        } else {
+            RunView::cancellation_receipt(run_id)
+        };
         ch.apply(&mut t)?;
         t.commit()?;
         self.runtime().revoke_through(run.id, run.version + 1);
         if !run.inputs.is_empty() {
             self.maybe_release_hold(run.id);
         }
-        self.get(run.id, caller)?.ok_or_else(|| not_found(run.id))
+        Ok(receipt)
     }
 
     /// Create a new run from a failed or cancelled one, with its payload, checkpoint and

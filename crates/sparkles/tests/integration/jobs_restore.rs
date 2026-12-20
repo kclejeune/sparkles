@@ -656,6 +656,77 @@ fn phase_two_restore_holds_outbox_and_schedules_and_clones_start_empty() {
     assert!(clone.recurring(&admin()).unwrap().is_empty());
 }
 
+fn restore_analysis(cat: &Catalog, source: &Dataset) -> Dataset {
+    let repo = cat.repositories().unwrap().open("local").unwrap();
+    source
+        .backups(&repo)
+        .create_with(
+            &CreateOptions {
+                name: "analysis".into(),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    cat.restore(
+        &repo,
+        "analysis",
+        &RestoreRequest {
+            target: Some("restored".into()),
+            ..Default::default()
+        },
+        &Default::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_paused_analysis_can_be_cancelled_after_a_change_of_dataset_identity() {
+    let (_dir, cat, source, _copy, _, _) = restored();
+    let owner = admin();
+    let mut settings = source.jobs().settings().unwrap().settings;
+    settings.definitions.insert(
+        "private".into(),
+        Definition::analysis(owner.principal.as_str().into(), vec!["urn:g".into()]),
+    );
+    source.jobs().configure(&settings).unwrap();
+    let submission = |key| {
+        Submission::new(
+            "private",
+            serde_json::json!({"executor":{"kind":"count"}}),
+            key,
+        )
+    };
+    let old = source
+        .jobs()
+        .submit(&submission("origin"), &owner)
+        .unwrap()
+        .run;
+    assert_eq!(source.store().source_holds().unwrap()[0].id, old);
+    let target = restore_analysis(&cat, &source);
+    assert_ne!(target.dataset_id(), source.dataset_id());
+    let jobs = target.jobs();
+    jobs.recover().unwrap();
+    let recovery = || jobs.resume(&[], &owner).unwrap().recovery.unwrap();
+    let before = recovery();
+    assert!(jobs.get(old, &owner).unwrap().is_none());
+    let receipt = jobs.cancel(old, &owner).unwrap();
+    assert_eq!((receipt.id, receipt.state), (old, State::Cancelled));
+    assert!(receipt.payload_digest.is_empty() && receipt.inputs.is_empty());
+    assert!(jobs.payload(old, &owner).unwrap().is_none());
+    let after = recovery();
+    assert_eq!(before.paused, after.paused + 1);
+    assert_eq!(after.cancelled, before.cancelled + 1);
+    assert!(target.store().source_holds().unwrap().is_empty());
+    let fresh = jobs.submit(&submission("local"), &owner).unwrap();
+    assert_eq!(fresh.state, State::Queued);
+    assert_eq!(target.store().source_holds().unwrap()[0].id, fresh.run);
+    // Cancelling the restored run must not release the live source's pin.
+    assert_eq!(source.store().source_holds().unwrap()[0].id, old);
+    source.jobs().cancel(old, &owner).unwrap();
+    assert!(source.store().source_holds().unwrap().is_empty());
+}
+
 #[test]
 fn restored_analysis_needs_a_new_local_pin_before_it_can_be_current() {
     use sparkles::jobs::analysis::{Executor, Freshness, Plan};
@@ -701,28 +772,7 @@ fn restored_analysis_needs_a_new_local_pin_before_it_can_be_current() {
         );
     };
     check_reader(&source);
-    let repo = cat.repositories().unwrap().open("local").unwrap();
-    source
-        .backups(&repo)
-        .create_with(
-            &CreateOptions {
-                name: "analysis".into(),
-                ..Default::default()
-            },
-            &Default::default(),
-        )
-        .unwrap();
-    let target = cat
-        .restore(
-            &repo,
-            "analysis",
-            &RestoreRequest {
-                target: Some("restored".into()),
-                ..Default::default()
-            },
-            &Default::default(),
-        )
-        .unwrap();
+    let target = restore_analysis(&cat, &source);
     check_reader(&target);
     target.jobs().recover().unwrap();
     target.jobs().configure(&settings).unwrap();

@@ -361,6 +361,36 @@ pub struct RunView {
     pub publication: Option<PublicationView>,
 }
 
+impl RunView {
+    /// Acknowledgement for a caller allowed to cancel but not inspect a run.
+    /// Keep the required JobRun fields without copying private run data.
+    pub(super) fn cancellation_receipt(id: Uuid) -> Self {
+        Self {
+            id,
+            state: State::Cancelled,
+            definition: String::new(),
+            revision: String::new(),
+            kind: String::new(),
+            kind_version: 0,
+            principal: String::new(),
+            version: 0,
+            attempts: 0,
+            generation: 0,
+            submitted_ms: 0,
+            submitted_commit: 0,
+            payload_digest: String::new(),
+            operation: Uuid::nil(),
+            checkpoint: None,
+            inputs: Vec::new(),
+            next_eligible_ms: None,
+            reason: None,
+            retry_of: None,
+            attempt: None,
+            publication: None,
+        }
+    }
+}
+
 /// The redacted state of an attempt. It never carries the token or its verifier.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

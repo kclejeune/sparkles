@@ -1340,6 +1340,77 @@ mod tests {
         check(bob, false).await;
     }
 
+    #[tokio::test]
+    async fn an_admin_can_cancel_a_private_lease_without_inspecting_it() {
+        use sparkles::jobs::Definition;
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap(),
+        );
+        let ds = st.create("d", crate::state::DbType::Persistent).unwrap();
+        let jobs = ds.dataset.jobs();
+        let owner = Caller::admin(oxrdf::NamedNode::new_unchecked("urn:analyst"));
+        let mut settings = Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        settings.definitions.insert(
+            "private".into(),
+            Definition::analysis(owner.principal.as_str().into(), vec!["urn:private".into()]),
+        );
+        jobs.configure(&settings).unwrap();
+        jobs.submit(
+            &Submission::new("private", json!({"executor":{"kind":"count"}}), "private"),
+            &owner,
+        )
+        .unwrap();
+        let lease = jobs.claim(&[], &owner).unwrap().unwrap();
+        let admin = Principal::local();
+        let path = || Path(("d".into(), lease.run.to_string()));
+        let response = cancel(State(st.clone()), path(), Extension(admin.clone()))
+            .await
+            .ok()
+            .unwrap()
+            .0;
+        let doc = crate::openapi::build("test");
+        assert_eq!(
+            sparkles_openapi::mismatch(
+                &doc,
+                &doc["components"]["schemas"]["JobRun"],
+                &response,
+                "$"
+            ),
+            None
+        );
+        assert_eq!(response["id"], lease.run.to_string());
+        assert_eq!(response["state"], "cancelled");
+        for field in [
+            "definition",
+            "revision",
+            "kind",
+            "principal",
+            "payloadDigest",
+        ] {
+            assert_eq!(response[field], "");
+        }
+        for field in ["analysis", "attempt", "checkpoint", "publication", "reason"] {
+            assert!(response.get(field).is_none());
+        }
+        assert_eq!(response["inputs"], json!([]));
+        assert!(
+            matches!(get_run(State(st), path(), Extension(admin)).await, Err(e) if e.0 == StatusCode::NOT_FOUND)
+        );
+        assert!(
+            jobs.renew(lease.run, &lease.token, None, None, &owner)
+                .is_err()
+        );
+        let full = jobs.get(lease.run, &owner).unwrap().unwrap();
+        assert_eq!(full.state, RunState::Cancelled);
+        assert_eq!(full.definition, "private");
+        assert_eq!(json!(full)["attempt"]["state"], "cancelled");
+        assert!(ds.store.source_holds().unwrap().is_empty());
+    }
+
     #[test]
     fn analysis_kind_is_private_and_its_run_matches_the_wire_contract() {
         use sparkles::jobs::{Definition, KIND_ANALYSIS};
