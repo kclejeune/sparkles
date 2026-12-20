@@ -1,0 +1,219 @@
+//! Full Format 6 build. The sort and statistics pass already uses final labels.
+//! Its scratch permutations have normal IDs, just like the external sort runs.
+use super::*;
+use crate::{
+    index::{BLOCK_ROWS, PermIndex, PermWriter},
+    vocab::{Vocab, VocabRank, VocabWriter, fsst},
+};
+pub(crate) fn shift(n: u64) -> Result<u8> {
+    if n >= 1 << 60 {
+        return Err(bad("vocabulary payload exhausted"));
+    }
+    Ok(if n == 0 {
+        0
+    } else {
+        (60 - (n + 1).next_power_of_two().ilog2()) as u8
+    })
+}
+pub(crate) struct Build<'a> {
+    pub dir: &'a Path,
+    pub scratch: &'a Path,
+    pub dataset: Uuid,
+    pub generation: u32,
+    pub shift: u8,
+    pub interrupt: &'a dyn Fn() -> Result<()>,
+}
+impl Build<'_> {
+    pub fn finish(&self, m: &mut IndexMeta) -> Result<()> {
+        let blocks = m.quads.div_ceil(BLOCK_ROWS as u64).div_ceil(1024).max(256);
+        let terms = (16 * m.terms.div_ceil(16 * 1024)).max(1 << 20);
+        self.partition(m, terms, blocks)
+    }
+    fn install(&self, from: &Path, stem: &str, ext: &str) -> Result<File> {
+        let path = self.dir.join(stem).with_extension(ext);
+        fs::rename(from.with_extension(ext), &path)?;
+        File::read(&path, self.interrupt)
+    }
+    pub(super) fn partition(&self, m: &mut IndexMeta, target: u64, blocks: u64) -> Result<()> {
+        let build = Uuid::new_v4();
+        let origin = |slot: usize| -> Result<Origin> {
+            Ok(Origin {
+                dataset: self.dataset,
+                generation: self.generation,
+                build,
+                slot: u32::try_from(slot).map_err(|_| bad("slot overflow"))?,
+            })
+        };
+        let codec = if m.terms > 0 && m.has_feature(crate::builder::FEATURE_FSST_VOCAB) {
+            VocabCodec::Fsst
+        } else {
+            VocabCodec::Front
+        };
+        let mut partitions = Vec::new();
+        let mut base = 0;
+        let vocab = Vocab::open_codec(self.dir, m.has_feature(crate::builder::FEATURE_FSST_VOCAB))?;
+        let key = |i| {
+            vocab
+                .get(VocabRank(i))
+                .ok_or_else(|| bad("missing build key"))
+        };
+        while base < m.terms {
+            (self.interrupt)()?;
+            let mut end = (base + target).min(m.terms);
+            // Prefer short adjacent occupied fences near the nominal cut.
+            if end < m.terms && target >= 1024 {
+                let mut best = usize::MAX;
+                let nominal = end;
+                for i in 0..32 {
+                    let cut = nominal - i * 16;
+                    let cost = key(cut - 1)?.len() + key(cut)?.len();
+                    if cost < best {
+                        best = cost;
+                        end = cut;
+                    }
+                    if cost <= 128 {
+                        break;
+                    }
+                }
+            }
+            let first = key(base)?;
+            let last = key(end - 1)?;
+            if first.len().saturating_add(last.len()) > LIMIT as usize / 2 {
+                return Err(bad("partition keys exceed meta.json limit"));
+            }
+            let source = if base == 0 && end == m.terms {
+                self.dir.join("vocab")
+            } else {
+                let mut w = if codec == VocabCodec::Fsst {
+                    let mut samples = [Vec::new(), Vec::new()];
+                    for i in (base..end).step_by((end - base).div_ceil(256) as usize) {
+                        let mut k = key(i)?;
+                        k.truncate(1024);
+                        samples[usize::from(!fsst::is_first_kind(&k))].push(k);
+                    }
+                    let refs = samples
+                        .each_ref()
+                        .map(|keys| keys.iter().map(Vec::as_slice).collect::<Vec<_>>());
+                    VocabWriter::create_fsst(
+                        self.scratch,
+                        fsst::Encoder::train([&refs[0], &refs[1]]),
+                    )?
+                } else {
+                    VocabWriter::create(self.scratch)?
+                };
+                for i in base..end {
+                    if i % 4096 == 0 {
+                        (self.interrupt)()?;
+                    }
+                    w.push(&key(i)?)?;
+                }
+                w.finish()?;
+                self.scratch.join("vocab")
+            };
+            let owner = origin(partitions.len())?;
+            let stem = owner.stem("v");
+            let file = |ext| self.install(&source, &stem, ext);
+            partitions.push(Partition {
+                owner,
+                first: key_hex(&first),
+                last: key_hex(&last),
+                terms: end - base,
+                first_id: (base + 1) << self.shift,
+                last_id: end << self.shift,
+                grid_start: base + 1,
+                grid_count: end - base,
+                exceptions: 0,
+                codec,
+                dat: file("dat")?,
+                off: file("off")?,
+                idx: file("idx")?,
+                fsst: (codec == VocabCodec::Fsst)
+                    .then(|| file("fsst"))
+                    .transpose()?,
+                num: source
+                    .with_extension("num")
+                    .try_exists()?
+                    .then(|| file("num"))
+                    .transpose()?,
+                ids: None,
+            });
+            base = end;
+        }
+        drop(vocab);
+        for ext in ["dat", "idx", "off", "num", "fsst"] {
+            let path = self.dir.join("vocab").with_extension(ext);
+            if path.try_exists()? {
+                fs::remove_file(path)?;
+            }
+        }
+        let mut permutations = Permutations::default();
+        for (perm, out) in Perm::ALL.into_iter().zip([
+            &mut permutations.spo,
+            &mut permutations.sop,
+            &mut permutations.pso,
+            &mut permutations.pos,
+            &mut permutations.osp,
+            &mut permutations.ops,
+            &mut permutations.gspo,
+        ]) {
+            let input = PermIndex::open(self.dir, perm)?;
+            let mut b = 0;
+            for chunk in input.blocks.chunks(blocks as usize) {
+                let mut writer = PermWriter::create(self.scratch, perm)?;
+                writer.shift = self.shift;
+                for _ in chunk {
+                    (self.interrupt)()?;
+                    let block = input.decode_block(b)?;
+                    for row in 0..block.len() {
+                        writer.push(block.key(row))?;
+                    }
+                    writer.end_block()?;
+                    b += 1;
+                }
+                let rows = writer.finish(self.scratch, perm)?;
+                let owner = origin(out.len())?;
+                let stem = owner.stem(perm.name());
+                let file = |ext| self.install(&self.scratch.join(perm.name()), &stem, ext);
+                out.push(Range {
+                    owner,
+                    first: chunk[0].first,
+                    last: chunk.last().unwrap().last,
+                    rows,
+                    blocks: u32::try_from(chunk.len()).map_err(|_| bad("range blocks"))?,
+                    dat: file("dat")?,
+                    meta: file("meta")?,
+                    seg: file("seg")?,
+                });
+            }
+            drop(input);
+            for ext in ["dat", "meta", "seg"] {
+                fs::remove_file(self.dir.join(perm.name()).with_extension(ext))?;
+            }
+        }
+        let file = |name: &str| File::read(&self.dir.join(name), self.interrupt);
+        let d = Directory {
+            build,
+            shift: self.shift,
+            partitions,
+            permutations,
+            stats: file("stats.json")?,
+            patterns_file: m
+                .patterns
+                .as_ref()
+                .is_some_and(|p| p.format != 0)
+                .then(|| file("patterns.bin"))
+                .transpose()?,
+            reifiers_file: m
+                .reifiers
+                .as_ref()
+                .is_some_and(|p| p.bytes > 0)
+                .then(|| file("reifiers.bin"))
+                .transpose()?,
+        };
+        m.format_version = VERSION;
+        m.features = codec.features();
+        d.validate(m)?;
+        m.directory = Some(Box::new(d));
+        Ok(())
+    }
+}

@@ -13219,7 +13219,7 @@ impl ReachSeen {
             sparse: PathVisited::default(),
             dense: Vec::new(),
             dense_ids: 0,
-            vocab_ids,
+            vocab_ids: vocab_ids.clone(),
             tried: vocab_ids.len == 0 || vocab_ids.len > REACH_DENSE_MAX_IDS,
             len: 0,
         }
@@ -13289,7 +13289,7 @@ impl ReachSeen {
         let words = self.vocab_ids.len.div_ceil(64) as usize;
         let dense_bytes = (words as u64).saturating_mul(8);
         let sparse = self.sparse.allocation_size() as u64;
-        let vocab_ids = self.vocab_ids;
+        let vocab_ids = &self.vocab_ids;
         let rank = |y: u64| vocab_ids.rank(Id(y));
         let mut rest = 0usize;
         for (i, &y) in self.sparse.iter().enumerate() {
@@ -13916,7 +13916,7 @@ impl Graph<'_> {
         {
             // Declared first so the buffers drop before the charge is released.
             let held = self.ctx.charge(64)?;
-            let mut seen = ReachSeen::new(vocab_ids);
+            let mut seen = ReachSeen::new(vocab_ids.clone());
             match self.reach_walk(start, forward, &mut seen, &held) {
                 Err(e) if seen.dense_ids > 0 && super::ctx::is_memory_refusal(&e) => {}
                 done => return done,

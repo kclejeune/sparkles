@@ -55,7 +55,8 @@ fn original_base(
         &commit.value,
         &mut budget,
     )?;
-    let meta: crate::store::cold::Loaded<crate::builder::IndexMeta> = budget.json(&meta.value)?;
+    let meta: crate::store::cold::Loaded<crate::builder::IndexMeta> =
+        crate::format6::parse(&meta.value, "original-primary/meta.json", None, &mut budget)?;
     let logical = node
         .descriptor
         .value

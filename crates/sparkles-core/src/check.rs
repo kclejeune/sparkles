@@ -486,7 +486,7 @@ struct Checker<'a> {
     /// `origin` of `commit.json`
     origin: Option<String>,
     meta: Option<IndexMeta>,
-    vocab_len: Option<u64>,
+    labels: Option<crate::vocab::VocabIds>,
     dvocab_len: Option<u64>,
     wal: Option<WalInfo>,
 }
@@ -502,7 +502,7 @@ impl<'a> Checker<'a> {
             base: None,
             origin: None,
             meta: None,
-            vocab_len: None,
+            labels: None,
             dvocab_len: None,
             wal: None,
         }
@@ -510,6 +510,17 @@ impl<'a> Checker<'a> {
 
     fn index_files(&mut self, dir: &Path, name: &str) {
         self.generation(dir, name);
+        if self.meta.as_ref().is_some_and(|m| m.directory.is_some()) {
+            if let Err(e) = self.partitioned(dir, name) {
+                let mut run = Run::new("index directory");
+                run.add(Issue::error(e.to_string()));
+                self.checks.push(run.done("invalid Format 6 generation"));
+            }
+            self.delta_vocabulary(dir, name);
+            self.patterns(dir, name);
+            self.reifiers(dir, name);
+            return;
+        }
         let mut vocab = self.vocabulary(dir, name);
         self.delta_vocabulary(dir, name);
         let ids = self.permutations(dir, name);
@@ -615,7 +626,7 @@ mod text_probe_tests {
             base: None,
             origin: None,
             meta: None,
-            vocab_len: None,
+            labels: None,
             dvocab_len: None,
             wal: None,
         };
@@ -715,7 +726,7 @@ fn id_str(id: Id) -> String {
 fn id_problem(
     id: Id,
     pos: usize,
-    vocab_len: Option<u64>,
+    labels: Option<&crate::vocab::VocabIds>,
     delta_len: Option<u64>,
 ) -> Option<String> {
     let raw_tag = id.0 >> crate::id::PAYLOAD_BITS;
@@ -734,14 +745,13 @@ fn id_problem(
         return Some(format!("{what} id of kind {tag:?} cannot occur there"));
     }
     match tag {
-        Tag::Vocab => vocab_len
-            .filter(|&n| crate::vocab::VocabIds::format5(n).rank(id).is_none())
-            .map(|n| {
-                format!(
-                    "{what} vocabulary id {} is beyond the vocabulary ({n} terms)",
-                    id.payload()
-                )
-            }),
+        Tag::Vocab => labels.filter(|map| map.rank(id).is_none()).map(|map| {
+            let n = map.len;
+            format!(
+                "{what} vocabulary id {} is beyond the vocabulary ({n} terms)",
+                id.payload()
+            )
+        }),
         Tag::Delta => match delta_len {
             None => Some(format!(
                 "{what} is a delta-vocabulary id, which the base index never holds"
@@ -960,35 +970,10 @@ impl Checker<'_> {
     fn generation(&mut self, dir: &Path, name: &str) {
         let mut run = Run::new("generation");
         let meta_file = format!("{name}/meta.json");
-        match std::fs::read(dir.join("meta.json")) {
+        let written_by = dir.parent().and_then(crate::commit::read_written_by);
+        match crate::builder::read_index_meta(dir, written_by.as_deref()) {
+            Ok(m) => self.meta = Some(m),
             Err(e) => run.add(Issue::error(e.to_string()).file(&meta_file)),
-            // the version first: a newer meta may have another shape
-            Ok(b) => match crate::builder::index_meta_version(&b, "meta.json").and_then(|v| {
-                let written_by = dir.parent().and_then(crate::commit::read_written_by);
-                crate::formats::INDEX.check(name, v, written_by.as_deref())?;
-                // a readable format lists its features, as open requires
-                let value: serde_json::Value = serde_json::from_slice(&b)
-                    .map_err(|e| Error::Corrupt(format!("meta.json: {e}")))?;
-                crate::builder::check_features_listed(&value, "meta.json")
-            }) {
-                Err(e) => run.add(Issue::error(e.to_string()).file(&meta_file)),
-                Ok(()) => match serde_json::from_slice::<IndexMeta>(&b) {
-                    Err(e) => {
-                        run.add(Issue::error(format!("does not parse: {e}")).file(&meta_file))
-                    }
-                    Ok(m) => {
-                        let written_by = dir.parent().and_then(crate::commit::read_written_by);
-                        match crate::builder::check_features(
-                            name,
-                            &m.features,
-                            written_by.as_deref(),
-                        ) {
-                            Err(e) => run.add(Issue::error(e.to_string()).file(&meta_file)),
-                            Ok(()) => self.meta = Some(m),
-                        }
-                    }
-                },
-            },
         }
         let stats_file = format!("{name}/stats.json");
         match std::fs::read(dir.join("stats.json")) {
@@ -1049,11 +1034,94 @@ impl Checker<'_> {
 
     // -------------------------------------------------------------- vocabulary ------
 
-    fn vocabulary(&mut self, dir: &Path, name: &str) -> VocabRun {
+    fn partitioned(&mut self, dir: &Path, name: &str) -> Result<()> {
+        let d = self.meta.as_ref().unwrap().directory.as_deref().unwrap();
+        d.verify(dir, true, || Ok(()))?;
+        let vocab =
+            crate::vocab::Vocab::open_partitioned(dir, d, &mut crate::budgeted::Unlimited)?.value;
+        self.labels = Some(vocab.ids());
         let mut run = Run::new("vocabulary");
-        let off_file = format!("{name}/vocab.off");
-        let dat_file = format!("{name}/vocab.dat");
-        let off = match std::fs::read(dir.join("vocab.off")) {
+        for p in &d.partitions {
+            let stem = p.owner.stem("v");
+            let local =
+                Self::scan_vocabulary(dir, name, &stem, Some(p.terms), p.fsst.is_some(), self.full);
+            run.extend(local.run.issues);
+        }
+        self.checks.push(run.done(format!(
+            "{} keys across {} partitions",
+            vocab.len(),
+            d.partitions.len()
+        )));
+        let mut totals = Run::new("permutations");
+        let mut expected = None;
+        for perm in Perm::ALL {
+            let mut summary = Run::new(format!("perm.{}", perm.name()));
+            let index = crate::index::PermIndex::open_ranges(
+                dir,
+                perm,
+                d,
+                &mut crate::budgeted::Unlimited,
+            )?;
+            let mut digest = (0u64, 0u64);
+            for r in d.permutations.get(perm) {
+                let scan = scan_perm(
+                    dir,
+                    name,
+                    perm,
+                    Some(r.rows),
+                    self.labels.as_ref(),
+                    self.full,
+                    Some((&r.owner.stem(perm.name()), d.shift)),
+                );
+                summary.extend(scan.check.issues);
+                summary.extend(scan.id_issues);
+                if let Some((a, b)) = scan.hash {
+                    digest.0 = digest.0.wrapping_add(a);
+                    digest.1 = digest.1.wrapping_add(b);
+                }
+            }
+            if self.full
+                && expected
+                    .replace(digest)
+                    .is_some_and(|prior| prior != digest)
+            {
+                totals.add(Issue::error(format!(
+                    "{} contains different quads",
+                    perm.name()
+                )));
+            }
+            self.checks
+                .push(summary.done(format!("{} rows", index.rows)));
+        }
+        self.checks.push(totals.done("7 ranged permutations"));
+        Ok(())
+    }
+
+    fn vocabulary(&mut self, dir: &Path, name: &str) -> VocabRun {
+        let meta = self.meta.as_ref();
+        let result = Self::scan_vocabulary(
+            dir,
+            name,
+            "vocab",
+            meta.map(|m| m.terms),
+            meta.is_some_and(|m| m.has_feature(crate::builder::FEATURE_FSST_VOCAB)),
+            self.full,
+        );
+        self.labels = meta.map(|m| crate::vocab::VocabIds::format5(m.terms));
+        result
+    }
+    fn scan_vocabulary(
+        dir: &Path,
+        name: &str,
+        stem: &str,
+        terms: Option<u64>,
+        coded: bool,
+        full: bool,
+    ) -> VocabRun {
+        let mut run = Run::new("vocabulary");
+        let off_file = format!("{name}/{stem}.off");
+        let dat_file = format!("{name}/{stem}.dat");
+        let off = match std::fs::read(dir.join(stem).with_extension("off")) {
             Ok(b) => b,
             Err(e) => {
                 run.add(Issue::error(e.to_string()).file(&off_file));
@@ -1064,7 +1132,7 @@ impl Checker<'_> {
                 };
             }
         };
-        let data = match map(&dir.join("vocab.dat")) {
+        let data = match map(&dir.join(stem).with_extension("dat")) {
             Ok(m) => m,
             Err(e) => {
                 run.add(Issue::error(e.to_string()).file(&dat_file));
@@ -1077,10 +1145,13 @@ impl Checker<'_> {
         };
         let data: &[u8] = data.as_deref().unwrap_or(&[]);
         // the FSST tables of a vocabulary whose meta.json says it is FSST-coded
-        let fsst_file = format!("{name}/{}", crate::vocab::fsst::FILE);
-        let fsst = match &self.meta {
-            Some(m) if m.has_feature(crate::builder::FEATURE_FSST_VOCAB) => {
-                match crate::vocab::fsst::Tables::read(dir) {
+        let fsst_file = format!("{name}/{stem}.fsst");
+        let fsst = match coded {
+            true => {
+                match std::fs::read(dir.join(stem).with_extension("fsst"))
+                    .map_err(Error::from)
+                    .and_then(|b| crate::vocab::fsst::Tables::decode(&b))
+                {
                     Ok(t) => Some(t),
                     Err(e) => {
                         run.add(Issue::error(e.to_string()).file(&fsst_file));
@@ -1126,11 +1197,11 @@ impl Checker<'_> {
                 summary,
             };
         }
-        if let Some(m) = &self.meta
-            && m.terms != count
+        if let Some(terms) = terms
+            && terms != count
         {
             run.add(
-                Issue::error(format!("{count} terms, but meta.json counts {}", m.terms))
+                Issue::error(format!("{count} terms, but meta.json counts {}", terms))
                     .file(&off_file),
             );
         }
@@ -1155,9 +1226,9 @@ impl Checker<'_> {
             }
         }
         // ids are usable from here on (the order is what makes them comparable)
-        self.vocab_len = Some(count);
+
         let block_len = |b: usize| FC_BLOCK.min(count as usize - b * FC_BLOCK);
-        if self.full {
+        if full {
             // every key, blocks in parallel chunks; a block must end where the next begins
             let chunk = 4096;
             let parts: Vec<ChunkScan> = (0..nb.div_ceil(chunk))
@@ -1328,13 +1399,13 @@ impl Checker<'_> {
             }
             summary.push_str(", block first keys checked for order");
         }
-        match crate::vocab::verify_sparse_index(dir, &offsets, data) {
+        match crate::vocab::verify_sparse_index(&dir.join(stem), &offsets, data) {
             Ok(n) => summary.push_str(&format!(", sparse index of {n} keys")),
             // index format 5 requires the sparse index, so a missing one or one that
             // does not describe this vocabulary is an error, as the open refuses it
-            Err(m) => run.add(Issue::error(m).file(format!("{name}/vocab.idx"))),
+            Err(m) => run.add(Issue::error(m).file(format!("{name}/{stem}.idx"))),
         }
-        match crate::vocab::verify_numeric_column(dir, self.full) {
+        match crate::vocab::verify_numeric_column(&dir.join(stem), coded, full) {
             None => {}
             Some(Ok(n)) => summary.push_str(&format!(", numeric column of {n} values")),
             Some(Err((error, m))) => run.add(
@@ -1343,7 +1414,7 @@ impl Checker<'_> {
                 } else {
                     Issue::warning(m)
                 }
-                .file(format!("{name}/{}", crate::vocab::numeric::FILE)),
+                .file(format!("{name}/{stem}.num")),
             ),
         }
         VocabRun {
@@ -1524,11 +1595,11 @@ impl Checker<'_> {
     fn permutations(&mut self, dir: &Path, name: &str) -> IdRefs {
         let full = self.full;
         let quads = self.meta.as_ref().map(|m| m.quads);
-        let vocab_len = self.vocab_len;
+        let labels = self.labels.as_ref();
         // every generation this build reads is segmented (spec X07 §6.5)
         let scans: Vec<PermScan> = Perm::ALL
             .par_iter()
-            .map(|&p| scan_perm(dir, name, p, quads, vocab_len, full))
+            .map(|&p| scan_perm(dir, name, p, quads, labels, full, None))
             .collect();
         let t0 = Instant::now();
         let mut refs = IdRefs::default();
@@ -1737,7 +1808,7 @@ impl Checker<'_> {
                     data_recs += 1;
                     for (pos, id) in q.iter().enumerate() {
                         ids_checked += 1;
-                        if let Some(p) = id_problem(*id, pos, self.vocab_len, dvocab_len) {
+                        if let Some(p) = id_problem(*id, pos, self.labels.as_ref(), dvocab_len) {
                             txn_missing_terms |= id.tag() == Tag::Delta
                                 && dvocab_len.is_some_and(|n| id.payload() >= n);
                             txn_issues.push(
@@ -2706,10 +2777,11 @@ fn scan_perm(
     gen_name: &str,
     perm: Perm,
     quads: Option<u64>,
-    vocab_len: Option<u64>,
+    labels: Option<&crate::vocab::VocabIds>,
     full: bool,
+    range: Option<(&str, u8)>,
 ) -> PermScan {
-    let name = perm.name();
+    let (name, shift) = range.unwrap_or((perm.name(), 0));
     let mut run = Run::new(format!("perm.{name}"));
     let meta_file = format!("{gen_name}/{name}.meta");
     let dat_file = format!("{gen_name}/{name}.dat");
@@ -2914,7 +2986,7 @@ fn scan_perm(
                         hash: (0, 0),
                     };
                 }
-                scan_block(data, perm, b, m, vocab_len, &dat_file, segs)
+                scan_block(data, perm, b, m, labels, &dat_file, segs, shift)
             })
         })
         .collect();
@@ -2971,6 +3043,7 @@ fn decode_segmented(
     seg_rows: usize,
     entries: &[u8],
     c: usize,
+    shift: u8,
 ) -> crate::error::Result<crate::index::Col> {
     let bad = |m: String| crate::error::Error::Corrupt(m);
     let mut col = vec![0u64; rows];
@@ -2981,6 +3054,7 @@ fn decode_segmented(
             .get(at..at + len)
             .ok_or_else(|| bad("its frames end past the column".into()))?;
         decode_frame_into(frame, out)?;
+        crate::index::ranges::restore(out, shift);
         at += len;
     }
     if at != bytes.len() {
@@ -2992,14 +3066,16 @@ fn decode_segmented(
     Ok(crate::index::Col::from(col))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_block(
     data: &[u8],
     perm: Perm,
     b: usize,
     m: &BlockMeta,
-    vocab_len: Option<u64>,
+    labels: Option<&crate::vocab::VocabIds>,
     file: &str,
     segs: Option<(usize, &[u8])>,
+    shift: u8,
 ) -> BlockScan {
     let mut out = BlockScan {
         issues: Vec::new(),
@@ -3015,7 +3091,7 @@ fn scan_block(
         let decoded = match segs {
             None => decode_column(&data[off..off + len], n),
             Some((seg_rows, entries)) => {
-                decode_segmented(&data[off..off + len], n, seg_rows, entries, c)
+                decode_segmented(&data[off..off + len], n, seg_rows, entries, c, shift)
             }
         };
         match decoded {
@@ -3081,7 +3157,7 @@ fn scan_block(
         ha = ha.wrapping_add(a);
         hb = hb.wrapping_add(h);
         for (pos, id) in q.iter().enumerate() {
-            if let Some(p) = id_problem(*id, pos, vocab_len, None) {
+            if let Some(p) = id_problem(*id, pos, labels, None) {
                 id_bad += 1;
                 if out.id_issues.len() < 4 {
                     out.id_issues.push(

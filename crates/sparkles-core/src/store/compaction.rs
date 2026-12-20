@@ -595,6 +595,8 @@ impl Drop for Rebuilding<'_> {
 /// How [`Store::compact_with`] builds.
 #[derive(Clone, Default)]
 pub struct CompactOptions {
+    /// Opt in to a full Format 6 build. Partial range reuse is disabled.
+    pub format6: bool,
     /// threads for the build (`None`: the global pool, every core)
     pub threads: Option<usize>,
     /// lower the build threads' priority (Linux: nice 10)
@@ -1813,6 +1815,7 @@ impl Store {
     ) -> Result<(IndexMeta, How)> {
         let codec = snap.generation.vocab_codec();
         let why = match mode {
+            _ if o.format6 => "a Format 6 build rewrites every range".into(),
             PartialMode::Off => "partial compaction is off".to_string(),
             // The streaming full path admits its allocations under both caps.
             _ if o.max_memory_bytes.is_some() || self.private_memory.is_some() => {
@@ -2005,7 +2008,7 @@ impl Store {
         let on_pacing_enter = None;
         let interrupt =
             self.compaction_interrupt_with_hooks(o, dir, Some(peer_stop.clone()), on_pacing_enter);
-        if !o.force_reference_full {
+        if !o.force_reference_full && !o.format6 {
             match streaming_full::try_build(
                 self,
                 snap,
@@ -2140,7 +2143,21 @@ impl Store {
         }
         write_snapshot(&builder, snap, None, |_| Ok(true), &[])?;
         builder.add_prefixes(self.prefixes());
-        let meta = builder.finish()?;
+        let meta = if o.format6 {
+            if let Some(root) = self.managed_root() {
+                commit::require_reader(&root, crate::format6::READER)?;
+            }
+            if self.is_branch()
+                && let Some(root) = &self.root
+            {
+                commit::require_reader(root, crate::format6::READER)?;
+            }
+            let number =
+                commit::generation_number(dir.file_name().and_then(|n| n.to_str()).unwrap_or(""));
+            builder.finish_format6(self.dataset_id(), number)?
+        } else {
+            builder.finish()?
+        };
         interrupt()?;
         Ok(meta)
     }
@@ -2815,10 +2832,10 @@ mod streaming_full {
         #[inline]
         pub(super) fn remap_base_key(&self, source: crate::vocab::VocabIds, k: Key) -> Option<Key> {
             Some([
-                self.remap_base_id(source, k[0])?,
-                self.remap_base_id(source, k[1])?,
-                self.remap_base_id(source, k[2])?,
-                self.remap_base_id(source, k[3])?,
+                self.remap_base_id(source.clone(), k[0])?,
+                self.remap_base_id(source.clone(), k[1])?,
+                self.remap_base_id(source.clone(), k[2])?,
+                self.remap_base_id(source.clone(), k[3])?,
             ])
         }
 
@@ -4907,6 +4924,7 @@ mod streaming_full {
 
         let features = codec.features();
         let meta = IndexMeta {
+            directory: None,
             format_version: FORMAT_VERSION,
             features,
             quads: rows,

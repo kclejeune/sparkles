@@ -252,6 +252,14 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
     if m.files.is_empty() {
         return bad("files", "empty".into());
     }
+    if m.index_format == 6 {
+        for name in ["meta.json", "stats.json"] {
+            let path = format!("{}/{name}", m.generation);
+            if !m.files.iter().any(|f| f.path == path) {
+                return bad("files", format!("missing {path}"));
+            }
+        }
+    }
     // a feature this build does not know changes what the backup means: refused
     crate::history::validate(m)?;
     let features = sparkles_core::formats::BACKUP_MANIFEST_FEATURES;
@@ -658,3 +666,61 @@ pub(crate) async fn read_manifest(
 #[cfg(test)]
 #[path = "manifest_tests.rs"]
 mod tests;
+
+/// Bind F05's flat file list to the authenticated generation metadata before
+/// publication and restore. Each retained directory has its own format.
+pub(crate) fn check_index(m: &Manifest, generation: &str, bytes: &[u8]) -> Result<()> {
+    let bad = |why: &str| BackupError::invalid_backup("files", format!("{generation}: {why}"));
+    let meta = sparkles_core::builder::parse_index_meta(bytes, generation, Some(&m.server.version))
+        .map_err(|e| match e {
+            sparkles_core::Error::Unsupported(_) => {
+                BackupError::new(Code::IncompatibleFormat, e.to_string())
+            }
+            _ => bad(&e.to_string()),
+        })?;
+    if generation == m.generation
+        && (m.index_format != meta.format_version || m.index_features != meta.features)
+    {
+        return Err(bad("index metadata differs from manifest"));
+    }
+    let Some(d) = meta.directory else {
+        return Ok(());
+    };
+    let mut files: std::collections::HashMap<_, _> = m
+        .files
+        .iter()
+        .filter_map(|f| {
+            let (g, name) = f.path.split_once('/')?;
+            (g == generation).then_some((name, f))
+        })
+        .collect();
+    if files
+        .remove("meta.json")
+        .is_none_or(|f| f.sha256 != crate::blob::blob_id(bytes))
+    {
+        return Err(bad("meta.json digest mismatch"));
+    }
+    for (name, desc) in d.files() {
+        if files
+            .remove(name.as_str())
+            .is_none_or(|f| f.size != desc.bytes || f.sha256 != desc.sha256 || f.chunker.is_some())
+        {
+            return Err(bad(&format!("missing or mismatched {name}")));
+        }
+    }
+    if files
+        .keys()
+        .any(|name| !matches!(*name, "wal.log" | "delta.vocab" | "commit.json"))
+    {
+        return Err(bad("undeclared index file"));
+    }
+    Ok(())
+}
+pub(crate) fn index_generations(m: &Manifest) -> impl Iterator<Item = &str> {
+    std::iter::once(m.generation.as_str()).chain(
+        m.retained
+            .iter()
+            .map(|g| g.name.as_str())
+            .filter(|g| *g != m.generation),
+    )
+}

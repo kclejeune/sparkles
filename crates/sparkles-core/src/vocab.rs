@@ -59,31 +59,9 @@ impl VocabRank {
     }
 }
 
-/// The rank map belongs to one immutable vocabulary. Format 5 needs only its
-/// cardinality, including during verification before the vocabulary is open.
-#[derive(Clone, Copy)]
-pub(crate) struct VocabIds {
-    pub(crate) len: u64,
-}
-
-impl VocabIds {
-    pub(crate) fn format5(len: u64) -> Self {
-        Self { len }
-    }
-
-    #[inline]
-    pub(crate) fn rank(self, id: Id) -> Option<VocabRank> {
-        (id.tag() == Tag::Vocab && id.payload() < self.len).then(|| VocabRank(id.payload()))
-    }
-
-    #[inline]
-    fn id(self, rank: VocabRank) -> Option<Id> {
-        if rank.0 >= self.len {
-            return None;
-        }
-        rank.format5_id()
-    }
-}
+mod ids;
+pub(crate) use ids::VocabIds;
+mod partition;
 
 /// The room past a key that a checked decode reserves for an FSST suffix.
 const FSST_ROOM: usize = 64;
@@ -767,6 +745,8 @@ fn compare_bytes_with<S: BlockScratch<E>, E>(
 
 /// Sorted, front-coded, memory-mapped vocabulary.
 pub struct Vocab {
+    labels: Option<VocabIds>,
+    parts: Vec<partition::Part>,
     data: Bytes,
     offsets: Bytes,
     len: u64,
@@ -815,6 +795,17 @@ impl Entry {
 
 impl Vocab {
     pub(crate) fn resident_bytes(&self) -> u64 {
+        if !self.parts.is_empty() {
+            return self
+                .parts
+                .iter()
+                .map(|p| {
+                    p.vocab.resident_bytes()
+                        + p.last.capacity() as u64
+                        + size_of::<partition::Part>() as u64
+                })
+                .sum();
+        }
         let s = &self.sparse;
         s.keys.capacity() as u64
             + s.starts.capacity() as u64 * 4
@@ -837,6 +828,8 @@ impl Vocab {
             len: 0,
             first_iri: 0,
             first_triple: 0,
+            labels: None,
+            parts: Vec::new(),
             sparse: Sparse::default(),
             prefetched: Box::new([]),
             num: None,
@@ -849,6 +842,12 @@ impl Vocab {
     /// opens its vocabulary with [`Vocab::open_codec`] and the codec its `meta.json`
     /// names instead.
     pub fn open(dir: &Path) -> Result<Vocab> {
+        if dir.join("meta.json").try_exists()?
+            && let Some(d) = crate::builder::read_index_meta(dir, None)?.directory
+        {
+            d.verify(dir, false, || Ok(()))?;
+            return Ok(Self::open_partitioned(dir, &d, &mut Unlimited)?.value);
+        }
         Self::open_codec(dir, dir.join(fsst::FILE).exists())
     }
 
@@ -941,6 +940,9 @@ impl Vocab {
 
     /// Whether the suffixes are FSST-coded.
     pub fn is_fsst(&self) -> bool {
+        if !self.parts.is_empty() {
+            return self.parts.iter().any(|p| p.vocab.is_fsst());
+        }
         self.fsst.is_some()
     }
 
@@ -952,6 +954,9 @@ impl Vocab {
     /// Whether entry `id` stores an FSST-coded suffix (test helper).
     #[cfg(test)]
     pub(crate) fn is_entry_coded(&self, id: u64) -> bool {
+        if let Some((v, r)) = self.local(id) {
+            return v.is_entry_coded(r);
+        }
         if !self.is_fsst() || id >= self.len {
             return false;
         }
@@ -979,12 +984,22 @@ impl Vocab {
         fsst: bool,
         control: &mut C,
     ) -> crate::error::Result<crate::store::cold::Loaded<Vocab>> {
+        Self::open_local(&dir.join("vocab"), fsst, true, false, control)
+    }
+
+    fn open_local<C: BudgetControl>(
+        stem: &Path,
+        fsst: bool,
+        numeric: bool,
+        partition: bool,
+        control: &mut C,
+    ) -> Result<crate::store::cold::Loaded<Vocab>> {
         use crate::error::Error;
         control.check(0)?;
         let start = control.used();
         let tables = if fsst {
-            if C::ACCOUNTS {
-                let path = dir.join(fsst::FILE);
+            if C::ACCOUNTS || partition {
+                let path = stem.with_extension("fsst");
                 let version = fsst::file_version(&path)?;
                 control.check(0)?;
                 crate::formats::VOCAB_FSST.check(fsst::FILE, version, None)?;
@@ -999,7 +1014,7 @@ impl Vocab {
                 control.drop_vec(bytes);
                 Some(Box::new(tables))
             } else {
-                Some(Box::new(fsst::Tables::read(dir)?))
+                Some(Box::new(fsst::Tables::read(stem.parent().unwrap())?))
             }
         } else {
             None
@@ -1010,8 +1025,8 @@ impl Vocab {
         // one range of the offsets, which are mapped for random access too. Without it, a
         // binary search steps through the whole offsets file, which is small next to the
         // data and read in windows.
-        let data = Bytes::open(&dir.join("vocab.dat"), true)?;
-        let off_path = dir.join("vocab.off");
+        let data = Bytes::open(&stem.with_extension("dat"), true)?;
+        let off_path = stem.with_extension("off");
         let offsets = Bytes::open(&off_path, true)?;
         let off = offsets.as_slice();
         if off.is_empty() || !off.len().is_multiple_of(8) {
@@ -1027,7 +1042,7 @@ impl Vocab {
         // Keep the normal mmap lazy. A cold reader validates the full
         // directory under its controls, including when the sparse index
         // cannot fit and lookups must rely on these offsets alone.
-        if C::ACCOUNTS {
+        if C::ACCOUNTS || partition {
             let mut previous = None;
             for (i, raw) in off.as_chunks::<8>().0[..blocks].iter().enumerate() {
                 if i.is_multiple_of(4096) {
@@ -1049,19 +1064,31 @@ impl Vocab {
             len,
             first_iri: 0,
             first_triple: 0,
+            labels: None,
+            parts: Vec::new(),
             sparse: Sparse::default(),
             prefetched,
             num: None,
             fsst: tables,
             max_block_bytes: std::sync::OnceLock::new(),
         };
-        vocab.sparse = Sparse::open(&dir.join("vocab.idx"), &vocab, control)?;
-        if C::ACCOUNTS {
+        vocab.sparse = Sparse::open(&stem.with_extension("idx"), &vocab, control)?;
+        if C::ACCOUNTS || partition {
             // Type boundaries need one byte, not a reconstructed giant literal.
             vocab.first_iri = vocab.boundary_with(b'<', control)?;
             vocab.first_triple = vocab.boundary_with(b'(', control)?;
             let before = control.used();
-            vocab.num = match numeric::NumColumn::open_with(dir, len, vocab.first_triple, control) {
+            vocab.num = match if numeric {
+                numeric::NumColumn::open_path(
+                    &stem.with_extension("num"),
+                    len,
+                    vocab.first_triple,
+                    control,
+                    before,
+                )
+            } else {
+                Ok(None)
+            } {
                 Ok(loaded) => loaded.map(|loaded| loaded.value),
                 Err(crate::Error::BudgetExceeded(_)) => {
                     // Numeric values can be decoded from keys when this optional
@@ -1080,7 +1107,8 @@ impl Vocab {
                 )
             };
             (vocab.first_iri, vocab.first_triple) = (boundary(b"<")?, boundary(b"(")?);
-            vocab.num = numeric::NumColumn::open(dir, vocab.len, vocab.first_triple);
+            vocab.num =
+                numeric::NumColumn::open(stem.parent().unwrap(), vocab.len, vocab.first_triple);
         }
         control.check(0)?;
         Ok(crate::store::cold::Loaded {
@@ -1185,13 +1213,17 @@ impl Vocab {
         self.len
     }
     pub(crate) fn ids(&self) -> VocabIds {
-        VocabIds::format5(self.len)
+        self.labels
+            .clone()
+            .unwrap_or_else(|| VocabIds::format5(self.len))
     }
 
     /// Translate a stored identifier to a position in this vocabulary.
     #[inline]
     pub fn rank(&self, id: Id) -> Option<VocabRank> {
-        self.ids().rank(id)
+        self.labels
+            .as_ref()
+            .map_or_else(|| VocabIds::format5(self.len).rank(id), |m| m.rank(id))
     }
 
     /// Missing identifiers must fail a point read, including a batched read.
@@ -1204,7 +1236,9 @@ impl Vocab {
     /// Translate a position to its stored identifier. The exclusive end has no id.
     #[inline]
     pub fn id_at(&self, rank: VocabRank) -> Option<Id> {
-        self.ids().id(rank)
+        self.labels
+            .as_ref()
+            .map_or_else(|| VocabIds::format5(self.len).id(rank), |m| m.id(rank))
     }
 
     /// Resolve an occupied rank returned by this vocabulary's own search or scan.
@@ -1253,6 +1287,14 @@ impl Vocab {
     /// Conservative O(1)-cached upper bound on the byte length of any single decoded key
     /// in this vocabulary, derived from the largest block span (scaled by 8 for FSST).
     pub(crate) fn max_key_bound(&self) -> u64 {
+        if !self.parts.is_empty() {
+            return self
+                .parts
+                .iter()
+                .map(|p| p.vocab.max_key_bound())
+                .max()
+                .unwrap_or(0);
+        }
         *self.max_block_bytes.get_or_init(|| {
             let nblocks = self.num_blocks();
             if nblocks == 0 {
@@ -1277,6 +1319,9 @@ impl Vocab {
         self.len == 0
     }
     pub fn disk_bytes(&self) -> u64 {
+        if !self.parts.is_empty() {
+            return self.parts.iter().map(|p| p.vocab.disk_bytes()).sum();
+        }
         (self.data.as_slice().len() + self.offsets.as_slice().len()) as u64
     }
 
@@ -1294,6 +1339,11 @@ impl Vocab {
 
     /// Upgrade a missing or unreadable numeric column under the generation's writer lock.
     pub(crate) fn ensure_numeric_column(&self, dir: &Path) -> Result<Option<u64>> {
+        if self.labels.is_some() {
+            return Err(crate::Error::Unsupported(
+                "Format 6 numeric columns require a fresh build".into(),
+            ));
+        }
         if self.has_current_numeric_column(dir) {
             return Ok(None);
         }
@@ -1810,6 +1860,9 @@ impl Vocab {
         key: &mut Vec<u8>,
         f: impl FnMut(Option<usize>, &[u8]) -> T,
     ) -> Option<T> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_with_shared_prefix_in(r, key, f);
+        }
         if id >= self.len {
             return None;
         }
@@ -1858,6 +1911,9 @@ impl Vocab {
     /// (for regression tests verifying `fast_room` eligibility).
     #[cfg(test)]
     pub(crate) fn entry_coded_len(&self, id: u64) -> Option<usize> {
+        if let Some((v, r)) = self.local(id) {
+            return v.entry_coded_len(r);
+        }
         if id >= self.len || self.fsst.is_none() {
             return None;
         }
@@ -1895,6 +1951,9 @@ impl Vocab {
         mut reserve: impl FnMut(usize) -> std::result::Result<(), E>,
         f: impl FnOnce(Option<usize>, &[u8]) -> T,
     ) -> std::result::Result<Option<T>, E> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_with_shared_prefix_checked_in(r, key, reserve, f);
+        }
         if id >= self.len
             || self
                 .block_range_at::<true>(id as usize / FC_BLOCK)
@@ -2031,6 +2090,35 @@ impl Vocab {
         f: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
         read_ahead: bool,
     ) -> std::result::Result<(), E> {
+        if !self.parts.is_empty() {
+            // A partition may have its own FSST tables, so a filter compiled
+            // for one table cannot reject another partition's raw blocks.
+            let mut f = f;
+            let mut rest = ids;
+            while let Some(&id) = rest.first().filter(|id| **id < self.len) {
+                let (child, local) = self.local(id).unwrap();
+                let base = id - local;
+                let b = local as usize / FC_BLOCK;
+                let first = base + (b * FC_BLOCK) as u64;
+                let end = (first + FC_BLOCK as u64).min(base + child.len);
+                let count = rest.partition_point(|&x| x < end);
+                let mask = rest[..count]
+                    .iter()
+                    .fold(0u32, |m, x| m | (1 << (x - first)));
+                child.decode_block_dispatch::<true, _, E>(
+                    b,
+                    mask,
+                    key,
+                    scratch,
+                    &mut |i, _, k, _| {
+                        f(first + i as u64, k)?;
+                        Ok(true)
+                    },
+                )?;
+                rest = &rest[count..];
+            }
+            return Ok(());
+        }
         // One key needs no read-ahead or prefetch of its block.
         let ahead = if read_ahead && ids.len() > 1 {
             self.ahead_for(ids)
@@ -2210,6 +2298,9 @@ impl Vocab {
         reserve: impl FnMut(usize) -> std::result::Result<(), E>,
         f: impl FnOnce(&[u8]) -> T,
     ) -> std::result::Result<Option<T>, E> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_with_checked_in(r, key, reserve, f);
+        }
         if id >= self.len
             || self
                 .block_range_at::<true>(id as usize / FC_BLOCK)
@@ -2303,6 +2394,9 @@ impl Vocab {
         mut checkpoint: impl FnMut(&'static str) -> Result<(), E>,
         read: impl FnOnce(Option<usize>, &[u8]) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_with_shared_prefix_controlled_in(r, key, grow, settled, checkpoint, read);
+        }
         checkpoint("starting vocabulary reconstruction")?;
         if id >= self.len {
             return Ok(None);
@@ -2340,6 +2434,9 @@ impl Vocab {
         mut checkpoint: impl FnMut(&'static str) -> crate::error::Result<()>,
         f: impl FnOnce(Vec<u8>) -> crate::error::Result<T>,
     ) -> crate::error::Result<Option<T>> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_owned_with_controlled(r, grow, settled, checkpoint, f);
+        }
         checkpoint("starting owned vocabulary reconstruction")?;
         if id >= self.len {
             return Ok(None);
@@ -2376,6 +2473,14 @@ impl Vocab {
         key: &[u8],
         mut checkpoint: impl FnMut(&'static str) -> std::result::Result<(), E>,
     ) -> std::result::Result<std::result::Result<u64, u64>, E> {
+        if let Some(p) = self.by_key(key) {
+            checkpoint("locating vocabulary partition")?;
+            return Ok(p
+                .vocab
+                .find_exact_controlled(key, checkpoint)?
+                .map(|i| p.base + i)
+                .map_err(|i| p.base + i));
+        }
         let Some(b) = self.find_block_with::<true, _, _>(
             key,
             &mut ControlledScratch {
@@ -2865,6 +2970,13 @@ impl Vocab {
     /// Binary search returns the dense rank or the insertion position. Use
     /// [`Self::find_id`] for the identifier stored in permutations.
     pub fn find(&self, key: &[u8]) -> std::result::Result<u64, u64> {
+        if let Some(p) = self.by_key(key) {
+            return p
+                .vocab
+                .find(key)
+                .map(|i| p.base + i)
+                .map_err(|i| p.base + i);
+        }
         // one check for a profile, rather than one in each step of the search
         if ioacct::profiling() {
             ioacct::vocab_find();
@@ -3044,6 +3156,9 @@ impl Vocab {
         reserve: impl FnMut(usize) -> crate::error::Result<()>,
         mut f: impl FnMut(&[u8]) -> T,
     ) -> crate::error::Result<Option<T>> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_with_fallible(r, reserve, f);
+        }
         if id >= self.len {
             return Ok(None);
         }
@@ -3136,6 +3251,15 @@ impl Vocab {
 
     /// Iterate all keys in order.
     pub fn for_each(&self, mut f: impl FnMut(u64, &[u8])) {
+        if !self.parts.is_empty() {
+            for p in &self.parts {
+                p.vocab.for_each_local(|i, k| f(p.base + i, k));
+            }
+            return;
+        }
+        self.for_each_local(f);
+    }
+    fn for_each_local(&self, mut f: impl FnMut(u64, &[u8])) {
         let mut ahead = Ahead {
             until: 0,
             end: self.data.as_slice().len(),
@@ -3433,7 +3557,7 @@ pub(crate) fn verify_sparse_index(
     offsets: &[usize],
     data: &[u8],
 ) -> std::result::Result<usize, String> {
-    let path = dir.join("vocab.idx");
+    let path = dir.with_extension("idx");
     let buf = std::fs::read(&path).map_err(|e| missing_index(&path, &e).to_string())?;
     let Some(s) = Sparse::decode(&buf, offsets.len(), data.len() as u64) else {
         return Err("not a sparse index of this vocabulary".into());
@@ -3480,16 +3604,17 @@ fn mismatched_index(path: &Path) -> crate::Error {
 /// values would be used (an error).
 pub(crate) fn verify_numeric_column(
     dir: &Path,
+    coded: bool,
     full: bool,
 ) -> Option<std::result::Result<u64, (bool, String)>> {
-    if !dir.join(numeric::FILE).exists() {
+    if !dir.with_extension("num").exists() {
         return None;
     }
-    let v = match Vocab::open(dir) {
-        Ok(v) => v,
+    let v = match Vocab::open_local(dir, coded, true, true, &mut Unlimited) {
+        Ok(v) => v.value,
         Err(e) => return Some(Err((true, e.to_string()))),
     };
-    let Some(col) = numeric::NumColumn::open(dir, v.len, v.first_triple) else {
+    let Some(col) = v.num.as_ref() else {
         return Some(Err((
             false,
             "not a numeric column of this vocabulary; numbers are decoded from their keys".into(),
@@ -3514,7 +3639,7 @@ pub(crate) fn verify_numeric_column(
             Ok(std::fs::read(tmp.path().join(numeric::FILE)).unwrap_or_default())
         })();
         match rebuilt {
-            Ok(b) if std::fs::read(dir.join(numeric::FILE)).ok().as_ref() == Some(&b) => {}
+            Ok(b) if std::fs::read(dir.with_extension("num")).ok().as_ref() == Some(&b) => {}
             Ok(_) => {
                 return Some(Err((
                     true,
@@ -3535,6 +3660,11 @@ pub fn add_numeric_column(dir: &Path) -> Result<u64> {
 }
 
 fn write_numeric_column(dir: &Path, v: &Vocab) -> Result<u64> {
+    if v.labels.is_some() {
+        return Err(crate::Error::Unsupported(
+            "Format 6 numeric columns require a fresh build".into(),
+        ));
+    }
     let mut w = numeric::NumWriter::create(dir)?;
     let mut failed = None;
     v.for_each(|_, k| {
@@ -6949,7 +7079,7 @@ mod tests {
             .iter()
             .map(|c| u64::from_le_bytes(*c) as usize)
             .collect();
-        let verify = || verify_sparse_index(dir.path(), &offsets, &data);
+        let verify = || verify_sparse_index(&dir.path().join("vocab"), &offsets, &data);
         assert_eq!(verify(), Ok(4));
         // the last key's final digit, lowered: still in order, but not block 384's key
         let path = dir.path().join("vocab.idx");

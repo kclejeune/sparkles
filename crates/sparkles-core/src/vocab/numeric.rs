@@ -323,6 +323,16 @@ impl NumColumn {
     ) -> Result<Option<crate::store::cold::Loaded<NumColumn>>> {
         control.check(0)?;
         let start = control.used();
+        Self::open_path(&dir.join(FILE), len, literals, control, start)
+    }
+
+    pub(super) fn open_path<C: crate::budgeted::BudgetControl>(
+        path: &Path,
+        len: u64,
+        literals: u64,
+        control: &mut C,
+        start: u64,
+    ) -> Result<Option<crate::store::cold::Loaded<NumColumn>>> {
         let mut failure = None;
         macro_rules! admit {
             ($expression:expr) => {
@@ -336,10 +346,9 @@ impl NumColumn {
             };
         }
         let value = (|| {
-            let path = dir.join(FILE);
-            let mut f = File::open(&path).ok()?;
+            let mut f = File::open(path).ok()?;
             let bytes = match f.metadata() {
-                Ok(m) if m.len() >= HEADER as u64 => Bytes::open(&path, true).ok()?,
+                Ok(m) if m.len() >= HEADER as u64 => Bytes::open(path, true).ok()?,
                 _ => return None,
             };
             let b = bytes.as_slice();
@@ -1722,7 +1731,8 @@ pub(crate) mod tests {
         // Opening ignores legacy SPKVNUM2 cleanly so queries decode from keys.
         assert!(Vocab::open(dir.path()).unwrap().numeric().is_none());
         // `sparkles check --full` reports a warning (error = false), not a hard error.
-        let check = crate::vocab::verify_numeric_column(dir.path(), true).unwrap();
+        let check =
+            crate::vocab::verify_numeric_column(&dir.path().join("vocab"), false, true).unwrap();
         assert!(
             matches!(check, Err((false, _))),
             "expected warning for legacy SPKVNUM2, got {check:?}"
@@ -1732,7 +1742,7 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), current);
         assert!(Vocab::open(dir.path()).unwrap().numeric().is_some());
         assert!(matches!(
-            crate::vocab::verify_numeric_column(dir.path(), true),
+            crate::vocab::verify_numeric_column(&dir.path().join("vocab"), false, true),
             Some(Ok(_))
         ));
     }

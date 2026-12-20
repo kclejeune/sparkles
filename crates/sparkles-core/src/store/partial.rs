@@ -255,6 +255,9 @@ pub(super) fn plan_checked(
     if g.dir.is_none() {
         return Ok(Err("the generation has no index files".into()));
     }
+    if g.meta.directory.is_some() {
+        return Ok(Err("partitioned generations require full compaction".into()));
+    }
     let extension = match new_terms(snap, check)? {
         Ok(extension) => extension,
         Err(reason) => return Ok(Err(reason)),
@@ -625,6 +628,7 @@ pub(crate) fn write(
         g.meta.features.clone()
     };
     let meta = IndexMeta {
+        directory: None,
         format_version: crate::builder::FORMAT_VERSION,
         features,
         quads,

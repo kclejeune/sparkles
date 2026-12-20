@@ -810,8 +810,12 @@ fn read_disk_original_base(
         &commit.value,
         &mut budget,
     )?;
-    let meta: crate::store::cold::Loaded<crate::builder::IndexMeta> =
-        budget.json(&meta_bytes.value)?;
+    let meta: crate::store::cold::Loaded<crate::builder::IndexMeta> = crate::format6::parse(
+        &meta_bytes.value,
+        "original-primary/meta.json",
+        None,
+        &mut budget,
+    )?;
     let logical = node
         .descriptor
         .value
@@ -844,10 +848,12 @@ pub(super) fn read_meta_controlled(
     let control = crate::access::preparation::PreparationReadControl::new(preparation)?;
     let mut budget = ColdBudget::new(control.limit())?;
     let meta: crate::store::cold::Loaded<crate::builder::IndexMeta> =
-        budget.json(&bytes.value).map_err(|e| match e {
-            Error::BudgetExceeded(_) | Error::Cancelled | Error::Timeout => e,
-            _ => managed_history::unavailable("invalid copied meta.json"),
-        })?;
+        crate::format6::parse(&bytes.value, "copied meta.json", None, &mut budget).map_err(
+            |e| match e {
+                Error::BudgetExceeded(_) | Error::Cancelled | Error::Timeout => e,
+                _ => managed_history::unavailable("invalid copied meta.json"),
+            },
+        )?;
     drop(bytes);
     let used = budget.used();
     let mut held = control.into_reservation();

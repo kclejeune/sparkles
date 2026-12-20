@@ -447,3 +447,154 @@ fn clone_roots_never_precede_the_copied_commit() {
     let (m, _) = src.clone_to_memory(&at, StoreOptions::default()).unwrap();
     assert_eq!(m.head_commit().timestamp_ms, LATE + 5_000);
 }
+
+#[test]
+fn format6_roundtrip() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    let store = source(&root);
+    assert_eq!(store.snapshot().generation.meta.format_version, 5);
+    upd(
+        &store,
+        &format!(
+            "INSERT DATA {{ <urn:x> <urn:p> <urn:y> . <urn:y> <urn:p> <urn:z> . <urn:x> <urn:p> <urn:z> . <urn:r> <{}> <<( <urn:x> <urn:p> <urn:y> )>> }}",
+            crate::reifiers::RDF_REIFIES
+        ),
+    );
+    let expected = dump(&store);
+    store
+        .compact_with(&crate::store::CompactOptions {
+            format6: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let snap = store.snapshot();
+    assert_eq!(snap.generation.meta.format_version, 6);
+    let d = snap.generation.meta.directory.as_ref().unwrap();
+    assert!(d.reifiers_file.is_some());
+    assert_eq!(dump(&store), expected);
+    assert_eq!(objects(&store, "urn:x").len(), 2);
+    let q = "SELECT * WHERE { ?x <urn:p> ?y . ?y <urn:p> ?z . ?x <urn:p> ?z }";
+    assert_eq!(store.query(q).unwrap().test_application_rows().len(), 1);
+    assert!(store.add_numeric_column().is_err());
+    assert_eq!(
+        store.commit_next_bnode(snap.commit).unwrap(),
+        snap.generation.meta.next_bnode
+    );
+    let copy = temp.path().join("copy");
+    store.clone_to(&copy, &CloneOptions::default()).unwrap();
+    let backup = temp.path().join("backup");
+    store
+        .backup_capture("format6")
+        .unwrap()
+        .write_to(&backup)
+        .unwrap();
+    drop(snap);
+    drop(store);
+    for dir in [root, copy, backup] {
+        let reopened = checked(&dir);
+        assert_eq!(dump(&reopened), expected);
+        assert_eq!(reopened.snapshot().generation.meta.format_version, 6);
+        assert!(
+            crate::commit::read_dataset_versions(&dir)
+                .unwrap()
+                .unwrap()
+                .minimum_reader
+                >= 15
+        );
+    }
+}
+
+#[test]
+fn format6_refusals() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    let store = source(&root);
+    store
+        .compact_with(&crate::store::CompactOptions {
+            format6: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let dir = root.join(&store.snapshot().generation.name);
+    let path = dir.join("meta.json");
+    let bytes = std::fs::read_to_string(&path).unwrap();
+    let parse = |s: &str| crate::builder::parse_index_meta(s.as_bytes(), "test", None);
+    assert!(parse(&bytes.replacen('{', r#"{"extension":{"ok":1},"#, 1)).is_ok());
+    for member in [
+        r#""extension":{"x":1,"\u0078":2}"#,
+        r#""format_version":6"#,
+        r#""quads":0"#,
+    ] {
+        assert!(parse(&bytes.replacen('{', &format!("{{{member},"), 1)).is_err());
+    }
+    let mut value: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+    value["partitions"][0]["owner"]["extra"] = true.into();
+    assert!(parse(&value.to_string()).is_err());
+    std::fs::write(&path, br#"{"format_version":777}"#).unwrap();
+    assert!(matches!(
+        crate::builder::read_index_meta(&dir, None),
+        Err(crate::Error::Unsupported(_))
+    ));
+    assert!(store.backup_capture("bad").is_err());
+    assert!(
+        store
+            .clone_to(&temp.path().join("clone"), &CloneOptions::default())
+            .is_err()
+    );
+    std::fs::write(&path, &bytes).unwrap();
+    let files = store.snapshot().generation.meta.directory.clone().unwrap();
+    for (name, _) in files.files() {
+        let p = dir.join(&name);
+        let saved = dir.join("held");
+        std::fs::rename(&p, &saved).unwrap();
+        assert!(store.backup_capture("missing").is_err(), "{name}");
+        assert!(
+            store
+                .clone_to(&temp.path().join("clone"), &CloneOptions::default())
+                .is_err(),
+            "{name}"
+        );
+        if name == "stats.json" || name == "patterns.bin" {
+            let sealed = crate::store::Generation::open_sealed(&dir, "fixture");
+            assert_eq!(sealed.is_ok(), name == "patterns.bin");
+        }
+        std::fs::rename(&saved, &p).unwrap();
+    }
+}
+
+#[test]
+fn format6_empty_and_fsst() {
+    for empty in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let opts = StoreOptions {
+            build: crate::builder::BuildOptions {
+                vocab_codec: Some(crate::builder::VocabCodec::Fsst),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let store = Store::open(temp.path(), opts).unwrap();
+        if !empty {
+            load(&store, TRIG);
+        }
+        let expected = dump(&store);
+        store
+            .compact_with(&crate::store::CompactOptions {
+                format6: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let snap = store.snapshot();
+        let d = snap.generation.meta.directory.as_ref().unwrap();
+        assert_eq!(d.partitions.is_empty(), empty);
+        assert_eq!(d.shift == 0, empty);
+        assert!(d.partitions.iter().all(|p| p.fsst.is_some()));
+        drop(snap);
+        drop(store);
+        let reopened = checked(temp.path());
+        assert_eq!(dump(&reopened), expected);
+        upd(&reopened, "INSERT DATA { <urn:x> <urn:p> <urn:y> }");
+        assert_eq!(objects(&reopened, "urn:x").len(), 1);
+    }
+}

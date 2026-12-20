@@ -324,11 +324,11 @@ fn an_unknown_index_feature_is_incompatible() {
 #[test]
 fn a_newer_index_format_is_incompatible() {
     let mut m = good();
-    m.index_format = sparkles_core::builder::FORMAT_VERSION + 1;
+    m.index_format = sparkles_core::formats::INDEX.reads.last().unwrap() + 1;
     let e = validate(&m, PIECE, sparkles_core::formats::READABLE_INDEX_FORMATS).unwrap_err();
     assert_eq!(e.code(), Code::IncompatibleFormat);
     assert_eq!(e.http_status(), 422);
-    let v = sparkles_core::builder::FORMAT_VERSION;
+    let v = *sparkles_core::formats::INDEX.reads.last().unwrap();
     let reads = sparkles_core::formats::READABLE_INDEX_FORMATS
         .iter()
         .map(u32::to_string)

@@ -105,6 +105,14 @@ impl Retained {
                         "invalid retained directory".into(),
                     ));
                 }
+                if let Some(names) =
+                    BackupCapture::partitioned_files(&dir, None, || control.check())?
+                {
+                    for name in names {
+                        open(format!("{}/{name}", g.name), FileKind::Immutable)?;
+                    }
+                    continue;
+                }
                 for entry in fs::read_dir(dir)? {
                     control.check()?;
                     let entry = entry?;

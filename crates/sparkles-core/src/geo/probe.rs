@@ -17,10 +17,7 @@ pub(crate) fn files(root: &Path, checksums: bool, p: &mut GeoProbe) {
     };
     let name = current.trim();
     let gdir = root.join(name);
-    let Ok(meta) = std::fs::read(gdir.join("meta.json")) else {
-        return;
-    };
-    let Ok(meta) = serde_json::from_slice::<crate::builder::IndexMeta>(&meta) else {
+    let Ok(meta) = crate::builder::read_index_meta(&gdir, None) else {
         return;
     };
     let ident = Identity::of(&gdir, meta.quads, meta.terms, cfg.index_hash());

@@ -167,7 +167,7 @@ fn list(v: &[u32]) -> String {
 /// rewritten at compaction adds the new format here and keeps the previous one. The
 /// first release reads one format, since the cutoff of spec X16 Phase 1 refuses the
 /// pre-release formats 2 to 4.
-pub const READABLE_INDEX_FORMATS: &[u32] = &[5];
+pub const READABLE_INDEX_FORMATS: &[u32] = &[5, crate::format6::VERSION];
 
 /// The write-ahead log version this build writes for an activated store: a header
 /// record with the magic and this version starts every new `wal.log` (see
@@ -196,6 +196,7 @@ pub const DATASET: FileKind = FileKind {
         11,
         crate::jobs::DELIVERY_READER,
         crate::jobs::ANALYSIS_READER,
+        crate::format6::READER,
     ],
 };
 
@@ -221,6 +222,16 @@ pub const VOCAB_INDEX: FileKind = FileKind {
     class: Class::Primary,
     writes: 2,
     reads: &[1, 2],
+};
+
+/// The optional off-grid labels of a Format 6 vocabulary partition.
+pub const VOCAB_IDS: FileKind = FileKind {
+    id: "vocab-ids",
+    files: "gen-*/v-*.ids",
+    marker: "SPKVIDS followed by NUL and a little-endian version",
+    class: Class::Primary,
+    writes: 1,
+    reads: &[1],
 };
 
 /// The FSST symbol tables of a generation's vocabulary (spec X11 Phase 2a), present
@@ -779,6 +790,7 @@ pub const KINDS: &[&FileKind] = &[
     &DATASET,
     &INDEX,
     &VOCAB_INDEX,
+    &VOCAB_IDS,
     &VOCAB_FSST,
     &NUMERIC_COLUMN,
     &PATTERNS,

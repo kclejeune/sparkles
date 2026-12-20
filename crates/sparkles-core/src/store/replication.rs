@@ -1458,9 +1458,7 @@ impl Store {
                     continue;
                 }
                 if seq == base_seq {
-                    let meta_bytes = std::fs::read(dir.join("meta.json"))?;
-                    let meta: crate::builder::IndexMeta = serde_json::from_slice(&meta_bytes)
-                        .map_err(|e| Error::Corrupt(format!("reading meta.json: {e}")))?;
+                    let meta = crate::builder::read_index_meta(&dir, None)?;
                     return Ok(meta.next_bnode);
                 }
                 if let Some(nb) = scan_wal_next_bnode(&dir.join("wal.log"), seq)? {
@@ -2398,6 +2396,14 @@ impl Store {
             return Err(Error::Corrupt(format!(
                 "staged generation directory {staged_current} missing"
             )));
+        }
+        let staged_meta = crate::builder::read_index_meta(&staged_gen_dir, None)?;
+        if let Some(d) = &staged_meta.directory {
+            d.verify(&staged_gen_dir, true, || Ok(()))?;
+            if let Some(family) = self.managed_root() {
+                commit::require_reader(&family, crate::format6::READER)?;
+            }
+            commit::require_reader(root, crate::format6::READER)?;
         }
         let staged_catalog = commit::read_catalog(&staged.join("commits.bin"))?
             .ok_or_else(|| Error::Corrupt("staged copy missing valid commits.bin".into()))?;
@@ -3497,6 +3503,45 @@ mod tests {
         tx.commit().unwrap();
     }
 
+    #[test]
+    fn format6_replica_adoption() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("replica");
+        let stage = dir.path().join("stage");
+        let primary = Store::open(&dir.path().join("primary"), Default::default()).unwrap();
+        materialize_test_capture(&primary, &root);
+        let replica = Store::open(&root, Default::default()).unwrap();
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        insert_test_quad(&primary, &make_quad("s", "p", "v"), None);
+        primary
+            .compact_with(&crate::store::CompactOptions {
+                format6: true,
+                ..Default::default()
+            })
+            .unwrap();
+        materialize_test_capture(&primary, &stage);
+        let path = stage
+            .join(&primary.snapshot().generation.name)
+            .join("meta.json");
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, br#"{"format_version":999}"#).unwrap();
+        assert!(replica.adopt_generation(&stage).is_err());
+        std::fs::write(path, bytes).unwrap();
+        replica.adopt_generation(&stage).unwrap();
+        assert_eq!(replica.snapshot().generation.meta.format_version, 6);
+        assert_eq!(replica.snapshot().len(), 1);
+        assert_eq!(
+            commit::read_dataset_versions(&root)
+                .unwrap()
+                .unwrap()
+                .minimum_reader,
+            15
+        );
+    }
     #[test]
     fn replica_adoption_preserves_a_failed_compaction_reservation() {
         let dir = TempDir::new().unwrap();

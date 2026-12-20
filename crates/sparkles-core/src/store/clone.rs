@@ -259,6 +259,11 @@ impl Store {
         } else {
             commit::clone_dataset_file_bytes(id, now, forked_from)
         };
+        let dataset_bytes = if built.meta.directory.is_some() {
+            commit::with_reader(&dataset_bytes, crate::format6::READER)?
+        } else {
+            dataset_bytes
+        };
         write_atomic(&dir.join("dataset.json"), &dataset_bytes)?;
         let commit_bytes = if let Some(activated) = cap.activated.take() {
             let installed = match activated.managed_state.as_ref() {
@@ -1146,15 +1151,27 @@ fn share_generation(
 ) -> Result<(IndexMeta, CloneMethod, u64)> {
     std::fs::create_dir_all(gdir)?;
     let mut files: Vec<(String, u64)> = Vec::new();
-    for e in std::fs::read_dir(src)? {
-        let e = e?;
-        let name = e.file_name().to_string_lossy().into_owned();
-        // subdirectories hold derived indexes (spatial, vector), rebuilt where opened
-        if !e.file_type()?.is_file() || name.ends_with(".tmp") || OWN_FILES.contains(&name.as_str())
-        {
-            continue;
+    let written_by = src.parent().and_then(crate::commit::read_written_by);
+    let mut meta = crate::builder::read_index_meta(src, written_by.as_deref())?;
+    if let Some(d) = &meta.directory {
+        if meta != cap.snap.generation.meta {
+            return Err(Error::Corrupt("changed generation manifest".into()));
         }
-        files.push((name, e.metadata()?.len()));
+        d.verify(src, true, || check_control(opts))?;
+        files.extend(d.files().into_iter().map(|(name, f)| (name, f.bytes)));
+    } else {
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            // subdirectories hold derived indexes (spatial, vector), rebuilt where opened
+            if !e.file_type()?.is_file()
+                || name.ends_with(".tmp")
+                || OWN_FILES.contains(&name.as_str())
+            {
+                continue;
+            }
+            files.push((name, e.metadata()?.len()));
+        }
     }
     files.sort();
     let total: u64 = files.iter().map(|f| f.1).sum::<u64>().max(1);
@@ -1175,9 +1192,9 @@ fn share_generation(
         done += len;
         report(opts, 0.9 * done as f32 / total as f32, "copying files");
     }
-    // the version first, so a newer meta in another shape is refused as newer
-    let written_by = src.parent().and_then(crate::commit::read_written_by);
-    let mut meta: IndexMeta = crate::builder::read_index_meta(src, written_by.as_deref())?;
+    if let Some(d) = &meta.directory {
+        d.verify(gdir, true, || check_control(opts))?;
+    }
     if meta.quads != cap.snap.len() {
         return Err(Error::Corrupt(format!(
             "{}: meta.json counts {} quads, the snapshot {}",

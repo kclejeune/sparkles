@@ -1,0 +1,443 @@
+//! The generation directory. Names are derived from physical identities, never
+//! accepted from the manifest as paths.
+use crate::{
+    Error,
+    budgeted::BudgetControl,
+    builder::{IndexMeta, VocabCodec},
+    index::{Key, Perm},
+};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, MapAccess, SeqAccess, Visitor},
+};
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, fmt, fs, io::Read, path::Path};
+use uuid::Uuid;
+type Result<T, E = Error> = std::result::Result<T, E>;
+
+pub(crate) mod writer;
+pub const LIMIT: u64 = 64 << 20;
+pub const READER: u32 = 15;
+pub const VERSION: u32 = 6;
+
+pub(crate) fn bad(reason: &str) -> Error {
+    Error::Corrupt(format!("index directory: {reason}"))
+}
+
+// Consume even unrecognised extensions. Serde's IgnoredAny and Value both lose
+// evidence of duplicate names. MapAccess has already unescaped each name.
+pub(crate) struct Header(pub u32, bool);
+struct Unique;
+impl<'de> Visitor<'de> for Unique {
+    type Value = Unique;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("JSON with unique object keys")
+    }
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Self, A::Error> {
+        while a.next_element::<Unique>()?.is_some() {}
+        Ok(self)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Self, A::Error> {
+        let mut seen = HashSet::new();
+        while let Some(key) = a.next_key::<String>()? {
+            if !seen.insert(key) {
+                return Err(de::Error::custom("duplicate JSON key"));
+            }
+            a.next_value::<Unique>()?;
+        }
+        Ok(self)
+    }
+}
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(Unique)
+    }
+}
+impl<'de> Deserialize<'de> for Header {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Top;
+        impl<'de> Visitor<'de> for Top {
+            type Value = Header;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("index metadata")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Header, A::Error> {
+                let mut seen = HashSet::new();
+                let mut version = None;
+                while let Some(key) = a.next_key::<String>()? {
+                    if key == "format_version" {
+                        version = Some(a.next_value::<u32>()?)
+                    } else {
+                        a.next_value::<Unique>()?;
+                    }
+                    if !seen.insert(key) {
+                        return Err(de::Error::custom("duplicate JSON key"));
+                    }
+                }
+                version
+                    .map(|v| Header(v, seen.contains("features")))
+                    .ok_or_else(|| de::Error::custom("format_version is missing or not a u32"))
+            }
+        }
+        d.deserialize_map(Top)
+    }
+}
+
+pub(crate) fn parse<C: BudgetControl>(
+    bytes: &[u8],
+    label: &str,
+    by: Option<&str>,
+    control: &mut C,
+) -> Result<crate::store::cold::Loaded<IndexMeta>> {
+    if bytes.len() as u64 > LIMIT {
+        return Err(bad("meta.json exceeds 64 MiB"));
+    }
+    let h = control.json::<Header>(bytes, "meta.json")?;
+    control.release(h.charge);
+    crate::formats::INDEX.check(label, h.value.0, by)?;
+    if !h.value.1 {
+        return Err(bad("features is missing"));
+    }
+    let mut loaded = control.json::<IndexMeta>(bytes, "meta.json")?;
+    let meta = &mut loaded.value;
+    crate::builder::check_features(label, &meta.features, by)?;
+    if meta.format_version == VERSION {
+        let directory = meta
+            .directory
+            .as_ref()
+            .ok_or_else(|| bad("missing or invalid Format 6 directory"))?;
+        directory.validate(meta)?;
+    } else {
+        meta.directory = None;
+    }
+    Ok(loaded)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct File {
+    pub bytes: u64,
+    pub sha256: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    #[serde(deserialize_with = "uuid")]
+    pub dataset: Uuid,
+    pub generation: u32,
+    #[serde(deserialize_with = "uuid")]
+    pub build: Uuid,
+    pub slot: u32,
+}
+fn uuid<'de, D: de::Deserializer<'de>>(d: D) -> Result<Uuid, D::Error> {
+    let s = String::deserialize(d)?;
+    Uuid::parse_str(&s)
+        .ok()
+        .filter(|u| !u.is_nil() && u.to_string() == s)
+        .ok_or_else(|| de::Error::custom("invalid build or dataset UUID"))
+}
+fn present<'de, D: de::Deserializer<'de>>(d: D) -> Result<Option<File>, D::Error> {
+    File::deserialize(d).map(Some)
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Partition {
+    pub owner: Origin,
+    pub first: String,
+    pub last: String,
+    pub terms: u64,
+    pub first_id: u64,
+    pub last_id: u64,
+    pub grid_start: u64,
+    pub grid_count: u64,
+    pub exceptions: u64,
+    pub codec: VocabCodec,
+    pub dat: File,
+    pub off: File,
+    pub idx: File,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fsst: Option<File>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub num: Option<File>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ids: Option<File>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Range {
+    pub owner: Origin,
+    pub first: Key,
+    pub last: Key,
+    pub rows: u64,
+    pub blocks: u32,
+    pub dat: File,
+    pub meta: File,
+    pub seg: File,
+}
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Permutations {
+    pub spo: Vec<Range>,
+    pub sop: Vec<Range>,
+    pub pso: Vec<Range>,
+    pub pos: Vec<Range>,
+    pub osp: Vec<Range>,
+    pub ops: Vec<Range>,
+    pub gspo: Vec<Range>,
+}
+impl Permutations {
+    pub fn get(&self, p: Perm) -> &[Range] {
+        match p {
+            Perm::Spo => &self.spo,
+            Perm::Sop => &self.sop,
+            Perm::Pso => &self.pso,
+            Perm::Pos => &self.pos,
+            Perm::Osp => &self.osp,
+            Perm::Ops => &self.ops,
+            Perm::Gspo => &self.gspo,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Directory {
+    #[serde(deserialize_with = "uuid")]
+    pub build: Uuid,
+    pub shift: u8,
+    pub partitions: Vec<Partition>,
+    pub permutations: Permutations,
+    pub stats: File,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub patterns_file: Option<File>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reifiers_file: Option<File>,
+}
+impl Origin {
+    pub fn stem(&self, kind: &str) -> String {
+        format!("{kind}-{}-{:08x}", self.build.simple(), self.slot)
+    }
+}
+fn hex(s: &str) -> bool {
+    !s.is_empty()
+        && s.len().is_multiple_of(2)
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+pub fn key_hex(bytes: &[u8]) -> String {
+    use fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        write!(s, "{b:02x}").unwrap();
+    }
+    s
+}
+impl Directory {
+    pub fn validate(&self, m: &IndexMeta) -> Result<()> {
+        use crate::builder::{FEATURE_FSST_VOCAB, FEATURE_VOCAB_DIGEST};
+        if self.shift > 59
+            || m.terms >= 1 << 60
+            || (m.terms == 0 && self.shift != 0)
+            || crate::access::parse_rfc3339_ms(&m.created).is_none()
+            || !m.has_feature(FEATURE_VOCAB_DIGEST)
+            || m.has_feature(FEATURE_FSST_VOCAB)
+                != self.partitions.iter().any(|p| p.codec == VocabCodec::Fsst)
+            || m.features.len() != 1 + usize::from(m.has_feature(FEATURE_FSST_VOCAB))
+        {
+            return Err(bad("shift, date or features"));
+        }
+        if m.patterns
+            .as_ref()
+            .filter(|p| p.format != 0)
+            .map(|p| p.bytes)
+            != self.patterns_file.as_ref().map(|f| f.bytes)
+            || m.reifiers.as_ref().filter(|p| p.bytes > 0).map(|p| p.bytes)
+                != self.reifiers_file.as_ref().map(|f| f.bytes)
+        {
+            return Err(bad("derived file descriptors"));
+        }
+        let mut owners = std::collections::HashMap::new();
+        let mut slots = HashSet::new();
+        let mut claim = |o: &Origin, k: &'static str| -> Result<()> {
+            let pair = (o.dataset, o.generation);
+            if owners.insert(o.build, pair).is_some_and(|old| old != pair)
+                || !slots.insert((o.build, k, o.slot))
+            {
+                return Err(bad("duplicate slot or conflicting origin"));
+            }
+            Ok(())
+        };
+        let (mut terms, mut grid) = (0u64, 1u64);
+        for (i, p) in self.partitions.iter().enumerate() {
+            claim(&p.owner, "v")?;
+            if p.terms == 0
+                || p.grid_count.checked_add(p.exceptions) != Some(p.terms)
+                || p.grid_start != grid
+                || p.ids.is_some() != (p.exceptions > 0)
+                || p.fsst.is_some() != (p.codec == VocabCodec::Fsst)
+                || !hex(&p.first)
+                || !hex(&p.last)
+                || p.first > p.last
+                || p.first_id == 0
+                || p.last_id >= 1 << 60
+                || p.first_id > p.last_id
+                || (i > 0
+                    && (self.partitions[i - 1].last >= p.first
+                        || self.partitions[i - 1].last_id >= p.first_id))
+            {
+                return Err(bad("partition order, bounds or counts"));
+            }
+            terms = terms
+                .checked_add(p.terms)
+                .filter(|n| *n <= m.terms)
+                .ok_or_else(|| bad("partition terms"))?;
+            grid += p.grid_count;
+        }
+        if terms != m.terms || grid > (1 << 60) >> self.shift {
+            return Err(bad("grid or vocabulary size"));
+        }
+        for perm in Perm::ALL {
+            let ranges = self.permutations.get(perm);
+            let mut rows = 0u64;
+            for (i, r) in ranges.iter().enumerate() {
+                claim(&r.owner, perm.name())?;
+                if r.rows == 0
+                    || r.blocks == 0
+                    || r.rows > u64::from(r.blocks) * crate::index::BLOCK_ROWS as u64
+                    || r.meta.bytes != u64::from(r.blocks) * crate::index::META_BYTES as u64
+                    || r.first > r.last
+                    || (i > 0 && ranges[i - 1].last >= r.first)
+                {
+                    return Err(bad("range order, bounds or counts"));
+                }
+                rows = rows
+                    .checked_add(r.rows)
+                    .ok_or_else(|| bad("row overflow"))?;
+            }
+            if rows != m.quads {
+                return Err(bad("permutation row count"));
+            }
+        }
+        for (_, f) in self.files() {
+            if f.bytes == 0 || f.sha256.len() != 64 || !hex(&f.sha256) {
+                return Err(bad("file length or digest"));
+            }
+        }
+        Ok(())
+    }
+    pub fn files(&self) -> Vec<(String, &File)> {
+        let mut files = vec![("stats.json".into(), &self.stats)];
+        if let Some(f) = &self.patterns_file {
+            files.push(("patterns.bin".into(), f))
+        }
+        if let Some(f) = &self.reifiers_file {
+            files.push(("reifiers.bin".into(), f))
+        }
+        for p in &self.partitions {
+            let stem = p.owner.stem("v");
+            for (ext, f) in [
+                ("dat", Some(&p.dat)),
+                ("off", Some(&p.off)),
+                ("idx", Some(&p.idx)),
+                ("fsst", p.fsst.as_ref()),
+                ("num", p.num.as_ref()),
+                ("ids", p.ids.as_ref()),
+            ] {
+                if let Some(f) = f {
+                    files.push((format!("{stem}.{ext}"), f))
+                }
+            }
+        }
+        for perm in Perm::ALL {
+            for r in self.permutations.get(perm) {
+                let stem = r.owner.stem(perm.name());
+                for (ext, f) in [("dat", &r.dat), ("meta", &r.meta), ("seg", &r.seg)] {
+                    files.push((format!("{stem}.{ext}"), f))
+                }
+            }
+        }
+        files
+    }
+    pub fn verify(
+        &self,
+        dir: &Path,
+        full: bool,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        for (name, f) in self.files() {
+            check()?;
+            let path = dir.join(&name);
+            if !full
+                && (matches!(name.as_str(), "patterns.bin" | "reifiers.bin")
+                    || name.ends_with(".num"))
+            {
+                continue;
+            }
+            let md = fs::symlink_metadata(&path).map_err(|e| bad(&format!("{name}: {e}")))?;
+            if !md.is_file()
+                || md.len() != f.bytes
+                || ((full || name == "stats.json") && *f != File::read(&path, &mut check)?)
+            {
+                return Err(bad(&format!("invalid {name}")));
+            }
+        }
+        Ok(())
+    }
+}
+impl File {
+    pub fn read(path: &Path, mut check: impl FnMut() -> Result<()>) -> Result<Self> {
+        let mut input = fs::File::open(path)?;
+        let mut sha = Sha256::new();
+        let mut buf = [0; 16384];
+        let mut bytes = 0;
+        loop {
+            check()?;
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            sha.update(&buf[..n]);
+            bytes += n as u64;
+        }
+        Ok(Self {
+            bytes,
+            sha256: key_hex(&sha.finalize()),
+        })
+    }
+}

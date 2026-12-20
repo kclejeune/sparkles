@@ -994,7 +994,11 @@ fn verify_with_limits(
         }
         prev = Some(e);
     }
-    let vocab = Vocab::open_codec(dir, fsst)?;
+    let vocab = if dir.join("meta.json").try_exists()? {
+        Vocab::open(dir)?
+    } else {
+        Vocab::open_codec(dir, fsst)?
+    };
     let pos = PermIndex::open(dir, Perm::Pos)?;
     let reifies = vocab.find_id(RDF_REIFIES_KEY);
     let mut expected_count = 0u64;

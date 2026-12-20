@@ -286,6 +286,35 @@ impl Repository {
                 .filter(|id| corrupt.contains(**id))
                 .map(|s| s.to_string())
                 .collect();
+            if o.level != VerifyLevel::Exists
+                && miss.is_empty()
+                && bad.is_empty()
+                && !m.is_run()
+                && (m.index_format == 6 || !m.retained.is_empty())
+            {
+                for generation in crate::manifest::index_generations(m) {
+                    let path = format!("{generation}/meta.json");
+                    let f = m
+                        .files
+                        .iter()
+                        .find(|f| f.path == path && f.size <= 64 << 20)
+                        .ok_or_else(|| BackupError::invalid_backup("files", &path))?;
+                    let mut bytes = Vec::new();
+                    for b in &f.blobs {
+                        ctl.check()?;
+                        if b.size > f.size.saturating_sub(bytes.len() as u64) {
+                            return Err(BackupError::invalid_backup("files", &path));
+                        }
+                        bytes.extend(
+                            self.fetch_blob(&b.id, b.size, &path, ctl, &security)
+                                .await
+                                .map_err(BackupError::from)?,
+                        );
+                        req.get += 1;
+                    }
+                    crate::manifest::check_index(m, generation, &bytes)?;
+                }
+            }
             let v = BackupVerify {
                 name: it.name.clone(),
                 status: if miss.is_empty() && bad.is_empty() {

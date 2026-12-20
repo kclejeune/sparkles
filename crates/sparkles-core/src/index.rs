@@ -24,6 +24,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+pub(crate) mod ranges;
 pub const BLOCK_ROWS: usize = 32 * 1024;
 
 /// Rows of a segment in the generations this build writes. The `.seg` header records the
@@ -1006,6 +1007,7 @@ pub(crate) fn read_varint_checked(buf: &[u8], pos: &mut usize) -> Option<u64> {
 
 /// Streaming writer for one permutation. Keys must arrive sorted and deduplicated.
 pub struct PermWriter {
+    pub(crate) shift: u8,
     data: BufWriter<crate::disk::WritebackFile>,
     /// the segment directory (`<perm>.seg`), `None` for an unsegmented (format 2) index
     seg: Option<BufWriter<File>>,
@@ -1043,6 +1045,7 @@ impl PermWriter {
             None
         };
         Ok(PermWriter {
+            shift: 0,
             data: BufWriter::with_capacity(
                 1 << 20,
                 crate::disk::WritebackFile::output(
@@ -1102,7 +1105,20 @@ impl PermWriter {
             self.enc.clear();
             lens.clear();
             if self.seg.is_some() {
-                encode_segmented(col, SEG_ROWS, &mut self.scratch, &mut self.enc, lens);
+                if self.shift != 0 {
+                    for frame in col.chunks(SEG_ROWS) {
+                        self.scratch.clear();
+                        encode_deltas(
+                            frame.iter().map(|&v| ranges::rotate(v, self.shift)),
+                            &mut self.scratch,
+                        );
+                        let data = lz4_flex::compress_prepend_size(&self.scratch);
+                        lens.push(data.len() as u32);
+                        self.enc.extend_from_slice(&data);
+                    }
+                } else {
+                    encode_segmented(col, SEG_ROWS, &mut self.scratch, &mut self.enc, lens);
+                }
             } else {
                 self.enc = encode_column(col, &mut self.scratch);
             }
@@ -1152,7 +1168,10 @@ impl PermWriter {
         self.flush_block()?;
         let m = &src.blocks[b];
         debug_assert!(self.last.is_none_or(|l| l < m.first), "blocks out of order");
-        let same = self.seg.is_some() && src.segs.seg_rows == SEG_ROWS;
+        let same = src.ranges.is_none()
+            && self.shift == src.shift
+            && self.seg.is_some()
+            && src.segs.seg_rows == SEG_ROWS;
         if !same {
             let block = src.decode_block(b)?;
             for i in 0..block.len() {
@@ -1198,6 +1217,7 @@ impl PermWriter {
 
 /// The segment directory of a segmented permutation (`<perm>.seg`, spec X07 §6.5).
 pub(crate) struct Segments {
+    children: Vec<(usize, Segments)>,
     map: Bytes,
     /// rows of a segment
     pub(crate) seg_rows: usize,
@@ -1214,6 +1234,7 @@ pub(crate) struct Segments {
 impl Segments {
     fn empty() -> Self {
         Self {
+            children: Vec::new(),
             map: Bytes::Vec(Vec::new()),
             seg_rows: SEG_ROWS,
             start: Vec::new(),
@@ -1236,6 +1257,7 @@ impl Segments {
             }
         }
         Self {
+            children: Vec::new(),
             map: Bytes::Vec(entries),
             seg_rows: BLOCK_ROWS,
             start: (0..=blocks.len()).collect(),
@@ -1300,6 +1322,7 @@ impl Segments {
         let hinted = control.filled(blocks.len().div_ceil(64))?;
         let sparse_reads = control.filled(blocks.len())?;
         Ok(Segments {
+            children: Vec::new(),
             map: Bytes::Map(map),
             seg_rows,
             hinted,
@@ -1315,6 +1338,10 @@ impl Segments {
     /// Segments of block `b`.
     #[inline]
     pub(crate) fn count(&self, b: usize) -> usize {
+        if !self.children.is_empty() {
+            let (base, d) = self.child(b);
+            return d.count(b - base);
+        }
         self.start[b + 1] - self.start[b]
     }
 
@@ -1360,8 +1387,15 @@ impl Segments {
         self.sparse_reads[b].store(self.dense_limit(b), std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn child(&self, b: usize) -> &(usize, Self) {
+        &self.children[self.children.partition_point(|(start, _)| *start <= b) - 1]
+    }
     /// The directory entries of block `b`.
     pub(crate) fn entries(&self, b: usize) -> Result<&[u8]> {
+        if !self.children.is_empty() {
+            let (base, d) = self.child(b);
+            return d.entries(b - base);
+        }
         let from = SEG_HEADER + self.start[b] * SEG_ENTRY;
         let to = SEG_HEADER + self.start[b + 1] * SEG_ENTRY;
         self.map
@@ -1372,6 +1406,10 @@ impl Segments {
 
     #[inline]
     fn entry(&self, b: usize, s: usize) -> &[u8] {
+        if !self.children.is_empty() {
+            let (base, d) = self.child(b);
+            return d.entry(b - base, s);
+        }
         let at = SEG_HEADER + (self.start[b] + s) * SEG_ENTRY;
         &self.map.as_slice()[at..at + SEG_ENTRY]
     }
@@ -1400,6 +1438,8 @@ impl Segments {
 /// Read side of one permutation.
 #[derive(Clone)]
 pub struct PermIndex {
+    ranges: Option<Arc<ranges::Ranges>>,
+    shift: u8,
     pub perm: Perm,
     data: Option<Arc<Mmap>>,
     pub blocks: Arc<Vec<BlockMeta>>,
@@ -1423,6 +1463,8 @@ impl PermIndex {
     }
     pub fn empty(perm: Perm) -> PermIndex {
         PermIndex {
+            ranges: None,
+            shift: 0,
             perm,
             data: None,
             blocks: Arc::new(Vec::new()),
@@ -1435,6 +1477,12 @@ impl PermIndex {
     /// Open the permutation in `dir`. Every index format this build reads is segmented,
     /// so the permutation needs its `.seg` file.
     pub fn open(dir: &Path, perm: Perm) -> Result<PermIndex> {
+        if dir.join("meta.json").try_exists()?
+            && let Some(d) = crate::builder::read_index_meta(dir, None)?.directory
+        {
+            d.verify(dir, false, || Ok(()))?;
+            return Self::open_ranges(dir, perm, &d, &mut crate::budgeted::Unlimited);
+        }
         Self::open_with(dir, perm, &mut crate::budgeted::Unlimited)
     }
 
@@ -1500,6 +1548,8 @@ impl PermIndex {
         let segs = Arc::new(directory(&blocks, control)?);
         control.charge(64)?;
         Ok(PermIndex {
+            ranges: None,
+            shift: 0,
             perm,
             data,
             blocks: Arc::new(blocks),
@@ -1510,7 +1560,8 @@ impl PermIndex {
     }
 
     pub fn disk_bytes(&self) -> u64 {
-        self.data.as_ref().map_or(0, |d| d.len() as u64)
+        self.range_bytes()
+            + self.data.as_ref().map_or(0, |d| d.len() as u64)
             + (self.blocks.len() * META_BYTES) as u64
             + self.segs.map.as_slice().len() as u64
     }
@@ -1610,6 +1661,9 @@ impl PermIndex {
     pub(crate) fn prefetch_directory(&self, b: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let d = &self.segs;
+        if !d.children.is_empty() {
+            return;
+        }
         let bit = 1u64 << (b % 64);
         let word = &d.hinted[b / 64];
         if word.load(Relaxed) & bit == 0 && word.fetch_or(bit, Relaxed) & bit == 0 {
@@ -1713,10 +1767,13 @@ impl PermIndex {
     /// Decode segment `s` of column `c` of block `b`, asking the kernel for its bytes
     /// first when `hint`.
     pub fn decode_segment(&self, b: usize, c: usize, s: usize, hint: bool) -> Result<Col> {
-        let data = self
-            .data
-            .as_ref()
-            .ok_or_else(|| Error::Corrupt("no data".into()))?;
+        let mapping;
+        let data = if let Some(data) = &self.data {
+            data
+        } else {
+            mapping = self.mapping(b)?;
+            &mapping
+        };
         let (off, len) = self.frames_span(b, c, s, s + 1)?;
         if hint {
             will_need(IoFile::of_perm(self.perm), data, off, len);
@@ -1735,7 +1792,19 @@ impl PermIndex {
             crate::ioacct::fault_in(bytes);
         }
         let _decode = crate::ioacct::timer(crate::ioacct::Phase::IndexDecode);
-        decode_column(bytes, r1 - r0)
+        self.restore_column(decode_column(bytes, r1 - r0)?)
+    }
+
+    fn restore_column(&self, mut col: Col) -> Result<Col> {
+        if self.shift != 0 {
+            ranges::restore(
+                &mut Arc::get_mut(&mut col.0)
+                    .expect("newly decoded column")
+                    .values,
+                self.shift,
+            );
+        }
+        Ok(col)
     }
 
     /// The encoded bytes of block `b` (its four columns).
@@ -1810,10 +1879,13 @@ impl PermIndex {
     /// only when `hint`: a pass that has read ahead (see [`ReadAhead`]) has asked already.
     pub fn decode_col_hinted(&self, b: usize, c: usize, hint: bool) -> Result<Col> {
         let m = &self.blocks[b];
-        let data = self
-            .data
-            .as_ref()
-            .ok_or_else(|| Error::Corrupt("no data".into()))?;
+        let mapping;
+        let data = if let Some(data) = &self.data {
+            data
+        } else {
+            mapping = self.mapping(b)?;
+            &mapping
+        };
         let off = m.offset as usize + m.col_len[..c].iter().map(|&l| l as usize).sum::<usize>();
         // this column and the block's later ones, which a scan usually decodes next: one
         // read on a cold file instead of a page fault per page
@@ -1857,6 +1929,7 @@ impl PermIndex {
                 ))
             })?;
             decode_frame_into(frame, out)?;
+            ranges::restore(out, self.shift);
             at += len;
         }
         if at != bytes.len() {
@@ -2073,7 +2146,8 @@ impl BlockCache {
     /// `seg - 1`.
     #[inline]
     fn key(&self, idx: &PermIndex, b: usize, c: usize, seg: u32) -> ColumnKey {
-        (idx.uid, b, seg, self.ns << 8 | c as u32)
+        let (uid, b) = idx.identity(b);
+        (uid, b, seg, self.ns << 8 | c as u32)
     }
 
     /// Whether the cache holds the first column of `mask` of block `b` whole, one lookup
@@ -2911,13 +2985,14 @@ impl PermIndex {
 
     /// Check the column and segment bounds before slicing a mapped frame.
     /// Prepared reads poll while skipping earlier frames in the column.
-    fn bounded_frame(
+    fn bounded_frame<'a>(
         &self,
+        data: &'a Mmap,
         b: usize,
         column: usize,
         segment: usize,
         mut check: impl FnMut() -> Result<()>,
-    ) -> Result<&[u8]> {
+    ) -> Result<&'a [u8]> {
         let metadata = &self.blocks[b];
         let base = usize::try_from(metadata.offset)
             .ok()
@@ -2947,9 +3022,7 @@ impl PermIndex {
         let end = offset
             .checked_add(len)
             .ok_or_else(|| Error::Corrupt("segment length overflow".into()))?;
-        self.data
-            .as_ref()
-            .and_then(|data| data.get(offset..end))
+        data.get(offset..end)
             .ok_or_else(|| Error::Corrupt("segment ends past the index".into()))
     }
 
@@ -2993,9 +3066,11 @@ impl PermIndex {
                 *output = cached;
                 continue;
             }
-            let frame = self.bounded_frame(b, column, segment, || preparation.check())?;
+            let mapping = self.mapping(b)?;
+            let frame = self.bounded_frame(&mapping, b, column, segment, || preparation.check())?;
             *output = decode_point_column_with(frame, rows, &mut scratch, &limit, workspace)
                 .map_err(|error| preparation.sanitize(error))?;
+            *output = self.restore_column(std::mem::replace(output, empty_col()))?;
             crate::ioacct::column_decoded(self.perm, rows, frame.len());
             preparation.check()?;
             if cache.fill {
@@ -3303,7 +3378,8 @@ impl PermIndex {
                 cache
                     .misses
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let frame = self.bounded_frame(b, column, segment, || Ok(()))?;
+                let mapping = self.mapping(b)?;
+                let frame = self.bounded_frame(&mapping, b, column, segment, || Ok(()))?;
                 *output = decode_point_column_with(
                     frame,
                     rows,
@@ -3311,6 +3387,7 @@ impl PermIndex {
                     limit,
                     held.saturating_add(workspace),
                 )?;
+                *output = self.restore_column(std::mem::replace(output, empty_col()))?;
                 crate::ioacct::column_decoded(self.perm, rows, frame.len());
             }
             if cache.fill {
