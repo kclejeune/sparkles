@@ -32,7 +32,7 @@ A [SPARQL query](querying/README.md#sparql-queries-and-updates) can read from
 another endpoint through `SERVICE`. An [incremental view](querying/incremental-views.md)
 tracks changes to table queries across branches and inferred data with
 `view:witness` and `view:why` provenance, multi-threaded maintenance passes, and
-exact IRI-pattern and `view:{name}` grant containment. The server streams live
+exact IRI-pattern grant containment and explicit `view:{name}` grants. The server streams live
 queries over SSE and WebSocket under global live-query caps and streams Rust
 library reads in bounded chunks. A live query resumes from its last complete
 answer even when a replacement spans several pages.

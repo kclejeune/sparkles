@@ -114,7 +114,7 @@ kept-path costs in item 1754, the encoder and demand-closure costs in 1195 and
 layout-only query entries in 1754 and the F24 EL/Horn layout ledger in 1028
 remain intact for post-merge re-baseline in Wave G.
 
-After the delivery checks, Waves D through F deliver **179 active v1 items**
+After the delivery checks, Waves D through F cover **179 v1 items**
 organized into **31 conflict-free workstreams** (`D1`–`D4`, `D6`–`D11`,
 `E1`–`E12`, `F1`–`F9`) across **9 parallel execution batches**. Wave G holds
 **310 evidence-gated post-release items** and the deferred tail phases of
@@ -824,7 +824,7 @@ These decisions fix what completes the adopted v1 capabilities and boundary area
 * Server and Fuseki integration completes for v1 with items 76 and 51 (`F2`), together with SERVICE and stored-query controls in 1125, 1340–1342, 1349 and 1355. GraphQL Phase 2 (37) and ARQ extras (69) stay in Wave G.
 * GeoSPARQL completes for v1 with item 24 (`E2`). A Jena-compatible geometry mode is not adopted, and exact arithmetic on curves, GML solids, 3D constructions and splitting lines at crossings are not part of the capability.
 * Hybrid ranking completes for v1 with authorized reciprocal rank fusion over full-text and vector ranks under Wave E search qualification (`E2`: items 34, 35, 50, 75, 82, 1030 and 1031). Deeper search extensions (464), typeahead, spatial matches, graph paths and learned rankers stay in Wave G.
-* Incremental views (`17`) reach Core complete for v1 via asynchronous table, graph, branch and inferred views with provenance, containment and WebSocket/MCP/bindings/UI support (`D7`, `E7`, `F1`, `F5`). Synchronous commit-time views (421, 422) and compiled C12b protections (428) stay in Wave G.
+* Incremental views (`17`) reach Core complete for v1 via asynchronous table, branch and inferred views with provenance, containment and WebSocket/MCP/bindings/UI support (`D7`, `E7`, `F1`, `F5`). Asynchronous graph views (`420`), synchronous commit-time views (`421`, `422`) and compiled C12b protections (`428`) stay in Wave G.
 * OWL 2 classification (`603`) remains honestly Partial with bounded DL and strict refusal for v1 after completing ontology scale and SNOMED CT hold-time measurements (`539`, `1497`) and quiet Intel default confirmations (`1605`, `1621`, `1690`), alongside the external DL bridge in 457. Full DL tableau search (`895`) and global proof completion (`1220`) stay in Wave G.
 * Maintained analyses (`340`) cover Phase 1 and the core Phase 2 C26 publication and invalidation path (`KIND_ANALYSIS`, item `899`); remaining Phase 2 C27 timers (`341`) and CLI/UI/MCP workflows (`901`) complete in v1, while Phase 3 incremental analysis maintenance over item 17, configurable auto-refresh debounce/backoff/quotas and redacted orphaned-UUID listing stay in Wave G under `340`.
 * SHACL 1.2 and ShEx 2.2 compatibility boundaries (`RESTRICTS` and `EXACTLY` in ShEx 2.2; reifier constraints, `sh:uniqueValuesFor`, `sh:subsetOf`, `sh:someValue`, `sh:rootClass`, `sh:singleLine`, custom functions and node expressions in SHACL 1.2) remain explicitly deferred under Wave G (item 465) until the W3C drafts stabilize or an adopted workload requires them.
