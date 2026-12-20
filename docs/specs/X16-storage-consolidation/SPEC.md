@@ -610,6 +610,16 @@ No code from another project is copied.
 
 ## Outcome
 
+For item 847, every permutation holds a segment directory, including an empty
+permutation. The whole-column reference decoder builds one entry per block
+from the test writer's metadata. A stored permutation still requires its
+`.seg` file. Bounded scans and point probes check column and frame boundaries
+in the same reader. Every vocabulary holds a sparse directory. Empty
+vocabularies allocate no hint slots. If a read budget cannot retain the group
+keys, the open validates the mapped index and uses an empty directory in
+memory. Lookups then search the mapped block offsets. These changes leave
+the generation and sparse index formats unchanged.
+
 Sparse index version 2 adds a 32-byte SHA-256 digest of the framed entries after
 the 24-byte header. Generations with a newly written vocabulary declare the
 required feature `vocab-idx-digest`. The reader checks both the digest and the offset and first

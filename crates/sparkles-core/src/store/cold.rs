@@ -678,9 +678,7 @@ impl super::Generation {
         control.reserve(&mut perms, Perm::ALL.len())?;
         for perm in Perm::ALL {
             control.check(0)?;
-            perms.push(crate::index::PermIndex::open_with(
-                dir, perm, true, control,
-            )?);
+            perms.push(crate::index::PermIndex::open_with(dir, perm, control)?);
         }
         // Pattern opening maps immutable data and decodes at most two fixed table
         // descriptors. Bound its wrappers and optional diagnostic before opening.
@@ -1514,7 +1512,7 @@ mod tests {
             let p = normal.perm(perm);
             assert_eq!(p.blocks.len(), 1);
             assert_eq!(p.blocks.capacity(), 1);
-            let segs = p.segs.as_ref().expect("segmented");
+            let segs = &p.segs;
             assert_eq!(segs.start_len_and_capacity(), (2, 2));
         }
         let options = HistoryOptions::default();

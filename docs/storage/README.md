@@ -16,6 +16,10 @@ See [capability status](../CAPABILITIES.md#capability-status) and [Architecture]
 
 Sparkles stores quads across seven compressed columnar permutations with a front-coded vocabulary and per-generation statistics.
 
+Every stored permutation requires a segment directory, even when it has no
+rows. A read with too little memory to retain the sparse vocabulary keys
+still validates `vocab.idx` and searches the mapped block offsets.
+
 With a server memory pool, a bulk builder reserves its working set before
 reading sources. Parsing, vocabulary construction, sorting and statistics
 reuse that reservation in successive phases. The plan accounts for the host

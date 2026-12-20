@@ -82,6 +82,7 @@ fn partition_point_by(n: usize, pred: impl Fn(usize) -> bool) -> usize {
 ///
 /// Both versions are required to agree with the mapped vocabulary. Version 2
 /// also binds all framed entries to a SHA-256 digest in the header.
+#[derive(Default)]
 struct Sparse {
     /// the keys, one after another
     keys: Vec<u8>,
@@ -189,7 +190,7 @@ impl Sparse {
         Ok(out)
     }
 
-    fn open<C: BudgetControl>(path: &Path, vocab: &Vocab, control: &mut C) -> Result<Option<Self>> {
+    fn open<C: BudgetControl>(path: &Path, vocab: &Vocab, control: &mut C) -> Result<Self> {
         let wire = Bytes::open(path, false).map_err(|error| match error {
             crate::Error::Io(e) => missing_index(path, &e),
             other => other,
@@ -206,15 +207,14 @@ impl Sparse {
             )
         };
         match parse(control, true) {
-            Ok(Some(value)) => Ok(Some(value)),
+            Ok(Some(value)) => Ok(value),
             result => {
                 // The failed decoder dropped all of its private storage. A
                 // bounded reader can still validate mapped entries in place.
                 control.release(control.used() - before);
                 match result {
                     Err(crate::Error::BudgetExceeded(_)) if C::ACCOUNTS => {
-                        parse(control, false)?.ok_or_else(|| mismatched_index(path))?;
-                        Ok(None)
+                        parse(control, false)?.ok_or_else(|| mismatched_index(path))
                     }
                     Err(error) => Err(error),
                     _ => Err(mismatched_index(path)),
@@ -296,7 +296,7 @@ impl Sparse {
                 starts,
                 offsets,
                 hinted: admit!(control.filled(count.div_ceil(64))),
-                warm_keys: admit!(control.filled(if retain { WARM_KEY_SLOTS } else { 0 })),
+                warm_keys: admit!(control.filled(if count > 0 { WARM_KEY_SLOTS } else { 0 })),
             };
             let mut previous = None;
             for group in 0..n {
@@ -377,12 +377,12 @@ pub(crate) fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
     }
 }
 
-enum Bytes {
+pub(crate) enum Bytes {
     Map(Mmap),
     Vec(Vec<u8>),
 }
 impl Bytes {
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Bytes::Map(m) => m,
             Bytes::Vec(v) => v,
@@ -404,7 +404,7 @@ impl Bytes {
     }
 
     /// Ask for bytes `[start, end)` to be read ahead (a mapped file only).
-    fn will_need(&self, file: IoFile, start: usize, end: usize) {
+    pub(crate) fn will_need(&self, file: IoFile, start: usize, end: usize) {
         if let Bytes::Map(m) = self {
             crate::index::will_need(file, m, start, end.saturating_sub(start));
         }
@@ -722,8 +722,9 @@ pub struct Vocab {
     /// which sort before IRI keys (`<…`)
     first_iri: u64,
     first_triple: u64,
-    /// the sparse index of the blocks' first keys, when the generation has one
-    sparse: Option<Sparse>,
+    /// Every open validates the directory. An empty directory uses mapped
+    /// offsets for lookup when the budget cannot retain the group keys.
+    sparse: Sparse,
     /// Bulk decodes hint a block once per mapping, not on every warm export.
     /// Like sparse lookup hints, these are advisory. Evicted pages still fault in.
     prefetched: Box<[AtomicU64]>,
@@ -762,13 +763,11 @@ impl Entry {
 
 impl Vocab {
     pub(crate) fn resident_bytes(&self) -> u64 {
-        let sparse = self.sparse.as_ref().map_or(0, |s| {
-            s.keys.capacity() as u64
-                + s.starts.capacity() as u64 * 4
-                + s.offsets.capacity() as u64 * 8
-                + (s.hinted.len() + s.warm_keys.len()) as u64 * 8
-        });
-        sparse
+        let s = &self.sparse;
+        s.keys.capacity() as u64
+            + s.starts.capacity() as u64 * 4
+            + s.offsets.capacity() as u64 * 8
+            + (s.hinted.len() + s.warm_keys.len()) as u64 * 8
             + self.prefetched.len() as u64 * 8
             + self
                 .num
@@ -786,7 +785,7 @@ impl Vocab {
             len: 0,
             first_iri: 0,
             first_triple: 0,
-            sparse: None,
+            sparse: Sparse::default(),
             prefetched: Box::new([]),
             num: None,
             fsst: None,
@@ -998,7 +997,7 @@ impl Vocab {
             len,
             first_iri: 0,
             first_triple: 0,
-            sparse: None,
+            sparse: Sparse::default(),
             prefetched,
             num: None,
             fsst: tables,
@@ -2653,7 +2652,7 @@ impl Vocab {
         } else {
             0
         };
-        let Some(sparse) = &self.sparse else {
+        if !self.has_sparse() {
             let mut all = if A::CHECKED {
                 let mut all = Vec::new();
                 all.try_reserve_exact(count).map_err(|_| {
@@ -2688,7 +2687,8 @@ impl Vocab {
                 self.prefetch_sorted(&all);
                 Ok(())
             };
-        };
+        }
+        let sparse = &self.sparse;
         let mut groups = Vec::new();
         if A::CHECKED {
             groups
@@ -2722,7 +2722,7 @@ impl Vocab {
     }
 
     fn prefetch_groups(&self, groups: &[usize]) {
-        let s = self.sparse.as_ref().expect("sparse hint groups");
+        let s = &self.sparse;
         for &g in groups {
             let lo = g * IDX_BLOCKS;
             let hi = ((g + 1) * IDX_BLOCKS).min(self.num_blocks());
@@ -2737,9 +2737,9 @@ impl Vocab {
         }
     }
 
-    /// Whether the vocabulary has a sparse index, which [`Vocab::prefetch_keys`] needs.
+    /// Whether the vocabulary retains sparse keys in memory, which [`Vocab::prefetch_keys`] needs.
     pub fn has_sparse(&self) -> bool {
-        self.sparse.is_some()
+        !self.sparse.offsets.is_empty()
     }
 
     /// Ask for the sparse-index groups that hold these keys, all at once, before the keys
@@ -2756,8 +2756,8 @@ impl Vocab {
     /// [`Vocab::prefetch_keys`] for keys given one at a time, or `None` when it would do
     /// nothing (no sparse index, the read hints off or an empty vocabulary).
     pub fn key_prefetch(&self) -> Option<KeyPrefetch<'_>> {
-        let sparse = self.sparse.as_ref()?;
-        if !crate::index::io_hints() || self.num_blocks() == 0 {
+        let sparse = &self.sparse;
+        if !crate::index::io_hints() || !self.has_sparse() {
             return None;
         }
         Some(KeyPrefetch {
@@ -2795,7 +2795,8 @@ impl Vocab {
         }
         // last block whose first key <= key
         let (mut lo, mut hi) = (0usize, nb);
-        if let Some(s) = &self.sparse {
+        if self.has_sparse() {
+            let s = &self.sparse;
             // the group of blocks that holds the key, from memory; then only its offsets
             // and data are read, each asked for in one request
             let g = if S::POLLS {
@@ -4799,7 +4800,7 @@ mod tests {
         for sparse in [true, false] {
             let mut v = Vocab::open(dir.path()).unwrap();
             if !sparse {
-                v.sparse = None;
+                v.sparse = Sparse::default();
             }
             let last = v.len() - 1;
             // Unsorted, repeated, out-of-range and final-block ids are all possible
@@ -5126,7 +5127,7 @@ mod tests {
             let loaded = Vocab::open_controlled(directory.path(), fsst, &mut budget).unwrap();
             assert_eq!(loaded.value.first_triple(), 1);
             assert_eq!(loaded.value.first_iri(), 2);
-            assert!(loaded.value.sparse.is_none());
+            assert!(!loaded.value.has_sparse());
             assert!(loaded.charge < 64 << 10);
             assert_eq!(budget.used(), loaded.charge);
         }
@@ -6407,10 +6408,10 @@ mod tests {
         // 5 groups and a partial one
         let keys = write_keys(dir.path(), 4 * FC_BLOCK * IDX_BLOCKS + 1234);
         let v = Vocab::open(dir.path()).unwrap();
-        let s = v.sparse.as_ref().expect("the writer wrote vocab.idx");
+        let s = &v.sparse;
         assert_eq!(s.len(), v.num_blocks().div_ceil(IDX_BLOCKS));
         let mut plain = Vocab::open(dir.path()).unwrap();
-        plain.sparse = None;
+        plain.sparse = Sparse::default();
         assert_eq!(
             (v.first_iri, v.first_triple),
             (plain.first_iri, plain.first_triple)
@@ -6445,7 +6446,7 @@ mod tests {
         // 64 groups of IRIs and 16 of literals: two words of the bitmap
         let keys = write_keys(dir.path(), 64 * FC_BLOCK * IDX_BLOCKS);
         let v = Vocab::open(dir.path()).unwrap();
-        let s = v.sparse.as_ref().unwrap();
+        let s = &v.sparse;
         assert_eq!(s.len(), 80);
         for g in [0, 63, 64, 79] {
             assert!(s.first_hint(g));
@@ -6485,7 +6486,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let keys = write_keys(dir.path(), 64 * FC_BLOCK * IDX_BLOCKS);
         let v = Vocab::open(dir.path()).unwrap();
-        let s = v.sparse.as_ref().unwrap();
+        let s = &v.sparse;
         let group = |i: usize| i / (FC_BLOCK * IDX_BLOCKS);
         let picks = [
             5 * FC_BLOCK * IDX_BLOCKS + 3,
@@ -6557,7 +6558,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let keys = write_keys(dir.path(), 16 * FC_BLOCK * IDX_BLOCKS);
         let v = Vocab::open(dir.path()).unwrap();
-        let s = v.sparse.as_ref().unwrap();
+        let s = &v.sparse;
         let group = |i: usize| i / (FC_BLOCK * IDX_BLOCKS);
         // a key whose hash another key took: it reads as warm, so its group is not asked
         // for by the batch, and the lookup still finds it and asks for the group itself
@@ -6706,10 +6707,22 @@ mod tests {
     }
 
     #[test]
+    fn empty_vocabularies_need_no_sparse_hint_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        write_codec(dir.path(), &[], false);
+        for vocab in [Vocab::empty(), Vocab::open(dir.path()).unwrap()] {
+            assert!(!vocab.has_sparse());
+            assert!(vocab.sparse.warm_keys.is_empty());
+            assert!(vocab.key_prefetch().is_none());
+            assert_eq!(vocab.find(b"missing"), Err(0));
+        }
+    }
+
+    #[test]
     fn a_missing_sparse_index_is_corrupt() {
         let dir = tempfile::tempdir().unwrap();
         write_keys(dir.path(), 3 * FC_BLOCK * IDX_BLOCKS + 77);
-        assert!(Vocab::open(dir.path()).unwrap().sparse.is_some());
+        assert!(Vocab::open(dir.path()).unwrap().has_sparse());
         std::fs::remove_file(dir.path().join("vocab.idx")).unwrap();
         let error = Vocab::open(dir.path())
             .err()

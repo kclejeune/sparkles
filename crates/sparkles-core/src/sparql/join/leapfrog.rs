@@ -3665,7 +3665,7 @@ mod tests {
             let (_dir, store) = make_store(4096);
             let snap = store.snapshot();
             let idx = snap.perm(Perm::Spo);
-            assert_eq!(idx.segs.as_ref().unwrap().seg_rows, 4096);
+            assert_eq!(idx.segs.seg_rows, 4096);
             assert_eq!(idx.segment_rows(0, 0), (0, 4096));
             let p_id = snap
                 .lookup_term(&Term::NamedNode(iri("http://ex/p")))
@@ -3754,7 +3754,7 @@ mod tests {
             let (_dir, store) = make_store(1024);
             let snap = store.snapshot();
             let idx = snap.perm(Perm::Spo);
-            assert_eq!(idx.segs.as_ref().unwrap().seg_rows, 1024);
+            assert_eq!(idx.segs.seg_rows, 1024);
             assert_eq!(idx.segment_rows(0, 6), (6144, 7168));
             let p_id = snap
                 .lookup_term(&Term::NamedNode(iri("http://ex/p")))

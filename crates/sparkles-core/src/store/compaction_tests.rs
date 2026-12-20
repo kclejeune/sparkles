@@ -2380,7 +2380,7 @@ fn measure_sealed_ranges_graph_order_and_scalars() {
             // Keep only one segment in scratch and compare it to the ordinary
             // decoder. The scalar arm uses one u64 payload for a constant
             // segment and otherwise leaves the compressed frame unchanged.
-            let segments = dst.segs.as_ref().unwrap();
+            let segments = &dst.segs;
             let mut offset = 0;
             for c in 0..4 {
                 for seg in 0..dst.segment_count(b).unwrap() {
