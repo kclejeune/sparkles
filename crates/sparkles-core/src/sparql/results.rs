@@ -427,7 +427,7 @@ fn prefetch_answer(r: &QueryResult, n: usize) -> Result<()> {
             col[..n.min(col.len())]
                 .iter()
                 .filter(|id| id.tag() == Tag::Vocab)
-                .map(|id| id.payload())
+                .map(|id| r.inner.ctx.snap.generation.vocab.rank_or_end(*id).0)
         })
     };
     let ctx = &r.inner.ctx;
@@ -670,7 +670,7 @@ impl Cells {
                         .and_then(|x| x.checked_add(j))
                         .filter(|&x| x < slots)
                         .ok_or_else(|| ctx.memory_exceeded(u64::MAX))?;
-                    pairs.push((id.payload(), cell as u32));
+                    pairs.push((ctx.snap.generation.vocab.rank_or_end(*id).0, cell as u32));
                 }
             }
         }

@@ -987,3 +987,38 @@ fn rsparql_and_rupdate_against_an_endpoint() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn format6_check_partial_generation_and_reused_member() {
+    use sparkles::store::{CompactOptions, PartialMode, Store};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("db");
+    let store = Store::open(&root, Default::default()).unwrap();
+    let build = CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    };
+    for (expected, update) in [
+        ("full", "INSERT DATA { <urn:a> <urn:p> <urn:z> }"),
+        ("partial", "INSERT DATA { <urn:m> <urn:p> <urn:z> }"),
+        ("partial", "INSERT DATA { <urn:a> <urn:p> 123 }"),
+    ] {
+        sparkles::sparql::update::update(&store, update, &Default::default()).unwrap();
+        let report = store.compact_with(&build).unwrap();
+        assert_eq!(report.mode, expected);
+    }
+    let snap = store.snapshot();
+    let dir = snap.generation.dir.clone().unwrap();
+    let manifest = snap.generation.meta.directory.as_ref().unwrap();
+    let partition = &manifest.partitions[0];
+    assert_ne!(partition.owner.build, manifest.build);
+    let labels = dir.join(partition.owner.stem("v")).with_extension("ids");
+    drop(snap);
+    drop(store);
+    let check = || run(temp.path(), &["check", "--loc", "db", "--format", "json"]);
+    let ok = check();
+    assert!(ok.status.success(), "{} {}", out(&ok), err(&ok));
+    std::fs::remove_file(labels).unwrap();
+    assert_eq!(check().status.code(), Some(1));
+}

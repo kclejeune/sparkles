@@ -1706,7 +1706,7 @@ mod graph_read_tests {
         let g = snap.lookup_iri("urn:shapes").unwrap();
         let p = snap.lookup_iri(rdf::TYPE.as_str()).unwrap();
         let o = snap.lookup_iri(sh::NODE_SHAPE.as_str()).unwrap();
-        let bad = [Id::vocab(1 << 40), p, o, g];
+        let bad = [Id::new(sparkles_core::id::Tag::Vocab, 1 << 40), p, o, g];
         snap.delta.ins[Perm::Gspo.index()].insert(Perm::Gspo.to_key(&bad));
         let direct = crate::data::read_graph(&snap, Some("urn:shapes")).unwrap_err();
         assert!(

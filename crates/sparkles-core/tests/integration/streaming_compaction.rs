@@ -82,8 +82,20 @@ fn stats_snapshot(s: &Store) -> serde_json::Value {
     let st = &snap.generation.stats;
     let term_str = |id: u64| {
         let (kind, id) = match Id(id).tag() as u8 {
-            0xF => ("class", Id::vocab(id & sparkles_core::id::PAYLOAD_MASK)),
-            0xE => ("incoming", Id::vocab(id & sparkles_core::id::PAYLOAD_MASK)),
+            0xF => (
+                "class",
+                Id::new(
+                    sparkles_core::id::Tag::Vocab,
+                    id & sparkles_core::id::PAYLOAD_MASK,
+                ),
+            ),
+            0xE => (
+                "incoming",
+                Id::new(
+                    sparkles_core::id::Tag::Vocab,
+                    id & sparkles_core::id::PAYLOAD_MASK,
+                ),
+            ),
             _ => ("term", Id(id)),
         };
         snap.term(id)
@@ -1717,4 +1729,75 @@ fn streaming_full_compaction_fsst_oversized_literal_respects_budget_and_matches_
     );
     let check_rep = check::check(&flush_root, &Default::default()).unwrap();
     assert_eq!(check_rep.status, Status::Ok, "{}", check_rep.to_text());
+}
+
+#[test]
+fn format6_interleaved_fsst_history_and_gap_exhaustion() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Store::open(temp.path(), StoreOptions::default()).unwrap();
+    db.set_index_settings(IndexSettings {
+        vocab_codec: Some(VocabCodec::Fsst),
+        patterns: Some(true),
+    })
+    .unwrap();
+    db.set_retention(Retention {
+        keep_commits: Some(100),
+        ..Default::default()
+    })
+    .unwrap();
+    let o = CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    };
+    upd(&db, "INSERT DATA { <urn:a> <urn:p> <urn:z> }");
+    assert_eq!(db.compact_with(&o).unwrap().mode, "full");
+    let first = db.snapshot();
+    let original = dump_sorted(&first);
+    let id = first.lookup_iri("urn:a").unwrap();
+    let original_commit = first.commit;
+    drop(first);
+    upd(
+        &db,
+        r#"DELETE DATA { <urn:a> <urn:p> <urn:z> }; INSERT DATA { <urn:b> <urn:p> <urn:z> . GRAPH <urn:g> { <urn:a> <urn:v> "0012"^^<http://www.w3.org/2001/XMLSchema#int> } }"#,
+    );
+    let expected = dump_store(&db);
+    let partial = db.compact_with(&o).unwrap();
+    assert_eq!(partial.mode, "partial", "{partial:?}");
+    assert_eq!(dump_store(&db), expected);
+    assert!(db.snapshot().generation.vocab.is_fsst());
+    assert_eq!(db.snapshot().lookup_iri("urn:a"), Some(id));
+    assert_eq!(
+        db.snapshot().lookup_iri("urn:b").unwrap().payload(),
+        id.payload() + 256
+    );
+    assert_eq!(
+        query_rows(
+            &db,
+            "SELECT ?v WHERE { GRAPH <urn:g> { <urn:a> <urn:v> ?v FILTER(?v = 12) } }"
+        )
+        .len(),
+        1
+    );
+    let at = db.snapshot().commit;
+    drop(db);
+    let db = Store::open(temp.path(), StoreOptions::default()).unwrap();
+    assert_eq!(dump_at(&db, original_commit), original);
+    assert_eq!(dump_at(&db, at), expected);
+    // Fill a gap with more keys than its remaining 255 labels.
+    let mut insert = String::from("INSERT DATA {");
+    for i in 0..256 {
+        insert.push_str(&format!("<urn:a{i:03}> <urn:p> {i} . "));
+    }
+    insert.push('}');
+    upd(&db, &insert);
+    let all = dump_store(&db);
+    let full = db.compact_with(&o).unwrap();
+    assert_eq!(full.mode, "full");
+    assert!(full.full_reason.unwrap().contains("insertion gap"));
+    assert_eq!(dump_store(&db), all);
+    assert_eq!(dump_at(&db, at), expected);
+    drop(db);
+    let report = check::check(temp.path(), &check::CheckOptions { quick: false }).unwrap();
+    assert_eq!(report.errors, 0, "{report:?}");
 }

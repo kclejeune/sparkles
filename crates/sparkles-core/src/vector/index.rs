@@ -926,7 +926,10 @@ fn pack(
                 .collect();
             objs.sort_unstable();
             objs.dedup();
-            let payloads: Vec<u64> = objs.iter().map(|&o| Id(o).payload()).collect();
+            let payloads: Vec<u64> = objs
+                .iter()
+                .map(|&o| snap.generation.vocab.rank_or_end(Id(o)).0)
+                .collect();
             let mut raw = Vec::with_capacity(objs.len());
             let mut parsed = Vec::with_capacity(objs.len());
             let mut decode = None;
@@ -945,7 +948,13 @@ fn pack(
                             Some(v) if only.is_some_and(|d| v.len() != d) => Lit::Wrong,
                             Some(v) => Lit::Vector(v),
                         };
-                        (Id::vocab(*pl).0, lit)
+                        (
+                            snap.generation
+                                .vocab
+                                .id_for_rank(crate::vocab::VocabRank(*pl))
+                                .0,
+                            lit,
+                        )
                     })
                     .collect();
                 group.clear();

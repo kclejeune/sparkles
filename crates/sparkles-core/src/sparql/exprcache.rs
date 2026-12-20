@@ -1660,7 +1660,7 @@ pub(super) fn key_filter_mask(
         .vocab_spans(vocab)
         .into_iter()
         .map(|(a, b)| {
-            let at = |x: u64| lo + uniq[lo..hi].partition_point(|id| id.payload() < x);
+            let at = |x: u64| lo + uniq[lo..hi].partition_point(|id| vocab.rank_or_end(*id).0 < x);
             (at(a), at(b))
         })
         .filter(|(s, e)| s < e)
@@ -1684,7 +1684,7 @@ pub(super) fn key_filter_mask(
         let bound = kf.bind();
         for (h, ids) in read {
             let _payload_charge = ctx.charge(ids.len() as u64 * 8 + 64)?;
-            let payloads: Vec<u64> = ids.iter().map(|id| id.payload()).collect();
+            let payloads: Vec<u64> = ids.iter().map(|id| vocab.rank_or_end(*id).0).collect();
             bound.test_vocab_payloads(ctx, vocab, &payloads, block_pf, h)?;
         }
     } else {
@@ -1693,7 +1693,8 @@ pub(super) fn key_filter_mask(
             .try_for_each_init(
                 || kf.clone(),
                 |kf, (h, ids)| {
-                    let payloads: Vec<u64> = ids.iter().map(|id| id.payload()).collect();
+                    let payloads: Vec<u64> =
+                        ids.iter().map(|id| vocab.rank_or_end(*id).0).collect();
                     let bound = kf.bind();
                     bound.test_vocab_payloads(ctx, vocab, &payloads, block_pf, h)
                 },
@@ -1993,7 +1994,7 @@ fn sorted_values(
     let mut vals = vec![None; unique.len()];
     let mut payloads = unique[lo..hi]
         .iter()
-        .map(|id| id.payload())
+        .map(|id| ctx.snap.generation.vocab.rank_or_end(*id).0)
         .collect::<Vec<_>>();
     let numeric = ctx
         .snap
@@ -2491,7 +2492,7 @@ mod tests {
             ));
         }
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 nt.into_bytes(),
                 RdfFormat::NTriples,
                 None,
@@ -2531,7 +2532,7 @@ mod tests {
         }
         let nt = format!("<x:s> <x:p> {term} .\n");
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 nt.into_bytes(),
                 RdfFormat::NTriples,
                 None,
@@ -2565,13 +2566,27 @@ mod tests {
         let mut charge = ctx.retained_charge(0).unwrap();
         let tight = ctx.charge(ctx.memory_room() - bound + 1).unwrap();
         assert_eq!(
-            decode_in_pieces(&ctx, &[id.payload()], &mut out, None, &mut charge).unwrap(),
+            decode_in_pieces(
+                &ctx,
+                &[ctx.snap.generation.vocab.rank(id).unwrap().0],
+                &mut out,
+                None,
+                &mut charge
+            )
+            .unwrap(),
             None
         );
         assert!(out[0].is_none());
         drop(tight);
         assert_eq!(
-            decode_in_pieces(&ctx, &[id.payload()], &mut out, None, &mut charge).unwrap(),
+            decode_in_pieces(
+                &ctx,
+                &[ctx.snap.generation.vocab.rank(id).unwrap().0],
+                &mut out,
+                None,
+                &mut charge
+            )
+            .unwrap(),
             Some(payload)
         );
         assert_eq!(ctx.live_bytes() - before, payload);
@@ -2597,7 +2612,7 @@ mod tests {
             ));
         }
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 nt.into_bytes(),
                 RdfFormat::NTriples,
                 None,
@@ -2615,7 +2630,10 @@ mod tests {
                 );
                 let id = snap.lookup_term(&term.into()).unwrap();
                 assert_eq!(id.tag(), Tag::Vocab);
-                assert_eq!(num.get(id.payload()), Numeric::Integer(value));
+                assert_eq!(
+                    num.get(snap.generation.vocab.rank(id).unwrap().0),
+                    Numeric::Integer(value)
+                );
                 id
             })
             .collect();
@@ -2635,7 +2653,11 @@ mod tests {
                     let term = Literal::new_simple_literal(value.to_string());
                     let id = snap.lookup_term(&term.into()).unwrap();
                     assert_eq!(id.tag(), Tag::Vocab);
-                    assert!(num.get(id.payload()).value().is_none());
+                    assert!(
+                        num.get(snap.generation.vocab.rank(id).unwrap().0)
+                            .value()
+                            .is_none()
+                    );
                     input[row] = id;
                 }
                 let (table, var) = column(&ctx, input);
@@ -3034,7 +3056,10 @@ mod tests {
     fn a_refused_piece_clears_the_values_before_their_charges() {
         let (store, col) = vocabulary_column(4 * DECODE_PIECE);
         let (ctx, _) = owned(&store, 1 << 30, &[]);
-        let mut payloads: Vec<u64> = col.iter().map(|id| id.payload()).collect();
+        let mut payloads: Vec<u64> = col
+            .iter()
+            .map(|id| ctx.snap.generation.vocab.rank(*id).unwrap().0)
+            .collect();
         payloads.sort_unstable();
         payloads.dedup();
         let numeric = ctx.snap.generation.vocab.numeric();

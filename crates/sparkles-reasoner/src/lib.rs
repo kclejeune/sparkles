@@ -4443,7 +4443,7 @@ fn decode_txn_term(
         Tag::Vocab => {
             let scratch = std::cell::RefCell::new(decode_scratch);
             decode_snap.generation.vocab.get_with_controlled_capacity(
-                id.payload(),
+                decode_snap.generation.vocab.rank_or_end(id),
                 |old, new| -> anyhow::Result<()> {
                     let need = old.saturating_add(new);
                     let mut held = scratch.borrow_mut();

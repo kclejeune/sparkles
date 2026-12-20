@@ -537,6 +537,7 @@ impl LockedDeleteDir {
             .as_ref()
             .expect("delete rename holds the store lock");
         self.dir.verify_lock(lock)?;
+        crate::store::Store::pin_before_root_move(self.dir.path())?;
         // On Windows, the directory cannot be renamed with a child handle open.
         // Reacquire the lock at the new name before committing or removing data.
         #[cfg(not(unix))]
@@ -548,6 +549,7 @@ impl LockedDeleteDir {
         self.ensure_locked(id)?;
         let lock = self.lock.expect("delete removal holds the store lock");
         self.dir.verify_lock(&lock)?;
+        crate::store::Store::pin_before_root_move(self.dir.path())?;
         Ok(parent.remove_child(&self.dir, lock)?)
     }
 }

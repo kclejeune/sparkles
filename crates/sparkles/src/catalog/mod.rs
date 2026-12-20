@@ -21,6 +21,7 @@ use uuid::Uuid;
 mod delete;
 mod delete_fs;
 mod gate;
+mod idle;
 #[cfg(test)]
 mod lifecycle_tests;
 mod registry_io;
@@ -232,6 +233,8 @@ struct RegistryEntry<R = crate::reasoning::ReasoningRecord> {
 /// catalog works on its directory, so that saves made meanwhile keep it registered.
 #[derive(Clone)]
 struct Detached {
+    // A fresh admission epoch for each intentional, recoverable idle close.
+    lazy: Option<Uuid>,
     id: Option<Uuid>,
     revision: Option<Uuid>,
     reasoning: DetachedReasoning,
@@ -575,6 +578,7 @@ impl Catalog {
                 catalog.inner.detached.lock().insert(
                     e.name.clone(),
                     Detached {
+                        lazy: None,
                         id: e.id,
                         revision: e.revision,
                         reasoning: records
@@ -626,11 +630,27 @@ impl Catalog {
         // A call from a close callback of this catalog is refused before anything
         // changes, so the name stays opening for the opener that owns it.
         self.check_manageable()?;
-        if !self.inner.opening.lock().contains_key(name) {
+        let epoch = self
+            .inner
+            .opening
+            .lock()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::Conflict(format!("dataset /{name} is not waiting to open")))?;
+        if self.idle_epoch(name).is_some() {
             return Err(Error::Conflict(format!(
-                "dataset /{name} is not waiting to open"
+                "dataset /{name} already has an opener"
             )));
         }
+        self.finish_open(name, epoch, prepare)
+    }
+
+    fn finish_open(
+        &self,
+        name: &str,
+        epoch: Arc<crate::store::ReplayProgress>,
+        prepare: impl FnOnce(&Dataset) -> Result<()>,
+    ) -> Result<()> {
         // A registered root that lost its directory or CURRENT is refused alone, so
         // that nothing recreates it.
         let recovery = self.inner.startup_delete_refusals.get(name).cloned();
@@ -673,6 +693,15 @@ impl Catalog {
         // them. The check above makes this lock infallible, so the dataset always
         // reaches its final state.
         let _g = self.manage_internal();
+        if !self
+            .inner
+            .opening
+            .lock()
+            .get(name)
+            .is_some_and(|live| Arc::ptr_eq(live, &epoch))
+        {
+            return Err(Error::Conflict(format!("dataset /{name} opening changed")));
+        }
         let opened = opened.and_then(|ds| {
             if ds.state().read_reasoning().is_none() {
                 let fallback = self
@@ -1530,7 +1559,7 @@ impl Catalog {
             return Ok(None);
         };
         let refusal = self.inner.refused.lock().get(name).cloned();
-        if refusal.is_none_or(|r| r.kind == "recovery") {
+        if refusal.map_or(detached.lazy.is_none(), |r| r.kind == "recovery") {
             return Err(Error::Conflict(format!(
                 "dataset /{name} is registered but closed; reopen the catalog to recover it"
             )));
@@ -1600,8 +1629,14 @@ impl Catalog {
             reasoning,
             ..
         } = self.inner.detached.lock().remove(name).expect("checked");
-        self.commit_staged_delete_locked(name, id, revision, reasoning, &DeleteRollback::Refused)
-            .map(|staged| Some((Some(id), Some(staged))))
+        self.commit_staged_delete_locked(
+            name,
+            id,
+            revision,
+            reasoning,
+            &DeleteRollback::Closed(detached.lazy),
+        )
+        .map(|staged| Some((Some(id), Some(staged))))
     }
 
     /// The root directory of the registered and closed dataset `name`, or `None` when
@@ -1660,10 +1695,11 @@ impl Catalog {
                 self.reopen_registered_delete(name, id, revision, reasoning, error)
             }
             // The refusal stayed in place, so only the registry row comes back.
-            DeleteRollback::Refused => {
+            DeleteRollback::Closed(lazy) => {
                 self.inner.detached.lock().insert(
                     name.into(),
                     Detached {
+                        lazy: *lazy,
                         id: Some(id),
                         revision,
                         reasoning,
@@ -1762,7 +1798,7 @@ impl Catalog {
                     "the delete of /{name} has an indeterminate commit: {error}; {} is retained until the catalog reopens",
                     kept.display()
                 );
-                if matches!(rollback, DeleteRollback::Refused) {
+                if matches!(rollback, DeleteRollback::Closed(_)) {
                     return Err(self.indeterminate_closed_delete(name, message));
                 }
                 self.inner
@@ -1772,7 +1808,7 @@ impl Catalog {
                 return Err(Error::Corrupt(message));
             }
         }
-        if matches!(rollback, DeleteRollback::Refused) {
+        if matches!(rollback, DeleteRollback::Closed(_)) {
             self.inner.refused.lock().remove(name);
         }
         delete::crash_point(delete::CRASH_AFTER_SAVE)?;
@@ -1800,6 +1836,7 @@ impl Catalog {
         self.inner.detached.lock().insert(
             name.into(),
             Detached {
+                lazy: None,
                 id: Some(dataset.dataset_id()),
                 revision,
                 reasoning: dataset.reasoning_record().into(),
@@ -1877,6 +1914,7 @@ impl Catalog {
         self.inner.detached.lock().insert(
             name.into(),
             Detached {
+                lazy: None,
                 id: Some(id),
                 revision,
                 reasoning,
@@ -2031,11 +2069,16 @@ impl Catalog {
             }
         };
         let original = Detached {
+            lazy: None,
             id: Some(id),
             revision,
             reasoning: reasoning.into(),
         };
-        if let Err(error) = rename::prepare(dir, from, to, id) {
+        if let Err(error) = self
+            .database_dir(from)
+            .and_then(|root| Store::pin_before_root_move(&root))
+            .and_then(|()| rename::prepare(dir, from, to, id))
+        {
             return Err(self.roll_back_rename(from, to, original, error, &mut observe));
         }
         let old = self.database_dir(from)?;
@@ -2056,6 +2099,7 @@ impl Catalog {
                 detached.insert(
                     to.into(),
                     Detached {
+                        lazy: None,
                         id: Some(id),
                         revision,
                         reasoning: ds.reasoning_record().into(),
@@ -2116,6 +2160,7 @@ impl Catalog {
                     Some(r) => (
                         r.name,
                         Detached {
+                            lazy: None,
                             id: original.id,
                             revision: r.revision.or(original.revision),
                             reasoning: r.reasoning.into(),
@@ -2551,6 +2596,7 @@ impl Catalog {
         self.inner.detached.lock().insert(
             name.into(),
             Detached {
+                lazy: None,
                 id: Some(ds.dataset_id()),
                 revision: entry.revision,
                 reasoning: ds.reasoning_record().into(),
@@ -2994,7 +3040,7 @@ enum DeleteRollback {
     Reopen,
     /// Keep the dataset registered and closed under its refusal, which stays in place
     /// until the registry commit.
-    Refused,
+    Closed(Option<Uuid>),
 }
 
 struct MovedToTrash {

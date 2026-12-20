@@ -1081,7 +1081,7 @@ mod tests {
                 .unwrap();
             assert_eq!(ids.len(), keys.len());
             for (k, &id) in keys.iter().zip(&ids) {
-                assert_eq!(&v.get(id).unwrap(), k);
+                assert_eq!(&v.get(crate::vocab::VocabRank(id)).unwrap(), k);
             }
         }
         // the ranges left no files: the batch files and the map file are left

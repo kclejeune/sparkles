@@ -371,7 +371,10 @@ fn missing_stored_ids_are_errors_not_missing_matches() {
         }],
     );
     let output = crate::shapemap::output_root(&snap, &Default::default(), None).unwrap();
-    for bad in [Id::delta(99999), Id::vocab(99999)] {
+    for bad in [
+        Id::delta(99999),
+        Id::new(sparkles_core::id::Tag::Vocab, 99999),
+    ] {
         let mut walk = Walk::new(1, 0, &|| Ok(()));
         assert!(
             Region::new(&output)

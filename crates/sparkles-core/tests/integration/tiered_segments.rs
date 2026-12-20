@@ -1,0 +1,803 @@
+//! X17 exercises the public store against an immutable, versioned namespace.
+use sparkles_core::{
+    Error, Result, commit,
+    id::Id,
+    index::Perm,
+    sparql::{explain, query, update::update},
+    store::{
+        CompactOptions, PartialMode, Store, StoreOptions,
+        tier::{SegmentBackend, SegmentTier},
+    },
+};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Cursor, Read},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+};
+use uuid::Uuid;
+
+struct Backend {
+    id: Uuid,
+    root: PathBuf,
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+    gets: AtomicUsize,
+    fault: AtomicUsize,
+    writer_probe: Mutex<std::sync::Weak<Store>>,
+}
+
+impl Backend {
+    fn assert_writer_free(&self) {
+        let store = self.writer_probe.lock().unwrap().upgrade();
+        if let Some(store) = store {
+            let options = sparkles_core::guard::WriteOptions {
+                no_wait: true,
+                ..Default::default()
+            };
+            let probe = store.try_write_with(commit::CommitKind::Update, options);
+            if store.guard().is_some() {
+                // The outer read or writer is filling a range this probe also needs.
+                assert!(matches!(probe, Err(Error::WriterBusy)));
+                assert!(store.try_pin_published_writer().is_some());
+            } else {
+                drop(probe.expect("a backend call must not hold the writer"));
+            }
+        }
+    }
+    fn new(root: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            id: Uuid::new_v4(),
+            root: root.into(),
+            objects: Mutex::default(),
+            gets: AtomicUsize::new(0),
+            fault: AtomicUsize::new(0),
+            writer_probe: Mutex::default(),
+        })
+    }
+}
+impl SegmentBackend for Backend {
+    fn id(&self) -> Uuid {
+        self.id
+    }
+    fn create(&self, key: &str, len: u64, input: &mut dyn Read) -> Result<String> {
+        self.assert_writer_free();
+        let dir = current(&self.root);
+        assert!(dir.join("commit.json").is_file());
+        assert!(!dir.join("BUILDING").exists());
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes)?;
+        assert_eq!(bytes.len() as u64, len);
+        if key.starts_with("v1/receipts/") {
+            if self.fault.load(SeqCst) == 1 {
+                return Err(Error::Cancelled);
+            }
+            let r: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_ne!(r["permutation"], "spo");
+            if self.fault.load(SeqCst) == 6 && r["permutation"] == "pos" {
+                return Err(Error::Cancelled);
+            }
+            assert!(self.objects.lock().unwrap().contains_key(&format!(
+                "v1/objects/{}",
+                r["dat"]["sha256"].as_str().unwrap()
+            )));
+        }
+        self.objects
+            .lock()
+            .unwrap()
+            .entry(key.into())
+            .or_insert(bytes);
+        Ok("immutable-1".into())
+    }
+    fn get(&self, key: &str, version: &str) -> Result<Box<dyn Read + Send>> {
+        self.assert_writer_free();
+        assert_eq!(version, "immutable-1");
+        let mut data = self.objects.lock().unwrap()[key].clone();
+        if key.starts_with("v1/objects/") {
+            self.gets.fetch_add(1, SeqCst);
+            match self.fault.load(SeqCst) {
+                3 => data[0] ^= 1,
+                4 => {
+                    data.pop();
+                }
+                5 => data.push(0),
+                _ => (),
+            }
+        } else if self.fault.load(SeqCst) == 2 {
+            return Err(Error::Cancelled);
+        }
+        Ok(Box::new(Cursor::new(data)))
+    }
+}
+
+fn current(root: &Path) -> PathBuf {
+    root.join(fs::read_to_string(root.join("CURRENT")).unwrap().trim())
+}
+fn opts(tier: &Arc<SegmentTier>) -> StoreOptions {
+    StoreOptions {
+        segment_tier: Some(tier.clone()),
+        cache_bytes: 0,
+        result_cache_bytes: 0,
+        ..Default::default()
+    }
+}
+fn compact() -> CompactOptions {
+    CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    }
+}
+fn seed(root: &Path, tier: &Arc<SegmentTier>) -> Store {
+    let store = Store::open(root, opts(tier)).unwrap();
+    update(&store,"INSERT DATA { <urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:x> . GRAPH <urn:g> { <urn:s> <urn:q> <urn:x> } }",&Default::default()).unwrap();
+    assert_eq!(store.tier_current().unwrap(), 0);
+    assert_eq!(store.compact_with(&compact()).unwrap().mode, "full");
+    store
+}
+fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == ext))
+        .collect()
+}
+
+#[test]
+fn switch_upload_receipt_evict_reopen_plan_write_and_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let cache = tmp.path().join("cache");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&cache, backend.clone(), 1 << 20).unwrap();
+    assert!(SegmentTier::open(&cache, backend.clone(), 1 << 20).is_err());
+    let store = seed(&root, &tier);
+    let dir = current(&root);
+    assert_eq!(files(&dir, "tier").len(), 6);
+    assert_eq!(
+        commit::read_dataset_versions(&root)
+            .unwrap()
+            .unwrap()
+            .minimum_reader,
+        16
+    );
+    for (name, _) in store
+        .snapshot()
+        .generation
+        .meta
+        .directory
+        .as_ref()
+        .unwrap()
+        .files()
+    {
+        let path = dir.join(&name);
+        if name.ends_with(".dat") && !name.starts_with("spo-") && !name.starts_with("v-") {
+            assert!(!path.exists());
+            let proof = fs::read(path.with_extension("tier")).unwrap();
+            assert!(
+                backend
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|v| v == &proof)
+            );
+        } else {
+            assert!(path.is_file(), "{name}");
+        }
+    }
+    assert!(dir.join("wal.log").is_file());
+    assert!(dir.join("delta.vocab").is_file());
+    drop(store);
+    backend.gets.store(0, SeqCst);
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    let snap = store.snapshot();
+    let id = |iri| snap.lookup_iri(iri).unwrap();
+    let quad = [id("urn:s"), id("urn:p"), id("urn:o"), Id::DEFAULT_GRAPH];
+    {
+        let mut tx = store.write();
+        assert!(tx.contains(&quad).unwrap());
+        assert!(!tx.insert(quad).unwrap());
+        assert!(snap.perm(Perm::Pos).decode_block(0).is_err());
+    }
+    let q = "SELECT ?s WHERE { ?s <urn:p> <urn:o> }";
+    for source in [
+        q,
+        "SELECT ?s WHERE { ?s <urn:p> ?o . ?t <urn:p> ?o FILTER(?o=<urn:x>) }",
+        "SELECT ?g WHERE { GRAPH ?g {} }",
+    ] {
+        explain(snap.clone(), source, &Default::default()).unwrap();
+    }
+    assert_eq!(backend.gets.load(SeqCst), 0);
+    let rows = query(snap, q, &Default::default()).unwrap();
+    assert_eq!(rows.rows().unwrap().len(), 1);
+    assert!(backend.gets.load(SeqCst) > 0);
+    assert!(!files(&cache, "dat").is_empty());
+    let dst = tmp.path().join("restore");
+    store
+        .backup_capture("cold")
+        .unwrap()
+        .write_to(&dst)
+        .unwrap();
+    assert_eq!(
+        Store::open(&dst, Default::default())
+            .unwrap()
+            .snapshot()
+            .len(),
+        3
+    );
+    let clone = tmp.path().join("clone");
+    store.clone_to(&clone, &Default::default()).unwrap();
+    assert_eq!(
+        Store::open(&clone, Default::default())
+            .unwrap()
+            .snapshot()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn interrupted_transfer_retries_without_losing_local_data() {
+    for fault in [1, 2, 3, 4, 5] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("db");
+        let backend = Backend::new(&root);
+        let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+        backend.fault.store(fault, SeqCst);
+        let store = seed(&root, &tier);
+        let dir = current(&root);
+        assert!(files(&dir, "tier").is_empty());
+        assert_eq!(files(&dir, "dat").len(), 8);
+        assert_eq!(
+            commit::read_dataset_versions(&root)
+                .unwrap()
+                .unwrap()
+                .minimum_reader,
+            15
+        );
+        drop(store);
+        backend.fault.store(0, SeqCst);
+        let store = Arc::new(Store::open(&root, opts(&tier)).unwrap());
+        *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
+        assert_eq!(store.tier_current().unwrap(), 6);
+        assert_eq!(
+            store
+                .snapshot()
+                .perm(Perm::Pos)
+                .decode_block(0)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(store.tier_current().unwrap(), 0);
+    }
+}
+
+#[test]
+fn partial_compaction_inherits_physical_evidence_and_old_reader_survives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    let store = seed(&root, &tier);
+    let old = store.snapshot();
+    let before = current(&root);
+    let evidence = files(&before, "tier")
+        .into_iter()
+        .map(|p| (p.file_name().unwrap().to_owned(), fs::read(p).unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(evidence.len(), 6);
+    backend.gets.store(0, SeqCst);
+    let report = store.compact_with(&compact()).unwrap();
+    assert_eq!(report.mode, "partial");
+    let after = current(&root);
+    assert_ne!(before, after);
+    for (name, bytes) in evidence {
+        assert_eq!(fs::read(after.join(&name)).unwrap(), bytes);
+        assert!(!after.join(&name).with_extension("dat").exists());
+    }
+    assert_eq!(backend.gets.load(SeqCst), 0);
+    assert_eq!(old.perm(Perm::Pso).decode_block(0).unwrap().len(), 3);
+    drop(old);
+    drop(store);
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    assert_eq!(
+        store
+            .snapshot()
+            .perm(Perm::Pso)
+            .decode_block(0)
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn reject_unknown_and_misbound_evidence_and_corrupt_downloads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let cache = tmp.path().join("cache");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&cache, backend.clone(), 1 << 20).unwrap();
+    drop(seed(&root, &tier));
+    let evidence = files(&current(&root), "tier");
+    let good = fs::read(&evidence[0]).unwrap();
+    fs::write(&evidence[0], br#"{"format":42}"#).unwrap();
+    assert!(matches!(
+        Store::open(&root, opts(&tier)),
+        Err(Error::Unsupported(_))
+    ));
+    fs::copy(&evidence[1], &evidence[0]).unwrap();
+    assert!(Store::open(&root, opts(&tier)).is_err());
+    fs::write(&evidence[0], good).unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    for fault in [3, 4, 5] {
+        backend.fault.store(fault, SeqCst);
+        assert!(store.snapshot().perm(Perm::Pos).decode_block(0).is_err());
+        assert!(files(&cache, "dat").is_empty());
+        assert!(files(&cache, "tmp").is_empty());
+    }
+    backend.fault.store(0, SeqCst);
+    assert_eq!(
+        store
+            .snapshot()
+            .perm(Perm::Pos)
+            .decode_block(0)
+            .unwrap()
+            .len(),
+        3
+    );
+    drop(store);
+    drop(tier);
+    fs::write(cache.join("cache.json"), br#"{"format":99}"#).unwrap();
+    let orphan = cache.join(".tier-orphan.tmp");
+    fs::write(&orphan, b"partial").unwrap();
+    assert!(matches!(
+        SegmentTier::open(&cache, backend, 1 << 20),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(orphan.exists());
+}
+
+#[test]
+fn partially_transferred_branch_inherits_only_cold_receipts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    backend.fault.store(6, SeqCst);
+    let store = seed(&root, &tier);
+    let before = current(&root);
+    let proofs = files(&before, "tier");
+    assert_eq!(proofs.len(), 2);
+    store.create_branch("dev", &Default::default()).unwrap();
+    let dev = store.branch("dev").unwrap();
+    assert_eq!(
+        commit::read_dataset_versions(dev.root().unwrap())
+            .unwrap()
+            .unwrap()
+            .minimum_reader,
+        16
+    );
+    assert_eq!(dev.compact_with(&compact()).unwrap().mode, "partial");
+    let after = current(dev.root().unwrap());
+    assert_eq!(files(&after, "tier").len(), 2);
+    for proof in proofs {
+        assert_eq!(
+            fs::read(after.join(proof.file_name().unwrap())).unwrap(),
+            fs::read(&proof).unwrap()
+        );
+    }
+    backend.fault.store(0, SeqCst);
+    assert_eq!(dev.tier_current().unwrap(), 4);
+    assert_eq!(files(&before, "tier").len(), 2);
+    assert_eq!(files(&after, "tier").len(), 6);
+    update(
+        &dev,
+        "INSERT DATA { <urn:s> <urn:p> <urn:x> }",
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(dev.compact_with(&compact()).unwrap().mode, "partial");
+    assert_eq!(dev.snapshot().len(), 4);
+    assert_eq!(store.snapshot().len(), 3);
+    assert_eq!(
+        dev.snapshot()
+            .perm(Perm::Pos)
+            .decode_block(0)
+            .unwrap()
+            .len(),
+        4
+    );
+}
+
+#[test]
+fn identical_cold_members_check_and_clone_to_distinct_files() {
+    use sparkles_core::check::{CheckOptions, check};
+    use sparkles_core::store::{CloneMode, CloneOptions};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend, 1 << 20).unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    update(
+        &store,
+        "INSERT DATA { <urn:a> <urn:a> <urn:a> }",
+        &Default::default(),
+    )
+    .unwrap();
+    store.compact_with(&compact()).unwrap();
+    assert_eq!(files(&current(&root), "tier").len(), 6);
+    for quick in [true, false] {
+        tier.evict().unwrap();
+        let report = check(&root, &CheckOptions { quick }).unwrap();
+        assert_eq!(report.errors, 0, "{}", report.to_text());
+    }
+    let dst = tmp.path().join("clone");
+    store
+        .clone_to(
+            &dst,
+            &CloneOptions {
+                mode: CloneMode::Link,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        Store::open(&dst, Default::default())
+            .unwrap()
+            .snapshot()
+            .len(),
+        1
+    );
+    let paths = files(&current(&dst), "dat");
+    for (i, path) in paths.iter().enumerate() {
+        for other in &paths[..i] {
+            assert!(!same_file::is_same_file(path, other).unwrap());
+        }
+    }
+}
+
+#[cfg(feature = "geo")]
+#[test]
+fn geo_recovery_rebuilds_from_resident_spo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    let mut options = opts(&tier);
+    options.geo_files = false;
+    let store = Store::open(&root, options.clone()).unwrap();
+    update(&store, r#"INSERT DATA { <urn:s> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(1 2)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> }"#, &Default::default()).unwrap();
+    store.compact_with(&compact()).unwrap();
+    assert_eq!(files(&current(&root), "tier").len(), 6);
+    store.enable_geo(Default::default()).unwrap();
+    drop(store);
+    tier.evict().unwrap();
+    backend.gets.store(0, SeqCst);
+    let store = Store::open(&root, options).unwrap();
+    let status = store.wait_geo().unwrap();
+    assert_eq!(status.state.as_str(), "ready");
+    assert_eq!(status.rows.base, 1);
+    assert_eq!(backend.gets.load(SeqCst), 0);
+}
+
+struct AdmissionGuard;
+
+impl sparkles_core::guard::CommitGuard for AdmissionGuard {
+    fn check(
+        &self,
+        _: &sparkles_core::guard::Candidate<'_>,
+    ) -> Result<sparkles_core::guard::ValidationSummary> {
+        unreachable!("the test only opens transactions")
+    }
+
+    fn describe(&self) -> String {
+        "admission guard".into()
+    }
+}
+
+fn guarded_store(root: &Path) -> (Arc<Store>, Arc<Backend>) {
+    let db = root.join("db");
+    let backend = Backend::new(&db);
+    let tier = SegmentTier::open(&root.join("cache"), backend.clone(), 1 << 20).unwrap();
+    drop(seed(&db, &tier));
+    tier.evict().unwrap();
+    let store = Arc::new(Store::open(&db, opts(&tier)).unwrap());
+    store.set_guard(Some(Arc::new(AdmissionGuard)));
+    backend.gets.store(0, SeqCst);
+    (store, backend)
+}
+
+#[test]
+fn replica_guard_setup_can_pin_the_head_but_cannot_commit_data() {
+    use sparkles_core::replication::{PrimaryRef, Role};
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, backend) = guarded_store(tmp.path());
+    store
+        .set_role(Role::Replica {
+            primary: PrimaryRef {
+                url: "https://example.org".into(),
+                dataset: "db".into(),
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        store.pattern_writer(commit::CommitKind::Transaction, Default::default()),
+        Err(Error::ReadReplica { .. })
+    ));
+    assert_eq!(backend.gets.load(SeqCst), 0);
+    let txn = store.guard_config_writer().unwrap();
+    assert!(backend.gets.load(SeqCst) > 0);
+    assert!(matches!(txn.commit(), Err(Error::ReadReplica { .. })));
+}
+
+#[test]
+fn guarded_no_wait_refuses_a_busy_writer_before_fetching() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, backend) = guarded_store(tmp.path());
+    let _held = store.try_pin_published_writer().unwrap();
+    let opts = sparkles_core::guard::WriteOptions {
+        no_wait: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        store.try_write_with(commit::CommitKind::Update, opts),
+        Err(Error::WriterBusy)
+    ));
+    assert_eq!(backend.gets.load(SeqCst), 0);
+}
+
+#[test]
+fn guarded_no_wait_refuses_reentry_during_a_cold_fill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, backend) = guarded_store(tmp.path());
+    *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
+    let (done, result) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let admission = store.try_write_with(commit::CommitKind::Update, Default::default());
+        done.send(admission.map(drop)).unwrap();
+    });
+    result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a guarded backend probe must not wait on its own fill")
+        .unwrap();
+    worker.join().unwrap();
+    assert!(backend.gets.load(SeqCst) > 0);
+}
+
+#[test]
+fn guarded_no_wait_refuses_reentry_from_a_cold_pos_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, backend) = guarded_store(tmp.path());
+    *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
+    let (done, result) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        // The guarded probe tries cold SOP before reaching the busy POS gate.
+        let read = store.snapshot().perm(Perm::Pos).decode_block(0);
+        done.send(read.map(drop)).unwrap();
+    });
+    result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a guarded backend probe must refuse re-entry promptly")
+        .unwrap();
+    worker.join().unwrap();
+    assert_eq!(backend.gets.load(SeqCst), 1, "only the outer POS fetch");
+}
+
+#[test]
+fn pattern_writes_and_clear_pin_cold_ranges_before_the_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    drop(seed(&root, &tier));
+    for (request, count) in [
+        (
+            "DELETE { ?s <urn:p> ?o } INSERT { ?s <urn:r> ?o } WHERE { ?s <urn:p> ?o }",
+            3,
+        ),
+        ("CLEAR NAMED", 2),
+    ] {
+        tier.evict().unwrap();
+        let store = Arc::new(Store::open(&root, opts(&tier)).unwrap());
+        *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
+        backend.gets.store(0, SeqCst);
+        update(&store, request, &Default::default()).unwrap();
+        assert!(backend.gets.load(SeqCst) > 0);
+        assert_eq!(store.snapshot().len(), count);
+        assert_eq!(
+            query(
+                store.snapshot(),
+                "SELECT * WHERE { ?s <urn:r> ?o }",
+                &Default::default()
+            )
+            .unwrap()
+            .rows()
+            .unwrap()
+            .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn parallel_scan_and_index_join_updates_never_fetch_under_the_writer() {
+    use sparkles_core::io::{RdfFormat, Source};
+    use std::fmt::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 32 << 20).unwrap();
+    let mut options = opts(&tier);
+    options.cache_bytes = 64 << 20;
+    let store = Store::open(&root, options.clone()).unwrap();
+    let mut data = String::new();
+    // One lookup per segment, above the 32-segment warm threshold.
+    for i in 0..(64 * sparkles_core::index::SEG_ROWS) {
+        writeln!(data, "<urn:s{i:06}> <urn:p> <urn:o> .").unwrap();
+        if i % sparkles_core::index::SEG_ROWS == 0 {
+            writeln!(data, "<urn:s{i:06}> <urn:select> <urn:yes> .").unwrap();
+        }
+    }
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    store.compact_with(&compact()).unwrap();
+    drop(store);
+    {
+        // Exercise both worker paths on a true miss, without pre-pinning.
+        // The warming pass ignores advisory errors. The scan must refuse.
+        tier.evict().unwrap();
+        let store = Arc::new(Store::open(&root, options.clone()).unwrap());
+        *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
+        let snap = store.snapshot();
+        backend.gets.store(0, SeqCst);
+        let _txn = store.write();
+        let blocks: Vec<_> = (0..snap.perm(Perm::Pso).blocks.len()).collect();
+        assert!(blocks.len() >= 4);
+        snap.cache
+            .warm(snap.perm(Perm::Pso), &blocks, 15, &|| Ok(()))
+            .unwrap();
+        assert!(
+            snap.par_blocks_in_ranges(
+                Perm::Pso,
+                &[([0; 4], [u64::MAX; 4])],
+                15,
+                2048,
+                |_, _, _| Ok(())
+            )
+            .is_err()
+        );
+        assert_eq!(backend.gets.load(SeqCst), 0);
+    }
+    for (request, added) in [
+        (
+            "INSERT { ?s <urn:joined> ?o } WHERE { ?s <urn:select> <urn:yes> . ?s <urn:p> ?o }",
+            64,
+        ),
+        (
+            "INSERT { ?s <urn:scanned> ?o } WHERE { ?s <urn:p> ?o FILTER(?s = <urn:s000001>) }",
+            1,
+        ),
+    ] {
+        tier.evict().unwrap();
+        let store = Arc::new(Store::open(&root, options.clone()).unwrap());
+        *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
+        backend.gets.store(0, SeqCst);
+        let before = store.snapshot().len();
+        update(&store, request, &Default::default()).unwrap();
+        assert_eq!(store.snapshot().len(), before + added);
+        assert!(backend.gets.load(SeqCst) > 0);
+    }
+}
+
+#[test]
+fn raw_writer_index_topk_morsels_do_not_fetch() {
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::sparql::PlanInfo;
+    use std::fmt::Write;
+    fn topk(plan: &PlanInfo) -> bool {
+        plan.operator == "IndexTopK" || plan.children.iter().any(topk)
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 32 << 20).unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    // Two whole blocks of unordered literals, then enough monotone IRIs
+    // for the planner to choose the reordered POS scan.
+    let block = sparkles_core::index::BLOCK_ROWS;
+    let mut data = String::new();
+    for i in 0..6 * block {
+        let object = if i < 2 * block { "\"text\"" } else { "<urn:o>" };
+        writeln!(data, "<urn:s{i}> <urn:p> {object} .").unwrap();
+    }
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    store.compact_with(&compact()).unwrap();
+    drop(store);
+    tier.evict().unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    backend.gets.store(0, SeqCst);
+    let tx = store.write();
+    let view = Arc::new(tx.view());
+    let q = "SELECT ?s ?v WHERE { ?s <urn:p> ?v } ORDER BY DESC(?v) LIMIT 5";
+    let (_, plan) = explain(view.clone(), q, &Default::default()).unwrap();
+    assert!(topk(&plan), "{plan:#?}");
+    let result = query(view, q, &Default::default());
+    assert_eq!(backend.gets.load(SeqCst), 0);
+    let Err(err) = result else {
+        panic!("the raw writer has no local POS range");
+    };
+    assert!(err.to_string().contains("local-only"), "{err:?}");
+}
+
+#[test]
+fn nested_scan_join_can_run_an_unrelated_cold_reader() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    drop(seed(&root, &tier));
+    tier.evict().unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    backend.gets.store(0, SeqCst);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let (ready, stolen) = channel();
+    let (done, finish) = channel();
+    let (stolen, finish) = (Mutex::new(stolen), Mutex::new(finish));
+    let timeout = Duration::from_secs(10);
+    let result = pool.install(|| {
+        let _writer = store.write();
+        let snap = store.snapshot();
+        // The second worker takes the right half and waits. The left
+        // worker must service the independent query while joining it.
+        snap.par_blocks_in_ranges(
+            Perm::Spo,
+            &[([0; 4], [u64::MAX; 4])],
+            15,
+            2,
+            |_, start, _| {
+                if start == 0 {
+                    stolen.lock().unwrap().recv_timeout(timeout).unwrap();
+                    let reader = snap.clone();
+                    let done = done.clone();
+                    rayon::spawn(move || {
+                        let rows = query(
+                            reader,
+                            "SELECT ?s WHERE { ?s <urn:p> <urn:o> }",
+                            &Default::default(),
+                        )
+                        .map(|r| r.rows().unwrap().len());
+                        let _ = done.send(rows);
+                    });
+                } else {
+                    ready.send(()).unwrap();
+                    assert_eq!(finish.lock().unwrap().recv_timeout(timeout).unwrap()?, 1);
+                }
+                Ok(())
+            },
+        )
+    });
+    assert_eq!(result.unwrap().unwrap().len(), 2);
+    assert!(backend.gets.load(SeqCst) > 0);
+}

@@ -1,0 +1,759 @@
+//! A range and a vocabulary partition are independent units of ownership.
+//! Only the delta is sorted. Existing labels never move in a partial build.
+use super::*;
+use crate::budgeted::Unlimited;
+use crate::format6::{
+    self, Directory, File as Descriptor, Origin, Partition, Range, bad, key_hex,
+    writer::{Build, targets},
+};
+use crate::vocab::VocabRank;
+use std::{
+    fs,
+    io::Write,
+    ops::Bound::{Excluded, Included, Unbounded},
+};
+
+pub(super) struct Placement {
+    rank: u64,
+    pub(super) id: Id,
+}
+
+const END: u64 = 1 << 60;
+
+// The tail can cross the last grid point partway through a batch.
+fn allocate(mut left: u64, right: u64, g: u8, mut count: u64, mut emit: impl FnMut(u64)) -> bool {
+    if left >= right || right > END || count >= right - left {
+        return false;
+    }
+    // Operands are at most 2^60. Products are bounded by the gap and
+    // even the sentinel plus a step is representable in u64.
+    let step = 1u64 << g;
+    if right == END && left.is_multiple_of(step) {
+        while count > 0 && left + step < END {
+            left += step;
+            emit(left);
+            count -= 1;
+        }
+    }
+    if count == 0 {
+        return true;
+    }
+    let stride = ((right - left - 1) / count).min(256);
+    if stride == 0 {
+        return false;
+    }
+    let from_right =
+        left == 0 || (right != END && left.is_multiple_of(step) && !right.is_multiple_of(step));
+    for i in 0..count {
+        emit(if from_right {
+            right - (count - i) * stride
+        } else {
+            left + (i + 1) * stride
+        });
+    }
+    true
+}
+
+pub(super) fn place(
+    v: &Vocab,
+    g: u8,
+    entries: &[(Vec<u8>, Id)],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Option<Vec<Placement>>> {
+    let mut result = Vec::with_capacity(entries.len());
+    let mut start = 0;
+    while start < entries.len() {
+        check()?;
+        let Err(at) = v.find(&entries[start].0) else {
+            return Err(bad("delta term already present"));
+        };
+        let mut end = start + 1;
+        while end < entries.len() && v.find(&entries[end].0) == Err(at) {
+            if end.is_multiple_of(4096) {
+                check()?;
+            }
+            end += 1;
+        }
+        let left = if at == 0 {
+            0
+        } else {
+            v.id_for_rank(VocabRank(at - 1)).payload()
+        };
+        let right = v.id_at(VocabRank(at)).map_or(END, Id::payload);
+        if !allocate(left, right, g, (end - start) as u64, |n| {
+            result.push(Placement {
+                rank: at + result.len() as u64,
+                id: Id::new(id::Tag::Vocab, n),
+            })
+        }) {
+            return Ok(None);
+        }
+        start = end;
+    }
+    Ok(Some(result))
+}
+
+struct Candidate<'a> {
+    build: Build<'a>,
+    uuid: uuid::Uuid,
+    source: &'a Path,
+    store: &'a Store,
+}
+impl Candidate<'_> {
+    fn origin(&self, slot: usize) -> Result<Origin> {
+        Ok(Origin {
+            dataset: self.build.dataset,
+            generation: self.build.generation,
+            build: self.uuid,
+            slot: slot.try_into().map_err(|_| bad("slot overflow"))?,
+        })
+    }
+
+    fn link(&self, stem: &str, ext: &str, file: &Descriptor) -> Result<()> {
+        if self.store.is_branch() {
+            self.store
+                .with_sidecar_write_fence(|_| self.link_fenced(stem, ext, file))?
+                .ok_or(Error::Cancelled)
+        } else {
+            self.link_fenced(stem, ext, file)
+        }
+    }
+
+    fn link_fenced(&self, stem: &str, ext: &str, file: &Descriptor) -> Result<()> {
+        (self.build.interrupt)()?;
+        let from = self.source.join(stem).with_extension(ext);
+        let to = self.build.dir.join(stem).with_extension(ext);
+        let info = from.symlink_metadata()?;
+        if !info.is_file() || info.len() != file.bytes {
+            return Err(bad("invalid reuse source"));
+        }
+        if fs::hard_link(&from, &to).is_err() {
+            // Never truncate a preexisting target, even on an unsupported filesystem.
+            let mut output = File::create_new(&to)?;
+            std::io::copy(&mut File::open(&from)?, &mut output)?;
+            output.sync_all()?;
+            if Descriptor::read(&to, self.build.interrupt)? != *file {
+                return Err(bad("copied member digest"));
+            }
+        }
+        Ok(())
+    }
+
+    fn partitions(
+        &self,
+        old: &Directory,
+        v: &Vocab,
+        extension: Option<&Extension>,
+        target: u64,
+    ) -> Result<Vec<Partition>> {
+        let b = &self.build;
+        let mut out = Vec::new();
+        let mut start = 0;
+        let mut inserted = 0;
+        let mut grid = 1;
+        let labels = extension.map_or(&[][..], |e| e.placements.as_slice());
+        // Translate merged ranks without materializing the old vocabulary or a
+        // full rank vector, including for full-mode label tables.
+        let locate = |rank| labels.binary_search_by_key(&rank, |p| p.rank);
+        let key = |rank| match locate(rank) {
+            Ok(i) => Ok(extension.unwrap().keys[i].clone()),
+            Err(i) => v
+                .get(VocabRank(rank - i as u64))
+                .ok_or_else(|| bad("missing source key")),
+        };
+        let payload = |rank| match locate(rank) {
+            Ok(i) => labels[i].id.payload(),
+            Err(i) => v.id_for_rank(VocabRank(rank - i as u64)).payload(),
+        };
+        let on_grid = |n: u64| n.is_multiple_of(1 << b.shift);
+        for (i, p) in old.partitions.iter().enumerate() {
+            let before = inserted;
+            let mut end = start + p.terms;
+            while inserted < labels.len()
+                && (labels[inserted].rank < end || i + 1 == old.partitions.len())
+            {
+                inserted += 1;
+                end += 1;
+            }
+            if before == inserted {
+                let stem = p.owner.stem("v");
+                for (ext, f) in [
+                    ("dat", Some(&p.dat)),
+                    ("idx", Some(&p.idx)),
+                    ("off", Some(&p.off)),
+                    ("fsst", p.fsst.as_ref()),
+                    ("num", p.num.as_ref()),
+                    ("ids", p.ids.as_ref()),
+                ] {
+                    if let Some(file) = f {
+                        self.link(&stem, ext, file)?
+                    }
+                }
+                grid += p.grid_count;
+                out.push(p.clone());
+                start = end;
+                continue;
+            }
+            while start < end {
+                // Avoid repeatedly splitting a single-key suffix off a hot
+                // partition. Distribute complete front-code blocks locally.
+                let left = end - start;
+                let cuts = left.div_ceil(target);
+                let width = left
+                    .div_ceil(cuts)
+                    .next_multiple_of(crate::vocab::FC_BLOCK as u64);
+                let stop = (start + width).min(end);
+                let terms = stop - start;
+                let mut writer = b.vocab_writer(p.codec, start, stop, key)?;
+                let mut grid_count = 0u64;
+                for rank in start..stop {
+                    if rank.is_multiple_of(4096) {
+                        (b.interrupt)()?;
+                    }
+                    writer.push(&key(rank)?)?;
+                    grid_count += u64::from(on_grid(payload(rank)));
+                }
+                writer.finish()?;
+                let owner = self.origin(out.len())?;
+                let stem = owner.stem("v");
+                let src = b.scratch.join("vocab");
+                let install = |ext| b.install(&src, &stem, ext);
+                let exceptions = terms - grid_count;
+                let ids = if exceptions > 0 {
+                    let sparse = exceptions <= grid_count / 16;
+                    let mut w = BufWriter::new(File::create_new(src.with_extension("ids"))?);
+                    w.write_all(b"SPKVIDS\0")?;
+                    w.write_all(&1u32.to_le_bytes())?;
+                    w.write_all(&[if sparse { 1 } else { 2 }, 0, 0, 0])?;
+                    w.write_all(&(if sparse { exceptions } else { terms }).to_le_bytes())?;
+                    for rank in start..stop {
+                        if rank.is_multiple_of(4096) {
+                            (b.interrupt)()?;
+                        }
+                        let id = payload(rank);
+                        if sparse && on_grid(id) {
+                            continue;
+                        }
+                        w.write_all(&id.to_le_bytes())?;
+                        if sparse {
+                            w.write_all(&(rank - start).to_le_bytes())?;
+                        }
+                    }
+                    w.flush()?;
+                    w.get_ref().sync_all()?;
+                    drop(w);
+                    Some(install("ids")?)
+                } else {
+                    None
+                };
+                out.push(Partition {
+                    owner,
+                    codec: p.codec,
+                    terms,
+                    first: key_hex(&key(start)?),
+                    last: key_hex(&key(stop - 1)?),
+                    first_id: payload(start),
+                    last_id: payload(stop - 1),
+                    grid_start: grid,
+                    grid_count,
+                    exceptions,
+                    ids,
+                    dat: install("dat")?,
+                    off: install("off")?,
+                    idx: install("idx")?,
+                    fsst: p.fsst.as_ref().map(|_| install("fsst")).transpose()?,
+                    num: src
+                        .with_extension("num")
+                        .try_exists()?
+                        .then(|| install("num"))
+                        .transpose()?,
+                });
+                grid += grid_count;
+                start = stop;
+            }
+        }
+        Ok(out)
+    }
+
+    fn permutation(
+        &self,
+        old: &[Range],
+        snap: &Snapshot,
+        perm: Perm,
+        blocks: u64,
+    ) -> Result<(Vec<Range>, u64)> {
+        let idx = snap.generation.perm(perm);
+        let ins = &snap.delta.ins[perm.index()];
+        let del = &snap.delta.del[perm.index()];
+        let mut out = Vec::new();
+        let mut copied = 0;
+        let mut lo = 0;
+        let mut lower = Unbounded;
+        let b = &self.build;
+        for i in 0..old.len().max(1) {
+            (b.interrupt)()?;
+            let range = old.get(i);
+            let hi = lo + range.map_or(0, |r| r.blocks as usize);
+            let upper = if i + 1 < old.len() {
+                Included(old[i].last)
+            } else {
+                Unbounded
+            };
+            let mut add = ins.range((lower, upper)).peekable();
+            let mut remove = del.range((lower, upper)).peekable();
+            if let Some(r) = range
+                && add.peek().is_none()
+                && remove.peek().is_none()
+            {
+                let stem = r.owner.stem(perm.name());
+                self.link(&stem, "meta", &r.meta)?;
+                self.link(&stem, "seg", &r.seg)?;
+                crate::store::tier::reuse(
+                    self.store,
+                    self.source,
+                    self.build.dir,
+                    perm,
+                    r,
+                    || self.link_fenced(&stem, "dat", &r.dat),
+                )?;
+                copied += u64::from(r.blocks);
+                out.push(r.clone());
+            } else {
+                let count = range.map_or(0, |r| r.rows) + ins.count_range((lower, upper)) as u64;
+                let count = count
+                    .checked_sub(del.count_range((lower, upper)) as u64)
+                    .ok_or_else(|| bad("negative range count"))?;
+                let needed = count.div_ceil(BLOCK_ROWS as u64);
+                let width = needed.div_ceil(needed.div_ceil(blocks).max(1));
+                let mut sink = Sink {
+                    candidate: self,
+                    perm,
+                    blocks: width,
+                    out: &mut out,
+                    pending: None,
+                };
+                for block in lo..hi {
+                    (b.interrupt)()?;
+                    let data = idx.decode_block(block)?;
+                    for row in 0..data.len() {
+                        if row.is_multiple_of(4096) {
+                            (b.interrupt)()?;
+                        }
+                        let k = data.key(row);
+                        while let Some(n) = add.next_if(|n| **n < k) {
+                            sink.push(*n)?;
+                        }
+                        if add.peek().is_some_and(|n| **n == k)
+                            || remove.peek().is_some_and(|d| **d < k)
+                        {
+                            return Err(bad("inconsistent delta key"));
+                        }
+                        if remove.next_if(|n| **n == k).is_none() {
+                            sink.push(k)?;
+                        }
+                    }
+                }
+                if remove.next().is_some() {
+                    return Err(bad("absent deleted row"));
+                }
+                for k in add {
+                    sink.push(*k)?;
+                }
+                sink.flush()?;
+            }
+            lo = hi;
+            if let Some(r) = range {
+                lower = Excluded(r.last);
+            }
+        }
+        Ok((out, copied))
+    }
+}
+
+struct Pending {
+    writer: PermWriter,
+    first: Key,
+    last: Key,
+    rows: u64,
+}
+struct Sink<'a, 'b> {
+    candidate: &'a Candidate<'b>,
+    perm: Perm,
+    blocks: u64,
+    out: &'a mut Vec<Range>,
+    pending: Option<Pending>,
+}
+impl Sink<'_, '_> {
+    fn push(&mut self, k: Key) -> Result<()> {
+        let b = &self.candidate.build;
+        if self.pending.is_none() {
+            let mut writer = PermWriter::create(b.scratch, self.perm)?;
+            writer.shift = b.shift;
+            self.pending = Some(Pending {
+                writer,
+                first: k,
+                last: k,
+                rows: 0,
+            });
+        }
+        let p = self.pending.as_mut().unwrap();
+        if p.rows.is_multiple_of(4096) {
+            (b.interrupt)()?;
+        }
+        p.writer.push(k)?;
+        p.last = k;
+        p.rows += 1;
+        if p.rows == self.blocks * BLOCK_ROWS as u64 {
+            self.flush()?;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        let Some(p) = self.pending.take() else {
+            return Ok(());
+        };
+        let b = &self.candidate.build;
+        let rows = p.writer.finish(b.scratch, self.perm)?;
+        if rows != p.rows {
+            return Err(bad("range count"));
+        }
+        let owner = self.candidate.origin(self.out.len())?;
+        let stem = owner.stem(self.perm.name());
+        let install = |ext| b.install(&b.scratch.join(self.perm.name()), &stem, ext);
+        self.out.push(Range {
+            owner,
+            first: p.first,
+            last: p.last,
+            rows,
+            blocks: rows
+                .div_ceil(BLOCK_ROWS as u64)
+                .try_into()
+                .map_err(|_| bad("block count"))?,
+            dat: install("dat")?,
+            meta: install("meta")?,
+            seg: install("seg")?,
+        });
+        Ok(())
+    }
+}
+
+pub(in crate::store) fn compact(
+    store: &Store,
+    snap: &Snapshot,
+    dir: &Path,
+    next_bnode: u64,
+    patterns: bool,
+    interrupt: &crate::builder::InterruptFn,
+) -> Result<std::result::Result<(IndexMeta, u64, u64), String>> {
+    let g = &snap.generation;
+    let old = g.meta.directory.as_deref().unwrap();
+    if g.dir.is_none() || g.vocab.is_empty() {
+        return Ok(Err("no partitioned base vocabulary".into()));
+    }
+    // Numeric columns are optional on open. A partial build must not
+    // preserve a descriptor whose derived file disappeared.
+    let source = g
+        .linked()
+        .map_or_else(|| g.dir.as_deref().unwrap(), |l| l.base_dir());
+    for partition in &old.partitions {
+        interrupt()?;
+        if partition.num.is_some()
+            && !source
+                .join(partition.owner.stem("v"))
+                .with_extension("num")
+                .try_exists()?
+        {
+            return Ok(Err("missing numeric column".into()));
+        }
+    }
+    let extension = match new_terms(snap, &**interrupt)? {
+        Ok(e) => e,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let terms = g.vocab.len() + extension.as_ref().map_or(0, |e| e.keys.len() as u64);
+    let snap = extension.as_ref().map_or(snap, |e| &*e.translated);
+    let quads = (g.meta.quads + snap.delta.inserts() as u64)
+        .checked_sub(snap.delta.deletes() as u64)
+        .ok_or_else(|| bad("negative row count"))?;
+    store.require_format6()?;
+    fs::create_dir_all(dir)?;
+    let scratch = tempfile::tempdir_in(dir)?;
+    let c = Candidate {
+        build: Build {
+            dir,
+            scratch: scratch.path(),
+            dataset: store.dataset_id(),
+            generation: commit::generation_number(
+                dir.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            ),
+            shift: old.shift,
+            interrupt: &**interrupt,
+        },
+        uuid: uuid::Uuid::new_v4(),
+        source,
+        store,
+    };
+    let (target, blocks) = targets(terms, quads);
+    let mut d = Directory {
+        build: c.uuid,
+        shift: old.shift,
+        partitions: c.partitions(old, &g.vocab, extension.as_ref(), target)?,
+        permutations: Default::default(),
+        stats: old.stats.clone(),
+        patterns_file: None,
+        reifiers_file: None,
+    };
+    let v = Vocab::open_partitioned(dir, &d, &mut Unlimited)?.value;
+    let mut copied = 0;
+    let mut rewritten = 0;
+    let ps = &mut d.permutations;
+    for (perm, out) in Perm::ALL.into_iter().zip([
+        &mut ps.spo,
+        &mut ps.sop,
+        &mut ps.pso,
+        &mut ps.pos,
+        &mut ps.osp,
+        &mut ps.ops,
+        &mut ps.gspo,
+    ]) {
+        let (ranges, n) = c.permutation(old.permutations.get(perm), snap, perm, blocks)?;
+        copied += n;
+        rewritten += g.perm(perm).blocks.len() as u64 - n;
+        *out = ranges;
+    }
+    scratch.close()?;
+    let stats = update_stats(snap, &v, &incremental_pool()?)?;
+    if stats.value.quads != quads || terms != v.len() {
+        return Err(bad("partial build counts"));
+    }
+    stats.write(&dir.join("stats.json"))?;
+    d.stats = Descriptor::read(&dir.join("stats.json"), &**interrupt)?;
+    let patterns = if patterns {
+        crate::patterns::rewrite(snap, dir, &|| interrupt())?
+    } else {
+        crate::patterns::PatternInfo::skipped(crate::patterns::DISABLED_FOR_BUILD)
+    };
+    if patterns.format != 0 {
+        d.patterns_file = Some(Descriptor::read(&dir.join("patterns.bin"), &**interrupt)?);
+    }
+    let reifiers = if let Some(id) = v.find_id(crate::reifiers::RDF_REIFIES_KEY) {
+        let pos = PermIndex::open_ranges(dir, Perm::Pos, &d, &mut Unlimited)?;
+        crate::reifiers::build(dir, &v, &pos, Some(id), &|| interrupt())?
+    } else {
+        crate::reifiers::ReifierInfo::empty()
+    };
+    if reifiers.bytes > 0 {
+        d.reifiers_file = Some(Descriptor::read(&dir.join("reifiers.bin"), &**interrupt)?);
+    }
+    let mut meta = IndexMeta {
+        directory: None,
+        format_version: format6::VERSION,
+        features: g.meta.features.clone(),
+        quads,
+        terms,
+        next_bnode: next_bnode.max(g.meta.next_bnode),
+        prefixes: store.prefixes(),
+        created: crate::builder::now_rfc3339(),
+        patterns: Some(patterns),
+        reifiers: Some(reifiers),
+    };
+    d.validate(&meta)?;
+    meta.directory = Some(Box::new(d));
+    let bytes = meta.encoded()?;
+    write_synced(&dir.join("meta.json"), &bytes)?;
+    sync_dir(dir)?;
+    Ok(Ok((meta, rewritten, copied)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn format6_bounded_runs_and_tail_sentinel() {
+        let run = |a, b, g, k| {
+            let mut labels = Vec::new();
+            allocate(a, b, g, k, |n| labels.push(n)).then_some(labels)
+        };
+        assert_eq!(run(1024, 2048, 10, 2).unwrap(), [1280, 1536]);
+        assert_eq!(run(0, 1024, 10, 2).unwrap(), [512, 768]);
+        assert_eq!(run(1024, 1900, 10, 2).unwrap(), [1388, 1644]);
+        assert_eq!(
+            run(1024, 1030, 10, 5).unwrap(),
+            [1025, 1026, 1027, 1028, 1029]
+        );
+        assert!(run(1024, 1030, 10, 6).is_none());
+        assert_eq!(
+            run(END - 2048, END, 10, 3).unwrap(),
+            [END - 1024, END - 768, END - 512]
+        );
+        assert!(run(END - 1024, END, 9, 513).is_none());
+        for g in 0..60 {
+            // Operands are at most 2^60. Products are bounded by the gap and
+            // even the sentinel plus a step is representable in u64.
+            let step = 1u64 << g;
+            let last = END - step;
+            assert_eq!(run(last - step, END, g, 1).unwrap(), [last]);
+            assert_eq!(run(last, END, g, 1).is_some(), g > 0);
+        }
+    }
+
+    #[test]
+    fn format6_missing_numeric_column_falls_back_before_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path(), Default::default()).unwrap();
+        crate::sparql::update::update(&store, r#"INSERT DATA { <urn:a> <urn:b> "00001"^^<http://www.w3.org/2001/XMLSchema#integer> }"#, &Default::default()).unwrap();
+        let options = CompactOptions {
+            format6: true,
+            partial: Some(PartialMode::Always),
+            ..Default::default()
+        };
+        store.compact_with(&options).unwrap();
+        let snap = store.snapshot();
+        let part = snap
+            .generation
+            .meta
+            .directory
+            .as_ref()
+            .unwrap()
+            .partitions
+            .iter()
+            .find(|p| p.num.is_some())
+            .unwrap();
+        fs::remove_file(
+            snap.generation
+                .dir
+                .as_ref()
+                .unwrap()
+                .join(part.owner.stem("v"))
+                .with_extension("num"),
+        )
+        .unwrap();
+        let report = store.compact_with(&options).unwrap();
+        assert_eq!(report.mode, "full");
+        assert_eq!(
+            report.full_reason.as_deref(),
+            Some("missing numeric column")
+        );
+        assert_eq!(store.snapshot().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn format6_split_only_the_hot_partition_and_reuse_ranges() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let scratch = tempfile::tempdir_in(dir).unwrap();
+        let next = tempfile::tempdir_in(dir).unwrap();
+        let store = Store::in_memory(Default::default());
+        let build = Build {
+            dir,
+            scratch: scratch.path(),
+            dataset: store.dataset_id(),
+            generation: 1,
+            shift: 48,
+            interrupt: &|| Ok(()),
+        };
+        let mut writer = crate::vocab::VocabWriter::create(dir).unwrap();
+        for i in 0..64 {
+            writer.push(format!("<urn:s{i:02}").as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
+        let id = |i: u64| Id::new(id::Tag::Vocab, (i + 1) << 48);
+        for perm in Perm::ALL {
+            let mut w = PermWriter::create(dir, perm).unwrap();
+            for i in 0..64 {
+                w.push(perm.to_key(&[id(i), id(0), id(i), Id::DEFAULT_GRAPH]))
+                    .unwrap();
+                if i % 16 == 15 {
+                    w.end_block().unwrap();
+                }
+            }
+            w.finish(dir, perm).unwrap();
+        }
+        let mut m = IndexMeta {
+            quads: 64,
+            terms: 64,
+            created: crate::builder::now_rfc3339(),
+            ..Default::default()
+        };
+        fs::write(dir.join("stats.json"), b"{}").unwrap();
+        build.partition(&mut m, 16, 1).unwrap();
+        let old = m.directory.as_deref().unwrap();
+        let v = Vocab::open_partitioned(dir, old, &mut Unlimited)
+            .unwrap()
+            .value;
+        let mut snap = (*store.snapshot()).clone();
+        let mut generation = Generation::empty(DeltaVocab::in_memory());
+        generation.perms = Perm::ALL
+            .into_iter()
+            .map(|p| PermIndex::open_ranges(dir, p, old, &mut Unlimited).unwrap())
+            .collect();
+        snap.generation = Arc::new(generation);
+        let entries = (0..64)
+            .map(|i| (format!("<urn:s18!{i:02}").into_bytes(), Id::delta(i)))
+            .collect::<Vec<_>>();
+        let placements = place(&v, 48, &entries, &|| Ok(())).unwrap().unwrap();
+        for item in &placements {
+            assert!(
+                snap.delta
+                    .insert_quad(&[item.id, id(0), item.id, Id::DEFAULT_GRAPH])
+            );
+        }
+        let extension = Extension {
+            keys: entries.into_iter().map(|(k, _)| k).collect(),
+            placements,
+            translated: Box::new(snap),
+        };
+        let c = Candidate {
+            build: Build {
+                dir: next.path(),
+                generation: 2,
+                ..build
+            },
+            uuid: uuid::Uuid::new_v4(),
+            source: dir,
+            store: &store,
+        };
+        let mut d = old.clone();
+        d.build = c.uuid;
+        d.partitions = c.partitions(old, &v, Some(&extension), 16).unwrap();
+        assert!(d.partitions.iter().any(|p| p.grid_count == 0));
+        let new = Vocab::open_partitioned(next.path(), &d, &mut Unlimited)
+            .unwrap()
+            .value;
+        v.for_each(|r, k| assert_eq!(new.find_id(k), v.id_at(VocabRank(r))));
+        for (key, p) in extension.keys.iter().zip(&extension.placements) {
+            assert_eq!(new.find_id(key), Some(p.id));
+            assert_eq!(new.rank(p.id), Some(VocabRank(p.rank)));
+        }
+        let shared = |stem: String, extensions: &[&str]| {
+            for ext in extensions {
+                let inode = |root: &Path| {
+                    root.join(&stem)
+                        .with_extension(ext)
+                        .metadata()
+                        .unwrap()
+                        .ino()
+                };
+                assert_eq!(inode(dir), inode(next.path()));
+            }
+        };
+        for i in [0, 2, 3] {
+            shared(old.partitions[i].owner.stem("v"), &["dat", "idx", "off"]);
+        }
+        for perm in Perm::ALL {
+            let ranges = old.permutations.get(perm);
+            let (new, copied) = c
+                .permutation(ranges, &extension.translated, perm, 1)
+                .unwrap();
+            assert_eq!(copied, 3);
+            for i in [0, 2, 3] {
+                assert_eq!(ranges[i], new[i]);
+                shared(new[i].owner.stem(perm.name()), &["dat", "meta", "seg"]);
+            }
+            assert_eq!(new[1].rows, 80);
+            assert_eq!(new[1].owner.build, c.uuid);
+        }
+    }
+}

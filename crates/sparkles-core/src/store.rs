@@ -29,6 +29,7 @@ mod gate_tests;
 mod history_flight_tests;
 #[doc(hidden)]
 pub mod source_manifests;
+pub mod tier;
 pub(crate) use changelog::HistoryPages;
 mod changes;
 mod clone;
@@ -261,7 +262,7 @@ pub struct Generation {
     /// complete. The diagnostics fill it on first use and bound its length, and it lives
     /// as long as the generation. The lock is held while the list is built, so a second
     /// first use waits for the first instead of reading the vocabulary again.
-    pub ill_typed_literals: Mutex<Option<(Arc<[u64]>, bool)>>,
+    pub ill_typed_literals: Mutex<Option<(Arc<[Id]>, bool)>>,
     /// where commits end in this generation's write-ahead log (`None` until built)
     pub(crate) wal_index: Mutex<Option<wal::WalIndex>>,
     /// a branch's linked generation: the upstream files it reads and its base delta
@@ -396,7 +397,7 @@ impl Generation {
         held: u64,
     ) -> Result<bool> {
         match id.tag() {
-            Tag::Vocab => Ok(self.vocab.is_triple(id.payload())),
+            Tag::Vocab => Ok(self.vocab.is_triple(id)),
             Tag::Delta => self.dvocab.with_control(limit, held, |d| {
                 Ok(d.get(id.payload())
                     .is_some_and(|key| key.first() == Some(&b'(')))
@@ -417,7 +418,7 @@ impl Generation {
                 .vocab
                 .find_exact_controlled(crate::reifiers::RDF_REIFIES_KEY, |_| limit.check(held))?
             {
-                Id::vocab(id)
+                self.vocab.id_for_rank(crate::vocab::VocabRank(id))
             } else {
                 self.dvocab
                     .with_control(limit, held, |d| {
@@ -432,9 +433,7 @@ impl Generation {
             }
         } else {
             self.vocab
-                .find(crate::reifiers::RDF_REIFIES_KEY)
-                .ok()
-                .map(Id::vocab)
+                .find_id(crate::reifiers::RDF_REIFIES_KEY)
                 .or_else(|| {
                     self.dvocab
                         .find(crate::reifiers::RDF_REIFIES_KEY)
@@ -496,7 +495,7 @@ impl Generation {
         let mut cached = self.rdf_reifies.load(Ordering::Acquire);
         if cached == RDF_REIFIES_UNRESOLVED {
             let is_triple = match obj.tag() {
-                Tag::Vocab => self.vocab.is_triple(obj.payload()),
+                Tag::Vocab => self.vocab.is_triple(obj),
                 Tag::Delta => self.dvocab.with_prepared(preparation, |d| {
                     Ok(d.get(obj.payload())
                         .is_some_and(|key| key.first() == Some(&b'(')))
@@ -511,7 +510,7 @@ impl Generation {
                 .find_exact_controlled(crate::reifiers::RDF_REIFIES_KEY, |phase| {
                     preparation.checkpoint(phase)
                 })? {
-                Id::vocab(id)
+                self.vocab.id_for_rank(crate::vocab::VocabRank(id))
             } else {
                 self.dvocab
                     .with_prepared(preparation, |d| {
@@ -531,12 +530,12 @@ impl Generation {
             return Ok(None);
         }
         match obj.tag() {
-            Tag::Vocab if self.vocab.is_triple(obj.payload()) => {
+            Tag::Vocab if self.vocab.is_triple(obj) => {
                 let mut workspace = preparation.reserve(0)?;
                 Ok(self
                     .vocab
                     .get_with_controlled(
-                        obj.payload(),
+                        self.vocab.rank_or_end(obj).0,
                         |bytes| {
                             workspace.grow_to((bytes as u64).saturating_mul(2).saturating_add(256))
                         },
@@ -567,7 +566,7 @@ impl Generation {
             .vocab
             .find_exact_controlled(key, |_| Ok::<_, Error>(()))?
             .ok()
-            .map(Id::vocab))
+            .map(|i| self.vocab.id_for_rank(crate::vocab::VocabRank(i))))
     }
 
     fn intern_key(&self, key: &[u8]) -> Result<Id> {
@@ -608,13 +607,13 @@ impl Generation {
         held: u64,
     ) -> Result<Option<crate::reifiers::TermHashes>> {
         match id.tag() {
-            Tag::Vocab if self.vocab.is_triple(id.payload()) => {
+            Tag::Vocab if self.vocab.is_triple(id) => {
                 if C::CHECKS {
                     let scratch = std::cell::Cell::new(0u64);
                     Ok(self
                         .vocab
                         .get_with_controlled_capacity_checked(
-                            id.payload(),
+                            self.vocab.rank_or_end(id),
                             |old, new| {
                                 let peak = (old as u64).saturating_add(new as u64);
                                 limit.check(held.saturating_add(peak))
@@ -635,7 +634,7 @@ impl Generation {
                     Ok(self
                         .vocab
                         .get_with_checked(
-                            id.payload(),
+                            self.vocab.rank_or_end(id),
                             |_| Ok::<(), ()>(()),
                             crate::reifiers::triple_key_term_hashes,
                         )
@@ -1710,7 +1709,11 @@ impl Snapshot {
             .vocab
             .find_exact_controlled(key, |_| check())?
         {
-            Ok(i) => Some(Id::vocab(i)),
+            Ok(i) => Some(
+                self.generation
+                    .vocab
+                    .id_for_rank(crate::vocab::VocabRank(i)),
+            ),
             Err(_) => self
                 .generation
                 .dvocab
@@ -1726,8 +1729,8 @@ impl Snapshot {
     }
 
     pub fn lookup_key(&self, key: &[u8]) -> Option<Id> {
-        if let Ok(i) = self.generation.vocab.find(key) {
-            return Some(Id::vocab(i));
+        if let Some(id) = self.generation.vocab.find_id(key) {
+            return Some(id);
         }
         self.generation
             .dvocab
@@ -1739,7 +1742,11 @@ impl Snapshot {
     /// Vocabulary key of a non-inline id.
     pub fn key(&self, id: Id) -> Option<Cow<'_, [u8]>> {
         match id.tag() {
-            Tag::Vocab => self.generation.vocab.get(id.payload()).map(Cow::Owned),
+            Tag::Vocab => self
+                .generation
+                .vocab
+                .get(self.generation.vocab.rank_or_end(id))
+                .map(Cow::Owned),
             Tag::Delta => self.generation.dvocab.get(id.payload()).map(Cow::Owned),
             _ => None,
         }
@@ -1755,7 +1762,7 @@ impl Snapshot {
             Tag::Vocab => self
                 .generation
                 .vocab
-                .get_with(id.payload(), id::key_to_term),
+                .get_with(self.generation.vocab.rank_or_end(id).0, id::key_to_term),
             Tag::Delta => self.key(id).map(|k| id::key_to_term(&k)),
             _ => None,
         }
@@ -1776,7 +1783,7 @@ impl Snapshot {
             }
             Tag::BNode => Ok(Some(Term::BlankNode(bnode_for(id)))),
             Tag::Vocab => self.generation.vocab.get_with_controlled(
-                id.payload(),
+                self.generation.vocab.rank_or_end(id).0,
                 reserve,
                 |_| check(),
                 id::key_to_term,
@@ -1824,7 +1831,7 @@ impl Snapshot {
             }
             Tag::Vocab => {
                 let key = self.generation.vocab.get_owned_with_controlled(
-                    id.payload(),
+                    self.generation.vocab.rank_or_end(id).0,
                     grow,
                     &mut *settled,
                     |_| check(),
@@ -1881,10 +1888,10 @@ impl Snapshot {
             Tag::BNode => TermKind::BNode,
             Tag::Vocab => {
                 let v = &self.generation.vocab;
-                match id.payload() {
-                    i if i >= v.len() => TermKind::Other,
-                    i if v.is_iri(i) => TermKind::Iri,
-                    i if v.is_triple(i) => TermKind::Triple,
+                match v.rank(id) {
+                    None => TermKind::Other,
+                    Some(rank) if rank.0 >= v.first_iri() => TermKind::Iri,
+                    Some(rank) if rank.0 >= v.first_triple() => TermKind::Triple,
                     _ => TermKind::Literal,
                 }
             }
@@ -1902,7 +1909,10 @@ impl Snapshot {
     /// their string.
     pub fn iri_prefix_range(&self, prefix: &str) -> (Id, Id) {
         let (lo, hi) = self.generation.vocab.prefix_range(&id::iri_key(prefix));
-        (Id::vocab(lo), Id::vocab(hi))
+        (
+            self.generation.vocab.bound(crate::vocab::VocabRank(lo)),
+            self.generation.vocab.bound(crate::vocab::VocabRank(hi)),
+        )
     }
 
     // ---------------------------------------------------------------- scans ------
@@ -2189,17 +2199,22 @@ impl Snapshot {
                 }
             }
         }
-        visits
+        let local = tier::LocalOnly::active();
+        let tasks = visits
             .into_par_iter()
+            // Only the read and the piece callbacks inherit the policy.
+            // The join between them may run unrelated readers.
             .map(|v| {
+                let read = |mask| {
+                    let _local = local.then(tier::LocalOnly::enter);
+                    self.cache.get_cols(base, v.b, mask)
+                };
                 let (lo, hi) = &ranges[v.r];
                 if v.ins.is_empty() && v.del.is_empty() {
                     let m = &base.blocks[v.b];
                     let whole = m.first >= *lo && m.last <= *hi;
                     let bounds = crate::index::bound_cols(lo, hi);
-                    let blk =
-                        self.cache
-                            .get_cols(base, v.b, if whole { mask } else { mask | bounds })?;
+                    let blk = read(if whole { mask } else { mask | bounds })?;
                     let (s, e) = if whole {
                         (0, blk.len())
                     } else {
@@ -2208,7 +2223,10 @@ impl Snapshot {
                     let starts: Vec<usize> = (s..e.max(s + 1)).step_by(piece).collect();
                     return starts
                         .into_par_iter()
-                        .map(|a| f(&blk, a.min(e), (a + piece).min(e)))
+                        .map(|a| {
+                            let _local = local.then(tier::LocalOnly::enter);
+                            f(&blk, a.min(e), (a + piece).min(e))
+                        })
                         .collect::<Result<Vec<T>>>();
                 }
                 // The merge compares full keys, so a changed block has every column. The
@@ -2216,7 +2234,7 @@ impl Snapshot {
                 // copied into one block, which costs less than a task and an allocation for
                 // each run between two delta keys.
                 let blk = match v.base {
-                    true => Some(self.cache.get_cols(base, v.b, crate::index::ALL_COLS)?),
+                    true => Some(read(crate::index::ALL_COLS)?),
                     false => None,
                 };
                 let (s, e) = blk.as_ref().map_or((0, 0), |b| b.key_range(lo, hi));
@@ -2271,10 +2289,13 @@ impl Snapshot {
                     .step_by(piece)
                     .collect::<Vec<usize>>()
                     .into_par_iter()
-                    .map(|a| f(&merged, a, (a + piece).min(merged.len())))
+                    .map(|a| {
+                        let _local = local.then(tier::LocalOnly::enter);
+                        f(&merged, a, (a + piece).min(merged.len()))
+                    })
                     .collect::<Result<Vec<T>>>()
-            })
-            .collect::<Result<Vec<Vec<T>>>>()
+            });
+        tier::LocalOnly::parallel(|| tasks.collect::<Result<Vec<Vec<T>>>>())
             .map(|parts| Some(parts.into_iter().flatten().collect()))
     }
 
@@ -2313,7 +2334,10 @@ impl Snapshot {
             return None;
         };
         let stats = &self.generation.stats;
-        if stats.predicates.is_empty() || stats.quads != self.perm(perm).rows {
+        // An empty base has an exact zero for every predicate, even before
+        // the builder has written any statistics.
+        if stats.quads != self.perm(perm).rows || (stats.quads != 0 && stats.predicates.is_empty())
+        {
             return None;
         }
         // the statistics list every predicate of the base, so one not listed has no quads
@@ -2332,6 +2356,22 @@ impl Snapshot {
             return base;
         }
         base + Delta::count_prefix(&self.delta.ins[pi], prefix)
+    }
+
+    pub(crate) fn has_cold_ranges(&self) -> bool {
+        self.generation.perms.iter().any(PermIndex::has_cold_ranges)
+    }
+
+    /// Never subtract deletes from a midpoint estimate. An underestimated
+    /// boundary block must not make the planner discard a nonempty interval.
+    pub(crate) fn planning_count_between(&self, perm: Perm, lo: Key, hi: Key) -> Result<u64> {
+        if self.perm(perm).has_cold_ranges() {
+            return Ok(self
+                .perm(perm)
+                .estimate_between(&lo, &hi)
+                .saturating_add(self.delta.ins[perm.index()].count_between(&lo, &hi) as u64));
+        }
+        self.count_between(perm, lo, hi)
     }
 
     /// Exact number of quads with keys in `[lo, hi]` (at most two block decodes).
@@ -2805,6 +2845,8 @@ pub fn parse_bnode_label(label: &str) -> Option<Id> {
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
+    /// Optional versioned cache and immutable backend for Format 6 ranges.
+    pub segment_tier: Option<Arc<tier::SegmentTier>>,
     /// Observes WAL replay during this open. Use a fresh handle for each opening.
     pub replay_progress: Option<Arc<ReplayProgress>>,
     pub cache_bytes: u64,
@@ -3048,6 +3090,7 @@ pub const MAX_PREFIX_IRI_BYTES: usize = 4096;
 impl Default for StoreOptions {
     fn default() -> Self {
         StoreOptions {
+            segment_tier: None,
             replay_progress: None,
             cache_bytes: 1 << 30,
             result_cache_bytes: 256 << 20,
@@ -3764,6 +3807,7 @@ type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub use lock::ProcessLock;
 
 pub struct Store {
+    tier_binding: Option<Arc<tier::Binding>>,
     root: Option<PathBuf>,
     opts: StoreOptions,
     group: Option<Arc<group::Coordinator>>,
@@ -4339,7 +4383,132 @@ fn check_existing_root(
     Ok(())
 }
 
+// A spaced label can lie strictly between two valid ids. Only the
+// generation's rank mapping establishes membership.
+fn valid_base_labels(generation: &Generation, q: &[Id; 4]) -> bool {
+    generation.meta.directory.is_none()
+        || q.iter()
+            .all(|&id| id.tag() != Tag::Vocab || generation.vocab.rank(id).is_some())
+}
+
+impl Snapshot {
+    /// Keep an originating store resident for a streaming reader.
+    #[doc(hidden)]
+    pub fn reader_lease(&self) -> Option<Arc<()>> {
+        self.history_origin
+            .as_ref()?
+            .upgrade()
+            .map(|origin| origin.readers.clone())
+    }
+}
+
+// Fail closed on unreadable settings. In particular jobs.json owns the
+// recurring schedule, delivery retries and terminal retention even when no
+// worker is currently running. A disabled owner may still have durable work.
+fn background_files(root: &Path) -> Result<bool> {
+    for name in [
+        "jobs.json",
+        "asks.json",
+        "replication.json",
+        "git-sync.json",
+        "compaction.json",
+        "maintenance.json",
+        "graphrag.json",
+        "ontology-classify.json",
+        "text.pending.json",
+        "memory.json",
+        "vector.json",
+        "reasoning.json",
+        "managed.json",
+    ] {
+        if reject_symlink_if_exists(&root.join(name), name)?.is_some() {
+            return Ok(true);
+        }
+    }
+    let views = root.join("views");
+    if reject_symlink_if_exists(&views, "views")?.is_some() {
+        return Ok(std::fs::read_dir(views)?.next().transpose()?.is_some());
+    }
+    Ok(false)
+}
+
+fn history_timers(root: &Path, id: uuid::Uuid) -> Result<bool> {
+    let h = crate::history::read_file(root, id)?;
+    Ok(!h.schedules.is_empty()
+        || h.retention.is_on()
+        || h.catalog.is_on()
+        || h.pins.values().any(|p| p.warm || p.expires_ms.is_some()))
+}
+
 impl Store {
+    /// After exclusive close, detached snapshots may still need lazy
+    /// mappings. Reserve them before a catalog move can invalidate paths.
+    #[doc(hidden)]
+    pub fn pin_before_root_move(root: &Path) -> Result<()> {
+        crate::index::ranges::pin_before_unlink(root)
+    }
+
+    /// Local identity and deadline discovery only. Never create a missing
+    /// generation or contact a segment backend on the discovery path.
+    #[doc(hidden)]
+    pub fn can_defer(root: &Path, expected: Option<uuid::Uuid>) -> Result<bool> {
+        check_existing_root(root, expected, false)?;
+        let Some(id) = commit::read_dataset_file(root)? else {
+            return Ok(false);
+        };
+        Ok(expected == Some(id)
+            && !background_files(root)?
+            && !history_timers(root, id)?
+            && branching::background_members(root, id)?.is_empty())
+    }
+
+    #[doc(hidden)]
+    pub fn background_branches(&self) -> Result<Vec<String>> {
+        match self.root() {
+            Some(root) if !self.is_branch() => {
+                branching::background_members(root, self.dataset_id())
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Caller must still prove exclusive ownership before disposal.
+    #[doc(hidden)]
+    pub fn idle_pinned(&self, owns_views_worker: bool) -> bool {
+        self.root()
+            .is_none_or(|root| background_files(root).unwrap_or(true))
+            || self.has_reader_leases(owns_views_worker)
+    }
+
+    fn has_reader_leases(&self, owns_views_worker: bool) -> bool {
+        Arc::strong_count(&self.history_origin.readers) != 1
+            || self.try_lock_writer_mutex().is_none_or(|writer| {
+                // A completed group can retain its published head until the
+                // next writer. Only that identical Arc is an internal owner.
+                let head = self.current.load_full();
+                let staged = writer
+                    .staged
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, &head));
+                Arc::strong_count(&head) > 2 + usize::from(staged)
+            })
+            || self.replay_fences.has_any()
+            || self.commits.receiver_count() > usize::from(owns_views_worker)
+            || self.history.as_ref().is_some_and(|history| {
+                history.try_lock().is_none_or(|h| {
+                    !h.leases.is_empty()
+                        || !h.schedules.is_empty()
+                        || h.retention.is_on()
+                        || h.catalog.is_on()
+                        || h.pins.values().any(|p| p.warm || p.expires_ms.is_some())
+                        || h.cache
+                            .iter()
+                            .any(|entry| Arc::strong_count(&entry.snap) > 1)
+                })
+            })
+            || (!self.is_branch() && self.branch_set().is_some_and(|set| set.has_residents()))
+    }
+
     /// A fresh in-memory store (Jena `DatasetGraphFactory.createTxnMem()` equivalent).
     pub fn in_memory(opts: StoreOptions) -> Store {
         let root = CommitInfo {
@@ -4482,6 +4651,7 @@ impl Store {
             current.store(Arc::new(init));
         }
         let store = Store {
+            tier_binding: None,
             root: None,
             group: None,
             commit_stats: Default::default(),
@@ -4666,6 +4836,11 @@ impl Store {
         // migration renames, after which only file identity detects the stale lock.
         // Branch roots follow the same identity rule under their parent's exclusion.
         verify_database_lock(root, &lock)?;
+        let tier_binding = opts
+            .segment_tier
+            .as_ref()
+            .map(|t| tier::Binding::register(root, t))
+            .transpose()?;
         if let OpenMode::Existing(expected) = mode {
             check_existing_root(root, expected, ctx.is_some())?;
             if let Some(c) = ctx.as_mut() {
@@ -5259,6 +5434,7 @@ impl Store {
             current.store(Arc::new(init));
         }
         let store = Store {
+            tier_binding,
             root: Some(root.to_path_buf()),
             group: Some(Arc::new(group::Coordinator::default())),
             commit_stats: Default::default(),
@@ -8082,6 +8258,7 @@ impl Store {
 
     fn wrap_writer_guard<'a>(&'a self, guard: MutexGuard<'a, WriterState>) -> WriterLockGuard<'a> {
         WriterLockGuard {
+            _local: self.tier_binding.as_ref().map(|_| tier::LocalOnly::enter()),
             store: self,
             guard: Some(guard),
         }
@@ -8093,6 +8270,7 @@ impl Store {
 
     fn try_lock_writer_mutex(&self) -> Option<WriterLockGuard<'_>> {
         self.writer.try_lock().map(|guard| WriterLockGuard {
+            _local: self.tier_binding.as_ref().map(|_| tier::LocalOnly::enter()),
             store: self,
             guard: Some(guard),
         })
@@ -8105,6 +8283,7 @@ impl Store {
         self.writer
             .try_lock_for(timeout)
             .map(|guard| WriterLockGuard {
+                _local: self.tier_binding.as_ref().map(|_| tier::LocalOnly::enter()),
                 store: self,
                 guard: Some(guard),
             })
@@ -8244,7 +8423,11 @@ impl Store {
     }
 }
 
-pub(super) type BranchPublishFence = parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>;
+type PublishReadGuard = parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>;
+pub(super) struct BranchPublishFence {
+    _guard: PublishReadGuard,
+    _local: Option<tier::LocalOnly>,
+}
 
 /// Read guards held across a commit's durable write point and dropped immediately
 /// afterward (before `CommitGuard::committed` or waiting on an earlier publishing
@@ -8253,7 +8436,7 @@ pub(super) type BranchPublishFence = parking_lot::ArcRwLockReadGuard<parking_lot
 #[derive(Default)]
 struct PublishFences {
     liveness: Option<BranchPublishFence>,
-    _metadata: Option<BranchPublishFence>,
+    _metadata: Option<PublishReadGuard>,
 }
 
 /// Outcome of evaluating `Store::prefix_filter` outside store/branch locks on a single
@@ -8324,9 +8507,16 @@ impl Store {
         if self.branching.ident.is_none() {
             return Ok(None);
         }
-        let guard = self.branching.publish_fence.read_arc();
+        let guard = self.branch_publish_fence();
         self.check_branch_writable()?;
         Ok(Some(guard))
+    }
+
+    fn branch_publish_fence(&self) -> BranchPublishFence {
+        BranchPublishFence {
+            _guard: self.branching.publish_fence.read_arc(),
+            _local: self.tier_binding.as_ref().map(|_| tier::LocalOnly::enter()),
+        }
     }
 
     /// Evaluate `self.prefix_filter` for candidate prefix keys in `p` that are not
@@ -8884,28 +9074,31 @@ impl Store {
     pub fn write_with(&self, kind: CommitKind, opts: crate::guard::WriteOptions) -> WriteTxn<'_> {
         let waiting = Waiting::new(&self.writers_waiting);
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
-        let family = Arc::new(
-            self.family
-                .gate
-                .enter(&Default::default())
-                .expect("uncancellable family entry"),
-        );
-        let mut guard = self.lock_writer_mutex();
+        let acquire = || {
+            let family = Arc::new(
+                self.family
+                    .gate
+                    .enter(&Default::default())
+                    .expect("uncancellable family entry"),
+            );
+            WriterGuard {
+                guard: self.lock_writer_mutex(),
+                family,
+                timing: None,
+                range_pins: Vec::new(),
+            }
+        };
+        // Infallible admission still permits local operations if the
+        // backend is down. Any missing validation read fails locally.
+        let mut guard = self
+            .admit_writer(&opts, false, || Ok(acquire()))
+            .unwrap_or_else(|_| acquire());
         let idle_group = self.clear_idle_group(&mut guard);
         if !idle_group && !self.speculative_base(kind, &opts, &guard) {
             self.drain_group(&mut guard, None).ok();
         }
         drop(waiting);
-        self.begin(
-            WriterGuard {
-                guard,
-                family,
-                timing: None,
-            },
-            kind,
-            opts,
-            idle_group,
-        )
+        self.begin(guard, kind, opts, idle_group)
     }
 
     /// Write transactions waiting for the writer lock right now. A long holder of the
@@ -8923,8 +9116,17 @@ impl Store {
         opts: crate::guard::WriteOptions,
     ) -> Result<WriteTxn<'_>> {
         self.check_writable_role()?;
+        self.try_write_inner(kind, opts, false)
+    }
+
+    fn try_write_inner(
+        &self,
+        kind: CommitKind,
+        opts: crate::guard::WriteOptions,
+        pattern: bool,
+    ) -> Result<WriteTxn<'_>> {
         self.check_branch_writable()?;
-        let mut guard = self.raw_writer(&opts)?;
+        let mut guard = self.admit_writer(&opts, pattern, || self.raw_writer(&opts))?;
         self.check_branch_writable()?;
         let idle_group = self.clear_idle_group(&mut guard);
         if idle_group {
@@ -9033,11 +9235,21 @@ impl Store {
             guard: w,
             family,
             timing: None,
+            range_pins: Vec::new(),
         })
     }
 
     fn lock_writer(&self, o: &crate::guard::WriteOptions) -> Result<WriterGuard<'_>> {
         let mut w = self.raw_writer(o)?;
+        self.drain_group(&mut w, Some(o))?;
+        self.check_write_options(o, &mut w)?;
+        Ok(w)
+    }
+
+    /// Bulk publication runs the guard against both the current head and
+    /// the rebuilt generation, without first creating a WriteTxn.
+    fn bulk_writer(&self, o: &crate::guard::WriteOptions) -> Result<WriterGuard<'_>> {
+        let mut w = self.admit_writer(o, false, || self.raw_writer(o))?;
         self.drain_group(&mut w, Some(o))?;
         self.check_write_options(o, &mut w)?;
         Ok(w)
@@ -9599,8 +9811,9 @@ impl Store {
         }
     }
 
-    /// Load RDF sources. Into an empty store (or for large inputs) this runs the bulk
-    /// builder and rebuilds the base generation; small loads are transactional inserts.
+    /// Load RDF sources. Small loads, including the first, insert into the delta.
+    /// Large loads rebuild the base generation. Use [`compact`](Self::compact) to
+    /// build base statistics and segments from a transactional load.
     /// Returns the number of new quads.
     pub fn load(&self, sources: &[Source]) -> Result<u64> {
         let r = self.load_as(sources, CommitKind::Load)?;
@@ -9701,6 +9914,38 @@ impl Store {
         let plan = self
             .source_plan(entry, sources, o, false)
             .map_err(|e| classify_source_error(e, allow_source_io))?;
+        self.load_planned(entry, sources, kind, o, hook, plan)
+    }
+
+    /// Seed a test that inspects base files, statistics, or generation-relative
+    /// IDs without changing the bulk threshold for the writes under test.
+    #[cfg(test)]
+    pub(crate) fn load_base(&self, sources: &[Source]) -> Result<u64> {
+        self.check_writable_role()?;
+        let opts = crate::guard::WriteOptions::default();
+        control_streams(sources, &opts)?;
+        let (_, receipt) = self
+            .load_planned(
+                load_plan::Entry::Load,
+                sources,
+                CommitKind::Load,
+                &opts,
+                None,
+                LoadPlan::Bulk,
+            )
+            .map_err(SparqlLoadError::into_inner)?;
+        Ok(receipt.commit.inserted)
+    }
+
+    fn load_planned(
+        &self,
+        entry: load_plan::Entry,
+        sources: &[Source],
+        kind: CommitKind,
+        o: &crate::guard::WriteOptions,
+        hook: Option<crate::guard::CommitHook<'_>>,
+        plan: LoadPlan,
+    ) -> std::result::Result<(u64, Receipt), SparqlLoadError> {
         if plan == LoadPlan::Bulk {
             // Staging, retries and rollback all release leases. A waiter may
             // synchronously reenter this writer, so defer it past every guard.
@@ -9709,7 +9954,7 @@ impl Store {
                 if let Some(receipt) = self.load_bulk_staged(entry, sources, kind, o, &mut hook)? {
                     return Ok(receipt);
                 }
-                let mut w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
+                let mut w = self.bulk_writer(o).map_err(SparqlLoadError::Store)?;
                 if w.poisoned {
                     return Err(SparqlLoadError::Store(Error::Poisoned));
                 }
@@ -9740,7 +9985,7 @@ impl Store {
                 Ok((input, receipt))
             })
         } else {
-            self.load_transactional(sources, kind, o, hook)
+            self.load_transactional(sources, kind, o, hook, plan == LoadPlan::FirstLoad)
         }
     }
 
@@ -9760,6 +10005,7 @@ impl Store {
         kind: CommitKind,
         o: &crate::guard::WriteOptions,
         hook: Option<crate::guard::CommitHook<'_>>,
+        first_load: bool,
     ) -> std::result::Result<(u64, Receipt), SparqlLoadError> {
         let mut txn: Option<WriteTxn<'s>> = None;
         let mut staged = staged::StagedQuads::new(self);
@@ -9907,7 +10153,11 @@ impl Store {
         // A reviewed write must finish all prefix work under the transaction's
         // publication checks. Even add_prefixes(empty) rechecks branch liveness
         // and could turn an earned receipt into a refusal after a deletion.
-        if o.stages_transactional_load_prefixes() {
+        // An unrestricted first file load has always committed even an empty
+        // document. Keep that receipt and publish source prefixes with it, so
+        // no fallible metadata write follows a successful commit.
+        txn.force = first_load;
+        if first_load || o.stages_transactional_load_prefixes() {
             txn.stage_prefixes(prefixes);
             txn.source_prefixes_only = !txn.is_dirty() && o.dry_run.is_none();
             return with_early_refusal(txn.commit_with_hook(hook), early)
@@ -10219,7 +10469,7 @@ impl Store {
         hook: Option<crate::guard::CommitHook<'_>>,
         declared_prefixes: BTreeMap<String, String>,
     ) -> Result<(u64, Receipt)> {
-        let mut w = self.lock_writer(o)?;
+        let mut w = self.bulk_writer(o)?;
         if w.poisoned {
             return Err(Error::Poisoned);
         }
@@ -11726,23 +11976,41 @@ pub(crate) fn dir_size(p: &Path) -> u64 {
 }
 
 fn dir_size_skipping(p: &Path, skip: &impl Fn(&Path) -> bool) -> u64 {
-    let Ok(rd) = std::fs::read_dir(p) else {
-        return 0;
-    };
-    rd.flatten()
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => {
-                let path = e.path();
-                if skip(&path) {
-                    0
-                } else {
-                    dir_size_skipping(&path, skip)
+    // Count shared inodes once per walk. Each generation still reports its
+    // complete logical closure when walked on its own.
+    fn walk(
+        p: &Path,
+        skip: &impl Fn(&Path) -> bool,
+        seen: &mut std::collections::HashSet<(u64, u64)>,
+    ) -> u64 {
+        let Ok(rd) = std::fs::read_dir(p) else {
+            return 0;
+        };
+        rd.flatten()
+            .map(|e| match e.metadata() {
+                Ok(m) if m.is_dir() => {
+                    let path = e.path();
+                    if skip(&path) {
+                        0
+                    } else {
+                        walk(&path, skip, seen)
+                    }
                 }
-            }
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        })
-        .sum()
+                Ok(m) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if m.nlink() > 1 && !seen.insert((m.dev(), m.ino())) {
+                            return 0;
+                        }
+                    }
+                    m.len()
+                }
+                Err(_) => 0,
+            })
+            .sum()
+    }
+    walk(p, skip, &mut Default::default())
 }
 
 /// [`crate::fsutil::write_atomic`] with the store's error type.
@@ -11975,6 +12243,7 @@ impl WriterCleanupContext {
         guard: MutexGuard<'a, WriterState>,
     ) -> OwnedWriterGuard<'a> {
         OwnedWriterGuard {
+            _local: tier::LocalOnly::enter(),
             mutex,
             cleanup: self,
             guard: Some(guard),
@@ -11985,6 +12254,7 @@ impl WriterCleanupContext {
 /// Detached/owned writer mutex guard whose `Drop` performs the same full post-unlock
 /// cleanup handoff as [`WriterLockGuard`].
 struct OwnedWriterGuard<'a> {
+    _local: tier::LocalOnly,
     mutex: &'a Mutex<WriterState>,
     cleanup: &'a WriterCleanupContext,
     guard: Option<MutexGuard<'a, WriterState>>,
@@ -12018,6 +12288,7 @@ impl Drop for OwnedWriterGuard<'_> {
 /// Writer mutex guard whose `Drop` performs the race-free post-unlock cleanup handoff
 /// for branch deletion, retirement, and abandoned compaction taps.
 struct WriterLockGuard<'a> {
+    _local: Option<tier::LocalOnly>,
     store: &'a Store,
     guard: Option<MutexGuard<'a, WriterState>>,
 }
@@ -12086,6 +12357,8 @@ impl Store {
 /// on unwind. Pending publication clones this Arc rather than entering again.
 struct WriterGuard<'a> {
     guard: WriterLockGuard<'a>,
+    // Preserve pre-admitted range mappings until the writer releases its lock.
+    range_pins: Vec<Arc<memmap2::Mmap>>,
     timing: Option<ReasonWriterTime<'a>>,
     family: Arc<family::FamilyPermit>,
 }
@@ -12754,8 +13027,8 @@ impl WriteTxn<'_> {
 
     /// The id of a term key the store or this transaction has, without adding it.
     pub fn lookup_key(&self, key: &[u8]) -> Option<Id> {
-        if let Ok(i) = self.base.generation.vocab.find(key) {
-            return Some(Id::vocab(i));
+        if let Some(id) = self.base.generation.vocab.find_id(key) {
+            return Some(id);
         }
         self.base.generation.dvocab.find(key).map(Id::delta)
     }
@@ -12859,6 +13132,13 @@ impl WriteTxn<'_> {
         self.in_base(q)
     }
 
+    fn check_base_labels(&self, q: &[Id; 4]) -> Result<()> {
+        if !valid_base_labels(&self.base.generation, q) {
+            return Err(Error::invalid("unknown base vocabulary label"));
+        }
+        Ok(())
+    }
+
     /// Physical-base membership for an effective change, or `None` for a no-op.
     /// Every delta is relative to the physical index: inserts are absent from it,
     /// and deletions are present in it, including replayed and linked overlays.
@@ -12885,6 +13165,7 @@ impl WriteTxn<'_> {
 
     /// Insert a quad; returns true if it was not present.
     pub fn insert(&mut self, q: [Id; 4]) -> Result<bool> {
+        self.check_base_labels(&q)?;
         if q.iter().any(|id| {
             matches!(id.tag(), Tag::Local | Tag::Undef)
                 || id.tag() == Tag::BNode && id.payload() & Id::LOCAL_BNODE_BIT != 0
@@ -12935,6 +13216,7 @@ impl WriteTxn<'_> {
 
     /// Delete a quad; returns true if it was present.
     pub fn delete(&mut self, q: [Id; 4]) -> Result<bool> {
+        self.check_base_labels(&q)?;
         self.check_graph(q[3])?;
         if let Some(r) = self.requested.as_mut() {
             r.push(q);
@@ -13294,6 +13576,13 @@ impl WriteTxn<'_> {
         if runs.has_invalid_term() {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
         }
+        if self.base.generation.meta.directory.is_some() {
+            let check = || self.opts.check();
+            let poll = RunPoll::new(&check);
+            for key in runs.iter_keys_checked(&poll)? {
+                self.check_base_labels(&Perm::Gspo.to_quad(&key?))?;
+            }
+        }
         self.replace_sorted_graph(graph, runs, false)
     }
 
@@ -13612,6 +13901,11 @@ impl WriteTxn<'_> {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
         }
         self.opts.check()?;
+        if self.base.generation.meta.directory.is_some() {
+            for q in &quads {
+                self.check_base_labels(q)?;
+            }
+        }
         self.replace_sorted_graph(graph, SortedQuadRuns::from_graph(graph, quads), true)?;
         Ok(())
     }
@@ -13643,6 +13937,11 @@ impl WriteTxn<'_> {
                 || id.tag() == Tag::BNode && id.payload() & Id::LOCAL_BNODE_BIT != 0
         }) {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
+        }
+        if self.base.generation.meta.directory.is_some() {
+            for q in &quads {
+                self.check_base_labels(q)?;
+            }
         }
         if self.bulk.is_empty() {
             self.bulk = quads;
@@ -15594,6 +15893,17 @@ pub(crate) fn replay_wal(
                         )));
                     }
                 };
+                // The immutable base predates this sealed transaction. Missing
+                // labels cannot be caused by a torn delta vocabulary append.
+                if pending
+                    .iter()
+                    .any(|(_, q)| !valid_base_labels(from.generation, q))
+                {
+                    return Err(Error::Corrupt(format!(
+                        "{}: commit {seq} names an unknown base vocabulary label",
+                        from.path.display()
+                    )));
+                }
                 // A complete sealed malformed binding is corruption, even in the
                 // last transaction. It must not become a convenient torn tail.
                 let configuration_digest =
@@ -15824,6 +16134,84 @@ mod tests {
     }
 
     #[test]
+    fn format6_rejects_interior_label_gaps_at_ingress_and_sealed_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:a> <urn:b> <urn:c> }",
+            &Default::default(),
+        )
+        .unwrap();
+        store
+            .compact_with(&CompactOptions {
+                format6: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let snap = store.snapshot();
+        let a = snap.lookup_iri("urn:a").unwrap();
+        let b = snap.lookup_iri("urn:b").unwrap();
+        let gap = Id(a.0 + 1);
+        assert!(gap.0 < b.0 && snap.generation.vocab.rank(gap).is_none());
+        let q = [gap, b, a, Id::DEFAULT_GRAPH];
+        {
+            let mut tx = store.write();
+            assert!(tx.insert(q).is_err());
+            assert!(tx.delete(q).is_err());
+            assert!(tx.insert_bulk(vec![q]).is_err());
+            assert!(tx.replace_graph_bulk(Id::DEFAULT_GRAPH, vec![q]).is_err());
+            assert!(!tx.is_dirty());
+        }
+        let path = snap.generation.dir.as_ref().unwrap().join("wal.log");
+        let seq = snap.commit + 1;
+        drop(store);
+        let mut data = [0; WAL_REC];
+        data[0] = WAL_INSERT;
+        for (bytes, id) in data[1..].as_chunks_mut::<8>().0.iter_mut().zip(q) {
+            bytes.copy_from_slice(&id.0.to_le_bytes());
+        }
+        let mut seal = [0; WAL_REC];
+        seal[0] = WAL_COMMIT;
+        commit::seal_wal_commit(&mut seal, seq, 1, CommitKind::Update, 0, &data);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(WAL_REC);
+        bytes.extend(data);
+        bytes.extend(seal);
+        std::fs::write(&path, &bytes).unwrap();
+        let from = wal::WalPoint {
+            seq: snap.commit,
+            offset: WAL_REC as u64,
+        };
+        let to = wal::WalPoint {
+            seq,
+            offset: bytes.len() as u64,
+        };
+        for replay in [
+            wal::apply_forward::<crate::budgeted::Unlimited>,
+            wal::apply_backward,
+        ] {
+            let result = replay(
+                &path,
+                &snap.generation,
+                &snap.cache,
+                &mut Delta::default(),
+                from,
+                to,
+                &crate::budgeted::Unlimited,
+            );
+            assert!(
+                matches!(result, Err(Error::Corrupt(e)) if e.contains("unknown base vocabulary label"))
+            );
+        }
+        drop(snap);
+        assert!(
+            matches!(Store::open(dir.path(), Default::default()), Err(Error::Corrupt(e)) if e.contains("unknown base vocabulary label"))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
     fn a_publish_hook_that_waits_past_the_deadline_publishes_nothing() {
         let quads = |n: usize| {
             (0..n)
@@ -16017,8 +16405,19 @@ mod tests {
         let id = (95 * FC_BLOCK) as u64;
         let (key, path) = {
             let snap = store.snapshot();
-            let key = snap.generation.vocab.get(id).unwrap();
-            assert_eq!(snap.lookup_key(&key), Some(Id::vocab(id)));
+            let key = snap
+                .generation
+                .vocab
+                .get(crate::vocab::VocabRank(id))
+                .unwrap();
+            assert_eq!(
+                snap.lookup_key(&key),
+                Some(
+                    snap.generation
+                        .vocab
+                        .id_for_rank(crate::vocab::VocabRank(id))
+                )
+            );
             (
                 key,
                 dir.path().join(&snap.generation.name).join("vocab.off"),
@@ -16033,7 +16432,14 @@ mod tests {
         std::fs::write(path, offsets).unwrap();
         let reopened = Store::open(dir.path(), StoreOptions::default()).unwrap();
         let mut w = reopened.write();
-        assert_eq!(w.base.generation.vocab.get(id).as_ref(), Some(&key));
+        assert_eq!(
+            w.base
+                .generation
+                .vocab
+                .get(crate::vocab::VocabRank(id))
+                .as_ref(),
+            Some(&key)
+        );
         let before = w.mutation_mark();
         assert!(matches!(w.intern_key(&key), Err(Error::Corrupt(_))));
         assert!(!w.mutated_since(before));
@@ -16859,7 +17265,12 @@ mod tests {
         let mut spooler = SortedQuadSpooler::new(QuadRunOptions::default());
         for i in 0..32 {
             spooler
-                .push([Id::bnode(i), Id::vocab(1), Id::vocab(2), Id::DEFAULT_GRAPH])
+                .push([
+                    Id::bnode(i),
+                    Id::new(crate::id::Tag::Vocab, 1),
+                    Id::new(crate::id::Tag::Vocab, 2),
+                    Id::DEFAULT_GRAPH,
+                ])
                 .unwrap();
         }
         let runs = spooler.finish().unwrap();
@@ -16884,7 +17295,12 @@ mod tests {
         for _ in 0..2 {
             for i in 0..16 {
                 spooler
-                    .push([Id::bnode(i), Id::vocab(1), Id::vocab(2), Id::DEFAULT_GRAPH])
+                    .push([
+                        Id::bnode(i),
+                        Id::new(crate::id::Tag::Vocab, 1),
+                        Id::new(crate::id::Tag::Vocab, 2),
+                        Id::DEFAULT_GRAPH,
+                    ])
                     .unwrap();
             }
         }
@@ -16892,8 +17308,13 @@ mod tests {
         assert_eq!(runs.run_count(), 2);
         assert_eq!(runs.exact_len(), None);
         let mut old = SortedQuadSpooler::new(QuadRunOptions::default());
-        old.push([Id::bnode(0), Id::vocab(1), Id::vocab(2), Id::DEFAULT_GRAPH])
-            .unwrap();
+        old.push([
+            Id::bnode(0),
+            Id::new(crate::id::Tag::Vocab, 1),
+            Id::new(crate::id::Tag::Vocab, 2),
+            Id::DEFAULT_GRAPH,
+        ])
+        .unwrap();
         let old = old.finish().unwrap();
         for old in [None, Some(&old)] {
             let started = std::cell::Cell::new(false);
@@ -17221,7 +17642,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), Default::default()).unwrap();
         let vocab_thread = |s: &Store| s.group.as_ref().unwrap().vocab.lock().thread_id();
-        store.load(&[src()]).unwrap();
+        store.load_base(&[src()]).unwrap();
         assert!(vocab_thread(&store).is_none());
         let commit = |s: &str, o: &str| {
             let mut t = store.write();
@@ -17504,7 +17925,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
         {
             let store = Store::open(&root, StoreOptions::default()).unwrap();
             assert!(store.snapshot().is_empty());
-            store.load(&[src()]).unwrap();
+            store.load_base(&[src()]).unwrap();
             assert_eq!(store.snapshot().len(), 5);
             // update: insert + delete
             let s0 = store.snapshot();
@@ -17631,7 +18052,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
         }
         let store = Store::in_memory(StoreOptions::default());
         store
-            .load(&[Source::from_bytes(nt.into_bytes(), RdfFormat::NQuads, None)])
+            .load_base(&[Source::from_bytes(nt.into_bytes(), RdfFormat::NQuads, None)])
             .unwrap();
         assert!(store.snapshot().perm(Perm::Spo).blocks.len() > 2);
         let mut model: std::collections::BTreeSet<[Id; 4]> = Default::default();
@@ -17748,7 +18169,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
         }
         let store = Store::in_memory(StoreOptions::default());
         store
-            .load(&[Source::from_bytes(nt.into_bytes(), RdfFormat::NQuads, None)])
+            .load_base(&[Source::from_bytes(nt.into_bytes(), RdfFormat::NQuads, None)])
             .unwrap();
         let mut base: Vec<[Id; 4]> = Vec::new();
         store
@@ -17811,7 +18232,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
     #[test]
     fn predicate_stats_include_delta() {
         let store = Store::in_memory(StoreOptions::default());
-        store.load(&[src()]).unwrap();
+        store.load_base(&[src()]).unwrap();
         let mut t = store.write();
         let p = t
             .intern(&Term::NamedNode(named("http://ex.org/new")))
@@ -17847,7 +18268,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
     #[test]
     fn predicate_counts_from_statistics_match_exact_counts() {
         let store = Store::in_memory(StoreOptions::default());
-        store.load(&[src()]).unwrap();
+        store.load_base(&[src()]).unwrap();
         let named = |t: &str| Term::NamedNode(named(&format!("http://ex.org/{t}")));
         let mut t = store.write();
         let (a, p, q, new) = (
@@ -17895,7 +18316,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
     #[test]
     fn predicate_counts_need_statistics_of_the_same_base() {
         let store = Store::in_memory(StoreOptions::default());
-        store.load(&[src()]).unwrap();
+        store.load_base(&[src()]).unwrap();
         let mut snap = (*store.snapshot()).clone();
         drop(store);
         let p = snap.generation.stats.predicates[0].p;
@@ -18144,7 +18565,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
             ex:g1 { ex:s ex:p ex:o1 . }
             ex:g2 { ex:s ex:p ex:o2 . ex:s ex:p ex:o3 . }"#;
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 trig.as_bytes().to_vec(),
                 RdfFormat::TriG,
                 None,

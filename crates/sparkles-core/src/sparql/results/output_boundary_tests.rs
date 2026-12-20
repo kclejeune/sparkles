@@ -505,7 +505,7 @@ fn stored(long: usize) -> (tempfile::TempDir, QueryResult) {
         "z".repeat(long)
     );
     store
-        .load(&[Source::from_bytes(
+        .load_base(&[Source::from_bytes(
             data.into_bytes(),
             RdfFormat::NTriples,
             None,

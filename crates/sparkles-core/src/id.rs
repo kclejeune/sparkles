@@ -32,7 +32,7 @@ pub enum Tag {
     Double = 4,
     /// Blank node. Payloads with bit 59 set are query-local (`BNODE()`).
     BNode = 5,
-    /// Index into the sorted, immutable base vocabulary.
+    /// Ordered label in the immutable base vocabulary. Translate through its rank map.
     Vocab = 6,
     /// Index into the append-only delta vocabulary (terms added by updates).
     Delta = 7,
@@ -101,10 +101,6 @@ impl Id {
             self.tag(),
             Tag::Bool | Tag::Int | Tag::Double | Tag::Decimal | Tag::DateTime | Tag::Date
         )
-    }
-    #[inline]
-    pub fn vocab(i: u64) -> Id {
-        Id::new(Tag::Vocab, i)
     }
     #[inline]
     pub fn delta(i: u64) -> Id {

@@ -1323,7 +1323,7 @@ fn triple_names_generated(
                 .generation
                 .vocab
                 .get_with_controlled_capacity_checked(
-                    id.payload(),
+                    snap.generation.vocab.rank_or_end(id),
                     |old, new| -> Result<()> {
                         scratch.borrow_mut().try_set(old.saturating_add(new))?;
                         Ok(())

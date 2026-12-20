@@ -16,6 +16,7 @@ pub mod duration;
 pub mod error;
 pub mod evidence;
 pub mod explain;
+mod format6;
 pub mod formats;
 pub mod fsutil;
 pub mod geo;

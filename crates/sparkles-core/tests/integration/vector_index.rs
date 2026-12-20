@@ -119,6 +119,29 @@ fn recall(got: &[(u64, f32)], exact: &[(u64, f32)]) -> f64 {
 }
 
 #[test]
+fn first_load_vectors_are_searchable_before_and_after_compaction() {
+    let s = Store::in_memory(StoreOptions::default());
+    let vs = clustered(4, 35);
+    load(&s, nt(&vs.iter().enumerate().collect::<Vec<_>>()));
+    assert_eq!(s.snapshot().delta.inserts(), 4);
+    assert_eq!(s.vector_dimension_of(EMB).unwrap(), Some(DIM));
+    s.create_vector_index("emb", config(0)).unwrap();
+    for base in [0, 4] {
+        if base != 0 {
+            s.compact().unwrap();
+        }
+        let st = s.wait_vector_index("emb").unwrap();
+        assert_eq!(st.state, "ready");
+        assert_eq!(st.rows, base);
+        assert_eq!(st.overlay.inserts, 4 - base);
+        let snap = s.snapshot();
+        let (hits, _) = search(&snap, &vs[0], 4, EXACT);
+        assert_eq!(hits.len(), 4);
+        assert_eq!(hits[0].0, snap.lookup_iri("urn:n0").unwrap().0);
+    }
+}
+
+#[test]
 fn recall_against_the_exact_oracle() {
     // queries from the same distribution as the data, not loaded
     let all = clustered(20_200, 7);

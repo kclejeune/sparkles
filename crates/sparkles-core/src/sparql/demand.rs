@@ -612,7 +612,7 @@ mod tests {
         }
         let store = Store::in_memory(StoreOptions::default());
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.into_bytes(),
                 RdfFormat::Turtle,
                 None,
@@ -711,7 +711,7 @@ mod tests {
         // fifth, while pulling produces three
         let store = Store::in_memory(StoreOptions::default());
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 b"<urn:a> <urn:p> 1 .\n<urn:b> <urn:q> 1 .\n".to_vec(),
                 RdfFormat::Turtle,
                 None,

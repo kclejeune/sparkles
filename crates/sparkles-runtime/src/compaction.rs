@@ -147,7 +147,12 @@ impl AutoCompact {
         }
     }
 
-    /// The policy that applies to `ds`: the server's with the dataset's own settings.
+    pub(crate) fn pending(&self, ds: &Dataset) -> bool {
+        self.states.lock().get(&ds.key()).is_some_and(|state| {
+            state.task.is_some() || state.backoff_until.is_some() || state.failures > 0
+        })
+    }
+
     pub fn policy_for(&self, ds: &Dataset) -> CompactionPolicy {
         self.policy.with(&ds.dataset.settings().compaction().get())
     }

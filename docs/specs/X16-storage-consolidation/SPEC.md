@@ -615,6 +615,16 @@ No code from another project is copied.
 
 ## Outcome
 
+For item 847, every permutation holds a segment directory, including an empty
+permutation. The whole-column reference decoder builds one entry per block
+from the test writer's metadata. A stored permutation still requires its
+`.seg` file. Bounded scans and point probes check column and frame boundaries
+in the same reader. Every vocabulary holds a sparse directory. Empty
+vocabularies allocate no hint slots. If a read budget cannot retain the group
+keys, the open validates the mapped index and uses an empty directory in
+memory. Lookups then search the mapped block offsets. These changes leave
+the generation and sparse index formats unchanged.
+
 Sparse index version 2 adds a 32-byte SHA-256 digest of the framed entries after
 the 24-byte header. Generations with a newly written vocabulary declare the
 required feature `vocab-idx-digest`. The reader checks both the digest and the offset and first
@@ -860,6 +870,21 @@ memory. The gates were the table test, the entry-point tests, the deadline tests
 default and the saturated threshold, lane CI and eight review rounds. Durability, the write-ahead
 log and the on-disk formats did not change.
 
+Item 1097 routes a first unrestricted file load or buffered POST through a transaction
+up to the smaller of 8,192 estimated quads and the configured bulk threshold. A zero
+threshold selects the builder. This provisional cap comes from paired first-load
+probes and still needs release validation. The stream probe, held-byte rule, mixed
+stream and file rebuild, graph restrictions, replacement and SPARQL rules are unchanged.
+The first file transaction stages source prefixes before publication and keeps the
+empty-document receipt. It runs no fallible index build after commit.
+
+An empty base contributes zero to exact predicate counts. Statistics for predicates
+confined to the delta include their distinct subjects and objects. Characteristic-set
+queries scan until a base is available. Vector and spatial searches include the delta
+overlay. Local index creation compacts a nonempty dataset with an empty base before
+building files or reporting base diagnostics. Tests that require packed identifiers,
+generation files or a bulk receipt request a base explicitly.
+
 Item 846 extends `LoadPlan::choose` with `Entry::SparqlLoad` for a SPARQL `LOAD` that is
 the only operation of its request. It follows the strict threshold rule of `replace_with`
 on both empty and non-empty stores, so a small file or HTTP stream stays transactional and
@@ -1088,6 +1113,14 @@ Recovery drops a torn tail whose required annotation is missing and retains all 
 acknowledged commits and their annotations. The crash-image suite exercises this case
 with a single writer on both the buffered and direct I/O paths. The WAL and annotation
 formats are unchanged.
+
+Each queued commit reserves its records and unwritten terms through synchronization.
+For item 1490, an unannotated fence skips the additional reservation for file growth
+when the WAL records and a conservative bound on the vocabulary chunks fit in
+existing padding. The bound allows one chunk per unwritten key at the longest key
+width, including terms left by abandoned writers. Without a growth reservation
+the writer disables additional padding even if direct I/O falls back to buffered
+writes. The synchronization and publication order stays the same.
 
 The native writes benchmark on `forge` compared `a599af6a` with the pre-merge `3ba8f6d6`.
 All eleven serial cases met the 10% p50 and p90 limit. With batching enabled, paired

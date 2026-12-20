@@ -1779,6 +1779,16 @@ impl<'a> Planner<'a> {
     }
 
     pub fn plan(&mut self, gp: &GraphPattern, g: &ActiveGraph, filters: Vec<Expr>) -> Result<Node> {
+        // An estimate must never become a network request. Also guard
+        // optional rewrites that probe actual bindings during planning.
+        let _local = self
+            .ctx
+            .snap
+            .generation
+            .meta
+            .directory
+            .as_ref()
+            .map(|_| crate::store::tier::LocalOnly::enter());
         // Activate the checked containers before even the outer projection or
         // VALUES table allocates. Recursive calls inherit the active charge.
         // Speculative EXISTS has its own planning charge.
@@ -1876,7 +1886,7 @@ impl<'a> Planner<'a> {
                         // Suppress this speculative rewrite without enumerating named graphs.
                         return usize::MAX;
                     }
-                    self.ctx.snap.graph_ids().map_or(usize::MAX, |ids| {
+                    self.planning_graph_ids().map_or(usize::MAX, |ids| {
                         ids.iter()
                             .filter(|gid| {
                                 self.ctx
@@ -3294,9 +3304,7 @@ impl<'a> Planner<'a> {
                         .is_none_or(|s| s.contains(gid))
                 };
                 let graphs: Vec<Id> = self
-                    .ctx
-                    .snap
-                    .graph_ids()?
+                    .planning_graph_ids()?
                     .into_iter()
                     .filter(accept)
                     .collect();
@@ -4611,6 +4619,9 @@ impl<'a> Planner<'a> {
             };
 
             let count_prefix = |perm: Perm, prefix: &[u64]| -> Result<u64> {
+                if snap.perm(perm).has_cold_ranges() {
+                    return Ok(snap.estimate(perm, prefix));
+                }
                 if let Some(held) = self.branch_payload.borrow().as_ref() {
                     let (n, _) = snap.count_prepared_with_work(perm, prefix, held.preparation())?;
                     Ok(n)
@@ -4797,6 +4808,18 @@ impl<'a> Planner<'a> {
         }
     }
 
+    fn planning_graph_ids(&self) -> Result<Vec<Id>> {
+        if !self.ctx.snap.perm(Perm::Gspo).has_cold_ranges() {
+            return self.ctx.snap.graph_ids();
+        }
+        let mut ids = Vec::new();
+        super::stats::graph_sizes(self.ctx, &GraphFilter::All, |g, _| {
+            ids.push(Id(g));
+            Ok(())
+        })?;
+        Ok(ids)
+    }
+
     fn prepare_graph_names(
         &self,
         var: VarId,
@@ -4815,14 +4838,19 @@ impl<'a> Planner<'a> {
             .map(|named| self.set_filter(named, &self.named_filter))
             .transpose()?;
         let mut ids = PreparationBuffer::new(preparation)?;
-        self.ctx.snap.scan_graph_ids_prepared(preparation, |id| {
+        let mut push = |id: Id| -> Result<()> {
             if id != Id::DEFAULT_GRAPH
                 && selected.as_ref().is_none_or(|filter| filter.accepts(id.0))
             {
                 ids.push(id)?;
             }
             Ok(())
-        })?;
+        };
+        if self.ctx.snap.perm(Perm::Gspo).has_cold_ranges() {
+            super::stats::graph_sizes(self.ctx, &GraphFilter::All, |g, _| push(Id(g)))?;
+        } else {
+            self.ctx.snap.scan_graph_ids_prepared(preparation, push)?;
+        }
         let (ids, credit) = ids.into_parts();
         held.merge(credit);
         let len = ids.len();
@@ -5069,6 +5097,14 @@ impl<'a> Planner<'a> {
             if id.tag() == Tag::Local || !self.named_accepts(id)? {
                 return Ok(false);
             }
+            if self.ctx.snap.perm(Perm::Gspo).has_cold_ranges() {
+                let mut exists = false;
+                super::stats::graph_sizes(self.ctx, &GraphFilter::All, |g, _| {
+                    exists |= g == id.0;
+                    Ok(())
+                })?;
+                return Ok(exists);
+            }
             if let Some(preparation) = &self.ctx.source_preparation {
                 return self.ctx.snap.graph_exists_prepared(id, preparation);
             }
@@ -5102,7 +5138,7 @@ impl<'a> Planner<'a> {
                         ));
                     }
                     let mut t = Table::new(vec![*v]);
-                    for gid in self.ctx.snap.graph_ids()? {
+                    for gid in self.planning_graph_ids()? {
                         if self.named_accepts(gid)? {
                             t.push_row(&[gid]);
                         }
@@ -5360,6 +5396,8 @@ impl<'a> Planner<'a> {
             } else if let Some(n) = snap.predicate_count(perm, prefix) {
                 // the same exact count, without decoding the predicate's end blocks
                 n as f64
+            } else if snap.perm(perm).has_cold_ranges() {
+                snap.estimate(perm, prefix) as f64
             } else {
                 snap.count(perm, prefix)? as f64
             };
@@ -5747,7 +5785,7 @@ impl<'a> Planner<'a> {
             }
             leaves.push(options);
         }
-        if self.sample_filters && !filters.is_empty() {
+        if self.sample_filters && !filters.is_empty() && !self.ctx.snap.has_cold_ranges() {
             super::sample::prepare(self.ctx, &leaves, &filters, self.plan_charge)?;
         }
         if self.ctx.opt.characteristic_sets {
@@ -5829,7 +5867,7 @@ impl<'a> Planner<'a> {
                 }
                 (settled, late, list_credit(credit))
             };
-        if self.ctx.opt.probed_keys && leaves.len() > 1 {
+        if self.ctx.opt.probed_keys && leaves.len() > 1 && !self.ctx.snap.has_cold_ranges() {
             super::keyprobe::prepare(self.ctx, &leaves);
         }
         let mut result = if leaves.is_empty() {
@@ -8489,14 +8527,13 @@ fn prefix_rows(n: &Node, exprs: &[Expr], ctx: &Ctx) -> Option<(f64, usize)> {
     #[cfg(test)]
     REACHED.with(|r| r.set((r.get().0, r.get().1.max(key_filters))));
     let vocab = &ctx.snap.generation.vocab;
-    let mut ids = vec![(0, Id::vocab(0).0 - 1)];
+    let mut ids = vec![(0, Id::new(crate::id::Tag::Vocab, 0).0 - 1)];
     for p in prefixes {
-        let (a, b) = vocab.prefix_range(&p);
-        if a < b {
-            ids.push((Id::vocab(a).0, Id::vocab(b - 1).0));
+        if let Some((a, b)) = vocab.prefix_ids(&p) {
+            ids.push((a.0, b.0));
         }
     }
-    ids.push((Id::vocab(vocab.len()).0, u64::MAX));
+    ids.push((Id::delta(0).0, u64::MAX));
     let bound = |v: u64, fill: u64| {
         let mut k = crate::index::pad(&spec.prefix, fill);
         k[col] = v;
@@ -8510,7 +8547,7 @@ fn prefix_rows(n: &Node, exprs: &[Expr], ctx: &Ctx) -> Option<(f64, usize)> {
         let _stage = crate::test_alloc::Stage::enter(8);
         rows += ctx
             .snap
-            .count_between(spec.perm, bound(lo, 0), bound(hi, u64::MAX))
+            .planning_count_between(spec.perm, bound(lo, 0), bound(hi, u64::MAX))
             .ok()? as f64;
     }
     Some((rows.min(n.est), ids.len()))
@@ -8913,7 +8950,7 @@ fn push_range(n: Node, exprs: Vec<Expr>, ctx: &Ctx) -> Result<(Node, Vec<Expr>)>
             #[cfg(test)]
             let _stage = crate::test_alloc::Stage::enter(8);
             ctx.snap
-                .count_between(spec.perm, bound(r.lo, 0), bound(r.hi, u64::MAX))
+                .planning_count_between(spec.perm, bound(r.lo, 0), bound(r.hi, u64::MAX))
         };
         let Ok(rows) = counted else {
             return Ok((n, rest.into_iter().chain(pushed).collect()));
@@ -9059,7 +9096,7 @@ pub(super) fn plain_strings_first(ctx: &Ctx, scan: &ScanSpec, lo: u64, hi: u64) 
             return Ok(false);
         }
         let plain = ctx
-            .with_controlled_vocab_key(Id(id).payload(), |k| {
+            .with_controlled_vocab_key(ctx.snap.generation.vocab.rank_or_end(Id(id)).0, |k| {
                 Ok(k.first() == Some(&b'"') && k.last() == Some(&crate::id::KEY_SEP))
             })?
             .unwrap_or(false);
@@ -9171,9 +9208,8 @@ fn ordered_topk(n: Node, ctx: &Ctx) -> Result<Node> {
     let vocab = &ctx.snap.generation.vocab;
     let mut terms = Vec::new();
     for (key, order) in [(&b"\""[..], None), (&b"<"[..], Some(true))] {
-        let (lo, hi) = vocab.prefix_range(key);
-        if lo < hi {
-            terms.push((Id::vocab(lo).0, Id::vocab(hi - 1).0, order));
+        if let Some((lo, hi)) = vocab.prefix_ids(key) {
+            terms.push((lo.0, hi.0, order));
         }
     }
     let literals = terms.first().filter(|t| t.2.is_none()).map(|t| (t.0, t.1));
@@ -9185,9 +9221,9 @@ fn ordered_topk(n: Node, ctx: &Ctx) -> Result<Node> {
             if lo > hi {
                 continue;
             }
-            let Ok(rows) = ctx
-                .snap
-                .count_between(scan.perm, bound(lo, 0), bound(hi, u64::MAX))
+            let Ok(rows) =
+                ctx.snap
+                    .planning_count_between(scan.perm, bound(lo, 0), bound(hi, u64::MAX))
             else {
                 return Ok(n);
             };

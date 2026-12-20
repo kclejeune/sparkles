@@ -1088,6 +1088,27 @@ impl DeltaVocab {
             .is_some_and(|f| f.lock().needs_sync(upto))
     }
 
+    /// Can this fence fit in the existing zero tail? Bound each unwritten
+    /// entry by the longest key and a chunk of its own. This also covers
+    /// keys left by abandoned writers without walking the dictionary again.
+    pub(crate) fn fits_padding(&self, upto: u64) -> bool {
+        let Some(file) = &self.file else {
+            return true;
+        };
+        let f = file.lock();
+        let entries = upto.saturating_sub(f.base + f.written);
+        if entries == 0 {
+            return true;
+        }
+        let per_entry = f
+            .vocab
+            .read()
+            .max_key_len()
+            .saturating_add(4 + CHUNK_HEADER as u64);
+        let header = if f.end == 0 { HEADER as u64 } else { 0 };
+        entries.saturating_mul(per_entry).saturating_add(header) <= f.alloc.saturating_sub(f.end)
+    }
+
     /// The most the file grows ahead of its chunks at once (0: it grows by each chunk).
     pub(crate) fn set_prealloc(&self, bytes: u64) {
         if let Some(f) = &self.file {

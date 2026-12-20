@@ -7,13 +7,14 @@
 //! rows need, of even size. Every other block is copied byte for byte, so the new
 //! permutation reads the same as a full build of the same quads would, block boundaries
 //! aside. An ordered tail of new IRIs extends the encoded vocabulary without
-//! moving existing IDs. An interleaved key needs the full remapping path. The statistics
+//! moving existing IDs. Format 6 also fits interleaved keys into free labels. The statistics
 //! are updated from the delta and exact counts of the old generation, and the
 //! predicate patterns from the old
 //! generation's tables and the subjects the delta touches ([`crate::patterns::rewrite`]).
 //!
 //! The C13 spec (Phase 2) has the design and the cost model.
 
+mod six;
 use super::*;
 use crate::builder::correlations::{self, NodeTally, Rest, RestTally};
 use crate::builder::stats_collector::{StatsCredit, admit_vec_grow, incremental_pool};
@@ -151,6 +152,7 @@ impl PartialPlan {
 
 struct Extension {
     keys: Vec<Vec<u8>>,
+    placements: Vec<six::Placement>,
     translated: Box<Snapshot>,
 }
 
@@ -184,11 +186,12 @@ fn new_terms(
                 if g.vocab.is_empty() {
                     return Ok(refusal());
                 }
-                if last.is_none() {
-                    last =
-                        Some(g.vocab.get(g.vocab.len() - 1).ok_or_else(|| {
-                            Error::Corrupt("invalid final vocabulary key".into())
-                        })?);
+                if g.meta.directory.is_none() && last.is_none() {
+                    last = Some(
+                        g.vocab
+                            .get(crate::vocab::VocabRank(g.vocab.len() - 1))
+                            .ok_or_else(|| Error::Corrupt("invalid final vocabulary key".into()))?,
+                    );
                 }
                 let term = g
                     .dvocab
@@ -196,7 +199,10 @@ fn new_terms(
                     .ok_or_else(|| Error::Corrupt("missing delta vocabulary key".into()))?;
                 // No literal or triple-term boundary, numeric value, FSST
                 // split or existing ID may move under a partial rewrite.
-                if !term.starts_with(b"<") || last.as_ref().is_some_and(|key| *key >= term) {
+                if last
+                    .as_ref()
+                    .is_some_and(|key| !term.starts_with(b"<") || *key >= term)
+                {
                     return Ok(refusal());
                 }
                 entries.push((term, id));
@@ -207,18 +213,29 @@ fn new_terms(
         return Ok(Ok(None));
     }
     sparkles_budget::sort_checked(&mut entries, check)?;
+    let placements = if let Some(d) = &g.meta.directory {
+        let Some(labels) = six::place(&g.vocab, d.shift, &entries, check)? else {
+            return Ok(Err("the insertion gap has no free vocabulary labels".into()));
+        };
+        labels
+    } else {
+        Vec::new()
+    };
     let mut keys = Vec::with_capacity(entries.len());
     for (i, (key, id)) in entries.into_iter().enumerate() {
         if i.is_multiple_of(1024) {
             check()?;
         }
-        let index = g
-            .vocab
-            .len()
-            .checked_add(i as u64)
-            .filter(|n| *n <= id::PAYLOAD_MASK)
-            .ok_or_else(|| Error::invalid("vocabulary ID overflow"))?;
-        ids.insert(id, Id::vocab(index));
+        let index = if let Some(p) = placements.get(i) {
+            p.id
+        } else {
+            g.vocab
+                .len()
+                .checked_add(i as u64)
+                .and_then(|n| crate::vocab::VocabRank(n).format5_id())
+                .ok_or_else(|| Error::invalid("vocabulary ID overflow"))?
+        };
+        ids.insert(id, index);
         keys.push(key);
     }
     let mut translated = Box::new(snap.clone());
@@ -237,8 +254,14 @@ fn new_terms(
             }
         }
     }
-    Ok(Ok(Some(Extension { keys, translated })))
+    Ok(Ok(Some(Extension {
+        keys,
+        placements,
+        translated,
+    })))
 }
+
+pub(super) use six::compact as compact_six;
 
 /// The plan of a partial compaction of `snap`, or why there can be none.
 #[cfg(test)]
@@ -253,6 +276,9 @@ pub(super) fn plan_checked(
     let g = &snap.generation;
     if g.dir.is_none() {
         return Ok(Err("the generation has no index files".into()));
+    }
+    if g.meta.directory.is_some() {
+        return Ok(Err("partitioned generations require full compaction".into()));
     }
     let extension = match new_terms(snap, check)? {
         Ok(extension) => extension,
@@ -611,10 +637,7 @@ pub(crate) fn write(
             stats.value.quads
         )));
     }
-    let rdf_reifies = vocabulary
-        .find(crate::reifiers::RDF_REIFIES_KEY)
-        .ok()
-        .map(Id::vocab);
+    let rdf_reifies = vocabulary.find_id(crate::reifiers::RDF_REIFIES_KEY);
     let reifiers = if rdf_reifies.is_some() {
         let pos = crate::index::PermIndex::open(dir, Perm::Pos)?;
         crate::reifiers::build(dir, vocabulary, &pos, rdf_reifies, &|| interrupt())?
@@ -627,6 +650,7 @@ pub(crate) fn write(
         g.meta.features.clone()
     };
     let meta = IndexMeta {
+        directory: None,
         format_version: crate::builder::FORMAT_VERSION,
         features,
         quads,
@@ -826,9 +850,8 @@ fn update_stats(snap: &Snapshot, vocabulary: &Vocab, pool: &ParentHandle) -> Res
     graphs.retain(|&(_, n)| n > 0);
     // classes: distinct instances by rdf:type
     let rdf_type = vocabulary
-        .find(&id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
-        .ok()
-        .map(|i| Id::vocab(i).0);
+        .find_id(&id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
+        .map(|id| id.0);
     if let Some(t) = rdf_type {
         let classes = &mut st.classes;
         let original = classes.len();
@@ -1299,7 +1322,7 @@ mod tests {
     #[test]
     fn degree_scratch_is_bounded_by_items_including_type_classes() {
         let mut tally = NodeTally::default();
-        let p = Id::vocab(1).0;
+        let p = Id::new(crate::id::Tag::Vocab, 1).0;
         let mut widths = Vec::new();
         for i in 0..1_000_000 {
             tally
@@ -1310,12 +1333,14 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(widths, [1]);
-        let t = Id::vocab(2).0;
+        let t = Id::new(crate::id::Tag::Vocab, 2).0;
         let mut admit = |width| {
             widths.push(width);
             admit_width(width)
         };
-        tally.out(t, Id::vocab(3).0, Some(t), &mut admit).unwrap();
+        tally
+            .out(t, Id::new(crate::id::Tag::Vocab, 3).0, Some(t), &mut admit)
+            .unwrap();
         tally.inn(t, 1_000_000, &mut admit).unwrap();
         assert_eq!(widths, [1, 2, 3, 4]);
         assert!(admit_width(HUB_BYTES / 256).is_ok());

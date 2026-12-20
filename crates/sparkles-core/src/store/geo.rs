@@ -582,7 +582,7 @@ impl Store {
                 gdir,
                 snap.generation.meta.quads,
                 snap.generation.meta.terms,
-                cfg.index_hash(),
+                snap.generation.meta.derived_hash(cfg.index_hash()),
             ),
         ))
     }
@@ -606,6 +606,9 @@ impl Store {
         let spawned = std::thread::Builder::new()
             .name("geo-build".into())
             .spawn(move || {
+                // Recovery, including derived-index fallback, must stay local
+                // even if tier publication races the first scan.
+                let _local = load.then(super::tier::LocalOnly::enter);
                 let superseded = || {
                     idx.retired.load(Ordering::SeqCst)
                         || idx.epoch() != epoch
@@ -1001,6 +1004,7 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
     pub(super) fn fixture(o: StoreOptions) -> Store {
         let ds = Store::in_memory(o);
         ds.load_str(FIXTURE, RdfFormat::TriG).unwrap();
+        ds.compact().unwrap();
         ds
     }
 
@@ -1289,6 +1293,7 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
             ));
         }
         ds.load_str(&data, RdfFormat::Turtle).unwrap();
+        ds.compact().unwrap();
         let pool =
             crate::sparql::pool::QueryPool::with_retained_capacity(1 << 20, 4 << 20).unwrap();
         ds.bind_bulk_pool(&pool);
@@ -1308,6 +1313,7 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
         let dir = tempfile::tempdir().unwrap();
         let ds = Store::open(dir.path(), opts()).unwrap();
         ds.load_str(FIXTURE, RdfFormat::TriG).unwrap();
+        ds.compact().unwrap();
         let pool =
             crate::sparql::pool::QueryPool::with_retained_capacity(64 << 20, 4 << 20).unwrap();
         ds.bind_bulk_pool(&pool);
@@ -1367,6 +1373,7 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
         }
         let ds = Store::in_memory(opts());
         ds.load_str(&input, RdfFormat::Turtle).unwrap();
+        ds.compact().unwrap();
         let snap = ds.snapshot();
         let cfg = GeoConfig {
             wgs84: true,
@@ -1468,6 +1475,7 @@ ex:G1 { ex:p4 geo:hasGeometry ex:g4 . ex:g4 geo:asWKT "POINT(3 3)"^^geo:wktLiter
         {
             let ds = Store::open(dir.path(), opts()).unwrap();
             ds.load_str(FIXTURE, RdfFormat::TriG).unwrap();
+            ds.compact().unwrap();
             ds.enable_geo(GeoConfig::default()).unwrap();
             update(
                 &ds,

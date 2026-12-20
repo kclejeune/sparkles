@@ -580,8 +580,13 @@ mod tests {
             .unwrap();
         let mut spo = StatsCollector::new(Perm::Spo, None, pool.reserve(0).unwrap());
         for p in 0..predicates {
-            spo.push(&[(p / WIDTH) as u64, Id::vocab(p as u64).0, 0, 0])
-                .unwrap();
+            spo.push(&[
+                (p / WIDTH) as u64,
+                Id::new(crate::id::Tag::Vocab, p as u64).0,
+                0,
+                0,
+            ])
+            .unwrap();
         }
         spo.flush().unwrap();
         let (scratch, retained) = spo.finalization_bytes(predicates);
@@ -598,7 +603,8 @@ mod tests {
         let mut spo = StatsCollector::new(Perm::Spo, None, pool.reserve(0).unwrap());
         assert_eq!(spo.finalization_bytes(0), (0, 0));
         for i in 1..=3 {
-            spo.push(&[i, Id::vocab(i).0, 0, 0]).unwrap();
+            spo.push(&[i, Id::new(crate::id::Tag::Vocab, i).0, 0, 0])
+                .unwrap();
             spo.flush().unwrap();
             assert_eq!(
                 spo.finalization_bytes(i as usize).1,
@@ -612,7 +618,8 @@ mod tests {
         let pool = memory::pool(512 * memory::MIB);
         let mut spo = StatsCollector::new(Perm::Spo, None, pool.reserve(0).unwrap());
         for i in 0..=MAX_CHARSETS_SEEN as u64 {
-            spo.push(&[i, Id::vocab(i).0, 0, 0]).unwrap();
+            spo.push(&[i, Id::new(crate::id::Tag::Vocab, i).0, 0, 0])
+                .unwrap();
         }
         spo.flush().unwrap();
         assert_eq!(spo.cs_others, 1);
@@ -631,7 +638,12 @@ mod tests {
         let mut pso = StatsCollector::new(Perm::Pso, None, pool.reserve(0).unwrap());
         let mut pos = StatsCollector::new(Perm::Pos, None, pool.reserve(0).unwrap());
         for p in 0..PREDICATES {
-            let k = [Id::vocab(p).0, 0, 0, Id::DEFAULT_GRAPH.0];
+            let k = [
+                Id::new(crate::id::Tag::Vocab, p).0,
+                0,
+                0,
+                Id::DEFAULT_GRAPH.0,
+            ];
             pso.push(&k).unwrap();
             pos.push(&k).unwrap();
         }
@@ -648,9 +660,9 @@ mod tests {
             let width = 27 + u64::from(s % 5 < 3);
             for p in (0..width).chain([28 + s / suffix, 44 + s % suffix]) {
                 spo.push(&[
-                    Id::vocab(s).0,
-                    Id::vocab(p).0,
-                    Id::vocab(205_941_261).0,
+                    Id::new(crate::id::Tag::Vocab, s).0,
+                    Id::new(crate::id::Tag::Vocab, p).0,
+                    Id::new(crate::id::Tag::Vocab, 205_941_261).0,
                     Id::DEFAULT_GRAPH.0,
                 ])
                 .unwrap();
@@ -676,7 +688,10 @@ mod tests {
         assert_eq!(stats.charsets.len(), MAX_CHARSETS);
         let rest = &stats.correlations.get().unwrap().subject_rest;
         assert_eq!(rest.n + MAX_CHARSETS as u64, SUBJECTS);
-        assert_eq!(rest.item(Id::vocab(0).0), Some((rest.n, rest.n)));
+        assert_eq!(
+            rest.item(Id::new(crate::id::Tag::Vocab, 0).0),
+            Some((rest.n, rest.n))
+        );
         let kept: u64 = stats.charsets.iter().flat_map(|c| &c.triples).sum();
         assert_eq!(kept + rest.items.iter().map(|i| i.2).sum::<u64>(), triples);
     }
@@ -684,9 +699,9 @@ mod tests {
     #[test]
     fn full_candidate_budget_still_counts_repeated_sets_and_classes() {
         let pool = memory::pool(4096);
-        let t = Id::vocab(1).0;
-        let p = Id::vocab(2).0;
-        let c = Id::vocab(3).0;
+        let t = Id::new(crate::id::Tag::Vocab, 1).0;
+        let p = Id::new(crate::id::Tag::Vocab, 2).0;
+        let c = Id::new(crate::id::Tag::Vocab, 3).0;
         let mut spo = StatsCollector::new(Perm::Spo, Some(t), pool.reserve(0).unwrap());
         spo.push(&[0, p, c, 0]).unwrap();
         spo.push(&[1, t, c, 0]).unwrap();
@@ -716,7 +731,8 @@ mod tests {
         let pool = memory::pool(128);
         let mut spo = StatsCollector::new(Perm::Spo, None, pool.reserve(0).unwrap());
         spo.charset_bytes_left = 0;
-        spo.push(&[0, Id::vocab(1).0, 0, 0]).unwrap();
+        spo.push(&[0, Id::new(crate::id::Tag::Vocab, 1).0, 0, 0])
+            .unwrap();
         assert!(matches!(spo.flush(), Err(Error::BudgetExceeded(_))));
         assert_eq!(spo.cs_rest.items.capacity(), 0);
         drop(spo);
@@ -735,11 +751,16 @@ mod tests {
 
     #[test]
     fn type_class_growth_is_admitted_before_allocation_and_released_on_failure() {
-        let t = Id::vocab(1).0;
+        let t = Id::new(crate::id::Tag::Vocab, 1).0;
         let pool = memory::pool(64);
         let mut col = StatsCollector::new(Perm::Spo, Some(t), pool.reserve(0).unwrap());
         let err = col
-            .push(&[Id::vocab(0).0, t, Id::vocab(2).0, Id::DEFAULT_GRAPH.0])
+            .push(&[
+                Id::new(crate::id::Tag::Vocab, 0).0,
+                t,
+                Id::new(crate::id::Tag::Vocab, 2).0,
+                Id::DEFAULT_GRAPH.0,
+            ])
             .unwrap_err();
         assert!(matches!(err, Error::BudgetExceeded(_)));
         assert_eq!(col.cs_cur.len(), 1);

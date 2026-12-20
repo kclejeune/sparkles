@@ -36,8 +36,8 @@ struct Slot {
     /// the generation whose base vocabulary answered
     uid: u64,
     hash: u64,
-    /// the key's index in that base vocabulary, or `None` when it is not there
-    base: Option<u64>,
+    /// the key's id in that base vocabulary, or `None` when it is not there
+    base: Option<Id>,
     key: Vec<u8>,
 }
 
@@ -47,9 +47,9 @@ thread_local! {
     static KEY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The index of `key` in the base vocabulary of the snapshot's generation.
-fn base_index(snap: &Snapshot, key: &[u8]) -> Option<u64> {
-    let find = || snap.generation.vocab.find(key).ok();
+/// The id of `key` in the base vocabulary of the snapshot's generation.
+fn base_id(snap: &Snapshot, key: &[u8]) -> Option<Id> {
+    let find = || snap.generation.vocab.find_id(key);
     if key.len() > MAX_KEY {
         return find();
     }
@@ -90,8 +90,8 @@ fn base_index(snap: &Snapshot, key: &[u8]) -> Option<u64> {
 
 /// [`Snapshot::lookup_key`], with the base vocabulary's answer remembered.
 fn key_id(snap: &Snapshot, key: &[u8]) -> Option<Id> {
-    if let Some(i) = base_index(snap, key) {
-        return Some(Id::vocab(i));
+    if let Some(i) = base_id(snap, key) {
+        return Some(i);
     }
     snap.generation
         .dvocab

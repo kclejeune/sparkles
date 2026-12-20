@@ -2548,7 +2548,7 @@ mod tests {
                 let idx = items.len() as u32;
                 items.push(JoinItem {
                     row: idx,
-                    id: Id::vocab(idx as u64 + 1),
+                    id: Id::new(crate::id::Tag::Vocab, idx as u64 + 1),
                     bbox84,
                     geom: Arc::new(g),
                 });
@@ -2574,7 +2574,7 @@ mod tests {
                 let idx = pts.len() as u32;
                 pts.push(JoinItem {
                     row: idx,
-                    id: Id::vocab(1000 + idx as u64),
+                    id: Id::new(crate::id::Tag::Vocab, 1000 + idx as u64),
                     bbox84,
                     geom: Arc::new(g),
                 });
@@ -3258,7 +3258,7 @@ mod tests {
         let placed_only: Vec<JoinItem> = (0..16u32)
             .map(|row| JoinItem {
                 row,
-                id: Id::vocab(1),
+                id: Id::new(crate::id::Tag::Vocab, 1),
                 bbox84: [0.0, 0.0, 1.0, 1.0],
                 geom: geom.clone(),
             })
@@ -3266,7 +3266,7 @@ mod tests {
         let mut with_unplaced = placed_only.clone();
         with_unplaced.push(JoinItem {
             row: 16,
-            id: Id::vocab(1),
+            id: Id::new(crate::id::Tag::Vocab, 1),
             bbox84: [f64::NAN; 4],
             geom: geom.clone(),
         });

@@ -149,7 +149,7 @@ type ReadyInfo = {
   uptimeSeconds: number;
   datasets: {
     name: string; type: "persistent" | "mem";
-    state: "open" | "opening" | "failed" | "degraded"; ready: boolean;
+    state: "open" | "idle" | "opening" | "failed" | "degraded"; ready: boolean;
     replay?: { bytesScanned: number; totalBytes: number };
     degradedIndexes?: { index: "text" | "vector" | "geo"; name?: string; reason: string }[];
     generation?: string;   // open persistent datasets: the index generation in use
@@ -184,6 +184,18 @@ request reads or writes it before its configuration is installed. Creating, rena
 deleting or restoring a dataset under the name of one that is opening, or of one that
 startup attaches, is refused with `409` or `503`. A request that arrives while a
 dataset is published finds it open or opening, never missing.
+
+With `--lazy-open` or `--idle-unload`, a registered dataset can report
+`"state": "idle"` and `"ready": true`. Readiness probes leave it closed.
+An authorized request to a dataset endpoint waits for recovery. Concurrent
+callers share the open and each can abandon its own wait. A timeout while
+waiting returns `408`. A failed open reports `failed` and a later request
+can retry after one second. The server never creates a replacement on failure.
+
+Use `/$/ready` for the states of all visible registrations. The dataset lists
+in `/$/datasets` and `/$/server` describe open stores. Operations that enumerate
+the catalog do not wake every idle store. A wildcard backup run refuses an
+incomplete set while any registration is closed.
 
 During write-ahead log replay, an opening dataset reports `replay.bytesScanned` and
 `replay.totalBytes` on both readiness routes. The total is the physical file length

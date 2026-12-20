@@ -614,6 +614,16 @@ impl Repository {
             requires,
         };
         crate::history::validate(&manifest)?;
+        if manifest.index_format == 6 || !manifest.retained.is_empty() {
+            for generation in crate::manifest::index_generations(&manifest) {
+                let path = format!("{generation}/meta.json");
+                let f = files
+                    .iter()
+                    .find(|f| f.path == path && f.len <= 64 << 20)
+                    .ok_or_else(|| BackupError::invalid_backup("files", &path))?;
+                crate::manifest::check_index(&manifest, generation, &Source::read_file(f)?)?;
+            }
+        }
         // A retained descriptor can still read bytes changed in place after
         // capture. A content-addressed configuration generation whose uploaded
         // digest no longer matches its name would make restore refuse the backup.

@@ -467,7 +467,7 @@ mod tests {
     use super::*;
 
     fn v(i: u64) -> u64 {
-        Id::vocab(i).0
+        Id::new(sparkles_core::id::Tag::Vocab, i).0
     }
 
     /// A rank that sorts by subject, then object, as a scan of PSO does for a pattern

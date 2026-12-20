@@ -545,7 +545,7 @@ fn large_chunked_parallel_wire_arena_matches_sparesults_and_short_writes() {
         ttl.push_str(&format!("ex:b{j} ex:tag {j} .\n"));
     }
     store
-        .load(&[IoSource::from_bytes(
+        .load_base(&[IoSource::from_bytes(
             ttl.into_bytes(),
             RdfFormat::Turtle,
             None,
@@ -645,7 +645,7 @@ fn wire_decoded_invalid_key_cancellation_and_tight_memory() {
         ));
     }
     store
-        .load(&[IoSource::from_bytes(
+        .load_base(&[IoSource::from_bytes(
             ttl.into_bytes(),
             RdfFormat::Turtle,
             None,

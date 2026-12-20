@@ -17,13 +17,14 @@
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::ioacct::IoFile;
-use crate::vocab::write_varint;
+use crate::vocab::{Bytes, write_varint};
 use memmap2::Mmap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+pub(crate) mod ranges;
 pub const BLOCK_ROWS: usize = 32 * 1024;
 
 /// Rows of a segment in the generations this build writes. The `.seg` header records the
@@ -1006,6 +1007,7 @@ pub(crate) fn read_varint_checked(buf: &[u8], pos: &mut usize) -> Option<u64> {
 
 /// Streaming writer for one permutation. Keys must arrive sorted and deduplicated.
 pub struct PermWriter {
+    pub(crate) shift: u8,
     data: BufWriter<crate::disk::WritebackFile>,
     /// the segment directory (`<perm>.seg`), `None` for an unsegmented (format 2) index
     seg: Option<BufWriter<File>>,
@@ -1043,6 +1045,7 @@ impl PermWriter {
             None
         };
         Ok(PermWriter {
+            shift: 0,
             data: BufWriter::with_capacity(
                 1 << 20,
                 crate::disk::WritebackFile::output(
@@ -1102,7 +1105,20 @@ impl PermWriter {
             self.enc.clear();
             lens.clear();
             if self.seg.is_some() {
-                encode_segmented(col, SEG_ROWS, &mut self.scratch, &mut self.enc, lens);
+                if self.shift != 0 {
+                    for frame in col.chunks(SEG_ROWS) {
+                        self.scratch.clear();
+                        encode_deltas(
+                            frame.iter().map(|&v| ranges::rotate(v, self.shift)),
+                            &mut self.scratch,
+                        );
+                        let data = lz4_flex::compress_prepend_size(&self.scratch);
+                        lens.push(data.len() as u32);
+                        self.enc.extend_from_slice(&data);
+                    }
+                } else {
+                    encode_segmented(col, SEG_ROWS, &mut self.scratch, &mut self.enc, lens);
+                }
             } else {
                 self.enc = encode_column(col, &mut self.scratch);
             }
@@ -1152,11 +1168,10 @@ impl PermWriter {
         self.flush_block()?;
         let m = &src.blocks[b];
         debug_assert!(self.last.is_none_or(|l| l < m.first), "blocks out of order");
-        let same = match (&self.seg, &src.segs) {
-            (None, None) => true,
-            (Some(_), Some(d)) => d.seg_rows == SEG_ROWS,
-            _ => false,
-        };
+        let same = src.ranges.is_none()
+            && self.shift == src.shift
+            && self.seg.is_some()
+            && src.segs.seg_rows == SEG_ROWS;
         if !same {
             let block = src.decode_block(b)?;
             for i in 0..block.len() {
@@ -1170,8 +1185,8 @@ impl PermWriter {
             m.col_len.iter().map(|&l| l as u64).sum::<u64>()
         );
         self.data.write_all(bytes)?;
-        if let (Some(seg), Some(d)) = (self.seg.as_mut(), src.segs.as_ref()) {
-            seg.write_all(d.entries(b)?)?;
+        if let Some(seg) = self.seg.as_mut() {
+            seg.write_all(src.segs.entries(b)?)?;
         }
         BlockMeta {
             offset: self.pos,
@@ -1202,7 +1217,8 @@ impl PermWriter {
 
 /// The segment directory of a segmented permutation (`<perm>.seg`, spec X07 §6.5).
 pub(crate) struct Segments {
-    map: Mmap,
+    children: Vec<(usize, Segments)>,
+    map: Bytes,
     /// rows of a segment
     pub(crate) seg_rows: usize,
     /// the index of each block's first entry, and the total at the end
@@ -1216,16 +1232,56 @@ pub(crate) struct Segments {
 }
 
 impl Segments {
+    fn empty() -> Self {
+        Self {
+            children: Vec::new(),
+            map: Bytes::Vec(Vec::new()),
+            seg_rows: SEG_ROWS,
+            start: Vec::new(),
+            hinted: Box::new([]),
+            sparse_reads: Box::new([]),
+        }
+    }
+
+    /// The test writer stores each column as one frame. Synthesize its
+    /// directory from block metadata without accepting legacy stores.
+    #[cfg(test)]
+    fn whole_columns(blocks: &[BlockMeta]) -> Self {
+        let mut entries = vec![0; SEG_HEADER];
+        for block in blocks {
+            for part in block.first {
+                entries.extend_from_slice(&part.to_le_bytes());
+            }
+            for len in block.col_len {
+                entries.extend_from_slice(&len.to_le_bytes());
+            }
+        }
+        Self {
+            children: Vec::new(),
+            map: Bytes::Vec(entries),
+            seg_rows: BLOCK_ROWS,
+            start: (0..=blocks.len()).collect(),
+            hinted: (0..blocks.len().div_ceil(64))
+                .map(|_| Default::default())
+                .collect(),
+            sparse_reads: (0..blocks.len()).map(|_| Default::default()).collect(),
+        }
+    }
+
     fn open_with<C: crate::budgeted::BudgetControl>(
         path: &Path,
         perm: Perm,
         blocks: &[BlockMeta],
         control: &mut C,
+        descriptor: Option<&crate::format6::File>,
     ) -> Result<Segments> {
         control.check(0)?;
         let bad = |m: String| Error::Corrupt(format!("{}.seg: {m}", perm.name()));
-        let f = File::open(path)?;
-        let map = map_random(&f)?;
+        let map = if let Some(file) = descriptor {
+            crate::format6::mappings::acquire(path, file, false)?
+        } else {
+            Arc::new(map_random(&File::open(path)?)?)
+        };
         if map.len() < SEG_HEADER || &map[..8] != SEG_MAGIC {
             return Err(bad("not a segment directory".into()));
         }
@@ -1270,7 +1326,8 @@ impl Segments {
         let hinted = control.filled(blocks.len().div_ceil(64))?;
         let sparse_reads = control.filled(blocks.len())?;
         Ok(Segments {
-            map,
+            children: Vec::new(),
+            map: Bytes::Map(map),
             seg_rows,
             hinted,
             sparse_reads,
@@ -1278,9 +1335,17 @@ impl Segments {
         })
     }
 
+    fn containing(&self, b: usize, key: &Key) -> usize {
+        partition(self.count(b), |s| self.first_key(b, s) <= *key).saturating_sub(1)
+    }
+
     /// Segments of block `b`.
     #[inline]
     pub(crate) fn count(&self, b: usize) -> usize {
+        if !self.children.is_empty() {
+            let (base, d) = self.child(b);
+            return d.count(b - base);
+        }
         self.start[b + 1] - self.start[b]
     }
 
@@ -1326,19 +1391,31 @@ impl Segments {
         self.sparse_reads[b].store(self.dense_limit(b), std::sync::atomic::Ordering::Relaxed);
     }
 
+    fn child(&self, b: usize) -> &(usize, Self) {
+        &self.children[self.children.partition_point(|(start, _)| *start <= b) - 1]
+    }
     /// The directory entries of block `b`.
     pub(crate) fn entries(&self, b: usize) -> Result<&[u8]> {
+        if !self.children.is_empty() {
+            let (base, d) = self.child(b);
+            return d.entries(b - base);
+        }
         let from = SEG_HEADER + self.start[b] * SEG_ENTRY;
         let to = SEG_HEADER + self.start[b + 1] * SEG_ENTRY;
         self.map
+            .as_slice()
             .get(from..to)
             .ok_or_else(|| Error::Corrupt("segment directory is short".into()))
     }
 
     #[inline]
     fn entry(&self, b: usize, s: usize) -> &[u8] {
+        if !self.children.is_empty() {
+            let (base, d) = self.child(b);
+            return d.entry(b - base, s);
+        }
         let at = SEG_HEADER + (self.start[b] + s) * SEG_ENTRY;
-        &self.map[at..at + SEG_ENTRY]
+        &self.map.as_slice()[at..at + SEG_ENTRY]
     }
 
     /// The first key of segment `s` of block `b`.
@@ -1365,59 +1442,85 @@ impl Segments {
 /// Read side of one permutation.
 #[derive(Clone)]
 pub struct PermIndex {
+    ranges: Option<Arc<ranges::Ranges>>,
+    shift: u8,
     pub perm: Perm,
     data: Option<Arc<Mmap>>,
     pub blocks: Arc<Vec<BlockMeta>>,
     pub rows: u64,
     /// unique id of this permutation instance, used for cache keys
     pub uid: u64,
-    /// the segment directory. `None` for an empty permutation ([`PermIndex::empty`])
-    /// and for the whole-column layout of the pre-release format 2, which only the tests
-    /// still write as a reference decoder.
-    pub(crate) segs: Option<Arc<Segments>>,
+    /// Empty permutations have a directory with no entries.
+    pub(crate) segs: Arc<Segments>,
 }
 
 impl PermIndex {
     pub(crate) fn resident_bytes(&self) -> u64 {
+        let s = &self.segs;
         self.blocks.capacity() as u64 * std::mem::size_of::<BlockMeta>() as u64
             + 128
-            + self.segs.as_ref().map_or(0, |s| {
-                s.start.capacity() as u64 * std::mem::size_of::<usize>() as u64
-                    + s.hinted.len() as u64 * 8
-                    + s.sparse_reads.len() as u64
-                    + std::mem::size_of::<Segments>() as u64
-                    + 64
-            })
+            + s.start.capacity() as u64 * std::mem::size_of::<usize>() as u64
+            + s.hinted.len() as u64 * 8
+            + s.sparse_reads.len() as u64
+            + std::mem::size_of::<Segments>() as u64
+            + 64
     }
     pub fn empty(perm: Perm) -> PermIndex {
         PermIndex {
+            ranges: None,
+            shift: 0,
             perm,
             data: None,
             blocks: Arc::new(Vec::new()),
             rows: 0,
             uid: next_uid(),
-            segs: None,
+            segs: Arc::new(Segments::empty()),
         }
     }
 
     /// Open the permutation in `dir`. Every index format this build reads is segmented,
     /// so the permutation needs its `.seg` file.
     pub fn open(dir: &Path, perm: Perm) -> Result<PermIndex> {
-        Self::open_with(dir, perm, true, &mut crate::budgeted::Unlimited)
+        if dir.join("meta.json").try_exists()?
+            && let Some(d) = crate::builder::read_index_meta(dir, None)?.directory
+        {
+            d.verify(dir, false, || Ok(()))?;
+            return Self::open_ranges(dir, perm, &d, &mut crate::budgeted::Unlimited);
+        }
+        Self::open_with(dir, perm, &mut crate::budgeted::Unlimited)
     }
 
     /// Open a permutation in the whole-column layout of the pre-release format 2, which
     /// the tests write as a reference decoder. No store opens one.
     #[cfg(test)]
     fn open_whole_columns(dir: &Path, perm: Perm) -> Result<PermIndex> {
-        Self::open_with(dir, perm, false, &mut crate::budgeted::Unlimited)
+        Self::open_directory(dir, perm, &mut crate::budgeted::Unlimited, |blocks, _| {
+            Ok(Segments::whole_columns(blocks))
+        })
     }
 
     pub(crate) fn open_with<C: crate::budgeted::BudgetControl>(
         dir: &Path,
         perm: Perm,
-        segmented: bool,
         control: &mut C,
+    ) -> Result<PermIndex> {
+        Self::open_directory(dir, perm, control, |blocks, control| {
+            let path = dir.join(format!("{}.seg", perm.name()));
+            if !path.exists() {
+                return Err(Error::Corrupt(format!(
+                    "{}.seg is missing from a segmented index",
+                    perm.name()
+                )));
+            }
+            Segments::open_with(&path, perm, blocks, control, None)
+        })
+    }
+
+    fn open_directory<C: crate::budgeted::BudgetControl>(
+        dir: &Path,
+        perm: Perm,
+        control: &mut C,
+        directory: impl FnOnce(&[BlockMeta], &mut C) -> Result<Segments>,
     ) -> Result<PermIndex> {
         control.check(0)?;
         let path = dir.join(format!("{}.meta", perm.name()));
@@ -1445,22 +1548,12 @@ impl PermIndex {
         } else {
             None
         };
-        let segs = if segmented {
-            let path = dir.join(format!("{}.seg", perm.name()));
-            if !path.exists() {
-                return Err(Error::Corrupt(format!(
-                    "{}.seg is missing from a segmented index",
-                    perm.name()
-                )));
-            }
-            control.charge(std::mem::size_of::<Segments>() as u64 + 32)?;
-            let value = Segments::open_with(&path, perm, &blocks, control)?;
-            Some(Arc::new(value))
-        } else {
-            None
-        };
+        control.charge(std::mem::size_of::<Segments>() as u64 + 32)?;
+        let segs = Arc::new(directory(&blocks, control)?);
         control.charge(64)?;
         Ok(PermIndex {
+            ranges: None,
+            shift: 0,
             perm,
             data,
             blocks: Arc::new(blocks),
@@ -1471,31 +1564,32 @@ impl PermIndex {
     }
 
     pub fn disk_bytes(&self) -> u64 {
-        self.data.as_ref().map_or(0, |d| d.len() as u64)
+        self.range_bytes()
+            + self.data.as_ref().map_or(0, |d| d.len() as u64)
             + (self.blocks.len() * META_BYTES) as u64
-            + self.segs.as_ref().map_or(0, |d| d.map.len() as u64)
+            + self.segs.map.as_slice().len() as u64
     }
 
-    /// Whether the permutation is segmented (index format 3).
+    /// Every stored permutation is segmented. Only the whole-column test decoder differs.
     pub fn segmented(&self) -> bool {
-        self.segs.is_some()
+        self.segs.seg_rows != BLOCK_ROWS
     }
 
     /// The rows `[from, to)` of block `b` that segment `s` holds.
     #[inline]
     pub fn segment_rows(&self, b: usize, s: usize) -> (usize, usize) {
-        let n = self.segs.as_ref().map_or(BLOCK_ROWS, |d| d.seg_rows);
+        let n = self.segs.seg_rows;
         let rows = self.blocks[b].rows as usize;
         ((s * n).min(rows), ((s + 1) * n).min(rows))
     }
 
     /// The segments `[s0, s1)` of block `b` to decode one by one for the rows of the
     /// block with keys in `[lo, hi]`, or `None` when the reader decodes whole columns:
-    /// the permutation is not segmented, the range covers the whole block, it spans more
+    /// the range covers the whole block, it spans more
     /// than a quarter of the block's segments, or the range is dense (spec X07 §6.5).
     /// An exact key can occur in only one segment, independent of prior range reads.
     pub fn segment_span(&self, b: usize, lo: &Key, hi: &Key) -> Option<(usize, usize)> {
-        let d = self.segs.as_ref()?;
+        let d = &self.segs;
         let m = &self.blocks[b];
         if (m.first >= *lo && m.last <= *hi) || (lo != hi && d.dense(b)) {
             return None;
@@ -1535,55 +1629,50 @@ impl PermIndex {
     /// Have readers of block `b` decode it whole from now on: a prefetch found that a
     /// request reads more than a quarter of its segments.
     pub(crate) fn mark_dense(&self, b: usize) {
-        if let Some(d) = &self.segs {
-            d.mark_dense(b);
-        }
+        self.segs.mark_dense(b);
     }
 
     /// Whether readers read block `b` whole from now on.
     #[cfg(test)]
     pub(crate) fn is_dense(&self, b: usize) -> bool {
-        self.segs.as_ref().is_some_and(|d| d.dense(b))
+        self.segs.dense(b)
     }
 
     /// The segments of block `b` a request may read one by one before it reads the block
     /// whole (see [`mark_dense`](Self::mark_dense)).
     pub(crate) fn dense_limit(&self, b: usize) -> usize {
-        self.segs.as_ref().map_or(0, |d| d.dense_limit(b) as usize)
+        self.segs.dense_limit(b) as usize
     }
 
     /// Whether segment `s` of block `b` is the block's last.
     #[inline]
     pub(crate) fn last_segment(&self, b: usize, s: usize) -> bool {
-        self.segs.as_ref().is_none_or(|d| s + 1 >= d.count(b))
+        s + 1 >= self.segs.count(b)
     }
 
-    /// The number of segments of block `b`, or `None` when the permutation is not
-    /// segmented.
+    /// The number of segments of block `b`, or `None` if the block does not exist.
     pub fn segment_count(&self, b: usize) -> Option<usize> {
-        self.segs.as_ref().map(|d| d.count(b))
+        (b < self.blocks.len()).then(|| self.segs.count(b))
     }
 
-    /// The first key of segment `s` of block `b` (the block's first key when the
-    /// permutation is not segmented).
+    /// The first key of segment `s` of block `b`.
     pub fn segment_first(&self, b: usize, s: usize) -> Key {
-        match &self.segs {
-            Some(d) => d.first_key(b, s),
-            None => self.blocks[b].first,
-        }
+        self.segs.first_key(b, s)
     }
 
     /// Ask the kernel for block `b`'s directory entries, before a reader searches them,
     /// once per process: the entries are small and stay in the page cache.
     pub(crate) fn prefetch_directory(&self, b: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        if let Some(d) = &self.segs {
-            let bit = 1u64 << (b % 64);
-            let word = &d.hinted[b / 64];
-            if word.load(Relaxed) & bit == 0 && word.fetch_or(bit, Relaxed) & bit == 0 {
-                let (off, len) = d.span(b);
-                will_need(IoFile::of_perm(self.perm), &d.map, off, len);
-            }
+        let d = &self.segs;
+        if !d.children.is_empty() {
+            return;
+        }
+        let bit = 1u64 << (b % 64);
+        let word = &d.hinted[b / 64];
+        if word.load(Relaxed) & bit == 0 && word.fetch_or(bit, Relaxed) & bit == 0 {
+            let (off, len) = d.span(b);
+            d.map.will_need(IoFile::of_perm(self.perm), off, off + len);
         }
     }
 
@@ -1597,10 +1686,7 @@ impl PermIndex {
     /// The bytes of the frames of segments `[s0, s1)` of block `b` in column `c`:
     /// `(offset, length)`, checked to lie inside the column.
     fn frames_span(&self, b: usize, c: usize, s0: usize, s1: usize) -> Result<(usize, usize)> {
-        let d = self
-            .segs
-            .as_ref()
-            .ok_or_else(|| Error::Corrupt("no segment directory".into()))?;
+        let d = &self.segs;
         let (off, len) = self.column_span(b, c);
         let before: usize = (0..s0).map(|s| d.frame_len(b, s, c)).sum();
         let span: usize = (s0..s1).map(|s| d.frame_len(b, s, c)).sum();
@@ -1685,10 +1771,13 @@ impl PermIndex {
     /// Decode segment `s` of column `c` of block `b`, asking the kernel for its bytes
     /// first when `hint`.
     pub fn decode_segment(&self, b: usize, c: usize, s: usize, hint: bool) -> Result<Col> {
-        let data = self
-            .data
-            .as_ref()
-            .ok_or_else(|| Error::Corrupt("no data".into()))?;
+        let mapping;
+        let data = if let Some(data) = &self.data {
+            data
+        } else {
+            mapping = self.mapping(b)?;
+            &mapping
+        };
         let (off, len) = self.frames_span(b, c, s, s + 1)?;
         if hint {
             will_need(IoFile::of_perm(self.perm), data, off, len);
@@ -1707,7 +1796,19 @@ impl PermIndex {
             crate::ioacct::fault_in(bytes);
         }
         let _decode = crate::ioacct::timer(crate::ioacct::Phase::IndexDecode);
-        decode_column(bytes, r1 - r0)
+        self.restore_column(decode_column(bytes, r1 - r0)?)
+    }
+
+    fn restore_column(&self, mut col: Col) -> Result<Col> {
+        if self.shift != 0 {
+            ranges::restore(
+                &mut Arc::get_mut(&mut col.0)
+                    .expect("newly decoded column")
+                    .values,
+                self.shift,
+            );
+        }
+        Ok(col)
     }
 
     /// The encoded bytes of block `b` (its four columns).
@@ -1782,10 +1883,13 @@ impl PermIndex {
     /// only when `hint`: a pass that has read ahead (see [`ReadAhead`]) has asked already.
     pub fn decode_col_hinted(&self, b: usize, c: usize, hint: bool) -> Result<Col> {
         let m = &self.blocks[b];
-        let data = self
-            .data
-            .as_ref()
-            .ok_or_else(|| Error::Corrupt("no data".into()))?;
+        let mapping;
+        let data = if let Some(data) = &self.data {
+            data
+        } else {
+            mapping = self.mapping(b)?;
+            &mapping
+        };
         let off = m.offset as usize + m.col_len[..c].iter().map(|&l| l as usize).sum::<usize>();
         // this column and the block's later ones, which a scan usually decodes next: one
         // read on a cold file instead of a page fault per page
@@ -1811,34 +1915,35 @@ impl PermIndex {
             crate::ioacct::fault_in(bytes);
         }
         let _decode = crate::ioacct::timer(crate::ioacct::Phase::IndexDecode);
-        match &self.segs {
-            None => decode_column(bytes, m.rows as usize),
-            Some(d) => {
-                // every frame into one buffer, as the block cache keeps it
-                let rows = m.rows as usize;
-                let mut col: Box<[u64]> = vec![0u64; rows].into_boxed_slice();
-                let mut at = 0usize;
-                for (s, out) in col.chunks_mut(d.seg_rows).enumerate() {
-                    let len = d.frame_len(b, s, c);
-                    let frame = bytes.get(at..at + len).ok_or_else(|| {
-                        Error::Corrupt(format!(
-                            "{}.seg: block {b} column {c} frames end past the column",
-                            self.perm.name()
-                        ))
-                    })?;
-                    decode_frame_into(frame, out)?;
-                    at += len;
-                }
-                if at != bytes.len() {
-                    return Err(Error::Corrupt(format!(
-                        "{}.seg: block {b} column {c} frames cover {at} of {} bytes",
-                        self.perm.name(),
-                        bytes.len()
-                    )));
-                }
-                Ok(Col::new(col))
-            }
+        #[cfg(test)]
+        if !self.segmented() {
+            return decode_column(bytes, m.rows as usize);
         }
+        let d = &self.segs;
+        // every frame into one buffer, as the block cache keeps it
+        let rows = m.rows as usize;
+        let mut col: Box<[u64]> = vec![0u64; rows].into_boxed_slice();
+        let mut at = 0usize;
+        for (s, out) in col.chunks_mut(d.seg_rows).enumerate() {
+            let len = d.frame_len(b, s, c);
+            let frame = bytes.get(at..at + len).ok_or_else(|| {
+                Error::Corrupt(format!(
+                    "{}.seg: block {b} column {c} frames end past the column",
+                    self.perm.name()
+                ))
+            })?;
+            decode_frame_into(frame, out)?;
+            ranges::restore(out, self.shift);
+            at += len;
+        }
+        if at != bytes.len() {
+            return Err(Error::Corrupt(format!(
+                "{}.seg: block {b} column {c} frames cover {at} of {} bytes",
+                self.perm.name(),
+                bytes.len()
+            )));
+        }
+        Ok(Col::new(col))
     }
 
     /// Block index range `[lo, hi)` that may contain keys with this prefix
@@ -2045,7 +2150,8 @@ impl BlockCache {
     /// `seg - 1`.
     #[inline]
     fn key(&self, idx: &PermIndex, b: usize, c: usize, seg: u32) -> ColumnKey {
-        (idx.uid, b, seg, self.ns << 8 | c as u32)
+        let (uid, b) = idx.identity(b);
+        (uid, b, seg, self.ns << 8 | c as u32)
     }
 
     /// Whether the cache holds the first column of `mask` of block `b` whole, one lookup
@@ -2147,11 +2253,8 @@ impl BlockCache {
             decoded = true;
         }
         self.count_hits(hits);
-        if decoded
-            && count
-            && let Some(d) = &idx.segs
-        {
-            d.note_sparse_read(b);
+        if decoded && count {
+            idx.segs.note_sparse_read(b);
         }
         Ok(Block {
             cols,
@@ -2528,7 +2631,9 @@ impl WarmColumns<'_> {
         const MIN_SEGMENTS: usize = 32;
         let whole = self.work.len() - self.segments;
         if self.eligible && (whole >= MIN_COLUMNS || self.segments >= MIN_SEGMENTS) {
+            let local = crate::store::tier::LocalOnly::active();
             let decode = |&(b, c, seg): &(usize, u8, u32)| -> Result<()> {
+                let _local = local.then(crate::store::tier::LocalOnly::enter);
                 check()?;
                 // Only check errors propagate: an advisory decode error remains
                 // for the consuming reader to encounter if it needs this column.
@@ -2541,19 +2646,19 @@ impl WarmColumns<'_> {
                 Ok(())
             };
             match decode_pool() {
-                Some(pool) => pool.install(|| self.work.par_iter().try_for_each(decode))?,
+                Some(pool) => crate::store::tier::LocalOnly::parallel(|| {
+                    pool.install(|| self.work.par_iter().try_for_each(decode))
+                })?,
                 None => self.work.iter().try_for_each(decode)?,
             }
             // each segment decoded counts once toward its block's limit, whatever its
             // columns (the work lists a segment's columns one after another), but never
             // reaches it, so that the reader still uses the segments warmed here
-            if let Some(d) = &self.idx.segs {
-                let mut last = None;
-                for &(b, _, seg) in &self.work {
-                    if seg != WHOLE && last != Some((b, seg)) {
-                        last = Some((b, seg));
-                        d.note_warm_read(b);
-                    }
+            let mut last = None;
+            for &(b, _, seg) in &self.work {
+                if seg != WHOLE && last != Some((b, seg)) {
+                    last = Some((b, seg));
+                    self.idx.segs.note_warm_read(b);
                 }
             }
         }
@@ -2570,7 +2675,7 @@ pub(crate) struct PreparedCountWork {
     pub count_calls: usize,
     /// Number of [`BlockMeta`] entries inspected after the binary search.
     pub metadata_reads: usize,
-    /// Number of partial edge segments (or unsegmented edge blocks) decoded.
+    /// Number of partial edge segments decoded.
     pub edge_decodes: usize,
 }
 
@@ -2586,13 +2691,11 @@ impl PermIndex {
     /// Acquire every whole column before discarding the segment choice. If
     /// even one column was evicted, only its candidate frame needs decoding.
     fn point_block(&self, cache: &BlockCache, b: usize, key: &Key) -> Result<Block> {
-        if self.segmented() {
-            if let Some(block) = cache.get_cols_cached(self, b, ALL_COLS) {
-                return Ok(block);
-            }
-            if let Some((s, _)) = self.segment_span(b, key, key) {
-                return cache.get_point_segment(self, b, s);
-            }
+        if let Some(block) = cache.get_cols_cached(self, b, ALL_COLS) {
+            return Ok(block);
+        }
+        if let Some((s, _)) = self.segment_span(b, key, key) {
+            return cache.get_point_segment(self, b, s);
         }
         cache.get(self, b)
     }
@@ -2816,8 +2919,7 @@ impl PermIndex {
                 // allocation and keep the admitted block alive through the visitor.
                 let (start, end) = self.bounded_parts(b, lo_key, hi_key);
                 for part in start..end {
-                    let segment = self.segs.as_ref().map(|_| part);
-                    let block = self.read_part_with(cache, b, segment, mask, control, 0)?;
+                    let block = self.read_part_with(cache, b, part, mask, control, 0)?;
                     let (s, e) = if whole {
                         (0, block.len())
                     } else {
@@ -2889,22 +2991,63 @@ impl PermIndex {
         Ok(true)
     }
 
-    /// Decode one admitted block or segment with only the columns in `mask` under
+    /// Check the column and segment bounds before slicing a mapped frame.
+    /// Prepared reads poll while skipping earlier frames in the column.
+    fn bounded_frame<'a>(
+        &self,
+        data: &'a Mmap,
+        b: usize,
+        column: usize,
+        segment: usize,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<&'a [u8]> {
+        let metadata = &self.blocks[b];
+        let base = usize::try_from(metadata.offset)
+            .ok()
+            .and_then(|base| {
+                metadata.col_len[..column]
+                    .iter()
+                    .try_fold(base, |sum, len| sum.checked_add(*len as usize))
+            })
+            .ok_or_else(|| Error::Corrupt("column offset overflow".into()))?;
+        let mut before = 0usize;
+        for prior in 0..segment {
+            check()?;
+            before = before
+                .checked_add(self.segs.frame_len(b, prior, column))
+                .ok_or_else(|| Error::Corrupt("segment offset overflow".into()))?;
+        }
+        let len = self.segs.frame_len(b, segment, column);
+        if before
+            .checked_add(len)
+            .is_none_or(|end| end > metadata.col_len[column] as usize)
+        {
+            return Err(Error::Corrupt("segment ends past its column".into()));
+        }
+        let offset = base
+            .checked_add(before)
+            .ok_or_else(|| Error::Corrupt("segment offset overflow".into()))?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| Error::Corrupt("segment length overflow".into()))?;
+        data.get(offset..end)
+            .ok_or_else(|| Error::Corrupt("segment ends past the index".into()))
+    }
+
+    /// Decode one admitted segment with only the columns in `mask` under
     /// `preparation`, keeping the workspace reservation alive across `each` and releasing
     /// the decoded block and decompression scratch before releasing the reservation.
     fn with_part_prepared<R, E: From<Error>>(
         &self,
         cache: &BlockCache,
         b: usize,
-        segment: Option<usize>,
+        segment: usize,
         mask: ColMask,
         preparation: &crate::access::Preparation,
         each: impl FnOnce(&Block) -> std::result::Result<R, E>,
     ) -> std::result::Result<R, E> {
-        let rows = segment.map_or(self.blocks[b].rows as usize, |s| {
-            let (start, end) = self.segment_rows(b, s);
-            end - start
-        });
+        let (start, end) = self.segment_rows(b, segment);
+        let rows = end - start;
         let col_count = (mask & ALL_COLS).count_ones() as u64;
         let workspace = (rows as u64)
             .saturating_mul(col_count.saturating_mul(8).saturating_add(20))
@@ -2925,52 +3068,18 @@ impl PermIndex {
                 continue;
             }
             preparation.check()?;
-            let cache_key = cache.key(self, b, column, segment.map_or(WHOLE, |s| s as u32 + 1));
+            let cache_key = cache.key(self, b, column, segment as u32 + 1);
             if let Ok(Some(cached)) = cache.cache.try_get(&cache_key) {
                 cache.count_hits(1);
                 *output = cached;
                 continue;
             }
-            let metadata = &self.blocks[b];
-            let mut offset = usize::try_from(metadata.offset)
-                .ok()
-                .and_then(|base| {
-                    metadata.col_len[..column]
-                        .iter()
-                        .try_fold(base, |sum, length| sum.checked_add(*length as usize))
-                })
-                .ok_or_else(|| Error::Corrupt("prepared column offset overflow".into()))?;
-            let mut length = metadata.col_len[column] as usize;
-            if let (Some(s), Some(directory)) = (segment, &self.segs) {
-                let mut before = 0usize;
-                for prior in 0..s {
-                    preparation.check()?;
-                    before = before
-                        .checked_add(directory.frame_len(b, prior, column))
-                        .ok_or_else(|| Error::Corrupt("prepared segment offset overflow".into()))?;
-                }
-                let frame = directory.frame_len(b, s, column);
-                if before.checked_add(frame).is_none_or(|end| end > length) {
-                    return Err(
-                        Error::Corrupt("prepared segment ends past its column".into()).into(),
-                    );
-                }
-                offset = offset
-                    .checked_add(before)
-                    .ok_or_else(|| Error::Corrupt("prepared segment offset overflow".into()))?;
-                length = frame;
-            }
-            let end = offset
-                .checked_add(length)
-                .ok_or_else(|| Error::Corrupt("prepared column length overflow".into()))?;
-            let frame = self
-                .data
-                .as_ref()
-                .and_then(|data| data.get(offset..end))
-                .ok_or_else(|| Error::Corrupt("prepared column ends past the index".into()))?;
+            let mapping = self.mapping(b)?;
+            let frame = self.bounded_frame(&mapping, b, column, segment, || preparation.check())?;
             *output = decode_point_column_with(frame, rows, &mut scratch, &limit, workspace)
                 .map_err(|error| preparation.sanitize(error))?;
-            crate::ioacct::column_decoded(self.perm, rows, length);
+            *output = self.restore_column(std::mem::replace(output, empty_col()))?;
+            crate::ioacct::column_decoded(self.perm, rows, frame.len());
             preparation.check()?;
             if cache.fill {
                 let _ = cache.cache.try_insert(cache_key, output.clone());
@@ -3065,72 +3174,60 @@ impl PermIndex {
         work: &mut PreparedCountWork,
     ) -> Result<u64> {
         preparation.check()?;
-        if let Some(directory) = &self.segs {
-            let n = directory.count(b);
-            let s0 = partition(n, |s| directory.first_key(b, s) <= *lo_key).saturating_sub(1);
-            let s1 = partition(n, |s| directory.first_key(b, s) <= *hi_key).max(1);
-            let s_last = s1 - 1;
-            let seg_full = |s: usize| {
-                let first_ge = directory.first_key(b, s) >= *lo_key;
-                let last_le = if s + 1 < n {
-                    directory.first_key(b, s + 1) <= *hi_key
-                } else {
-                    self.blocks[b].last <= *hi_key
-                };
-                first_ge && last_le
-            };
-            let s0_full = seg_full(s0);
-            let s_last_full = if s_last == s0 {
-                s0_full
+        let directory = &self.segs;
+        let n = directory.count(b);
+        let s0 = partition(n, |s| directory.first_key(b, s) <= *lo_key).saturating_sub(1);
+        let s1 = partition(n, |s| directory.first_key(b, s) <= *hi_key).max(1);
+        let s_last = s1 - 1;
+        let seg_full = |s: usize| {
+            let first_ge = directory.first_key(b, s) >= *lo_key;
+            let last_le = if s + 1 < n {
+                directory.first_key(b, s + 1) <= *hi_key
             } else {
-                seg_full(s_last)
+                self.blocks[b].last <= *hi_key
             };
-            let first_full = if s0_full { s0 } else { s0 + 1 };
-            let last_full_excl = if s_last_full { s1 } else { s_last };
-            let mut total = if first_full < last_full_excl {
-                let (start_row, _) = self.segment_rows(b, first_full);
-                let (_, end_row) = self.segment_rows(b, last_full_excl - 1);
-                (end_row - start_row) as u64
-            } else {
-                0
-            };
-            if !s0_full {
-                work.edge_decodes += 1;
-                let rows = self.with_part_prepared::<u64, Error>(
-                    cache,
-                    b,
-                    Some(s0),
-                    mask,
-                    preparation,
-                    |block| {
-                        let (s, e) = block.key_range(lo_key, hi_key);
-                        Ok((e - s) as u64)
-                    },
-                )?;
-                total += rows;
-            }
-            if s_last > s0 && !s_last_full {
-                work.edge_decodes += 1;
-                let rows = self.with_part_prepared::<u64, Error>(
-                    cache,
-                    b,
-                    Some(s_last),
-                    mask,
-                    preparation,
-                    |block| {
-                        let (s, e) = block.key_range(lo_key, hi_key);
-                        Ok((e - s) as u64)
-                    },
-                )?;
-                total += rows;
-            }
-            return Ok(total);
+            first_ge && last_le
+        };
+        let s0_full = seg_full(s0);
+        let s_last_full = if s_last == s0 {
+            s0_full
+        } else {
+            seg_full(s_last)
+        };
+        let first_full = if s0_full { s0 } else { s0 + 1 };
+        let last_full_excl = if s_last_full { s1 } else { s_last };
+        let mut total = if first_full < last_full_excl {
+            let (start_row, _) = self.segment_rows(b, first_full);
+            let (_, end_row) = self.segment_rows(b, last_full_excl - 1);
+            (end_row - start_row) as u64
+        } else {
+            0
+        };
+        if !s0_full {
+            work.edge_decodes += 1;
+            let rows =
+                self.with_part_prepared::<u64, Error>(cache, b, s0, mask, preparation, |block| {
+                    let (s, e) = block.key_range(lo_key, hi_key);
+                    Ok((e - s) as u64)
+                })?;
+            total += rows;
         }
-        work.edge_decodes += 1;
-        self.with_part_prepared::<u64, Error>(cache, b, None, mask, preparation, |block| {
-            let (s, e) = block.key_range(lo_key, hi_key);
-            Ok((e - s) as u64)
-        })
+        if s_last > s0 && !s_last_full {
+            work.edge_decodes += 1;
+            let rows = self.with_part_prepared::<u64, Error>(
+                cache,
+                b,
+                s_last,
+                mask,
+                preparation,
+                |block| {
+                    let (s, e) = block.key_range(lo_key, hi_key);
+                    Ok((e - s) as u64)
+                },
+            )?;
+            total += rows;
+        }
+        Ok(total)
     }
 
     /// Point lookup of a full key under `preparation` controls and memory reservation.
@@ -3145,9 +3242,7 @@ impl PermIndex {
         if b >= self.blocks.len() || self.blocks[b].first > *key {
             return Ok(false);
         }
-        let segment = self.segs.as_ref().map(|directory| {
-            partition(directory.count(b), |s| directory.first_key(b, s) <= *key).saturating_sub(1)
-        });
+        let segment = self.segs.containing(b, key);
         let found = self.with_part_prepared::<bool, Error>(
             cache,
             b,
@@ -3164,15 +3259,8 @@ impl PermIndex {
     }
 
     /// A bounded scan visits independent frames, even for a dense block.
-    /// An unsegmented column has just one frame.
     fn bounded_parts(&self, b: usize, lo: &Key, hi: &Key) -> (usize, usize) {
-        self.segs.as_ref().map_or((0, 1), |directory| {
-            let n = directory.count(b);
-            (
-                partition(n, |s| directory.first_key(b, s) <= *lo).saturating_sub(1),
-                partition(n, |s| directory.first_key(b, s) <= *hi).max(1),
-            )
-        })
+        (self.segs.containing(b, lo), self.segs.containing(b, hi) + 1)
     }
 
     /// A permission preparation reads one admitted segment at a time. Cache access
@@ -3200,20 +3288,18 @@ impl PermIndex {
                 if SKIP_FIRST {
                     preparation.check()?;
                     // The next segment's first key also bounds this segment.
-                    let through = self.segs.as_ref().map_or(block_last, |directory| {
-                        if part + 1 < directory.count(b) {
-                            directory.first_key(b, part + 1)[0]
-                        } else {
-                            block_last
-                        }
-                    });
+                    let through = if part + 1 < self.segs.count(b) {
+                        self.segs.first_key(b, part + 1)[0]
+                    } else {
+                        block_last
+                    };
                     if skip_through(through) {
                         continue;
                     }
                 }
-                let segment = self.segs.as_ref().map(|_| part);
+
                 let cont =
-                    self.with_part_prepared(cache, b, segment, ALL_COLS, preparation, |block| {
+                    self.with_part_prepared(cache, b, part, ALL_COLS, preparation, |block| {
                         let (start, end) = block.key_range(lo, hi);
                         preparation.check()?;
                         if start < end {
@@ -3253,9 +3339,7 @@ impl PermIndex {
             return Ok(s < e);
         }
         // Budgeted probes admit only the segment that can contain the key.
-        let segment = self.segs.as_ref().map(|directory| {
-            partition(directory.count(b), |s| directory.first_key(b, s) <= *key).saturating_sub(1)
-        });
+        let segment = self.segs.containing(b, key);
         let block = self.read_part_with(cache, b, segment, ALL_COLS, limit, held)?;
         let (start, end) = block.prefix_range(key);
         Ok(start < end)
@@ -3268,15 +3352,13 @@ impl PermIndex {
         &self,
         cache: &BlockCache,
         b: usize,
-        segment: Option<usize>,
+        segment: usize,
         mask: ColMask,
         limit: &C,
         held: u64,
     ) -> Result<Block> {
-        let rows = segment.map_or(self.blocks[b].rows as usize, |s| {
-            let (start, end) = self.segment_rows(b, s);
-            end - start
-        });
+        let (start, end) = self.segment_rows(b, segment);
+        let rows = end - start;
         // Selected output columns, old+replacement varint scratch and reference-count
         // headers. This is admitted before touching any cache/decode allocation.
         let workspace = (rows as u64)
@@ -3290,58 +3372,22 @@ impl PermIndex {
                 continue;
             }
             limit.check(held.saturating_add(workspace))?;
-            let part = segment.map_or(WHOLE, |s| s as u32 + 1);
+            let part = segment as u32 + 1;
             let cache_key = cache.key(self, b, column, part);
             if let Ok(Some(cached)) = cache.cache.try_get(&cache_key) {
                 cache.count_hits(1);
                 *output = cached;
                 continue;
             }
-            if let Some(s) = segment
-                && let Ok(Some(whole)) = cache.cache.try_get(&cache.key(self, b, column, WHOLE))
-            {
-                let (start, end) = self.segment_rows(b, s);
+            if let Ok(Some(whole)) = cache.cache.try_get(&cache.key(self, b, column, WHOLE)) {
                 *output = Col::from(whole[start..end].to_vec());
                 cache.count_hits(1);
             } else {
                 cache
                     .misses
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let metadata = &self.blocks[b];
-                let mut offset = usize::try_from(metadata.offset)
-                    .ok()
-                    .and_then(|base| {
-                        metadata.col_len[..column]
-                            .iter()
-                            .try_fold(base, |sum, length| sum.checked_add(*length as usize))
-                    })
-                    .ok_or_else(|| Error::Corrupt("bounded point column offset overflow".into()))?;
-                let mut length = metadata.col_len[column] as usize;
-                if let (Some(s), Some(directory)) = (segment, &self.segs) {
-                    let before: usize = (0..s)
-                        .map(|part| directory.frame_len(b, part, column))
-                        .sum();
-                    let frame = directory.frame_len(b, s, column);
-                    if before.checked_add(frame).is_none_or(|end| end > length) {
-                        return Err(Error::Corrupt(
-                            "bounded point segment ends past its column".into(),
-                        ));
-                    }
-                    offset = offset.checked_add(before).ok_or_else(|| {
-                        Error::Corrupt("bounded point segment offset overflow".into())
-                    })?;
-                    length = frame;
-                }
-                let end = offset
-                    .checked_add(length)
-                    .ok_or_else(|| Error::Corrupt("bounded point column length overflow".into()))?;
-                let data = self
-                    .data
-                    .as_ref()
-                    .ok_or_else(|| Error::Corrupt("no data".into()))?;
-                let frame = data.get(offset..end).ok_or_else(|| {
-                    Error::Corrupt("bounded point column ends past the index".into())
-                })?;
+                let mapping = self.mapping(b)?;
+                let frame = self.bounded_frame(&mapping, b, column, segment, || Ok(()))?;
                 *output = decode_point_column_with(
                     frame,
                     rows,
@@ -3349,7 +3395,8 @@ impl PermIndex {
                     limit,
                     held.saturating_add(workspace),
                 )?;
-                crate::ioacct::column_decoded(self.perm, rows, length);
+                *output = self.restore_column(std::mem::replace(output, empty_col()))?;
+                crate::ioacct::column_decoded(self.perm, rows, frame.len());
             }
             if cache.fill {
                 let _ = cache.cache.try_insert(cache_key, output.clone());
@@ -3841,6 +3888,28 @@ mod tests {
     }
 
     #[test]
+    fn empty_permutations_have_a_directory_and_still_require_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        PermWriter::create(dir.path(), Perm::Spo)
+            .unwrap()
+            .finish(dir.path(), Perm::Spo)
+            .unwrap();
+        let stored = PermIndex::open(dir.path(), Perm::Spo).unwrap();
+        for index in [PermIndex::empty(Perm::Spo), stored] {
+            assert!(index.segmented());
+            assert_eq!(index.segment_count(0), None);
+            assert_eq!(index.rows, 0);
+            assert_eq!(index.segs.seg_rows, SEG_ROWS);
+            assert_eq!(index.block_range(&[]), (0, 0));
+        }
+        std::fs::remove_file(dir.path().join(format!("{}.seg", Perm::Spo.name()))).unwrap();
+        assert!(matches!(
+            PermIndex::open(dir.path(), Perm::Spo),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[test]
     fn controlled_index_open_matches_the_plain_open_and_retains_its_charge() {
         use crate::{
             history::{HistoryOptions, ReadLimit},
@@ -3857,7 +3926,7 @@ mod tests {
         };
         let mut budget = ColdBudget::new(limit).unwrap();
         let start = budget.used();
-        let value = PermIndex::open_with(directory, Perm::Spo, true, &mut budget).unwrap();
+        let value = PermIndex::open_with(directory, Perm::Spo, &mut budget).unwrap();
         let charge = budget.used() - start;
         assert_eq!(value.rows, normal.rows);
         assert_eq!(value.blocks.len(), normal.blocks.len());
@@ -3874,7 +3943,7 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            PermIndex::open_with(directory, Perm::Spo, true, &mut low),
+            PermIndex::open_with(directory, Perm::Spo, &mut low),
             Err(Error::BudgetExceeded(_))
         ));
         // Uncapped ReadLimit still honours cancellation and deadline on contains_with
@@ -3976,7 +4045,7 @@ mod tests {
         let (_d3, i3, _d2, i2) = both_layouts(&keys);
         assert_eq!(i3.blocks.len(), i2.blocks.len());
         for b in 0..i3.blocks.len() {
-            let n = i3.segs.as_ref().unwrap().count(b);
+            let n = i3.segs.count(b);
             assert_eq!(n, (i3.blocks[b].rows as usize).div_ceil(SEG_ROWS));
             for c in 0..4 {
                 let whole = i3.decode_col(b, c).unwrap();
@@ -3991,13 +4060,8 @@ mod tests {
             }
         }
         // the directory adds 48 bytes per segment
-        let segs: usize = (0..i3.blocks.len())
-            .map(|b| i3.segs.as_ref().unwrap().count(b))
-            .sum();
-        assert_eq!(
-            i3.segs.as_ref().unwrap().map.len(),
-            SEG_HEADER + segs * SEG_ENTRY
-        );
+        let segs: usize = (0..i3.blocks.len()).map(|b| i3.segs.count(b)).sum();
+        assert_eq!(i3.segs.map.as_slice().len(), SEG_HEADER + segs * SEG_ENTRY);
     }
 
     #[test]
@@ -4093,7 +4157,7 @@ mod tests {
         let (_d3, i3, _d2, _i2) = both_layouts(&keys);
         let cache = BlockCache::new(1 << 26);
         let b = 1;
-        let n = i3.segs.as_ref().unwrap().count(b);
+        let n = i3.segs.count(b);
         let limit = i3.dense_limit(b);
         assert!(limit >= 1 && limit < n);
         // one lookup in each segment of the block, in order
@@ -4177,7 +4241,7 @@ mod tests {
                         &*src.decode_col(b, c).unwrap()
                     );
                 }
-                for s in 0..out.segs.as_ref().unwrap().count(b) {
+                for s in 0..out.segs.count(b) {
                     assert_eq!(out.segment_first(b, s), i3.segment_first(b, s));
                 }
             }

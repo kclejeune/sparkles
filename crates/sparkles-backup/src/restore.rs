@@ -371,6 +371,13 @@ impl Repository {
         )?;
         o.ctl.report(0.02, "downloading");
         self.download(&m, tmp, &o.ctl, reader, lock, space).await?;
+        for generation in manifest::index_generations(&m) {
+            let path = tmp.join(generation).join("meta.json");
+            if std::fs::metadata(&path)?.len() > 64 << 20 {
+                return Err(BackupError::invalid_backup("files", "oversized meta.json").into());
+            }
+            manifest::check_index(&m, generation, &std::fs::read(path)?)?;
+        }
         o.ctl.check()?;
 
         if let Some(paused) = paused {

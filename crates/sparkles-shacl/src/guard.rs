@@ -1458,12 +1458,12 @@ pub enum SetOutcome {
 /// policy is `grandfather`), so no write can commit between the check and the switch.
 pub fn set_config(store: &Store, cfg: Option<ValidationConfig>) -> Result<SetOutcome> {
     let root = store.root().map(Path::to_path_buf);
-    let txn = store.write_as(CommitKind::Transaction);
     let Some(cfg) = cfg.filter(|c| c.mode != GuardMode::Off) else {
+        let _txn = store.write_as(CommitKind::Transaction);
         generic::remove_guard_config(store, root.as_deref())?;
-        drop(txn);
         return Ok(SetOutcome::Removed);
     };
+    let txn = store.guard_config_writer()?;
     let view = Arc::new(txn.view());
     let head = view.commit;
     let (mut guard, summary) = prepare(cfg, root.as_deref(), &view, true)?;

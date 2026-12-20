@@ -1029,7 +1029,7 @@ fn radix_inline_ids_fast_path_and_fallbacks() {
 
     // 8. Non-inline Tag::Vocab must fall back (Ok(None))
     let mut with_vocab = int_ids.clone();
-    with_vocab[n / 2] = Id::vocab(42);
+    with_vocab[n / 2] = Id::new(crate::id::Tag::Vocab, 42);
     assert!(
         sort_positions_by_ids(&ctx, &with_vocab, true)
             .unwrap()
@@ -1646,7 +1646,7 @@ fn parallel_radix_inline_ids_and_colliding_decimals() {
     // 2. Late non-inline Tag::Vocab (past the 64-entry pre-check) must fall back cleanly
     //    across parallel extraction chunks.
     let mut late_vocab = int_ids.clone();
-    late_vocab[n - 1] = Id::vocab(7);
+    late_vocab[n - 1] = Id::new(crate::id::Tag::Vocab, 7);
     pool.install(|| {
         assert!(
             sort_positions_by_ids(&ctx, &late_vocab, true)

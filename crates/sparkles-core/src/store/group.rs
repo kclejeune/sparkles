@@ -197,7 +197,18 @@ impl Coordinator {
 
     /// Check for a healthy idle queue without waiting for a fence.
     pub(super) fn try_idle(&self) -> bool {
-        self.state.try_lock().is_some_and(|state| state.idle())
+        self.check_idle().is_ok()
+    }
+
+    pub(super) fn check_idle(&self) -> Result<()> {
+        let state = self.state.try_lock().ok_or(Error::WriterBusy)?;
+        if state.failed {
+            return Err(Error::Poisoned);
+        }
+        if !state.idle() {
+            return Err(Error::WriterBusy);
+        }
+        Ok(())
     }
 
     /// Wait, without leading a fence, until no commit is in flight: no fence runs, and
@@ -838,7 +849,7 @@ impl Store {
         let path = generation
             .dir
             .as_deref()
-            .filter(|_| self.opts.wal_direct_writes)
+            .filter(|_| self.opts.wal_direct_writes && matches!(io.direct, wal::Direct::Untried))
             .map(|d| d.join("wal.log"));
         // The preallocation was allowed when the last commit queued, before the commits
         // still queued around this prefix were counted. The log and the vocabulary each
@@ -852,15 +863,19 @@ impl Store {
         } else {
             crate::annotations::MAX_PREALLOC
         };
-        let promise = (last.prealloc > 0).then(|| {
-            self.quota
-                .promise(preallocation_promise(last.prealloc, !anns.is_empty()))
-        });
-        let promise = promise.and_then(|promise| {
-            self.reserve_disk(preallocation_promise(last.prealloc, !anns.is_empty()))
-                .ok()
-                .map(|lease| (promise, lease))
-        });
+        // A prefix that overwrites only padding needs no second volume
+        // reservation or free-space sample. Keep the commit reservations
+        // through the write and disable extra padding without a promise,
+        // including on a fallback from direct to buffered I/O.
+        let promise = if last.prealloc > 0
+            && (!anns.is_empty() || last.wal_end > io.alloc || !dvocab.fits_padding(upto))
+        {
+            let bytes = preallocation_promise(last.prealloc, !anns.is_empty());
+            let promise = self.quota.promise(bytes);
+            self.reserve_disk(bytes).ok().map(|lease| (promise, lease))
+        } else {
+            None
+        };
         let prealloc = if promise.is_some() { last.prealloc } else { 0 };
         let ann_prealloc = if promise.is_some() { ann_prealloc } else { 0 };
         dvocab.set_prealloc(prealloc);
@@ -1235,7 +1250,7 @@ impl WriteTxn<'_> {
         // commit back without poisoning the writer, and a failed fence poisons it too, so
         // the record is never taken back: if the commit is recovered, its annotation is
         // there.
-        let (annotation, ann) =
+        let (annotation, ann) = if will_annotate {
             match store.annotate_queued(&c, message, || Some(self.change_lines())) {
                 Ok(a) => a,
                 Err(e) => {
@@ -1247,7 +1262,10 @@ impl WriteTxn<'_> {
                     self.abort_pre_durable(staged_prefixes, fences, armed, !merge_written);
                     return Err(e);
                 }
-            };
+            }
+        } else {
+            (crate::annotations::Annotation::default(), None)
+        };
         let _ = armed;
         debug_assert_eq!(ann.is_some(), will_annotate);
         let family = self.guard.family.clone();
@@ -3235,6 +3253,53 @@ mod tests {
         first.join().unwrap().unwrap();
         for t in waiting {
             t.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn padded_fences_reserve_the_commit_but_no_extra_growth() {
+        for group_commit in [false, true] {
+            for wal_direct_writes in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let opts = StoreOptions {
+                    group_commit,
+                    wal_direct_writes,
+                    wal_prealloc_bytes: 64 << 10,
+                    ..quota_options()
+                };
+                let s = Store::open(dir.path(), opts).unwrap();
+                let (tx, rx) = mpsc::channel();
+                let quota = s.quota.clone();
+                s.set_failpoint(
+                    "group-preallocating",
+                    Some(Arc::new(move |_| {
+                        let queued = quota.queued();
+                        assert!(queued > 0);
+                        tx.send(quota.unwritten() - queued).unwrap();
+                    })),
+                );
+                // Allocate both tails, add a new term inside the padding, then
+                // reuse existing terms without writing the dictionary at all.
+                insert(&s, "seed").unwrap();
+                assert!(rx.try_recv().unwrap() > 0);
+                insert(&s, "second").unwrap();
+                assert_eq!(rx.try_recv().unwrap(), 0);
+                let mut t = speculative(&s);
+                let ids = t
+                    .encode_quad(&quad("seed"), &mut Default::default())
+                    .unwrap();
+                assert!(t.delete(ids).unwrap());
+                t.commit().unwrap();
+                assert_eq!(rx.try_recv().unwrap(), 0);
+                // The WAL still fits but this term cannot fit the vocabulary tail.
+                insert(&s, &"x".repeat(128 << 10)).unwrap();
+                assert!(rx.try_recv().unwrap() > 0);
+                assert_eq!(s.quota.unwritten(), 0);
+                drop(s);
+                let reopened = Store::open(dir.path(), quota_options()).unwrap();
+                assert_eq!(reopened.snapshot().commit, 4);
+                assert_eq!(reopened.snapshot().len(), 2);
+            }
         }
     }
 

@@ -2121,7 +2121,7 @@ fn a_linked_branch_compacts_partially_from_its_upstreams_files() {
     for i in 0..2000 {
         nt.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{}> .\n", i % 50));
     }
-    s.load(&[Source::from_bytes(
+    s.load_base(&[Source::from_bytes(
         nt.into_bytes(),
         crate::io::RdfFormat::NTriples,
         None,
@@ -4549,4 +4549,46 @@ fn r5_p31_merges_of_until_respects_no_wait_and_deadline_under_merges_lock() {
         .branch_info_until("work", &crate::guard::WriteOptions::default())
         .expect("branch_info_until must succeed after merges write lock is released");
     assert_eq!(info.ahead, 1);
+}
+
+#[test]
+fn format6_relink_raises_the_existing_branch_reader_floor() {
+    let (dir, main) = setup();
+    main.compact().unwrap();
+    main.create_branch("dev", &Default::default()).unwrap();
+    let dev = main.branch("dev").unwrap();
+    apply(&dev, "+<urn:dev> <urn:p> <urn:d> .");
+    let expected = dump(&dev);
+    assert!(
+        commit::read_dataset_versions(dev.root().unwrap())
+            .unwrap()
+            .unwrap()
+            .minimum_reader
+            < 15
+    );
+    let o = CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    };
+    main.compact_with(&o).unwrap();
+    apply(&main, "+<urn:extra> <urn:p> <urn:e> .");
+    assert_eq!(main.compact_with(&o).unwrap().mode, "partial");
+    main.relink_branch("dev", &Default::default()).unwrap();
+    assert!(
+        commit::read_dataset_versions(dev.root().unwrap())
+            .unwrap()
+            .unwrap()
+            .minimum_reader
+            >= 15
+    );
+    assert_eq!(dump(&dev), expected);
+    assert_eq!(dev.compact_with(&o).unwrap().mode, "partial");
+    drop(dev);
+    let path = main.root().unwrap().to_path_buf();
+    drop(main);
+    let reopened = Store::open(&path, Default::default()).unwrap();
+    assert_eq!(dump(&reopened.branch("dev").unwrap()), expected);
+    drop(reopened);
+    drop(dir);
 }

@@ -173,6 +173,7 @@ pub fn run(a: IndexArgs, opts: StoreOptions) -> Result<()> {
             if let Some(distance) = distance {
                 cfg.distance = distance;
             }
+            crate::cli::common::prepare_index_base(&ds)?;
             geo.enable(cfg)?
         }
     };

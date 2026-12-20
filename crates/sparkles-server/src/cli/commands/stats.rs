@@ -39,9 +39,35 @@ pub fn run(args: StatsArgs, opts: StoreOptions) -> Result<()> {
         g.meta.format_version,
         if g.vocab.is_fsst() { "fsst" } else { "front" }
     );
-    println!("subjects        {}", g.stats.distinct_subjects);
-    println!("predicates      {}", g.stats.distinct_predicates);
-    println!("objects         {}", g.stats.distinct_objects);
+    // With no base, every live row is in the delta. Count the sorted keys
+    // directly without allocating a vector of all subjects or objects.
+    let mut preds;
+    let (subjects, predicates, objects) = if g.meta.quads == 0 {
+        use sparkles::index::Perm;
+        let distinct = |perm: Perm| {
+            let mut previous = None;
+            s.delta.ins[perm.index()]
+                .iter()
+                .filter(|k| previous.replace(k[0]) != Some(k[0]))
+                .count() as u64
+        };
+        preds = s
+            .delta
+            .predicate_stats()
+            .filter_map(|(p, _)| s.predicate_stat(p))
+            .collect::<Vec<_>>();
+        (distinct(Perm::Spo), preds.len() as u64, distinct(Perm::Osp))
+    } else {
+        preds = g.stats.predicates.clone();
+        (
+            g.stats.distinct_subjects,
+            g.stats.distinct_predicates,
+            g.stats.distinct_objects,
+        )
+    };
+    println!("subjects        {subjects}");
+    println!("predicates      {predicates}");
+    println!("objects         {objects}");
     println!("named graphs    {}", s.graph_ids()?.len());
     if let Some(info) = state::read_reasoning_file(&loc) {
         println!("reasoning       {}", reasoning::status_line(&info, &store));
@@ -53,7 +79,6 @@ pub fn run(args: StatsArgs, opts: StoreOptions) -> Result<()> {
         "disk            {:.1} MiB",
         store.disk_bytes() as f64 / (1 << 20) as f64
     );
-    let mut preds = g.stats.predicates.clone();
     preds.sort_by_key(|p| std::cmp::Reverse(p.count));
     println!("\ntop predicates:");
     for p in preds.iter().take(20) {

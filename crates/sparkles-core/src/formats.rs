@@ -167,7 +167,7 @@ fn list(v: &[u32]) -> String {
 /// rewritten at compaction adds the new format here and keeps the previous one. The
 /// first release reads one format, since the cutoff of spec X16 Phase 1 refuses the
 /// pre-release formats 2 to 4.
-pub const READABLE_INDEX_FORMATS: &[u32] = &[5];
+pub const READABLE_INDEX_FORMATS: &[u32] = &[5, crate::format6::VERSION];
 
 /// The write-ahead log version this build writes for an activated store: a header
 /// record with the magic and this version starts every new `wal.log` (see
@@ -197,7 +197,29 @@ pub const DATASET: FileKind = FileKind {
         crate::jobs::DELIVERY_READER,
         crate::jobs::ANALYSIS_READER,
         crate::store::source_manifests::READER,
+        crate::format6::READER,
+        crate::store::tier::READER,
     ],
+};
+
+/// Physical proof of an immutable object version for one Format 6 range.
+pub const TIER_RECEIPT: FileKind = FileKind {
+    id: "tier-receipt",
+    files: "gen-*/*.tier",
+    marker: "`format`",
+    class: Class::Primary,
+    writes: 1,
+    reads: &[1],
+};
+
+/// The private cache must never be cleaned by a reader of an older layout.
+pub const SEGMENT_CACHE: FileKind = FileKind {
+    id: "segment-cache",
+    files: "cache.json",
+    marker: "`format`",
+    class: Class::Derived,
+    writes: 1,
+    reads: &[1],
 };
 
 /// A generation's index: `gen-*/meta.json` and the permutation and vocabulary files.
@@ -222,6 +244,16 @@ pub const VOCAB_INDEX: FileKind = FileKind {
     class: Class::Primary,
     writes: 2,
     reads: &[1, 2],
+};
+
+/// The optional off-grid labels of a Format 6 vocabulary partition.
+pub const VOCAB_IDS: FileKind = FileKind {
+    id: "vocab-ids",
+    files: "gen-*/v-*.ids",
+    marker: "SPKVIDS followed by NUL and a little-endian version",
+    class: Class::Primary,
+    writes: 1,
+    reads: &[1],
 };
 
 /// The FSST symbol tables of a generation's vocabulary (spec X11 Phase 2a), present
@@ -795,6 +827,9 @@ pub const KINDS: &[&FileKind] = &[
     &DATASET,
     &INDEX,
     &VOCAB_INDEX,
+    &VOCAB_IDS,
+    &TIER_RECEIPT,
+    &SEGMENT_CACHE,
     &VOCAB_FSST,
     &NUMERIC_COLUMN,
     &PATTERNS,
@@ -1789,9 +1824,9 @@ mod tests {
 
     #[test]
     fn refusals_say_what_to_do() {
-        let e = INDEX.refuse("gen-0003", 6, Some("0.4.0")).to_string();
+        let e = INDEX.refuse("gen-0003", 7, Some("0.4.0")).to_string();
         assert!(
-            e.contains("index version 6, written by Sparkles 0.4.0"),
+            e.contains("index version 7, written by Sparkles 0.4.0"),
             "{e}"
         );
         assert!(e.contains("newer release"), "{e}");

@@ -769,7 +769,11 @@ fn undecodable_values_cannot_disappear_from_an_aggregate_or_pass_a_negated_range
     let (data, ids) =
         crate::data::DataGraph::new(store.snapshot(), None, &[], &[], &shapes).unwrap();
     let engine = Engine::new(&shapes, &data, ids, &Default::default()).unwrap();
-    for bad in [Id::vocab(999), Id::delta(999), Id::local(999)] {
+    for bad in [
+        Id::new(sparkles_core::id::Tag::Vocab, 999),
+        Id::delta(999),
+        Id::local(999),
+    ] {
         for expr in focus + 1..shapes.exprs.len() {
             assert!(
                 engine

@@ -605,54 +605,30 @@ impl super::Generation {
                 + name.len() as u64
                 + dir.as_os_str().len() as u64,
         )?;
-        let bytes = control.read_file(&dir.join("meta.json"))?;
-        // Preserve the existing version-first refusal, including a future metadata
-        // shape. Under accounting control, both passes use the same controlled reader.
-        let version: Loaded<serde_json::Value> = control.json(&bytes, "meta.json")?;
-        let number = version
-            .value
-            .get("format_version")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| {
-                Error::Corrupt("meta.json: format_version is missing or not a u32".into())
-            })?;
-        let dir_label = (!C::ACCOUNTS).then(|| dir.display().to_string());
-        let label = dir_label.as_deref().unwrap_or("historical generation");
-        crate::formats::INDEX.check(label, number, written_by)?;
-        builder::check_features_listed(&version.value, "meta.json")?;
-        let meta: Loaded<builder::IndexMeta> = if C::ACCOUNTS {
-            drop(version.value);
-            control.release(version.charge);
-            let meta = control.json(&bytes, "meta.json")?;
-            control.drop_vec(bytes);
-            meta
-        } else {
-            control.drop_vec(bytes);
-            Loaded {
-                value: control.value(version.value, "meta.json")?,
-                charge: 0,
-            }
-        };
+        let path = dir.join("meta.json");
+        let md = std::fs::symlink_metadata(&path)?;
+        if !md.is_file() || md.len() > crate::format6::LIMIT {
+            return Err(Error::Corrupt("invalid meta.json size or file type".into()));
+        }
+        let bytes = control.read_file(&path)?;
+        let meta = crate::format6::parse(&bytes, "meta.json", written_by, control)?;
+        control.drop_vec(bytes);
         let meta = if C::ACCOUNTS {
-            // check_features only allocates on an unsupported-feature error. Its
-            // payloads and output remain covered by the admitted metadata parse lease.
-            for feature in &meta.value.features {
-                control.check(0)?;
-                builder::check_features(
-                    "historical generation",
-                    std::slice::from_ref(feature),
-                    written_by,
-                )?;
-            }
             retain_meta(meta, control)?
         } else {
-            builder::check_features(label, &meta.value.features, written_by)?;
             meta.value
         };
+        if let Some(d) = &meta.directory {
+            d.verify(dir, false, || control.check(0))?;
+        }
         let bytes = control.read_file(&dir.join("stats.json"))?;
         let stats: Loaded<builder::Stats> = control.json(&bytes, "stats.json")?;
         control.drop_vec(bytes);
+        if meta.directory.is_some() && stats.value.quads != meta.quads {
+            return Err(Error::Corrupt(
+                "stats.json disagrees with the generation".into(),
+            ));
+        }
         let stats = if C::ACCOUNTS {
             retain_stats(stats, control)?
         } else {
@@ -661,11 +637,14 @@ impl super::Generation {
             }
             stats.value
         };
-        let vocab = crate::vocab::Vocab::open_with(
-            dir,
-            meta.has_feature(builder::FEATURE_FSST_VOCAB),
-            control,
-        )?;
+        let vocab = match &meta.directory {
+            Some(d) => crate::vocab::Vocab::open_partitioned(dir, d, control)?,
+            None => crate::vocab::Vocab::open_with(
+                dir,
+                meta.has_feature(builder::FEATURE_FSST_VOCAB),
+                control,
+            )?,
+        };
         control.charge(64)?;
         let vocab = Arc::new(vocab.value);
         let dvocab = match dvocab {
@@ -678,9 +657,10 @@ impl super::Generation {
         control.reserve(&mut perms, Perm::ALL.len())?;
         for perm in Perm::ALL {
             control.check(0)?;
-            perms.push(crate::index::PermIndex::open_with(
-                dir, perm, true, control,
-            )?);
+            perms.push(match &meta.directory {
+                Some(d) => crate::index::PermIndex::open_ranges(dir, perm, d, control)?,
+                None => crate::index::PermIndex::open_with(dir, perm, control)?,
+            });
         }
         // Pattern opening maps immutable data and decodes at most two fixed table
         // descriptors. Bound its wrappers and optional diagnostic before opening.
@@ -738,9 +718,7 @@ impl super::Generation {
             crate::store::RDF_REIFIES_UNRESOLVED
         } else {
             vocab
-                .find(crate::reifiers::RDF_REIFIES_KEY)
-                .ok()
-                .map(crate::id::Id::vocab)
+                .find_id(crate::reifiers::RDF_REIFIES_KEY)
                 .or_else(|| {
                     dvocab
                         .value
@@ -803,6 +781,9 @@ fn retain_meta<C: crate::budgeted::BudgetControl>(
         retained = retained
             .checked_add(why.capacity() as u64)
             .ok_or_else(|| budget.exhausted())?;
+    }
+    if meta.directory.is_some() {
+        return Ok(loaded.value);
     }
     retain_parse(loaded, retained, budget)
 }
@@ -1277,7 +1258,10 @@ mod tests {
                 assert_eq!(loaded.value.perm(perm).rows, normal.perm(perm).rows);
             }
             for id in 0..normal.vocab.len() {
-                assert_eq!(loaded.value.vocab.get(id), normal.vocab.get(id));
+                assert_eq!(
+                    loaded.value.vocab.get(crate::vocab::VocabRank(id)),
+                    normal.vocab.get(crate::vocab::VocabRank(id))
+                );
             }
             drop(loaded.value);
             budget.release(loaded.charge);
@@ -1376,12 +1360,15 @@ mod tests {
 
         // Encountering a non-rdf:reifies triple term resolves the sentinel once instead of
         // leaving it unresolved and re-decoding on every subsequent triple-term quad.
-        let expected_pred =
-            crate::id::Id::vocab(loaded.value.vocab.find(b"<urn:ev:expectedTriple").unwrap());
-        let tt_id = (0..loaded.value.vocab.len())
-            .find(|&id| loaded.value.vocab.is_triple(id))
-            .map(crate::id::Id::vocab)
+        let expected_pred = loaded
+            .value
+            .vocab
+            .find_id(b"<urn:ev:expectedTriple")
             .unwrap();
+        let tt_id = loaded
+            .value
+            .vocab
+            .id_for_rank(crate::vocab::VocabRank(loaded.value.vocab.first_triple()));
         let limit = budget.owned_limit().unwrap();
         assert!(
             loaded
@@ -1514,7 +1501,7 @@ mod tests {
             let p = normal.perm(perm);
             assert_eq!(p.blocks.len(), 1);
             assert_eq!(p.blocks.capacity(), 1);
-            let segs = p.segs.as_ref().expect("segmented");
+            let segs = &p.segs;
             assert_eq!(segs.start_len_and_capacity(), (2, 2));
         }
         let options = HistoryOptions::default();
@@ -1546,16 +1533,13 @@ mod tests {
         drop(loaded.value);
         budget.release(loaded.charge);
 
-        // Repeat a known JSON key ("quads") as `builder::read_index_meta` accepts via `Value`.
         let meta_path = dir.path().join("meta.json");
         let raw = std::fs::read_to_string(&meta_path).unwrap();
         let needle = "\"quads\":";
         let pos = raw.find(needle).expect("quads field present");
         let duplicated = format!("{}\"quads\": 0, {}", &raw[..pos], &raw[pos..]);
         std::fs::write(&meta_path, duplicated).unwrap();
-        let expected = builder::read_index_meta(dir.path(), None).unwrap();
-        let opened = super::super::Generation::open_sealed(dir.path(), "gen-0001").unwrap();
-        assert_eq!(opened.meta.quads, expected.quads);
-        assert_eq!(opened.meta.features, expected.features);
+        assert!(builder::read_index_meta(dir.path(), None).is_err());
+        assert!(super::super::Generation::open_sealed(dir.path(), "gen-0001").is_err());
     }
 }

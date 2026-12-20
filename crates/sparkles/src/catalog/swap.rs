@@ -434,6 +434,9 @@ fn swap(
     if let Err(err) = check_marker_paths(&root, keep_replaced) {
         return Err(reopen_after(st, name, err));
     }
+    if let Err(e) = crate::store::Store::pin_before_root_move(&root) {
+        return Err(reopen_after(st, name, BackupError::internal(e.to_string())));
+    }
     if let Err(e) = std::fs::rename(&root, &replaced) {
         let err = io("moving aside", &root, e);
         return Err(reopen_after(st, name, err));

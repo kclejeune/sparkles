@@ -698,7 +698,7 @@ impl Columns {
     }
 
     fn column(&self, b: usize, c: usize, buf: &mut Vec<u8>) -> Result<crate::index::Col> {
-        let (Some(file), Some(segs)) = (&self.file, &self.segs) else {
+        let Some(file) = &self.file else {
             return self.decode_col(b, c);
         };
         let m = &self.blocks[b];
@@ -718,9 +718,9 @@ impl Columns {
         file.read_exact_at(buf, off)?;
         let mut out = vec![0; rows];
         let mut bytes = buf.as_slice();
-        for (s, dst) in out.chunks_mut(segs.seg_rows).enumerate() {
+        for (s, dst) in out.chunks_mut(self.segs.seg_rows).enumerate() {
             let (frame, rest) = bytes
-                .split_at_checked(segs.frame_len(b, s, c))
+                .split_at_checked(self.segs.frame_len(b, s, c))
                 .ok_or_else(bad)?;
             crate::index::decode_frame_into(frame, dst)?;
             bytes = rest;
@@ -1180,7 +1180,11 @@ mod tests {
         let mut population = 0;
         let exact: Vec<_> = (1..=4096u64)
             .map(|i| {
-                let hash = sig_hash(&[1, i + 1, in_item(Id::vocab(i).0).unwrap()]);
+                let hash = sig_hash(&[
+                    1,
+                    i + 1,
+                    in_item(Id::new(crate::id::Tag::Vocab, i).0).unwrap(),
+                ]);
                 let count = 10000 / i;
                 population += count;
                 for _ in 0..count {

@@ -10,7 +10,7 @@ fn page() -> (QueryResult, Arc<pool::QueryPool>, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path(), StoreOptions::default()).unwrap();
     store
-        .load(&[Source::from_bytes(
+        .load_base(&[Source::from_bytes(
             format!(
                 "<urn:s0> <urn:p> \"{}\" .\n<urn:s1> <urn:p> \"{}\" .\n<urn:s2> <urn:p> \"{}\" .",
                 "x".repeat(64 << 10),

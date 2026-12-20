@@ -22,6 +22,7 @@ pub(crate) use sync::{LazySync, PendingSync};
 use crate::budgeted::{BudgetControl, Control, Unlimited};
 use crate::disk::WritebackFile;
 use crate::error::Result;
+use crate::id::{Id, PAYLOAD_MASK, Tag};
 use crate::ioacct::{self, IoFile, Phase};
 use memmap2::Mmap;
 use rustc_hash::FxHashMap;
@@ -32,6 +33,35 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 pub const FC_BLOCK: usize = 16;
+
+/// Zero-based position in key order, independent of the stored identifier.
+///
+/// ```compile_fail
+/// use sparkles_core::{id::Id, vocab::Vocab};
+/// let vocab = Vocab::empty();
+/// vocab.id_at(Id::delta(0).payload());
+/// ```
+///
+/// ```compile_fail
+/// use sparkles_core::{id::Id, vocab::Vocab};
+/// Vocab::empty().get(Id::delta(0).payload());
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(transparent)]
+pub struct VocabRank(pub u64);
+
+impl VocabRank {
+    /// A Format 5 writer assigns consecutive labels. Never truncate a high bit
+    /// into a different label, even at an exclusive scan boundary.
+    #[inline]
+    pub(crate) fn format5_id(self) -> Option<Id> {
+        (self.0 <= PAYLOAD_MASK).then(|| Id::new(Tag::Vocab, self.0))
+    }
+}
+
+mod ids;
+pub(crate) use ids::VocabIds;
+mod partition;
 
 /// The room past a key that a checked decode reserves for an FSST suffix.
 const FSST_ROOM: usize = 64;
@@ -82,6 +112,7 @@ fn partition_point_by(n: usize, pred: impl Fn(usize) -> bool) -> usize {
 ///
 /// Both versions are required to agree with the mapped vocabulary. Version 2
 /// also binds all framed entries to a SHA-256 digest in the header.
+#[derive(Default)]
 struct Sparse {
     /// the keys, one after another
     keys: Vec<u8>,
@@ -189,8 +220,13 @@ impl Sparse {
         Ok(out)
     }
 
-    fn open<C: BudgetControl>(path: &Path, vocab: &Vocab, control: &mut C) -> Result<Option<Self>> {
-        let wire = Bytes::open(path, false).map_err(|error| match error {
+    fn open<C: BudgetControl>(
+        path: &Path,
+        vocab: &Vocab,
+        control: &mut C,
+        descriptor: Option<&crate::format6::File>,
+    ) -> Result<Self> {
+        let wire = Bytes::open(path, false, descriptor).map_err(|error| match error {
             crate::Error::Io(e) => missing_index(path, &e),
             other => other,
         })?;
@@ -206,15 +242,14 @@ impl Sparse {
             )
         };
         match parse(control, true) {
-            Ok(Some(value)) => Ok(Some(value)),
+            Ok(Some(value)) => Ok(value),
             result => {
                 // The failed decoder dropped all of its private storage. A
                 // bounded reader can still validate mapped entries in place.
                 control.release(control.used() - before);
                 match result {
                     Err(crate::Error::BudgetExceeded(_)) if C::ACCOUNTS => {
-                        parse(control, false)?.ok_or_else(|| mismatched_index(path))?;
-                        Ok(None)
+                        parse(control, false)?.ok_or_else(|| mismatched_index(path))
                     }
                     Err(error) => Err(error),
                     _ => Err(mismatched_index(path)),
@@ -296,7 +331,7 @@ impl Sparse {
                 starts,
                 offsets,
                 hinted: admit!(control.filled(count.div_ceil(64))),
-                warm_keys: admit!(control.filled(if retain { WARM_KEY_SLOTS } else { 0 })),
+                warm_keys: admit!(control.filled(if count > 0 { WARM_KEY_SLOTS } else { 0 })),
             };
             let mut previous = None;
             for group in 0..n {
@@ -377,34 +412,39 @@ pub(crate) fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
     }
 }
 
-enum Bytes {
-    Map(Mmap),
+pub(crate) enum Bytes {
+    Map(Arc<Mmap>),
     Vec(Vec<u8>),
 }
 impl Bytes {
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Bytes::Map(m) => m,
             Bytes::Vec(v) => v,
         }
     }
     /// Map the file, for random access when `random` (see [`crate::index::io_hints`]).
-    fn open(path: &Path, random: bool) -> Result<Bytes> {
+    fn open(path: &Path, random: bool, descriptor: Option<&crate::format6::File>) -> Result<Bytes> {
+        if let Some(file) = descriptor {
+            return Ok(Bytes::Map(crate::format6::mappings::acquire(
+                path, file, false,
+            )?));
+        }
         let f = File::open(path)?;
         if f.metadata()?.len() == 0 {
             return Ok(Bytes::Vec(Vec::new()));
         }
         if random {
-            return Ok(Bytes::Map(crate::index::map_random(&f)?));
+            return Ok(Bytes::Map(Arc::new(crate::index::map_random(&f)?)));
         }
         // SAFETY: Sparkles publishes index and vocabulary generation files once and never
         // modifies them in place; this read-only mapping assumes no external process
         // modifies or truncates the file while mapped.
-        Ok(Bytes::Map(unsafe { Mmap::map(&f)? }))
+        Ok(Bytes::Map(Arc::new(unsafe { Mmap::map(&f)? })))
     }
 
     /// Ask for bytes `[start, end)` to be read ahead (a mapped file only).
-    fn will_need(&self, file: IoFile, start: usize, end: usize) {
+    pub(crate) fn will_need(&self, file: IoFile, start: usize, end: usize) {
         if let Bytes::Map(m) = self {
             crate::index::will_need(file, m, start, end.saturating_sub(start));
         }
@@ -715,6 +755,9 @@ fn compare_bytes_with<S: BlockScratch<E>, E>(
 
 /// Sorted, front-coded, memory-mapped vocabulary.
 pub struct Vocab {
+    metadata: crate::format6::mappings::Metadata,
+    labels: Option<VocabIds>,
+    parts: Vec<partition::Part>,
     data: Bytes,
     offsets: Bytes,
     len: u64,
@@ -722,8 +765,9 @@ pub struct Vocab {
     /// which sort before IRI keys (`<…`)
     first_iri: u64,
     first_triple: u64,
-    /// the sparse index of the blocks' first keys, when the generation has one
-    sparse: Option<Sparse>,
+    /// Every open validates the directory. An empty directory uses mapped
+    /// offsets for lookup when the budget cannot retain the group keys.
+    sparse: Sparse,
     /// Bulk decodes hint a block once per mapping, not on every warm export.
     /// Like sparse lookup hints, these are advisory. Evicted pages still fault in.
     prefetched: Box<[AtomicU64]>,
@@ -762,13 +806,26 @@ impl Entry {
 
 impl Vocab {
     pub(crate) fn resident_bytes(&self) -> u64 {
-        let sparse = self.sparse.as_ref().map_or(0, |s| {
-            s.keys.capacity() as u64
-                + s.starts.capacity() as u64 * 4
-                + s.offsets.capacity() as u64 * 8
-                + (s.hinted.len() + s.warm_keys.len()) as u64 * 8
-        });
-        sparse
+        if !self.parts.is_empty() {
+            return self
+                .parts
+                .iter()
+                .map(|p| {
+                    p.vocab.resident_bytes()
+                        + p.last.capacity() as u64
+                        + size_of::<partition::Part>() as u64
+                })
+                .sum::<u64>()
+                + self
+                    .num
+                    .as_ref()
+                    .map_or(0, numeric::NumColumn::resident_bytes);
+        }
+        let s = &self.sparse;
+        s.keys.capacity() as u64
+            + s.starts.capacity() as u64 * 4
+            + s.offsets.capacity() as u64 * 8
+            + (s.hinted.len() + s.warm_keys.len()) as u64 * 8
             + self.prefetched.len() as u64 * 8
             + self
                 .num
@@ -781,12 +838,15 @@ impl Vocab {
     }
     pub fn empty() -> Vocab {
         Vocab {
+            metadata: Default::default(),
             data: Bytes::Vec(Vec::new()),
             offsets: Bytes::Vec(Vec::new()),
             len: 0,
             first_iri: 0,
             first_triple: 0,
-            sparse: None,
+            labels: None,
+            parts: Vec::new(),
+            sparse: Sparse::default(),
             prefetched: Box::new([]),
             num: None,
             fsst: None,
@@ -838,7 +898,7 @@ impl Vocab {
         }
         let mut pos = self.data.as_slice().len() as u64;
         let last = self
-            .get(self.len - 1)
+            .get(VocabRank(self.len - 1))
             .ok_or_else(|| crate::Error::Corrupt("invalid final vocabulary key".into()))?;
         let mut previous = last.as_slice();
         let mut header = Vec::with_capacity(20);
@@ -890,6 +950,9 @@ impl Vocab {
 
     /// Whether the suffixes are FSST-coded.
     pub fn is_fsst(&self) -> bool {
+        if !self.parts.is_empty() {
+            return self.parts.iter().any(|p| p.vocab.is_fsst());
+        }
         self.fsst.is_some()
     }
 
@@ -901,6 +964,9 @@ impl Vocab {
     /// Whether entry `id` stores an FSST-coded suffix (test helper).
     #[cfg(test)]
     pub(crate) fn is_entry_coded(&self, id: u64) -> bool {
+        if let Some((v, r)) = self.local(id) {
+            return v.is_entry_coded(r);
+        }
         if !self.is_fsst() || id >= self.len {
             return false;
         }
@@ -920,6 +986,12 @@ impl Vocab {
     /// Open the vocabulary in `dir`, whose suffixes are FSST-coded when `fsst` (and then
     /// `vocab.fsst` must be there).
     pub fn open_codec(dir: &Path, fsst: bool) -> Result<Vocab> {
+        if dir.join("meta.json").try_exists()?
+            && let Some(d) = crate::builder::read_index_meta(dir, None)?.directory
+        {
+            d.verify(dir, false, || Ok(()))?;
+            return Ok(Self::open_partitioned(dir, &d, &mut Unlimited)?.value);
+        }
         Ok(Self::open_with(dir, fsst, &mut Unlimited)?.value)
     }
 
@@ -928,12 +1000,23 @@ impl Vocab {
         fsst: bool,
         control: &mut C,
     ) -> crate::error::Result<crate::store::cold::Loaded<Vocab>> {
+        Self::open_local(&dir.join("vocab"), fsst, true, false, None, control)
+    }
+
+    fn open_local<C: BudgetControl>(
+        stem: &Path,
+        fsst: bool,
+        numeric: bool,
+        partition: bool,
+        member: Option<&crate::format6::Partition>,
+        control: &mut C,
+    ) -> Result<crate::store::cold::Loaded<Vocab>> {
         use crate::error::Error;
         control.check(0)?;
         let start = control.used();
         let tables = if fsst {
-            if C::ACCOUNTS {
-                let path = dir.join(fsst::FILE);
+            if C::ACCOUNTS || partition {
+                let path = stem.with_extension("fsst");
                 let version = fsst::file_version(&path)?;
                 control.check(0)?;
                 crate::formats::VOCAB_FSST.check(fsst::FILE, version, None)?;
@@ -948,7 +1031,7 @@ impl Vocab {
                 control.drop_vec(bytes);
                 Some(Box::new(tables))
             } else {
-                Some(Box::new(fsst::Tables::read(dir)?))
+                Some(Box::new(fsst::Tables::read(stem.parent().unwrap())?))
             }
         } else {
             None
@@ -959,9 +1042,9 @@ impl Vocab {
         // one range of the offsets, which are mapped for random access too. Without it, a
         // binary search steps through the whole offsets file, which is small next to the
         // data and read in windows.
-        let data = Bytes::open(&dir.join("vocab.dat"), true)?;
-        let off_path = dir.join("vocab.off");
-        let offsets = Bytes::open(&off_path, true)?;
+        let data = Bytes::open(&stem.with_extension("dat"), true, member.map(|p| &p.dat))?;
+        let off_path = stem.with_extension("off");
+        let offsets = Bytes::open(&off_path, true, member.map(|p| &p.off))?;
         let off = offsets.as_slice();
         if off.is_empty() || !off.len().is_multiple_of(8) {
             return Err(Error::Corrupt("vocabulary offset length".into()));
@@ -976,7 +1059,7 @@ impl Vocab {
         // Keep the normal mmap lazy. A cold reader validates the full
         // directory under its controls, including when the sparse index
         // cannot fit and lookups must rely on these offsets alone.
-        if C::ACCOUNTS {
+        if C::ACCOUNTS || partition {
             let mut previous = None;
             for (i, raw) in off.as_chunks::<8>().0[..blocks].iter().enumerate() {
                 if i.is_multiple_of(4096) {
@@ -993,24 +1076,43 @@ impl Vocab {
         }
         let prefetched = control.filled(blocks.div_ceil(64))?;
         let mut vocab = Vocab {
+            metadata: Default::default(),
             data,
             offsets,
             len,
             first_iri: 0,
             first_triple: 0,
-            sparse: None,
+            labels: None,
+            parts: Vec::new(),
+            sparse: Sparse::default(),
             prefetched,
             num: None,
             fsst: tables,
             max_block_bytes: std::sync::OnceLock::new(),
         };
-        vocab.sparse = Sparse::open(&dir.join("vocab.idx"), &vocab, control)?;
-        if C::ACCOUNTS {
+        vocab.sparse = Sparse::open(
+            &stem.with_extension("idx"),
+            &vocab,
+            control,
+            member.map(|p| &p.idx),
+        )?;
+        if C::ACCOUNTS || partition {
             // Type boundaries need one byte, not a reconstructed giant literal.
             vocab.first_iri = vocab.boundary_with(b'<', control)?;
             vocab.first_triple = vocab.boundary_with(b'(', control)?;
             let before = control.used();
-            vocab.num = match numeric::NumColumn::open_with(dir, len, vocab.first_triple, control) {
+            vocab.num = match if numeric {
+                numeric::NumColumn::open_path(
+                    &stem.with_extension("num"),
+                    len,
+                    vocab.first_triple,
+                    control,
+                    before,
+                    member.and_then(|p| p.num.as_ref()),
+                )
+            } else {
+                Ok(None)
+            } {
                 Ok(loaded) => loaded.map(|loaded| loaded.value),
                 Err(crate::Error::BudgetExceeded(_)) => {
                     // Numeric values can be decoded from keys when this optional
@@ -1029,7 +1131,8 @@ impl Vocab {
                 )
             };
             (vocab.first_iri, vocab.first_triple) = (boundary(b"<")?, boundary(b"(")?);
-            vocab.num = numeric::NumColumn::open(dir, vocab.len, vocab.first_triple);
+            vocab.num =
+                numeric::NumColumn::open(stem.parent().unwrap(), vocab.len, vocab.first_triple);
         }
         control.check(0)?;
         Ok(crate::store::cold::Loaded {
@@ -1133,25 +1236,74 @@ impl Vocab {
     pub fn len(&self) -> u64 {
         self.len
     }
-    /// Is base id `id` an IRI (as opposed to a literal)? O(1) thanks to the sort order.
-    #[inline]
-    pub fn is_iri(&self, id: u64) -> bool {
-        id >= self.first_iri
+    pub(crate) fn ids(&self) -> VocabIds {
+        self.labels
+            .clone()
+            .unwrap_or_else(|| VocabIds::format5(self.len))
     }
-    /// The first base id of an RDF 1.2 triple term: the literals come before it.
+
+    /// Translate a stored identifier to a position in this vocabulary.
+    #[inline]
+    pub fn rank(&self, id: Id) -> Option<VocabRank> {
+        self.labels
+            .as_ref()
+            .map_or_else(|| VocabIds::format5(self.len).rank(id), |m| m.rank(id))
+    }
+
+    /// Missing identifiers must fail a point read, including a batched read.
+    /// The exclusive end is outside every key and numeric column.
+    #[inline]
+    pub fn rank_or_end(&self, id: Id) -> VocabRank {
+        self.rank(id).unwrap_or(VocabRank(self.len))
+    }
+
+    /// Translate a position to its stored identifier. The exclusive end has no id.
+    #[inline]
+    pub fn id_at(&self, rank: VocabRank) -> Option<Id> {
+        self.labels
+            .as_ref()
+            .map_or_else(|| VocabIds::format5(self.len).id(rank), |m| m.id(rank))
+    }
+
+    /// Resolve an occupied rank returned by this vocabulary's own search or scan.
+    #[inline]
+    pub fn id_for_rank(&self, rank: VocabRank) -> Id {
+        self.id_at(rank).expect("occupied vocabulary rank")
+    }
+
+    /// End-of-vocabulary sorts before all delta identifiers. Do not encode
+    /// an exclusive rank as though it named a key.
+    pub(crate) fn bound(&self, rank: VocabRank) -> Id {
+        self.id_at(rank).unwrap_or_else(|| Id::delta(0))
+    }
+
+    /// Look up an identifier without exposing its position in key order.
+    pub fn find_id(&self, key: &[u8]) -> Option<Id> {
+        self.find(key)
+            .ok()
+            .and_then(|rank| self.id_at(VocabRank(rank)))
+    }
+
+    /// Is this an occupied base-vocabulary IRI?
+    #[inline]
+    pub fn is_iri(&self, id: Id) -> bool {
+        self.rank(id).is_some_and(|rank| rank.0 >= self.first_iri)
+    }
+    /// The first rank of an RDF 1.2 triple term: the literals come before it.
     #[inline]
     pub fn first_triple(&self) -> u64 {
         self.first_triple
     }
-    /// The first base id of an IRI: the triple terms come before it.
+    /// The first rank of an IRI: the triple terms come before it.
     #[inline]
     pub fn first_iri(&self) -> u64 {
         self.first_iri
     }
     /// Is base id `id` an RDF 1.2 triple term?
     #[inline]
-    pub fn is_triple(&self, id: u64) -> bool {
-        id >= self.first_triple && id < self.first_iri
+    pub fn is_triple(&self, id: Id) -> bool {
+        self.rank(id)
+            .is_some_and(|rank| rank.0 >= self.first_triple && rank.0 < self.first_iri)
     }
     pub(crate) fn has_triples(&self) -> bool {
         self.first_triple < self.first_iri
@@ -1159,6 +1311,14 @@ impl Vocab {
     /// Conservative O(1)-cached upper bound on the byte length of any single decoded key
     /// in this vocabulary, derived from the largest block span (scaled by 8 for FSST).
     pub(crate) fn max_key_bound(&self) -> u64 {
+        if !self.parts.is_empty() {
+            return self
+                .parts
+                .iter()
+                .map(|p| p.vocab.max_key_bound())
+                .max()
+                .unwrap_or(0);
+        }
         *self.max_block_bytes.get_or_init(|| {
             let nblocks = self.num_blocks();
             if nblocks == 0 {
@@ -1183,6 +1343,9 @@ impl Vocab {
         self.len == 0
     }
     pub fn disk_bytes(&self) -> u64 {
+        if !self.parts.is_empty() {
+            return self.parts.iter().map(|p| p.vocab.disk_bytes()).sum();
+        }
         (self.data.as_slice().len() + self.offsets.as_slice().len()) as u64
     }
 
@@ -1200,6 +1363,11 @@ impl Vocab {
 
     /// Upgrade a missing or unreadable numeric column under the generation's writer lock.
     pub(crate) fn ensure_numeric_column(&self, dir: &Path) -> Result<Option<u64>> {
+        if self.labels.is_some() {
+            return Err(crate::Error::Unsupported(
+                "Format 6 numeric columns require a fresh build".into(),
+            ));
+        }
         if self.has_current_numeric_column(dir) {
             return Ok(None);
         }
@@ -1688,7 +1856,7 @@ impl Vocab {
         }
     }
 
-    pub fn get(&self, id: u64) -> Option<Vec<u8>> {
+    pub fn get(&self, VocabRank(id): VocabRank) -> Option<Vec<u8>> {
         self.get_with(id, |key| key.to_vec())
     }
 
@@ -1716,6 +1884,9 @@ impl Vocab {
         key: &mut Vec<u8>,
         f: impl FnMut(Option<usize>, &[u8]) -> T,
     ) -> Option<T> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_with_shared_prefix_in(r, key, f);
+        }
         if id >= self.len {
             return None;
         }
@@ -1764,6 +1935,9 @@ impl Vocab {
     /// (for regression tests verifying `fast_room` eligibility).
     #[cfg(test)]
     pub(crate) fn entry_coded_len(&self, id: u64) -> Option<usize> {
+        if let Some((v, r)) = self.local(id) {
+            return v.entry_coded_len(r);
+        }
         if id >= self.len || self.fsst.is_none() {
             return None;
         }
@@ -1801,6 +1975,9 @@ impl Vocab {
         mut reserve: impl FnMut(usize) -> std::result::Result<(), E>,
         f: impl FnOnce(Option<usize>, &[u8]) -> T,
     ) -> std::result::Result<Option<T>, E> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_with_shared_prefix_checked_in(r, key, reserve, f);
+        }
         if id >= self.len
             || self
                 .block_range_at::<true>(id as usize / FC_BLOCK)
@@ -1848,7 +2025,7 @@ impl Vocab {
         res.map(|shared| (want != 0).then_some(shared))
     }
 
-    /// Decode many ids (sorted ascending, deduplicated), touching each front-coded
+    /// Decode dense ranks (sorted ascending, deduplicated), touching each front-coded
     /// block once: `f(id, key)`.
     pub fn get_sorted(&self, ids: &[u64], f: impl FnMut(u64, &[u8])) {
         self.get_sorted_with_ahead(ids, f, true);
@@ -1937,6 +2114,35 @@ impl Vocab {
         f: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
         read_ahead: bool,
     ) -> std::result::Result<(), E> {
+        if !self.parts.is_empty() {
+            // A partition may have its own FSST tables, so a filter compiled
+            // for one table cannot reject another partition's raw blocks.
+            let mut f = f;
+            let mut rest = ids;
+            while let Some(&id) = rest.first().filter(|id| **id < self.len) {
+                let (child, local) = self.local(id).unwrap();
+                let base = id - local;
+                let b = local as usize / FC_BLOCK;
+                let first = base + (b * FC_BLOCK) as u64;
+                let end = (first + FC_BLOCK as u64).min(base + child.len);
+                let count = rest.partition_point(|&x| x < end);
+                let mask = rest[..count]
+                    .iter()
+                    .fold(0u32, |m, x| m | (1 << (x - first)));
+                child.decode_block_dispatch::<true, _, E>(
+                    b,
+                    mask,
+                    key,
+                    scratch,
+                    &mut |i, _, k, _| {
+                        f(first + i as u64, k)?;
+                        Ok(true)
+                    },
+                )?;
+                rest = &rest[count..];
+            }
+            return Ok(());
+        }
         // One key needs no read-ahead or prefetch of its block.
         let ahead = if read_ahead && ids.len() > 1 {
             self.ahead_for(ids)
@@ -2087,7 +2293,7 @@ impl Vocab {
     /// Callers may admit decoded output separately before allocating it.
     pub fn get_with_checked<T, E>(
         &self,
-        id: u64,
+        VocabRank(id): VocabRank,
         reserve: impl FnMut(usize) -> std::result::Result<(), E>,
         mut f: impl FnMut(&[u8]) -> T,
     ) -> std::result::Result<Option<T>, E> {
@@ -2116,6 +2322,9 @@ impl Vocab {
         reserve: impl FnMut(usize) -> std::result::Result<(), E>,
         f: impl FnOnce(&[u8]) -> T,
     ) -> std::result::Result<Option<T>, E> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_with_checked_in(r, key, reserve, f);
+        }
         if id >= self.len
             || self
                 .block_range_at::<true>(id as usize / FC_BLOCK)
@@ -2136,7 +2345,7 @@ impl Vocab {
         mut f: impl FnMut(&[u8]) -> T,
     ) -> crate::error::Result<Option<T>> {
         self.get_with_controlled_capacity_checked(
-            id,
+            VocabRank(id),
             |_, new| reserve(new),
             |_| Ok(()),
             checkpoint,
@@ -2148,7 +2357,7 @@ impl Vocab {
     /// then only the settled allocation. The callback runs while the scratch is live.
     pub fn get_with_controlled_capacity<T, E: From<crate::error::Error>>(
         &self,
-        id: u64,
+        VocabRank(id): VocabRank,
         grow: impl FnMut(usize, usize) -> Result<(), E>,
         settled: impl FnMut(usize) -> Result<(), E>,
         mut read: impl FnMut(&[u8]) -> Result<T, E>,
@@ -2182,7 +2391,7 @@ impl Vocab {
     /// and suffix decoding. The callback runs while the scratch is live.
     pub fn get_with_controlled_capacity_checked<T, E: From<crate::error::Error>>(
         &self,
-        id: u64,
+        VocabRank(id): VocabRank,
         grow: impl FnMut(usize, usize) -> Result<(), E>,
         settled: impl FnMut(usize) -> Result<(), E>,
         checkpoint: impl FnMut(&'static str) -> Result<(), E>,
@@ -2209,6 +2418,9 @@ impl Vocab {
         mut checkpoint: impl FnMut(&'static str) -> Result<(), E>,
         read: impl FnOnce(Option<usize>, &[u8]) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_with_shared_prefix_controlled_in(r, key, grow, settled, checkpoint, read);
+        }
         checkpoint("starting vocabulary reconstruction")?;
         if id >= self.len {
             return Ok(None);
@@ -2246,6 +2458,9 @@ impl Vocab {
         mut checkpoint: impl FnMut(&'static str) -> crate::error::Result<()>,
         f: impl FnOnce(Vec<u8>) -> crate::error::Result<T>,
     ) -> crate::error::Result<Option<T>> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_owned_with_controlled(r, grow, settled, checkpoint, f);
+        }
         checkpoint("starting owned vocabulary reconstruction")?;
         if id >= self.len {
             return Ok(None);
@@ -2282,6 +2497,14 @@ impl Vocab {
         key: &[u8],
         mut checkpoint: impl FnMut(&'static str) -> std::result::Result<(), E>,
     ) -> std::result::Result<std::result::Result<u64, u64>, E> {
+        if let Some(p) = self.by_key(key) {
+            checkpoint("locating vocabulary partition")?;
+            return Ok(p
+                .vocab
+                .find_exact_controlled(key, checkpoint)?
+                .map(|i| p.base + i)
+                .map_err(|i| p.base + i));
+        }
         let Some(b) = self.find_block_with::<true, _, _>(
             key,
             &mut ControlledScratch {
@@ -2653,7 +2876,7 @@ impl Vocab {
         } else {
             0
         };
-        let Some(sparse) = &self.sparse else {
+        if !self.has_sparse() {
             let mut all = if A::CHECKED {
                 let mut all = Vec::new();
                 all.try_reserve_exact(count).map_err(|_| {
@@ -2688,7 +2911,8 @@ impl Vocab {
                 self.prefetch_sorted(&all);
                 Ok(())
             };
-        };
+        }
+        let sparse = &self.sparse;
         let mut groups = Vec::new();
         if A::CHECKED {
             groups
@@ -2722,7 +2946,7 @@ impl Vocab {
     }
 
     fn prefetch_groups(&self, groups: &[usize]) {
-        let s = self.sparse.as_ref().expect("sparse hint groups");
+        let s = &self.sparse;
         for &g in groups {
             let lo = g * IDX_BLOCKS;
             let hi = ((g + 1) * IDX_BLOCKS).min(self.num_blocks());
@@ -2737,9 +2961,9 @@ impl Vocab {
         }
     }
 
-    /// Whether the vocabulary has a sparse index, which [`Vocab::prefetch_keys`] needs.
+    /// Whether the vocabulary retains sparse keys in memory, which [`Vocab::prefetch_keys`] needs.
     pub fn has_sparse(&self) -> bool {
-        self.sparse.is_some()
+        !self.sparse.offsets.is_empty()
     }
 
     /// Ask for the sparse-index groups that hold these keys, all at once, before the keys
@@ -2756,8 +2980,8 @@ impl Vocab {
     /// [`Vocab::prefetch_keys`] for keys given one at a time, or `None` when it would do
     /// nothing (no sparse index, the read hints off or an empty vocabulary).
     pub fn key_prefetch(&self) -> Option<KeyPrefetch<'_>> {
-        let sparse = self.sparse.as_ref()?;
-        if !crate::index::io_hints() || self.num_blocks() == 0 {
+        let sparse = &self.sparse;
+        if !crate::index::io_hints() || !self.has_sparse() {
             return None;
         }
         Some(KeyPrefetch {
@@ -2767,8 +2991,16 @@ impl Vocab {
         })
     }
 
-    /// Binary search: `Ok(id)` if present, `Err(insertion point)` otherwise.
+    /// Binary search returns the dense rank or the insertion position. Use
+    /// [`Self::find_id`] for the identifier stored in permutations.
     pub fn find(&self, key: &[u8]) -> std::result::Result<u64, u64> {
+        if let Some(p) = self.by_key(key) {
+            return p
+                .vocab
+                .find(key)
+                .map(|i| p.base + i)
+                .map_err(|i| p.base + i);
+        }
         // one check for a profile, rather than one in each step of the search
         if ioacct::profiling() {
             ioacct::vocab_find();
@@ -2795,7 +3027,8 @@ impl Vocab {
         }
         // last block whose first key <= key
         let (mut lo, mut hi) = (0usize, nb);
-        if let Some(s) = &self.sparse {
+        if self.has_sparse() {
+            let s = &self.sparse;
             // the group of blocks that holds the key, from memory; then only its offsets
             // and data are read, each asked for in one request
             let g = if S::POLLS {
@@ -2947,6 +3180,9 @@ impl Vocab {
         reserve: impl FnMut(usize) -> crate::error::Result<()>,
         mut f: impl FnMut(&[u8]) -> T,
     ) -> crate::error::Result<Option<T>> {
+        if let Some((v, r)) = self.local(id) {
+            return v.get_with_fallible(r, reserve, f);
+        }
         if id >= self.len {
             return Ok(None);
         }
@@ -2978,7 +3214,18 @@ impl Vocab {
         self.find_exact_controlled(key, |_| reserve(0))
     }
 
-    /// Id range `[lo, hi)` of keys with the given byte prefix.
+    /// Inclusive stored identifier bounds of a nonempty prefix scan.
+    pub(crate) fn prefix_ids(&self, prefix: &[u8]) -> Option<(Id, Id)> {
+        let (lo, hi) = self.prefix_range(prefix);
+        (lo < hi).then(|| {
+            (
+                self.id_for_rank(VocabRank(lo)),
+                self.id_for_rank(VocabRank(hi - 1)),
+            )
+        })
+    }
+
+    /// Dense rank range `[lo, hi)` of keys with the given byte prefix.
     pub fn prefix_range(&self, prefix: &[u8]) -> (u64, u64) {
         let lo = match self.find(prefix) {
             Ok(i) | Err(i) => i,
@@ -3028,6 +3275,15 @@ impl Vocab {
 
     /// Iterate all keys in order.
     pub fn for_each(&self, mut f: impl FnMut(u64, &[u8])) {
+        if !self.parts.is_empty() {
+            for p in &self.parts {
+                p.vocab.for_each_local(|i, k| f(p.base + i, k));
+            }
+            return;
+        }
+        self.for_each_local(f);
+    }
+    fn for_each_local(&self, mut f: impl FnMut(u64, &[u8])) {
         let mut ahead = Ahead {
             until: 0,
             end: self.data.as_slice().len(),
@@ -3325,7 +3581,7 @@ pub(crate) fn verify_sparse_index(
     offsets: &[usize],
     data: &[u8],
 ) -> std::result::Result<usize, String> {
-    let path = dir.join("vocab.idx");
+    let path = dir.with_extension("idx");
     let buf = std::fs::read(&path).map_err(|e| missing_index(&path, &e).to_string())?;
     let Some(s) = Sparse::decode(&buf, offsets.len(), data.len() as u64) else {
         return Err("not a sparse index of this vocabulary".into());
@@ -3372,16 +3628,17 @@ fn mismatched_index(path: &Path) -> crate::Error {
 /// values would be used (an error).
 pub(crate) fn verify_numeric_column(
     dir: &Path,
+    coded: bool,
     full: bool,
 ) -> Option<std::result::Result<u64, (bool, String)>> {
-    if !dir.join(numeric::FILE).exists() {
+    if !dir.with_extension("num").exists() {
         return None;
     }
-    let v = match Vocab::open(dir) {
-        Ok(v) => v,
+    let v = match Vocab::open_local(dir, coded, true, true, None, &mut Unlimited) {
+        Ok(v) => v.value,
         Err(e) => return Some(Err((true, e.to_string()))),
     };
-    let Some(col) = numeric::NumColumn::open(dir, v.len, v.first_triple) else {
+    let Some(col) = v.num.as_ref() else {
         return Some(Err((
             false,
             "not a numeric column of this vocabulary; numbers are decoded from their keys".into(),
@@ -3406,7 +3663,7 @@ pub(crate) fn verify_numeric_column(
             Ok(std::fs::read(tmp.path().join(numeric::FILE)).unwrap_or_default())
         })();
         match rebuilt {
-            Ok(b) if std::fs::read(dir.join(numeric::FILE)).ok().as_ref() == Some(&b) => {}
+            Ok(b) if std::fs::read(dir.with_extension("num")).ok().as_ref() == Some(&b) => {}
             Ok(_) => {
                 return Some(Err((
                     true,
@@ -3427,6 +3684,11 @@ pub fn add_numeric_column(dir: &Path) -> Result<u64> {
 }
 
 fn write_numeric_column(dir: &Path, v: &Vocab) -> Result<u64> {
+    if v.labels.is_some() {
+        return Err(crate::Error::Unsupported(
+            "Format 6 numeric columns require a fresh build".into(),
+        ));
+    }
     let mut w = numeric::NumWriter::create(dir)?;
     let mut failed = None;
     v.for_each(|_, k| {
@@ -3941,6 +4203,56 @@ impl KeyPrefetch<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn vocab_rank_round_trip_rejects_other_tags_and_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = VocabWriter::create(dir.path()).unwrap();
+        let keys = [b"\"a\xff".as_slice(), b"<urn:a", b"<urn:b"];
+        for key in keys {
+            writer.push(key).unwrap();
+        }
+        writer.finish().unwrap();
+        let v = Vocab::open(dir.path()).unwrap();
+        for (index, key) in keys.into_iter().enumerate() {
+            let rank = VocabRank(index as u64);
+            let id = v.id_at(rank).unwrap();
+            assert_eq!(id, Id::new(Tag::Vocab, index as u64));
+            assert_eq!(v.rank(id), Some(rank));
+            assert_eq!(v.find_id(key), Some(id));
+            assert_eq!(v.get(rank).as_deref(), Some(key));
+            assert_eq!(v.is_iri(id), index != 0);
+        }
+        assert_eq!(
+            v.prefix_ids(b"<urn:"),
+            Some((v.id_for_rank(VocabRank(1)), v.id_for_rank(VocabRank(2))))
+        );
+        assert_eq!(v.prefix_ids(b"<urn:z"), None);
+        let end = VocabRank(v.len());
+        assert_eq!(v.id_at(end), None);
+        assert_eq!(v.bound(end), Id::delta(0));
+        for id in [
+            Id::local(1),
+            Id::delta(1),
+            Id::bnode(1),
+            Id::new(Tag::Vocab, v.len()),
+        ] {
+            assert_eq!(v.rank(id), None);
+            assert!(!v.is_iri(id));
+            assert_eq!(v.get(v.rank_or_end(id)), None);
+        }
+        assert_eq!(Vocab::empty().bound(VocabRank(0)), Id::delta(0));
+    }
+
+    #[test]
+    fn vocab_rank_never_wraps_the_payload() {
+        let full = VocabIds::format5(PAYLOAD_MASK + 1);
+        let last = VocabRank(PAYLOAD_MASK);
+        assert_eq!(full.rank(full.id(last).unwrap()), Some(last));
+        assert_eq!(full.id(VocabRank(PAYLOAD_MASK + 1)), None);
+        assert_eq!(VocabRank(PAYLOAD_MASK + 1).format5_id(), None);
+        assert_eq!(VocabRank(u64::MAX).format5_id(), None);
+    }
+
     /// Profiles are process-wide. Run each exact counter case without other tests.
     fn isolated_vocab_profile(test: &str) -> bool {
         if std::env::var_os("SPARKLES_VOCAB_PROFILE_CHILD").is_some() {
@@ -4209,7 +4521,7 @@ mod tests {
             return;
         }
         let profile = ioacct::Profile::start();
-        assert_eq!(vocab.get(id), Some(keys[id as usize].clone()));
+        assert_eq!(vocab.get(VocabRank(id)), Some(keys[id as usize].clone()));
         let after = resident();
         let report = profile.report();
         eprintln!("independent resident after lookup={after}; {report:?}");
@@ -4285,7 +4597,7 @@ mod tests {
             let v = Vocab::open(dir.path()).unwrap();
             let mut called = false;
             let blocked = v.get_with_checked(
-                0,
+                VocabRank(0),
                 |need| if need > 1024 { Err(need) } else { Ok(()) },
                 |_| called = true,
             );
@@ -4296,7 +4608,7 @@ mod tests {
             // takes the unchecked decoder's first size.
             let mut most = 0;
             let got = v.get_with_checked(
-                1,
+                VocabRank(1),
                 |need| {
                     most = most.max(need);
                     if need > 1024 { Err(need) } else { Ok(()) }
@@ -4317,7 +4629,11 @@ mod tests {
             .unwrap();
             assert_eq!(got, vec![(0, keys[0].clone()), (1, keys[1].clone())]);
             assert_eq!(
-                v.get_with_checked(u64::MAX, |_| Err::<(), _>(()), |_| panic!("invalid key")),
+                v.get_with_checked(
+                    VocabRank(u64::MAX),
+                    |_| Err::<(), _>(()),
+                    |_| panic!("invalid key")
+                ),
                 Ok(None)
             );
         }
@@ -4460,7 +4776,7 @@ mod tests {
             for id in [1u64, 3] {
                 let want = Some(keys[id as usize].clone());
                 assert_eq!(
-                    v.get_with_checked(id, small, |k| k.to_vec()),
+                    v.get_with_checked(VocabRank(id), small, |k| k.to_vec()),
                     Ok(want.clone()),
                     "fsst {fsst}: checked {id}"
                 );
@@ -4537,7 +4853,7 @@ mod tests {
             assert_eq!(got, vec![(1, keys[1].clone()), (3, keys[3].clone())]);
             assert!(most.get() <= SMALL, "fsst {fsst}: reserved {}", most.get());
             // a long key itself is still reserved whole
-            assert!(v.get_with_checked(2, small, |_| ()).unwrap_err() > LONG);
+            assert!(v.get_with_checked(VocabRank(2), small, |_| ()).unwrap_err() > LONG);
         }
     }
 
@@ -4612,14 +4928,18 @@ mod tests {
         let v = Vocab::open(dir.path()).unwrap();
         for (i, key) in keys.iter().enumerate() {
             assert_eq!(
-                v.get_with_checked(i as u64, |_| Ok::<_, ()>(()), crate::id::key_to_term),
+                v.get_with_checked(
+                    VocabRank(i as u64),
+                    |_| Ok::<_, ()>(()),
+                    crate::id::key_to_term
+                ),
                 Ok(Some(crate::id::key_to_term(key)))
             );
             assert_eq!(
                 v.get_with(i as u64, crate::id::key_to_term),
                 Some(crate::id::key_to_term(key))
             );
-            assert_eq!(v.get(i as u64).as_ref(), Some(key));
+            assert_eq!(v.get(VocabRank(i as u64)).as_ref(), Some(key));
         }
         for term in terms {
             let id = v.find(&crate::id::term_key(&term)).unwrap();
@@ -4647,7 +4967,9 @@ mod tests {
             assert_eq!(v.get_with(i as u64, |k| k.to_vec()), Some(keys[i].clone()));
             assert_eq!(
                 v.get_with(i as u64, crate::id::key_to_term),
-                v.get(i as u64).as_deref().map(crate::id::key_to_term)
+                v.get(VocabRank(i as u64))
+                    .as_deref()
+                    .map(crate::id::key_to_term)
             );
         }
         for id in [v.len(), v.len() + 1, u64::MAX] {
@@ -4655,7 +4977,7 @@ mod tests {
                 v.get_with(id, |_| panic!("out-of-range callback")),
                 None::<Vec<u8>>
             );
-            assert_eq!(v.get(id), None);
+            assert_eq!(v.get(VocabRank(id)), None);
         }
     }
 
@@ -4705,7 +5027,7 @@ mod tests {
                     .collect();
                 assert_eq!(got, expected);
                 for (id, key) in got {
-                    assert_eq!(v.get(id), Some(key));
+                    assert_eq!(v.get(VocabRank(id)), Some(key));
                 }
             }
         }
@@ -4788,7 +5110,7 @@ mod tests {
         v.get_sorted(&ids, |i, k| got.push((i, k.to_vec())));
         assert_eq!(got.len(), ids.len());
         for (i, k) in got {
-            assert_eq!(v.get(i).unwrap(), k);
+            assert_eq!(v.get(VocabRank(i)).unwrap(), k);
         }
     }
 
@@ -4799,7 +5121,7 @@ mod tests {
         for sparse in [true, false] {
             let mut v = Vocab::open(dir.path()).unwrap();
             if !sparse {
-                v.sparse = None;
+                v.sparse = Sparse::default();
             }
             let last = v.len() - 1;
             // Unsorted, repeated, out-of-range and final-block ids are all possible
@@ -4869,7 +5191,7 @@ mod tests {
         let v = Vocab::open(dir.path()).unwrap();
         assert_eq!(v.len(), keys.len() as u64);
         for (i, k) in keys.iter().enumerate() {
-            assert_eq!(v.get(i as u64).unwrap(), *k);
+            assert_eq!(v.get(VocabRank(i as u64)).unwrap(), *k);
             assert_eq!(v.find(k), Ok(i as u64));
         }
         assert!(v.find(b"<http://example.org/resource/00010x").is_err());
@@ -5092,7 +5414,10 @@ mod tests {
             assert_eq!(loaded.value.first_triple(), normal.first_triple());
             assert_eq!(budget.used(), loaded.charge);
             for (index, key) in keys.iter().enumerate().step_by(127) {
-                assert_eq!(loaded.value.get(index as u64).as_ref(), Some(key));
+                assert_eq!(
+                    loaded.value.get(VocabRank(index as u64)).as_ref(),
+                    Some(key)
+                );
                 assert_eq!(loaded.value.find(key), normal.find(key));
             }
             drop(loaded.value);
@@ -5126,7 +5451,7 @@ mod tests {
             let loaded = Vocab::open_controlled(directory.path(), fsst, &mut budget).unwrap();
             assert_eq!(loaded.value.first_triple(), 1);
             assert_eq!(loaded.value.first_iri(), 2);
-            assert!(loaded.value.sparse.is_none());
+            assert!(!loaded.value.has_sparse());
             assert!(loaded.charge < 64 << 10);
             assert_eq!(budget.used(), loaded.charge);
         }
@@ -5231,7 +5556,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(got, want, "checked, fsst {fsst} block {b} mask {mask:x}");
                 for &(i, ref k) in &want {
-                    assert_eq!(v.get(i).as_ref(), Some(k));
+                    assert_eq!(v.get(VocabRank(i)).as_ref(), Some(k));
                     assert_eq!(
                         v.get_with_fallible(i, |_| Ok(()), |k| k.to_vec())
                             .unwrap()
@@ -5729,7 +6054,7 @@ mod tests {
             let v = Vocab::open(d.path()).unwrap();
             let most = std::cell::Cell::new(0usize);
             let got = v.get_with_checked(
-                1,
+                VocabRank(1),
                 |need| {
                     most.set(most.get().max(need));
                     if need > 1 << 20 { Err(need) } else { Ok(()) }
@@ -5745,7 +6070,7 @@ mod tests {
             let got = v.get_with_fallible(1, |_| Ok(()), |k| k.len());
             assert!(got.is_ok(), "fsst {fsst}");
             // the unchecked decoders do not panic either
-            v.get(1);
+            v.get(VocabRank(1));
             v.get_sorted(&[0, 1], |_, _| {});
         }
     }
@@ -5772,7 +6097,7 @@ mod tests {
         let v = Vocab::open(d.path()).unwrap();
         assert_eq!(v.len(), keys.len() as u64);
         for (i, k) in keys.iter().enumerate() {
-            assert_eq!(v.get(i as u64).as_ref(), Some(k), "{i}");
+            assert_eq!(v.get(VocabRank(i as u64)).as_ref(), Some(k), "{i}");
             assert_eq!(v.find(k), Ok(i as u64));
         }
     }
@@ -5825,7 +6150,7 @@ mod tests {
             assert_eq!(a, c, "{ids:?}");
             assert_eq!(a, d, "{ids:?}");
             let last = *ids.last().unwrap();
-            assert_eq!(s.get(last).as_ref(), Some(&keys[last as usize]));
+            assert_eq!(s.get(VocabRank(last)).as_ref(), Some(&keys[last as usize]));
             assert_eq!(
                 s.get_with_fallible(last, |_| Ok(()), |k| k.to_vec())
                     .unwrap()
@@ -6159,7 +6484,7 @@ mod tests {
 
         let mut fresh_refused = Vec::new();
         let got_fresh = v.get_with_checked(
-            fit_id,
+            VocabRank(fit_id),
             |need| {
                 if need <= cap {
                     Ok(())
@@ -6283,7 +6608,7 @@ mod tests {
         assert!(ssize < fsize * 3 / 4, "{ssize} against {fsize}");
         for (i, k) in keys.iter().enumerate() {
             let id = i as u64;
-            assert_eq!(s.get(id).as_ref(), Some(k), "{i}");
+            assert_eq!(s.get(VocabRank(id)).as_ref(), Some(k), "{i}");
             assert_eq!(s.find(k), Ok(id));
             assert_eq!(s.find_with_checked(k, |_| Ok(())).unwrap(), Ok(id));
             let mut absent = k.clone();
@@ -6407,10 +6732,10 @@ mod tests {
         // 5 groups and a partial one
         let keys = write_keys(dir.path(), 4 * FC_BLOCK * IDX_BLOCKS + 1234);
         let v = Vocab::open(dir.path()).unwrap();
-        let s = v.sparse.as_ref().expect("the writer wrote vocab.idx");
+        let s = &v.sparse;
         assert_eq!(s.len(), v.num_blocks().div_ceil(IDX_BLOCKS));
         let mut plain = Vocab::open(dir.path()).unwrap();
-        plain.sparse = None;
+        plain.sparse = Sparse::default();
         assert_eq!(
             (v.first_iri, v.first_triple),
             (plain.first_iri, plain.first_triple)
@@ -6445,7 +6770,7 @@ mod tests {
         // 64 groups of IRIs and 16 of literals: two words of the bitmap
         let keys = write_keys(dir.path(), 64 * FC_BLOCK * IDX_BLOCKS);
         let v = Vocab::open(dir.path()).unwrap();
-        let s = v.sparse.as_ref().unwrap();
+        let s = &v.sparse;
         assert_eq!(s.len(), 80);
         for g in [0, 63, 64, 79] {
             assert!(s.first_hint(g));
@@ -6485,7 +6810,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let keys = write_keys(dir.path(), 64 * FC_BLOCK * IDX_BLOCKS);
         let v = Vocab::open(dir.path()).unwrap();
-        let s = v.sparse.as_ref().unwrap();
+        let s = &v.sparse;
         let group = |i: usize| i / (FC_BLOCK * IDX_BLOCKS);
         let picks = [
             5 * FC_BLOCK * IDX_BLOCKS + 3,
@@ -6557,7 +6882,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let keys = write_keys(dir.path(), 16 * FC_BLOCK * IDX_BLOCKS);
         let v = Vocab::open(dir.path()).unwrap();
-        let s = v.sparse.as_ref().unwrap();
+        let s = &v.sparse;
         let group = |i: usize| i / (FC_BLOCK * IDX_BLOCKS);
         // a key whose hash another key took: it reads as warm, so its group is not asked
         // for by the batch, and the lookup still finds it and asks for the group itself
@@ -6636,9 +6961,9 @@ mod tests {
             bad[block * 8..block * 8 + 8].copy_from_slice(&offset.to_le_bytes());
             std::fs::write(&path, bad).unwrap();
             let normal = Vocab::open(dir.path()).unwrap();
-            assert_eq!(normal.get(0).as_ref(), Some(&keys[0]));
-            assert_eq!(normal.get(id as u64), None);
-            assert_eq!(normal.get((id - 1) as u64), None);
+            assert_eq!(normal.get(VocabRank(0)).as_ref(), Some(&keys[0]));
+            assert_eq!(normal.get(VocabRank(id as u64)), None);
+            assert_eq!(normal.get(VocabRank((id - 1) as u64)), None);
             assert!(matches!(
                 normal.find_exact_controlled(&keys[id], |_| Ok::<_, crate::Error>(())),
                 Err(crate::Error::Corrupt(_))
@@ -6706,10 +7031,22 @@ mod tests {
     }
 
     #[test]
+    fn empty_vocabularies_need_no_sparse_hint_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        write_codec(dir.path(), &[], false);
+        for vocab in [Vocab::empty(), Vocab::open(dir.path()).unwrap()] {
+            assert!(!vocab.has_sparse());
+            assert!(vocab.sparse.warm_keys.is_empty());
+            assert!(vocab.key_prefetch().is_none());
+            assert_eq!(vocab.find(b"missing"), Err(0));
+        }
+    }
+
+    #[test]
     fn a_missing_sparse_index_is_corrupt() {
         let dir = tempfile::tempdir().unwrap();
         write_keys(dir.path(), 3 * FC_BLOCK * IDX_BLOCKS + 77);
-        assert!(Vocab::open(dir.path()).unwrap().sparse.is_some());
+        assert!(Vocab::open(dir.path()).unwrap().has_sparse());
         std::fs::remove_file(dir.path().join("vocab.idx")).unwrap();
         let error = Vocab::open(dir.path())
             .err()
@@ -6766,7 +7103,7 @@ mod tests {
             .iter()
             .map(|c| u64::from_le_bytes(*c) as usize)
             .collect();
-        let verify = || verify_sparse_index(dir.path(), &offsets, &data);
+        let verify = || verify_sparse_index(&dir.path().join("vocab"), &offsets, &data);
         assert_eq!(verify(), Ok(4));
         // the last key's final digit, lowered: still in order, but not block 384's key
         let path = dir.path().join("vocab.idx");

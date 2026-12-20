@@ -18,6 +18,7 @@ const SMALL_PEAK: u64 = 64 << 10;
 
 fn store() -> Store {
     let store = Store::in_memory(StoreOptions {
+        bulk_threshold: 0,
         result_cache_min_ms: 0.0,
         ..Default::default()
     });

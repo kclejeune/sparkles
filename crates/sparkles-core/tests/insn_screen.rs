@@ -410,7 +410,7 @@ fn vocab_cases(out: &mut Out, c: &counter::Instructions, reps: usize, items: usi
         assert_eq!(all.len() as u64, n, "{name}: the scan missed keys");
         for (i, k) in all.iter().enumerate().step_by(97) {
             assert_eq!(
-                v.get(i as u64).as_deref(),
+                v.get(sparkles_core::vocab::VocabRank(i as u64)).as_deref(),
                 Some(k.as_slice()),
                 "{name}: key {i}"
             );
@@ -467,7 +467,7 @@ fn vocab_cases(out: &mut Out, c: &counter::Instructions, reps: usize, items: usi
         assert!(got == want, "{name}: get_sorted returned other ids or keys");
         for &i in &random {
             assert_eq!(
-                v.get(i).as_deref(),
+                v.get(sparkles_core::vocab::VocabRank(i)).as_deref(),
                 Some(all[i as usize].as_slice()),
                 "{name}: key {i}"
             );
@@ -523,7 +523,10 @@ fn vocab_cases(out: &mut Out, c: &counter::Instructions, reps: usize, items: usi
             || {
                 random
                     .iter()
-                    .map(|&i| v.get(i).map_or(0, |k| k.len()))
+                    .map(|&i| {
+                        v.get(sparkles_core::vocab::VocabRank(i))
+                            .map_or(0, |k| k.len())
+                    })
                     .sum::<usize>()
             },
         );
@@ -538,9 +541,13 @@ fn vocab_cases(out: &mut Out, c: &counter::Instructions, reps: usize, items: usi
                 random
                     .iter()
                     .map(|&i| {
-                        v.get_with_checked(i, |_| Ok::<_, ()>(()), <[u8]>::len)
-                            .unwrap()
-                            .unwrap_or(0)
+                        v.get_with_checked(
+                            sparkles_core::vocab::VocabRank(i),
+                            |_| Ok::<_, ()>(()),
+                            <[u8]>::len,
+                        )
+                        .unwrap()
+                        .unwrap_or(0)
                     })
                     .sum::<usize>()
             },

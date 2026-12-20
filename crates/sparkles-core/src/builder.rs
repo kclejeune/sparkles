@@ -228,17 +228,47 @@ pub struct IndexMeta {
     /// (spec X11 §7.1), such as [`FEATURE_FSST_VOCAB`]. The list is always present from
     /// format 5, empty for a generation without one, and a reader refuses a generation
     /// whose features it does not all know.
-    #[serde(default)]
     pub features: Vec<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<Box<crate::format6::Directory>>,
 }
 
 impl IndexMeta {
+    /// Bind a derived file's existing configuration fingerprint to the
+    /// immutable physical build, even if a generation number is recycled.
+    pub(crate) fn derived_hash(&self, config: u64) -> u64 {
+        use sha2::{Digest, Sha256};
+        let Some(d) = &self.directory else {
+            return config;
+        };
+        let mut h = Sha256::new();
+        h.update(config.to_le_bytes());
+        h.update(d.build.as_bytes());
+        if let Some(p) = d.partitions.first() {
+            h.update(p.owner.dataset.as_bytes());
+            h.update(p.owner.generation.to_le_bytes());
+        }
+        u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
+    }
+    pub(crate) fn encoded(&self) -> Result<Vec<u8>> {
+        let bytes = if self.directory.is_some() {
+            serde_json::to_vec(self)
+        } else {
+            serde_json::to_vec_pretty(self)
+        }
+        .map_err(std::io::Error::from)?;
+        if bytes.len() as u64 > crate::format6::LIMIT {
+            return Err(Error::invalid("meta.json exceeds 64 MiB"));
+        }
+        Ok(bytes)
+    }
+
     pub fn has_feature(&self, f: &str) -> bool {
         self.features.iter().any(|x| x == f)
     }
 }
 
-/// The index format this build writes and the only one it reads (spec X16 Phase 1).
+/// The default index format this build writes (spec X16 Phase 1).
 /// Each column is one frame per segment with a `.seg` directory (spec X07 §6.5), the
 /// `features` of [`IndexMeta`] are always listed, and the sparse vocabulary index
 /// `vocab.idx` is required. The pre-release formats 2 to 4 are refused with the
@@ -307,44 +337,29 @@ impl std::fmt::Display for VocabCodec {
 /// reported as damaged. A missing version, or one that is not a `u32`, is
 /// [`Error::Corrupt`]. `what` names the file in messages.
 pub fn index_meta_version(bytes: &[u8], what: &str) -> Result<u32> {
-    let v: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|e| Error::Corrupt(format!("{what}: {e}")))?;
-    meta_version_of(&v, what)
-}
-
-fn meta_version_of(v: &serde_json::Value, what: &str) -> Result<u32> {
-    v.get("format_version")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| Error::Corrupt(format!("{what}: format_version is missing or not a u32")))
+    serde_json::from_slice::<crate::format6::Header>(bytes)
+        .map(|h| h.0)
+        .map_err(|e| Error::Corrupt(format!("{what}: {e}")))
 }
 
 /// Read the `meta.json` of the generation in `dir`: its version first, checked against
 /// the index versions this build reads, then the rest. `written_by` names the release
 /// that wrote the database, for the refusal.
 pub fn read_index_meta(dir: &Path, written_by: Option<&str>) -> Result<IndexMeta> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("meta.json"))?)
-        .map_err(|e| Error::Corrupt(format!("meta.json: {e}")))?;
-    let version = meta_version_of(&v, "meta.json")?;
-    crate::formats::INDEX.check(&dir.display().to_string(), version, written_by)?;
-    check_features_listed(&v, "meta.json")?;
-    let meta: IndexMeta =
-        serde_json::from_value(v).map_err(|e| Error::Corrupt(format!("meta.json: {e}")))?;
-    check_features(&dir.display().to_string(), &meta.features, written_by)?;
-    Ok(meta)
+    let path = dir.join("meta.json");
+    let md = std::fs::symlink_metadata(&path)?;
+    if !md.is_file() || md.len() > crate::format6::LIMIT {
+        return Err(Error::Corrupt("invalid meta.json size or file type".into()));
+    }
+    parse_index_meta(
+        &std::fs::read(path)?,
+        &dir.display().to_string(),
+        written_by,
+    )
 }
 
-/// A `meta.json` of a format this build reads lists its `features`, empty or not. One
-/// without the member was not written by a release of that format and is
-/// [`Error::Corrupt`].
-pub(crate) fn check_features_listed(v: &serde_json::Value, what: &str) -> Result<()> {
-    match v.get("features") {
-        Some(serde_json::Value::Array(_)) => Ok(()),
-        Some(_) => Err(Error::Corrupt(format!("{what}: features is not a list"))),
-        None => Err(Error::Corrupt(format!(
-            "{what}: features is missing, which every generation of index format {FORMAT_VERSION} lists"
-        ))),
-    }
+pub fn parse_index_meta(bytes: &[u8], label: &str, written_by: Option<&str>) -> Result<IndexMeta> {
+    Ok(crate::format6::parse(bytes, label, written_by, &mut crate::budgeted::Unlimited)?.value)
 }
 
 /// Refuse a generation (`what`) that lists a feature this build does not read, naming it.
@@ -404,6 +419,7 @@ impl AddSourceError {
 }
 
 pub struct Builder {
+    grid: Option<u8>,
     dir: PathBuf,
     tmp: tempfile::TempDir,
     opts: BuildOptions,
@@ -579,6 +595,7 @@ impl Builder {
             .rand_bytes(0)
             .tempdir_in(dir)?;
         Ok(Builder {
+            grid: None,
             dir: dir.to_path_buf(),
             tmp,
             next_bnode: AtomicU64::new(opts.first_bnode),
@@ -958,7 +975,20 @@ impl Builder {
     }
 
     /// Run the merge / sort phases and write the generation. Returns index metadata.
-    pub fn finish(mut self) -> Result<IndexMeta> {
+    pub fn finish(self) -> Result<IndexMeta> {
+        self.finish_as(None)
+    }
+
+    /// Opt in to a full partitioned generation. The caller supplies its
+    /// physical origin and raises any containing dataset's reader floor.
+    pub fn finish_format6(self, dataset: uuid::Uuid, generation: u32) -> Result<IndexMeta> {
+        if dataset.is_nil() {
+            return Err(Error::invalid("nil dataset UUID"));
+        }
+        self.finish_as(Some((dataset, generation)))
+    }
+
+    fn finish_as(mut self, origin: Option<(uuid::Uuid, u32)>) -> Result<IndexMeta> {
         if let Some(error) = self.flush_error.get_mut().take() {
             return Err(error);
         }
@@ -1052,15 +1082,17 @@ impl Builder {
 
         // ---- 3. remap and sort; 4. permutations ------------------------------------
         let fsst = self.opts.vocab_codec.unwrap_or_default() == VocabCodec::Fsst;
-        let vocab = Vocab::open_codec(&self.dir, fsst)?;
+        self.grid = origin
+            .map(|_| crate::format6::writer::shift(terms))
+            .transpose()?;
+        let mut vocab = Vocab::open_codec(&self.dir, fsst)?;
+        if let Some(g) = self.grid {
+            vocab.use_grid(g);
+        }
         let rdf_type = vocab
-            .find(&id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
-            .ok()
-            .map(|i| Id::vocab(i).0);
-        let rdf_reifies = vocab
-            .find(crate::reifiers::RDF_REIFIES_KEY)
-            .ok()
-            .map(Id::vocab);
+            .find_id(&id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
+            .map(|id| id.0);
+        let rdf_reifies = vocab.find_id(crate::reifiers::RDF_REIFIES_KEY);
         drop(vocab);
         let plan = Plan::new(self.named_graphs.load(Ordering::Relaxed));
         let mut built = if total_in
@@ -1157,7 +1189,10 @@ impl Builder {
         let reifiers = if rdf_reifies.is_some() {
             self.interrupted()?;
             self.report("writing reifier index");
-            let vocab = Vocab::open_codec(&self.dir, fsst)?;
+            let mut vocab = Vocab::open_codec(&self.dir, fsst)?;
+            if let Some(g) = self.grid {
+                vocab.use_grid(g);
+            }
             let pos = crate::index::PermIndex::open(&self.dir, Perm::Pos)?;
             let info = crate::reifiers::build(&self.dir, &vocab, &pos, rdf_reifies, &|| {
                 self.interrupted()
@@ -1169,7 +1204,8 @@ impl Builder {
         };
 
         let features = self.opts.vocab_codec.unwrap_or_default().features();
-        let meta = IndexMeta {
+        let mut meta = IndexMeta {
+            directory: None,
             format_version: FORMAT_VERSION,
             features,
             quads: rows,
@@ -1188,12 +1224,21 @@ impl Builder {
             writer.flush()?;
             writer.get_ref().sync_all()?;
         }
+        if let Some((dataset, generation)) = origin {
+            crate::format6::writer::Build {
+                dir: &self.dir,
+                scratch: self.tmp.path(),
+                dataset,
+                generation,
+                shift: self.grid.unwrap(),
+                interrupt: &|| self.interrupted(),
+            }
+            .finish(&mut meta)?;
+        }
         std::fs::remove_dir_all(self.tmp.path())?;
         self.tmp.disable_cleanup(true);
-        crate::store::write_synced(
-            &self.dir.join("meta.json"),
-            &serde_json::to_vec_pretty(&meta).unwrap(),
-        )?;
+        let bytes = meta.encoded()?;
+        crate::store::write_synced(&self.dir.join("meta.json"), &bytes)?;
         crate::store::sync_dir(&self.dir)?;
         {
             let mut phases = self.phases.lock();
@@ -1272,7 +1317,15 @@ impl Builder {
                             for (v, &x) in q.iter_mut().zip(k) {
                                 *v = if Id(x).tag() == Tag::Local {
                                     let g = map.get(Id(x).payload() as usize).ok_or_else(bad)?;
-                                    Id::vocab(*g).0
+                                    if let Some(shift) = self.grid {
+                                        let label = (*g as u128 + 1) << shift;
+                                        if label >= 1 << 60 {
+                                            return Err(bad());
+                                        }
+                                        Id::new(Tag::Vocab, label as u64).0
+                                    } else {
+                                        crate::vocab::VocabRank(*g).format5_id().ok_or_else(bad)?.0
+                                    }
                                 } else {
                                     x
                                 };
@@ -2733,7 +2786,7 @@ mod tests {
                         let k = b.key(i);
                         // compare by term keys (ids may differ only if vocab differs)
                         keys.push(k.map(|x| match Id(x).tag() {
-                            Tag::Vocab => v.get(Id(x).payload()).unwrap(),
+                            Tag::Vocab => v.get(v.rank(Id(x)).unwrap()).unwrap(),
                             _ => x.to_le_bytes().to_vec(),
                         }));
                     }
@@ -2939,7 +2992,7 @@ _:b1 ex:p ex:a .
         assert_eq!(stats.classes[0].1, 2);
         assert_eq!(stats.distinct_predicates, 3);
         let pstat = stats
-            .predicate(Id::vocab(v.find(&id::iri_key("http://ex.org/p")).unwrap()).0)
+            .predicate(v.find_id(&id::iri_key("http://ex.org/p")).unwrap().0)
             .unwrap();
         assert_eq!(pstat.count, 5);
         assert_eq!(pstat.distinct_subjects, 3);

@@ -807,6 +807,25 @@ fn graphql_drafts_installs_and_runs() {
 }
 
 #[test]
+fn first_load_distinct_counts_survive_reopen_and_compaction() {
+    let (dir, ds) = persistent();
+    drop(ds);
+    let ds = Dataset::open(dir.path().join("db")).unwrap();
+    for base in [0, 2] {
+        if base > 0 {
+            ds.compact().unwrap();
+        }
+        let stats = ds.stats(&Default::default()).unwrap();
+        assert_eq!(stats.base_quads, base);
+        let p = &stats.predicates[0];
+        assert_eq!(
+            (p.count, p.distinct_subjects, p.distinct_objects),
+            (2, 2, 2)
+        );
+    }
+}
+
+#[test]
 fn stats_count_graphs_predicates_and_classes() {
     let (_dir, ds) = persistent();
     ds.update(

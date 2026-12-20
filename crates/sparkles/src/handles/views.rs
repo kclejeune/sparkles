@@ -202,14 +202,14 @@ pub(crate) fn start(state: &Arc<DatasetState>, host: Option<Arc<dyn Host>>) {
         let name = format!("sparkles-views-{}", state.name.as_deref().unwrap_or("ds"));
         let name: String = name.chars().take(15).collect();
         // The last Dataset handle closes the runtime before releasing its state.
-        if let Err(e) = state
+        let handle = state
             .views
             .spawn_worker(name, state.store.subscribe_commits(), move || {
                 weak.upgrade().map(StoreRef)
             })
-        {
-            tracing::error!("the views' worker did not start: {e}");
-        }
+            .inspect_err(|e| tracing::error!("the views' worker did not start: {e}"))
+            .ok();
+        Arc::new(crate::dataset::ViewsWorker(parking_lot::Mutex::new(handle)))
     });
 }
 

@@ -1584,7 +1584,9 @@ mod head_reload_tests {
             let batch = || {
                 let mut batch = Buffer::new(&ctx, &vars, 64).unwrap();
                 for i in 0..64 {
-                    batch.table.push_row(&[Id::vocab(i * 123_457)]);
+                    batch
+                        .table
+                        .push_row(&[Id::new(crate::id::Tag::Vocab, i * 123_457)]);
                 }
                 batch
             };
@@ -1647,7 +1649,12 @@ mod head_reload_tests {
         let mut writer = qspill.create(SpillKind::SortRun, WIDTH).unwrap();
         writer.set_frame_rows(ROWS);
         let ids: Vec<Id> = (0..ROWS as u64)
-            .map(|i| Id::vocab(i.wrapping_mul(0x9e37_79b9) & 0xffff_ffff))
+            .map(|i| {
+                Id::new(
+                    crate::id::Tag::Vocab,
+                    i.wrapping_mul(0x9e37_79b9) & 0xffff_ffff,
+                )
+            })
             .collect();
         writer.write(&[ids.as_slice(); WIDTH], ROWS).unwrap();
         let run = Arc::new(writer.finish().unwrap());

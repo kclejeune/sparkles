@@ -330,11 +330,8 @@ pub fn profiles(snap: &Arc<Snapshot>, opts: &ProfileOptions) -> Result<ClassProf
             let mut run: Option<(u64, u64)> = None;
             let mut end_object = |o: u64, n: u64, base_lits: &mut Vec<u64>| {
                 let id = Id(o);
-                if id.tag() == Tag::Vocab
-                    && !vocab.is_iri(id.payload())
-                    && !vocab.is_triple(id.payload())
-                {
-                    base_lits.push(id.payload());
+                if id.tag() == Tag::Vocab && !vocab.is_iri(id) && !vocab.is_triple(id) {
+                    base_lits.push(vocab.rank_or_end(id).0);
                     return;
                 }
                 for (_, c) in classes_of(&types, o) {
@@ -370,7 +367,12 @@ pub fn profiles(snap: &Arc<Snapshot>, opts: &ProfileOptions) -> Result<ClassProf
             for chunk in base_lits.chunks(4096) {
                 in_phase(budget.check(), phase)?;
                 vocab.get_sorted(chunk, |payload, key| {
-                    lit_of.insert(Id::vocab(payload).0, sfx.get(literal_suffix(key)));
+                    lit_of.insert(
+                        vocab
+                            .id_for_rank(sparkles_core::vocab::VocabRank(payload))
+                            .0,
+                        sfx.get(literal_suffix(key)),
+                    );
                 });
             }
             // PSO: each subject's run of objects, under each of its wanted classes

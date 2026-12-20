@@ -13,7 +13,7 @@ use oxrdfio::RdfFormat;
 use std::sync::Arc;
 
 use Entry::{InsertBulk, Load, Patch, Replace, SparqlLoad};
-use LoadPlan::{Bulk, Transactional as Txn};
+use LoadPlan::{Bulk, FirstLoad, Transactional as Txn};
 
 /// The threshold of the table.
 const T: u64 = 1_000;
@@ -88,7 +88,10 @@ fn rows() -> Vec<Row> {
     let row = |name, inputs, stream_bytes, plan, probes| Row { name, inputs, stream_bytes, plan, probes };
     vec![
         // load_with
-        row("load: empty head, a small file", empty(sized(Load, 1)), 0, Bulk, &[]),
+        row("load: empty head, a small file", empty(sized(Load, 1)), 0, FirstLoad, &[]),
+        row("load: first file at threshold", empty(sized(Load, T)), 0, FirstLoad, &[]),
+        row("load: first file above threshold", empty(sized(Load, T + 1)), 0, Bulk, &[]),
+        row("load: first file with threshold zero", LoadInputs { threshold: 0, ..empty(sized(Load, 0)) }, 0, Bulk, &[]),
         row("load: empty head, no sources", empty(LoadInputs::new(Load, T)), 0, Bulk, &[]),
         row("load: empty head, stream at the small bound", empty(stream(Load)), SMALL, Txn, &[SMALL]),
         row("load: empty head, stream above the small bound", empty(stream(Load)), SMALL + 1, Bulk, &[SMALL]),
@@ -192,8 +195,11 @@ fn plan_table() {
         }
         // the estimate reads file sources, so a plan that it does not decide skips it
         let sources = matches!(r.inputs.entry, Load | Replace | SparqlLoad);
-        let needed =
-            sources && !r.inputs.restricted && !(r.inputs.empty_head && r.inputs.entry == Load);
+        let needed = sources
+            && !r.inputs.restricted
+            && !(r.inputs.empty_head
+                && r.inputs.entry == Load
+                && (r.inputs.streams > 0 || r.inputs.sources == 0 || r.inputs.threshold == 0));
         if estimated != needed {
             failures.push(format!(
                 "{}: estimated {estimated}, expected {needed}",
@@ -300,7 +306,7 @@ fn held_bytes_are_sized_by_their_length() {
     let o = WriteOptions::default();
     let s = store();
     let lines = |n: u64| Source::from_bytes(vec![b'\n'; n as usize], RdfFormat::NTriples, None);
-    // Into an empty store, bytes go by a rebuild, and uncompressed bytes sized as a stream
+    // These bytes exceed the configured threshold. Uncompressed bytes sized as a stream
     // of their length go by a transaction up to the small-stream bound.
     let small = bytes(0, 2 * E);
     assert!(s.load_rebuilds(from_ref(&small), &o).unwrap());
@@ -366,7 +372,7 @@ fn restricted_opts() -> WriteOptions {
 fn load_with_plans() {
     let o = WriteOptions::default();
     let cases: Vec<(&str, Store, Source, LoadPlan)> = vec![
-        ("empty head, small bytes", store(), bytes(0, 1), Bulk),
+        ("empty head, small bytes", store(), bytes(0, 1), Txn),
         ("empty head, small stream", store(), reader(0, 3), Txn),
         ("at the threshold", seeded(2), bytes(100, E), Txn),
         ("above the threshold", seeded(2), bytes(100, E + 1), Bulk),
@@ -380,6 +386,44 @@ fn load_with_plans() {
     s.load_with(&[bytes(0, 1)], CommitKind::Load, &restricted_opts())
         .unwrap();
     assert_eq!(plan_of(&s), Txn, "restricted, empty head");
+}
+
+#[test]
+fn first_load_refusals_leave_no_quad_or_prefix() {
+    let s = store();
+    let src = |text: &str| Source::from_bytes(text.as_bytes().to_vec(), RdfFormat::TriG, None);
+    let start = s.snapshot();
+    for (suffix, opts) in [
+        ("ex:x ex:p .", WriteOptions::default()),
+        ("ex:g { ex:x ex:p ex:o . }", restricted_opts()),
+    ] {
+        let input = src(&format!("@prefix ex: <urn:> . ex:s ex:p ex:o . {suffix}"));
+        let err = s
+            .load_with(&[input], CommitKind::GspPost, &opts)
+            .unwrap_err();
+        if opts.graphs.is_some() {
+            assert!(matches!(err, crate::Error::NotPermitted(_)), "{err:?}");
+        } else {
+            assert!(matches!(err, crate::Error::RdfParse(_)), "{err:?}");
+        }
+        assert_eq!(s.snapshot().commit, start.commit);
+        assert!(s.snapshot().is_empty());
+        assert_eq!(s.snapshot().generation.dvocab.len(), 0);
+        assert!(!s.prefixes().contains_key("ex"));
+    }
+}
+
+#[test]
+fn first_load_crossover_sums_files_and_buffered_sources() {
+    let s = Store::in_memory(StoreOptions::default());
+    let o = WriteOptions::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.nt");
+    std::fs::write(&path, ntriples(0, super::FIRST_LOAD_QUADS - 1)).unwrap();
+    for (n, bulk) in [(1, false), (2, true)] {
+        let file = Source::from_path(&path, None).unwrap();
+        assert_eq!(s.load_rebuilds(&[file, bytes(10000, n)], &o).unwrap(), bulk);
+    }
 }
 
 #[test]
@@ -622,8 +666,8 @@ fn replace_counts_parsed_quads_on_both_plans() {
 }
 
 /// An empty source written into an empty store. A replace takes a transaction and makes
-/// no commit. A load of a stream does the same, and a load of other sources takes the bulk
-/// plan, which commits an empty generation.
+/// no commit. A load of a stream does the same. A buffered first load keeps
+/// its commit even when the document contains no quads.
 #[test]
 fn empty_sources_into_an_empty_store() {
     let o = WriteOptions::default();

@@ -158,7 +158,7 @@ fn with_version_key<T>(
             generation
                 .vocab
                 .get_with_controlled(
-                    id.payload(),
+                    generation.vocab.rank_or_end(id).0,
                     |need| held.resize((need as u64).saturating_mul(2)),
                     |_| ctx.check(),
                     f,

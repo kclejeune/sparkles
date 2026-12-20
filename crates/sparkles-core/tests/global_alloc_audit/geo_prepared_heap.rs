@@ -200,21 +200,27 @@ fn prepared_cache_physical_allocations_stay_within_admitted_and_settled_charges(
     let small: Vec<_> = (0..12)
         .map(|i| {
             let g = parse(&circle_wkt(32, i as f64 * 25.0, 0.0, 5.0), WKT_LITERAL).unwrap();
-            (Id::vocab(100 + i as u64), Arc::new(g))
+            (
+                Id::new(sparkles_core::id::Tag::Vocab, 100 + i as u64),
+                Arc::new(g),
+            )
         })
         .collect();
     let medium: Vec<_> = (0..4)
         .map(|i| {
             let g = parse(&circle_wkt(128, i as f64 * 25.0, 30.0, 5.0), WKT_LITERAL).unwrap();
-            (Id::vocab(200 + i as u64), Arc::new(g))
+            (
+                Id::new(sparkles_core::id::Tag::Vocab, 200 + i as u64),
+                Arc::new(g),
+            )
         })
         .collect();
     let huge = (
-        Id::vocab(999),
+        Id::new(sparkles_core::id::Tag::Vocab, 999),
         Arc::new(parse(&circle_wkt(4096, 0.0, 100.0, 10.0), WKT_LITERAL).unwrap()),
     );
     let serpentine = (
-        Id::vocab(998),
+        Id::new(sparkles_core::id::Tag::Vocab, 998),
         Arc::new(parse(&serpentine_linestring_wkt(100), WKT_LITERAL).unwrap()),
     );
 
@@ -297,7 +303,7 @@ fn prepared_cache_tombstone_map_allocation_stays_within_credit() {
     }
     let raw_ids: Vec<u64> = (1u64..200_000)
         .filter(|&i| {
-            let id = Id::vocab(i);
+            let id = Id::new(sparkles_core::id::Tag::Vocab, i);
             FxBuildHasher.hash_one(MirrorKey::Id(id.0)) & 63 == 0
         })
         .take(64)
@@ -326,17 +332,33 @@ fn prepared_cache_tombstone_map_allocation_stays_within_credit() {
     let mut ops = Vec::new();
     // 1. Insert 56 colliding keys.
     for &i in &raw_ids[..56] {
-        ops.push((Id::vocab(i), small_geom.clone(), true));
+        ops.push((
+            Id::new(sparkles_core::id::Tag::Vocab, i),
+            small_geom.clone(),
+            true,
+        ));
     }
     // 2. Touch the first 8 keys so LRU tail holds `raw_ids[8..48]` (the exact 40 middle keys).
     for &i in &raw_ids[..8] {
-        ops.push((Id::vocab(i), small_geom.clone(), true));
+        ops.push((
+            Id::new(sparkles_core::id::Tag::Vocab, i),
+            small_geom.clone(),
+            true,
+        ));
     }
     // 3. Insert `big_geom`, evicting ~40 middle victims and leaving dense tombstones in `map`.
-    ops.push((Id::vocab(999_999), big_geom.clone(), true));
+    ops.push((
+        Id::new(sparkles_core::id::Tag::Vocab, 999_999),
+        big_geom.clone(),
+        true,
+    ));
     // 4. Insert 8 fresh keys to trigger tombstone-bearing rehash on `map`.
     for &i in &raw_ids[56..64] {
-        ops.push((Id::vocab(i), small_geom.clone(), true));
+        ops.push((
+            Id::new(sparkles_core::id::Tag::Vocab, i),
+            small_geom.clone(),
+            true,
+        ));
     }
 
     let mut hit_tombstone_shrink = false;
@@ -509,7 +531,7 @@ fn rejected_multiring_estimation_allocates_zero_heap_bytes() {
         let mut ctx = Ctx::new(store.snapshot());
         ctx.mem_limit = 4096;
         assert!(ctx.charge(4097).is_err());
-        let ops = [(Id::vocab(1), geom, true)];
+        let ops = [(Id::new(sparkles_core::id::Tag::Vocab, 1), geom, true)];
         let mut credited = 0u64;
         let mut settled = 0u64;
         let base = reset_thread_peak();

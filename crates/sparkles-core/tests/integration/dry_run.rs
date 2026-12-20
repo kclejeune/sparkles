@@ -769,7 +769,7 @@ fn retained_bulk_candidate_remains_readable_after_temporary_generation_cleanup()
     for persistent in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let opts = StoreOptions {
-            bulk_threshold: 2,
+            bulk_threshold: 0,
             ..Default::default()
         };
         let store = if persistent {

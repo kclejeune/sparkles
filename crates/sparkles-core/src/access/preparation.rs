@@ -1549,7 +1549,11 @@ impl Preparation {
             .find_exact_controlled(key, |phase| self.checkpoint(phase))?
         {
             self.check()?;
-            return Ok(Some(Id::vocab(id)));
+            return Ok(Some(
+                snap.generation
+                    .vocab
+                    .id_for_rank(crate::vocab::VocabRank(id)),
+            ));
         }
         let result = snap.generation.dvocab.with_prepared(self, |vocab| {
             Ok(vocab
@@ -1575,7 +1579,7 @@ impl Preparation {
                 .generation
                 .vocab
                 .get_with_controlled(
-                    id.payload(),
+                    snap.generation.vocab.rank_or_end(id).0,
                     |bytes| workspace.grow_to((bytes as u64).saturating_mul(2).saturating_add(256)),
                     |phase| self.checkpoint(phase),
                     |key| self.decode_term(key),
@@ -1626,7 +1630,7 @@ impl Preparation {
         let mut workspace = self.reserve(0)?;
         let result = match id.tag() {
             Tag::Vocab => snap.generation.vocab.get_with_controlled(
-                id.payload(),
+                snap.generation.vocab.rank_or_end(id).0,
                 |bytes| workspace.grow_to((bytes as u64).saturating_mul(2).saturating_add(256)),
                 |phase| self.checkpoint(phase),
                 &mut call,
@@ -1671,13 +1675,11 @@ impl Preparation {
         let mut workspace = self.reserve(0)?;
         let result = match id.tag() {
             Tag::Vocab => {
-                if id.payload() >= snap.generation.vocab.len()
-                    || !snap.generation.vocab.is_iri(id.payload())
-                {
+                if !snap.generation.vocab.is_iri(id) {
                     None
                 } else {
                     snap.generation.vocab.get_with_controlled(
-                        id.payload(),
+                        snap.generation.vocab.rank_or_end(id).0,
                         |bytes| {
                             workspace.grow_to((bytes as u64).saturating_mul(2).saturating_add(256))
                         },
@@ -1756,7 +1758,7 @@ impl Preparation {
         let workspace = std::cell::RefCell::new(self.reserve(0)?);
         let result = match id.tag() {
             Tag::Vocab => snap.generation.vocab.get_with_controlled_capacity_checked(
-                id.payload(),
+                snap.generation.vocab.rank_or_end(id),
                 |old, new| {
                     workspace
                         .borrow_mut()

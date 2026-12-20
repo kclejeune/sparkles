@@ -140,7 +140,7 @@ impl<'a> ScratchRow<'a> {
                 let mut pushed_raw = false;
                 let mut missing = false;
                 let found = r.inner.ctx.snap.generation.vocab.get_with_checked_in(
-                    id.payload(),
+                    r.inner.ctx.snap.generation.vocab.rank_or_end(id).0,
                     &mut self.key,
                     |need| {
                         let k = (need as u64).saturating_mul(2);

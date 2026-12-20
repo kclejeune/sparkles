@@ -421,3 +421,6 @@ pub fn install(store: &Store) -> Result<Option<WriteGuard>> {
         ))),
     }
 }
+
+#[cfg(all(test, feature = "shacl"))]
+mod tiered;

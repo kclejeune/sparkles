@@ -103,8 +103,8 @@ pub struct GraphCount {
     pub quads: u64,
 }
 
-/// A predicate's exact count, and its distinct subjects and objects from the build
-/// statistics.
+/// A predicate's exact count and the distinct counts from its base statistics.
+/// A predicate confined to the delta has exact distinct counts there.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -196,7 +196,8 @@ impl Dataset {
                 break;
             }
         }
-        // predicates: exact counts; distinct subjects and objects from build statistics
+        // Predicate counts are exact. Use the base's distinct counts when
+        // available and the delta's for predicates confined to the delta.
         let mut preds: Vec<(u64, u64)> = Vec::new();
         for p in snap.distinct_first(Perm::Pso)? {
             preds.push((p, snap.count(Perm::Pso, &[p])?));
@@ -209,12 +210,19 @@ impl Dataset {
             .iter()
             .take(TOP)
             .map(|&(p, count)| {
-                let ps = gen_.stats.predicate(p);
+                let (distinct_subjects, distinct_objects) =
+                    if let Some(base) = gen_.stats.predicate(p) {
+                        (base.distinct_subjects, base.distinct_objects)
+                    } else {
+                        snap.delta
+                            .predicate(p)
+                            .map_or((0, 0), |d| (d.distinct_subjects, d.distinct_objects))
+                    };
                 PredicateCount {
                     iri: term(p).unwrap_or_default(),
                     count,
-                    distinct_subjects: ps.map_or(0, |s| s.distinct_subjects),
-                    distinct_objects: ps.map_or(0, |s| s.distinct_objects),
+                    distinct_subjects,
+                    distinct_objects,
                 }
             })
             .collect();

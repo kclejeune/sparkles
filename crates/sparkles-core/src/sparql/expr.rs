@@ -5267,7 +5267,7 @@ mod exists_admission_tests {
         // Seed one base vocabulary entry (`Tag::Vocab`) first, then populate 2,000 visible
         // delta vocabulary entries (`Tag::Delta`) plus one >1 MiB delta IRI via UPDATE.
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 b"<urn:base:0> <urn:p> <urn:v:base> .\n".to_vec(),
                 oxrdfio::RdfFormat::NTriples,
                 None,

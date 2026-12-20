@@ -74,6 +74,23 @@ const WITHIN_A: &str = "SELECT ?g { ?g geo:asWKT ?w \
     FILTER(geof:sfWithin(?w, \"POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))\"^^geo:wktLiteral)) }";
 
 #[test]
+fn first_load_geometries_are_in_the_overlay_until_compaction() {
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[Source::from_bytes(
+        FIXTURE.as_bytes().to_vec(),
+        RdfFormat::TriG,
+        None,
+    )])
+    .unwrap();
+    let st = s.enable_geo(GeoConfig::default()).unwrap();
+    assert_eq!(rows(&st), (0, 7, 0));
+    assert_eq!(values(&s, WITHIN_A), ["g1", "gA"]);
+    s.compact().unwrap();
+    assert_eq!(rows(&s.geo_status().unwrap()), (7, 0, 0));
+    assert_eq!(values(&s, WITHIN_A), ["g1", "gA"]);
+}
+
+#[test]
 fn status_follows_writes_and_compaction() {
     let s = Store::in_memory(StoreOptions::default());
     load(&s);

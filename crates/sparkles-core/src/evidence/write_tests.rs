@@ -1536,10 +1536,10 @@ fn compacted_exact_graph_admission_ignores_preceding_oversized_denied_graph() {
             let ok_id = snap.lookup_iri(g_ok).expect("granted graph in base");
             assert_eq!(denied_id.tag(), Tag::Vocab);
             assert_eq!(ok_id.tag(), Tag::Vocab);
+            let denied_rank = snap.generation.vocab.rank(denied_id).unwrap().0 as usize;
+            let ok_rank = snap.generation.vocab.rank(ok_id).unwrap().0 as usize;
             assert!(
-                denied_id.payload() < ok_id.payload()
-                    && denied_id.payload() as usize / FC_BLOCK
-                        == ok_id.payload() as usize / FC_BLOCK,
+                denied_rank < ok_rank && denied_rank / FC_BLOCK == ok_rank / FC_BLOCK,
                 "denied graph ({}) must sort before granted graph ({}) in the same block \
                  (codec={codec:?}, protected={denied_uses_protected_pred})",
                 denied_id.payload(),

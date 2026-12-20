@@ -1049,7 +1049,10 @@ impl WireBatchCache {
                 }
                 let id = batch.id(row, column);
                 if id.tag() == crate::id::Tag::Vocab {
-                    pairs.push((id.payload(), (column * batch.len() + row) as u32));
+                    pairs.push((
+                        ctx.snap.generation.vocab.rank_or_end(id).0,
+                        (column * batch.len() + row) as u32,
+                    ));
                 }
             }
         }
@@ -1399,7 +1402,10 @@ impl TermCache {
                 }
                 let id = batch.id(row, column);
                 if id.tag() == crate::id::Tag::Vocab {
-                    pairs.push((id.payload(), (column * batch.len() + row) as u32));
+                    pairs.push((
+                        ctx.snap.generation.vocab.rank_or_end(id).0,
+                        (column * batch.len() + row) as u32,
+                    ));
                 }
             }
         }
@@ -8431,7 +8437,7 @@ mod tests {
             .map(|i| format!("<urn:s:{i}> <urn:p> \"object number {i}\" .\n"))
             .collect::<String>();
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.into_bytes(),
                 oxrdfio::RdfFormat::Turtle,
                 None,
@@ -8521,7 +8527,7 @@ mod tests {
             })
             .collect::<String>();
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.into_bytes(),
                 oxrdfio::RdfFormat::NTriples,
                 None,

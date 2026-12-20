@@ -339,9 +339,7 @@ fn decode_iri_controlled(
     };
     match id.tag() {
         Tag::Vocab => {
-            if id.payload() >= snap.generation.vocab.len()
-                || !snap.generation.vocab.is_iri(id.payload())
-            {
+            if !snap.generation.vocab.is_iri(id) {
                 return Ok(None);
             }
             let scratch = std::cell::RefCell::new(Held::new(ctrl.budget));
@@ -349,7 +347,7 @@ fn decode_iri_controlled(
                 .generation
                 .vocab
                 .get_with_controlled_capacity_checked(
-                    id.payload(),
+                    snap.generation.vocab.rank_or_end(id),
                     |old, new| -> anyhow::Result<()> {
                         if let Err(err) = scratch.borrow_mut().try_set(old.saturating_add(new)) {
                             ctrl.check()?;
@@ -412,7 +410,7 @@ fn decode_import_object_controlled(
         Tag::Vocab => {
             let scratch = std::cell::RefCell::new(Held::new(ctrl.budget));
             snap.generation.vocab.get_with_controlled_capacity_checked(
-                id.payload(),
+                snap.generation.vocab.rank_or_end(id),
                 |old, new| -> anyhow::Result<()> {
                     if let Err(err) = scratch.borrow_mut().try_set(old.saturating_add(new)) {
                         ctrl.check()?;

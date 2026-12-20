@@ -925,6 +925,30 @@ impl Opening {
 #[cfg(any(test, feature = "failpoints"))]
 type OpenAfterTableHook = Arc<dyn Fn(uuid::Uuid) + Send + Sync>;
 
+/// A family with member-local timers must run its ordinary startup path.
+pub(super) fn background_members(root: &Path, id: uuid::Uuid) -> Result<Vec<String>> {
+    let Some(table) = read_table(root)? else {
+        return Ok(Vec::new());
+    };
+    if table.dataset_id != id {
+        return Err(Error::Corrupt("branch table identity mismatch".into()));
+    }
+    let mut names = Vec::new();
+    for e in &table.branches {
+        let member = root.join(BRANCHES_DIR).join(e.id.to_string());
+        super::require_real_dir(&root.join(BRANCHES_DIR), BRANCHES_DIR)?;
+        check_existing_root(&member, Some(e.id), true)?;
+        require_family_branch_file(&member, id, e)?;
+        if e.scratch.is_some()
+            || super::background_files(&member)?
+            || super::history_timers(&member, e.id)?
+        {
+            names.push(e.name.clone());
+        }
+    }
+    Ok(names)
+}
+
 /// The branches of one persistent or in-memory dataset.
 pub struct BranchSet {
     memory: bool,
@@ -946,8 +970,10 @@ pub struct BranchSet {
     /// open branch stores (not `main`)
     pub(super) stores: Mutex<HashMap<uuid::Uuid, Arc<Store>>>,
     pub(super) openings: Mutex<HashMap<usize, Opening>>,
-    /// serializes the opening of branch stores
-    pub(super) opening: Mutex<()>,
+    /// Retirement and publication exclude opens. Recovery of distinct UUIDs
+    /// may proceed concurrently, but each member has only one opener.
+    pub(super) opening: parking_lot::RwLock<()>,
+    member_gates: Mutex<HashMap<uuid::Uuid, Weak<Mutex<()>>>>,
     /// merge records by the id of the branch that made the merge commit
     merges: parking_lot::RwLock<HashMap<uuid::Uuid, Vec<MergeRec>>>,
     /// listed branches whose directory is missing or unreadable
@@ -1066,7 +1092,8 @@ impl BranchSet {
             forks: Arc::default(),
             stores: Default::default(),
             openings: Default::default(),
-            opening: Mutex::new(()),
+            opening: Default::default(),
+            member_gates: Default::default(),
             merges: Default::default(),
             broken: Default::default(),
             rename_epochs: Default::default(),
@@ -1210,7 +1237,8 @@ impl BranchSet {
             forks: Arc::default(),
             stores: Default::default(),
             openings: Default::default(),
-            opening: Mutex::new(()),
+            opening: Default::default(),
+            member_gates: Default::default(),
             merges: Default::default(),
             broken: Mutex::new(broken),
             rename_epochs: Default::default(),
@@ -1388,6 +1416,21 @@ impl BranchSet {
         }
     }
 
+    pub(super) fn has_residents(&self) -> bool {
+        !self.stores.lock().is_empty()
+    }
+
+    fn member_gate(&self, id: uuid::Uuid) -> Arc<Mutex<()>> {
+        let mut gates = self.member_gates.lock();
+        gates.retain(|_, gate| gate.strong_count() != 0);
+        if let Some(gate) = gates.get(&id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(Mutex::new(()));
+        gates.insert(id, Arc::downgrade(&gate));
+        gate
+    }
+
     fn register_opening(&self, store: &Arc<Store>) {
         let mut openings = self.openings.lock();
         openings.retain(|_, opening| !opening.finished());
@@ -1413,7 +1456,9 @@ impl BranchSet {
         if let Some(s) = self.stores.lock().get(&id) {
             return Ok(s.clone());
         }
-        let _opening = self.opening.lock();
+        let _opening = self.opening.read();
+        let gate = self.member_gate(id);
+        let _member = gate.lock();
         if let Some(s) = self.stores.lock().get(&id) {
             return Ok(s.clone());
         }
@@ -1432,8 +1477,11 @@ impl BranchSet {
             (e, t.next_ordinal as u64, retired)
         };
         #[cfg(any(test, feature = "failpoints"))]
-        if let Some(hook) = self.open_after_table.lock().clone() {
-            hook(id);
+        {
+            let hook = self.open_after_table.lock().clone();
+            if let Some(hook) = hook {
+                hook(id);
+            }
         }
         if self.broken.lock().contains(&id) {
             return Err(BranchError::error(
@@ -1538,7 +1586,7 @@ impl BranchSet {
         if let Some(s) = crate::budgeted::Control::lock(o, &self.stores)?.get(&id) {
             return Ok(s.clone());
         }
-        let opening = crate::budgeted::Control::lock(o, &self.opening)?;
+        let opening = crate::budgeted::Control::read_lock(o, &self.opening)?;
         if let Some(s) = crate::budgeted::Control::lock(o, &self.stores)?.get(&id) {
             return Ok(s.clone());
         }
@@ -1579,6 +1627,64 @@ impl BranchSet {
                 }
             }
         }
+    }
+
+    /// Remove only the exact, exclusively owned member. A concurrent reader,
+    /// linked child, history lease or unaccounted weak edge vetoes the close.
+    /// Keep the member gate through Store::drop and the file lock release.
+    #[doc(hidden)]
+    pub fn unload_member(&self, id: uuid::Uuid) -> bool {
+        if self.memory {
+            return false;
+        }
+        let Some(_use) = self.me.enter() else {
+            return false;
+        };
+        let Some(_opening) = self.opening.try_read() else {
+            return false;
+        };
+        let gate = self.member_gate(id);
+        let Some(_member) = gate.try_lock() else {
+            return false;
+        };
+        // Keep I/O out of the shared branch table and resident cache.
+        let Some(candidate) = self.stores.lock().get(&id).cloned() else {
+            return false;
+        };
+        if candidate.idle_pinned(false) {
+            return false;
+        }
+        let table = self.table.lock();
+        let mut stores = self.stores.lock();
+        if table.by_id(id).is_none_or(|e| e.scratch.is_some())
+            || table.all().any(|e| {
+                stores.contains_key(&e.id)
+                    && (e.from.branch_id == id || e.holds.iter().any(|h| h.branch_id == id))
+            })
+        {
+            return false;
+        }
+        let Some(store) = stores.get_mut(&id) else {
+            return false;
+        };
+        if !Arc::ptr_eq(store, &candidate) {
+            return false;
+        }
+        drop(candidate);
+        if Arc::strong_count(store) != 1 || store.has_reader_leases(false) {
+            return false;
+        }
+        let address = Arc::as_ptr(store) as usize;
+        self.openings.lock().remove(&address);
+        if Arc::get_mut(store).is_none() {
+            self.register_opening(store);
+            return false;
+        }
+        let store = stores.remove(&id);
+        drop(stores);
+        drop(table);
+        drop(store);
+        true
     }
 
     /// The open stores of the listed branches (not `main`, nor retired branches).
@@ -2514,11 +2620,27 @@ impl Store {
     /// A cold member uses the usual exclusion and recovery, with creation disabled.
     #[doc(hidden)]
     pub fn branch_existing(&self, name: &str) -> Result<BranchStore<'_>> {
-        if name == MAIN {
+        self.branch_existing_with_id(name, self.branch_id_of(name)?)
+    }
+
+    /// Resolve only the exact listed member admitted by the caller.
+    #[doc(hidden)]
+    pub fn branch_existing_with_id(
+        &self,
+        name: &str,
+        expected: uuid::Uuid,
+    ) -> Result<BranchStore<'_>> {
+        if name == MAIN && expected == self.dataset_id() {
             return Ok(BranchStore::Main(self));
         }
         let set = self.owned_set()?;
         let entry = set.entry(name)?;
+        if entry.id != expected {
+            return Err(branch::conflict(
+                "branch-changed",
+                format!("branch {name} changed before open"),
+            ));
+        }
         let branches_dir = set.root.join(BRANCHES_DIR);
         let root = set.branch_root(entry.id);
         super::require_real_dir(&branches_dir, BRANCHES_DIR)?;
@@ -3983,7 +4105,7 @@ impl Store {
         // Serialize with `open_store`: the entry enters the table before its directory is
         // renamed into place so `refresh_holds` protects upstream generations immediately,
         // and a concurrent reader must not open (or create) `branches/<id>` in that window.
-        let opening = set.opening.lock();
+        let opening = set.opening.write();
         let entry = {
             let mut t = set.table.lock();
             if t.by_name(name).is_some() {
@@ -4369,6 +4491,24 @@ impl Store {
             let dataset = commit::dataset_file_bytes(e.id, "branch", self.now_ms());
             let dataset = if self.configuration_activated() {
                 commit::with_reader(&dataset, super::managed_history::READER)?
+            } else {
+                dataset
+            };
+            // A linked child must refuse readers that cannot open its base.
+            let dataset = if !build
+                && let Some(base) = start.segments.first()
+                && base.dir(root).join("meta.json").try_exists()?
+                && crate::builder::read_index_meta(&base.dir(root), None)?
+                    .directory
+                    .is_some()
+            {
+                // A configured upstream may evict after the link is installed.
+                let reader = if self.tier_binding.is_some() {
+                    super::tier::READER
+                } else {
+                    crate::format6::READER
+                };
+                commit::with_reader(&dataset, reader)?
             } else {
                 dataset
             };
@@ -4856,6 +4996,8 @@ impl Store {
                 .filter_map(|id| stores.get(id).cloned())
                 .collect()
         };
+        #[cfg(test)]
+        self.failpoint("branch-delete-table-locked");
         let publish_fences: Vec<_> = stores_to_fence
             .iter()
             .map(|s| s.branching.publish_fence.write())
@@ -4929,7 +5071,7 @@ impl Store {
             } else {
                 drop(writer.take());
                 let retired_store = {
-                    let _opening = set.opening.lock();
+                    let _opening = set.opening.write();
                     set.stores.lock().get(&e.id).cloned()
                 };
                 if let Some(s) = retired_store {
@@ -4955,7 +5097,7 @@ impl Store {
         // An open that read the table before deletion can still be installing the
         // store. Wait for it before taking the entry and withdrawing its quota credit.
         let removed_stores: Vec<_> = {
-            let _opening = set.opening.lock();
+            let _opening = set.opening.write();
             let mut stores = set.stores.lock();
             gone.iter().filter_map(|id| stores.remove(id)).collect()
         };
@@ -4994,6 +5136,7 @@ impl Store {
             let dir = set.branch_root(*id);
             let doomed = dir.with_extension("deleting");
             if dir.exists() {
+                crate::index::ranges::pin_before_unlink(&dir)?;
                 std::fs::rename(&dir, &doomed)?;
                 sync_dir(&root.join(BRANCHES_DIR))?;
                 self.failpoint("branch-delete-renamed");
@@ -6545,6 +6688,39 @@ mod source_tests {
         child.dump_nquads(&mut nq).unwrap();
         let dumped = String::from_utf8(nq).unwrap();
         assert!(dumped.contains("parent-o") && dumped.contains("child-s"));
+    }
+
+    #[test]
+    fn blocked_cold_member_does_not_hold_up_another_branch() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let main = Store::open(dir.path(), Default::default()).unwrap();
+            for name in ["left", "right"] {
+                main.create_branch(name, &Default::default()).unwrap();
+            }
+        }
+        let main = Arc::new(Store::open(dir.path(), Default::default()).unwrap());
+        let left = main.branch_id_of("left").unwrap();
+        let right = main.branch_id_of("right").unwrap();
+        let (paused, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        *main.owned_set().unwrap().open_after_table.lock() = Some(Arc::new(move |id| {
+            if id == left {
+                paused.send(()).unwrap();
+                wait.lock().recv_timeout(Duration::from_secs(15)).unwrap();
+            }
+        }));
+        let owner = main.clone();
+        let first = std::thread::spawn(move || {
+            owner.branch_existing_with_id("left", left).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(15)).unwrap();
+        main.branch_existing_with_id("right", right).unwrap();
+        release.send(()).unwrap();
+        first.join().unwrap();
     }
 
     #[test]
@@ -9471,9 +9647,9 @@ mod source_tests {
 
             // Hold `set.opening` while releasing `branch-delete-committed`: checked retirement
             // must finalize its retired state and DROP `dev.writer` BEFORE reaching the cleanup
-            // `set.opening.lock()` at line 4664. Under the reverted `writer -> opening` order,
+            // `set.opening.write()` at line 4664. Under the reverted `writer -> opening` order,
             // it blocks on `set.opening` while still holding `dev.writer` so `try_lock()` stays `None`.
-            let opening_guard = set.opening.lock();
+            let opening_guard = set.opening.write();
             gate_a.release();
             let deadline = Instant::now() + Duration::from_secs(2);
             let mut writer_released_before_opening = false;
@@ -9549,7 +9725,7 @@ mod source_tests {
 
             // Hold `set.opening` and release `branch-delete-committed`: forced retirement waits
             // on `set.opening`, and `dev2.writer` MUST remain unlocked while it waits!
-            let opening_guard = set.opening.lock();
+            let opening_guard = set.opening.write();
             gate_b.release();
             assert!(
                 rx.recv_timeout(Duration::from_millis(50)).is_err(),

@@ -412,7 +412,7 @@ fn apply_overlay_with<C: crate::budgeted::BudgetControl>(
                     "invalid linked base overlay operation".into(),
                 ));
             }
-            let quad = wal::record_quad(record);
+            let quad = wal::checked_record_quad(generation, record)?;
             if C::ACCOUNTS {
                 control.check(0)?;
                 let mutation = history_limited::preparation_mutation_bytes(delta);

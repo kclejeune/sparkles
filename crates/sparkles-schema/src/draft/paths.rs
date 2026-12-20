@@ -27,9 +27,9 @@ fn subject_kind(snap: &Src, id: u64) -> u8 {
         Tag::BNode => K_BLANK,
         Tag::Vocab => {
             let v = &snap.generation.vocab;
-            if v.is_iri(id.payload()) {
+            if v.is_iri(id) {
                 K_IRI
-            } else if v.is_triple(id.payload()) {
+            } else if v.is_triple(id) {
                 K_TRIPLE
             } else {
                 0

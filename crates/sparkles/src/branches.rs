@@ -30,29 +30,7 @@ impl Dataset {
         if let Some(ds) = self.cached_branch_by_id(name, id) {
             return Ok(ds);
         }
-        let upstream = if self.store().root().is_none() {
-            self.store()
-                .branch_upstream_name(name)?
-                .filter(|n| n != crate::branch::MAIN)
-                .map(|n| self.branch(&n))
-                .transpose()?
-        } else {
-            None
-        };
-        let mut branches = self.state().branches.lock();
-        if let Some(ds) = branches.get(name)
-            && ds.store().branch_id() == id
-        {
-            return Ok(ds.clone());
-        }
-        let store = self
-            .store()
-            .branch(name)?
-            .shared()
-            .expect("non-main branch");
-        let ds = self.open_branch_store(store, upstream.as_ref().unwrap_or(self))?;
-        self.cache_branch(&mut branches, name, &ds);
-        Ok(ds)
+        self.branch_with_id(name, id)
     }
 
     /// Like [`branch`](Self::branch), refusing with `branch-changed` unless `name` still
@@ -90,28 +68,102 @@ impl Dataset {
         } else {
             None
         };
-        let mut branches = self.state().branches.lock();
-        if let Some(ds) = branches.get(name)
-            && ds.store().branch_id() == expected_id
-        {
-            return Ok(ds.clone());
+        let gate = self.branch_gate(expected_id);
+        let _opening = gate.lock();
+        if let Some(ds) = self.cached_branch_by_id(name, expected_id) {
+            return Ok(ds);
         }
-        let store = self
-            .store()
-            .listed_branch_by_id_until(expected_id, &Default::default())?
-            .ok_or_else(|| {
-                crate::Error::Conflict(format!("branch {name} changed before execution; retry"))
-            })?
-            .shared()
-            .expect("non-main branch");
+        // No branch-cache lock during recovery. Never create an empty
+        // replacement for a missing persistent branch.
+        let store = if self.store().root().is_some() {
+            self.store().branch_existing_with_id(name, expected_id)?
+        } else {
+            self.store()
+                .listed_branch_by_id_until(expected_id, &Default::default())?
+                .ok_or_else(|| {
+                    crate::Error::Conflict(format!("branch {name} changed before execution; retry"))
+                })?
+        }
+        .shared()
+        .expect("non-main branch");
+        if store.branch_id() != expected_id {
+            return Err(crate::Error::Conflict(format!(
+                "branch {name} changed before execution; retry"
+            )));
+        }
         if self.store().branch_id_of(name)? != expected_id {
             return Err(crate::Error::Conflict(format!(
                 "branch {name} changed before execution; retry"
             )));
         }
         let ds = self.open_branch_store(store, upstream.as_ref().unwrap_or(self))?;
+        let mut branches = self.state().branches.lock();
+        if self.store().branch_id_of(name)? != expected_id {
+            return Err(crate::Error::Conflict(format!(
+                "branch {name} changed during open"
+            )));
+        }
         self.cache_branch(&mut branches, name, &ds);
         Ok(ds)
+    }
+
+    fn branch_gate(&self, id: uuid::Uuid) -> std::sync::Arc<parking_lot::Mutex<()>> {
+        let mut gates = self.state().branch_gates.lock();
+        gates.retain(|_, gate| gate.strong_count() != 0);
+        if let Some(gate) = gates.get(&id).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        let gate = std::sync::Arc::new(parking_lot::Mutex::new(()));
+        gates.insert(id, std::sync::Arc::downgrade(&gate));
+        gate
+    }
+
+    /// Close a single persistent branch only after its last facade lease.
+    #[doc(hidden)]
+    pub fn unload_branch(&self, name: &str, id: uuid::Uuid, open_id: u64) -> bool {
+        if self.store().root().is_none() || name == crate::branch::MAIN {
+            return false;
+        }
+        let gate = self.branch_gate(id);
+        let Some(_opening) = gate.try_lock() else {
+            return false;
+        };
+        let Some(mut branches) = self.state().branches.try_lock() else {
+            return false;
+        };
+        let Some(ds) = branches.get_mut(name) else {
+            return false;
+        };
+        if ds.state().open_id != open_id
+            || ds.store().branch_id() != id
+            || ds.idle_pinned()
+            || self.store().branch_id_of(name).ok() != Some(id)
+        {
+            return false;
+        }
+        let views = ds.state().views.clone();
+        let Some(_pause) = views.pause_worker(std::time::Instant::now()) else {
+            return false;
+        };
+        let Ok(frozen) = ds.inner.reference.link.freeze() else {
+            return false;
+        };
+        if std::sync::Arc::get_mut(&mut ds.inner).is_none() {
+            frozen.restore(&ds.inner);
+            return false;
+        }
+        let worker = ds.state().views_worker.get().cloned();
+        frozen.close();
+        let ds = branches.remove(name);
+        drop(branches);
+        drop(ds);
+        drop(_pause);
+        if let Some(worker) = worker {
+            worker.join();
+        }
+        self.store()
+            .branch_set()
+            .is_some_and(|set| set.unload_member(id))
     }
 
     fn cache_branch(

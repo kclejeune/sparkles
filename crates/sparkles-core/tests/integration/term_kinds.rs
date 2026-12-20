@@ -12,7 +12,10 @@ ex:b ex:p <http://ex.org/sub/1>, <http://ex.org/sub/2>, <http://other.org/z> .
 "#;
 
 fn store() -> Store {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    });
     s.load(&[Source::from_bytes(
         TTL.as_bytes().to_vec(),
         RdfFormat::Turtle,

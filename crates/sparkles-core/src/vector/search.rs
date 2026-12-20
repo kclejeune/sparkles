@@ -2900,7 +2900,7 @@ mod tests {
             .map(|i| format!("<urn:s:{i}> <urn:emb> \"[1,0,0]\"^^<urn:x-sparkles:vector> .\n"))
             .collect::<String>();
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.into_bytes(),
                 RdfFormat::Turtle,
                 None,

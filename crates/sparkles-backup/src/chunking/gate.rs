@@ -106,7 +106,9 @@ fn compaction_upload_gate() {
             .unwrap();
         let count = vocab.len() * percent / 100;
         for i in 0..count {
-            let mut key = vocab.get(i * vocab.len() / count).unwrap();
+            let mut key = vocab
+                .get(sparkles_core::vocab::VocabRank(i * vocab.len() / count))
+                .unwrap();
             match key[0] {
                 b'<' => key.push(b'~'),
                 b'"' => {

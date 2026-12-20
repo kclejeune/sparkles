@@ -24,11 +24,11 @@ use crate::nc::NcPlan;
 use crate::neigh::{self, FetchOutcome, Neigh, SnapPlan};
 use crate::semact::{ActCtx, Registry};
 use parking_lot::{Condvar, Mutex, RwLock};
-use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHasher};
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::sparql::output::{OutputBudget, OutputReservation};
 use sparkles_core::store::Snapshot;
+use sparkles_core::store::tier::validation_chunks;
 use sparkles_core::validation::DataGraph;
 use sparkles_core::{Budget as Exceeded, BudgetKind};
 use std::cell::{Cell, RefCell};
@@ -1802,12 +1802,7 @@ impl<'a> Env<'a> {
         if !self.parallel || items.len() < PARALLEL_MIN {
             return chunk(items);
         }
-        let run =
-            || -> Vec<anyhow::Result<Vec<T>>> { items.par_chunks(CHUNK).map(chunk).collect() };
-        let parts = match &self.pool {
-            Some(pool) => pool.install(run),
-            None => run(),
-        };
+        let parts = validation_chunks(self.pool.as_deref(), items, CHUNK, chunk);
         let mut out = Vec::with_capacity(items.len());
         for p in parts {
             out.extend(p?);

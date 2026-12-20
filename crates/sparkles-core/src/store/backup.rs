@@ -639,26 +639,8 @@ impl ConfigurationCapture {
         }
         let extent = reader.extent();
         let bytes = budget.read_from(&mut reader, extent)?;
-        let raw: super::cold::Loaded<serde_json::Value> = budget.json(&bytes)?;
-        let version = raw
-            .value
-            .get("format_version")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| {
-                Error::Corrupt("captured meta.json: format_version is missing or not a u32".into())
-            })?;
-        crate::formats::INDEX.check("captured-primary/meta.json", version, None)?;
-        let meta: crate::builder::IndexMeta = budget.value(raw.value)?;
-        if meta
-            .features
-            .iter()
-            .any(|feature| !crate::builder::KNOWN_FEATURES.contains(&feature.as_str()))
-        {
-            return Err(Error::Unsupported(
-                "captured index metadata uses an unsupported feature".into(),
-            ));
-        }
+        let meta =
+            crate::format6::parse(&bytes, "captured-primary/meta.json", None, &mut budget)?.value;
         if metadata_fingerprint_admitted(&meta, preparation)? != expected {
             return Err(super::managed_history::unavailable(
                 "captured index metadata differs from its actual physical producer",
@@ -1272,6 +1254,56 @@ impl CapturedOriginal {
 }
 
 impl BackupCapture {
+    /// Enumerate a Format 6 closure only after all immutable members have
+    /// been verified. Legacy generations keep their existing file selection.
+    #[doc(hidden)]
+    pub fn partitioned_files(
+        dir: &Path,
+        expected: Option<&crate::builder::IndexMeta>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Option<Vec<String>>> {
+        Self::partitioned_members(dir, expected, &mut check, |_, pin| {
+            pin.open()?;
+            Ok(())
+        })
+    }
+
+    /// Pin remote versions while the retained inventory is protected. The
+    /// callback must defer opening them until after the writer is released.
+    #[doc(hidden)]
+    pub fn partitioned_members(
+        dir: &Path,
+        expected: Option<&crate::builder::IndexMeta>,
+        mut check: impl FnMut() -> Result<()>,
+        cold: impl FnMut(&str, super::tier::PinnedRange) -> Result<()>,
+    ) -> Result<Option<Vec<String>>> {
+        if expected.is_some_and(|m| m.directory.is_none()) {
+            return Ok(None);
+        }
+        let m = crate::builder::read_index_meta(dir, None)?;
+        if expected.is_some_and(|e| *e != m) {
+            return Err(Error::Corrupt(
+                "generation metadata changed after open".into(),
+            ));
+        }
+        let Some(d) = m.directory else {
+            return Ok(None);
+        };
+        d.verify_with(dir, true, &mut check, cold)?;
+        let mut names = d
+            .files()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        names.push("meta.json".into());
+        for name in ["commit.json", "delta.vocab", "wal.log"] {
+            if dir.join(name).try_exists()? {
+                names.push(name.into());
+            }
+        }
+        Ok(Some(names))
+    }
+
     /// The same exclusions apply to live, materialized and retained generations.
     #[doc(hidden)]
     pub fn include_generation_file(name: &str) -> bool {
@@ -1332,6 +1364,12 @@ impl BackupCapture {
                 off += n as u64;
             }
             out.sync_all()?;
+        }
+        if self.index_format == crate::format6::VERSION {
+            let dir = tmp.path().join(&self.generation);
+            if Self::partitioned_files(&dir, None, || Ok(()))?.is_none() {
+                return Err(Error::Corrupt("backup index format changed".into()));
+            }
         }
         // synced with their directories, as the other files are
         super::definitions::write_all(tmp.path(), &self.definitions, None)?;
@@ -2528,20 +2566,38 @@ impl Store {
         };
         let gdir = root.join(&generation);
         let mut gen_files: Vec<(String, File, u64)> = Vec::new();
-        for e in std::fs::read_dir(&gdir)? {
-            check_preparation()?;
-            let e = e?;
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !e.file_type()?.is_file() || !BackupCapture::include_generation_file(&name) {
-                continue;
+        let names = match BackupCapture::partitioned_files(
+            &gdir,
+            Some(&snap.generation.meta),
+            &check_preparation,
+        )? {
+            Some(names) => names,
+            None => {
+                let mut names = Vec::new();
+                for e in std::fs::read_dir(&gdir)? {
+                    check_preparation()?;
+                    let e = e?;
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if e.file_type()?.is_file() && BackupCapture::include_generation_file(&name) {
+                        names.push(name)
+                    }
+                }
+                names
             }
+        };
+        for name in names {
+            check_preparation()?;
             if name == "delta.vocab"
                 && let Some((f, len)) = dvocab.take()
             {
                 gen_files.push((name, f, len));
                 continue;
             }
-            let f = File::open(e.path())?;
+            let f = if let Some(d) = &snap.generation.meta.directory {
+                super::tier::with_member(d, &gdir, &name, |path| Ok(File::open(path)?))?
+            } else {
+                File::open(gdir.join(&name))?
+            };
             let len = match name.as_str() {
                 "wal.log" => wal_len,
                 "delta.vocab" => 0,

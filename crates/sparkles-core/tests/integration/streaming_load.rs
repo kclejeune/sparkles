@@ -124,6 +124,49 @@ fn streamed_load_preserves_base_named_graphs_and_blank_node_scope() {
 }
 
 #[test]
+fn small_first_post_and_file_load_survive_reopen() {
+    use sparkles_core::commit::CommitKind;
+    for kind in [CommitKind::GspPost, CommitKind::Load] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let data = b"@prefix ex: <urn:> . ex:a ex:p 1, 1, 2 . ex:b ex:p 1 .";
+        let src = if kind == CommitKind::Load {
+            let path = dir.path().join("first.ttl");
+            std::fs::write(&path, data).unwrap();
+            Source::from_path(&path, None).unwrap()
+        } else {
+            Source::from_bytes(data.to_vec(), RdfFormat::Turtle, None)
+        };
+        let s = Store::open(&db, StoreOptions::default()).unwrap();
+        let start = s.snapshot();
+        let (parsed, r) = s
+            .load_counted_with(&[src], kind, &Default::default())
+            .unwrap();
+        assert!(r.committed && !r.commit.bulk);
+        assert_eq!((parsed, r.commit.inserted, r.commit.kind), (4, 3, kind));
+        assert!(start.is_empty());
+        assert_eq!(s.snapshot().generation.name, start.generation.name);
+        drop(start);
+        drop(s);
+        let s = Store::open(&db, StoreOptions::default()).unwrap();
+        assert_eq!(s.prefixes()["ex"], "urn:");
+        let snap = s.snapshot();
+        assert_eq!(snap.commit, r.commit.seq);
+        assert_eq!(snap.delta.inserts(), 3);
+        let predicate = snap.lookup_iri("urn:p").unwrap().0;
+        assert_eq!(
+            snap.predicate_count(sparkles_core::index::Perm::Pso, &[predicate]),
+            Some(3)
+        );
+        let stats = snap.predicate_stat(predicate).unwrap();
+        assert_eq!(
+            (stats.count, stats.distinct_subjects, stats.distinct_objects),
+            (3, 2, 2)
+        );
+    }
+}
+
+#[test]
 fn late_parse_failure_rolls_back_streamed_transaction() {
     let store = Store::in_memory(StoreOptions::default());
     store

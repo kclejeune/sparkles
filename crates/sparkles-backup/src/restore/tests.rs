@@ -559,7 +559,7 @@ async fn hostile_manifests_are_refused_before_anything_is_written() {
 #[tokio::test]
 async fn a_newer_index_format_is_refused() {
     let (dir, repo, mut m) = setup().await;
-    m.index_format = sparkles_core::builder::FORMAT_VERSION + 1;
+    m.index_format = sparkles_core::formats::INDEX.reads.last().unwrap() + 1;
     fixture::put_manifest(&repo, &m).await;
     let e = repo
         .restore("b1", &dir.path().join("t"), &RestoreOptions::default())
@@ -1187,4 +1187,76 @@ fn restore_lock_unlocks_during_an_unrelated_pre_exec_child() {
     );
     drop(again);
     drop(lock_database(&target).unwrap());
+}
+
+#[tokio::test]
+async fn format6_repository_roundtrip() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    fixture::make_big_db(&root);
+    let db = Store::open(&root, Default::default()).unwrap();
+    db.compact_with(&sparkles_core::store::CompactOptions {
+        format6: true,
+        ..Default::default()
+    })
+    .unwrap();
+    fixture::upd(&db, "INSERT DATA { <urn:s1!> <urn:p0> \"new\" }");
+    let partial = db
+        .compact_with(&sparkles_core::store::CompactOptions {
+            format6: true,
+            partial: Some(sparkles_core::store::PartialMode::Always),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(partial.mode, "partial");
+    let repo = fixture::memory_repo().await;
+    repo.create(
+        db.backup_capture("format6").unwrap().into(),
+        &crate::CreateOptions {
+            name: "format6".into(),
+            dataset_name: "source".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    drop(db);
+    let m = repo.manifest("format6").await.unwrap();
+    assert_eq!(m.index_format, 6);
+    let report = repo
+        .verify(
+            &["format6".into()],
+            &crate::VerifyOptions {
+                level: crate::VerifyLevel::Data,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.status, crate::VerifyStatus::Ok);
+    let meta = std::fs::read(root.join(&m.generation).join("meta.json")).unwrap();
+    let mut incomplete = m.clone();
+    incomplete
+        .files
+        .retain(|f| !f.path.ends_with("/stats.json"));
+    assert!(crate::manifest::check_index(&incomplete, &m.generation, &meta).is_err());
+    let future = br#"{"format_version":777}"#;
+    assert_eq!(
+        crate::manifest::check_index(&m, &m.generation, future)
+            .unwrap_err()
+            .code(),
+        crate::error::Code::IncompatibleFormat
+    );
+    let f = m
+        .files
+        .iter()
+        .find(|f| f.path.contains("/v-") && f.path.ends_with(".dat"))
+        .unwrap();
+    assert!(!crate::chunking::eligible(&f.path, f.kind));
+    assert!(f.chunker.is_none());
+    let dest = temp.path().join("restored");
+    repo.restore("format6", &dest, &RestoreOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(nquads(&root), nquads(&dest));
 }

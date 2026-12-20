@@ -1020,6 +1020,8 @@ fn path_search_item_1122_all_shortest_and_variable_end_parity() {
 #[test]
 fn path_search_item_1123_group_input_and_edge_pattern_parity() {
     let store = graph_store();
+    // Compare work counts on the same packed adjacency lists.
+    store.compact().unwrap();
     let snap = store.snapshot();
     let opts = QueryOptions::default();
 

@@ -710,7 +710,7 @@ fn r2_deleted_adjacency_scan_and_inner_loops_poll_after_start() {
         data.push_str(&format!("<urn:del:f:{i}> <urn:del:tag> 1 .\n"));
     }
     store
-        .load(&[Source::from_bytes(
+        .load_base(&[Source::from_bytes(
             data.into_bytes(),
             RdfFormat::Turtle,
             None,

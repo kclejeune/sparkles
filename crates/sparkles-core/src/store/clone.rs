@@ -260,7 +260,9 @@ impl Store {
         } else {
             commit::clone_dataset_file_bytes(id, now, forked_from)
         };
-        let dataset_bytes = if cap.sources.is_some() {
+        let dataset_bytes = if built.meta.directory.is_some() {
+            commit::with_reader(&dataset_bytes, crate::format6::READER)?
+        } else if cap.sources.is_some() {
             commit::with_reader(&dataset_bytes, super::source_manifests::READER)?
         } else {
             dataset_bytes
@@ -1075,6 +1077,25 @@ impl Store {
                 reason: None,
             });
         }
+        // Rebuilds can read a filtered, linked or delta-bearing snapshot. A
+        // damaged base must fail capture even when only a subset is needed.
+        let generation = &snap.generation;
+        if let Some(d) = &generation.meta.directory
+            && let Some(src) = generation
+                .link
+                .as_ref()
+                .map(|l| l.base_dir())
+                .or(generation.dir.as_deref())
+        {
+            if crate::builder::read_index_meta(src, None)?
+                .directory
+                .as_ref()
+                != Some(d)
+            {
+                return Err(Error::Corrupt("changed generation manifest".into()));
+            }
+            d.verify(src, true, || check_control(opts))?;
+        }
         let total = if partial {
             let mut n = 0;
             for &g in &kept {
@@ -1189,38 +1210,70 @@ fn share_generation(
 ) -> Result<(IndexMeta, CloneMethod, u64)> {
     std::fs::create_dir_all(gdir)?;
     let mut files: Vec<(String, u64)> = Vec::new();
-    for e in std::fs::read_dir(src)? {
-        let e = e?;
-        let name = e.file_name().to_string_lossy().into_owned();
-        // subdirectories hold derived indexes (spatial, vector), rebuilt where opened
-        if !e.file_type()?.is_file() || name.ends_with(".tmp") || OWN_FILES.contains(&name.as_str())
-        {
-            continue;
+    let written_by = src.parent().and_then(crate::commit::read_written_by);
+    let mut meta = crate::builder::read_index_meta(src, written_by.as_deref())?;
+    if meta != cap.snap.generation.meta
+        && (meta.directory.is_some() || cap.snap.generation.meta.directory.is_some())
+    {
+        return Err(Error::Corrupt("changed generation manifest".into()));
+    }
+    if let Some(d) = &meta.directory {
+        d.verify(src, true, || check_control(opts))?;
+        files.extend(d.files().into_iter().map(|(name, f)| (name, f.bytes)));
+    } else {
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            // subdirectories hold derived indexes (spatial, vector), rebuilt where opened
+            if !e.file_type()?.is_file()
+                || name.ends_with(".tmp")
+                || OWN_FILES.contains(&name.as_str())
+            {
+                continue;
+            }
+            files.push((name, e.metadata()?.len()));
         }
-        files.push((name, e.metadata()?.len()));
     }
     files.sort();
     let total: u64 = files.iter().map(|f| f.1).sum::<u64>().max(1);
     let (mut done, mut method) = (0u64, CloneMethod::Link);
     let mut reflink = true;
+    // A content-addressed cache can supply the same file for multiple
+    // permutation members. A generation requires distinct member inodes.
+    let mut linked_cache = std::collections::HashSet::new();
     report(opts, 0.0, "copying files");
     for (name, len) in &files {
         check_control(opts)?;
-        let m = share_file(
-            &src.join(name),
-            &gdir.join(name),
-            *len,
-            opts.mode,
-            &mut reflink,
-            Some((gdir, reserve.unwrap_or(0))),
-        )?;
+        let mut share = |path: &Path| {
+            let mode = if opts.mode == CloneMode::Link
+                && path.file_name() != Some(std::ffi::OsStr::new(name))
+                && !linked_cache.insert(path.to_owned())
+            {
+                CloneMode::Auto
+            } else {
+                opts.mode
+            };
+            share_file(
+                path,
+                &gdir.join(name),
+                *len,
+                mode,
+                &mut reflink,
+                Some((gdir, reserve.unwrap_or(0))),
+            )
+        };
+        let m = if let Some(d) = &meta.directory {
+            super::tier::with_member(d, src, name, share)?
+        } else {
+            share(&src.join(name))?
+        };
         method = method.max(m);
         done += len;
         report(opts, 0.9 * done as f32 / total as f32, "copying files");
     }
-    // the version first, so a newer meta in another shape is refused as newer
-    let written_by = src.parent().and_then(crate::commit::read_written_by);
-    let mut meta: IndexMeta = crate::builder::read_index_meta(src, written_by.as_deref())?;
+    if let Some(d) = &meta.directory {
+        d.verify(gdir, true, || check_control(opts))?;
+    }
     if meta.quads != cap.snap.len() {
         return Err(Error::Corrupt(format!(
             "{}: meta.json counts {} quads, the snapshot {}",
@@ -1233,10 +1286,7 @@ fn share_generation(
     // since, as the delta is empty): the clone never hands them out
     meta.next_bnode = meta.next_bnode.max(cap.next_bnode);
     meta.prefixes = cap.prefixes.clone();
-    write_synced(
-        &gdir.join("meta.json"),
-        &serde_json::to_vec_pretty(&meta).unwrap(),
-    )?;
+    write_synced(&gdir.join("meta.json"), &meta.encoded()?)?;
     sync_dir(gdir)?;
     Ok((meta, method, done))
 }

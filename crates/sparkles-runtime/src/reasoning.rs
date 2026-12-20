@@ -885,6 +885,17 @@ async fn auto_worker(st: Arc<AppState>) {
                 auto.pending.lock().remove(&name);
                 continue;
             };
+            // The server starts a per-dataset scheduler even when no
+            // automatic runs are configured. Its passive receiver must not
+            // pin every idle store. Setting a schedule wakes this loop.
+            if st.residency.idle.is_some() && auto.server.is_none() && ds.read_reasoning().is_none()
+            {
+                if let Some((_, task)) = watches.remove(&name) {
+                    task.abort();
+                }
+                auto.pending.lock().remove(&name);
+                continue;
+            }
             if watches.get(&name).is_none_or(|(id, _)| *id != ds.open_id) {
                 let mut commits = ds.store.subscribe_commits();
                 let weak = Arc::downgrade(&st);
@@ -1005,6 +1016,32 @@ mod refresh_tests {
         );
         assert_eq!(before, ds.store.snapshot().commit);
         assert!(ds.dataset.reasoning().record().is_none());
+    }
+
+    #[tokio::test]
+    async fn passive_reasoning_watcher_does_not_pin_an_idle_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st =
+            AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap();
+        st.auto_reason = Some(AutoReason::per_dataset());
+        st.residency.idle = Some(Duration::from_secs(1));
+        st.catalog.create("ds", &Default::default()).unwrap();
+        st.set_phase(crate::obs::Phase::Ready);
+        let st = Arc::new(st);
+        let ds = st.get("ds").unwrap();
+        ds.dataset.state().views.settle(Duration::from_secs(5));
+        drop(ds);
+        let mut worker = std::pin::pin!(auto_worker(st.clone()));
+        // Drive reconciliation through its first wait on the timer.
+        tokio::select! {
+            biased;
+            _ = &mut worker => panic!("worker stopped before draining"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(st.auto_reason.as_ref().unwrap().work_counts().0, 1);
+        st.sweep_idle(Instant::now());
+        st.sweep_idle(Instant::now() + Duration::from_secs(2));
+        assert!(st.catalog.idle_epoch("ds").is_some());
     }
 
     #[tokio::test]

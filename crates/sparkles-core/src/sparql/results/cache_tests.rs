@@ -147,7 +147,7 @@ ex:item2 ex:kind ex:VocabIri ;
     ex:btripleObj <<( ex:s ex:p _:stored2 )>> .
 "#;
     store
-        .load(&[IoSource::from_bytes(
+        .load_base(&[IoSource::from_bytes(
             base_ttl.as_bytes().to_vec(),
             RdfFormat::Turtle,
             None,
@@ -681,7 +681,7 @@ fn strict_byte_budget_and_oversized_entry_bounds() {
     }
 
     // Verify tag and bnode eligibility helpers directly.
-    assert!(is_cacheable_id(Id::vocab(0)));
+    assert!(is_cacheable_id(Id::new(crate::id::Tag::Vocab, 0)));
     assert!(is_cacheable_id(Id::delta(0)));
     assert!(is_cacheable_id(Id::from_bool(true)));
     assert!(is_cacheable_id(Id::from_i64(7).unwrap()));
@@ -729,7 +729,7 @@ fn strict_byte_budget_and_oversized_entry_bounds() {
     };
     let mut cache = FormatCache::with_limits_borrowed(None, limits);
     let expanding = Term::Literal(Literal::new_simple_literal("\u{0001}".repeat(100)));
-    let id_big = Id::vocab(10);
+    let id_big = Id::new(crate::id::Tag::Vocab, 10);
     let mut got = Vec::new();
     cache
         .write_term::<JsonLike>(&mut got, id_big, expanding.as_ref())
@@ -745,7 +745,11 @@ fn strict_byte_budget_and_oversized_entry_bounds() {
         let term = Term::Literal(Literal::new_simple_literal(format!("term-{i:04}")));
         let mut out = Vec::new();
         cache
-            .write_term::<JsonLike>(&mut out, Id::vocab(100 + i), term.as_ref())
+            .write_term::<JsonLike>(
+                &mut out,
+                Id::new(crate::id::Tag::Vocab, 100 + i),
+                term.as_ref(),
+            )
             .unwrap();
         assert_eq!(out, format!("term-{i:04}").as_bytes());
         let st = cache.stats();
@@ -1139,7 +1143,7 @@ fn cache_peak_memory_never_exceeds_max_total_bytes_during_reallocation() {
             let term = Term::Literal(Literal::new_simple_literal(format!("{i:010}{payload}")));
             let mut sink = Vec::new();
             cache
-                .write_term::<RawFmt>(&mut sink, Id::vocab(i), term.as_ref())
+                .write_term::<RawFmt>(&mut sink, Id::new(crate::id::Tag::Vocab, i), term.as_ref())
                 .unwrap();
             let st = cache.stats();
             assert!(

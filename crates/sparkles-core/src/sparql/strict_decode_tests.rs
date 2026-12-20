@@ -278,7 +278,7 @@ fn update_delete_and_insert_triple_templates_and_unknown_graph_id() {
     for (label, bad_id) in [
         ("undef", Id::UNDEF),
         ("special", Id::new(Tag::Special, 7)),
-        ("missing_vocab", Id::vocab(999_999)),
+        ("missing_vocab", Id::new(crate::id::Tag::Vocab, 999_999)),
         ("missing_delta", Id::delta(999_999)),
         ("missing_local", Id::local(999_999)),
     ] {
@@ -1450,7 +1450,7 @@ fn ctx_checked_decoders_propagate_live_cancel_timeout_missing_and_latched_refusa
         .lookup_term(&Term::Literal(Literal::new_simple_literal(&payload)))
         .unwrap();
     assert_eq!(vocab_id.tag(), Tag::Vocab);
-    let missing_vocab = Id::vocab(999_999);
+    let missing_vocab = Id::new(crate::id::Tag::Vocab, 999_999);
     let missing_delta = Id::delta(999_999);
     let missing_local = Id::local(999_999);
 
@@ -2268,8 +2268,10 @@ fn geopf_fold_const_borrows_delta_kind_and_checkpoints_controlled_reconstruction
             .unwrap();
         assert_eq!(lit_20.tag(), Tag::Vocab);
         assert_eq!(lit_31.tag(), Tag::Vocab);
-        let block_pos_31 = (lit_31.payload() as usize) % 16;
-        let block_pos_20 = (lit_20.payload() as usize) % 16;
+        let block_pos =
+            |id| snap.generation.vocab.rank(id).unwrap().0 as usize % crate::vocab::FC_BLOCK;
+        let block_pos_31 = block_pos(lit_31);
+        let block_pos_20 = block_pos(lit_20);
         assert!(
             block_pos_31 >= 8 || block_pos_20 >= 8,
             "expected at least one literal deep inside a front-coded block"
@@ -2279,7 +2281,7 @@ fn geopf_fold_const_borrows_delta_kind_and_checkpoints_controlled_reconstruction
         } else {
             lit_20
         };
-        let deep_pos = (deep_lit.payload() as usize) % 16;
+        let deep_pos = block_pos(deep_lit);
 
         // 2a. STR(Expr::Const(deep_lit)): must run reconstruction checkpoints on every
         //     front-code step even when scratch does not grow after the initial allocation.

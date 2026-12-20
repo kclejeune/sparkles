@@ -736,13 +736,19 @@ fn an_unframed_delta_vocabulary_is_refused_with_dump_and_reload() {
     // enabled records, reader 10 control-only staged prefix recovery v2, and reader
     // 11 imported configuration history origins. Reader 12 adds durable deliveries
     // and recurring schedules. Reader 13 protects retained analysis records.
-    // Reader 14 protects source provenance across catalog pruning.
+    // Reader 14 protects source provenance across catalog pruning. Reader 15
+    // permits shared physical ownership and reader 16 admits cold references.
     std::fs::write(&vocab, &framed).unwrap();
     assert_eq!(minimum_reader(&root), 5);
     drop(Store::open(&root, StoreOptions::default()).unwrap());
     let mut ds: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("dataset.json")).unwrap()).unwrap();
-    assert_eq!(sparkles_core::commit::DATASET_READER, 14);
+    assert_eq!(sparkles_core::commit::DATASET_READER, 16);
+    assert!(
+        sparkles_core::formats::DATASET
+            .reads
+            .ends_with(&[14, 15, 16])
+    );
     let newer_reader = sparkles_core::commit::DATASET_READER + 1;
     ds["minimumReader"] = serde_json::json!(newer_reader);
     std::fs::write(root.join("dataset.json"), ds.to_string()).unwrap();
@@ -778,12 +784,12 @@ fn compaction_keeps_the_head_and_bulk_writes_are_commits() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let opts = || StoreOptions {
-        bulk_threshold: 10,
+        bulk_threshold: 1,
         ..Default::default()
     };
     {
         let s = Store::open(&root, opts()).unwrap();
-        // a load into an empty store is a bulk commit
+        // an above-threshold first load is a bulk commit
         let r = s.load_as(&[ttl(20, "a")], CommitKind::Load).unwrap();
         assert!(r.committed && r.commit.bulk && r.commit.exact);
         assert_eq!(

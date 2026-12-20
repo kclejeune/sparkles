@@ -304,23 +304,23 @@ fn inspect_store(plan: &mut Plan, dir: &Path, prefix: &str, by: Option<&str>) ->
 /// The index features of a generation whose `meta.json` (`meta`) is of a format this
 /// build reads. Check the required sparse index and any FSST tables by version.
 fn inspect_features(plan: &mut Plan, gdir: &Path, rel: &str, meta: &[u8], by: Option<&str>) {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(meta) else {
-        return;
+    let m = match crate::builder::parse_index_meta(meta, rel, by) {
+        Ok(m) => m,
+        Err(e) => {
+            plan.refused.push(e.to_string());
+            return;
+        }
     };
-    // a readable format lists its features, as open requires
-    if let Err(e) = crate::builder::check_features_listed(&value, &format!("{rel}/meta.json")) {
-        plan.refused.push(e.to_string());
+    if let Some(d) = m.directory {
+        if let Err(e) = d
+            .verify(gdir, true, || Ok(()))
+            .and_then(|_| crate::vocab::Vocab::open(gdir).map(|_| ()))
+        {
+            plan.refused.push(format!("{rel}: {e}"));
+        }
         return;
     }
-    let features: Vec<String> = value
-        .get("features")
-        .cloned()
-        .and_then(|f| serde_json::from_value(f).ok())
-        .unwrap_or_default();
-    if let Err(e) = crate::builder::check_features(rel, &features, by) {
-        plan.refused.push(e.to_string());
-        return;
-    }
+    let features = m.features;
     let file = format!("{rel}/vocab.idx");
     match crate::vocab::sparse_index_version(&gdir.join("vocab.idx")) {
         Ok(v) => add(plan, &formats::VOCAB_INDEX, file, v, by),

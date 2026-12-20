@@ -1941,7 +1941,7 @@ fn ordered_concat_admits_growth_before_allocating_and_polls_repetitions() {
     });
     let nt = format!("<urn:s> <urn:p> \"a0\" .\n<urn:s> <urn:p> \"{existing_48k}\" .\n");
     store
-        .load(&[crate::io::Source::from_bytes(
+        .load_base(&[crate::io::Source::from_bytes(
             nt.into_bytes(),
             oxrdfio::RdfFormat::NTriples,
             None,
@@ -1959,12 +1959,13 @@ fn ordered_concat_admits_growth_before_allocating_and_polls_repetitions() {
         crate::test_alloc::record_alloc_stats(|| snap.lookup_key(&existing_key));
     let existing_id = existing_id.expect("48 KiB literal stored in FSST base vocabulary");
     assert_eq!(existing_id.tag(), crate::id::Tag::Vocab);
+    let existing_rank = snap.generation.vocab.rank(existing_id).unwrap();
     assert!(
-        !(existing_id.payload() as usize).is_multiple_of(crate::vocab::FC_BLOCK),
+        !(existing_rank.0 as usize).is_multiple_of(crate::vocab::FC_BLOCK),
         "48 KiB literal must be a non-first entry in its FSST block"
     );
     assert!(
-        snap.generation.vocab.is_entry_coded(existing_id.payload()),
+        snap.generation.vocab.is_entry_coded(existing_rank.0),
         "48 KiB literal must have an FSST-coded suffix"
     );
     assert_eq!(

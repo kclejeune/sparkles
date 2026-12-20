@@ -253,7 +253,7 @@ fn test(ctx: &Ctx, rows: &[(Key, f64)], cols: &[(usize, VarId)], f: &Expr) -> Re
         let ids: Vec<u64> = uniq
             .iter()
             .filter(|id| id.tag() == Tag::Vocab)
-            .map(|id| id.payload())
+            .map(|id| ctx.snap.generation.vocab.rank_or_end(*id).0)
             .collect();
         ctx.snap.generation.vocab.prefetch_values(&ids);
         let (hit, _) = super::exprcache::filter_values(ctx, &uniq, *v, exprs)?;

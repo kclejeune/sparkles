@@ -158,7 +158,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         *"datasets": array(obj_schema! {
             *"name": string(),
             *"type": string_enum(&["persistent", "mem"]),
-            *"state": string() => "`open`, `degraded` when serving without an auxiliary index, `opening` during startup or `failed` when the dataset did not open.",
+            *"state": string() => "`open`, `degraded` when serving without an auxiliary index, `idle` when ready for demand opening, `opening` during recovery or `failed` when the dataset did not open.",
             "degradedIndexes": sref_array("DegradedIndex"),
             "replay": obj_schema! {
                 *"bytesScanned": int0(),
