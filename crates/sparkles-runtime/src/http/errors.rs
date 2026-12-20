@@ -461,6 +461,9 @@ impl From<Error> for ApiError {
             Error::Component(c) if c.component == "views" => {
                 json!({ "error": c.message, "code": c.code })
             }
+            Error::Conflict(m) if m.starts_with("derived-graph:") => {
+                json!({ "error": msg, "code": "derived-graph" })
+            }
             Error::Conflict(_) if msg.starts_with("history-limit") => {
                 json!({ "error": msg, "code": "history-limit" })
             }

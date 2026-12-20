@@ -801,3 +801,33 @@ fn nested_scan_join_can_run_an_unrelated_cold_reader() {
     assert_eq!(result.unwrap().unwrap().len(), 2);
     assert!(backend.gets.load(SeqCst) > 0);
 }
+
+#[test]
+fn reason_writer_workers_refuse_cold_reads_even_in_nested_joins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    drop(seed(&root, &tier));
+    tier.evict().unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    backend.gets.store(0, SeqCst);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let writer = store.write_as(commit::CommitKind::Reason);
+    let view = writer.worker_snapshot();
+    let read = || view.scan_keys(Perm::Pos, &[]);
+    pool.install(|| {
+        let (a, (b, c)) = rayon::join(read, || rayon::join(read, read));
+        assert!(a.is_err() && b.is_err() && c.is_err());
+    });
+    assert_eq!(backend.gets.load(SeqCst), 0);
+    drop(writer);
+    let rows = pool
+        .install(|| store.snapshot().scan_keys(Perm::Pos, &[]))
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(backend.gets.load(SeqCst) > 0);
+}

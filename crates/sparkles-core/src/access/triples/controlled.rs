@@ -157,6 +157,15 @@ fn prepare_input(
     // shared, including any still-undecided nested providers.
     GuardRetention::new(preparation, &mut held)?.shared(original)?;
     let access = bind_policy(original, snap, preparation, bind_write, &mut held)?;
+    // Class membership can reveal a denied premise even for a graph-only
+    // restriction. A restricted view recomputes from its own readable inputs.
+    let asserted;
+    let snap = if snap.derived.is_some() && !access.reads_everything() {
+        asserted = snap.asserted();
+        &asserted
+    } else {
+        snap
+    };
     let mut hides = false;
     if let Some(rules) = &access.triples {
         for rule in &rules.rules {
@@ -339,6 +348,15 @@ pub(super) fn prepare_stored_fact_snapshot(
     depth: u8,
 ) -> Result<(Arc<Snapshot>, Reservation)> {
     preparation.check()?;
+    // Class membership can reveal a denied premise even for a graph-only
+    // restriction. A restricted view recomputes from its own readable inputs.
+    let asserted;
+    let snap = if snap.derived.is_some() && !access.reads_everything() {
+        asserted = snap.asserted();
+        &asserted
+    } else {
+        snap
+    };
     let mut hides = false;
     if let Some(rules) = &access.triples {
         for rule in &rules.rules {

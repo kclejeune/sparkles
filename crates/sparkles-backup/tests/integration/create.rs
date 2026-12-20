@@ -775,3 +775,132 @@ async fn restored_index_policy_applies_to_future_builds_and_unknown_versions_nev
     assert!(error.message().contains(INDEX_SETTINGS_FILE));
     assert!(!failed.exists());
 }
+
+#[tokio::test]
+async fn a_disposable_layer_does_not_become_asserted_on_restore() {
+    use sparkles_backup::RestoreOptions;
+    use sparkles_core::{
+        commit::CommitKind,
+        store::{DerivedFacts, Store},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    {
+        let store = Store::open(&db, Default::default()).unwrap();
+        upd(&store, "INSERT DATA { <urn:a> <urn:p> <urn:b> }");
+        let mut txn = store.write_as(CommitKind::Reason);
+        let row = ["urn:b", "urn:p", "urn:a"].map(|s| txn.base().lookup_iri(s).unwrap().0);
+        txn.stage_derived(DerivedFacts {
+            rows: vec![row],
+            ..Default::default()
+        })
+        .unwrap();
+        txn.commit().unwrap();
+        assert_eq!(store.snapshot().derived_layer().unwrap().len(), 1);
+    }
+    let (repo, _) = memory_repo().await;
+    repo.create(closed_source(&db), &opts("layer", "db"))
+        .await
+        .unwrap();
+    let manifest = repo.manifest("layer").await.unwrap();
+    assert!(
+        !manifest
+            .files
+            .iter()
+            .any(|f| f.path.starts_with("derived-"))
+    );
+    let target = tmp.path().join("restored");
+    repo.restore("layer", &target, &RestoreOptions::default())
+        .await
+        .unwrap();
+    let restored = Store::open(&target, Default::default()).unwrap();
+    let snap = restored.snapshot();
+    assert!(snap.derived_layer().is_none());
+    assert_eq!(snap.count(sparkles_core::index::Perm::Spo, &[]).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn materialized_captures_and_over_depth_rebuilds_only_copy_assertions() {
+    use sparkles_core::{
+        access::{GraphAccess, GraphRule, Graphs},
+        branch::BranchOptions,
+        commit::CommitKind,
+        index::Perm,
+        store::{DerivedFacts, INFERRED_GRAPH, MemoryCaptureOptions, Store, StoreOptions},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let main = Store::open(
+        &tmp.path().join("db"),
+        StoreOptions {
+            max_branch_depth: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    main.create_branch("linked", &BranchOptions::default())
+        .unwrap();
+    let linked = main.branch("linked").unwrap();
+    assert!(main.branch_info("linked").unwrap().storage.linked);
+    let mem = Store::in_memory(Default::default());
+    let (repo, _) = memory_repo().await;
+    for (name, store) in [("memory", &mem), ("linked", &*linked), ("main", &main)] {
+        upd(
+            store,
+            "INSERT DATA { GRAPH <urn:hidden> { <urn:a> <urn:p> <urn:b> } }",
+        );
+        let mut txn = store.write_as(CommitKind::Reason);
+        let row = ["urn:b", "urn:p", "urn:a"].map(|s| txn.base().lookup_iri(s).unwrap().0);
+        txn.stage_derived(DerivedFacts {
+            rows: vec![row],
+            ..Default::default()
+        })
+        .unwrap();
+        txn.commit().unwrap();
+        assert_eq!(store.snapshot().count(Perm::Spo, &[]).unwrap(), 2);
+        let options = MemoryCaptureOptions {
+            tmp_dir: tmp.path().join("scratch"),
+            ..Default::default()
+        };
+        let capture = if name == "memory" {
+            store.memory_backup_capture(name, &options)
+        } else {
+            store.materialized_backup_capture(name, &options)
+        }
+        .unwrap();
+        repo.create(capture.into(), &opts(name, name))
+            .await
+            .unwrap();
+        let target = tmp.path().join(format!("restored-{name}"));
+        repo.restore(name, &target, &sparkles_backup::RestoreOptions::default())
+            .await
+            .unwrap();
+        let restored = Store::open(&target, Default::default()).unwrap();
+        let snap = restored.snapshot();
+        assert!(snap.derived_layer().is_none());
+        assert_eq!(snap.count(Perm::Spo, &[]).unwrap(), 1);
+        assert_eq!(
+            snap.count(Perm::Gspo, &[snap.lookup_iri("urn:hidden").unwrap().0])
+                .unwrap(),
+            1
+        );
+    }
+    main.create_branch(
+        "rebuilt",
+        &BranchOptions {
+            from: "linked".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!main.branch_info("rebuilt").unwrap().storage.linked);
+    let rebuilt = main.branch("rebuilt").unwrap().snapshot();
+    assert_eq!(rebuilt.count(Perm::Spo, &[]).unwrap(), 1);
+    let access = GraphAccess::graphs(
+        Graphs::Only(GraphRule::new([INFERRED_GRAPH], &[])),
+        Graphs::none(),
+    );
+    let masked = access.masked(&rebuilt).unwrap();
+    if let Some(graph) = masked.lookup_iri(INFERRED_GRAPH) {
+        assert_eq!(masked.count(Perm::Gspo, &[graph.0]).unwrap(), 0);
+    }
+}

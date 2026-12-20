@@ -78,6 +78,7 @@ impl SnapshotBuilder {
             history_origin: shared.history_origin,
             overlay_holds: None,
             restored_base: false,
+            derived: None,
         })
     }
 
@@ -116,6 +117,7 @@ impl SnapshotBuilder {
             history_origin: base.history_origin.clone(),
             overlay_holds: None,
             restored_base: false,
+            derived: None,
         })
     }
 

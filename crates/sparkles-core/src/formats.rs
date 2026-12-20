@@ -581,6 +581,16 @@ pub const SERVICE_CACHE: FileKind = FileKind {
     reads: &[1],
 };
 
+/// Disposable reasoning cache. A refused file leaves only assertions available.
+pub const DERIVED_LAYER: FileKind = FileKind {
+    id: "derived-layer",
+    files: "derived-*.bin",
+    marker: "the version digit in the SPKDRV1 magic",
+    class: Class::Derived,
+    writes: 1,
+    reads: &[1],
+};
+
 /// The persisted kept OWL classification of a dataset or branch (spec F24, roadmap item 1495):
 /// one file per `(assertions, el_only)` slot under `kept-classification/` in the store's
 /// directory, pinned to the dataset, branch, generation, commit and input scope. A file of
@@ -886,6 +896,7 @@ pub const KINDS: &[&FileKind] = &[
     &INTERNAL_CIRCUIT_STATE,
     &PREWARM,
     &SERVICE_CACHE,
+    &DERIVED_LAYER,
     &KEPT_CLASSIFICATION,
     &SPILL,
     &BACKUP_LAYOUT,
@@ -981,7 +992,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("text.pending.json", 1),
     ds("text.snapshot.json", 1),
     ds("reasoning-imports.json", 2),
-    named(ds("reasoning.json", 3), "reasoningFormat"),
+    named(ds("reasoning.json", 4), "reasoningFormat"),
     named(ds("query-reasoning.json", 2), "queryReasoningFormat"),
     named(ds("rdfs.json", 1), "rdfsFormat"),
     named(ds("origin.json", 1), "originFormat"),
@@ -1363,6 +1374,9 @@ fn settings_max_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
 /// format 3 when `scratchBranches` holds `maxPerPrincipal` or `notifyBefore`, format 4
 /// when it holds `redaction`, and format 5 when any agent policy sets `sparqlUpdates`.
 fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
+    if s.name == "reasoning.json" && v.get("storage").is_none() && v.get("equality").is_none() {
+        return 3;
+    }
     if s.name == "memory.json" {
         let has_sparql_updates = v
             .get("agents")

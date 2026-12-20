@@ -56,6 +56,13 @@ impl Snapshot {
                 preparation,
             )?
         };
+        let base = if let Some(layer) = self.derived_layer() {
+            base + layer.range_count(perm, pad(prefix, 0), pad(prefix, u64::MAX), &|| {
+                preparation.check()
+            })?
+        } else {
+            base
+        };
         let pi = perm.index();
         let ins = Delta::count_prefix(&self.delta.ins[pi], prefix);
         let del = Delta::count_prefix(&self.delta.del[pi], prefix);
@@ -71,6 +78,11 @@ impl Snapshot {
     ) -> Result<bool> {
         preparation.check()?;
         let k = Perm::Spo.to_key(quad);
+        if let Some(layer) = self.derived_layer()
+            && layer.graph() == quad[3]
+        {
+            return Ok(layer.range_count(Perm::Spo, k, k, &|| preparation.check())? != 0);
+        }
         let pi = Perm::Spo.index();
         if self.delta.ins[pi].contains(&k) {
             return Ok(true);
@@ -82,7 +94,7 @@ impl Snapshot {
             .contains_prepared(&self.cache, &k, preparation)
     }
 
-    /// Check one physical graph without scanning past its first surviving quad.
+    /// Check one visible graph without scanning past its first surviving quad.
     pub(crate) fn graph_exists_prepared(&self, id: Id, preparation: &Preparation) -> Result<bool> {
         let mut exists = false;
         self.scan_prepared::<Error>(Perm::Gspo, &[id.0], preparation, |_| {
@@ -92,7 +104,7 @@ impl Snapshot {
         Ok(exists)
     }
 
-    /// Visit each physical graph with live quads once in GSPO order. Once a live
+    /// Visit each visible graph with live quads once in GSPO order. Once a live
     /// quad proves existence, seek past that graph in the base and delta.
     pub(crate) fn scan_graph_ids_prepared(
         &self,
@@ -111,8 +123,8 @@ impl Snapshot {
         )
     }
 
-    fn scan_prepared_range_inner<'a, E: From<Error>, const DISTINCT_FIRST: bool>(
-        &'a self,
+    fn scan_prepared_range_inner<E: From<Error>, const DISTINCT_FIRST: bool>(
+        &self,
         perm: Perm,
         lo: Key,
         hi: Key,
@@ -123,6 +135,53 @@ impl Snapshot {
         if lo > hi {
             return Ok(());
         }
+        // Retain the prepared reader's per-block reservations. Merge only
+        // one virtual key at a time, skipping whole graphs for enumeration.
+        if let Some(layer) = self.derived_layer() {
+            let check = crate::budgeted::FnControl(|| preparation.check());
+            let mut next = layer.seek(perm, lo, hi, &check)?;
+            let mut through = |base: Option<[Id; 4]>| -> std::result::Result<bool, E> {
+                let bound = base.map(|q| perm.to_key(&q));
+                while let Some(mut k) = next
+                    && bound.is_none_or(|b| k < b)
+                {
+                    if !each(perm.to_quad(&k))? {
+                        return Ok(false);
+                    }
+                    if DISTINCT_FIRST {
+                        k[1..].fill(u64::MAX);
+                    }
+                    next = match derived::successor(k) {
+                        Some(start) if start <= hi => layer.seek(perm, start, hi, &check)?,
+                        _ => None,
+                    };
+                }
+                match base {
+                    Some(q) => each(q),
+                    None => Ok(true),
+                }
+            };
+            let mut stopped = false;
+            self.scan_prepared_assertions::<E, DISTINCT_FIRST>(perm, lo, hi, preparation, |q| {
+                stopped = !through(Some(q))?;
+                Ok(!stopped)
+            })?;
+            if !stopped {
+                through(None)?;
+            }
+            return Ok(());
+        }
+        self.scan_prepared_assertions::<E, DISTINCT_FIRST>(perm, lo, hi, preparation, each)
+    }
+
+    fn scan_prepared_assertions<'a, E: From<Error>, const DISTINCT_FIRST: bool>(
+        &'a self,
+        perm: Perm,
+        lo: Key,
+        hi: Key,
+        preparation: &Preparation,
+        mut each: impl FnMut([Id; 4]) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<(), E> {
         let pi = perm.index();
         let (inserts, deletes) = (&self.delta.ins[pi], &self.delta.del[pi]);
         let mut inserted = Delta::key_range(inserts, lo, hi).peekable();

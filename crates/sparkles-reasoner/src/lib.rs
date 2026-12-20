@@ -40,7 +40,9 @@ mod hierarchy_tests;
 mod incremental;
 pub mod inputs;
 mod ir;
+mod layer;
 mod lookups;
+pub use layer::{Equality, Storage};
 mod maintain;
 pub mod parser;
 mod pool;
@@ -133,7 +135,24 @@ pub enum Profile {
     ShaclAf(shacl_af::ShaclAf),
 }
 
+const EQ_REF: &str = "
+[eq-ref-s: (?s ?p ?o) -> (?s owl:sameAs ?s)]
+[eq-ref-p: (?s ?p ?o) -> (?p owl:sameAs ?p)]
+[eq-ref-o: (?s ?p ?o), notLiteral(?o) -> (?o owl:sameAs ?o)]
+";
+
 impl Profile {
+    /// The RL rules with reflexive equality for every RDF resource.
+    /// The ordinary profile retains the historical sparse diagonal.
+    pub fn owl_rl_reflexive() -> Self {
+        Self::Rules(format!("{OWL_RL_RULES}{EQ_REF}"))
+    }
+
+    fn representative_rules(&self) -> bool {
+        matches!(self, Self::OwlRl)
+            || matches!(self,Self::Rules(text) if text.strip_prefix(OWL_RL_RULES)==Some(EQ_REF))
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Profile::Rdfs => "rdfs",
@@ -200,6 +219,7 @@ impl FromStr for Profile {
             "owl-rl" | "owlrl" | "owl" | "owl-mini" | "owlmini" | "owl-micro" | "owlmicro" => {
                 Ok(Profile::OwlRl)
             }
+            "owl-rl-reflexive" => Ok(Profile::owl_rl_reflexive()),
             "owl-ql" | "owlql" | "owl2ql" | "ql" => Ok(Profile::OwlQl),
             _ => Err(UnknownProfile(s.to_string())),
         }
@@ -245,6 +265,8 @@ pub enum ChaseMode {
 /// Reasoning limits, cancellation and progress reporting.
 #[derive(Clone)]
 pub struct ReasonOptions {
+    /// Store inferred triples in the ordinary graph or a disposable canonical layer.
+    pub storage: Storage,
     /// Maximum number of semi-naive iterations before giving up.
     /// Request-local controls for isolated entailment analyses. Ordinary runs leave this absent.
     pub analysis: Option<Arc<analysis::AnalysisContext>>,
@@ -361,6 +383,7 @@ pub type ResolveProfileFn = Arc<
 impl Default for ReasonOptions {
     fn default() -> Self {
         ReasonOptions {
+            storage: Storage::Graph,
             analysis: None,
             max_iterations: 10_000,
             max_inferred: DEFAULT_MAX_INFERRED,
@@ -390,6 +413,7 @@ impl Default for ReasonOptions {
 impl fmt::Debug for ReasonOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReasonOptions")
+            .field("storage", &self.storage)
             .field("max_iterations", &self.max_iterations)
             .field("max_inferred", &self.max_inferred)
             .field("cancel", &self.cancel)
@@ -639,9 +663,10 @@ fn derive_with_budget(
     opts: &ReasonOptions,
     budget: Arc<Budget>,
 ) -> anyhow::Result<Derivation> {
-    exec.install(|| derive_here(snap, profile, extras, graphs, opts, budget, false))
+    exec.install(|| derive_here(snap, profile, extras, graphs, opts, budget, false, false))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_here(
     snap: Arc<Snapshot>,
     profile: &Profile,
@@ -650,6 +675,7 @@ fn derive_here(
     opts: &ReasonOptions,
     budget: Arc<Budget>,
     keep_records: bool,
+    independent: bool,
 ) -> anyhow::Result<Derivation> {
     let mut rules = profile_rules(profile, extras)?;
     progress(opts, 0.0, "reading the input graphs");
@@ -728,7 +754,10 @@ fn derive_here(
     // Jena rules, or the built-in OWL rule set with its relations (item 517), which runs
     // as Jena rules do: one stratum, with the closure operators, `owl:sameAs`
     // compression and the restarts they need
-    let compiled = RunRules::new(&rules, &terms, &mut warnings)?;
+    let mut compiled = RunRules::new(&rules, &terms, &mut warnings)?;
+    if independent {
+        layer::omit_replacement(&mut compiled)?;
+    }
     let keep_records = keep_records && compiled.blocker(&terms).is_none();
     let relations = matches!(compiled, RunRules::Program { .. });
     if relations {
@@ -754,6 +783,7 @@ fn derive_here(
     let mut compact_sym_trans = matches!(profile, Profile::OwlRl)
         && extras.is_empty()
         && limits.closures
+        && opts.storage == Storage::Graph
         && opts.compact_sym_trans
         && opts.analysis.is_none()
         && opts.witnesses.is_none();
@@ -762,6 +792,14 @@ fn derive_here(
     let mut compact_restart_held = Held::new(&budget);
     progress(opts, 0.1, "reasoning");
     let out = loop {
+        if opts.storage == Storage::Layer
+            && !keep_records
+            && !relations
+            && engine::agenda::eligible(&compiled, &limits)
+        {
+            progress(opts, 0.1, "propagating single-atom rules");
+            break engine::agenda::run(&mut g, &compiled, &limits)?;
+        }
         if keep_records {
             g.enable_records(compiled.iter())?;
         }
@@ -3130,7 +3168,7 @@ fn materialize_admitted(
         }
     };
     drop(staging);
-    let snap = txn.base().clone();
+    let snap = txn.worker_snapshot();
     let touches_footprint = match pre_lock_touches {
         Some(t) => Some(t),
         None => controls.prior_state.as_ref().and_then(|prev| {
@@ -3235,7 +3273,57 @@ fn materialize_admitted(
     if let Some(decision) = &route_decision {
         inspected.extend(decision.warnings.iter().cloned());
     }
-    let digest = maintenance_digest(profile, extras, opts.stratified_negation);
+    if opts.storage == Storage::Layer {
+        anyhow::ensure!(
+            !matches!(profile, Profile::ShaclAf(_))
+                && !extras.geo_default_geometry
+                && opts.analysis.is_none()
+                && opts.witnesses.is_none()
+                && !opts.inferred_change
+                && controls
+                    .parity
+                    .as_ref()
+                    .is_none_or(|p| p.mode == contract::ParityMode::Off),
+            "layer storage requires an RDF rule profile without synthetic defaults, witnesses, analysis or signed change capture"
+        );
+    } else {
+        anyhow::ensure!(
+            snap.derived_layer().is_none(),
+            "clear the derived layer before switching to graph storage"
+        );
+    }
+    let layer_budget = if opts.storage == Storage::Layer {
+        Some(
+            raw.as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(maintain::RawChanges::budget)
+                .unwrap_or_else(|| Budget::for_run(opts.max_memory, opts.memory_parent.clone())),
+        )
+    } else {
+        None
+    };
+    let independent = if let Some(budget) = &layer_budget
+        && *profile == Profile::OwlRl
+        && extras.is_empty()
+        && opts.same_as_compression
+        && opts.closure_operators
+    {
+        let base = facts::Base::new(snap.clone(), &resolved.ids(&snap))?;
+        layer::independent(&base, opts, budget)?
+    } else {
+        None
+    };
+    let digest = maintenance_digest(profile, extras, opts.stratified_negation)
+        ^ if independent.is_some() {
+            0x62e3_b477_4172_b731
+        } else {
+            0
+        }
+        ^ if opts.storage == Storage::Layer {
+            0x5d77_333e_56e1_2f16
+        } else {
+            0
+        };
     if let Profile::ShaclAf(cfg) = profile {
         if !extras.vocabularies.is_empty() || extras.geo_default_geometry {
             anyhow::bail!("the shacl-af profile takes no vocabularies or default geometries");
@@ -3549,6 +3637,7 @@ fn materialize_admitted(
                     &mut laps,
                     &mut attempted,
                     &mut cache_guard.receipt,
+                    independent.as_ref(),
                 );
                 attempted.peak_bytes = attempted.peak_bytes.max(budget.peak() as u64);
                 drop(budget);
@@ -3638,7 +3727,8 @@ fn materialize_admitted(
     // Return the detached entry to its retained budget before a full
     // fallback starts with a fresh work budget.
     drop(cache_guard);
-    let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
+    let budget = layer_budget
+        .unwrap_or_else(|| Budget::for_run(opts.max_memory, opts.memory_parent.clone()));
     let keep_records = inc.cache.is_some_and(|cache| cache.limit() > 0);
     let d = exec.install(|| {
         let derive = |capture| {
@@ -3650,6 +3740,7 @@ fn materialize_admitted(
                 opts,
                 budget.clone(),
                 capture,
+                independent.is_some(),
             )
         };
         // Records are optional. A local admission failure before writing
@@ -3672,13 +3763,25 @@ fn materialize_admitted(
             warnings.extend_borrowed(&inspected)?;
             let mut generalized: FxHashSet<[u64; 3]> = FxHashSet::default();
             let mut generalized_held = Held::new(&d.budget);
-            let w = write_full(
-                &mut txn,
-                &snap,
-                &d,
-                opts,
-                Some((&mut generalized, &mut generalized_held)),
-            )?;
+            let w = if opts.storage == Storage::Layer {
+                layer::stage(
+                    &mut txn,
+                    &d.graph,
+                    &d.terms,
+                    opts,
+                    independent.as_ref(),
+                    &mut generalized,
+                    &mut generalized_held,
+                )?
+            } else {
+                write_full(
+                    &mut txn,
+                    &snap,
+                    &d,
+                    opts,
+                    Some((&mut generalized, &mut generalized_held)),
+                )?
+            };
             laps.lap("write");
             if w.generalized > 0 {
                 warnings.push_fmt(format_args!(
@@ -4691,7 +4794,9 @@ fn finish(
         Err(e) => {
             // Roll back any terms interned during the uncommitted run so failed runs
             // never leave orphan IRIs or blank-node ids in the delta vocabulary.
-            if (!done.rule_groups.is_empty() || done.method == Method::Full)
+            if (opts.storage == Storage::Layer
+                || !done.rule_groups.is_empty()
+                || done.method == Method::Full)
                 && let Err(r) = txn.discard_terms()
             {
                 tracing::error!("a failed reasoning run could not remove its terms: {r}");
@@ -4832,30 +4937,37 @@ fn finish(
         );
         laps.lap("keep");
     } else if let Some(state) = closure {
-        let saved = maintain::save(
-            store,
-            &receipt,
-            digest,
-            &graphs,
-            state.terms(),
-            &done.generalized,
-            done.generalized_saved
-                .as_ref()
-                .map(|(m, c)| (m.as_ref(), c)),
-        )
-        .unwrap_or_else(|e| {
-            tracing::warn!("saving the closure state for incremental runs: {e:#}");
+        let saved = if opts.storage == Storage::Layer {
+            // Graph reconstruction must never mistake an absent cache for an empty closure.
+            maintain::remove_saved(store);
             None
-        });
+        } else {
+            maintain::save(
+                store,
+                &receipt,
+                digest,
+                &graphs,
+                state.terms(),
+                &done.generalized,
+                done.generalized_saved
+                    .as_ref()
+                    .map(|(m, c)| (m.as_ref(), c)),
+            )
+            .unwrap_or_else(|e| {
+                tracing::warn!("saving the closure state for incremental runs: {e:#}");
+                None
+            })
+        };
         laps.lap("save");
         // keeping the closure after the commit is charged strictly: a closure that does
         // not fit is not kept, and the run still succeeds
         if let Some(cache) = cache
-            && done
-                .written
-                .inferred
-                .saturating_add(done.written.generalized)
-                <= cache.limit() as u64
+            && (opts.storage == Storage::Layer
+                || done
+                    .written
+                    .inferred
+                    .saturating_add(done.written.generalized)
+                    <= cache.limit() as u64)
             && let Some(closure) = state.for_cache(cache, opts.cancel.as_ref())
         {
             match maintain::keep(
@@ -5669,6 +5781,7 @@ fn update_closure(
     laps: &mut Laps,
     attempted_out: &mut incremental::AttemptedWork,
     prior_receipt_out: &mut Option<maintain::PriorCacheReceipt>,
+    independent: Option<&equiv::EquivTable>,
 ) -> anyhow::Result<(Done, UpdateTelemetry)> {
     if since > snap.commit {
         return Err(Fallback(contract::FallbackReason::EpochMovedBackwards {
@@ -5762,12 +5875,15 @@ fn update_closure(
         (Vec::new(), Held::new(&budget))
     };
     let mut warnings = WorkingWarnings::new(&budget);
-    let compiled = RunRules::for_update(
+    let mut compiled = RunRules::for_update(
         &rules,
         &closure.terms,
         &mut warnings,
         opts.stratified_negation,
     )?;
+    if independent.is_some() {
+        layer::omit_replacement(&mut compiled)?;
+    }
     let stratified = matches!(&compiled, RunRules::Program { ends, .. } if !ends.is_empty());
     if stratified && extras.geo_default_geometry {
         return Err(Fallback(contract::FallbackReason::RuleBlocker {
@@ -5952,17 +6068,21 @@ fn update_closure(
         // and final report warnings BEFORE mutating `txn`, so any memory refusal or
         // limit failure leaves `txn` completely clean for bounded full fallback while
         // preserving attempted incremental telemetry.
-        let prepared = prepare_changes(
-            exec,
-            txn,
-            snap,
-            &closure,
-            candidates,
-            &budget,
-            opts.max_inferred,
-            opts.inferred_change,
-            opts.inferred_change || capture_parity,
-        )?;
+        let prepared = if opts.storage == Storage::Layer {
+            None
+        } else {
+            Some(prepare_changes(
+                exec,
+                txn,
+                snap,
+                &closure,
+                candidates,
+                &budget,
+                opts.max_inferred,
+                opts.inferred_change,
+                opts.inferred_change || capture_parity,
+            )?)
+        };
         if !generalized.is_empty() {
             warnings.push_fmt(format_args!(
                 "{} derived generalized triples (literal subjects or non-IRI predicates) were not written",
@@ -5974,7 +6094,28 @@ fn update_closure(
         final_warnings.extend_borrowed(warnings.as_slice())?;
         budget.check_peak()?;
 
-        let written = apply_changes(txn, snap, &closure, prepared)?;
+        let written = if let Some(prepared) = prepared {
+            apply_changes(txn, snap, &closure, prepared)?
+        } else {
+            let repacked = if independent.is_none()
+                && profile.representative_rules()
+                && extras.is_empty()
+                && opts.same_as_compression
+            {
+                layer::repack(&closure.graph, &closure.terms, opts)?
+            } else {
+                None
+            };
+            layer::stage(
+                txn,
+                &closure.graph,
+                &closure.terms,
+                opts,
+                independent.or(repacked.as_ref()),
+                &mut generalized,
+                &mut generalized_held,
+            )?
+        };
         laps.lap("write");
         let changes = Changes {
             base_added: ch.base_added.len() as u64,
@@ -6026,6 +6167,11 @@ fn update_closure(
             telemetry,
         ))
     })();
+    if post_advance.is_err() && opts.storage == Storage::Layer {
+        // A full retry may reuse this transaction. It must start at the
+        // original vocabulary and blank-node mark even after partial staging.
+        txn.discard_terms()?;
+    }
     attempted_out.peak_bytes = attempted_out.peak_bytes.max(budget.peak() as u64);
     post_advance
 }
@@ -6405,6 +6551,11 @@ pub fn clear_prepared<T>(store: &Store, prepare: impl FnOnce() -> T) -> anyhow::
     let mut txn = store.write_as(sparkles_core::commit::CommitKind::ReasonClear);
     maintain::remove_saved(store);
     let prepared = prepare();
+    if txn.base().derived_layer().is_some() {
+        let removed = txn.clear_derived()?;
+        txn.commit()?;
+        return Ok((removed, prepared));
+    }
     let snap = txn.base().clone();
     let Some(g) = snap.lookup_iri(INFERRED_GRAPH) else {
         return Ok((0, prepared));

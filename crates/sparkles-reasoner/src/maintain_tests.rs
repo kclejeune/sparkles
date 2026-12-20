@@ -280,6 +280,7 @@ fn generalized_work_credit_survives_until_finish_or_rollback() {
             &mut laps,
             &mut Default::default(),
             &mut guard.receipt,
+            None,
         )?;
         assert!(guard.receipt.is_some());
         assert_eq!(done.generalized.len(), 4);
@@ -869,4 +870,65 @@ fn snapshot_deltas_walk_stops_when_cancelled() {
         error.downcast_ref::<sparkles_core::Error>(),
         Some(sparkles_core::Error::Cancelled)
     ));
+}
+
+#[test]
+fn no_op_retains_the_store_snapshot_after_a_tiered_write() {
+    use sparkles_core::store::{
+        StoreOptions,
+        tier::{SegmentBackend, SegmentTier},
+    };
+    use std::io::Read;
+    struct UnusedBackend;
+    impl SegmentBackend for UnusedBackend {
+        fn id(&self) -> uuid::Uuid {
+            uuid::Uuid::from_u128(1)
+        }
+        fn create(&self, _: &str, _: u64, _: &mut dyn Read) -> sparkles_core::Result<String> {
+            unreachable!()
+        }
+        fn get(&self, _: &str, _: &str) -> sparkles_core::Result<Box<dyn Read + Send>> {
+            unreachable!()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let tier =
+        SegmentTier::open(&dir.path().join("cache"), Arc::new(UnusedBackend), 1 << 20).unwrap();
+    let store = Store::open(
+        &dir.path().join("db"),
+        StoreOptions {
+            segment_tier: Some(tier),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    sparkles_core::sparql::update::update(
+        &store,
+        "INSERT DATA { <urn:s> <urn:p> <urn:o> }",
+        &Default::default(),
+    )
+    .unwrap();
+    let cache = Cache::default();
+    let run = || {
+        crate::materialize_incremental(
+            &store,
+            &crate::Profile::Rules("[copy: (?s <urn:p> ?v) -> (?s <urn:q> ?v)]".into()),
+            &crate::Extras::default(),
+            crate::Incremental {
+                since: None,
+                cache: Some(&cache),
+            },
+            &crate::ReasonOptions::default(),
+        )
+        .unwrap()
+        .receipt
+        .unwrap()
+    };
+    assert!(run().committed);
+    assert!(!run().committed);
+    let kept = cache.kept.lock();
+    let closure = &kept.kept.as_ref().unwrap().closure;
+    let current = store.snapshot();
+    assert!(Arc::ptr_eq(&closure.terms.snap, &current));
+    assert!(Arc::ptr_eq(&closure.graph.base().unwrap().snap, &current));
 }

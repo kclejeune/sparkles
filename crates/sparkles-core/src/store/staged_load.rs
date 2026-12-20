@@ -834,7 +834,7 @@ impl Store {
                 self.check_protected(kind).map_err(SparqlLoadError::Store)?;
             }
             let head = self.snapshot();
-            if head.commit != w.head.seq || head.is_empty() {
+            if head.commit != w.head.seq || head.is_empty() || head.derived_layer().is_some() {
                 return Ok(None);
             }
             (head, w.head, w.next_bnode)

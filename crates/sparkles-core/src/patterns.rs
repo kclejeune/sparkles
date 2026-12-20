@@ -1588,6 +1588,10 @@ pub fn predicates_of_subjects(
     subjects: &[u64],
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Option<rustc_hash::FxHashSet<u64>>> {
+    // The schema profiler may only prune predicates with a complete table.
+    if snap.derived_layer().is_some() {
+        return Ok(None);
+    }
     let Some(file) = snap.generation.patterns.file.clone() else {
         return Ok(None);
     };

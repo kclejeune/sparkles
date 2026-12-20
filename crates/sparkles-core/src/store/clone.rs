@@ -1027,7 +1027,7 @@ impl Store {
         }
         Ok(Some(Capture {
             sources,
-            snap,
+            snap: snap.asserted(),
             next_bnode,
             prefixes: self.prefixes(),
             files,

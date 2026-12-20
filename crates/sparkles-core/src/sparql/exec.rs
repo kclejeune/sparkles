@@ -1436,7 +1436,9 @@ pub(super) fn apply_kernel<'ctx>(
             count_row_table(ctx, *var, total)?
         }
         Kind::CountScan { spec, var } => {
-            let c = ctx.snap.count(spec.perm, &spec.prefix)?;
+            let c = ctx
+                .snap
+                .count_checked(spec.perm, &spec.prefix, &|| ctx.check())?;
             let mut t = Table::new(vec![*var]);
             t.push_row(&[Id::from_i64(c as i64).unwrap_or(Id::UNDEF)]);
             t
@@ -4041,7 +4043,9 @@ pub(super) fn scan_limited<'ctx>(
     // the exact number of rows under the prefix (at most two block decodes, and those
     // blocks are read by the scan anyway) bounds the output: reserve it once instead of
     // growing every column by repeated doubling
-    let bound = ctx.snap.count(spec.perm, &spec.prefix)?;
+    let bound = ctx
+        .snap
+        .count_checked(spec.perm, &spec.prefix, &|| ctx.check())?;
     let cap = usize::try_from(bound)
         .unwrap_or(usize::MAX)
         .min(limit.unwrap_or(usize::MAX))
@@ -4474,7 +4478,9 @@ fn lexical_check(
         }
         if ctx
             .snap
-            .count_between(scan.perm, bound(id, 0), bound(id, u64::MAX))?
+            .count_between_checked(scan.perm, bound(id, 0), bound(id, u64::MAX), &|| {
+                ctx.check()
+            })?
             > 0
         {
             read.push(id);
@@ -15410,7 +15416,11 @@ impl PathWalk {
         // Each new endpoint needs at least one edge, apart from the seed.
         // If a row limit could stop the walk, keep the cursor's incremental
         // accounting and its refusal at the first row over the limit.
-        let upper = ctx.snap.len().saturating_add(u64::from(spec.min == 0));
+        let upper = ctx
+            .snap
+            .len()
+            .saturating_add(ctx.snap.derived_layer().map_or(0, |layer| layer.len()))
+            .saturating_add(u64::from(spec.min == 0));
         if upper > ctx.max_rows as u64
             || upper > ctx.max_rows_produced.saturating_sub(ctx.rows_produced())
         {

@@ -96,6 +96,21 @@ fn check_at(
     if record.dataset_id.as_deref() != Some(dataset.to_string().as_str()) {
         return Ok(unknown("recorded for another dataset"));
     }
+    if record.storage.is_some() {
+        let current = store.snapshot();
+        let snap = pinned.unwrap_or(&current);
+        if record.storage.as_deref() != Some("layer")
+            || snap.commit != at
+            || at != commit
+            || snap.derived_layer().is_none()
+        {
+            return Ok(Freshness {
+                stale: Some(true),
+                commits_since: at.checked_sub(commit),
+                reason: Some("the derived layer is unavailable for this snapshot".into()),
+            });
+        }
+    }
     Ok(match at.cmp(&commit) {
         std::cmp::Ordering::Equal if pinned.is_none() => Freshness {
             stale: Some(false),

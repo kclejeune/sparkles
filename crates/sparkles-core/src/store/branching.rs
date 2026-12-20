@@ -4739,7 +4739,11 @@ impl Store {
         let snapshot = if segments.len() > self.opts.max_branch_depth {
             drop(h);
             drop(w);
-            Some(self.snapshot_at(&At::Commit(seq), &Default::default())?.0)
+            Some(
+                self.snapshot_at(&At::Commit(seq), &Default::default())?
+                    .0
+                    .asserted(),
+            )
         } else {
             None
         };

@@ -1260,6 +1260,9 @@ fn generated_blank_check_charges_the_given_budget() {
         &format!("{BLANKS} ex:a ex:city \"Paris\" . ex:x ex:old <<( ex:y ex:about ex:z )>> ."),
         fixpoint(),
     );
+    // Put the triple term in the base and keep a derivation on that generation.
+    h.store.compact().unwrap();
+    h.full_and_keep();
     h.update("INSERT DATA { ex:x ex:says <<( ex:y ex:about ex:z )>> }");
     let kept = h.kept.take().unwrap();
     assert!(!kept.generated.is_empty());

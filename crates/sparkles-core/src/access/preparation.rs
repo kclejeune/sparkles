@@ -1466,7 +1466,7 @@ impl Preparation {
         Ok(output)
     }
 
-    /// Stream exact physical quads without materializing an enumeration. The
+    /// Stream exact visible quads without materializing an enumeration. The
     /// callback must reserve any owned output it retains through this context.
     pub fn scan(
         &self,

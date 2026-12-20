@@ -321,7 +321,9 @@ fn scan_rows(ctx: &Ctx, spec: &super::plan::ScanSpec) -> Option<u64> {
     if let Some(n) = ctx.snap.predicate_count(spec.perm, &spec.prefix) {
         return Some(n);
     }
-    ctx.snap.count(spec.perm, &spec.prefix).ok()
+    ctx.snap
+        .count_checked(spec.perm, &spec.prefix, &|| ctx.check())
+        .ok()
 }
 
 /// The most rows `node` gives for any one value of its variable `key`, for a scan

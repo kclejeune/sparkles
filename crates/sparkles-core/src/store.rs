@@ -55,6 +55,8 @@ pub use evidence_view::BoundEvidenceView;
 mod aggregates;
 pub mod definitions;
 mod deltas;
+mod derived;
+pub use derived::{DerivedFacts, DerivedLayer};
 mod describe;
 mod service_cache;
 pub use service_cache::{SERVICE_CACHE_FILE, ServiceCacheSettings, ServiceCacheStatus};
@@ -1045,6 +1047,7 @@ impl Delta {
 /// ```
 #[derive(Clone)]
 pub struct Snapshot {
+    pub(crate) derived: Option<Arc<DerivedLayer>>,
     /// Dataset family identity (shared by its branches and derived views).
     pub dataset_id: uuid::Uuid,
     /// Logical branch identity (dataset id for `main`, branch UUID for a branch).
@@ -2013,6 +2016,21 @@ impl Snapshot {
         hi: Key,
         mask: crate::index::ColMask,
         control: &C,
+        f: impl FnMut(Chunk<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        if self.derived_layer().is_some() {
+            return self.scan_layer(perm, lo, hi, control, f);
+        }
+        self.scan_asserted(perm, lo, hi, mask, control, f)
+    }
+
+    fn scan_asserted<C: crate::budgeted::Control>(
+        &self,
+        perm: Perm,
+        lo: Key,
+        hi: Key,
+        mask: crate::index::ColMask,
+        control: &C,
         mut f: impl FnMut(Chunk<'_>) -> Result<bool>,
     ) -> Result<()> {
         control.check(0)?;
@@ -2135,6 +2153,9 @@ impl Snapshot {
         piece: usize,
         f: impl Fn(&Block, usize, usize) -> Result<T> + Sync + Send,
     ) -> Result<Option<Vec<T>>> {
+        if self.derived_layer().is_some() {
+            return Ok(None);
+        }
         self.par_blocks_merging(perm, ranges, mask, piece, MAX_PAR_DELTA_KEYS, f)
     }
 
@@ -2319,6 +2340,18 @@ impl Snapshot {
 
     /// Exact number of quads with a key prefix.
     pub fn count(&self, perm: Perm, prefix: &[u64]) -> Result<u64> {
+        self.count_checked(perm, prefix, &|| Ok(()))
+    }
+
+    pub fn count_checked(
+        &self,
+        perm: Perm,
+        prefix: &[u64],
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<u64> {
+        if self.derived_layer().is_some() {
+            return self.count_between_checked(perm, pad(prefix, 0), pad(prefix, u64::MAX), check);
+        }
         let base = self.perm(perm).count(&self.cache, prefix)?;
         let pi = perm.index();
         let ins = Delta::count_prefix(&self.delta.ins[pi], prefix);
@@ -2335,6 +2368,9 @@ impl Snapshot {
     /// started is most of the time of planning a small query (spec X07, the remaining
     /// cold gaps).
     pub fn predicate_count(&self, perm: Perm, prefix: &[u64]) -> Option<u64> {
+        if self.derived_layer().is_some() {
+            return None;
+        }
         let (Perm::Pso | Perm::Pos, &[p]) = (perm, prefix) else {
             return None;
         };
@@ -2355,7 +2391,10 @@ impl Snapshot {
 
     /// Cheap estimate of the number of quads with a key prefix (no block decoding).
     pub fn estimate(&self, perm: Perm, prefix: &[u64]) -> u64 {
-        let base = self.perm(perm).estimate(prefix);
+        let base = self
+            .perm(perm)
+            .estimate(prefix)
+            .saturating_add(self.derived_layer().map_or(0, DerivedLayer::len));
         let pi = perm.index();
         if self.delta.is_empty() {
             return base;
@@ -2369,19 +2408,41 @@ impl Snapshot {
 
     /// Never subtract deletes from a midpoint estimate. An underestimated
     /// boundary block must not make the planner discard a nonempty interval.
-    pub(crate) fn planning_count_between(&self, perm: Perm, lo: Key, hi: Key) -> Result<u64> {
-        if self.perm(perm).has_cold_ranges() {
+    pub(crate) fn planning_count_between(
+        &self,
+        perm: Perm,
+        lo: Key,
+        hi: Key,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<u64> {
+        if self.derived_layer().is_none() && self.perm(perm).has_cold_ranges() {
             return Ok(self
                 .perm(perm)
                 .estimate_between(&lo, &hi)
                 .saturating_add(self.delta.ins[perm.index()].count_between(&lo, &hi) as u64));
         }
-        self.count_between(perm, lo, hi)
+        self.count_between_checked(perm, lo, hi, check)
     }
 
     /// Exact number of quads with keys in `[lo, hi]` (at most two block decodes).
     pub fn count_between(&self, perm: Perm, lo: Key, hi: Key) -> Result<u64> {
-        let base = self.perm(perm).count_between(&self.cache, &lo, &hi)?;
+        self.count_between_checked(perm, lo, hi, &|| Ok(()))
+    }
+
+    pub fn count_between_checked(
+        &self,
+        perm: Perm,
+        lo: Key,
+        hi: Key,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<u64> {
+        let base = self
+            .perm(perm)
+            .count_between(&self.cache, &lo, &hi)?
+            .saturating_add(
+                self.derived_layer()
+                    .map_or(Ok(0), |l| l.range_count(perm, lo, hi, check))?,
+            );
         let pi = perm.index();
         let ins = self.delta.ins[pi].count_between(&lo, &hi) as u64;
         let del = self.delta.del[pi].count_between(&lo, &hi) as u64;
@@ -2390,6 +2451,11 @@ impl Snapshot {
 
     pub fn contains(&self, quad: &[Id; 4]) -> Result<bool> {
         let k = Perm::Spo.to_key(quad);
+        if let Some(layer) = self.derived_layer()
+            && layer.graph() == quad[3]
+        {
+            return Ok(layer.range_count(Perm::Spo, k, k, &|| Ok(()))? != 0);
+        }
         let pi = Perm::Spo.index();
         if self.delta.ins[pi].contains(&k) {
             return Ok(true);
@@ -2709,6 +2775,11 @@ impl Snapshot {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            if let Some(layer) = self.derived_layer()
+                && let Some(k) = layer.seek(perm, [from, 0, 0, 0], [u64::MAX; 4], control)?
+            {
+                next = Some(next.map_or(k[0], |n| n.min(k[0])));
+            }
             let Some(v) = next else { break };
             // whether any quad remains under `v`: the first one found answers it, where
             // a count would walk every inserted and deleted key of the delta under `v`
@@ -5442,6 +5513,10 @@ impl Store {
         ));
         {
             let mut init = (*current.load_full()).clone();
+            init.derived = DerivedLayer::recover(root, &init, &head).unwrap_or_else(|error| {
+                tracing::warn!(%error, "ignoring unreadable derived layer");
+                None
+            });
             init.history_origin = Some(evidence_view::HistoryOriginHandle::Resident(
                 Arc::downgrade(&history_origin),
             ));
@@ -9673,6 +9748,7 @@ impl Store {
             base_check: None,
             opts,
             writable: Default::default(),
+            layer: None,
             force: false,
             merge: None,
             managed: None,
@@ -9980,7 +10056,7 @@ impl Store {
                 if w.poisoned {
                     return Err(SparqlLoadError::Store(Error::Poisoned));
                 }
-                let snap = self.snapshot();
+                let snap = self.snapshot().asserted();
                 let bulk = BulkCommit {
                     hook,
                     kind,
@@ -10499,7 +10575,8 @@ impl Store {
         if w.poisoned {
             return Err(Error::Poisoned);
         }
-        let snap = self.snapshot();
+        let head = self.snapshot();
+        let snap = head.asserted();
         let mut graphs: Vec<Id> = match &target {
             ReplaceTarget::Default => vec![Id::DEFAULT_GRAPH],
             ReplaceTarget::Named(n) => snap.lookup_iri(n.as_str()).into_iter().collect(),
@@ -10516,6 +10593,11 @@ impl Store {
                 })
                 .collect(),
         };
+        if let Some(layer) = head.derived_layer()
+            && graphs.contains(&layer.graph())
+        {
+            return Err(derived::owned_graph());
+        }
         if matches!(target, ReplaceTarget::Graphs(_)) {
             graphs.sort_unstable();
             graphs.dedup();
@@ -10646,7 +10728,7 @@ impl Store {
         };
         let started = std::time::Instant::now();
         // the head state before the bulk commit, whose changes the change log records
-        let prior = self.snapshot();
+        let prior = self.snapshot().asserted();
         // A running compaction gives up once this rebuild is going to replace the
         // generation. Under `skip_if_unchanged`, keep the tap alive until the candidate
         // passes the no-change, branch-protection, fit, guard, dry-run and publish
@@ -11020,6 +11102,22 @@ impl Store {
                     .build(),
             )
         };
+        // Bulk source quads bypass WriteTxn::insert. Check the built
+        // generation against the locked head, including a reconciled stage.
+        if self.snapshot().derived_layer().is_some() {
+            let view = candidate();
+            let checked = view
+                .lookup_iri(INFERRED_GRAPH)
+                .map_or(Ok(0), |id| view.count(Perm::Gspo, &[id.0]));
+            if !matches!(checked, Ok(0)) {
+                drop(view);
+                drop(gen_);
+                cleanup_dir(&dir);
+                return Err(SparqlLoadError::Store(
+                    checked.err().unwrap_or_else(derived::owned_graph),
+                ));
+            }
+        }
         if dry.is_none() {
             w.next_bnode = w.next_bnode.max(meta.next_bnode);
         }
@@ -11731,7 +11829,7 @@ impl Store {
         builder = builder.with_interrupt(Arc::new(move || {
             crate::disk::Reservation::new(&dir, floor, 0).map(drop)
         }));
-        write_snapshot(&builder, snap, graphs, keep, &[])?;
+        write_snapshot(&builder, &snap.asserted_view(), graphs, keep, &[])?;
         indexing();
         builder.add_prefixes(prefixes);
         builder.finish()
@@ -12534,6 +12632,8 @@ pub struct WriteTxn<'s> {
     requested: Option<Vec<[Id; 4]>>,
     /// the protections applied at the state the transaction started from
     base_check: Option<crate::access::triples::WriteCheck>,
+    /// Published with the vocabulary and receipt, outside the asserted delta.
+    layer: Option<Arc<DerivedLayer>>,
     /// commit even without a net change (a merge commit records its second parent)
     force: bool,
     /// the merge record written with the commit
@@ -12563,6 +12663,13 @@ pub struct WriteTxn<'s> {
 
 impl Drop for WriteTxn<'_> {
     fn drop(&mut self) {
+        // A staged layer owns its fresh terms until the commit takes it.
+        if self.layer.is_some() {
+            if let Err(error) = self.discard_terms() {
+                tracing::error!(%error, "failed to roll back derived terms");
+            }
+            return;
+        }
         // a dry run leaves no terms and no blank-node ids behind, however it ended; the
         // writer lock is still held here, and only this transaction's views reached them
         if self.opts.dry_run.is_some() {
@@ -12610,6 +12717,16 @@ impl WriteTxn<'_> {
     /// [`Error::NotPermitted`] unless the write's graph view lets it change graph `g`.
     /// Called before a quad is looked up, so the answer never depends on the data.
     fn check_graph(&mut self, g: Id) -> Result<()> {
+        if self
+            .base
+            .derived_layer()
+            .is_some_and(|layer| layer.graph() == g)
+        {
+            if let Some(access) = &self.opts.graphs {
+                access.check_write(&self.view(), g)?;
+            }
+            return Err(derived::owned_graph());
+        }
         let Some(access) = self.opts.graphs.clone() else {
             return Ok(());
         };
@@ -12903,6 +13020,21 @@ impl WriteTxn<'_> {
         &self.base
     }
 
+    /// Carry the writer's cold-tier restriction into worker reads, including
+    /// nested Rayon jobs. The shared cache and other requests keep their policy.
+    #[doc(hidden)]
+    pub fn worker_snapshot(&self) -> Arc<Snapshot> {
+        if !tier::LocalOnly::active() {
+            return self.base.clone();
+        }
+        let mut cache = self.base.cache.read_through();
+        cache.local_only = true;
+        Arc::new(Snapshot {
+            cache: Arc::new(cache),
+            ..(*self.base).clone()
+        })
+    }
+
     /// Snapshot of this transaction's observable mutation counters so callers
     /// can tell whether an operation actually changed any quads, vocabulary
     /// entries, blank-node allocations, deferred write checks, or staged
@@ -12937,6 +13069,9 @@ impl WriteTxn<'_> {
     /// rollback that fails part way poisons the store's writer until it is reopened, as a
     /// failed load does.
     pub fn discard_terms(&mut self) -> Result<()> {
+        if self.layer.take().is_some() {
+            self.force = false;
+        }
         if let Err(e) = self.base.generation.rollback_dvocab(&self.mark) {
             self.guard.poisoned = true;
             return Err(e);
@@ -13957,7 +14092,7 @@ impl WriteTxn<'_> {
     /// bulk quads are not visible through [`view`](Self::view) / [`contains`](Self::contains)
     /// before commit.
     pub fn insert_bulk(&mut self, quads: Vec<[Id; 4]>) -> Result<()> {
-        if self.opts.graphs.is_some() {
+        if self.opts.graphs.is_some() || self.base.derived.is_some() {
             for q in &quads {
                 self.check_graph(q[3])?;
             }
@@ -14064,6 +14199,8 @@ impl WriteTxn<'_> {
             && !(self.bulk.is_empty()
                 && self.bulk_runs.is_empty()
                 && self.bulk_drop_graphs.is_empty());
+        let span_store = self.store;
+        let prior_layer = self.base.derived.is_some();
         let commit = || self.commit_inner(&mut observation.sample, hook, required_prefixes);
         let r = if rebuilding {
             crate::sparql::pool::QueryPool::with_deferred_release_wakes(commit)
@@ -14071,6 +14208,19 @@ impl WriteTxn<'_> {
             commit()
         };
         drop(observation);
+        if let Ok((receipt, snap)) = &r
+            && receipt.committed
+            && let Some(root) = span_store.root()
+        {
+            if let Some(layer) = snap.derived_layer()
+                && let Err(error) = layer.persist(root)
+            {
+                tracing::warn!(%error, "derived layer cache unavailable on reopen");
+            }
+            if prior_layer {
+                derived::retire(root, receipt.commit.seq - 1);
+            }
+        }
         if let Ok((r, _)) = &r
             && r.committed
         {
@@ -14095,6 +14245,9 @@ impl WriteTxn<'_> {
             || (!self.idle_group && self.store.group.as_ref().is_some_and(|g| g.failed()))
         {
             return Err(Error::Poisoned);
+        }
+        if self.layer.is_some() && self.is_dirty() {
+            return Err(Error::invalid("derived layers require an isolated commit"));
         }
         let grouped = self.group_admitted(hook.is_some());
         // A dependent no-op, preview, validation, bulk rebuild or other fallback
@@ -14551,6 +14704,7 @@ impl WriteTxn<'_> {
         let mut snap = SnapshotBuilder::after(&self.base, c.seq)
             .delta(std::mem::take(&mut self.delta))
             .build();
+        snap.derived = self.layer.take();
         self.store.maintain_text(&mut snap, &self.log);
         self.store.maintain_geo(&mut snap, &self.base, &self.log);
         let snap = Arc::new(snap);

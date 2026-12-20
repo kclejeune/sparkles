@@ -11,6 +11,7 @@
 //! deadline, cancellation and memory budget and a limit of derived facts.
 
 mod checkpoint;
+mod representatives;
 
 use crate::budget::{Budget, BudgetFailure, Held, WorkingWarnings, table_bytes, table_capacity};
 use crate::demand::{self, ConeStats, Key, KeyP, Pass, Program, TransformError, Vocab};
@@ -1012,6 +1013,7 @@ pub(crate) struct Session {
     terms: Terms,
     compiled: Compiled,
     /// whether the demand program rewrites linear recursion (see [`demand::transform`])
+    representatives: Option<representatives::Representatives>,
     rewrite_linear: bool,
     graphs: Vec<Id>,
     _graphs_held: Held,
@@ -1275,6 +1277,7 @@ impl Session {
             snap: snap.clone(),
             terms,
             compiled,
+            representatives: None,
             rewrite_linear: true,
             graphs,
             _graphs_held,
@@ -3215,6 +3218,10 @@ impl ReasoningSession for Session {
 
     fn derive(&mut self, seeds: Vec<(usize, Vec<u64>)>) -> Result<Derived> {
         (self.stop)()?;
+        self.prepare_representatives()?;
+        if self.representatives.is_some() {
+            return self.derive_representatives(seeds);
+        }
         let mut out = Derived {
             absent_from_default: self.absent,
             ..Default::default()

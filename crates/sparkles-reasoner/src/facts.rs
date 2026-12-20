@@ -321,6 +321,9 @@ pub(crate) fn rank(k: &lookups::Pattern, t: &Triple) -> Triple {
 
 /// Whether the delta of `snap` changes a key of `perm` in `[lo, hi]`.
 fn touched(snap: &Snapshot, perm: Perm, lo: &Key, hi: &Key) -> bool {
+    if snap.derived_layer().is_some() {
+        return true;
+    }
     let i = perm.index();
     let (ins, del) = (&snap.delta.ins[i], &snap.delta.del[i]);
     (!ins.is_empty() && ins.intersects(*lo..=*hi)) || (!del.is_empty() && del.intersects(*lo..=*hi))
@@ -336,6 +339,15 @@ impl Base {
                 ids.push(g.0);
             }
         }
+        let snap = if snap.derived_layer().is_some()
+            && !snap
+                .lookup_iri(crate::INFERRED_GRAPH)
+                .is_some_and(|id| ids.contains(&id.0))
+        {
+            snap.asserted()
+        } else {
+            snap
+        };
         let mut sorted: Vec<(u64, usize)> = ids.iter().enumerate().map(|(i, &g)| (g, i)).collect();
         sorted.sort_unstable();
         let mut n = 0u64;

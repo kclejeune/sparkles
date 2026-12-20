@@ -6827,6 +6827,7 @@ mod tests {
             let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
             ds.load(&[Source::from_bytes(nq.into_bytes(), RdfFormat::NQuads, None)])
                 .unwrap();
+            ds.compact().unwrap();
             ds.enable_geo(super::super::GeoConfig::default()).unwrap();
             ds.wait_geo();
         }
@@ -6978,6 +6979,7 @@ mod tests {
             None,
         )])
         .unwrap();
+        ds.compact().unwrap();
         let cfg = super::super::GeoConfig {
             predicates: vec![
                 "http://example.org/gA".into(),

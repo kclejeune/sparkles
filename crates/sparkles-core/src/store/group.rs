@@ -1113,6 +1113,7 @@ impl WriteTxn<'_> {
         let mut snapshot = SnapshotBuilder::after(&self.base, c.seq)
             .delta(std::mem::take(&mut self.delta))
             .build();
+        snapshot.derived = self.layer.clone();
         // The index state of the speculative snapshot (X09 section 17.4, step 1). The
         // spatial view is a value computed from the base's, which a failed fence drops
         // with the snapshot. The full-text changes are only staged here, and nothing of
@@ -1265,6 +1266,9 @@ impl WriteTxn<'_> {
         };
         let _ = armed;
         debug_assert_eq!(ann.is_some(), will_annotate);
+        // Staging and WAL encoding can still fail above. Past this point
+        // the group owns the snapshot and a fence failure poisons the writer.
+        self.layer = None;
         let family = self.guard.family.clone();
         let w = &mut **self.guard;
         // Every solo commit arms the writer poison flag before advancing `wal_len` or

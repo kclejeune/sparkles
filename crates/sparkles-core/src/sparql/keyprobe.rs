@@ -152,6 +152,9 @@ impl Side {
 /// Find the small input of each variable that several inputs of a group bind, and probe
 /// the group's other patterns on the variable with a sample of its values.
 pub(super) fn prepare(ctx: &Ctx, leaves: &[Vec<Node>]) {
+    if ctx.snap.derived_layer().is_some() {
+        return;
+    }
     let mut vars: Vec<VarId> = leaves.iter().flat_map(|l| l[0].vars.clone()).collect();
     vars.sort_unstable();
     let shared: Vec<VarId> = vars

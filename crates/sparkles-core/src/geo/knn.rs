@@ -374,7 +374,8 @@ fn base_proven_clean_wgs84_with(
     q_in_bounds: bool,
     graph: &GraphFilter,
 ) -> Result<bool> {
-    if !q_in_bounds {
+    // A base certificate plus a delta check says nothing about inferred rows.
+    if !q_in_bounds || ctx.snap.derived_layer().is_some() {
         return Ok(false);
     }
     let snap = &*ctx.snap;
@@ -2614,6 +2615,7 @@ mod fastpath_tests {
         ttl.push_str("ex:badJson geo:asGeoJSON 99 .\n");
         let store = Store::in_memory(StoreOptions::default());
         load_trig(&store, &ttl);
+        store.compact().unwrap();
         store.enable_geo(GeoConfig::default()).unwrap();
         let snap = store.snapshot();
         let q = "SELECT ?g ?d { ?g geo:asWKT ?w BIND(geof:metricDistance(?w, \"POINT(0 0)\"^^geo:wktLiteral) AS ?d) } ORDER BY ?d ?g LIMIT 3";
@@ -2843,6 +2845,7 @@ mod fastpath_tests {
             ..StoreOptions::default()
         });
         load_trig(&store_ok, &ttl);
+        store_ok.compact().unwrap();
         store_ok.enable_geo(GeoConfig::default()).unwrap();
         let snap_ok = store_ok.snapshot();
         for q in [
@@ -2865,6 +2868,7 @@ mod fastpath_tests {
             ..StoreOptions::default()
         });
         load_trig(&store_over, &ttl);
+        store_over.compact().unwrap();
         store_over.enable_geo(GeoConfig::default()).unwrap();
         let snap_over = store_over.snapshot();
         for q in [
@@ -2897,6 +2901,7 @@ mod fastpath_tests {
             ..StoreOptions::default()
         });
         load_trig(&store_delta, &make_wgs84_grid(30));
+        store_delta.compact().unwrap();
         store_delta.enable_geo(GeoConfig::default()).unwrap();
         store_delta
             .update(
@@ -2926,6 +2931,7 @@ mod fastpath_tests {
     fn scan_proven_error_free_rejects_unindexed_and_non_wgs84_query() {
         let store = Store::in_memory(StoreOptions::default());
         load_trig(&store, &make_wgs84_grid(10));
+        store.compact().unwrap();
         store.enable_geo(GeoConfig::default()).unwrap();
         let snap = store.snapshot();
         let pred = snap

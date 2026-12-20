@@ -268,6 +268,7 @@ impl Store {
 pub(super) fn past(s: &Snapshot) -> Snapshot {
     Snapshot {
         historical: true,
+        derived: None,
         text: None,
         version: 0,
         ..s.clone()

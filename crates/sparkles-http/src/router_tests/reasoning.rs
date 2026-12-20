@@ -2827,3 +2827,35 @@ async fn eager_reload_to_legacy_keeps_the_original_stale_warning() {
 async fn streaming_reload_to_legacy_keeps_the_original_stale_warning() {
     check_warning_reload("streaming", false).await;
 }
+
+#[tokio::test]
+async fn derived_layer_is_discarded_on_write_and_rerun_keeps_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = open(dir.path(), None, false);
+    st.create("t", DbType::Persistent).unwrap();
+    load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
+    let app = router(st.clone());
+    for (body, expected) in [
+        (
+            r#"{"profile":"rdfs","storage":"layer"}"#,
+            vec!["http://ex.org/x"],
+        ),
+        (
+            r#"{"rerun":true}"#,
+            vec!["http://ex.org/x", "http://ex.org/y"],
+        ),
+    ] {
+        let r = post_json(&app, "/$/reason/t", body).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        wait_tasks(&st).await;
+        let status = get_json(&app, "/$/reason/t").await;
+        assert_eq!(status["storage"], "layer", "{status}");
+        assert_eq!(status["stale"], false);
+        assert_eq!(b_instances(&app, "t").await.0, expected);
+        if expected.len() == 1 {
+            update(&app, "t", "INSERT DATA { ex:y a ex:C }").await;
+            assert_eq!(get_json(&app, "/$/reason/t").await["stale"], true);
+            assert!(b_instances(&app, "t").await.0.is_empty());
+        }
+    }
+}

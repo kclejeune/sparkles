@@ -2058,6 +2058,9 @@ pub struct BlockCache {
     misses: std::sync::atomic::AtomicU64,
     /// decoded blocks are added (false: a read-through view, see [`BlockCache::read_through`])
     fill: bool,
+    // A writer can hand this view to a worker on a shared Rayon pool.
+    // Apply its tier policy at the leaf read, never across a Rayon join.
+    pub(crate) local_only: bool,
     #[cfg(test)]
     decode_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -2235,6 +2238,7 @@ impl BlockCache {
             if let Some(hook) = &self.decode_hook {
                 hook();
             }
+            let _local = self.local_only.then(crate::store::tier::LocalOnly::enter);
             // the segment's frames lie apart, one per column: on a cold file, the first
             // missing one asks for it and the later columns' together, so their reads
             // overlap
@@ -2279,6 +2283,7 @@ impl BlockCache {
             hits: Default::default(),
             misses: Default::default(),
             fill: true,
+            local_only: false,
             #[cfg(test)]
             decode_hook: None,
         }
@@ -2294,6 +2299,7 @@ impl BlockCache {
             hits: Default::default(),
             misses: Default::default(),
             fill: true,
+            local_only: false,
             #[cfg(test)]
             decode_hook: None,
         }
@@ -2311,6 +2317,7 @@ impl BlockCache {
             hits: Default::default(),
             misses: Default::default(),
             fill: false,
+            local_only: self.local_only,
             #[cfg(test)]
             decode_hook: None,
         }
@@ -2358,6 +2365,7 @@ impl BlockCache {
                     if let Some(hook) = &self.decode_hook {
                         hook();
                     }
+                    let _local = self.local_only.then(crate::store::tier::LocalOnly::enter);
                     let v = idx.decode_col_hinted(b, c, hint);
                     let v = match v {
                         Ok(v) => v,
@@ -3074,7 +3082,10 @@ impl PermIndex {
                 *output = cached;
                 continue;
             }
-            let mapping = self.mapping(b)?;
+            let mapping = {
+                let _local = cache.local_only.then(crate::store::tier::LocalOnly::enter);
+                self.mapping(b)?
+            };
             let frame = self.bounded_frame(&mapping, b, column, segment, || preparation.check())?;
             *output = decode_point_column_with(frame, rows, &mut scratch, &limit, workspace)
                 .map_err(|error| preparation.sanitize(error))?;
@@ -3386,7 +3397,10 @@ impl PermIndex {
                 cache
                     .misses
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mapping = self.mapping(b)?;
+                let mapping = {
+                    let _local = cache.local_only.then(crate::store::tier::LocalOnly::enter);
+                    self.mapping(b)?
+                };
                 let frame = self.bounded_frame(&mapping, b, column, segment, || Ok(()))?;
                 *output = decode_point_column_with(
                     frame,

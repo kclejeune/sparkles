@@ -1292,7 +1292,7 @@ impl Store {
                 );
                 ti.checkpoint()?;
             }
-            let snap = self.snapshot();
+            let snap = self.snapshot().asserted();
             // The base keeps the original data commit's admission, even when a
             // newer configuration was installed while that commit stayed Head.
             let base_configuration = if matches!(self.managed_state_shared().as_deref(),

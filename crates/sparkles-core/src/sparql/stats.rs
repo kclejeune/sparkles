@@ -440,7 +440,7 @@ pub fn exact_counts(
     budget: u64,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Option<Arc<Counts>>> {
-    if key.perm == Perm::Gspo {
+    if snap.derived_layer().is_some() || key.perm == Perm::Gspo {
         return Ok(None);
     }
     if let Some(c) = snap.counts.get(key) {
@@ -773,7 +773,8 @@ impl<'a> Prober<'a> {
 pub(super) fn graph_directory_valid(ctx: &super::ctx::Ctx) -> Result<bool> {
     let generation = &ctx.snap.generation;
     let rows = generation.perm(Perm::Gspo).rows;
-    if rows != generation.meta.quads
+    if ctx.snap.derived_layer().is_some()
+        || rows != generation.meta.quads
         || rows != generation.stats.quads
         || rows
             .checked_add(ctx.snap.delta.inserts() as u64)
@@ -818,8 +819,9 @@ pub(super) fn graph_sizes(
     let mut base = ctx.snap.generation.stats.graphs.iter().copied().peekable();
     let mut added = changes(ins).peekable();
     let mut removed = changes(del).peekable();
+    let mut layer = ctx.snap.derived_layer().map(|l| (l.graph().0, l.len()));
     let mut allowed = graph.set_ids();
-    while let Some(g) = [base.peek(), added.peek(), removed.peek()]
+    while let Some(g) = [base.peek(), added.peek(), removed.peek(), layer.as_ref()]
         .into_iter()
         .flatten()
         .map(|x| x.0)
@@ -830,8 +832,10 @@ pub(super) fn graph_sizes(
         let n = base.next_if(same).map_or(0, |x| x.1);
         let plus = added.next_if(same).map_or(0, |x| x.1);
         let minus = removed.next_if(same).map_or(0, |x| x.1);
+        let virtual_rows = layer.take_if(|entry| same(entry)).map_or(0, |x| x.1);
         let live = n
             .checked_sub(minus)
+            .and_then(|n| n.checked_add(virtual_rows))
             .and_then(|n| n.checked_add(plus))
             .ok_or_else(|| crate::Error::Corrupt("inconsistent GSPO graph count".into()))?;
         if live == 0 || g == crate::id::Id::DEFAULT_GRAPH.0 {

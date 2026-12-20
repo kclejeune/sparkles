@@ -1083,6 +1083,9 @@ impl GraphAccess {
     /// Prefer [`crate::store::Store::prepare_read`] or [`Self::masked_controlled`] for
     /// budgeted read paths so mask storage stays bound to a [`Preparation`].
     pub fn masked(&self, snap: &Arc<Snapshot>) -> Result<Arc<Snapshot>> {
+        if snap.derived.is_some() && !self.reads_everything() {
+            return self.masked(&snap.asserted());
+        }
         if snap.mask.is_some() && !self.read.requires_support() {
             return Ok(snap.clone());
         }

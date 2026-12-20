@@ -1136,7 +1136,7 @@ mod on {
         let Kind::Scan(spec) = &n.kind else {
             return Ok((n, exprs));
         };
-        if !ctx.opt.spatial_pushdown || exprs.is_empty() {
+        if ctx.snap.derived_layer().is_some() || !ctx.opt.spatial_pushdown || exprs.is_empty() {
             return Ok((n, exprs));
         }
         let Some(shape) = ScanShape::of(spec) else {
