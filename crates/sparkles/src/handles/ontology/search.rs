@@ -122,7 +122,7 @@ impl SearchRequest {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         if self.limit == 0 || self.limit > MAX_LIMIT {
             return Err(Error::invalid(format!(
                 "limit must be an integer from 1 to {MAX_LIMIT}"
@@ -356,12 +356,6 @@ impl Ontologies {
         search: &SearchRequest,
         opts: &QueryOptions,
     ) -> Result<SearchResults> {
-        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
-            return self.with_fetched(req, opts, |effective, controls, _| {
-                self.search(effective, search, controls)
-            });
-        }
-        req.validate()?;
         self.refuse_pinned("the entity search reads the head")?;
         // a search of a retained commit or of inferences is roadmap item 658
         if req.at.is_some() {
@@ -375,6 +369,12 @@ impl Ontologies {
             ));
         }
         search.validate()?;
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.search(effective, search, controls)
+            });
+        }
+        req.validate()?;
         let opts = self.anchored(opts)?;
         let state = self.ds.state();
         let (guard, snap, used) = state

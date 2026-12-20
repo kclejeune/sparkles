@@ -1502,3 +1502,47 @@ fn discovery_reuses_only_the_exact_revisions_memberships() {
     assert_eq!(h.individuals(&req(), &typed, &opts).unwrap().total, 2);
     assert_eq!(h.individuals(&req(), &untyped, &opts).unwrap().total, 1);
 }
+
+#[test]
+fn empty_class_cannot_select_the_cached_untyped_bucket() {
+    let ds = dataset(":x a owl:NamedIndividual .");
+    let q = IndividualsRequest {
+        class: Some(String::new()),
+        ..Default::default()
+    };
+    for warm in [false, true] {
+        if warm {
+            assert_eq!(
+                individuals(&ds, IndividualsRequest::default()).groups[0].total,
+                Some(1)
+            );
+        }
+        assert!(matches!(
+            ds.ontology().individuals(&req(), &q, &Default::default()),
+            Err(Error::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn discovery_postings_share_the_limit_with_live_object_scratch() {
+    let ds = dataset(":x a owl:NamedIndividual .");
+    let h = ds.ontology();
+    let q = req();
+    let opts = QueryOptions::default();
+    // Keep the mapping in the dataset so the request only pays for discovery.
+    h.open(&q, &opts).unwrap();
+    let limit = 512 + 1536 + 192 + ex("x").len() as u64;
+    let tight = QueryOptions {
+        max_memory_bytes: Some(limit),
+        ..Default::default()
+    };
+    // The posting alone fits, but the object set overlaps it. Fall back to
+    // scanning, without retaining an index whose peak would exceed the cap.
+    let page = h.individuals(&q, &Default::default(), &tight).unwrap();
+    assert_eq!(page.groups[0].total, Some(1));
+    individuals::take_scan_rows();
+    let next = h.individuals(&q, &Default::default(), &opts).unwrap();
+    assert_eq!(next.groups[0].total, Some(1));
+    assert!(individuals::take_scan_rows().contains_key("Spo/0"));
+}

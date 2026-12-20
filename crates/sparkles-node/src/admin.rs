@@ -610,11 +610,20 @@ impl NativeDataset {
             parse(&args)?
         };
         // a classification writes only when it names a target graph
+        let fetch = op.starts_with("ontology.")
+            && a.get("imports").and_then(|v| v.as_str()) == Some("fetch");
         let write = writes(&op)
-            || (op.starts_with("ontology.")
-                && a.get("imports").and_then(|v| v.as_str()) == Some("fetch"))
+            || fetch
             || (op == "ontology.classify" && a.get("target").is_some_and(|t| !t.is_null()));
         let shared = self.get(write)?;
+        if fetch {
+            // Manual transactions have no JavaScript callback context. Test
+            // ownership on the caller thread before waiting for its permit.
+            let store = shared.ds.store();
+            store
+                .check_transaction_caller(Some(store.branch_id()))
+                .map_err(err)?;
+        }
         if op.starts_with("branches.") {
             let store = shared.ds.store();
             // Capture logical ownership on the JS thread, before dispatch

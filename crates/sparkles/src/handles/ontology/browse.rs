@@ -195,6 +195,20 @@ pub struct HierarchyRequest {
     pub languages: Vec<String>,
 }
 
+/// An inferred browser page requires an exact commit, which a fetching
+/// read cannot supply. Check this before discovering or loading any import.
+pub(super) fn validate_fetch(req: &OntologyRequest, source_id: Option<&str>) -> Result<()> {
+    if req.inferences {
+        return Err(Error::invalid(
+            "an inferred browser read requires at=commit:N",
+        ));
+    }
+    if source_id.is_some() {
+        return Err(Error::invalid("sourceId requires inferences=true"));
+    }
+    Ok(())
+}
+
 impl Default for HierarchyRequest {
     fn default() -> HierarchyRequest {
         HierarchyRequest {
@@ -523,21 +537,22 @@ impl Ontologies {
         h: &HierarchyRequest,
         opts: &QueryOptions,
     ) -> Result<Hierarchy> {
-        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
-            return self.with_fetched(req, opts, |effective, controls, _| {
-                self.hierarchy(effective, h, controls)
-            });
-        }
         if h.limit == 0 || h.limit > MAX_LIMIT {
             return Err(Error::invalid(format!(
                 "limit must be an integer from 1 to {MAX_LIMIT}"
             )));
         }
+        if !req.inferences && h.after.is_some() {
+            return Err(Error::invalid("after requires an inferred hierarchy"));
+        }
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            validate_fetch(req, h.source_id.as_deref())?;
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.hierarchy(effective, h, controls)
+            });
+        }
         if req.inferences {
             return self.materialized_hierarchy(req, h, opts);
-        }
-        if h.after.is_some() {
-            return Err(Error::invalid("after requires an inferred hierarchy"));
         }
         let mut s = self.browse_scope(
             req,
@@ -656,11 +671,6 @@ impl Ontologies {
         t: &TermRequest,
         opts: &QueryOptions,
     ) -> Result<TermPage> {
-        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
-            return self.with_fetched(req, opts, |effective, controls, _| {
-                self.term(effective, t, controls)
-            });
-        }
         if t.mentions > MAX_MENTIONS {
             return Err(Error::invalid(format!(
                 "mentions must be an integer from 0 to {MAX_MENTIONS}"
@@ -670,6 +680,12 @@ impl Ontologies {
             return Err(Error::invalid(format!(
                 "incoming must be an integer from 0 to {MAX_INCOMING}"
             )));
+        }
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            validate_fetch(req, t.source_id.as_deref())?;
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.term(effective, t, controls)
+            });
         }
         let iri = t.iri.trim_start_matches('<').trim_end_matches('>');
         let mut s = self.browse_scope(req, &t.languages, opts, t.source_id.as_deref(), false)?;

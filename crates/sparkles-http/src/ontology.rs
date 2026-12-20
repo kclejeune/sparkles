@@ -168,6 +168,11 @@ fn fetching_read(
     }
     let (fetch, guard) = read_fetch(st, ds, p, &req, params, headers)?.unzip();
     if fetch.is_some() {
+        if params.get("sourceId").is_some() {
+            return Err(bad(
+                "fetching imports cannot continue a pinned browser read",
+            ));
+        }
         req.imports = ImportMode::Dataset;
     }
     Ok((req, fetch, guard))
@@ -1566,6 +1571,9 @@ pub(super) async fn search(
         }
     }
     let s = onto::wire::search_request_of(&a).map_err(|e| bad(e.to_string()))?;
+    if fetch.is_some() && req.inferences {
+        return Err(bad("this read cannot fetch imports with inferences"));
+    }
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     blocking(move || {
         let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
@@ -1791,6 +1799,9 @@ async fn hierarchy_read(
     );
     numbers(&mut a, &["limit", "offset"])?;
     let h = onto::wire::hierarchy_request_of(&a).map_err(|e| bad(e.to_string()))?;
+    if fetch.is_some() && (req.inferences || h.after.is_some()) {
+        return Err(bad("an inferred hierarchy requires a pinned commit"));
+    }
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     blocking(move || {
         let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
@@ -1837,6 +1848,9 @@ async fn individuals_read(
     );
     numbers(&mut a, &["limit"])?;
     let q = onto::wire::individuals_request_of(&a).map_err(|e| bad(e.to_string()))?;
+    if fetch.is_some() && req.inferences {
+        return Err(bad("this read cannot fetch imports with inferences"));
+    }
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     blocking(move || {
         let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
@@ -2049,6 +2063,9 @@ async fn term_read(
     );
     numbers(&mut a, &["mentions", "incoming"])?;
     let t = onto::wire::term_request_of(&a).map_err(|e| bad(e.to_string()))?;
+    if fetch.is_some() && req.inferences {
+        return Err(bad("this read cannot fetch imports with inferences"));
+    }
     let format = term_format(params.get("format").unwrap_or("json"))?;
     if req.inferences && format.is_some() {
         return Err(bad("materialized term reads require JSON source metadata"));

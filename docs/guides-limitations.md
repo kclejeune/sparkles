@@ -33,11 +33,11 @@ This page consolidates the current technical and operational boundaries across a
 - Explicit `owl-ql` checks edited terminology at commit, and rewrites past `budget.maxUnion` fall back to demand.
 - [Auto reasoning](API.md#query-time-reasoning) skips cost comparison, while demand reasoning lacks views and invalidates its cache per commit under universal rules.
 - Provenance-aware visibility conservatively hides SWRL-derived facts and skips flattened witnesses whenever any SWRL rule triple is hidden from the caller, and the C25 evidence read contract still hides all materialized inferences under `reviewedOnly`. Query table cells lack **Why?**, `why_empty` omits unbound targets, and witnesses rebuild on reload and may truncate.
-- Only summary and check ontology reads fetch missing `owl:imports`.
+- Live [ontology reads](API.md#ontology) can fetch missing `owl:imports` with write access. Historical and pinned reads cannot fetch.
 - ROBOT commands omit `--server` and `--prevent-invalid-references true`, and ill-typed literal support is incomplete.
 - Rooted and counting runs can fall back to Horn, and Horn bounds cannot certify modules outside SROIQ(D) tableau limits.
 - Rooted edits and changes to keys, data properties, datatypes, anonymous individuals, or role ranges force full classification rebuilds.
-- Editor frames omit retained property and individual entailments and explanation links, and Python and Node.js lack typed kept-result selectors.
+- Inferred frames can explain named clauses on a pinned classification within the [justification limits](API.md#reading-a-kept-classification). General OWL expressions remain outside this view.
 - DL classification reads DL-safe SWRL from `.ofn`, RDF/XML, Turtle, OWL/XML and JSON. The [OWL RL forward program](reasoning/README.md#dl-safe-swrl-rules) reads RDF rules and requires concrete data bindings and assertion heads.
 - Large RDF lists can exceed ontology read row limits.
 - Sparkles lacks textual OML syntax and closed-world cardinality checks, and Jena `@prefix` IRIs must be enclosed in angle brackets.

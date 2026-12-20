@@ -11170,6 +11170,14 @@ fn roles(
         }
         while let Some(r) = pending.pop() {
             tick(1)?;
+            // Every reflexive relation contains the identity in both
+            // orientations, including reflexivity derived during this pass.
+            if ax.horn.is_some()
+                && let Some(inv) = super::horn::inverse(it, &it.roles[r as usize])
+                && !std::mem::replace(&mut marked[inv as usize], true)
+            {
+                pending.push(inv);
+            }
             for &s in &direct[r as usize] {
                 tick(1)?;
                 if !std::mem::replace(&mut marked[s as usize], true) {

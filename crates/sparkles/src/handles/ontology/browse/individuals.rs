@@ -15,6 +15,29 @@ pub struct IndividualsRequest {
     pub languages: Vec<String>,
 }
 
+impl IndividualsRequest {
+    pub(in crate::handles::ontology) fn validate(&self) -> Result<()> {
+        if self.limit == 0 || self.limit > MAX_LIMIT {
+            return Err(Error::invalid(format!(
+                "limit must be an integer from 1 to {MAX_LIMIT}"
+            )));
+        }
+        if usize::from(self.class.is_some())
+            + usize::from(self.untyped)
+            + usize::from(self.iri.is_some())
+            > 1
+        {
+            return Err(Error::invalid(
+                "type, untyped and iri are mutually exclusive",
+            ));
+        }
+        if self.class.as_deref() == Some("") {
+            return Err(Error::invalid("type requires a nonempty class IRI"));
+        }
+        Ok(())
+    }
+}
+
 impl Default for IndividualsRequest {
     fn default() -> Self {
         Self {
@@ -83,9 +106,6 @@ pub(in crate::handles::ontology) struct Memberships {
 
 impl Memberships {
     fn new(s: &Scope, q: &IndividualsRequest) -> Option<Self> {
-        if s._prepared.is_some() || !s.snap.cacheable || s.opts.no_cache {
-            return None;
-        }
         let mut memory = crate::reasoning::memory::Memory::query(&s.opts);
         let initial = 512 + q.class.as_ref().map_or(0, |c| c.len() as u64);
         if initial > 64 << 20 {
@@ -99,7 +119,14 @@ impl Memberships {
         })
     }
 
-    fn record(index: &mut Option<Self>, s: &Scope, key: &str, class: Option<Id>, id: Id) {
+    fn record(
+        index: &mut Option<Self>,
+        s: &Scope,
+        key: &str,
+        class: Option<Id>,
+        id: Id,
+        scratch: u64,
+    ) {
         let Some(m) = index else {
             return;
         };
@@ -113,7 +140,7 @@ impl Memberships {
                 1536 + key.len()
             };
         if m.memory.bytes().saturating_add(cost as u64) > 64 << 20
-            || m.memory.grow(cost as u64).is_err()
+            || m.memory.grow_with_overlap(cost as u64, scratch).is_err()
         {
             *index = None;
             return;
@@ -196,22 +223,12 @@ impl Ontologies {
         q: &IndividualsRequest,
         opts: &QueryOptions,
     ) -> Result<Individuals> {
+        q.validate()?;
         if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            validate_fetch(req, q.source_id.as_deref())?;
             return self.with_fetched(req, opts, |effective, controls, _| {
                 self.individuals(effective, q, controls)
             });
-        }
-        if q.limit == 0 || q.limit > MAX_LIMIT {
-            return Err(Error::invalid(format!(
-                "limit must be an integer from 1 to {MAX_LIMIT}"
-            )));
-        }
-        if usize::from(q.class.is_some()) + usize::from(q.untyped) + usize::from(q.iri.is_some())
-            > 1
-        {
-            return Err(Error::invalid(
-                "type, untyped and iri are mutually exclusive",
-            ));
         }
         let mut s = self.browse_scope(
             req,
@@ -271,7 +288,10 @@ impl Ontologies {
             self.verify_browse_source(&s)?;
             return Ok(result);
         }
-        let cacheable = s._prepared.is_none() && !s.opts.no_cache && s.snap.cacheable;
+        // An uncached mapping already uses part of the request budget and
+        // cannot own a postings index. Never stage one in that case.
+        let cacheable =
+            o.request_bytes == 0 && s._prepared.is_none() && !s.opts.no_cache && s.snap.cacheable;
         let matches = |entry: &super::super::CacheEntry| {
             entry.commit == o.snapshot.commit
                 && entry.generation == o.snapshot.generation.name
@@ -292,7 +312,11 @@ impl Ontologies {
                 return Ok(result);
             }
         }
-        let mut building = Memberships::new(&s, q);
+        let mut building = if cacheable {
+            Memberships::new(&s, q)
+        } else {
+            None
+        };
         let members = q.class.is_some() || q.untyped;
         let mut page = BTreeMap::<String, Id>::new();
         let mut groups = BTreeMap::<String, (Option<Id>, usize)>::new();
@@ -332,17 +356,21 @@ impl Ontologies {
                     };
                     // The visible class assertion itself proves membership.
                     if eligible {
-                        Memberships::record(&mut building, s, class, Some(t), quad[0]);
+                        Memberships::record(&mut building, s, class, Some(t), quad[0], 0);
                         keep_member(s, quad[0], q, &mut result.total, &mut page);
                     }
                     Ok(())
                 })?;
             }
         } else {
-            let mut visit = |s: &mut Scope, id: Id| -> Result<()> {
+            let mut visit = |s: &mut Scope,
+                             id: Id,
+                             building: &mut Option<Memberships>,
+                             scratch: u64|
+             -> Result<()> {
                 let types = s.individual_types(&o.ontology, id)?;
                 let mut add = |key: String, class| -> Result<()> {
-                    Memberships::record(&mut building, s, &key, class, id);
+                    Memberships::record(building, s, &key, class, id, scratch);
                     if !q.untyped {
                         groups.entry(key).or_insert((class, 0)).1 += 1;
                         if groups.len() > MAX_GROUPS {
@@ -368,7 +396,10 @@ impl Ontologies {
             // Most objects here are labels and a small vocabulary of types. Keep
             // distinct named objects while enumerating subjects, so discovery needs
             // only one full scan. Fall back to ordered OSP if scratch runs out.
-            let mut scratch = crate::reasoning::memory::Memory::query(&s.opts);
+            // Credits have different lifetimes. Charge the live overlap in
+            // both directions without charging the parent a second time.
+            let mut scratch =
+                crate::reasoning::memory::Memory::query_after(&s.opts, o.request_bytes);
             let mut objects = Some(BTreeSet::new());
             let mut last = None;
             s.visit(Perm::Spo, &[], |s, quad| {
@@ -377,7 +408,8 @@ impl Ontologies {
                     && s.snap.term_kind(id) == TermKind::Iri
                     && !set.contains(&id)
                 {
-                    if set.len() >= 65_536 || scratch.grow(64).is_err() {
+                    let postings = building.as_ref().map_or(0, |m| m.memory.bytes());
+                    if set.len() >= 65_536 || scratch.grow_with_overlap(64, postings).is_err() {
                         objects = None;
                         scratch.shrink_to(0);
                     } else {
@@ -388,7 +420,7 @@ impl Ontologies {
                 if last != Some(id) {
                     last = Some(id);
                     if s.snap.term_kind(id) == TermKind::Iri && s.is_individual(&o.ontology, id)? {
-                        visit(s, id)?;
+                        visit(s, id, &mut building, scratch.bytes())?;
                     }
                 }
                 Ok(())
@@ -396,7 +428,7 @@ impl Ontologies {
             let mut object_only = |s: &mut Scope, id: Id| -> Result<()> {
                 check(&s.opts)?;
                 if s.quads(Perm::Spo, &[id.0], 1)?.is_empty() && s.is_individual(&o.ontology, id)? {
-                    visit(s, id)?;
+                    visit(s, id, &mut building, scratch.bytes())?;
                 }
                 Ok(())
             };

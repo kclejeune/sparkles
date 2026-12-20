@@ -4392,3 +4392,250 @@ fn million_class_mapping_is_reused_within_the_cache_budget() {
     let second = h.open(&req, &opts).unwrap();
     assert!(second.cached && Arc::ptr_eq(&first.inner, &second.inner));
 }
+
+/// Count actual network contacts. A final empty connection releases accept
+/// even when the request was correctly refused before opening a socket.
+fn with_import_server(test: impl FnOnce(&str)) -> usize {
+    serve_imports(|_| {}, test)
+}
+
+fn serve_imports(before_reply: impl Fn(usize) + Send + 'static, test: impl FnOnce(&str)) -> usize {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service = std::thread::spawn(move || {
+        let mut requests = 0;
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut input = BufReader::new(&stream);
+            let mut request = String::new();
+            if input.read_line(&mut request).unwrap() == 0 {
+                return requests;
+            }
+            for line in input.lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            requests += 1;
+            before_reply(requests);
+            let body = if request.starts_with("GET /bad.ttl ") {
+                "not turtle <"
+            } else {
+                "<urn:remote> a <http://www.w3.org/2002/07/owl#Class> ."
+            };
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/turtle\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        test(&format!("http://{addr}"))
+    }));
+    drop(std::net::TcpStream::connect(addr).unwrap());
+    let count = service.join().unwrap();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    count
+}
+
+fn live_fetch() -> (OntologyRequest, QueryOptions) {
+    let mut opts = QueryOptions::default();
+    opts.outbound.allow_private = true;
+    (
+        OntologyRequest {
+            imports: ImportMode::Fetch,
+            ..Default::default()
+        },
+        opts,
+    )
+}
+
+#[test]
+fn native_fetch_refuses_non_primary_roles_before_contact() {
+    use crate::replication::{PrimaryRef, Role};
+    for role in [
+        Role::Replica {
+            primary: PrimaryRef {
+                url: "http://example.org".into(),
+                dataset: "d".into(),
+            },
+        },
+        Role::Demoted,
+    ] {
+        let mut refused = false;
+        let contacts = with_import_server(|url| {
+            let ds = dataset(&format!(":o a owl:Ontology ; owl:imports <{url}/a.ttl> ."));
+            let start = ds.snapshot().commit;
+            ds.set_role(role.clone()).unwrap();
+            let (req, opts) = live_fetch();
+            refused = matches!(
+                ds.ontology().open(&req, &opts),
+                Err(Error::ReadReplica { .. } | Error::Demoted)
+            );
+            assert_eq!(ds.snapshot().commit, start);
+        });
+        assert_eq!(contacts, 0, "{role:?}");
+        assert!(refused);
+    }
+}
+
+#[test]
+fn native_fetch_advances_the_expected_head_across_its_own_commits() {
+    let contacts = with_import_server(|url| {
+        let ds = dataset(&format!(
+            ":o a owl:Ontology ; owl:imports <{url}/a.ttl>, <{url}/b.ttl> ."
+        ));
+        let start = ds.snapshot().commit;
+        let (req, mut opts) = live_fetch();
+        opts.write.precondition = Some(crate::guard::Precondition::new(move |s| {
+            if s.commit == start {
+                Ok(())
+            } else {
+                Err(Error::PreconditionFailed("wrong head".into()))
+            }
+        }));
+        let o = ds.ontology().open(&req, &opts).unwrap();
+        assert_eq!(o.snapshot.commit, start + 2);
+        assert!(o.imports.iter().all(|i| i.graph.is_some()));
+    });
+    assert_eq!(contacts, 2);
+}
+
+#[test]
+fn native_fetch_propagates_guard_refusals_even_from_plain_open() {
+    struct Guard;
+    impl crate::guard::CommitGuard for Guard {
+        fn describe(&self) -> String {
+            "refuse imports".into()
+        }
+        fn check(
+            &self,
+            _: &crate::guard::Candidate<'_>,
+        ) -> Result<crate::guard::ValidationSummary> {
+            Err(Error::invalid("guard refused import"))
+        }
+    }
+    let contacts = with_import_server(|url| {
+        let ds = dataset(&format!(":o a owl:Ontology ; owl:imports <{url}/a.ttl> ."));
+        let start = ds.snapshot().commit;
+        ds.store().set_guard(Some(Arc::new(Guard)));
+        let (req, opts) = live_fetch();
+        assert!(
+            matches!(ds.ontology().open(&req,&opts),Err(Error::Invalid(msg)) if msg=="guard refused import")
+        );
+        assert_eq!(ds.snapshot().commit, start);
+    });
+    assert_eq!(contacts, 1);
+}
+
+#[test]
+fn native_fetch_validates_selectors_before_contact() {
+    use serde_json::json;
+    let contacts = with_import_server(|url| {
+        let ds = dataset(&format!(":o a owl:Ontology ; owl:imports <{url}/a.ttl> ."));
+        let start = ds.snapshot().commit;
+        let (req, opts) = live_fetch();
+        let handle = ds.ontology();
+        for (op, mut args) in [
+            ("individuals", json!({"type":"urn:T","untyped":true})),
+            ("individuals", json!({"type":""})),
+            ("hierarchy", json!({"inferences":true})),
+            ("term", json!({"iri":"urn:t","sourceId":"bad"})),
+            ("entity", json!({"kind":"unknown","iri":"urn:t"})),
+            ("entities", json!({"limit":0})),
+            ("axioms", json!({"type":"unknown"})),
+            ("search", json!({"q":"x","offset":10000,"limit":100})),
+            ("check", json!({"profiles":["unknown"]})),
+            ("summary", json!({"view":"head","metrics":true})),
+        ] {
+            args["imports"] = json!("fetch");
+            assert!(wire::call(&ds, op, &args, &opts).is_err(), "{op}");
+            assert_eq!(ds.snapshot().commit, start, "{op}");
+        }
+        let q = browse::IndividualsRequest {
+            class: Some("urn:C".into()),
+            untyped: true,
+            ..Default::default()
+        };
+        assert!(handle.individuals(&req, &q, &opts).is_err());
+        let h = browse::HierarchyRequest {
+            limit: 0,
+            ..Default::default()
+        };
+        assert!(handle.hierarchy(&req, &h, &opts).is_err());
+        let mut t = browse::TermRequest::new("urn:x");
+        t.incoming = usize::MAX;
+        assert!(handle.term(&req, &t, &opts).is_err());
+        assert_eq!(ds.snapshot().commit, start);
+    });
+    assert_eq!(contacts, 0);
+}
+
+#[test]
+fn native_fetch_warns_only_for_document_failures() {
+    let contacts = with_import_server(|url| {
+        let ds = dataset(&format!(
+            ":o a owl:Ontology ; owl:imports <{url}/bad.ttl>, <{url}/good.ttl> ."
+        ));
+        let start = ds.snapshot().commit;
+        let (_, opts) = live_fetch();
+        let answer = wire::call(
+            &ds,
+            "summary",
+            &serde_json::json!({"imports":"fetch"}),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            answer["fetchedImports"],
+            serde_json::json!([format!("{url}/good.ttl")])
+        );
+        assert_eq!(answer["fetchWarnings"].as_array().unwrap().len(), 1);
+        assert_eq!(ds.snapshot().commit, start + 1);
+    });
+    assert_eq!(contacts, 2);
+}
+
+#[test]
+fn native_fetch_refuses_a_competing_writer_during_the_second_download() {
+    let ds = Dataset::memory();
+    let writer = ds.clone();
+    let contacts = serve_imports(
+        move |n| {
+            if n == 2 {
+                writer
+                    .update("INSERT DATA { <urn:other> <urn:p> 1 }")
+                    .unwrap();
+            }
+        },
+        |url| {
+            ds.update(&format!("{PREFIXES} INSERT DATA {{ :o a owl:Ontology ; owl:imports <{url}/a.ttl>, <{url}/b.ttl> . }}")).unwrap();
+            let start = ds.snapshot().commit;
+            let (req, mut opts) = live_fetch();
+            opts.write.precondition = Some(crate::guard::Precondition::new(move |s| {
+                if s.commit == start {
+                    Ok(())
+                } else {
+                    Err(Error::PreconditionFailed("wrong head".into()))
+                }
+            }));
+            assert!(matches!(
+                ds.ontology().open(&req, &opts),
+                Err(Error::PreconditionFailed(_))
+            ));
+            assert_eq!(ds.snapshot().commit, start + 2);
+            let opened = ds
+                .ontology()
+                .open(&Default::default(), &Default::default())
+                .unwrap();
+            assert_eq!(
+                opened.imports.iter().filter(|i| i.graph.is_some()).count(),
+                1
+            );
+        },
+    );
+    assert_eq!(contacts, 2);
+}

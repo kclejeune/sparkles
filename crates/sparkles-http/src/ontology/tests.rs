@@ -5173,6 +5173,22 @@ async fn a_read_with_imports_fetch_fetches_missing_imports_first() {
     // a plain read leaves the import unresolved
     let plain = get(&s.app, "/$/ontology/t").await.json();
     assert_eq!(edge(&plain, &far)["graphs"], json!([]));
+    for selector in [
+        "individuals?type=urn:C&untyped=true",
+        "individuals?type=",
+        "term?iri=urn:t&inferences=true",
+        "hierarchy?after=urn:t",
+        "hierarchy?inferences=true",
+        "individuals?sourceId=invalid",
+        "search?q=text&offset=10000&limit=100",
+    ] {
+        let r = get(&s.app, &format!("/$/ontology/t/{selector}&imports=fetch")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{selector} {}", r.text());
+        assert_eq!(
+            get(&s.app, "/$/ontology/t").await.json()["commit"],
+            plain["commit"]
+        );
+    }
     let r = get(&s.app, "/$/ontology/t?imports=fetch").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();

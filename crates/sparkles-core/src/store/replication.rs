@@ -1007,7 +1007,8 @@ impl Store {
 
     /// Refuse ordinary local writes when the dataset is a `Replica` or `Demoted`
     /// (spec F10 §2.4, §2.7).
-    pub(crate) fn check_writable_role(&self) -> Result<()> {
+    #[doc(hidden)]
+    pub fn check_writable_role(&self) -> Result<()> {
         match &*self.role.read() {
             Role::Primary => Ok(()),
             Role::Replica { .. } => Err(Error::ReadReplica { primary: None }),

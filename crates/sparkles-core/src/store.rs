@@ -3736,9 +3736,18 @@ fn sources_reach_default_graph(sources: &[Source]) -> bool {
 /// decoding or parsing the `LOAD` source (which `LOAD SILENT` hides) from store, builder,
 /// guard, publish-hook, control, budget and commit failures (which `LOAD SILENT` never
 /// hides).
-pub(crate) enum SparqlLoadError {
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum SparqlLoadError {
     Source(Error),
     Store(Error),
+}
+
+// Errors outside source acquisition and decoding always abort the update.
+impl From<Error> for SparqlLoadError {
+    fn from(error: Error) -> Self {
+        Self::Store(error)
+    }
 }
 
 impl SparqlLoadError {

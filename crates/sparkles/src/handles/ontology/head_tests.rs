@@ -729,3 +729,27 @@ fn closed_nested_and_custom_reifications_stay_in_the_fragment() {
         );
     }
 }
+
+#[test]
+fn nested_axiom_competing_for_a_declaration_comment_matches_the_full_mapper() {
+    // Insert the nested axiom first and last. Its main triple is also one of
+    // the annotations that would make the two declarations identical.
+    let nested = r#"_:nested a owl:Axiom ; owl:annotatedSource _:second ;
+        owl:annotatedProperty rdfs:comment ; owl:annotatedTarget "same" ;
+        rdfs:label "inner" ."#;
+    let declarations = r#":C a owl:Class .
+        _:first a owl:Axiom ; owl:annotatedSource :C ; owl:annotatedProperty rdf:type ;
+          owl:annotatedTarget owl:Class ; rdfs:comment "same" .
+        _:second a owl:Axiom ; owl:annotatedSource :C ; owl:annotatedProperty rdf:type ;
+          owl:annotatedTarget owl:Class ; rdfs:comment "same" ."#;
+    for data in [
+        format!("{nested} {declarations}"),
+        format!("{declarations} {nested}"),
+    ] {
+        let ds = dataset(&data);
+        let opts = QueryOptions::default();
+        let h = super::wire::call(&ds, "summary", &json!({"view":"head"}), &opts).unwrap();
+        let full = super::wire::call(&ds, "summary", &json!({}), &opts).unwrap();
+        assert_eq!(h, head_of(&full), "{data}");
+    }
+}

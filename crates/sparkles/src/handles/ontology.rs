@@ -1724,26 +1724,31 @@ impl Ontologies {
             ));
         }
         check(&opts)?;
-        if let Some(pre) = &opts.write.precondition {
+        self.ds.store().check_writable_role()?;
+        let mut pending = opts.write.precondition.take();
+        if let Some(pre) = &pending {
             pre.check(&self.ds.snapshot())?;
         }
         opts.forbid_file_load = true;
         opts.deadline = opts.deadline.into_iter().chain(opts.write.deadline).min();
         opts.write.deadline = opts.deadline;
         let mut attempts = 0;
-        let (report, credit) = sparkles_reasoner::inputs::fetch_imports_with_load(
+        let (report, credit) = sparkles_reasoner::inputs::fetch_imports_classified(
             self.ds.store(),
             &req.inputs(),
-            std::iter::empty(),
+            std::iter::empty::<&str>(),
             &opts,
             |iri, update, load| {
                 check(&opts)?;
                 attempts += 1;
                 if attempts > sparkles_reasoner::inputs::MAX_IMPORTS {
-                    return Err(Error::invalid("too many import fetch attempts"));
+                    return Err(Error::invalid("too many import fetch attempts").into());
                 }
                 let mut load = load.clone();
-                let prior = load.write.precondition.take();
+                let prior = pending.clone();
+                if let Some(pre) = &prior {
+                    pre.check(&self.ds.snapshot())?;
+                }
                 let graph = GraphRef::Named(iri.to_owned());
                 load.write.precondition = Some(crate::guard::Precondition::new(move |snap| {
                     if let Some(pre) = &prior {
@@ -1763,7 +1768,22 @@ impl Ontologies {
                     }
                     Ok(())
                 }));
-                self.ds.update_with(update, &load).map(|_| ())
+                let receipt = crate::sparql::update::load_import(self.ds.store(), update, &load)?;
+                // Follow only our own independent commits. Reading the current
+                // head here could silently bless an intervening writer.
+                if pending.is_some() {
+                    let expected = receipt.commit.seq;
+                    pending = Some(crate::guard::Precondition::new(move |head| {
+                        if head.commit != expected {
+                            return Err(Error::PreconditionFailed(format!(
+                                "import expected commit {expected}, found {}",
+                                head.commit
+                            )));
+                        }
+                        Ok(())
+                    }));
+                }
+                Ok(())
             },
         )
         .map_err(crate::handles::from_anyhow)?;

@@ -425,3 +425,39 @@ fn pinned_frame_support_checks_the_clause_and_authorized_revision() {
         assert_eq!(support.len(), 1);
     }
 }
+
+#[test]
+fn reflexive_inverse_chain_operands_hold_in_both_orientations_after_reload() {
+    for chain in [
+        "[owl:inverseOf :r] :p",
+        ":p [owl:inverseOf :r]",
+        ":r :p",
+        ":p :r",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&format!(
+            "{BASE} INSERT DATA {{
+            :p a owl:ObjectProperty . :r a owl:ObjectProperty, owl:ReflexiveProperty .
+            :q a owl:ObjectProperty ; owl:propertyChainAxiom ({chain}) .
+        }}"
+        ))
+        .unwrap();
+        classify(&ds, false);
+        let check = |ds: &Dataset| {
+            assert_eq!(
+                page(ds, Part::ObjectParents, Some("p"), false),
+                ["q"],
+                "{chain}"
+            );
+            assert_eq!(
+                page(ds, Part::ObjectChildren, Some("q"), false),
+                ["p"],
+                "{chain}"
+            );
+        };
+        check(&ds);
+        drop(ds);
+        check(&Dataset::open(dir.path()).unwrap());
+    }
+}

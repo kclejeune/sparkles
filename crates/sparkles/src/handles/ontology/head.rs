@@ -452,7 +452,15 @@ impl<'a> Reader<'a> {
     }
 
     /// The ontology the reverse mapping reads from `f`.
-    fn map(&self, f: &Fragment) -> read::Ontology {
+    fn map(&self, mut f: Fragment) -> read::Ontology {
+        // read_store takes rdf:type owl:Axiom from the POS index. A nested
+        // axiom and its parent can both consume the same annotation, so the
+        // mapper must see their type triples in subject and graph order.
+        // Leave the other rows in their original relative order.
+        if let (Some(t), Some(axiom)) = (self.rdf_type, self.id(vocab::OWL_AXIOM)) {
+            f.quads
+                .sort_by_key(|q| (q[1] == t && q[2] == axiom).then_some((q[0], q[3])));
+        }
         let mut triples = Vec::with_capacity(f.quads.len());
         let mut graph_of = Vec::with_capacity(f.quads.len());
         for q in &f.quads {
@@ -501,7 +509,7 @@ impl<'a> Reader<'a> {
         if !self.add_reifiers(&mut f, &roots)? || !self.add_types(&mut f)? {
             return Ok(None);
         }
-        Ok(Some(self.map(&f).header))
+        Ok(Some(self.map(f).header))
     }
 
     /// An annotation predicate: one the full read reads that is neither structural nor a
@@ -766,7 +774,7 @@ impl<'a> Reader<'a> {
                     _ => None,
                 })
                 .collect();
-            for ax in self.map(&f).axiom_set() {
+            for ax in self.map(f).axiom_set() {
                 if let AxiomKind::Declaration(e) = &ax.kind
                     && own.contains(e.iri().as_str())
                 {

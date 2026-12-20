@@ -1900,6 +1900,33 @@ pub fn fetch_imports_with_names(
         &sparkles_core::sparql::QueryOptions,
     ) -> sparkles_core::Result<()>,
 ) -> anyhow::Result<(Fetched, FetchMemory)> {
+    use sparkles_core::store::SparqlLoadError;
+    fetch_imports_classified(store, inputs, refresh, opts, |iri, update, load| {
+        execute(iri, update, load).map_err(|e| match e {
+            sparkles_core::Error::Invalid(_)
+            | sparkles_core::Error::RdfParse(_)
+            | sparkles_core::Error::Unsupported(_)
+            | sparkles_core::Error::Service(_) => SparqlLoadError::Source(e),
+            _ => SparqlLoadError::Store(e),
+        })
+    })
+}
+
+/// Only failures of an optional document are warnings. Store failures retain
+/// their original type, even when a guard returns the same error as a parser.
+#[doc(hidden)]
+pub fn fetch_imports_classified(
+    store: &Store,
+    inputs: &Inputs,
+    refresh: impl Iterator<Item = impl AsRef<str>>,
+    opts: &sparkles_core::sparql::QueryOptions,
+    mut execute: impl FnMut(
+        &str,
+        &str,
+        &sparkles_core::sparql::QueryOptions,
+    ) -> Result<(), sparkles_core::store::SparqlLoadError>,
+) -> anyhow::Result<(Fetched, FetchMemory)> {
+    use sparkles_core::store::SparqlLoadError;
     let mut refresh = refresh.peekable();
     let parent = opts
         .grant
@@ -1993,13 +2020,10 @@ pub fn fetch_imports_with_names(
         };
         drop(success);
         match error {
-            e @ (sparkles_core::Error::NotPermitted(_)
-            | sparkles_core::Error::BudgetExceeded(_)
-            | sparkles_core::Error::Timeout
-            | sparkles_core::Error::Cancelled) => {
+            SparqlLoadError::Store(e) => {
                 Err(anyhow::Error::new(e).context(format!("fetching owl:imports <{iri}>")))
             }
-            e => {
+            SparqlLoadError::Source(e) => {
                 push_fetch_warning(
                     out,
                     &mut report,
