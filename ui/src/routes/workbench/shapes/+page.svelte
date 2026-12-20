@@ -157,23 +157,49 @@
   $effect(() => {
     const key = sourceKey;
     const identity = caller;
-    if (!access.ready) return;
+    const grantsReady = access.ready;
     untrack(() => {
       // A grant refresh can change writability without changing the draft.
       if (source?.key === key && identity === sourceCaller) return;
+      // Retire the old caller's state immediately. Only the new read waits for grants.
+      if (identity !== sourceCaller) {
+        // reset() would otherwise restore this source's commits from sessionStorage.
+        session.undo.clear();
+        branchList = [];
+        serverReadOnly = true;
+        filter = '';
+        samples = '';
+        sampleMode = 'nodes';
+        dataGraph = 'default';
+        reasoning = false;
+        live = true;
+      }
       sourceCaller = identity;
       source = null;
+      loading = false;
+      loadError = null;
+      error = null;
       stale = false;
       pending = new Set();
       selected = null;
       selectedRow = null;
       open = new Set();
-      session.reset(key);
+      newOpen = false;
+      newKind = 'node';
+      newIri = '';
+      newParent = undefined;
+      textOpen = false;
+      transferOpen = false;
+      transfer = false;
+      deferredReload = false;
+      session.reset(grantsReady ? key : '');
+      session.previewOp = null;
+      session.previewTitle = '';
       session.notice = null;
       session.own.clear();
       pin = null;
       graphInput = graph ?? '';
-      void load();
+      if (grantsReady) void load();
     });
     return () => reads.abortAll();
   });
@@ -184,10 +210,12 @@
   });
   $effect(() => {
     const t = target;
+    const owner = caller;
+    if (!access.ready) return;
     return session.follow(
       t,
       () => source?.head ?? 0,
-      () => source?.key === sourceKey && !loading,
+      () => owner === caller && source?.key === sourceKey && !loading,
     );
   });
   onMount(() => {
@@ -222,7 +250,7 @@
   });
 
   async function load(discard = false) {
-    if (!name) return;
+    if (!name || !access.ready) return;
     const owns = reads.claim('graph');
     const signal = reads.signal('graph');
     const origin = { key: sourceKey, target, name, graph, branch };
