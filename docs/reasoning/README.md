@@ -86,9 +86,42 @@ The worker rechecks authority and configuration before each import fetch
 and again inside the transaction that publishes that import. Refreshes
 repeat the check after waiting for the writer and before opening the source.
 
-Status and `reasoning=auto` check every commit between materialization and the requested snapshot. A change to a watched named graph makes the materialization stale even if a later commit reverses it. Changes to unrelated graphs leave it fresh. If the store cannot verify the intervening history, it treats the materialization as stale.
+With graph storage, status and `reasoning=auto` check every commit between materialization and the requested snapshot. A change to a watched named graph makes the materialization stale even if a later commit reverses it. Changes to unrelated graphs leave it fresh. If the store cannot verify the intervening history, it treats the materialization as stale.
 
 Materialization follows `owl:imports` through Jena location maps with crash-safe provenance journals ([API.md](../API.md#input-graphs-and-imports)). Dataset status at `GET /$/reason/{ds}` and the `Sparkles-Inferences` response header report freshness, and `GET /$/reason/{ds}/diagnostics` runs 19 inconsistency checks. See [reasoning architecture and optimizations](optimizations.md) for index structures, equality handling, and sampled rule-body planning.
+
+#### Separate storage for derived triples
+
+The default `storage=graph` stores derived triples in the database. With
+`storage=layer`, the same graph name reads a separate index. The following
+run uses canonical equality classes.
+
+```sh
+sparkles infer run --loc db --profile owl-rl --storage layer --equality representatives
+```
+
+The HTTP request accepts `"storage":"layer"` and
+`"equality":"representatives"`. The alternative `"equality":"rules"`
+evaluates explicit replacement rules. The status reports the selected
+modes. Reruns preserve them. Clear the previous inferences before switching
+storage. Writes to the active virtual graph fail with `derived-graph`.
+
+The layer belongs to one snapshot. A later write, compaction or restore
+can leave it unavailable. Status then reports stale inferences until a
+refresh. Clones and backups omit the layer. A pinned reader keeps its
+image. Restricted reads exclude the image even when the inferred graph
+itself is readable. Demand reasoning can still use the caller's visible
+premises.
+
+Class members expand on reads, so the logical graph can exceed the number
+of facts the engine held during evaluation. A bound query selects members
+before expanding the other positions. The ordinary OWL RL rules omit
+reflexive equality unless another rule or assertion supplies it.
+`Profile::owl_rl_reflexive()` adds reflexive equality for RDF resources.
+A warm incremental cache can maintain explicit links across class splits
+and merges. Programs that derive equality may require expanded proofs.
+SHACL-AF, generated default geometries, retained witnesses and signed
+inference deltas require graph storage.
 
 #### DL-safe SWRL rules
 

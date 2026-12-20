@@ -15,6 +15,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+pub(crate) mod agenda;
 mod chase;
 mod equality_merge;
 pub(crate) mod frontend;

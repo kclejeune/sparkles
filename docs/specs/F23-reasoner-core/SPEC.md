@@ -128,6 +128,17 @@ W3C Member Submission. No code from another project is copied.
 
 ## Outcome
 
+The [F16 derived layer](../F16-materialization-at-scale.md#outcome) consumes
+the live rows of the columnar tier and the engine's equality classes. It
+indexes each canonical fact once per permutation. Demand sessions can build
+the same index in private IDs over their permitted inputs. For independent
+individual equality, the shared maintenance core tracks proofs in the input
+spellings and the layer applies the current partition to those proofs.
+Deletion of the last supporting link can therefore split a component without
+rederiving the rule closure. Programs that generate equality through joins
+retain the core's existing maintenance limits. A cold cache can require a full
+run. The W3C RL harness also checks the layer against the same verdict list.
+
 Item 1732 tracks offline certificate export and independent verification over
 rule-named derivations. Item 836 retains ownership of core derivation records.
 

@@ -1,12 +1,12 @@
 # F16: Materialization at scale
 
-> **Status:** implemented in part, Phase 1 with scale acceptance and later follow-ups.
+> **Status:** implemented in part. Phase 1 has scale acceptance. Phases 2–4 have opt-in paths.
 >
 > **Phases:** Index-backed rule evaluation, parallel merging, planner statistics,
 > reasoning budgets and incremental closure maintenance are available. The scale
-> acceptance and datatype-check follow-ups are recorded in the Outcome. Phase 2's
-> separate derived-fact layer, Phase 3's canonical equality representatives and Phase 4's
-> evaluation without iteration barriers and incremental equality remain planned.
+> acceptance and datatype-check follow-ups are recorded in the Outcome. The derived
+> layer supports canonical equality, incremental updates and immediate propagation
+> for a subset of positive rules. The Outcome describes the remaining limits.
 >
 > **User docs:** [Reasoning API](../API.md#reasoning-status-and-diagnostics),
 > [serve options](../USAGE.md#serve-options) and
@@ -717,13 +717,54 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+**Separate storage and equality under item 9.** A run with `storage=layer`
+publishes an immutable index with a reason commit under the writer lock. The
+commit carries the vocabulary changes. The asserted permutations, quad count
+and change log receive no inferred rows. The layer uses seven sorted key
+arrays in memory. A disposable `derived-<commit>.bin` file starts with
+`SPKDRV1` and a newline. Version 1 stores a JSON image of canonical IDs,
+classes, equality diagonals and exact asserted exclusions with a SHA-256
+trailer. Reopening checks the dataset, branch, generation, graph and head
+commit before installing it. An unknown version or invalid checksum fails
+the open. A missing file leaves the layer unavailable. Graph records keep
+reasoning format 3 unless the caller selects an equality mode. Layer records
+and records with an explicit equality choice use format 4.
+
+The file is a cache written after commit. It can be absent after a crash.
+A later write or generation replacement invalidates the layer. A pinned
+snapshot keeps its previous image. Backup, restore, cloning and historical
+reads use the asserted store. A graph or triple restriction excludes the
+entire image, including class membership. A demand session builds its own
+index from the visible input graphs. Every bound term selects a class
+before expansion. A scan merges the resulting sorted products with the
+assertions and excludes the exact asserted spellings from the virtual graph.
+Counts use ranks in the products. The ordinary OWL RL profile keeps its
+sparse diagonal. The opt-in `owl-rl-reflexive` rule text includes `eq-ref`
+for subjects, predicates and nonliteral objects.
+
+For ordinary individual assertions and independent domain and range rules,
+backward and forward maintenance keeps the original spellings. It omits the
+five equality expansion rules and rebuilds the partition from surviving
+links on each update. A bridge deletion splits the class without changing
+unrelated proofs. More general programs use the existing bounded maintenance
+and fallback rules. Positive single-atom relabeling rules can propagate
+new facts immediately through the derived tier. The measurements in the
+Phase 4 decision below still govern a general concurrent engine.
+
+This implementation does not include the block-file layout, durable layer
+deltas, generation remapping or retained historical layers of §5. A refresh
+replaces the compact image. Its write counts describe the replacement, and
+signed delta capture requires graph storage. General equality maintenance
+can retain expanded proofs or fall back to full evaluation. The optional
+query projections of §2.3 and the general concurrent scheduler remain open.
+
 **Phase 1 built** on 2026-10-13. A review on 2026-10-16 led to the fixes recorded below.
 Item 1 ran its acceptance runs on 2026-10-23, and item 98 decided A1 at 1,000 universities
 the same day, as "A1 at 1,000 universities" below records. A follow-up of item 9
 built §3.5 and §8's coverage on 2026-10-18, as recorded under "Kept closure without the
 explicit facts" and "`dt-not-type` coverage" below, with the fixes of its review under
-"Review of the follow-up". Phases 2, 3 and 4 are not built. The W3C OWL 2 RL
-conformance tests of §12 run in both equality modes under roadmap item 520, and
+"Review of the follow-up". The W3C OWL 2 RL
+conformance tests of §12 run in both equality modes and with layer storage under roadmap item 520, and
 [F23](F23-reasoner-core/SPEC.md#owl-2-rl-rules) records their counts.
 
 * **Base tier.** `crates/sparkles-reasoner/src/facts.rs` reads the input graphs from the

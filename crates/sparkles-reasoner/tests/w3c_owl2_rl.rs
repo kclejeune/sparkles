@@ -793,6 +793,13 @@ fn owl2_rl_cases() {
     let modes = [
         ("closure operators", ReasonOptions::default()),
         ("explicit rules", explicit),
+        (
+            "derived layer",
+            ReasonOptions {
+                storage: sparkles_reasoner::Storage::Layer,
+                ..Default::default()
+            },
+        ),
     ];
     let mut counts: BTreeMap<(&str, Kind, &str), usize> = BTreeMap::new();
     let mut ran: BTreeMap<(&str, Kind), usize> = BTreeMap::new();

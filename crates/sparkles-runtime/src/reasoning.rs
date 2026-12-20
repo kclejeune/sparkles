@@ -32,6 +32,8 @@ pub fn info_json(ds: &Dataset) -> J {
     let (info, f) = (&s.record, &s.freshness);
     let mut j = json!({
         "profile": info.profile,
+        "storage": info.storage.as_deref().unwrap_or("graph"),
+        "equality":info.equality.as_deref().unwrap_or(if info.storage.is_some() {"representatives"} else {"rules"}),
         "inferred": info.inferred,
         "at": info.at,
         "commit": info.commit,
@@ -53,7 +55,15 @@ pub fn status_json(st: &AppState, ds: &Dataset) -> J {
         return J::Null;
     };
     let auto = auto_json(st, &ds.name, &s.record);
-    status_render(&s, auto)
+    let mut result = status_render(&s, auto);
+    let snap = ds.store.snapshot();
+    if Some(snap.commit) == s.record.commit
+        && let Some(layer) = snap.derived_layer()
+    {
+        result["layer"] = json!({"quads":layer.len(),"canonicalRows":layer.canonical_len()});
+        result["sameAs"] = json!({"classes":layer.class_sizes().count(),"members":layer.class_sizes().sum::<usize>(),"largest":layer.class_sizes().max().unwrap_or(0)});
+    }
+    result
 }
 
 /// `ReasoningStatus.auto`: the effective setting, where it comes from, and the next
@@ -97,6 +107,8 @@ fn status_render(s: &ReasoningStatus, auto: J) -> J {
     let (info, f, head) = (&s.record, s.freshness.clone(), s.head);
     let mut j = json!({
         "profile": info.profile,
+        "storage": info.storage.as_deref().unwrap_or("graph"),
+        "equality":info.equality.as_deref().unwrap_or(if info.storage.is_some() {"representatives"} else {"rules"}),
         "inferred": info.inferred,
         "at": info.at,
         "commit": info.commit,
@@ -338,6 +350,8 @@ pub fn start_reason_request(
         refresh,
         threads,
         max_inferred,
+        Default::default(),
+        None,
         revision,
         None,
     )
@@ -358,6 +372,8 @@ pub fn start_checked(
     refresh: bool,
     threads: Option<usize>,
     max_inferred: Option<usize>,
+    storage: sparkles_reasoner::Storage,
+    equality: Option<sparkles_reasoner::Equality>,
     revision: u64,
     principal: Option<crate::auth::Principal>,
 ) -> crate::state::Task {
@@ -384,6 +400,8 @@ pub fn start_checked(
             ..task.clone()
         };
         let req = sparkles::reasoning::ReasonRequest {
+            storage,
+            equality,
             profile: fallback_profile,
             profile_request: Some(profile_request),
             promotion_ceiling,
@@ -785,9 +803,16 @@ fn refresh(
             } else {
                 None
             };
-            Ok::<_, sparkles::Error>((req, ceiling, i.extras()?, i.run_inputs()?))
+            Ok::<_, sparkles::Error>((
+                req,
+                ceiling,
+                i.extras()?,
+                i.run_inputs()?,
+                i.storage_mode()?,
+                i.equality_mode()?,
+            ))
         });
-        let (profile_request, promotion_ceiling, extras, inputs) = match run {
+        let (profile_request, promotion_ceiling, extras, inputs, storage, equality) = match run {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
                 tracing::warn!(target: "sparkles::reasoning", "auto-reason /{}: {e:#}", ds.name);
@@ -817,6 +842,8 @@ fn refresh(
             false,
             None,
             None,
+            storage,
+            equality,
             revision,
             None,
         );

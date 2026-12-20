@@ -85,6 +85,11 @@ pub use sparkles_core::INFERRED_GRAPH;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReasoningRecord {
+    /// Graph records retain format 3. A layer is disposable on restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equality: Option<String>,
     #[serde(default)]
     pub reasoning_format: u32,
     /// Legacy profile name: always equal to the **resolved** executable profile.
@@ -312,7 +317,11 @@ pub fn write_record(root: &Path, record: Option<&ReasoningRecord>) -> Result<()>
     match record {
         Some(r) => {
             let mut r = r.clone();
-            r.reasoning_format = crate::formats::settings_file(RECORD_FILE).map_or(3, |f| f.writes);
+            r.reasoning_format = if r.storage.is_some() || r.equality.is_some() {
+                4
+            } else {
+                3
+            };
             let bytes = serde_json::to_vec_pretty(&r)
                 .map_err(|e| crate::Error::invalid(format!("reasoning record: {e}")))?;
             crate::guard::config::write_atomic(&path, &bytes)

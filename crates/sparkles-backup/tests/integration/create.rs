@@ -775,3 +775,46 @@ async fn restored_index_policy_applies_to_future_builds_and_unknown_versions_nev
     assert!(error.message().contains(INDEX_SETTINGS_FILE));
     assert!(!failed.exists());
 }
+
+#[tokio::test]
+async fn a_disposable_layer_does_not_become_asserted_on_restore() {
+    use sparkles_backup::RestoreOptions;
+    use sparkles_core::{
+        commit::CommitKind,
+        store::{DerivedFacts, Store},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("db");
+    {
+        let store = Store::open(&db, Default::default()).unwrap();
+        upd(&store, "INSERT DATA { <urn:a> <urn:p> <urn:b> }");
+        let mut txn = store.write_as(CommitKind::Reason);
+        let row = ["urn:b", "urn:p", "urn:a"].map(|s| txn.base().lookup_iri(s).unwrap().0);
+        txn.stage_derived(DerivedFacts {
+            rows: vec![row],
+            ..Default::default()
+        })
+        .unwrap();
+        txn.commit().unwrap();
+        assert_eq!(store.snapshot().derived_layer().unwrap().len(), 1);
+    }
+    let (repo, _) = memory_repo().await;
+    repo.create(closed_source(&db), &opts("layer", "db"))
+        .await
+        .unwrap();
+    let manifest = repo.manifest("layer").await.unwrap();
+    assert!(
+        !manifest
+            .files
+            .iter()
+            .any(|f| f.path.starts_with("derived-"))
+    );
+    let target = tmp.path().join("restored");
+    repo.restore("layer", &target, &RestoreOptions::default())
+        .await
+        .unwrap();
+    let restored = Store::open(&target, Default::default()).unwrap();
+    let snap = restored.snapshot();
+    assert!(snap.derived_layer().is_none());
+    assert_eq!(snap.count(sparkles_core::index::Perm::Spo, &[]).unwrap(), 1);
+}

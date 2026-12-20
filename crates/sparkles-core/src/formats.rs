@@ -957,7 +957,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("text.pending.json", 1),
     ds("text.snapshot.json", 1),
     ds("reasoning-imports.json", 2),
-    named(ds("reasoning.json", 3), "reasoningFormat"),
+    named(ds("reasoning.json", 4), "reasoningFormat"),
     named(ds("query-reasoning.json", 2), "queryReasoningFormat"),
     named(ds("rdfs.json", 1), "rdfsFormat"),
     named(ds("origin.json", 1), "originFormat"),
@@ -1337,6 +1337,9 @@ fn settings_max_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
 /// format 3 when `scratchBranches` holds `maxPerPrincipal` or `notifyBefore`, format 4
 /// when it holds `redaction`, and format 5 when any agent policy sets `sparqlUpdates`.
 fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
+    if s.name == "reasoning.json" && v.get("storage").is_none() && v.get("equality").is_none() {
+        return 3;
+    }
     if s.name == "memory.json" {
         let has_sparql_updates = v
             .get("agents")

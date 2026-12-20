@@ -280,6 +280,7 @@ fn generalized_work_credit_survives_until_finish_or_rollback() {
             &mut laps,
             &mut Default::default(),
             &mut guard.receipt,
+            None,
         )?;
         assert!(guard.receipt.is_some());
         assert_eq!(done.generalized.len(), 4);

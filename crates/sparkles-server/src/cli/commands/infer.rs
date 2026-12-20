@@ -181,8 +181,26 @@ pub struct InferArgs {
     pub export: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum StorageArg {
+    Graph,
+    Layer,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum EqualityArg {
+    Rules,
+    Representatives,
+}
+
 #[derive(clap::Args)]
 pub struct InferRunArgs {
+    /// Keep derived facts in the stored graph or a disposable layer
+    #[arg(long, value_enum)]
+    pub storage: Option<StorageArg>,
+    /// Choose explicit equality rules or canonical representatives
+    #[arg(long, value_enum)]
+    pub equality: Option<EqualityArg>,
     #[arg(long, required = true)]
     pub loc: Option<PathBuf>,
     /// rdfs (the default), rdfs-simple, owl-rl, or auto
@@ -297,6 +315,8 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         None => (false, run),
     };
     let InferRunArgs {
+        storage,
+        equality,
         loc,
         profile,
         rules,
@@ -567,12 +587,35 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         } else {
             None
         };
+        let equality = match equality {
+            Some(EqualityArg::Rules) => Some(sparkles_reasoner::Equality::Rules),
+            Some(EqualityArg::Representatives) => {
+                Some(sparkles_reasoner::Equality::Representatives)
+            }
+            None if bare_rerun => previous
+                .as_ref()
+                .map(|p| p.equality_mode())
+                .transpose()?
+                .flatten(),
+            _ => None,
+        };
+        let storage = match storage {
+            Some(StorageArg::Layer) => sparkles_reasoner::Storage::Layer,
+            None if bare_rerun => previous
+                .as_ref()
+                .map(|p| p.storage_mode())
+                .transpose()?
+                .unwrap_or_default(),
+            _ => sparkles_reasoner::Storage::Graph,
+        };
         let r = sparkles_reasoner::materialize_request_incremental(
             &store,
             &profile_request,
             &extras,
             sparkles_reasoner::Incremental { since, cache: None },
             &sparkles_reasoner::ReasonOptions {
+                storage,
+                same_as_compression: equality != Some(sparkles_reasoner::Equality::Rules),
                 inputs: inputs.clone(),
                 threads,
                 max_inferred: no_limit_if_zero(max_inferred),
@@ -590,6 +633,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             &r,
             &store,
         );
+        info.set_modes(storage, equality);
         reasoning::record_inputs(&mut info, &inputs, &r, fetched);
         info.auto = previous.and_then(|i| i.auto);
         state::write_reasoning_file(&loc, Some(&info))?;

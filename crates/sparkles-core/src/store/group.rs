@@ -1116,6 +1116,7 @@ impl WriteTxn<'_> {
         let mut snapshot = SnapshotBuilder::after(&self.base, c.seq)
             .delta(std::mem::take(&mut self.delta))
             .build();
+        snapshot.derived = self.layer.take();
         // The index state of the speculative snapshot (X09 section 17.4, step 1). The
         // spatial view is a value computed from the base's, which a failed fence drops
         // with the snapshot. The full-text changes are only staged here, and nothing of
