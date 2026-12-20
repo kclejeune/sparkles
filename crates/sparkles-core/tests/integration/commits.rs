@@ -738,18 +738,20 @@ fn an_unframed_delta_vocabulary_is_refused_with_dump_and_reload() {
     // and recurring schedules. Reader 13 protects retained analysis records.
     // Reader 14 protects source provenance across catalog pruning. Reader 15
     // permits shared physical ownership and reader 16 admits cold references.
+    // Reader 17 protects generations with binary characteristic sets.
     std::fs::write(&vocab, &framed).unwrap();
     assert_eq!(minimum_reader(&root), 5);
     drop(Store::open(&root, StoreOptions::default()).unwrap());
     let mut ds: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("dataset.json")).unwrap()).unwrap();
-    assert_eq!(sparkles_core::commit::DATASET_READER, 16);
+    assert_eq!(sparkles_core::commit::DATASET_READER, 17);
     assert!(
         sparkles_core::formats::DATASET
             .reads
-            .ends_with(&[14, 15, 16])
+            .ends_with(&[14, 15, 16, 17])
     );
     let newer_reader = sparkles_core::commit::DATASET_READER + 1;
+    assert_eq!(newer_reader, 18);
     ds["minimumReader"] = serde_json::json!(newer_reader);
     std::fs::write(root.join("dataset.json"), ds.to_string()).unwrap();
     let e = Store::open(&root, StoreOptions::default()).err().unwrap();
@@ -758,6 +760,7 @@ fn an_unframed_delta_vocabulary_is_refused_with_dump_and_reload() {
             .contains(&format!("requires reader {newer_reader}")),
         "{e}"
     );
+    assert!(matches!(e, sparkles_core::Error::Unsupported(_)));
     assert!(e.to_string().contains("newer release"), "{e}");
 }
 

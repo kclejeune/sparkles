@@ -93,6 +93,41 @@ fn assert_clean(db: &Path) {
 }
 
 #[test]
+fn publishing_binary_sets_requires_reader_17_in_both_index_formats() {
+    for format6 in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let store = Store::open(root, StoreOptions::default()).unwrap();
+        update(
+            &store,
+            "INSERT DATA { <urn:s> <urn:p> 1 }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        store
+            .compact_with(&sparkles_core::store::CompactOptions {
+                format6,
+                ..Default::default()
+            })
+            .unwrap();
+        let name = &store.snapshot().generation.name;
+        assert!(root.join(name).join("stats.bin").is_file());
+        let versions = sparkles_core::commit::read_dataset_versions(root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(versions.minimum_reader, 17);
+        drop(store);
+        assert_eq!(
+            Store::open(root, StoreOptions::default())
+                .unwrap()
+                .snapshot()
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
 fn every_fixture_opens_in_place() {
     for fixture in fixtures() {
         let tmp = tempfile::tempdir().unwrap();

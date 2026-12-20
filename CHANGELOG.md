@@ -3915,6 +3915,10 @@ Claims without validity keep their record and payload digests. `ClaimInput` has 
 
 ### Format
 
+A generation with binary characteristic sets requires dataset reader 17 before
+publication. Formats 5 and 6 use version 1 of `stats.bin`. Older generations with
+inline sets remain readable. Backups and clones preserve the required file.
+
 The opt-in segment tier raises the dataset reader floor to 16 before
 evicting immutable Format 6 permutation data. Each cold range keeps a
 version 1 `tier-receipt` beside its local metadata. The private segment cache

@@ -279,6 +279,7 @@ mod tests {
             }
             for name in [
                 "stats.json",
+                "stats.bin",
                 "patterns.bin",
                 "vocab.idx",
                 "vocab.dat",

@@ -179,7 +179,7 @@ pub struct Correlations {
     /// the subjects whose characteristic sets are not in `Stats::charsets`
     pub subject_rest: Rest,
     /// the node sets, most nodes first (the `subjects` of each counts its nodes)
-    pub node_sets: Vec<CharSet>,
+    pub node_sets: super::Sets,
     /// the nodes whose node sets are not in `node_sets`
     pub node_rest: Rest,
 }
@@ -187,14 +187,7 @@ pub struct Correlations {
 impl Correlations {
     /// Bytes this holds beyond its own size.
     pub fn heap_bytes(&self) -> u64 {
-        self.subject_rest.heap_bytes()
-            + self.node_rest.heap_bytes()
-            + self.node_sets.capacity() as u64 * std::mem::size_of::<CharSet>() as u64
-            + self
-                .node_sets
-                .iter()
-                .map(|s| (s.preds.capacity() + s.triples.capacity()) as u64 * 8)
-                .sum::<u64>()
+        self.subject_rest.heap_bytes() + self.node_rest.heap_bytes() + self.node_sets.heap_bytes()
     }
 }
 
@@ -1055,12 +1048,14 @@ fn tally_node(
 
 /// What is wrong with the shape of `c` among the statistics `s`, for `sparkles check`.
 pub fn check(s: &super::Stats, c: &Correlations) -> Option<String> {
-    let sets = |name: &str, v: &[CharSet]| -> Option<String> {
-        for (i, set) in v.iter().enumerate() {
-            if set.preds.len() != set.triples.len()
-                || set.preds.windows(2).any(|w| w[0] >= w[1])
+    let sets = |name: &str, v: &super::Sets| -> Option<String> {
+        for (i, set) in v.rows().enumerate() {
+            if !set.well_formed()
                 || set.subjects == 0
-                || set.triples.iter().any(|&t| t < set.subjects)
+                || set
+                    .pairs()
+                    .enumerate()
+                    .any(|(j, (p, n))| n < set.subjects || j > 0 && set.pair(j - 1).0 >= p)
             {
                 return Some(format!("{name} set {i} is malformed"));
             }
@@ -1075,7 +1070,8 @@ pub fn check(s: &super::Stats, c: &Correlations) -> Option<String> {
         }
         None
     };
-    sets("node", &c.node_sets)
+    sets("subject", &s.charsets)
+        .or_else(|| sets("node", &c.node_sets))
         .or_else(|| rest("subject", &c.subject_rest))
         .or_else(|| rest("node", &c.node_rest))
         .or_else(|| {

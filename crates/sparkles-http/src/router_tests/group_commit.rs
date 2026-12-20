@@ -644,3 +644,164 @@ async fn metrics_report_group_commit_on_by_default_and_off_when_asked() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_feed_refuses_overlap_while_readers_see_only_durable_observations() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("dataset");
+    let state = Arc::new(
+        AppState::new(
+            &temp.path().join("server"),
+            StoreOptions {
+                group_commit: true,
+                ..Default::default()
+            },
+            Duration::from_secs(30),
+        )
+        .unwrap(),
+    );
+    let ds = state.attach("ds", DbType::Persistent, Some(&root)).unwrap();
+    let app = router(state.clone());
+    let request = |source: &str, n: u64| {
+        Request::post("/ds/update")
+            .header(header::CONTENT_TYPE, "application/sparql-update")
+            .header("Sparkles-Write-Source", source)
+            .body(Body::from(format!(
+                "INSERT DATA {{ <urn:reading:{n}> <urn:time> {n} }}"
+            )))
+            .unwrap()
+    };
+    let bad = send(&app, request("two sources", 0)).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (go, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(Some(wait));
+    ds.store.set_failpoint(
+        "group-sealed",
+        Some(Arc::new(move |_| {
+            if let Some(rx) = wait.lock().unwrap().take() {
+                entered_tx.send(()).unwrap();
+                rx.recv_timeout(Duration::from_secs(15)).unwrap();
+            }
+        })),
+    );
+    let writer = app.clone();
+    let first = tokio::spawn(async move { send_h(&writer, request("sensor-a", 1)).await });
+    tokio::time::timeout(Duration::from_secs(10), entered.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (r, h) = send_h(&app, request("sensor-a", 2)).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.json()["code"], "write-backpressure");
+    assert_eq!(h[header::RETRY_AFTER], "1");
+    let q = "SELECT * WHERE { ?s <urn:time> ?t }";
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), select_rows(&app, q))
+            .await
+            .unwrap(),
+        0
+    );
+    go.send(()).unwrap();
+    let (r, h) = first.await.unwrap();
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(commit_header(&h), 1);
+    let (r, h) = send_h(&app, request("sensor-a", 2)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(commit_header(&h), 2);
+    assert_eq!(select_rows(&app, q).await, 2);
+    drop((ds, app, state));
+    let db = sparkles::store::Store::open(&root, Default::default()).unwrap();
+    assert_eq!(db.snapshot().commit, 2);
+    assert_eq!(db.snapshot().len(), 2);
+}
+
+/// Pace four independent instruments from a fixed clock. A slow writer accumulates
+/// lag instead of lowering the offered rate. Report latency separately from correctness.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "paced persistent write and read workload"]
+async fn timed_observations_with_concurrent_readers() {
+    use tokio::time::{Instant, sleep_until};
+    const SECONDS: u64 = 10;
+    for rate in [80u64, 400] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("dataset");
+        let state = Arc::new(
+            AppState::new(
+                &temp.path().join("server"),
+                StoreOptions::default(),
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let ds = state.attach("ds", DbType::Persistent, Some(&root)).unwrap();
+        assert!(ds.store.groups_commits());
+        let app = router(state.clone());
+        let mut writers = tokio::task::JoinSet::new();
+        let mut readers = tokio::task::JoinSet::new();
+        let start = Instant::now();
+        let count = rate * SECONDS;
+        for source in 0..4 {
+            let app = app.clone();
+            writers.spawn(async move {
+                let mut receipts = Vec::new();
+                for n in (source..count).step_by(4) {
+                    let due = start + Duration::from_secs_f64(n as f64 / rate as f64);
+                    sleep_until(due).await;
+                    let req = Request::post("/ds/update")
+                        .header(header::CONTENT_TYPE, "application/sparql-update")
+                        .header("Sparkles-Write-Source", format!("sensor-{source}"))
+                        .body(Body::from(format!(
+                            "INSERT DATA {{ <urn:reading:{n}> <urn:time> {} }}",
+                            n * 1_000_000 / rate
+                        )))
+                        .unwrap();
+                    let (r, h) = send_h(&app, req).await;
+                    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+                    receipts.push((commit_header(&h), due.elapsed()));
+                }
+                assert!(receipts.windows(2).all(|w| w[0].0 < w[1].0));
+                receipts
+            });
+        }
+        for _ in 0..2 {
+            let app = app.clone();
+            readers.spawn(async move {
+                let mut samples = Vec::new();
+                for n in 0..SECONDS * 50 {
+                    sleep_until(start + Duration::from_millis(20 * n)).await;
+                    let now = Instant::now();
+                    let rows =
+                        select_rows(&app, "SELECT * WHERE { ?s <urn:time> ?t } LIMIT 1").await;
+                    samples.push(now.elapsed());
+                    assert!(rows <= 1);
+                }
+                samples
+            });
+        }
+        let mut receipts = Vec::new();
+        while let Some(task) = writers.join_next().await {
+            receipts.extend(task.unwrap());
+        }
+        let elapsed = start.elapsed();
+        receipts.sort_unstable();
+        assert!(receipts.iter().map(|r| r.0).eq(1..=count));
+        let mut reads = Vec::new();
+        while let Some(task) = readers.join_next().await {
+            reads.extend(task.unwrap());
+        }
+        reads.sort_unstable();
+        receipts.sort_unstable_by_key(|r| r.1);
+        eprintln!(
+            "rate={rate}/s accepted={count} elapsed={elapsed:?} write_due_to_ack_p99={:?} reads={} reader_p99={:?} reader_max={:?}",
+            receipts[(receipts.len() * 99).div_ceil(100) - 1].1,
+            reads.len(),
+            reads[(reads.len() * 99).div_ceil(100) - 1],
+            reads.last().unwrap()
+        );
+        drop((ds, app, state));
+        let db = sparkles::store::Store::open(&root, Default::default()).unwrap();
+        assert_eq!(db.snapshot().commit, count);
+        assert_eq!(db.snapshot().len(), count);
+    }
+}

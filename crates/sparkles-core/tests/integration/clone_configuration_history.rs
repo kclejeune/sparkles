@@ -473,6 +473,9 @@ fn clone_origin_refuses_tampering_missing_closure_and_unknown_versions() {
     let mut ds: serde_json::Value =
         serde_json::from_slice(&std::fs::read(low_reader.join("dataset.json")).unwrap()).unwrap();
     ds["minimumReader"] = 10.into();
+    ds.as_object_mut()
+        .unwrap()
+        .remove("configurationRequirement");
     std::fs::write(
         low_reader.join("dataset.json"),
         serde_json::to_vec_pretty(&ds).unwrap(),
@@ -890,6 +893,9 @@ fn migrate_plan_reports_unsupported_and_under_reader_origin_json() {
     let mut ds: serde_json::Value =
         serde_json::from_slice(&std::fs::read(low_reader.join("dataset.json")).unwrap()).unwrap();
     ds["minimumReader"] = 10.into();
+    ds.as_object_mut()
+        .unwrap()
+        .remove("configurationRequirement");
     std::fs::write(
         low_reader.join("dataset.json"),
         serde_json::to_vec_pretty(&ds).unwrap(),

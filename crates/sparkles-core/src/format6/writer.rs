@@ -212,6 +212,12 @@ impl Build<'_> {
             partitions,
             permutations,
             stats: file("stats.json")?,
+            stats_binary: self
+                .dir
+                .join("stats.bin")
+                .try_exists()?
+                .then(|| file("stats.bin"))
+                .transpose()?,
             patterns_file: m
                 .patterns
                 .as_ref()

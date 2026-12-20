@@ -242,6 +242,12 @@ pub struct Directory {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
+    pub stats_binary: Option<File>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub patterns_file: Option<File>,
     #[serde(
         default,
@@ -364,6 +370,9 @@ impl Directory {
     }
     pub fn files(&self) -> Vec<(String, &File)> {
         let mut files = vec![("stats.json".into(), &self.stats)];
+        if let Some(f) = &self.stats_binary {
+            files.push(("stats.bin".into(), f))
+        }
         if let Some(f) = &self.patterns_file {
             files.push(("patterns.bin".into(), f))
         }

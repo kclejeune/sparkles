@@ -29,7 +29,8 @@
 //!    names `sparkles migrate`.
 //!
 //! A derived kind ([`Class::Derived`]) never needs a migration: a version this build
-//! does not read is rebuilt from the primary files.
+//! does not read can be rebuilt from the primary files. A required reference
+//! such as [`CHARACTERISTIC_SETS`] can still prevent opening the generation.
 //!
 //! A settings file ([`SETTINGS`]) changes additively, or by raising its `writes` with an
 //! upgrade in its reader, which then rewrites the file at the next settings write. Its
@@ -199,6 +200,7 @@ pub const DATASET: FileKind = FileKind {
         crate::store::source_manifests::READER,
         crate::format6::READER,
         crate::store::tier::READER,
+        crate::builder::binary::READER,
     ],
 };
 
@@ -315,6 +317,18 @@ pub const PLANNER_STATISTICS: FileKind = FileKind {
     marker: "`version` of the member `correlations`; another version is not used and is rebuilt at the next full compaction",
     class: Class::Derived,
     writes: crate::builder::correlations::VERSION,
+    reads: &[1],
+};
+
+/// Subject and node sets referenced by the planner summary. Although derived,
+/// a file named by the summary is required. An unknown version refuses open
+/// because older readers cannot safely copy or interpret that generation.
+pub const CHARACTERISTIC_SETS: FileKind = FileKind {
+    id: "characteristic-sets",
+    files: "gen-*/stats.bin",
+    marker: "little-endian u32 following SPKSETS\\0",
+    class: Class::Derived,
+    writes: crate::builder::binary::VERSION,
     reads: &[1],
 };
 
@@ -844,6 +858,7 @@ pub const KINDS: &[&FileKind] = &[
     &PATTERNS,
     &REIFIERS,
     &PLANNER_STATISTICS,
+    &CHARACTERISTIC_SETS,
     &DELTA_VOCAB,
     &WAL,
     &CONTROL_LOG,

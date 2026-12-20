@@ -11248,7 +11248,7 @@ impl Store {
         };
         if let Some(root) = &self.root {
             let (wal, wal_size) = persistent_wal.expect("persistent bulk prepared wal");
-            if let Err(f) = self.switch_generation(w, root, &name) {
+            if let Err(f) = self.switch_generation(w, root, &gen_) {
                 w.poisoned |= tracked;
                 // Unless CURRENT may name the new generation, in which case the next open
                 // may bring the bulk commit back with its annotation and staged prefixes,
@@ -11623,8 +11623,18 @@ impl Store {
         &self,
         w: &mut WriterState,
         root: &Path,
-        name: &str,
+        generation: &Generation,
     ) -> std::result::Result<(), SwitchFailed> {
+        let name = generation.name.as_str();
+        // The new generation can be a bulk load, compaction, relink or replica
+        // adoption. Protect both a branch and its family before CURRENT moves.
+        if generation.stats.has_mapped_sets() {
+            self.require_generation_reader(crate::builder::binary::READER)
+                .map_err(|error| SwitchFailed {
+                    error,
+                    maybe_switched: false,
+                })?;
+        }
         w.settle_compaction_cleanup(root)
             .map_err(|error| SwitchFailed {
                 error,

@@ -522,7 +522,7 @@ impl<C: StatsCredit> StatsCollector<C> {
                     MAX_CHARSETS,
                     &mut rest,
                 );
-                stats.charsets = sets;
+                stats.charsets = sets.into();
                 stats.charset_others = rest.n as u64;
                 debug_assert!(rest.n as u64 >= self.cs_others);
                 stats.correlations =

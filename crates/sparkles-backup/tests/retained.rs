@@ -4,6 +4,50 @@ use sparkles_backup::{CreateOptions, RestoreOptions, Source};
 use sparkles_core::{history::At, store::Store};
 
 #[tokio::test]
+async fn retained_format5_requires_the_declared_binary_sets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("db");
+    make_db(&dir);
+    let db = Store::open(&dir, Default::default()).unwrap();
+    db.compact().unwrap();
+    common::upd(&db, "INSERT DATA { <urn:c> <urn:p> 3 }");
+    db.create_snapshot("early", &At::Commit(4), None).unwrap();
+    common::upd(&db, "INSERT DATA { <urn:d> <urn:p> 4 }");
+    db.compact().unwrap();
+    let capture = || Source::with_history(&db, "saved", &Default::default());
+    let path = "gen-0002/stats.bin";
+    assert!(capture().unwrap().file(path).is_some());
+    let original = tmp.path().join("original");
+    std::fs::rename(dir.join(path), &original).unwrap();
+    assert!(capture().is_err());
+    let mut bytes = std::fs::read(&original).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(dir.join(path), bytes).unwrap();
+    assert!(capture().is_err());
+    std::fs::rename(original, dir.join(path)).unwrap();
+    let current = format!("{}/stats.bin", capture().unwrap().generation);
+    for path in [path, current.as_str()] {
+        let captured = capture().unwrap();
+        assert_eq!(captured.index_format, 5);
+        // An in-place change can still reach an already pinned descriptor.
+        let mut bytes = std::fs::read(dir.join(path)).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(dir.join(path), &bytes).unwrap();
+        let (repo, _) = memory_repo().await;
+        let options = CreateOptions {
+            name: "damaged".into(),
+            dataset_name: "ds".into(),
+            ..Default::default()
+        };
+        let err = repo.create(captured, &options).await.unwrap_err();
+        assert!(err.to_string().contains(path), "{err}");
+        assert!(repo.manifest("damaged").await.is_err());
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(dir.join(path), bytes).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn retained_files_survive_collection_and_restore_the_original_pin() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("db");

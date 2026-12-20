@@ -120,6 +120,15 @@ fn shared_files_match_a_rebuild() {
         let c = checked(&out);
         assert_eq!(dump(&c), want, "{mode:?}");
         assert_eq!(gens(&out), ["gen-0001"]);
+        assert!(out.join("gen-0001/stats.bin").is_file());
+        assert_eq!(
+            crate::commit::read_dataset_versions(&out)
+                .unwrap()
+                .unwrap()
+                .minimum_reader,
+            crate::builder::binary::READER
+        );
+        c.snapshot().generation.stats.verify_sets().unwrap();
         assert_eq!(c.head_commit().seq, 0);
         assert_eq!(c.head_commit().quads, 7);
         assert_eq!(c.forked_from(), Some(rep.forked_from));
@@ -510,7 +519,7 @@ fn format6_roundtrip() {
                 .unwrap()
                 .unwrap()
                 .minimum_reader
-                >= 15
+                >= crate::builder::binary::READER
         );
     }
 }
@@ -565,7 +574,7 @@ fn format6_refusals() {
                 .is_err(),
             "{name}"
         );
-        if name == "stats.json" || name == "patterns.bin" {
+        if matches!(name.as_str(), "stats.json" | "stats.bin" | "patterns.bin") {
             let sealed = crate::store::Generation::open_sealed(&dir, "fixture");
             assert_eq!(sealed.is_ok(), name == "patterns.bin");
         }
@@ -660,4 +669,61 @@ fn format6_empty_and_fsst() {
         upd(&reopened, "INSERT DATA { <urn:x> <urn:p> <urn:y> }");
         assert_eq!(objects(&reopened, "urn:x").len(), 1);
     }
+}
+
+#[test]
+fn check_detects_a_damaged_set_record_without_trusting_its_header() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    let store = source(&root);
+    let path = root
+        .join(&store.snapshot().generation.name)
+        .join("stats.bin");
+    drop(store);
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    let report = crate::check::check(&root, &crate::check::CheckOptions { quick: true }).unwrap();
+    assert_eq!(report.exit_code(), 1);
+    assert!(
+        report.to_text().contains("stats.bin"),
+        "{}",
+        report.to_text()
+    );
+}
+
+#[test]
+fn format5_copies_require_the_mapped_file_at_its_declared_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    let store = source(&root);
+    let snap = store.snapshot();
+    assert_eq!(snap.generation.meta.format_version, 5);
+    let dataset: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("dataset.json")).unwrap()).unwrap();
+    assert!(matches!(
+        crate::commit::check_dataset_value_as(&dataset, 16),
+        Err(crate::Error::Unsupported(_))
+    ));
+    crate::commit::check_dataset_value_as(&dataset, 17).unwrap();
+    let path = root.join(&snap.generation.name).join("stats.bin");
+    let held = temp.path().join("original");
+    std::fs::rename(&path, &held).unwrap();
+    // The still-open source has valid rows even with a missing or replaced path.
+    snap.generation.stats.verify_sets().unwrap();
+    let check = || {
+        assert!(store.backup_capture("damaged").is_err());
+        assert!(
+            store
+                .clone_to(&temp.path().join("copy"), &CloneOptions::default())
+                .is_err()
+        );
+    };
+    check();
+    let mut bytes = std::fs::read(&held).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    check();
+    std::fs::rename(held, path).unwrap();
+    assert!(store.backup_capture("ok").is_ok());
 }
