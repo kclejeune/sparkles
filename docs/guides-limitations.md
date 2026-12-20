@@ -22,7 +22,7 @@ This page consolidates the current technical and operational boundaries across a
 - Backups and persistent clones restore views suspended, while in-memory clones drop them.
 - Views skip disclosure-guarded graphs and refuse non-stable (such as clock-reading) protection patterns.
 - The linter reads whole files, refuses inputs above `--max-bytes`, skips embedded SHACL in N-Triples, N-Quads, or ambiguous blank nodes, and skips JSON-LD `@index` queries, files over 8 MiB, or expansions above 4×.
-- Mappings support imports and 44 SPARQL function maps. Virtual graphs, PostgreSQL, DuckDB and a mappings page remain open.
+- Mappings support imports and 45 SPARQL function names, including `ISURI` as an alias of `ISIRI`. Virtual graphs, PostgreSQL, DuckDB and a mappings page remain open.
 - CSVW checks in uploads and the CLI are strict. Only stored HTTP template runs preserve blank node identities from lookups.
 - Sparkles omits openCypher, [JSON query languages](specs/C24-json-query-languages.md), and standalone Datalog `?-` queries, and the CLI manages stored queries locally only.
 

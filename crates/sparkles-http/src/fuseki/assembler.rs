@@ -440,6 +440,16 @@ mod tests {
     }
 
     #[test]
+    fn mixed_typed_and_implicit_services_are_ambiguous() {
+        let typed =
+            r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a ja:MemoryDataset ] ."#;
+        let implicit = r#"[] fuseki:name "y" ; fuseki:dataset [ a ja:MemoryDataset ] ."#;
+        for body in [format!("{typed} {implicit}"), format!("{implicit} {typed}")] {
+            assert!(spec(&body).unwrap_err().contains("Multiple"));
+        }
+    }
+
+    #[test]
     fn refusals_name_what_is_refused() {
         let e = spec(r#"[] a fuseki:Service ; fuseki:name "x" ; fuseki:dataset [ a <http://jena.apache.org/text#TextDataset> ] ."#).unwrap_err();
         assert!(

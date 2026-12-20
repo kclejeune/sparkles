@@ -850,7 +850,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | DELETE | `/$/aggregate-errors/{ds}`   | *Extension.* Removes the dataset's reading, so that it follows the server's default. Needs `admin`. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
-| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run or a vector projection. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset, `read` on the whole dataset for a `vector-projection`, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) may also cancel it. |
+| DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run, a stored mapping run or a vector projection. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset or the selected branch for a mapping run, `read` on the whole dataset for a `vector-projection`, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) may also cancel it. |
 | POST   | `/$/cache/clear/{ds}`        | *Extension (no Fuseki equivalent).* Drops the dataset's cached query results and its cached remote SERVICE results ([SERVICE options](#service-options-loop-bulk-and-cache)). Returns `{ "cleared": number /* entries */, "bytes": number, "serviceCleared": number, "serviceBytes": number }`. |
 | GET    | `/$/prefixes/{ds}`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the dataset's effective prefixes, which are the well-known ones, the prefixes the settings file declares and the dataset's own, as the [prefixes kind](#prefixes) computes them. |
 | GET    | `/{ds}/prefixes`             | Modelled on Fuseki's prefixes service. `?prefix=p` returns `{ prefix, uri }`, or `404` if `p` is unbound. `?uri=u` returns `{ uri, prefixes: [...] }`. With neither, the response is `{ prefixes: {...} }` with the stored prefixes only. Declared and well-known prefixes are not listed here, and `?prefix=` and `?uri=` look only at the stored ones. |
@@ -4650,15 +4650,17 @@ message defaults to `mapping NAME (version V)`. The answer gives the rows read, 
 made and the warnings, and the mapping records the run's time, version, mode, commit and
 counts as `lastRun`. A stored CONSTRUCT run with `lookup=true` keeps the identity of
 dataset blank nodes bound by the query. Blank nodes created by the template
-remain local to the input file and batch.
+remain local to the input file and batch. Lookup loads check the store's memory
+limit before encoding. In `mode=replace`, the store sorts the output in runs
+that can spill to disk and compares it with the selected graph. Large changes
+can rebuild the generation. Triple-level protections require individual edits.
 
 A caller with unrestricted branch access can follow a write in `/$/tasks`.
 The server queues it once and waits up to ten seconds after receiving the files.
 A completed run returns the usual report. If the run is still queued or running,
 the server returns `202` and a task. Poll `GET /$/tasks/{id}` for progress and
-final counts. A dataset administrator can request cancellation before commit
-with `DELETE /$/tasks/{id}`.
-Previews and requests without whole-branch task visibility wait for the result.
+final counts. An administrator of the selected branch can request cancellation
+before commit with `DELETE /$/tasks/{id}`. Previews and requests without whole-branch task visibility wait for the result.
 
 ```sh
 curl -X PUT localhost:3030/$/mappings/ds/people -H 'Content-Type: application/yaml' \

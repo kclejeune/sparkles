@@ -8,9 +8,12 @@
   against the pinned directed and undirected examples.
 - Permissive SERVICE reads replay late-head JSON in place. Fuseki assembler
   requests and startup configuration share endpoint aliases and write checks.
-- Mapping sources keep JSON numeric spellings and function maps gain 24
-  SPARQL keywords. Stored template runs preserve lookup blank nodes.
-  Long writes return a cancellable task to callers with full branch access.
+- Mapping sources keep JSON numeric spellings and compare numbers exactly in
+  JSONPath filters. Function maps gain 25 SPARQL names, bringing the total to
+  45 SPARQL names and 73 names overall. `ISURI` is an alias of `ISIRI`.
+- Stored template runs preserve lookup blank nodes and use sorted runs for
+  replacement. Long writes return a task to callers with full branch access.
+  Administrators of the selected branch can cancel the task.
 
 ### Wave E
 

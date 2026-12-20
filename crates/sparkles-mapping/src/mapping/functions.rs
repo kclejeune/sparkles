@@ -429,31 +429,50 @@ pub(super) fn term_function(iri: &str) -> bool {
     )
 }
 
+/// Only callers that explicitly need lexical values should flatten an RDF
+/// result. In particular, DATATYPE returns a named node to an enclosing call.
+pub(super) fn lexical(t: &oxrdf::Term) -> Cell<'_> {
+    use oxrdf::Term;
+    match t {
+        Term::Literal(l) => Cell {
+            lex: Cow::Borrowed(l.value()),
+            dt: Dt::of_literal(l),
+        },
+        Term::NamedNode(n) => Cell::str(n.as_str()),
+        Term::BlankNode(b) => Cell::str(b.as_str()),
+        #[allow(unreachable_patterns)]
+        _ => text(t.to_string()),
+    }
+}
+
 pub(super) fn call_terms(
     iri: &str,
     args: &[Option<oxrdf::Term>],
-) -> Result<Vec<Cell<'static>>, String> {
-    use oxrdf::Term;
+) -> Result<Option<oxrdf::Term>, String> {
+    use oxrdf::{Literal, Term};
     let name = iri.strip_prefix(SPK).ok_or("expected SPARQL function")?;
     let first = args.first().and_then(Option::as_ref);
+    let boolean = |value: bool| Term::Literal(Literal::from(value));
     if name == "BOUND" {
-        return Ok(vec![boolean(first.is_some())]);
+        return Ok(Some(boolean(first.is_some())));
     }
     let Some(t) = first else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let literal = || match t {
         Term::Literal(l) => Ok(l),
         _ => Err(format!("{name} requires a literal")),
     };
-    Ok(vec![match name {
-        "STR" => text(match t {
-            Term::NamedNode(n) => n.as_str().to_owned(),
-            Term::Literal(l) => l.value().to_owned(),
+    Ok(Some(match name {
+        "STR" => Term::Literal(Literal::new_simple_literal(match t {
+            Term::NamedNode(n) => n.as_str(),
+            Term::Literal(l) => l.value(),
             _ => return Err("STR requires an IRI or literal".into()),
-        }),
-        "LANG" => text(literal()?.language().unwrap_or_default().to_owned()),
-        "DATATYPE" => text(literal()?.datatype().as_str().to_owned()),
+        })),
+        "LANG" => Term::Literal(Literal::new_simple_literal(
+            literal()?.language().unwrap_or_default(),
+        )),
+        "DATATYPE" => Term::NamedNode(literal()?.datatype().into_owned()),
         "ISIRI" | "ISURI" => boolean(t.is_named_node()),
         "ISBLANK" => boolean(t.is_blank_node()),
         "ISLITERAL" => boolean(t.is_literal()),
@@ -461,12 +480,12 @@ pub(super) fn call_terms(
             sparkles_core::sparql::value::Value::from_literal(l).is_numeric() && sparkles_core::xsd::is_valid(l))),
         "SAMETERM" => {
             let Some(other) = args.get(1).and_then(Option::as_ref) else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             boolean(t == other)
         }
         _ => return Err(format!("unknown term function <{iri}>")),
-    }])
+    }))
 }
 
 /// Call function `iri` with its arguments: for each parameter of the table, its values
@@ -658,7 +677,16 @@ pub fn call(iri: &str, args: &[Vec<String>]) -> Result<Vec<Cell<'static>>, Strin
                         .map(|s| oxrdf::Literal::new_simple_literal(s.as_str()).into())
                 })
                 .collect();
-            return call_terms(iri, &terms);
+            return Ok(call_terms(iri, &terms)?
+                .into_iter()
+                .map(|term| {
+                    let cell = lexical(&term);
+                    Cell {
+                        lex: Cow::Owned(cell.lex.into_owned()),
+                        dt: cell.dt,
+                    }
+                })
+                .collect());
         }
         if !matches!(name, "CONCAT" | "COALESCE") && a(0).is_none() {
             return Ok(Vec::new());
@@ -870,6 +898,8 @@ mod tests {
 
     #[test]
     fn temporal_and_term_functions() {
+        assert_eq!(SPK_FUNCTIONS.len(), 45);
+        assert_eq!(table().len(), 73);
         let f = |k: &str| format!("{SPK}{k}");
         let date = &["2024-02-29T13:04:05.75-05:30"][..];
         for (k, v) in [
@@ -896,11 +926,17 @@ mod tests {
             Some(oxrdf::Literal::from(5i64).into()),
             Some(oxrdf::Literal::new_simple_literal("5").into()),
         ];
-        assert_eq!(call_terms(&f("ISNUMERIC"), &args).unwrap()[0].lex, "true");
-        assert_eq!(call_terms(&f("SAMETERM"), &args).unwrap()[0].lex, "false");
         assert_eq!(
-            call_terms(&f("DATATYPE"), &args).unwrap()[0].lex,
-            "http://www.w3.org/2001/XMLSchema#integer"
+            call_terms(&f("ISNUMERIC"), &args).unwrap(),
+            Some(oxrdf::Literal::from(true).into())
+        );
+        assert_eq!(
+            call_terms(&f("SAMETERM"), &args).unwrap(),
+            Some(oxrdf::Literal::from(false).into())
+        );
+        assert_eq!(
+            call_terms(&f("DATATYPE"), &args).unwrap(),
+            Some(oxrdf::vocab::xsd::INTEGER.into_owned().into())
         );
         assert!(call(&f("STRLANG"), &[vec!["x".into()], vec!["bad tag".into()]]).is_err());
     }

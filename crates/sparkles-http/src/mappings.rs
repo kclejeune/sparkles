@@ -645,63 +645,13 @@ fn load_lookup(
     replace: bool,
     graph: Option<&oxrdf::NamedNode>,
 ) -> sparkles::Result<sparkles::commit::Receipt> {
-    use sparkles::id::Id;
-    let mut txn = ds
-        .store
-        .try_write_with(sparkles::commit::CommitKind::Load, options.clone())?;
-    if replace {
-        let target = match graph {
-            None => Id::DEFAULT_GRAPH,
-            Some(g) => txn.intern(&oxrdf::Term::NamedNode(g.clone()))?,
-        };
-        txn.check_graph_writable(target)?;
-        let read = txn.read_view()?;
-        read.for_each_quad_in(&[target.0], |quad| {
-            options.check()?;
-            txn.delete(*quad)?;
-            Ok(())
-        })?;
-    }
-    for source in sources {
-        options.check()?;
-        let mut labels = std::collections::HashMap::new();
-        sparkles::io::parse_source_into(source, |q| {
-            options.check()?;
-            let mut remember = |b: &oxrdf::BlankNode| -> sparkles::Result<()> {
-                if let Some(id) = sparkles::tabular::template::lookup_id(b) {
-                    if !txn.bnode_allocated(id) {
-                        return Err(Error::invalid(
-                            "the lookup blank node is no longer allocated",
-                        ));
-                    }
-                    labels.insert(b.as_str().to_owned(), id);
-                }
-                Ok(())
-            };
-            let mut subject = &q.subject;
-            let mut object = &q.object;
-            loop {
-                if let oxrdf::NamedOrBlankNode::BlankNode(b) = subject {
-                    remember(b)?;
-                }
-                match object {
-                    oxrdf::Term::Triple(triple) => {
-                        subject = &triple.subject;
-                        object = &triple.object;
-                    }
-                    oxrdf::Term::BlankNode(b) => {
-                        remember(b)?;
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-            let ids = txn.encode_quad(&q, &mut labels)?;
-            txn.insert(ids)?;
-            Ok(())
-        })?;
-    }
-    txn.commit()
+    ds.store.load_graph_with_blank_nodes(
+        sources,
+        options,
+        replace,
+        graph,
+        sparkles::tabular::template::lookup_id,
+    )
 }
 
 /// Disconnects cancel a queued or running operation until the client has
@@ -783,5 +733,157 @@ async fn run_or_task(
                 .unwrap_or(task);
             Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkles::commit::CommitKind;
+    use sparkles::guard::{PublishHook, WriteOptions};
+    use sparkles::io::Source;
+    use sparkles::store::{Store, StoreOptions};
+    use sparkles_runtime::state::DbType;
+
+    #[test]
+    fn failed_lookup_load_rolls_back_terms_blank_ids_and_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(
+            AppState::new(
+                dir.path(),
+                StoreOptions::default(),
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let ds = state.attach("ds", DbType::Persistent, None).unwrap();
+        let source = |nt: &str| {
+            Source::from_bytes(nt.as_bytes().to_vec(), oxrdfio::RdfFormat::NTriples, None)
+        };
+        ds.store
+            .load(&[source("<urn:before> <urn:p> <urn:o> .\n")])
+            .unwrap();
+        let before = ds.store.head_commit();
+        let predicate =
+            oxrdf::Term::NamedNode(oxrdf::NamedNode::new("urn:lookup-only-predicate").unwrap());
+        let next_id = || {
+            let mut txn = ds
+                .store
+                .try_write_with(CommitKind::Load, Default::default())
+                .unwrap();
+            assert!(
+                txn.lookup_key(&sparkles::id::term_key(&predicate))
+                    .is_none()
+            );
+            let id = txn.new_bnode();
+            txn.discard_terms().unwrap();
+            id
+        };
+        let next = next_id();
+        for replace in [false, true] {
+            let good = source("_:fresh <urn:lookup-only-predicate> <urn:new-object> .\n");
+            // A parse error in the second file comes after the first one's
+            // predicate and blank node have been encoded.
+            let bad = source("not N-Triples");
+            assert!(load_lookup(&ds, &[good, bad], &Default::default(), replace, None).is_err());
+            assert_eq!(ds.store.head_commit().seq, before.seq);
+            assert_eq!(ds.store.snapshot().len(), 1);
+            assert_eq!(ds.store.snapshot().lookup_term(&predicate), None);
+            assert_eq!(next_id(), next);
+
+            let cancel = WriteOptions {
+                before_publish: Some(PublishHook::new(|| Err(Error::Cancelled))),
+                ..Default::default()
+            };
+            let good = source("_:fresh <urn:lookup-only-predicate> <urn:new-object> .\n");
+            assert!(matches!(
+                load_lookup(&ds, &[good], &cancel, replace, None),
+                Err(Error::Cancelled)
+            ));
+            assert_eq!(ds.store.head_commit().seq, before.seq);
+            assert_eq!(ds.store.snapshot().len(), 1);
+            assert_eq!(next_id(), next);
+        }
+    }
+
+    #[test]
+    fn lookup_load_admits_memory_before_encoding_and_reports_preview_refusal() {
+        let store = Store::in_memory(StoreOptions {
+            max_memory_bytes: Some(1),
+            ..Default::default()
+        });
+        let sources = [Source::from_bytes(
+            b"_:fresh <urn:p> <urn:o> .\n".to_vec(),
+            oxrdfio::RdfFormat::NTriples,
+            None,
+        )];
+        for replace in [false, true] {
+            let result = store.load_graph_with_blank_nodes(
+                &sources,
+                &Default::default(),
+                replace,
+                None,
+                |_| panic!("encoded before admission"),
+            );
+            assert!(matches!(result, Err(Error::StorageFull(_))));
+            let preview = WriteOptions {
+                dry_run: Some(Default::default()),
+                ..Default::default()
+            };
+            let result =
+                store.load_graph_with_blank_nodes(&sources, &preview, replace, None, |_| None);
+            assert!(matches!(result, Err(Error::DryRun(p)) if p.storage.refused.is_some()));
+            assert_eq!(store.snapshot().len(), 0);
+        }
+    }
+
+    #[test]
+    fn lookup_bulk_add_preserves_old_rows_and_replace_removes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let source = |nt: &str| {
+            Source::from_bytes(nt.as_bytes().to_vec(), oxrdfio::RdfFormat::NTriples, None)
+        };
+        store
+            .load(&[source("<urn:old> <urn:p> <urn:o> .\n")])
+            .unwrap();
+        let sources = [source(&"<urn:new> <urn:p> <urn:o> .\n".repeat(5))];
+        let options = WriteOptions::default();
+        assert!(store.load_rebuilds(&sources, &options).unwrap());
+        for (replace, size) in [(false, 2), (true, 1)] {
+            let before = store.snapshot();
+            let preview = WriteOptions {
+                dry_run: Some(Default::default()),
+                ..Default::default()
+            };
+            let result =
+                store.load_graph_with_blank_nodes(&sources, &preview, replace, None, |_| None);
+            assert!(matches!(result, Err(Error::DryRun(_))));
+            assert_eq!(store.snapshot().commit, before.commit);
+            store
+                .load_graph_with_blank_nodes(&sources, &options, replace, None, |_| None)
+                .unwrap();
+            let after = store.snapshot();
+            assert_eq!(after.len(), size);
+            assert!(!std::sync::Arc::ptr_eq(
+                &before.generation,
+                &after.generation
+            ));
+        }
+        drop(store);
+        assert_eq!(
+            Store::open(dir.path(), Default::default())
+                .unwrap()
+                .snapshot()
+                .len(),
+            1
+        );
     }
 }

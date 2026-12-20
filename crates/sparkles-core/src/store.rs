@@ -9727,6 +9727,7 @@ impl Store {
             base,
             mark,
             start_bnode,
+            private_load: false,
             guard: TxnGuard(Some(guard)),
             idle_group,
             log: Vec::new(),
@@ -9946,6 +9947,135 @@ impl Store {
         self.check_writable_role()?;
         self.load_with_entry_classified(load_plan::Entry::Load, sources, kind, o, None)
             .map_err(SparqlLoadError::into_inner)
+    }
+
+    /// Load trusted, single-graph N-Triples spools. A resolver can link
+    /// blanks produced by a query on this store to their original ids.
+    /// Never use a resolver on labels supplied by an RDF client. Other
+    /// blanks have the ordinary per-source scope. No transaction view or
+    /// newly allocated id escapes before publication.
+    pub fn load_graph_with_blank_nodes(
+        &self,
+        sources: &[Source],
+        o: &crate::guard::WriteOptions,
+        replace: bool,
+        graph: Option<&NamedNode>,
+        resolve: impl Fn(&BlankNode) -> Option<Id>,
+    ) -> Result<Receipt> {
+        self.check_writable_role()?;
+        if let Some(access) = &o.graphs {
+            match graph {
+                Some(n) if !access.writable_iri(n.as_str()) => {
+                    return Err(crate::access::GraphAccess::refused_iri(n.as_str()));
+                }
+                None if !access.writable(None) => {
+                    return Err(crate::access::GraphAccess::refused(None));
+                }
+                _ => {}
+            }
+        }
+        let bulk_add = !replace && self.load_rebuilds(sources, o)?;
+        let mut txn = self.try_write_with(CommitKind::Load, o.clone())?;
+        let mut early = None;
+        let mut prepare = || -> Result<()> {
+            let mut target = match graph {
+                Some(n) => txn.base.lookup_term(&Term::NamedNode(n.clone())),
+                None => Some(Id::DEFAULT_GRAPH),
+            };
+            if let Some(g) = target {
+                txn.check_graph_writable(g)?;
+            }
+            let mut runs = (replace || bulk_add).then(SortedQuadSpooler::with_defaults);
+            let mut parsed = 0usize;
+            let mut keys = 0usize;
+            for source in sources {
+                o.check()?;
+                let mut labels = std::collections::HashMap::new();
+                crate::io::parse_source_into(source, |q| {
+                    o.check()?;
+                    parsed = parsed
+                        .checked_add(1)
+                        .ok_or_else(|| Error::invalid("load input count overflow"))?;
+                    keys = keys
+                        .checked_add(parsed_quad_reifier_keys(&q))
+                        .ok_or_else(|| Error::invalid("load reifier count overflow"))?;
+                    self.check_memory_before(
+                        parsed,
+                        keys,
+                        o,
+                        crate::preview::RefusalStage::Parse,
+                        &mut early,
+                    )?;
+                    if q.graph_name.as_ref()
+                        != graph.map_or(oxrdf::GraphNameRef::DefaultGraph, |n| n.as_ref().into())
+                    {
+                        return Err(Error::invalid("lookup source has an unexpected graph"));
+                    }
+                    let mut remember = |b: &BlankNode| -> Result<()> {
+                        if let Some(id) = resolve(b) {
+                            if !txn.bnode_allocated(id)
+                                || (crate::branch::bnode_ordinal(id.payload())
+                                    == crate::branch::bnode_ordinal(txn.start_bnode)
+                                    && id.payload() >= txn.start_bnode)
+                            {
+                                return Err(Error::invalid(
+                                    "the lookup blank node is no longer allocated",
+                                ));
+                            }
+                            labels.insert(b.as_str().to_owned(), id);
+                        }
+                        Ok(())
+                    };
+                    let (mut subject, mut object) = (&q.subject, &q.object);
+                    loop {
+                        if let NamedOrBlankNode::BlankNode(b) = subject {
+                            remember(b)?;
+                        }
+                        match object {
+                            Term::Triple(triple) => {
+                                subject = &triple.subject;
+                                object = &triple.object;
+                            }
+                            Term::BlankNode(b) => {
+                                remember(b)?;
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let ids = txn.encode_quad(&q, &mut labels)?;
+                    if target.is_none() {
+                        txn.check_graph_writable(ids[3])?;
+                        target = Some(ids[3]);
+                    }
+                    if let Some(spool) = &mut runs {
+                        txn.check_base_labels(&ids)?;
+                        spool.push_checked(ids, || o.check())?;
+                    } else {
+                        txn.insert(ids)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            if let (Some(spool), Some(g)) = (runs, target) {
+                let runs = spool.finish_checked(|| o.check())?;
+                if replace {
+                    txn.replace_graph_runs(g, runs)?;
+                } else if !runs.is_empty() {
+                    // Append the sorted input without staging a graph drop.
+                    // load_rebuilds excludes graph/triple-restricted loads.
+                    txn.bulk_runs.push((g, runs));
+                    txn.bulk_runs_rev += 1;
+                }
+            }
+            o.check()
+        };
+        if let Err(error) = prepare() {
+            txn.discard_terms()?;
+            return Err(error);
+        }
+        txn.private_load = true;
+        with_early_refusal(txn.commit(), early)
     }
 
     /// Whether [`load_with`](Self::load_with) would load `sources` by a rebuild of the
@@ -12627,6 +12757,9 @@ pub struct WriteTxn<'s> {
     /// rolls them back to
     mark: crate::vocab::VocabMark,
     start_bnode: u64,
+    /// No uncommitted views or ids escape a private graph load. A guard
+    /// refusal before publication must also undo its temporary vocabulary.
+    private_load: bool,
     /// the quads asked to be inserted or deleted, when the graph view's protections
     /// limit writes: each is checked before the commit, whether or not it changed
     /// anything
@@ -12668,6 +12801,23 @@ impl Drop for WriteTxn<'_> {
         if self.layer.is_some() {
             if let Err(error) = self.discard_terms() {
                 tracing::error!(target: "sparkles::store", %error, "failed to roll back derived terms");
+            }
+            return;
+        }
+        // A private load always uses CommitKind::Load (a solo writer). Only
+        // rewind while the writer is still held, before its head advances.
+        // Never rewind an uncertain publication or a poisoned writer.
+        if self.private_load
+            && self.opts.dry_run.is_none()
+            && !std::thread::panicking()
+            && self
+                .guard
+                .0
+                .as_ref()
+                .is_some_and(|w| !w.poisoned && w.head.seq == self.base.commit)
+        {
+            if let Err(error) = self.discard_terms() {
+                tracing::error!(target: "sparkles::store", %error, "failed to roll back graph load terms");
             }
             return;
         }

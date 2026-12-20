@@ -275,6 +275,11 @@ pub(super) async fn cancel_task(
     };
     let allowed = if t.dataset.is_empty() {
         p.has(sparkles_runtime::auth::ServerPerm::ServerAdmin)
+    } else if t.kind == "mapping" {
+        // Visibility already checked that this is the same branch incarnation.
+        // Fail closed if a mapping task does not identify exactly one branch.
+        matches!(t.branches.as_slice(), [(branch, _)]
+            if p.can(&sparkles_runtime::auth::on_branch(&t.dataset, branch), Level::Admin))
     } else {
         // a projection may be cancelled by anyone who could have started it: `read` on
         // the whole dataset

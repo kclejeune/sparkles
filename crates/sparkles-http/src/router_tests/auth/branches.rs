@@ -1510,3 +1510,68 @@ branches = ["dev*"]
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
+
+#[tokio::test]
+async fn mapping_cancellation_checks_the_recorded_branch() {
+    let s = br_server(&format!(
+        r#"
+[[users]]
+name = "mainadmin"
+password = "{}"
+[[users.grants]]
+dataset = "br"
+level = "admin"
+branches = ["main"]
+[[users.grants]]
+dataset = "br"
+level = "read"
+branches = ["dev"]
+
+[[users]]
+name = "devadmin"
+password = "{}"
+[[users.grants]]
+dataset = "br"
+level = "admin"
+branches = ["dev"]
+"#,
+        user_pw("mainadmin"),
+        user_pw("devadmin"),
+    ));
+    create_branches(&s.app, &["dev"]).await;
+    let ds = s.state.get("br").unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    let task = s.state.start_task_branches(
+        s.state.next_task_id(),
+        "mapping",
+        "br",
+        ds.store.owner_dataset_id(),
+        vec![("dev".into(), ds.store.branch_id_of("dev").unwrap())],
+        move |h| {
+            wait.recv_timeout(std::time::Duration::from_secs(30))?;
+            let _ = finished.send(h.is_cancelled());
+            Ok("done".into())
+        },
+    );
+    let uri = format!("/$/tasks/{}", task.id);
+    let main = b("mainadmin");
+    assert_eq!(
+        get_as(&s.app, &uri, Some(&main)).await.status,
+        StatusCode::OK
+    );
+    let denied = call(&s.app, "DELETE", &uri, &[("authorization", &main)], "").await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+    assert!(!task.cancel.load(std::sync::atomic::Ordering::Acquire));
+    let allowed = call(
+        &s.app,
+        "DELETE",
+        &uri,
+        &[("authorization", &b("devadmin"))],
+        "",
+    )
+    .await;
+    assert_eq!(allowed.status, StatusCode::ACCEPTED, "{}", allowed.text());
+    release.send(()).unwrap();
+    assert!(done.await.unwrap());
+}

@@ -3461,6 +3461,7 @@ dependencies = [
  "base64 0.23.1",
  "csv",
  "flate2",
+ "json-event-parser",
  "md-5",
  "oxiri",
  "oxrdf",

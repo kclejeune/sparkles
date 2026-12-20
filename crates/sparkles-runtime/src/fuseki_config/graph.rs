@@ -79,27 +79,28 @@ impl ConfigGraph {
     /// A name on an endpoint is not a second service. A second typed
     /// service is ambiguous even when it lacks a name.
     pub fn single_service(&self) -> Result<NamedOrBlankNode, String> {
-        let mut typed = self.of_type(&format!("{FUSEKI}Service"));
-        match typed.len() {
-            1 => return Ok(typed.pop().unwrap()),
-            0 => {}
-            _ => return Err("Multiple Fuseki service descriptions".into()),
-        }
+        let service = format!("{FUSEKI}Service");
         let name = format!("{FUSEKI}name");
-        let mut services = self.triples.iter().filter(|t| {
-            t.predicate.as_str() == name
-                && self.types(&t.subject).is_empty()
-                && !self
-                    .objects(&t.subject, &format!("{FUSEKI}dataset"))
-                    .is_empty()
-        });
-        let service = services
-            .next()
-            .ok_or("No triple rdf:type fuseki:Service found")?;
-        if services.next().is_some() {
-            return Err("Multiple Fuseki service descriptions".into());
+        let dataset = format!("{FUSEKI}dataset");
+        let mut selected = None;
+        // Count subjects, not triples. An implicit description alongside
+        // a typed service is just as ambiguous as two typed services.
+        for subject in self.by_subject.keys() {
+            let typed = self.types(subject);
+            if typed.iter().any(|t| t == &service)
+                || (typed.is_empty()
+                    && !self.objects(subject, &name).is_empty()
+                    && !self.objects(subject, &dataset).is_empty())
+            {
+                if selected.is_some() {
+                    return Err("Multiple Fuseki service descriptions".into());
+                }
+                selected = Some(subject);
+            }
         }
-        Ok(service.subject.clone())
+        selected
+            .cloned()
+            .ok_or_else(|| "No triple rdf:type fuseki:Service found".into())
     }
 
     /// The triples of `s`.
