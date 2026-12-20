@@ -410,3 +410,50 @@ fn partially_transferred_branch_inherits_only_cold_receipts() {
         4
     );
 }
+
+#[test]
+fn identical_cold_members_check_and_clone_to_distinct_files() {
+    use sparkles_core::check::{CheckOptions, check};
+    use sparkles_core::store::{CloneMode, CloneOptions};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend, 1 << 20).unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    update(
+        &store,
+        "INSERT DATA { <urn:a> <urn:a> <urn:a> }",
+        &Default::default(),
+    )
+    .unwrap();
+    store.compact_with(&compact()).unwrap();
+    assert_eq!(files(&current(&root), "tier").len(), 6);
+    for quick in [true, false] {
+        tier.evict().unwrap();
+        let report = check(&root, &CheckOptions { quick }).unwrap();
+        assert_eq!(report.errors, 0, "{}", report.to_text());
+    }
+    let dst = tmp.path().join("clone");
+    store
+        .clone_to(
+            &dst,
+            &CloneOptions {
+                mode: CloneMode::Link,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        Store::open(&dst, Default::default())
+            .unwrap()
+            .snapshot()
+            .len(),
+        1
+    );
+    let paths = files(&current(&dst), "dat");
+    for (i, path) in paths.iter().enumerate() {
+        for other in &paths[..i] {
+            assert!(!same_file::is_same_file(path, other).unwrap());
+        }
+    }
+}

@@ -1238,15 +1238,26 @@ fn share_generation(
     let total: u64 = files.iter().map(|f| f.1).sum::<u64>().max(1);
     let (mut done, mut method) = (0u64, CloneMethod::Link);
     let mut reflink = true;
+    // A content-addressed cache can supply the same file for multiple
+    // permutation members. A generation requires distinct member inodes.
+    let mut linked_cache = std::collections::HashSet::new();
     report(opts, 0.0, "copying files");
     for (name, len) in &files {
         check_control(opts)?;
         let mut share = |path: &Path| {
+            let mode = if opts.mode == CloneMode::Link
+                && path.file_name() != Some(std::ffi::OsStr::new(name))
+                && !linked_cache.insert(path.to_owned())
+            {
+                CloneMode::Auto
+            } else {
+                opts.mode
+            };
             share_file(
                 path,
                 &gdir.join(name),
                 *len,
-                opts.mode,
+                mode,
                 &mut reflink,
                 Some((gdir, reserve.unwrap_or(0))),
             )

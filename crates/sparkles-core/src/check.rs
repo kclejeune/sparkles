@@ -1066,15 +1066,19 @@ impl Checker<'_> {
             )?;
             let mut digest = (0u64, 0u64);
             for r in d.permutations.get(perm) {
-                let scan = scan_perm(
-                    dir,
-                    name,
-                    perm,
-                    Some(r.rows),
-                    self.labels.as_ref(),
-                    self.full,
-                    Some((&r.owner.stem(perm.name()), d.shift)),
-                );
+                let stem = r.owner.stem(perm.name());
+                let scan =
+                    crate::store::tier::with_member(d, dir, &format!("{stem}.dat"), |path| {
+                        Ok(scan_perm(
+                            dir,
+                            name,
+                            perm,
+                            Some(r.rows),
+                            self.labels.as_ref(),
+                            self.full,
+                            Some((&stem, d.shift, path)),
+                        ))
+                    })?;
                 summary.extend(scan.check.issues);
                 summary.extend(scan.id_issues);
                 if let Some((a, b)) = scan.hash {
@@ -2781,9 +2785,10 @@ fn scan_perm(
     quads: Option<u64>,
     labels: Option<&crate::vocab::VocabIds>,
     full: bool,
-    range: Option<(&str, u8)>,
+    range: Option<(&str, u8, &Path)>,
 ) -> PermScan {
-    let (name, shift) = range.unwrap_or((perm.name(), 0));
+    let local = dir.join(format!("{}.dat", perm.name()));
+    let (name, shift, path) = range.unwrap_or((perm.name(), 0, &local));
     let mut run = Run::new(format!("perm.{name}"));
     let meta_file = format!("{gen_name}/{name}.meta");
     let dat_file = format!("{gen_name}/{name}.dat");
@@ -2803,7 +2808,7 @@ fn scan_perm(
             return fail(run, "unreadable");
         }
     };
-    let data = match map(&dir.join(format!("{name}.dat"))) {
+    let data = match map(path) {
         Ok(d) => d,
         Err(e) => {
             run.add(Issue::error(e.to_string()).file(&dat_file));
