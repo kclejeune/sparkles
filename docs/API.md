@@ -6066,7 +6066,7 @@ A governed vocabulary still requires its own [change request](#change-requests).
 A request merge records `sparkles:merge-request:{id}:{revision}` as its commit
 message. Ordinary writes cannot use that prefix. Recovery checks the approved
 revision, target commit slot and source parent together. History retention keeps
-the marker until the registry records completion. A merge still returns success
+the marker until the registry records completion durably. A merge still returns success
 if recovery has already completed or pruned its request. If a request update
 meets a busy non-main target writer, the server can return `503 writer-busy`.
 Read the current request before retrying.

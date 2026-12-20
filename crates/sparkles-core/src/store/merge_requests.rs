@@ -3,7 +3,11 @@
 use super::{DefinitionFile, RequiredSuite, Store, definitions};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 use uuid::Uuid;
 
 pub(crate) const ANNOTATION: &str = "sparkles:merge-request:";
@@ -58,6 +62,9 @@ pub struct MergeRequest {
 #[derive(Default)]
 pub(super) struct Requests {
     entries: BTreeMap<Uuid, (Arc<MergeRequest>, usize)>,
+    // A rename makes Merged visible before it makes the old approval
+    // unrecoverable. Keep its proof until the directory entry is durable.
+    unsynced_completions: BTreeSet<Uuid>,
     bytes: usize,
 }
 
@@ -192,6 +199,7 @@ impl Requests {
         if let Some(file) = path {
             let dir = file.parent().unwrap();
             super::sync_dir(dir)?;
+            self.unsynced_completions.remove(&id);
             std::fs::remove_dir(dir)?;
             super::sync_dir(dir.parent().unwrap())?;
         }
@@ -201,7 +209,15 @@ impl Requests {
     pub(super) fn load(root: &Path) -> Result<Self> {
         let mut requests = Self::default();
         for d in files(root)? {
-            requests.insert(decode(&d.path, &d.bytes)?, d.bytes.len());
+            let request = decode(&d.path, &d.bytes)?;
+            // A process restart can still see an unsynced rename in the
+            // filesystem cache. Confirm it before allowing proof collection.
+            if request.status == Status::Merged
+                && super::sync_dir(root.join(&d.path).parent().unwrap()).is_err()
+            {
+                requests.unsynced_completions.insert(request.id);
+            }
+            requests.insert(request, d.bytes.len());
         }
         Ok(requests)
     }
@@ -265,6 +281,11 @@ impl Store {
         else {
             return false;
         };
+        // An interrupted removal can leave the entry absent from memory
+        // while the previous approval is still recoverable on disk.
+        if requests.unsynced_completions.contains(&id) {
+            return true;
+        }
         requests.entries.get(&id).is_some_and(|(r, _)| {
             r.status == Status::Approved
                 && r.dataset_id == self.owner_dataset_id()
@@ -537,11 +558,16 @@ impl Store {
             // Rename is the visibility boundary. Even if the directory sync
             // fails, an earlier approval must no longer authorize a merge.
             crate::fsutil::replace_via(&file, &file.with_extension("tmp"), &bytes)?;
+            let id = request.id;
+            if terminal {
+                requests.unsynced_completions.insert(id);
+            }
             requests.insert(request, bytes.len());
             self.quota.invalidate();
             super::sync_dir(file.parent().unwrap())?;
             super::sync_dir(&root.join(kind().dir))?;
             super::sync_dir(root)?;
+            requests.unsynced_completions.remove(&id);
         } else {
             requests.insert(request, bytes.len());
         }
@@ -811,9 +837,14 @@ mod tests {
     }
 
     fn evict_interrupted_merge(s: &Store) -> MergeRequest {
-        use super::super::branch_tests::apply;
         let r = approved_release(s, 0);
         publish(s, &r).unwrap();
+        evict_merge_commit(s, &r);
+        r
+    }
+
+    fn evict_merge_commit(s: &Store, r: &MergeRequest) {
+        use super::super::branch_tests::apply;
         let target = s.branch("release").unwrap();
         let dev = s.branch("dev").unwrap();
         if target.root().is_some() {
@@ -842,7 +873,6 @@ mod tests {
                 .unwrap();
         }
         assert!(target.commit(r.target_head + 1).is_none());
-        r
     }
 
     fn verify_evicted_merge(s: &Store, r: &MergeRequest) {
@@ -855,6 +885,7 @@ mod tests {
         assert_eq!(done.status, Status::Merged);
         assert_eq!(done.commit, Some(seq));
         assert_eq!(done.reserve(), 0);
+        assert!(!target.pending_request_marker(seq, &r.marker()));
     }
 
     #[test]
@@ -883,6 +914,60 @@ mod tests {
         let s = Store::open(&path, Default::default()).unwrap();
         let r = evict_interrupted_merge(&s);
         drop(s);
+        let reopened = Store::open(&path, Default::default()).unwrap();
+        verify_evicted_merge(&reopened, &r);
+        drop(reopened);
+        let reopened = Store::open(&path, Default::default()).unwrap();
+        assert_eq!(
+            reopened.merge_request(r.id).unwrap().unwrap().status,
+            Status::Merged
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_request_proof_survives_failed_completion_sync_and_pruning() {
+        use crate::fsutil::FAIL_DIR_SYNC;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ds");
+        let s = Store::open(&path, Default::default()).unwrap();
+        let r = approved_release(&s, 0);
+        let file = path.join(kind().path(&r.id.to_string()));
+        let approved = std::fs::read(&file).unwrap();
+        let crate::branch::MergeOutcome::Merged(report) = publish(&s, &r).unwrap() else {
+            panic!("the reviewed merge must publish");
+        };
+        FAIL_DIR_SYNC.with(|flag| *flag.borrow_mut() = Some(file.parent().unwrap().to_owned()));
+        let result = s.complete_merge_request(r.id, r.revision, &report);
+        FAIL_DIR_SYNC.with(|flag| *flag.borrow_mut() = None);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("injected directory sync failure")
+        );
+        assert_eq!(
+            s.merge_request(r.id).unwrap().unwrap().status,
+            Status::Merged
+        );
+        evict_merge_commit(&s, &r);
+        drop(s);
+
+        // Reopening alone does not flush the rename. A failed retry must
+        // still protect the proof even with the new definition visible.
+        FAIL_DIR_SYNC.with(|flag| *flag.borrow_mut() = Some(file.parent().unwrap().to_owned()));
+        let reopened = Store::open(&path, Default::default()).unwrap();
+        FAIL_DIR_SYNC.with(|flag| *flag.borrow_mut() = None);
+        assert!(
+            reopened
+                .branch("release")
+                .unwrap()
+                .pending_request_marker(r.target_head + 1, &r.marker())
+        );
+        drop(reopened);
+
+        // A power loss can roll back the unsynced rename to the last durable approval.
+        std::fs::write(&file, approved).unwrap();
         let reopened = Store::open(&path, Default::default()).unwrap();
         verify_evicted_merge(&reopened, &r);
         drop(reopened);

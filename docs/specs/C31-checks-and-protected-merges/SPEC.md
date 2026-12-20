@@ -195,10 +195,11 @@ Ordinary writes cannot supply the marker. Memory eviction and catalog pruning
 preserve it for pending approvals. The merge worker checks its receipt so that
 concurrent recovery and pruning cannot turn a published merge into a failed
 revision check. Recovery skips unreadable targets and continues with other
-requests. Mutations check the target writer and
-pending publication before changing a request. A file rename replaces the live
-registry entry before the directory sync, so a sync failure cannot revive an
-earlier approval.
+requests. Mutations check the target writer and pending publication before
+changing a request. A file rename replaces the live registry entry immediately.
+If the directory sync fails, retention keeps the publication marker so recovery
+can reconcile an earlier approval after a power loss. Reopening the registry
+checks directory durability for completed requests before releasing their markers.
 
 Dataset administrators can close abandoned drafts. The registry reserves space
 for closure and repairs missed completion writes under count or byte pressure
