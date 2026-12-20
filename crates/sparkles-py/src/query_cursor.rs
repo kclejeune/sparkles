@@ -674,6 +674,48 @@ struct GraphState {
 }
 
 impl GraphState {
+    fn write_remaining<'a>(
+        &mut self,
+        out: Output,
+        fmt: crate::io::Fmt,
+        pending: impl Iterator<Item = &'a oxrdf::Quad>,
+        ctl: &sparkles::task::Control,
+    ) -> sparkles::Result<Option<OwnedBytes>> {
+        let budget = self
+            .cursor
+            .as_ref()
+            .ok_or_else(|| sparkles::Error::invalid("closed cursor"))?
+            .output_budget();
+        write_query(out, &budget, &|| ctl.check(), |w| {
+            crate::io::serialize_quads(w, fmt, Default::default(), true, |emit| {
+                self.visit_remaining(pending, ctl, emit)
+            })
+        })
+    }
+
+    fn visit_remaining<'a>(
+        &mut self,
+        pending: impl Iterator<Item = &'a oxrdf::Quad>,
+        ctl: &sparkles::task::Control,
+        emit: &mut dyn FnMut(oxrdf::QuadRef<'_>) -> sparkles::Result<()>,
+    ) -> sparkles::Result<()> {
+        for q in pending {
+            ctl.check()?;
+            emit(q.as_ref())?;
+        }
+        while let Some(row) = self.ahead.front() {
+            ctl.check()?;
+            emit(row.quad().as_ref())?;
+            self.ahead.pop_front();
+            self.emitted += 1;
+        }
+        while let Some(row) = self.next_quad()? {
+            ctl.check()?;
+            emit(row.quad().as_ref())?;
+        }
+        Ok(())
+    }
+
     fn status(&self) -> CursorStatus {
         let status = self
             .cursor
@@ -1018,29 +1060,7 @@ impl PyGraphCursor {
                 let mut state = state
                     .try_lock()
                     .map_err(|_| sparkles::Error::invalid("cursor busy"))?;
-                let budget = state
-                    .cursor
-                    .as_ref()
-                    .ok_or_else(|| sparkles::Error::invalid("closed cursor"))?
-                    .output_budget();
-                let buffered = pending.iter().map(|q| Ok(q.get().inner.clone()));
-                let rest = std::iter::from_fn(|| {
-                    if let Some(row) = state.ahead.pop_front() {
-                        state.emitted += 1;
-                        return Some(Ok(row.quad().clone()));
-                    }
-                    state
-                        .next_quad()
-                        .transpose()
-                        .map(|q| q.map(|row| row.quad().clone()))
-                });
-                let quads = buffered.chain(rest).map(|q| {
-                    ctl.check()?;
-                    q
-                });
-                write_query(out, &budget, &|| ctl.check(), |w| {
-                    crate::io::serialize_quads(w, fmt, Default::default(), quads, true)
-                })
+                state.write_remaining(out, fmt, pending.iter().map(|q| &q.get().inner), &ctl)
             })
             .py(py)?;
         Ok(buf.map(|buf| PyBytes::new(py, buf.as_ref())))
@@ -1111,4 +1131,100 @@ impl PyGraphCursor {
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyQueryCursor>()?;
     module.add_class::<PyGraphCursor>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkles::io::Source;
+    use sparkles::sparql::{QueryOptions, graph_cursor};
+    use sparkles::store::Store;
+
+    #[test]
+    fn graph_suffix_borrows_pending_and_buffered_large_quads() {
+        const LIMIT: u64 = 8 << 20;
+        let value = "x".repeat(200_000);
+        let store = Store::in_memory(Default::default());
+        let turtle = format!(
+            "<urn:a> <urn:p> \"{value}\" . <urn:b> <urn:p> \"{value}\" . \
+             <urn:c> <urn:p> \"{value}\" ."
+        );
+        store
+            .load(&[Source::from_bytes(
+                turtle.into_bytes(),
+                oxrdfio::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suffix.nq");
+        for file in [false, true] {
+            let cursor = graph_cursor(
+                store.snapshot(),
+                "CONSTRUCT { GRAPH <urn:g> { ?s ?p ?o } } WHERE { ?s ?p ?o }",
+                &QueryOptions {
+                    max_memory_bytes: Some(LIMIT),
+                    ..Default::default()
+                },
+                &Default::default(),
+            )
+            .unwrap();
+            let budget = cursor.output_budget();
+            let meter = cursor.memory_meter();
+            let graph = PyGraphCursor::new(cursor, Arc::default(), AHEAD_BYTES).unwrap();
+            let mut state = graph.state.lock().unwrap();
+            let first = state.refill(2).unwrap().unwrap();
+            assert_eq!(state.ahead.len(), 1);
+            assert!(state.buffered());
+            // A memory limit alone cannot detect an uncharged clone. Check the
+            // literal backing at the writer boundary before retrying the suffix.
+            let ctl = sparkles::task::Control::none();
+            let mut sources = first.batch.quads().iter();
+            let error = state.visit_remaining(std::iter::once(first.quad()), &ctl, &mut |q| {
+                let source = &sources.next().unwrap().object;
+                let (oxrdf::TermRef::Literal(actual), oxrdf::Term::Literal(expected)) =
+                    (q.object, source)
+                else {
+                    panic!("expected literal objects");
+                };
+                assert!(std::ptr::eq(actual.value(), expected.value()));
+                if q.subject == first.quad().subject.as_ref() {
+                    Ok(())
+                } else {
+                    Err(sparkles::Error::Timeout)
+                }
+            });
+            assert!(matches!(error, Err(sparkles::Error::Timeout)));
+            assert_eq!(state.ahead.len(), 1);
+            let room = if file { 64 << 10 } else { 2 << 20 };
+            let _held = budget.reserve(LIMIT - meter.live_bytes() - room).unwrap();
+            let out = if file {
+                Output::Path(path.clone())
+            } else {
+                Output::Bytes
+            };
+            let frame = state
+                .write_remaining(
+                    out,
+                    crate::io::Fmt::Rdf(oxrdfio::RdfFormat::NQuads),
+                    std::iter::once(first.quad()),
+                    &ctl,
+                )
+                .unwrap();
+            assert_eq!(state.emitted, 3);
+            let text = if file {
+                assert!(frame.is_none());
+                std::fs::read_to_string(&path).unwrap()
+            } else {
+                std::str::from_utf8(frame.unwrap().as_ref())
+                    .unwrap()
+                    .to_owned()
+            };
+            assert_eq!(text.lines().count(), 3);
+            assert_eq!(text.matches(&value).count(), 3);
+            for subject in ["<urn:a>", "<urn:b>", "<urn:c>"] {
+                assert_eq!(text.matches(subject).count(), 1);
+            }
+        }
+    }
 }

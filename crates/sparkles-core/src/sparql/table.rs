@@ -314,11 +314,20 @@ pub(super) enum FinalTableCredit {
     },
 }
 
-/// Protect final construction, including errors before QueryResult is published.
-pub(super) struct RetainedMaterialized {
+/// Collected columns and their query memory credit. Borrow the table while
+/// consuming its rows so that decoding shares the same live memory budget.
+pub struct RetainedTable {
     pub(super) table: Table,
     _ctx: std::sync::Arc<super::ctx::Ctx>,
     pub(super) credit: Option<FinalTableCredit>,
+}
+
+impl std::ops::Deref for RetainedTable {
+    type Target = Table;
+
+    fn deref(&self) -> &Self::Target {
+        &self.table
+    }
 }
 
 /// Private materialization ownership. Payload and context precede admission credit.
@@ -539,7 +548,7 @@ impl<'ctx> Materialized<'ctx> {
     pub(super) fn into_retained(
         self,
         ctx: &std::sync::Arc<super::ctx::Ctx>,
-    ) -> crate::Result<RetainedMaterialized> {
+    ) -> crate::Result<RetainedTable> {
         let foreign_context = self
             ._ctx
             .as_ref()
@@ -581,7 +590,7 @@ impl<'ctx> Materialized<'ctx> {
             }),
             None => lease.map(|credit| FinalTableCredit::Lease { _credit: credit }),
         };
-        Ok(RetainedMaterialized {
+        Ok(RetainedTable {
             table,
             _ctx: ctx.clone(),
             credit,

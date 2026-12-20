@@ -19,7 +19,7 @@ use spargebra::Query;
 use spargebra::algebra::GraphPattern;
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::sparql::plan::{ActiveGraph, Planner};
-use sparkles_core::sparql::table::Table;
+use sparkles_core::sparql::table::{RetainedTable, Table};
 use sparkles_core::sparql::{Ctx, cursor, depth, parse_query};
 use std::sync::Arc;
 use std::time::Instant;
@@ -1394,12 +1394,16 @@ impl Engine<'_> {
     }
 
     /// Execute a parsed query with pre-bound variables.
-    pub(crate) fn run_query(&self, q: &Query, binds: &[(&str, Term)]) -> Result<(Table, Arc<Ctx>)> {
+    pub(crate) fn run_query(
+        &self,
+        q: &Query,
+        binds: &[(&str, Term)],
+    ) -> Result<(RetainedTable, Arc<Ctx>)> {
         let depth = depth::check_query(q)?;
         depth::with_stack(depth, || self.run_query_on(q, binds))
     }
 
-    fn run_query_on(&self, q: &Query, binds: &[(&str, Term)]) -> Result<(Table, Arc<Ctx>)> {
+    fn run_query_on(&self, q: &Query, binds: &[(&str, Term)]) -> Result<(RetainedTable, Arc<Ctx>)> {
         let ctx = self.build_query_ctx()?;
         let pattern = match q {
             Query::Ask { pattern, .. } => GraphPattern::Slice {
@@ -2320,7 +2324,7 @@ impl AskBatchSession<'_> {
         &mut self,
         engine: &Engine<'_>,
         input_table: Arc<Table>,
-    ) -> sparkles_core::Result<Table> {
+    ) -> sparkles_core::Result<RetainedTable> {
         if let Some((node, shared_ctx)) = &mut self.compiled {
             shared_ctx.reset_rows_produced();
             node.replace_input_table(input_table);

@@ -2,7 +2,9 @@
 //! the work that reads the store runs in batches without the GIL.
 
 use crate::errors::{EngineResult, invalid};
-use crate::io::{format_from_py, format_of_output, output_from_py, serialize_quads, write_query};
+use crate::io::{
+    Fmt, Output, format_from_py, format_of_output, output_from_py, serialize_quads, write_query,
+};
 use crate::terms::{PyVariable, quad_to_py, term_to_py, triple_to_py};
 use oxrdf::{Quad, Term};
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyTypeError, PyValueError};
@@ -12,7 +14,9 @@ use rustc_hash::FxHashMap;
 use sparkles::QuadIter;
 use sparkles::id::Id;
 use sparkles::sparql::QueryResult;
-use sparkles::sparql::output::{DetachedTerm, OutputReservation, OwnedRows, term_bytes};
+use sparkles::sparql::output::{
+    DetachedTerm, OutputReservation, OwnedBytes, OwnedRows, term_bytes,
+};
 use sparkles::sparql::results::SolutionsFormat;
 use sparkles::store::Snapshot;
 use std::collections::{BTreeMap, VecDeque};
@@ -1005,6 +1009,44 @@ impl PyQueryTriples {
             position: Mutex::new(0),
         }
     }
+
+    fn remaining_quads(
+        &self,
+        start: usize,
+        format: Fmt,
+    ) -> impl Iterator<Item = oxrdf::QuadRef<'_>> {
+        let named = if format.supports_datasets() {
+            self.result.quads()
+        } else {
+            &[]
+        };
+        self.result.triples()[start..]
+            .iter()
+            .map(|t| t.as_ref().in_graph(oxrdf::GraphNameRef::DefaultGraph))
+            .chain(named.iter().map(Quad::as_ref))
+    }
+
+    fn write_remaining(
+        &self,
+        out: Output,
+        format: Fmt,
+        prefixes: BTreeMap<String, String>,
+    ) -> sparkles::Result<Option<OwnedBytes>> {
+        // A Python sink can call back into this iterator. Never block on a
+        // concurrent operation or commit the position before a successful flush.
+        let mut position = self
+            .position
+            .try_lock()
+            .map_err(|_| sparkles::Error::invalid("triple iterator busy"))?;
+        let budget = self.result.output_budget();
+        let buf = write_query(out, &budget, &|| budget.check(), |w| {
+            serialize_quads(w, format, prefixes, false, |emit| {
+                self.remaining_quads(*position, format).try_for_each(emit)
+            })
+        })?;
+        *position = self.result.triples().len();
+        Ok(buf)
+    }
 }
 
 #[pymethods]
@@ -1015,7 +1057,10 @@ impl PyQueryTriples {
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         let next = {
-            let mut position = self.position.lock().unwrap();
+            let mut position = self
+                .position
+                .try_lock()
+                .map_err(|_| invalid(py, "triple iterator busy"))?;
             let next = self.result.triples().get(*position);
             *position += usize::from(next.is_some());
             next
@@ -1050,25 +1095,8 @@ impl PyQueryTriples {
         let format = format_from_py(format)?
             .or_else(|| format_of_output(&out))
             .unwrap_or(crate::io::Fmt::Rdf(oxrdfio::RdfFormat::Turtle));
-        let end = self.result.triples().len();
-        let start = std::mem::replace(&mut *self.position.lock().unwrap(), end);
-        let named = if format.supports_datasets() {
-            self.result.quads()
-        } else {
-            &[]
-        };
-        let triples = &self.result.triples()[start..];
-        let budget = self.result.output_budget();
         let buf = py
-            .detach(move || {
-                write_query(out, &budget, &|| budget.check(), |w| {
-                    let quads = triples
-                        .iter()
-                        .map(|t| Ok(t.clone().in_graph(oxrdf::GraphName::DefaultGraph)))
-                        .chain(named.iter().cloned().map(Ok));
-                    serialize_quads(w, format, prefixes.unwrap_or_default(), quads, false)
-                })
-            })
+            .detach(move || self.write_remaining(out, format, prefixes.unwrap_or_default()))
             .py(py)?;
         Ok(buf.map(|b| PyBytes::new(py, b.as_ref())))
     }
@@ -1218,23 +1246,14 @@ mod tests {
             assert_eq!(graph.result.quads().len(), usize::from(named));
             let before = graph.result.live_memory_bytes();
             let budget = graph.result.output_budget();
-            let frame = write_query(crate::io::Output::Bytes, &budget, &|| Ok(()), |w| {
-                let triples = graph
-                    .result
-                    .triples()
-                    .iter()
-                    .cloned()
-                    .map(|t| t.in_graph(oxrdf::GraphName::DefaultGraph));
-                serialize_quads(
-                    w,
-                    crate::io::Fmt::Rdf(oxrdfio::RdfFormat::NQuads),
+            let frame = graph
+                .write_remaining(
+                    Output::Bytes,
+                    Fmt::Rdf(oxrdfio::RdfFormat::NQuads),
                     Default::default(),
-                    triples.chain(graph.result.quads().iter().cloned()).map(Ok),
-                    false,
                 )
-            })
-            .unwrap()
-            .unwrap();
+                .unwrap()
+                .unwrap();
             assert!(graph.result.live_memory_bytes() >= before + frame.len() as u64);
             drop((budget, graph));
             assert!(pool.granted() > 0);
@@ -1288,6 +1307,68 @@ mod tests {
     }
 
     const LARGE: usize = 200_000;
+
+    #[test]
+    fn failed_graph_bytes_keep_the_suffix_for_a_tight_budget_file_retry() {
+        const LIMIT: u64 = 8 << 20;
+        let value = "x".repeat(LARGE);
+        let store = store(format!(
+            "<urn:a> <urn:p> \"{value}\" . <urn:b> <urn:p> \"{value}\" ."
+        ));
+        let result = sparkles::sparql::query(
+            store.snapshot(),
+            "CONSTRUCT { ?s ?p ?o . GRAPH <urn:g> { ?s ?p ?o } } WHERE { ?s ?p ?o }",
+            &sparkles::sparql::QueryOptions {
+                max_memory_bytes: Some(LIMIT),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let graph = PyQueryTriples::new(result);
+        assert_eq!(graph.result.triples().len(), 2);
+        assert_eq!(graph.result.quads().len(), 2);
+        *graph.position.lock().unwrap() = 1;
+        let budget = graph.result.output_budget();
+        // Leave less room than a single object. A byte frame cannot fit,
+        // but the same suffix can go directly to a file.
+        let _held = budget
+            .reserve(LIMIT - graph.result.live_memory_bytes() - (64 << 10))
+            .unwrap();
+        let before = graph.result.live_memory_bytes();
+        let fmt = Fmt::Rdf(oxrdfio::RdfFormat::NQuads);
+        let objects = std::iter::once(&graph.result.triples()[1].object)
+            .chain(graph.result.quads().iter().map(|q| &q.object));
+        for (q, source) in graph.remaining_quads(1, fmt).zip(objects) {
+            let (oxrdf::TermRef::Literal(actual), Term::Literal(expected)) = (q.object, source)
+            else {
+                panic!("expected literal objects");
+            };
+            assert!(std::ptr::eq(actual.value(), expected.value()));
+        }
+        let error = graph
+            .write_remaining(Output::Bytes, fmt, Default::default())
+            .unwrap_err();
+        assert!(
+            matches!(error, sparkles::Error::BudgetExceeded(b) if b.kind == sparkles::BudgetKind::Memory)
+        );
+        assert_eq!(*graph.position.lock().unwrap(), 1);
+        assert_eq!(graph.result.live_memory_bytes(), before);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.nq");
+        assert!(
+            graph
+                .write_remaining(Output::Path(path.clone()), fmt, Default::default())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(*graph.position.lock().unwrap(), 2);
+        let text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(text.lines().count(), 3);
+        assert_eq!(text.matches("<urn:g>").count(), 2);
+        assert_eq!(text.matches(&value).count(), 3);
+        assert!(text.starts_with(&graph.result.triples()[1].subject.to_string()));
+        assert_eq!(graph.result.live_memory_bytes(), before);
+    }
 
     fn large_result() -> (std::sync::Weak<Snapshot>, QueryResult) {
         let store = store(format!(

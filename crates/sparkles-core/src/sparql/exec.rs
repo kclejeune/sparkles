@@ -1082,7 +1082,11 @@ pub(super) const LEFT_EMPTY: &str = "the left side produced no rows";
 
 use super::cursor::collect::{Header, collect_with_header};
 /// Compatibility entry point for applications that take ownership of raw columns.
-pub use super::cursor::collect_table as execute;
+pub fn execute(ctx: &std::sync::Arc<Ctx>, n: &Node) -> Result<(Table, PlanInfo)> {
+    let (output, info) = super::cursor::collect_table(ctx, n)?;
+    Ok((output.table, info))
+}
+
 use super::cursor::{collect_owned, collect_plan};
 
 pub(super) fn contains_algorithm(n: &Node) -> bool {

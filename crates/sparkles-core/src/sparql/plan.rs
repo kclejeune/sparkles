@@ -9638,8 +9638,11 @@ pub(super) fn group(mut child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, 
             // MINUS requires a nonempty intersection of the solution domains.
             // A user variable bound on both sides proves this for every pair.
             // The implicit GRAPH scope alone never proves it.
+            // The fused counter cannot partition its key set or hash index.
+            // Keep the ordinary MINUS kernel when spill recovery is available.
             Kind::Minus { scope }
-                if ctx.opt.anti_join
+                if ctx.spill.is_none()
+                    && ctx.opt.anti_join
                     && target.children[0]
                         .certain
                         .iter()

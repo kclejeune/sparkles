@@ -5765,7 +5765,10 @@ mod tests {
                     |_, _| Ok(()),
                     |_| Ok(()),
                     |_| Ok(()),
-                    |prefix, key| Ok::<_, crate::Error>(check(prefix, key)),
+                    |prefix, key| {
+                        check(prefix, key);
+                        Ok::<_, crate::Error>(())
+                    },
                 );
                 assert_eq!(controlled.unwrap(), Some(()));
                 assert_eq!(v.get_with_shared_prefix(i as u64, check), Some(()));

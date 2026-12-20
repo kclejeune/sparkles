@@ -1,18 +1,17 @@
 //! Whole-input demand for cursor operators. Borrow the plan while collecting so
 //! scans can size their columns once and joins can probe in Rayon pieces. A
 //! prefix, including the child of a LIMIT, still uses resumable pulls.
-use super::{Ctx, Node, PlanInfo, Result, Table, VarId, exec};
-use crate::sparql::table::Materialized;
+use super::{Ctx, Node, PlanInfo, Result, VarId, exec};
+use crate::sparql::table::{Materialized, RetainedTable};
 use std::time::Instant;
 
-/// Collect a plan built by an application that takes ownership of the columns.
-/// Internal consumers keep the table's credit through `collect_plan`.
-pub fn collect_table(ctx: &std::sync::Arc<Ctx>, n: &Node) -> Result<(Table, PlanInfo)> {
+/// Collect an application plan and retain the columns' credit until the table drops.
+pub fn collect_table(ctx: &std::sync::Arc<Ctx>, n: &Node) -> Result<(RetainedTable, PlanInfo)> {
     if ctx.shared().is_none() {
         ctx.attach_owner();
     }
     let (output, info) = collect_plan(ctx, n)?;
-    Ok((output.table, info))
+    Ok((output.into_retained(ctx)?, info))
 }
 
 pub(in crate::sparql) fn collect_owned(

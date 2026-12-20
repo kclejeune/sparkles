@@ -13,7 +13,7 @@ use crate::errors::{EngineResult, invalid};
 use crate::export;
 use crate::results::PyQuadIterator;
 use crate::terms::{PyQuad, PyTriple};
-use oxrdf::{GraphName, NamedNode, Quad, TripleRef};
+use oxrdf::{GraphName, GraphNameRef, NamedNode, Quad, QuadRef, TripleRef};
 use oxrdfio::{JsonLdProfileSet, RdfFormat, RdfSerializer};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -1193,67 +1193,52 @@ pub fn format_of_output(out: &Output) -> Option<Fmt> {
     }
 }
 
-/// Serialize quads: with their graphs in a quad format, as triples in a triple format.
-/// With `strict`, a quad of a named graph in a triple format is an error.
+/// Visit one borrowed quad at a time so a cursor can release its batch as
+/// soon as the writer has consumed the last row.
 pub fn serialize_quads(
     w: &mut dyn Write,
     format: Fmt,
     prefixes: BTreeMap<String, String>,
-    quads: impl Iterator<Item = sparkles::Result<Quad>>,
     strict: bool,
+    visit: impl FnOnce(&mut dyn FnMut(QuadRef<'_>) -> sparkles::Result<()>) -> sparkles::Result<()>,
 ) -> sparkles::Result<u64> {
-    let format = match format {
-        Fmt::Rdf(f) => f,
-        Fmt::Jena(j) => return serialize_jena(w, j, quads, strict),
+    let mut n = 0;
+    let datasets = format.supports_datasets();
+    let mut check = |q: QuadRef<'_>| {
+        if strict && !datasets && q.graph_name != GraphNameRef::DefaultGraph {
+            return Err(sparkles::Error::invalid(format!(
+                "{} has no named graphs: {q}",
+                format.name()
+            )));
+        }
+        n += 1;
+        Ok(())
     };
-    let ser = sparkles::io::with_prefixes(RdfSerializer::from_format(format), prefixes);
-    let mut out = ser.for_writer(w);
-    let quads_format = format.supports_datasets();
-    let mut n = 0;
-    for q in quads {
-        let q = q?;
-        if quads_format {
-            out.serialize_quad(&q)?;
-        } else {
-            if strict && q.graph_name != GraphName::DefaultGraph {
-                return Err(sparkles::Error::invalid(format!(
-                    "{} has no named graphs: {q}",
-                    format.name()
-                )));
-            }
-            out.serialize_triple(TripleRef::new(&q.subject, &q.predicate, &q.object))?;
+    match format {
+        Fmt::Rdf(fmt) => {
+            let ser = sparkles::io::with_prefixes(RdfSerializer::from_format(fmt), prefixes);
+            let mut out = ser.for_writer(w);
+            visit(&mut |q| {
+                check(q)?;
+                if datasets {
+                    out.serialize_quad(q)?;
+                } else {
+                    out.serialize_triple(TripleRef::from(q))?;
+                }
+                Ok(())
+            })?;
+            out.finish()?;
         }
-        n += 1;
-    }
-    out.finish()?;
-    Ok(n)
-}
-
-/// [`serialize_quads`] in one of Jena's syntaxes.
-fn serialize_jena(
-    w: &mut dyn Write,
-    fmt: JenaFormat,
-    quads: impl Iterator<Item = sparkles::Result<Quad>>,
-    strict: bool,
-) -> sparkles::Result<u64> {
-    let mut out = RdfWriter::new(fmt, w);
-    let mut n = 0;
-    for q in quads {
-        let q = q?;
-        if fmt.quads() {
-            out.quad(&q)?;
-        } else {
-            if strict && q.graph_name != GraphName::DefaultGraph {
-                return Err(sparkles::Error::invalid(format!(
-                    "{} has no named graphs: {q}",
-                    fmt.name()
-                )));
-            }
-            out.triple(&oxrdf::Triple::new(q.subject, q.predicate, q.object))?;
+        Fmt::Jena(fmt) => {
+            let mut out = RdfWriter::new(fmt, w);
+            visit(&mut |q| {
+                check(q)?;
+                out.quad_ref(q)?;
+                Ok(())
+            })?;
+            out.finish()?;
         }
-        n += 1;
     }
-    out.finish()?;
     Ok(n)
 }
 
@@ -1322,7 +1307,12 @@ pub fn serialize<'py>(
     }
     let prefixes = prefixes.unwrap_or_default();
     write_output(py, out, None, move |w| {
-        serialize_quads(w, format, prefixes, quads.into_iter().map(Ok), true)
+        serialize_quads(w, format, prefixes, true, |emit| {
+            for q in quads {
+                emit(q.as_ref())?;
+            }
+            Ok(())
+        })
     })
 }
 
