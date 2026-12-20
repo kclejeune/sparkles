@@ -622,7 +622,7 @@ impl Repository {
                     .find(|f| f.path == path && f.len <= 64 << 20)
                     .ok_or_else(|| BackupError::invalid_backup("files", &path))?;
                 crate::manifest::check_index(&manifest, generation, &Source::read_file(f)?)?;
-                if generation != manifest.generation {
+                if !manifest.retained.is_empty() {
                     crate::history::check_sets(&files, generation, Some(&manifest), || {
                         ctl.check()
                     })?;

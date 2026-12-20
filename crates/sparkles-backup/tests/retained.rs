@@ -25,20 +25,26 @@ async fn retained_format5_requires_the_declared_binary_sets() {
     std::fs::write(dir.join(path), bytes).unwrap();
     assert!(capture().is_err());
     std::fs::rename(original, dir.join(path)).unwrap();
-    let captured = capture().unwrap();
-    // An in-place change can still reach an already pinned descriptor.
-    let mut bytes = std::fs::read(dir.join(path)).unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(dir.join(path), bytes).unwrap();
-    let (repo, _) = memory_repo().await;
-    let options = CreateOptions {
-        name: "damaged".into(),
-        dataset_name: "ds".into(),
-        ..Default::default()
-    };
-    let err = repo.create(captured, &options).await.unwrap_err();
-    assert!(err.to_string().contains(path), "{err}");
-    assert!(repo.manifest("damaged").await.is_err());
+    let current = format!("{}/stats.bin", capture().unwrap().generation);
+    for path in [path, current.as_str()] {
+        let captured = capture().unwrap();
+        assert_eq!(captured.index_format, 5);
+        // An in-place change can still reach an already pinned descriptor.
+        let mut bytes = std::fs::read(dir.join(path)).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(dir.join(path), &bytes).unwrap();
+        let (repo, _) = memory_repo().await;
+        let options = CreateOptions {
+            name: "damaged".into(),
+            dataset_name: "ds".into(),
+            ..Default::default()
+        };
+        let err = repo.create(captured, &options).await.unwrap_err();
+        assert!(err.to_string().contains(path), "{err}");
+        assert!(repo.manifest("damaged").await.is_err());
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(dir.join(path), bytes).unwrap();
+    }
 }
 
 #[tokio::test]
