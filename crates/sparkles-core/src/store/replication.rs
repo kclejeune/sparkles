@@ -2414,6 +2414,7 @@ impl Store {
         let staged_gen_commit = commit::read_gen_commit_full(&staged_gen_dir)?
             .ok_or_else(|| Error::Corrupt("staged generation missing commit.json".into()))?;
         let staged_annotations = crate::annotations::read(staged)?;
+        let staged_sources = super::source_manifests::Current::open(staged, staged_head.seq)?;
 
         // Take writer lock for the atomic install and CURRENT switch.
         let family = Arc::new(
@@ -2875,6 +2876,32 @@ impl Store {
                 self.poison_history_epoch();
             }
             return Err(Error::Invalid("injected crash after-annotations".into()));
+        }
+
+        // A generation switch adopts RDF and annotations, but the stream
+        // carries no historical sidecars. If the staged checkpoint names
+        // evidence absent here, make that uncertainty durable before the
+        // new RDF can become visible. An interrupted switch may conservatively
+        // retain the restriction, never silently remove it.
+        let missing_sources = staged_sources.unknown
+            || staged_sources
+                .bindings
+                .iter()
+                .any(|(&seq, digest)| self.source_manifest_digest(seq).as_ref() != Some(digest));
+        if missing_sources && !self.source_provenance_unknown() {
+            let mut current = self.annotations.lock().current.clone();
+            current.unknown = true;
+            if let Err(e) = self.publish_source_checkpoint(current) {
+                rollback_pre_switch(
+                    &mut w,
+                    true,
+                    true,
+                    prev_catalog_records,
+                    prev_annotations,
+                    &mut same_head_guard,
+                );
+                return Err(e);
+            }
         }
 
         if let Err(f) = self.switch_generation(&mut w, root, &local_gen_name) {
@@ -3495,6 +3522,134 @@ mod tests {
         ];
         tx.insert(ids).unwrap();
         tx.commit().unwrap();
+    }
+
+    #[test]
+    fn streamed_source_bindings_survive_prune_promotion_and_clone_without_sidecars() {
+        use crate::store::source_manifests::{ANNOTATION, CURRENT, READER};
+        let dir = TempDir::new().unwrap();
+        let primary = Store::open(&dir.path().join("primary"), StoreOptions::default()).unwrap();
+        let root = dir.path().join("replica");
+        materialize_test_capture(&primary, &root);
+        let replica = Store::open(&root, StoreOptions::default()).unwrap();
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        let digest = "ab".repeat(32);
+        let options = crate::guard::WriteOptions {
+            message: Some(format!("{ANNOTATION}{digest}").into()),
+            ..Default::default()
+        };
+        primary
+            .replace_with(
+                crate::store::ReplaceTarget::Default,
+                &[Source::from_bytes(
+                    b"<urn:s> <urn:p> <urn:o> .".to_vec(),
+                    RdfFormat::NTriples,
+                    None,
+                )],
+                CommitKind::Load,
+                &options,
+            )
+            .unwrap();
+        insert_test_quad(&primary, &make_quad("second", "p", "v"), None);
+        for seq in 1..=2 {
+            let diff = primary
+                .diff(
+                    &At::Commit(seq - 1),
+                    &At::Commit(seq),
+                    &DiffOptions::default(),
+                )
+                .unwrap();
+            let annotation = primary.annotation(seq).unwrap_or_default();
+            replica
+                .apply_replicated(&[ReplicatedCommit {
+                    commit: primary.commit(seq).unwrap(),
+                    next_bnode: primary.commit_next_bnode(seq).unwrap(),
+                    message: annotation.message,
+                    digest: annotation.digest,
+                    changes: diff.iter().collect(),
+                }])
+                .unwrap();
+        }
+        assert_eq!(replica.source_manifest_digest(1), Some(digest.clone()));
+        let clone_dir = dir.path().join("clone");
+        replica.clone_to(&clone_dir, &Default::default()).unwrap();
+        let clone = Store::open(&clone_dir, StoreOptions::default()).unwrap();
+        assert!(clone.source_provenance_unknown());
+        assert!(clone.has_source_manifest(0));
+        assert_eq!(
+            commit::read_dataset_versions(&clone_dir)
+                .unwrap()
+                .unwrap()
+                .minimum_reader,
+            READER
+        );
+        replica.compact().unwrap();
+        replica
+            .set_catalog_horizon(crate::history::CatalogHorizon {
+                keep_commits: Some(1),
+                keep_age_ms: None,
+            })
+            .unwrap();
+        assert!(replica.annotation(1).is_none());
+        assert_eq!(replica.source_manifest_digest(1), Some(digest.clone()));
+        assert!(root.join(CURRENT).exists());
+        assert_eq!(
+            commit::read_dataset_versions(&root)
+                .unwrap()
+                .unwrap()
+                .minimum_reader,
+            READER
+        );
+        replica.promote().unwrap();
+        insert_test_quad(&replica, &make_quad("third", "p", "v"), None);
+        replica.compact().unwrap();
+        replica.prune_commits().unwrap();
+        drop(replica);
+        let reopened = Store::open(&root, StoreOptions::default()).unwrap();
+        assert_eq!(reopened.source_manifest_digest(1), Some(digest));
+        let (cloned, _) = reopened
+            .clone_to_memory(&Default::default(), StoreOptions::default())
+            .unwrap();
+        assert!(cloned.source_provenance_unknown());
+    }
+
+    #[test]
+    fn adopting_a_pruned_source_capture_marks_unavailable_bindings_unknown() {
+        let dir = TempDir::new().unwrap();
+        let primary = Store::open(&dir.path().join("primary"), StoreOptions::default()).unwrap();
+        let root = dir.path().join("replica");
+        materialize_test_capture(&primary, &root);
+        let replica = Store::open(&root, StoreOptions::default()).unwrap();
+        replica
+            .set_role(Role::Replica {
+                primary: test_primary_ref(),
+            })
+            .unwrap();
+        let message = format!(
+            "{}{}",
+            super::super::source_manifests::ANNOTATION,
+            "cd".repeat(32)
+        );
+        insert_test_quad(&primary, &make_quad("first", "p", "v"), Some(&message));
+        insert_test_quad(&primary, &make_quad("second", "p", "v"), None);
+        primary.compact().unwrap();
+        primary
+            .set_catalog_horizon(crate::history::CatalogHorizon {
+                keep_commits: Some(1),
+                keep_age_ms: None,
+            })
+            .unwrap();
+        let stage = dir.path().join("stage");
+        materialize_test_capture(&primary, &stage);
+        replica.adopt_generation(&stage).unwrap();
+        drop(replica);
+        let replica = Store::open(&root, StoreOptions::default()).unwrap();
+        assert!(replica.source_provenance_unknown());
+        assert!(replica.has_source_manifest(2));
     }
 
     #[test]

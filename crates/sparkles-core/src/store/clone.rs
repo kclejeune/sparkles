@@ -138,6 +138,7 @@ pub struct CloneReport {
 
 /// What a clone captured while it held the writer lock.
 struct Capture {
+    sources: Option<super::source_manifests::SnapshotSources>,
     snap: Arc<Snapshot>,
     next_bnode: u64,
     prefixes: BTreeMap<String, String>,
@@ -258,6 +259,11 @@ impl Store {
             )?
         } else {
             commit::clone_dataset_file_bytes(id, now, forked_from)
+        };
+        let dataset_bytes = if cap.sources.is_some() {
+            commit::with_reader(&dataset_bytes, super::source_manifests::READER)?
+        } else {
+            dataset_bytes
         };
         write_atomic(&dir.join("dataset.json"), &dataset_bytes)?;
         let commit_bytes = if let Some(activated) = cap.activated.take() {
@@ -387,6 +393,17 @@ impl Store {
         if next_ordinal > 1 {
             super::branching::write_initial_table(dir, id, next_ordinal)?;
         }
+        if let Some((current, bytes)) = cap.sources {
+            if let Some(bytes) = bytes {
+                let sources = dir.join(super::source_manifests::DIRECTORY);
+                std::fs::create_dir(&sources)?;
+                write_atomic(&sources.join("0.json"), &bytes)?;
+            }
+            write_atomic(
+                &dir.join(super::source_manifests::CURRENT),
+                &current.encode()?,
+            )?;
+        }
         // CURRENT last: the commit point of the new database
         write_atomic(&dir.join("CURRENT"), name.as_bytes())?;
         sync_dir(dir)?;
@@ -453,6 +470,13 @@ impl Store {
             id,
             Some(forked_from),
         );
+        if let Some((current, bytes)) = cap.sources {
+            let mut a = store.annotations.lock();
+            a.install_sources(current);
+            if let Some(bytes) = bytes {
+                a.memory_sources.insert(0, bytes);
+            }
+        }
         if self.control_enabled() {
             store.enable_control()?;
         }
@@ -634,9 +658,20 @@ impl Store {
             local_commit: Option<super::managed_history::Bytes>,
             local_meta: Option<super::managed_history::Bytes>,
         }
-        let (snap, next_bnode, lease, definitions, managed, locked_activated) = {
+        let (snap, source_cut, sources, next_bnode, lease, definitions, managed, locked_activated) = {
             let w = self.lock_writer(&write_opts)?;
             let snap = self.snapshot();
+            let source_cut = match &opts.at {
+                Some(at) => {
+                    self.resolve_in_seq(at, snap.commit, &write_opts)?
+                        .commit
+                        .seq
+                }
+                None => snap.commit,
+            };
+            // A memory-ring eviction or prune after this lock is released
+            // must not change which inputs the snapshot clone inherits.
+            let sources = self.clone_sources(source_cut, opts)?;
             // under the same lock as the snapshot: a definition changed after it is
             // not the clone's. Read before the lease is taken, so that a failure
             // leaves no lease behind.
@@ -735,6 +770,8 @@ impl Store {
             };
             (
                 snap,
+                source_cut,
+                sources,
                 w.next_bnode,
                 lease,
                 definitions,
@@ -967,7 +1004,13 @@ impl Store {
             }
             None => snap,
         };
+        if snap.commit != source_cut {
+            return Err(Error::Conflict(
+                "clone snapshot changed during capture".into(),
+            ));
+        }
         Ok(Some(Capture {
+            sources,
             snap,
             next_bnode,
             prefixes: self.prefixes(),

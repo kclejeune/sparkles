@@ -54,6 +54,13 @@ Manage versioned definitions at `/$/queries/{ds}` (`If-Match` on edits) and invo
 
 Administrators register sources, unique-namespace vocabularies, immutable versions, and datasets at [`/$/resources`](../API.md#resource-catalog), exporting JSON or DCAT 3/PROV-O/SPDX RDF (`--license-policy enforce` blocks restricted/unknown licences). Stage and verify sources via **Datasets → Sources**, `sparkles source`, or `catalog_*` MCP tools ([API.md](../API.md#source-manager), [example](../examples/resource-catalog/README.md)); loading replaces selected graphs.
 
+The [source manager](../API.md#source-manager) resumes interrupted downloads by
+checksum and URL, verifies the complete file and keeps graph provenance after
+commit pruning. Restricted distributions require acceptance and an operator
+bearer token. Review branches can record proposed vocabulary locks with diffs
+and licence verdicts. Catalog search and OLS4 apply the redistribution policy
+only to authorized results.
+
 ### Linked-data publishing
 
 [Hosted namespaces](../USAGE.md#publishing-linked-data) serve catalog resources and datasets at `/$/ld` under caller grants, negotiating HTML, Turtle, JSON-LD, RDF/XML, and N-Triples (`303` for slash IRIs, `200` for hash IRIs, Memento headers for pinned `versionIri`). [API.md](../API.md#linked-data-publishing) covers Apache/w3id/PURL redirects, offline HTML docs, faceted search, and the `/ols4/api` subset.

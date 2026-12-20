@@ -1401,8 +1401,10 @@ const APPEND_FILES: [&str; 2] = ["wal.log", "delta.vocab"];
 
 /// Meta files at the root, besides `CURRENT`, `dataset.json` and `prefixes.json`, that a
 /// backup holds when present.
-const OPTIONAL_META: [&str; 16] = [
+const OPTIONAL_META: [&str; 17] = [
+    // Reverse publication order so a concurrent prune cannot hide both bindings.
     crate::annotations::FILE,
+    super::source_manifests::CURRENT,
     super::describe::DESCRIBE_FILE,
     super::aggregates::AGGREGATE_ERRORS_FILE,
     super::REMOVED_PREFIXES_FILE,
@@ -1421,28 +1423,79 @@ const OPTIONAL_META: [&str; 16] = [
     "graphql.json",
 ];
 
+// A prune can install a checkpoint after the capture read dataset.json.
+// Fence the actual file set, including materialized and memory snapshots.
+fn protect_source_checkpoint(files: &mut [CapturedFile]) -> Result<()> {
+    if files
+        .iter()
+        .any(|f| f.path == super::source_manifests::CURRENT)
+    {
+        let dataset = files
+            .iter_mut()
+            .find(|f| f.path == "dataset.json")
+            .expect("dataset metadata");
+        let FileSource::Bytes(bytes) = &mut dataset.src else {
+            unreachable!("dataset metadata is captured in memory")
+        };
+        *bytes = crate::commit::with_reader(bytes, super::source_manifests::READER)?.into();
+        dataset.len = bytes.len() as u64;
+    }
+    Ok(())
+}
+
+// Called under the writer so a later commit cannot change the provenance
+// cut or evict its memory records before the capture owns them.
+fn capture_snapshot_sources(
+    store: &Store,
+    snap: &super::Snapshot,
+    materialized: bool,
+    control: &crate::guard::WriteOptions,
+) -> Result<Vec<CapturedFile>> {
+    use super::source_manifests::{CURRENT, DIRECTORY};
+    let Some((current, records)) = store.backup_sources(snap, materialized, control)? else {
+        return Ok(Vec::new());
+    };
+    let mut files = Vec::with_capacity(records.len() + 1);
+    for (seq, bytes) in records {
+        control.check()?;
+        files.push(CapturedFile {
+            path: format!("{DIRECTORY}/{seq}.json"),
+            kind: FileKind::Immutable,
+            len: bytes.len() as u64,
+            src: FileSource::Bytes(bytes),
+        });
+    }
+    let bytes = current.encode()?;
+    files.push(CapturedFile {
+        path: CURRENT.into(),
+        kind: FileKind::Meta,
+        len: bytes.len() as u64,
+        src: FileSource::Bytes(bytes.into()),
+    });
+    Ok(files)
+}
+
 fn capture_source_manifests(
     store: &Store,
     root: &Path,
     cut: u64,
     control: &crate::guard::WriteOptions,
 ) -> Result<Vec<CapturedFile>> {
-    use super::source_manifests::{DIRECTORY, file_seq, has_reference};
+    use super::source_manifests::{DIRECTORY, file_seq};
     let entries = match std::fs::read_dir(root.join(DIRECTORY)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let first = store.catalog.lock().first().map_or(0, |commit| commit.seq);
     let mut files = Vec::new();
     for entry in entries {
         control.check()?;
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if file_seq(&name).is_none_or(|seq| {
-            seq < first || seq > cut || !store.annotation(seq).is_some_and(|a| has_reference(&a))
-        }) || !entry.file_type()?.is_file()
+        if file_seq(&name)
+            .is_none_or(|seq| seq > cut || store.source_manifest_digest(seq).is_none())
+            || !entry.file_type()?.is_file()
         {
             continue;
         }
@@ -1791,6 +1844,7 @@ impl Store {
         control.check()?;
         let t0 = Instant::now();
         let control_state;
+        let snapshot_sources;
         let (
             snap,
             next_bnode,
@@ -1819,6 +1873,7 @@ impl Store {
                 self.managed_files_at(state.as_deref())?
             };
             let snap = self.snapshot().without_cache_fill();
+            snapshot_sources = capture_snapshot_sources(self, &snap, true, &control)?;
             let (binding, branch_capture) = if history {
                 let adm_prep = super::managed_history::administrative_preparation_with(
                     crate::task::Control {
@@ -2185,6 +2240,7 @@ impl Store {
         {
             files.extend(capture_source_manifests(self, root, head.seq, &control)?);
         }
+        files.extend(snapshot_sources);
         files.extend(history_files);
         files.push(meta_file(
             "prefixes.json",
@@ -2222,6 +2278,7 @@ impl Store {
                 ));
             }
         }
+        protect_source_checkpoint(&mut files)?;
         report(1.0, "built");
         check_preparation()?;
         Ok((
@@ -2353,12 +2410,13 @@ impl Store {
         if w.poisoned {
             return Err(Error::Poisoned);
         }
-        // Under the lock only lengths, the prefixes and the lease: no write transaction is
+        // Pin inherited provenance alongside the branch snapshot. No write transaction is
         // open, and every commit flushed and synced its WAL records, so the WAL ends at the
         // head's commit record. The lease keeps the generation directory until dropped, so
         // its files can be opened after the lock (commits.bin is only ever appended to
         // while the store is open).
         let snap = self.snapshot();
+        let snapshot_sources = capture_snapshot_sources(self, &snap, false, control)?;
         let head = w.head;
         let generation = snap.generation.name.clone();
         let gen_no = crate::commit::generation_number(&generation);
@@ -2692,6 +2750,7 @@ impl Store {
         if self.branching.ident.is_none() {
             files.extend(capture_source_manifests(self, root, head.seq, control)?);
         }
+        files.extend(snapshot_sources);
         files.extend(history_files);
         files.push(meta(
             "prefixes.json",
@@ -2699,12 +2758,16 @@ impl Store {
         ));
         for name in OPTIONAL_META {
             check_preparation()?;
+            if name == super::source_manifests::CURRENT && self.is_branch() {
+                continue;
+            }
             match std::fs::read(root.join(name)) {
                 Ok(b) => files.push(meta(name, b)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
         }
+        protect_source_checkpoint(&mut files)?;
         control.check()?;
         check_preparation()?;
         if !self.same_managed_state(&managed_state) {

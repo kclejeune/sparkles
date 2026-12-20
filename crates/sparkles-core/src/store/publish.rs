@@ -155,7 +155,7 @@ impl Store {
         // An in-memory store keeps annotations and past states only for the window its
         // catalog keeps. A store with a log keeps them on disk, so it has neither step.
         if self.root.is_none() {
-            self.forget_annotations();
+            self.forget_annotations(&c.info);
         }
         // Drop both the per-branch publish fence and any branch-metadata publish gate
         // before invoking the public guard callback so `CommitGuard::committed` cannot

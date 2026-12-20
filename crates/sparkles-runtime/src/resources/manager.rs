@@ -38,6 +38,10 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/$/resources/{id}/versions/{version}/bundle/{ds}",
             post(bundle),
         )
+        .route(
+            "/$/resources/{id}/versions/{version}/lock/propose/{ds}",
+            post(propose_lock),
+        )
         .route("/$/resources/{id}/mint/{ds}", post(mint_iri))
 }
 
@@ -250,4 +254,111 @@ async fn mint_iri(
     let request = parse(&body)?;
     blocking(move || Ok(Json(mint::reserve(&st, &ds, &p, &id, request, opts)?).into_response()))
         .await
+}
+
+/// Persist just the review artifact. A proposal neither changes the catalog's
+/// current version nor loads any of the proposed distributions.
+async fn propose_lock(
+    State(st): St,
+    Path((resource, version, name)): Path<(String, String, String)>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    require_admin(&p)?;
+    let ds = crate::http::dataset(&st, &name)?;
+    let (mut opts, _cancel) = options(&st, &ds, &p, &headers, &uri)?;
+    if ds.branch.is_none() {
+        return Err(super::invalid("lock proposals need a non-main review branch").into());
+    }
+    let given: recipe::ImportLock = recipe::decode(&body)?;
+    blocking(move || {
+        use oxrdf::{Literal, NamedNode, Quad};
+        use sparkles::commit::CommitKind;
+        opts.check()?;
+        let graph = format!("urn:sparkles-vocabulary-locks:{resource}");
+        opts.graphs = p.view(&ds.name, Endpoint::Update);
+        if !p.can_at(&ds.name, Endpoint::Update, Level::Write)
+            || opts
+                .graphs
+                .as_ref()
+                .is_some_and(|v| v.triples.is_some() || !v.writable_iri(&graph))
+        {
+            return Err(err_code(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "lock proposals need Update access to the proposal graph",
+            ));
+        }
+        let target = Pin { resource, version };
+        let proposal = lock_proposal(&st, given, target)?;
+        opts.check()?;
+        let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+        let quad = Quad::new(
+            NamedNode::new_unchecked(id.clone()),
+            NamedNode::new_unchecked("urn:sparkles:vocabularyLockProposal"),
+            Literal::new_typed_literal(
+                proposal.to_string(),
+                NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON"),
+            ),
+            NamedNode::new_unchecked(graph.clone()),
+        );
+        opts.before_publish = Some(sparkles::guard::PublishHook::new(move || {
+            if st.access_current(&p) {
+                Ok(())
+            } else {
+                Err(sparkles::Error::NotPermitted(
+                    "the caller's authorization changed during the proposal".into(),
+                ))
+            }
+        }));
+        let mut txn = ds.store.try_write_with(CommitKind::Transaction, opts)?;
+        let keys = txn.encode_quad(&quad, &mut Default::default())?;
+        txn.insert(keys)?;
+        let receipt = txn.commit()?;
+        Ok(Json(json!({
+            "branch": ds.branch_name(), "graph": graph, "id": id,
+            "proposal": proposal, "receipt": receipt
+        }))
+        .into_response())
+    })
+    .await
+}
+
+fn lock_proposal(
+    st: &AppState,
+    given: recipe::ImportLock,
+    target: Pin,
+) -> ApiResult<serde_json::Value> {
+    let base = &given.root.pin;
+    let catalog = st.resources.read()?;
+    if base.resource != target.resource || recipe::lock(&catalog, base)? != given {
+        return Err(err_code(
+            StatusCode::CONFLICT,
+            "import-lock-mismatch",
+            "the baseline lock differs from the catalog",
+        ));
+    }
+    if base == &target {
+        return Err(super::invalid("the proposed version must differ from the baseline").into());
+    }
+    // Both closures must consist entirely of vocabularies. The lock
+    // verifier also rejects conflicting pins through a diamond.
+    recipe::bundle(&catalog, base)?;
+    recipe::bundle(&catalog, &target)?;
+    let proposed = recipe::lock(&catalog, &target)?;
+    let removed = given.difference(&proposed);
+    let added = proposed.difference(&given);
+    let report = super::report::license_report(
+        &catalog,
+        &target.resource,
+        Some(&target.version),
+        st.license_policy,
+    )?;
+    Ok(json!({
+        "format": 1, "kind": "vocabulary-lock-proposal",
+        "base": given, "proposed": proposed, "added": added, "removed": removed,
+        "gates": {"lockVerified": true, "termsAccepted": report.unaccepted.is_empty(), "redistribution": report.verdict}
+    }))
 }

@@ -37,7 +37,7 @@ fn source_manager(p: &mut Paths) {
             .pipe(write);
 
         GET "/$/sources/{ds}/manifests/{commit}" => "getSourceLoadManifest", "Read a source load manifest"
-            .doc("Checks the manifest against its commit annotation. Needs server admin and full Query access on main.")
+            .doc("Checks the manifest against its retained commit digest or source checkpoint. Needs server admin and full Query access on main.")
             .ok("Recorded provenance.", "SourceLoadManifest")
             .errors(&[400, 403, 404, 503])
             .pipe(manifest_commit);
@@ -63,6 +63,13 @@ fn source_manager(p: &mut Paths) {
             .json_req("SourceImportLock")
             .ok("Verified import lock.", "SourceImportLock")
             .errors(&[400, 403, 404, 409, 503]);
+
+        POST "/$/resources/{id}/versions/{version}/lock/propose/{ds}" => "proposeVocabularyLock", "Propose a vocabulary lock change on a review branch"
+            .doc("Verifies a baseline lock and records the proposed closure, pin diff and licence gate results as RDF JSON on an existing non-main branch. Needs server admin and Update access to the proposal graph.")
+            .q_req_str("branch", "An existing review branch other than main.")
+            .json_req("SourceImportLock")
+            .ok("Branch proposal and commit.", "VocabularyLockProposalResult")
+            .pipe(write);
 
         POST "/$/resources/{id}/versions/{version}/bundle/{ds}" => "installVocabularyBundle", "Install pinned vocabulary graphs and prefixes"
             .doc("Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs server admin, Query access and Upload access to every target graph.")
@@ -269,7 +276,10 @@ fn publication(p: &mut Paths) {
             .see("linked-data-publishing")
             .errors(&[400, 404, 408, 429, 503, 507])
     };
-    let cache = headers! { "Cache-Control" => "Private, with storage prohibited." };
+    let cache = headers! {
+        "Cache-Control" => "Private, with storage prohibited.",
+        "Sparkles-License-Warning": license_warning(),
+    };
     let doc_headers = headers! {
         "Cache-Control" => "Private, with storage prohibited.",
         "Content-Disposition" => "Attachment for a static HTML export when download is true.",
@@ -318,6 +328,7 @@ fn publication(p: &mut Paths) {
             .q_str("lang", "Preferred label language.")
             .q_int("limit", "The page size, 1 to 100. The default is 20.")
             .q_int("offset", "The number of matches to skip. Offset plus limit must be at most 10000.")
+            .errors(&[403])
             .json_inline_h("200", "Visible matches and ontology facets.", search_schema, cache.clone()),
     );
 
@@ -326,7 +337,8 @@ fn publication(p: &mut Paths) {
             "required",
             J::Array(required.iter().map(|r| J::String((*r).into())).collect()),
         );
-        op.json_inline_h("200", description, schema, cache.clone())
+        op.errors(&[403])
+            .json_inline_h("200", description, schema, cache.clone())
     };
     let ols_page = |op: Op| {
         op.q_int("page", "The zero-based page number.")
@@ -334,11 +346,16 @@ fn publication(p: &mut Paths) {
             .q_str("lang", "Preferred label language.")
     };
 
-    p.add(ols_reply(
-        begin("/ols4/api", "getOlsIndex", "Discover OLS resources"),
-        "Links to the OLS4-compatible endpoints.",
-        &["_links"],
-    ));
+    p.add(
+        begin("/ols4/api", "getOlsIndex", "Discover OLS resources").json_inline_h(
+            "200",
+            "Links to the OLS4-compatible endpoints.",
+            any_obj()
+                .open_obj()
+                .extra("required", J::Array(vec![J::String("_links".into())])),
+            headers! { "Cache-Control" => "Private, with storage prohibited." },
+        ),
+    );
     for (route, id, title) in [
         ("/ols4/api/search", "searchOlsTerms", "Search OLS terms"),
         ("/ols4/api/select", "selectOlsTerms", "Select OLS terms"),

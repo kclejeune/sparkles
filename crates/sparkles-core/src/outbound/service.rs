@@ -168,7 +168,7 @@ pub(crate) fn open(
     );
     let failed = Arc::default();
     let client = policy
-        .async_client(url, start + allowance, &failed)
+        .async_client(false, url, start + allowance, &failed)
         .map_err(|e| Error::Service(e.to_string()))?;
     let mut request = client
         .post(target)

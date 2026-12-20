@@ -154,6 +154,8 @@ pub(super) struct Fact {
 
 #[derive(Default)]
 pub(super) struct Term {
+    // Request-local graph numbers from authorized rows only.
+    graphs: Vec<usize>,
     pub(super) facts: BTreeSet<Fact>,
 }
 
@@ -204,6 +206,7 @@ pub(super) struct Terms {
     // A catalog resource is visible once at least one authorized triple is witnessed,
     // even when none of its subjects has a named annotation or declaration.
     pub(super) visible: bool,
+    pub(super) witness: Option<usize>,
     pub(super) entries: BTreeMap<String, Term>,
     children: BTreeMap<String, BTreeSet<String>>,
     pub(super) ontology_iri: Option<String>,
@@ -225,6 +228,8 @@ pub(super) struct Read<'a> {
     pub(super) control: Control,
     cancel: Arc<AtomicBool>,
     snapshots: BTreeMap<uuid::Uuid, (Arc<Dataset>, Arc<Snapshot>)>,
+    graph_numbers: BTreeMap<uuid::Uuid, BTreeMap<String, usize>>,
+    included: Vec<bool>,
     work: Arc<AtomicU64>,
     rows: usize,
     pub(super) charge: MemoryCharge,
@@ -246,6 +251,8 @@ impl<'a> Read<'a> {
             control,
             cancel,
             snapshots: BTreeMap::new(),
+            graph_numbers: BTreeMap::new(),
+            included: Vec::new(),
             work: Arc::new(AtomicU64::new(0)),
             rows: 0,
             charge: MemoryCharge::new(
@@ -324,6 +331,78 @@ impl<'a> Read<'a> {
             Kind::Source => {}
         }
         Ok(terms)
+    }
+
+    fn graph_number(
+        &mut self,
+        id: uuid::Uuid,
+        value: Option<TermRef<'_>>,
+    ) -> sparkles::Result<usize> {
+        let graph = match value {
+            Some(TermRef::NamedNode(node)) => node.as_str(),
+            _ => sparkles::sparql::ctx::DEFAULT_GRAPH_IRI,
+        };
+        let numbers = self.graph_numbers.entry(id).or_default();
+        if let Some(&number) = numbers.get(graph) {
+            return Ok(number);
+        }
+        self.charge.charge(192 + graph.len() as u64)?;
+        let number = self.included.len();
+        numbers.insert(graph.to_owned(), number);
+        self.included.push(false);
+        Ok(number)
+    }
+
+    pub(super) fn include(&mut self, term: &Term) {
+        for &number in &term.graphs {
+            self.included[number] = true;
+        }
+    }
+
+    pub(super) fn include_scope(&mut self, terms: &Terms) {
+        if let Some(number) = terms.witness {
+            self.included[number] = true;
+        }
+        for term in terms.entries.values() {
+            self.include(term);
+        }
+    }
+
+    pub(super) fn discovery_license(&self, catalog: &CatalogFile) -> ApiResult<Warning> {
+        for (id, numbers) in &self.graph_numbers {
+            let count = numbers.values().filter(|&&n| self.included[n]).count();
+            if count == 0 {
+                continue;
+            }
+            let (ds, snapshot) = &self.snapshots[id];
+            let cut = DatasetCut {
+                name: &ds.name,
+                main: &ds.store,
+                selected: &ds.store,
+                commit: snapshot.commit,
+                versions: Versions::Current,
+            };
+            let mut includes = |graph: Graphs<'_>| {
+                Ok(match graph {
+                    Graphs::Any => true,
+                    Graphs::Named(g) => numbers.get(g).is_some_and(|&n| self.included[n]),
+                })
+            };
+            let control = export::CheckControl {
+                cancel: Some(&self.cancel),
+                deadline: self.control.deadline,
+            };
+            if cut.blocked_with(
+                &self.st.resources,
+                Some(catalog),
+                &mut includes,
+                Some(count),
+                control,
+            )? {
+                return export::http(self.st.license_policy, true, "ontology-discovery");
+            }
+        }
+        Ok(Warning::default())
     }
 
     pub(super) fn documentation_license(
@@ -476,7 +555,7 @@ impl<'a> Read<'a> {
             snapshot
         };
         let cursor_options = sparkles::sparql::CursorOptions::default();
-        let mut query = "SELECT ?s ?p ?o WHERE { VALUES ?p {".to_owned();
+        let mut query = "SELECT ?s ?p ?o ?g WHERE { VALUES ?p {".to_owned();
         for (predicate, _) in PREDICATES {
             write!(query, " <{predicate}>").expect("write to String");
         }
@@ -505,18 +584,27 @@ impl<'a> Read<'a> {
                         continue;
                     };
                     terms.visible = true;
-                    self.insert(terms, subject.as_str(), predicate.as_str(), object)?;
+                    let graph = self.graph_number(dataset_id, row.get(3)?)?;
+                    // A blank-node object can establish visibility without
+                    // creating a searchable fact.
+                    terms.witness.get_or_insert(graph);
+                    self.insert(terms, subject.as_str(), predicate.as_str(), object, graph)?;
                 }
             }
         }
         if !terms.visible {
-            // The probe only needs a projected constant. Hidden data cannot
+            // The probe keeps a visible graph witness. Hidden data cannot
             // establish visibility or become an index record.
             opts.max_memory_bytes = self.charge.engine_budget()?;
-            let probe = format!("SELECT (1 AS ?witness) WHERE {{ {pattern} }} LIMIT 1");
+            let probe = format!("SELECT ?g (1 AS ?witness) WHERE {{ {pattern} }} LIMIT 1");
             let mut cursor =
                 sparkles::sparql::select_cursor(snapshot, &probe, &opts, &cursor_options)?;
-            terms.visible = cursor.next_batch()?.is_some_and(|batch| !batch.is_empty());
+            if let Some(batch) = cursor.next_batch()?
+                && !batch.is_empty()
+            {
+                terms.visible = true;
+                terms.witness = Some(self.graph_number(dataset_id, batch.row(0)?.get(0)?)?);
+            }
         }
         Ok(())
     }
@@ -527,6 +615,7 @@ impl<'a> Read<'a> {
         subject: &str,
         predicate: &str,
         object: TermRef<'_>,
+        graph: usize,
     ) -> sparkles::Result<()> {
         let Some(&(predicate, field)) = PREDICATES.iter().find(|(iri, _)| *iri == predicate) else {
             return Ok(());
@@ -537,10 +626,14 @@ impl<'a> Read<'a> {
             _ => return Ok(()),
         };
         if !terms.entries.contains_key(subject) {
-            self.charge.charge(160 + subject.len() as u64)?;
+            self.charge.charge(184 + subject.len() as u64)?;
             terms.entries.insert(subject.to_owned(), Term::default());
         }
         let term = terms.entries.get_mut(subject).expect("inserted term");
+        if !term.graphs.contains(&graph) {
+            self.charge.charge(32)?;
+            term.graphs.push(graph);
+        }
         // Each fact owns the lexical form and language. Reserve for B-tree
         // slots, including spare slots, before either text is copied.
         let bytes = 160 + value.len() as u64 + language.map_or(0, str::len) as u64;

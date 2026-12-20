@@ -3801,7 +3801,7 @@ pub struct Store {
     forked_mem: Option<ForkedFrom>,
     catalog: Arc<Mutex<Catalog>>,
     /// commit messages and change digests (lock order: writer, then annotations)
-    annotations: Mutex<crate::annotations::Annotations>,
+    annotations: Arc<Mutex<crate::annotations::Annotations>>,
     /// test hook replacing the wall clock (milliseconds since the epoch)
     clock: Arc<Mutex<Option<Clock>>>,
     /// full-text index, when enabled for this dataset
@@ -4517,7 +4517,9 @@ impl Store {
             replica_holds: Arc::new(ArcSwap::from_pointee(Vec::new())),
             forked_mem: forked_from,
             catalog: Arc::new(Mutex::new(Catalog::memory(root, opts.memory_commit_ring))),
-            annotations: Mutex::new(crate::annotations::Annotations::memory(opts.commit_digests)),
+            annotations: Arc::new(Mutex::new(crate::annotations::Annotations::memory(
+                opts.commit_digests,
+            ))),
             clock: Arc::new(Mutex::new(None)),
             text: Default::default(),
             #[cfg(feature = "text")]
@@ -4568,7 +4570,7 @@ impl Store {
             store.quota.clone(),
             family,
         );
-        set.set_main(&store.current);
+        set.set_main(&store);
         let mut store = store;
         if let Some(mem) = &store.mem_history {
             mem.lock().replay_fences = Some(store.replay_fences.view());
@@ -5299,7 +5301,7 @@ impl Store {
             replica_holds: Arc::new(ArcSwap::from_pointee(Vec::new())),
             forked_mem: None,
             catalog: Arc::new(Mutex::new(catalog)),
-            annotations: Mutex::new(annotations),
+            annotations: Arc::new(Mutex::new(annotations)),
             clock: Arc::new(Mutex::new(None)),
             text: Default::default(),
             #[cfg(feature = "text")]
@@ -5364,7 +5366,7 @@ impl Store {
             set.note_merges(store.dataset_id(), &recs, true);
             store.install_branch_holds(&set);
             if store.branching.ident.is_none() {
-                set.set_main(&store.current);
+                set.set_main(&store);
             }
         }
         store.recover_text_pins();
@@ -7061,6 +7063,11 @@ impl Store {
             }
             cutoff
         };
+        // Fence older readers and publish the source bindings before either
+        // log can lose the evidence needed to compute them.
+        if let Some(current) = self.checkpoint_sources(cutoff)? {
+            self.publish_source_checkpoint(current)?;
+        }
         let n = self.catalog.lock().prune_before(cutoff)?;
         {
             let mut a = self.annotations.lock();
@@ -7360,11 +7367,11 @@ impl Store {
     }
 
     /// In-memory stores keep annotations only for the commits their catalog keeps.
-    fn forget_annotations(&self) {
+    fn forget_annotations(&self, commit: &CommitInfo) {
         if self.root.is_none()
             && let Some(first) = self.catalog.lock().first()
         {
-            self.annotations.lock().forget_before(first.seq);
+            self.annotations.lock().forget_before(first.seq, commit);
         }
     }
 

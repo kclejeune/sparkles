@@ -36455,6 +36455,150 @@
         ],
         "type": "object"
       },
+      "VocabularyLockProposalResult": {
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "graph": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "proposal": {
+            "additionalProperties": false,
+            "properties": {
+              "added": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "pin": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "resource": {
+                          "type": "string"
+                        },
+                        "version": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "resource",
+                        "version"
+                      ],
+                      "type": "object"
+                    },
+                    "sha256": {
+                      "pattern": "^[0-9a-f]{64}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pin",
+                    "sha256"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "base": {
+                "$ref": "#/components/schemas/SourceImportLock"
+              },
+              "format": {
+                "const": 1,
+                "type": "integer"
+              },
+              "gates": {
+                "additionalProperties": false,
+                "properties": {
+                  "lockVerified": {
+                    "type": "boolean"
+                  },
+                  "redistribution": {
+                    "enum": [
+                      "allow",
+                      "warn",
+                      "refuse"
+                    ],
+                    "type": "string"
+                  },
+                  "termsAccepted": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "lockVerified",
+                  "termsAccepted",
+                  "redistribution"
+                ],
+                "type": "object"
+              },
+              "kind": {
+                "const": "vocabulary-lock-proposal"
+              },
+              "proposed": {
+                "$ref": "#/components/schemas/SourceImportLock"
+              },
+              "removed": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "pin": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "resource": {
+                          "type": "string"
+                        },
+                        "version": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "resource",
+                        "version"
+                      ],
+                      "type": "object"
+                    },
+                    "sha256": {
+                      "pattern": "^[0-9a-f]{64}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "pin",
+                    "sha256"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "format",
+              "kind",
+              "base",
+              "proposed",
+              "added",
+              "removed",
+              "gates"
+            ],
+            "type": "object"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/Receipt"
+          }
+        },
+        "required": [
+          "branch",
+          "id",
+          "graph",
+          "receipt",
+          "proposal"
+        ],
+        "type": "object"
+      },
       "VocabularyPut": {
         "additionalProperties": false,
         "description": "A governed vocabulary's settings.",
@@ -50309,6 +50453,15 @@
               "Cache-Control": {
                 "description": "Private, with storage prohibited.",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
                   "type": "string"
                 }
               }
@@ -64853,6 +65006,120 @@
         "x-sparkles-permission": "server-admin"
       }
     },
+    "/$/resources/{id}/versions/{version}/lock/propose/{ds}": {
+      "post": {
+        "description": "Verifies a baseline lock and records the proposed closure, pin diff and licence gate results as RDF JSON on an existing non-main branch. Needs server admin and Update access to the proposal graph.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
+        },
+        "operationId": "proposeVocabularyLock",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "$ref": "#/components/parameters/version"
+          },
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "An existing review branch other than main.",
+            "in": "query",
+            "name": "branch",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/ifMatch"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceImportLock"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VocabularyLockProposalResult"
+                }
+              }
+            },
+            "description": "Branch proposal and commit."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Propose a vocabulary lock change on a review branch",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-permission": "write and server-admin"
+      }
+    },
     "/$/resources/{id}/versions/{version}/recipe": {
       "get": {
         "description": "Builds a recipe from the version's graph sources. Needs server admin.",
@@ -67628,7 +67895,7 @@
     },
     "/$/sources/{ds}/manifests/{commit}": {
       "get": {
-        "description": "Checks the manifest against its commit annotation. Needs server admin and full Query access on main.",
+        "description": "Checks the manifest against its retained commit digest or source checkpoint. Needs server admin and full Query access on main.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
         },
@@ -71381,6 +71648,15 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
               }
             }
           },
@@ -71476,6 +71752,15 @@
               "Cache-Control": {
                 "description": "Private, with storage prohibited.",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
                   "type": "string"
                 }
               }
@@ -71615,6 +71900,15 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
               }
             }
           },
@@ -71714,6 +72008,15 @@
               "Cache-Control": {
                 "description": "Private, with storage prohibited.",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
                   "type": "string"
                 }
               }
@@ -71833,6 +72136,15 @@
               "Cache-Control": {
                 "description": "Private, with storage prohibited.",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
                   "type": "string"
                 }
               }
@@ -71993,6 +72305,15 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
               }
             }
           },
@@ -72151,6 +72472,15 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
+                  "type": "string"
+                }
               }
             }
           },
@@ -72299,6 +72629,15 @@
               "Cache-Control": {
                 "description": "Private, with storage prohibited.",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-License-Warning": {
+                "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+                "schema": {
+                  "enum": [
+                    "license-policy-warning"
+                  ],
                   "type": "string"
                 }
               }

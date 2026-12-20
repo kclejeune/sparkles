@@ -651,6 +651,24 @@ impl Download {
         self.0.status()
     }
 
+    /// A resumed download must cover the requested suffix of a known representation.
+    pub fn suffix_size(&self, offset: u64) -> Option<u64> {
+        let mut headers = self
+            .0
+            .headers()
+            .get_all(reqwest::header::CONTENT_RANGE)
+            .iter();
+        let range = headers.next()?.to_str().ok()?.strip_prefix("bytes ")?;
+        let (span, total) = range.split_once('/')?;
+        let (first, last) = span.split_once('-')?;
+        let total: u64 = total.parse().ok()?;
+        (headers.next().is_none()
+            && first.parse::<u64>().ok()? == offset
+            && offset < total
+            && last.parse::<u64>().ok()? == total - 1)
+            .then_some(total)
+    }
+
     pub async fn chunk(&mut self) -> crate::Result<Option<impl AsRef<[u8]>>> {
         match self.0.chunk().await {
             Ok(chunk) => Ok(chunk),
@@ -1010,7 +1028,7 @@ impl OutboundPolicy {
         abort: Option<AbortCheck>,
         deadline: Instant,
     ) -> reqwest::Result<reqwest::blocking::Client> {
-        let redirect = self.redirect_policy(failed, redirected.clone());
+        let redirect = self.redirect_policy(failed, redirected.clone(), false);
         let mut b = reqwest::blocking::Client::builder()
             .connect_timeout(self.connect_timeout)
             .timeout(self.timeout)
@@ -1039,6 +1057,7 @@ impl OutboundPolicy {
         &self,
         failed: &Arc<Mutex<Option<Failure>>>,
         redirected: Arc<AtomicBool>,
+        authenticated: bool,
     ) -> reqwest::redirect::Policy {
         let (p, slot, max) = (self.clone(), failed.clone(), self.max_redirects);
         let custom = self.tls.is_custom();
@@ -1050,6 +1069,11 @@ impl OutboundPolicy {
                 let message = format!("more than {max} redirects");
                 *slot.lock() = Some(Failure::Failed(message.clone()));
                 return a.error(message);
+            }
+            // A source token authorizes exactly one distribution URL. Even a
+            // same-origin redirect can target a different tenant.
+            if authenticated {
+                return a.error("credentialed downloads do not follow redirects");
             }
             // the TLS options were given for the first server only
             if custom
@@ -1082,6 +1106,7 @@ impl OutboundPolicy {
 
     fn async_client(
         &self,
+        authenticated: bool,
         url: &str,
         deadline: Instant,
         failed: &Arc<Mutex<Option<Failure>>>,
@@ -1089,7 +1114,7 @@ impl OutboundPolicy {
         let redirected = Arc::new(AtomicBool::new(false));
         let mut builder = reqwest::Client::builder()
             .connect_timeout(self.connect_timeout)
-            .redirect(self.redirect_policy(failed, redirected.clone()))
+            .redirect(self.redirect_policy(failed, redirected.clone(), authenticated))
             .no_proxy()
             .no_gzip()
             .no_brotli()
@@ -1122,6 +1147,17 @@ impl OutboundPolicy {
     /// caller owns the response budget and may drop either a pending send or a body
     /// read to abort it, including while the connection is idle.
     pub async fn open_download(&self, url: &str, deadline: Instant) -> crate::Result<Download> {
+        self.open_source_download(url, deadline, 0, None).await
+    }
+
+    /// Apply the usual destination checks to fresh and resumed source requests.
+    pub async fn open_source_download(
+        &self,
+        url: &str,
+        deadline: Instant,
+        offset: u64,
+        bearer: Option<&str>,
+    ) -> crate::Result<Download> {
         #[cfg(any(test, feature = "failpoints"))]
         if probe::intercept(url) {
             return Err(crate::Error::invalid("owned test refused outbound send"));
@@ -1129,8 +1165,28 @@ impl OutboundPolicy {
         let failure = |f: Failure| crate::Error::Invalid(f.to_string());
         let u = self.check_url(url).map_err(failure)?;
         let failed = Arc::new(Mutex::new(None));
-        let client = self.async_client(url, deadline, &failed)?;
-        let mut request = client.get(u).header("Accept", "*/*");
+        if bearer.is_some()
+            && (self.tls.insecure_skip_verify
+                || (u.scheme() != "https"
+                    && !u
+                        .host_str()
+                        .is_some_and(|s| ip_of_host(s).is_some_and(|ip| ip.is_loopback()))))
+        {
+            return Err(crate::Error::invalid(
+                "source credentials require verified HTTPS or loopback",
+            ));
+        }
+        let client = self.async_client(bearer.is_some(), url, deadline, &failed)?;
+        let mut request = client
+            .get(u)
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity");
+        if offset != 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        if let Some(token) = bearer {
+            request = request.bearer_auth(token);
+        }
         if let Some(hook) = HOOK.get() {
             let mut headers = Vec::new();
             hook(&mut |k, v| headers.push((k.to_string(), v.to_string())));
@@ -1626,7 +1682,7 @@ pub(crate) fn post_json_controlled(
     let target = policy.check_url(url)?;
     let failed = Arc::default();
     let client = policy
-        .async_client(url, until, &failed)
+        .async_client(false, url, until, &failed)
         .map_err(|e| Failure::Failed(e.to_string()))?;
     let mut request = client
         .post(target)
