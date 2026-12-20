@@ -1430,14 +1430,21 @@ the planner starts at the tree centroid and joins each connected branch
 to the accumulated result on a shared key. The hub appears once, so
 duplicate bindings keep their multiplicity. No Cartesian product is
 needed between branches. The planner builds this chain iteratively and
-checks its depth before and during construction. The stack allowance for
-mixed groups includes a possible join and sort per branch.
+checks its depth before and during construction. Under a query memory
+budget, each join reserves its construction peak before copying the
+variable lists and distinct counts. The plan keeps credit for the new
+join and any input sorts.
 
-A fully bound, single-row `VALUES` input wider than 128 columns splits
+A fully bound, single-row `VALUES` input wider than 128 columns can split
 into projections of up to four columns with one column in common between
-neighbours. Their natural join reconstructs the one binding. This uses
-extra plan storage for the overlapping columns and keeps the degree of
-each projection at most eight. Inputs with multiple rows or unbound
+neighbours. If another intact input already holds every column, the
+planner joins the row once. Otherwise the natural join of the projections
+reconstructs the one binding. The overlap uses extra plan storage and
+keeps the degree of each projection at most eight. The stack allowance
+for mixed groups includes a possible join and sort for every branch,
+including each potential projection. A binding can reduce a table to
+one fully bound row, so the depth walk uses the original column count
+before the planner decides whether to split. Inputs with multiple rows or unbound
 values stay intact. If the resulting chain exceeds the plan depth limit,
 planning returns a depth error.
 

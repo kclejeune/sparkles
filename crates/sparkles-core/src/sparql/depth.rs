@@ -615,13 +615,28 @@ impl Walk {
             | GraphPattern::Unfold {
                 inner, expression, ..
             } => self.pattern(inner, n).max(self.expr(expression, n)),
-            GraphPattern::Values { bindings, .. } => bindings
-                .iter()
-                .flatten()
-                .flatten()
-                .map(|t| self.ground(t, n))
-                // the planner joins a VALUES block, with a sort
-                .fold(if self.bgp { d.saturating_add(2) } else { d }, usize::max),
+            GraphPattern::Values {
+                variables,
+                bindings,
+            } => {
+                if self.bgp && !bindings.is_empty() {
+                    // Substitution can leave one fully bound row even if
+                    // the original table has several rows or UNDEF. A
+                    // projection can cost a join and a sort on a hub.
+                    let parts = super::joinorder::singleton_parts(variables.len());
+                    self.extra.set(
+                        self.extra
+                            .get()
+                            .saturating_add((parts - 1).saturating_mul(2)),
+                    );
+                }
+                bindings
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .map(|t| self.ground(t, n))
+                    .fold(if self.bgp { d.saturating_add(2) } else { d }, usize::max)
+            }
             GraphPattern::OrderBy { inner, expression } => expression
                 .iter()
                 .map(|e| match e {

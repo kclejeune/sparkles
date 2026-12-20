@@ -606,3 +606,95 @@ fn wide_hub_joins_each_thirteen_pattern_star_on_its_key() {
         );
     }
 }
+
+/// The intact VALUES input holds every column in the singleton. Splitting
+/// the latter used to add a long sequence of joins below the depth check.
+#[test]
+fn wide_singleton_beside_an_intact_hub_respects_the_stack_bound() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let width = 900;
+    let vars: String = (0..width).map(|i| format!("?v{i} ")).collect();
+    let row = "<urn:s> ".repeat(width);
+    let branches: String = (0..127)
+        .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+        .collect();
+    for (extra_var, extra_value) in [("", ""), ("?extra", "<urn:s>")] {
+        let q = format!(
+            "SELECT ?v0 WHERE {{
+            VALUES ({vars}?z) {{ ({row}UNDEF) }}
+            VALUES ({vars}{extra_var}) {{ ({row}{extra_value}) }}
+            {branches} }}"
+        );
+        let bound = depth::check_query(&parse_query(&q, None, &[]).unwrap()).unwrap();
+        depth::with_stack(bound, || {
+            let tree = plan(&store.snapshot(), &q, Optimizations::ALL);
+            assert!(tree.depth() <= bound, "{} > {bound}", tree.depth());
+            assert_connected(&tree);
+            if extra_var.is_empty() {
+                assert!(
+                    tree.depth() <= 260,
+                    "unnecessary projection chain of depth {}",
+                    tree.depth()
+                );
+            } else {
+                // This singleton is not covered. The walk has to allow
+                // for its projections even before it knows the join order.
+                assert!(bound >= 2 * (width / 3));
+            }
+        });
+    }
+}
+
+#[test]
+fn wide_hub_charges_retained_join_metadata_while_planning() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let width = 513;
+    let vars: String = (0..width).map(|i| format!("?v{i} ")).collect();
+    let row = "<urn:s> ".repeat(width);
+    let branches: String = (0..width)
+        .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+        .collect();
+    let q = format!("SELECT ?v0 WHERE {{ VALUES ({vars}) {{ ({row}) ({row}) }} {branches} }}");
+    let parsed = parse_query(&q, None, &[]).unwrap();
+    let bound = depth::check_query(&parsed).unwrap();
+    depth::with_stack(bound, || {
+        for limit in [2 << 20, 64 << 20] {
+            let (pattern, dataset, base) = split(&parsed);
+            let opts = QueryOptions {
+                max_memory_bytes: Some(limit),
+                no_cache: true,
+                ..Default::default()
+            };
+            let ctx = make_ctx(store.snapshot(), &opts, dataset, base).unwrap();
+            let result = Planner::new(&ctx).plan(pattern, &ActiveGraph::Default, Vec::new());
+            if limit == 2 << 20 {
+                assert!(
+                    matches!(result, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory)
+                );
+                assert_eq!(ctx.plan_lease_count(), 0);
+            } else {
+                let tree = result.unwrap();
+                assert_connected(&tree);
+                // Even just the two variable lists span every key at each join.
+                assert!(
+                    ctx.live_bytes()
+                        >= (2 * width * width * size_of::<super::table::VarId>()) as u64
+                );
+            }
+        }
+    });
+}

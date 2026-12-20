@@ -2,7 +2,7 @@
 //! of a variable form a chain. A quad has at most eight neighbours, so a
 //! balanced edge cut keeps both halves connected. Wider inputs (VALUES,
 //! subqueries and OPTIONAL) can require joining branches one by one.
-use super::{Expr, FxHashMap, Node, PlanCredit, Planner, Result, VarId};
+use super::{Charge, Expr, FxHashMap, Node, PlanCredit, Planner, Result, VarId};
 use crate::sparql::{depth, plan::Kind, table::Table};
 
 const NONE: usize = usize::MAX;
@@ -20,6 +20,7 @@ struct Group<'a> {
     parent: Vec<usize>,
     size: Vec<usize>,
     stack: Vec<usize>,
+    retained: Option<Charge<'a>>,
 }
 
 pub(super) fn order(
@@ -30,7 +31,7 @@ pub(super) fn order(
     split_singletons(pl, items)?;
     let n = items.len();
     let slots = items.iter().map(|paths| paths[0].vars.len()).sum::<usize>();
-    let _credit = PlanCredit::new(pl, super::GROUP_PHASE, |layout| {
+    let credit = PlanCredit::new(pl, super::GROUP_PHASE, |layout| {
         layout.map::<VarId, usize>(slots)?;
         layout.slots::<Link>(slots.saturating_mul(2))?;
         layout.slots::<usize>(n.saturating_mul(5))
@@ -55,15 +56,48 @@ pub(super) fn order(
             }
         }
     }
-    Group {
+    // One charge for the group. A failed build releases it with the
+    // partial plan. Only a completed plan transfers it to its owner.
+    let mut group = Group {
+        retained: credit.plan.as_ref().map(Charge::part),
         items,
         head,
         links,
         parent: vec![0; n],
         size: vec![0; n],
         stack: Vec::with_capacity(n),
+    };
+    let node = group.build(pl, &mut order, filters, None, 1)?;
+    pl.retain_plan_scratch(group.retained)?;
+    Ok(node)
+}
+
+fn singleton(paths: &[Node]) -> Option<&Table> {
+    let [node] = paths else { return None };
+    let Kind::Values(table) = &node.kind else {
+        return None;
+    };
+    (table.len == 1 && node.certain.len() == table.vars.len()).then_some(table)
+}
+
+/// An intact input holding all the singleton's keys already connects its
+/// branches. Splitting would turn one keyed join into a chain along it.
+fn covered(pl: &Planner, items: &[Vec<Node>], vars: &[VarId]) -> Result<bool> {
+    for paths in items {
+        let other = &paths[0].vars;
+        if other.len() < vars.len() || singleton(paths).is_some() {
+            continue;
+        }
+        pl.ctx.check()?;
+        let _credit = PlanCredit::new(pl, super::GROUP_PHASE, |layout| {
+            layout.map::<VarId, ()>(other.len())
+        })?;
+        let keys = super::plan::VarSet::new(other, vars.len());
+        if vars.iter().all(|v| keys.contains(v)) {
+            return Ok(true);
+        }
     }
-    .build(pl, &mut order, filters, None, 1)
+    Ok(false)
 }
 
 /// A fully bound singleton is the natural join of overlapping projections
@@ -71,18 +105,22 @@ pub(super) fn order(
 /// binding has a bounded-degree representation. Never factor a bag of rows
 /// this way: joining projections could mix tuples or multiply duplicates.
 fn split_singletons(pl: &Planner, items: &mut Vec<Vec<Node>>) -> Result<()> {
-    for i in 0..items.len() {
-        let [node] = items[i].as_slice() else {
-            continue;
-        };
-        let Kind::Values(table) = &node.kind else {
+    let original = items.len();
+    let widest_intact = items
+        .iter()
+        .filter(|paths| singleton(paths).is_none())
+        .map(|paths| paths[0].vars.len())
+        .max()
+        .unwrap_or(0);
+    for i in 0..original {
+        let Some(table) = singleton(&items[i]) else {
             continue;
         };
         let width = table.vars.len();
-        if width <= super::WIDE || table.len != 1 || node.certain.len() != width {
+        let parts = super::singleton_parts(width);
+        if parts == 1 || (width <= widest_intact && covered(pl, &items[..original], &table.vars)?) {
             continue;
         }
-        let parts = (width - 1).div_ceil(3);
         let credit = PlanCredit::new(pl, super::GROUP_PHASE, |layout| {
             layout.slots::<Vec<Node>>(items.len() + parts - 1)?;
             layout.slots::<Node>(parts)?;
@@ -216,7 +254,10 @@ impl Group<'_> {
             let (a, b) = order.split_at_mut(cut);
             let left = self.build(pl, a, filters, Some(key), depth + 1)?;
             let right = self.build(pl, b, filters, Some(key), depth + 1)?;
-            return pl.place_filters(super::cheapest_step(left, right, pl)?, filters);
+            return pl.place_filters(
+                super::cheapest_step(left, right, pl, self.retained.as_ref())?,
+                filters,
+            );
         }
 
         // A cut between independent branches would require a Cartesian
@@ -240,7 +281,10 @@ impl Group<'_> {
                 (order.len(), self.parent_key(hub))
             };
             let branch = self.build(pl, &mut order[pos..next], filters, Some(edge), depth + 1)?;
-            acc = pl.place_filters(super::cheapest_step(acc, branch, pl)?, filters)?;
+            acc = pl.place_filters(
+                super::cheapest_step(acc, branch, pl, self.retained.as_ref())?,
+                filters,
+            )?;
             depth::check_plan(depth - 1 + acc.depth())?;
             pos = next;
         }
