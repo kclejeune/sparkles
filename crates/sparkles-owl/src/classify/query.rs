@@ -759,12 +759,10 @@ impl Saturation {
     /// Visits the named object properties (`object`) or data properties of the last
     /// saturated run's role table, each with whether the table puts it under the bottom
     /// property and its named superproperties of the same kind, itself left out, in no
-    /// order and possibly repeated (spec F24, roadmap item 1380). Every subsumption
-    /// visited is entailed, since the role table closes the told `SubObjectPropertyOf`,
-    /// `SubDataPropertyOf`, equivalence and inverse axioms, and the table is that told
-    /// closure, so a subsumption that only follows from a property's emptiness through an
-    /// unsatisfiable domain or range, or from a chain through a reflexive property, can be
-    /// missing. A property no axiom of the last run mentions can be visited with no
+    /// order and possibly repeated (spec F24, roadmap item 1380).
+    /// The role table includes the closure of told inclusions and equivalences,
+    /// inverses and chain inclusions derived from reflexivity. Inclusions due
+    /// solely to unsatisfiable domains or ranges can be absent. A property no axiom of the last run mentions can be visited with no
     /// superproperties, so a caller filters the names by its ontology's signature.
     ///
     /// Nothing is copied or allocated: the visitor borrows the names, and allocates and

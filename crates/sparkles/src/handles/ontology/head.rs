@@ -13,7 +13,7 @@
 //! The head answers only when it can show that the full read's answer is a function of
 //! its fragment, and opens the ontology otherwise. The rule is an allow-list on every node
 //! the answer rests on. An ontology node holds only its type, imports, version IRIs and
-//! annotations (rule A1). A reifier is a blank node with one source and one type, which
+//! annotations (rule A1). A reifier has one source and only annotation or axiom types, which
 //! nothing else names, holding only its source, property, target and annotations (A2), and
 //! the property it reifies is an annotation predicate or a root's role (A3). Any other
 //! triple on such a node, another type or a reification of another kind opens the
@@ -41,7 +41,7 @@ use std::sync::Arc;
 pub const MAX_NODES: usize = 1000;
 /// The most quads the header fragment holds, its context included.
 pub const MAX_FRAGMENT: usize = 100_000;
-/// The most reified `rdf:type` triples the counts map.
+/// The most reified declarations the counts map.
 pub const MAX_REIFIED: usize = 10_000;
 
 /// The types that make an IRI a property of OWL, directly or by the OWL 1 rules.
@@ -95,6 +95,11 @@ impl Ontologies {
     /// [`open`](Self::open) and [`Opened::summary`](super::Opened::summary) give for the
     /// header, the entity counts, the graphs and the imports, from bounded reads.
     pub fn head(&self, req: &OntologyRequest, opts: &QueryOptions) -> Result<Head> {
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.head(effective, controls)
+            });
+        }
         req.validate()?;
         let (snap, opts) = self.state(req, opts)?;
         self.head_at(&snap, req, &opts)
@@ -141,11 +146,12 @@ impl Ontologies {
             .collect();
         let inferences = self.inferences_of(&graphs, &graph_ids, &view, record.as_ref(), opts)?;
         check(opts)?;
-        let r = Reader::new(&view, &graph_ids, requested, req.mode, opts)?;
-        let read = match r.usual()? {
+        let mut r = Reader::new(&view, &graph_ids, requested, req.mode, opts)?;
+        let read = match r.collect_declarations()? && r.usual()? {
             false => None,
             true => match r.header()? {
-                Some(h) => r.entities()?.map(|e| (h, e)),
+                Some(h) if !r.exhausted() => r.entities()?.map(|e| (h, e)),
+                Some(_) => None,
                 None => None,
             },
         };
@@ -224,6 +230,8 @@ struct Reader<'a> {
     reserved: FxHashSet<Id>,
     rdf_type: Option<Id>,
     n: Cell<usize>,
+    bounded: Cell<bool>,
+    declarations: FxHashMap<Id, FxHashSet<Id>>,
 }
 
 impl<'a> Reader<'a> {
@@ -251,6 +259,8 @@ impl<'a> Reader<'a> {
             reserved: FxHashSet::default(),
             rdf_type: snap.lookup_iri(vocab::RDF_TYPE),
             n: Cell::new(0),
+            bounded: Cell::new(false),
+            declarations: FxHashMap::default(),
         };
         for p in vocab::STRUCTURAL_PREDICATES
             .iter()
@@ -283,6 +293,8 @@ impl<'a> Reader<'a> {
             })?;
             r.terminological.extend(declared);
         }
+        r.n.set(0);
+        r.bounded.set(true);
         Ok(r)
     }
 
@@ -295,11 +307,6 @@ impl<'a> Reader<'a> {
             return Ok(true);
         };
         let kinds: FxHashSet<Id> = PROPERTY_TYPES.iter().filter_map(|p| self.id(p)).collect();
-        let (src, prop, tgt) = (
-            self.id(vocab::OWL_ANNOTATED_SOURCE),
-            self.id(vocab::OWL_ANNOTATED_PROPERTY),
-            self.id(vocab::OWL_ANNOTATED_TARGET),
-        );
         for p in vocab::STRUCTURAL_PREDICATES
             .iter()
             .chain([&vocab::RDF_TYPE])
@@ -310,31 +317,14 @@ impl<'a> Reader<'a> {
                 typed |= kinds.contains(&q[2]);
                 Ok(!typed)
             })?;
-            if typed {
+            if typed
+                || self.exhausted()
+                || self
+                    .declarations
+                    .get(&p)
+                    .is_some_and(|ts| !ts.is_disjoint(&kinds))
+            {
                 return Ok(false);
-            }
-            let (Some(src), Some(prop), Some(tgt)) = (src, prop, tgt) else {
-                continue;
-            };
-            let mut reifiers = Vec::new();
-            self.each(Perm::Pos, &[src.0, p.0], |q| {
-                reifiers.push(q[0]);
-                Ok(reifiers.len() <= MAX_REIFIED)
-            })?;
-            if reifiers.len() > MAX_REIFIED {
-                return Ok(false);
-            }
-            for r in reifiers {
-                let mut typing = false;
-                let mut target = false;
-                self.each(Perm::Spo, &[r.0], |q| {
-                    typing |= q[1] == prop && q[2] == t;
-                    target |= q[1] == tgt && kinds.contains(&q[2]);
-                    Ok(true)
-                })?;
-                if typing && target {
-                    return Ok(false);
-                }
             }
         }
         Ok(true)
@@ -358,6 +348,10 @@ impl<'a> Reader<'a> {
             || (Some(q[1]) == self.rdf_type && self.structural.contains(&q[2]))
     }
 
+    fn exhausted(&self) -> bool {
+        self.bounded.get() && self.n.get() > MAX_FRAGMENT
+    }
+
     /// Each quad of the graphs read whose key in `perm` starts with `prefix`, until `f`
     /// returns `false`.
     fn each(
@@ -370,6 +364,11 @@ impl<'a> Reader<'a> {
         let (graphs, opts, n) = (&self.graphs, self.opts, &self.n);
         let mut one = |q: [Id; 4]| -> Result<bool> {
             n.set(n.get() + 1);
+            // Charge even out-of-scope and non-terminological rows. A failed
+            // probe invalidates the entire fragment, including negative answers.
+            if self.exhausted() {
+                return Ok(false);
+            }
             if n.get().is_multiple_of(4096) {
                 check(opts)?;
             }
@@ -407,7 +406,7 @@ impl<'a> Reader<'a> {
             }
             Ok(true)
         })?;
-        Ok((!over).then_some(out))
+        Ok((!over && !self.exhausted()).then_some(out))
     }
 
     /// Add the kept `rdf:type` quads of every IRI the fragment uses, as context, or
@@ -418,8 +417,6 @@ impl<'a> Reader<'a> {
         let Some(t) = self.rdf_type else {
             return Ok(true);
         };
-        let src = self.id(vocab::OWL_ANNOTATED_SOURCE);
-        let prop = self.id(vocab::OWL_ANNOTATED_PROPERTY);
         let mut used: Vec<Id> = f
             .quads
             .iter()
@@ -429,24 +426,13 @@ impl<'a> Reader<'a> {
         used.sort_unstable();
         used.dedup();
         for id in used {
-            if let (Some(src), Some(prop)) = (src, prop) {
-                let mut reifiers = Vec::new();
-                self.each(Perm::Pos, &[src.0, id.0], |q| {
-                    if !f.visited.contains(&q[0]) {
-                        reifiers.push(q[0]);
-                    }
-                    Ok(reifiers.len() <= MAX_REIFIED)
-                })?;
-                if reifiers.len() > MAX_REIFIED {
-                    return Ok(false);
-                }
-                for r in reifiers {
-                    let mut typing = false;
-                    self.each(Perm::Spo, &[r.0, prop.0, t.0], |_| {
-                        typing = true;
-                        Ok(false)
-                    })?;
-                    if typing {
+            // An annotated declaration that repeats a direct type
+            // cannot add a kind to the context of the header.
+            if !f.visited.contains(&id)
+                && let Some(types) = self.declarations.get(&id)
+            {
+                for &ty in types {
+                    if !self.typed(id, Some(ty))? {
                         return Ok(false);
                     }
                 }
@@ -466,7 +452,15 @@ impl<'a> Reader<'a> {
     }
 
     /// The ontology the reverse mapping reads from `f`.
-    fn map(&self, f: &Fragment) -> read::Ontology {
+    fn map(&self, mut f: Fragment) -> read::Ontology {
+        // read_store takes rdf:type owl:Axiom from the POS index. A nested
+        // axiom and its parent can both consume the same annotation, so the
+        // mapper must see their type triples in subject and graph order.
+        // Leave the other rows in their original relative order.
+        if let (Some(t), Some(axiom)) = (self.rdf_type, self.id(vocab::OWL_AXIOM)) {
+            f.quads
+                .sort_by_key(|q| (q[1] == t && q[2] == axiom).then_some((q[0], q[3])));
+        }
         let mut triples = Vec::with_capacity(f.quads.len());
         let mut graph_of = Vec::with_capacity(f.quads.len());
         for q in &f.quads {
@@ -515,7 +509,7 @@ impl<'a> Reader<'a> {
         if !self.add_reifiers(&mut f, &roots)? || !self.add_types(&mut f)? {
             return Ok(None);
         }
-        Ok(Some(self.map(&f).header))
+        Ok(Some(self.map(f).header))
     }
 
     /// An annotation predicate: one the full read reads that is neither structural nor a
@@ -564,14 +558,13 @@ impl<'a> Reader<'a> {
 
     /// Rules A2 and A3 of the closure for `r`, a node that names a root or another
     /// reifier as `owl:annotatedSource`, whose source is the root of kind `root` or a
-    /// reifier (`None`). `r` is a blank node with one source that nothing else names, typed
-    /// `owl:Annotation`, or `owl:Axiom` when it reifies a root's triple, and nothing else.
+    /// reifier (`None`). `r` has one source and no structural role other than annotation or axiom.
     /// Its other triples that the full read reads are annotations, and the property it
     /// reifies is an annotation predicate, `rdf:type` of a root with a structural type, or
     /// `owl:imports` or `owl:versionIRI` of an ontology node, so that its main triple is
     /// one the fragment holds.
     fn reifier(&self, r: Id, root: Option<Root>) -> Result<bool> {
-        if !self.is_bnode(r) || !self.unreferenced(r)? {
+        if !self.unreferenced(r)? {
             return Ok(false);
         }
         let (src, prop, tgt) = (
@@ -588,6 +581,7 @@ impl<'a> Reader<'a> {
         let mut sources: FxHashSet<Id> = FxHashSet::default();
         // whether every target is a structural type, without keeping the targets
         let mut structural_targets = true;
+        let mut other_predicates = FxHashSet::default();
         let mut typing = false;
         let mut ok = true;
         self.each(Perm::Spo, &[r.0], |q| {
@@ -605,20 +599,43 @@ impl<'a> Reader<'a> {
                 true
             } else if Some(q[1]) == prop {
                 typing |= Some(q[2]) == self.rdf_type;
-                self.annotation_predicate(q[2])
+                if self.annotation_predicate(q[2])
                     || (root.is_some() && Some(q[2]) == self.rdf_type)
                     || (root == Some(Root::Ontology) && header_roles.contains(&q[2]))
+                {
+                    true
+                } else if self.is_iri(q[2]) && !self.reserved.contains(&q[2]) {
+                    other_predicates.insert(q[2]);
+                    true
+                } else {
+                    false
+                }
             } else if Some(q[1]) == tgt {
                 structural_targets &= self.structural.contains(&q[2]);
                 true
             } else {
                 !self.kept(&q) || self.annotation_predicate(q[1])
             };
-            // a second source or type already fails, so the sets stay small
-            Ok(ok && sources.len() <= 1 && types.len() <= 1)
+            // Table 10 and Table 17 independently recognize blank nodes
+            // typed Annotation and Axiom. Neither consumes an untyped or IRI
+            // node. All outgoing annotation triples are in this fragment.
+            Ok(ok && sources.len() <= 1 && types.len() <= 2)
         })?;
-        if !ok || sources.len() != 1 || types.len() != 1 {
+        if !ok || sources.len() != 1 || self.exhausted() {
             return Ok(false);
+        }
+        // A custom predicate with no main triple cannot bring a triple from
+        // outside the fragment into the mapping, even across graphs.
+        let source = sources.into_iter().next().expect("one source");
+        for property in other_predicates {
+            let mut present = false;
+            self.each(Perm::Spo, &[source.0, property.0], |_| {
+                present = true;
+                Ok(false)
+            })?;
+            if present || self.exhausted() {
+                return Ok(false);
+            }
         }
         // a reified type triple whose type is not structural is a main triple that
         // `read_store` reads outside the fragment, and the choice of the header reads every
@@ -626,9 +643,9 @@ impl<'a> Reader<'a> {
         if typing && !structural_targets {
             return Ok(false);
         }
-        let ty = types.into_iter().next();
-        Ok(ty == annotation && annotation.is_some()
-            || ty == axiom && axiom.is_some() && root.is_some())
+        Ok(types
+            .iter()
+            .all(|&ty| Some(ty) == annotation || Some(ty) == axiom))
     }
 
     /// Add to `f` the kept quads of every node that names a root of `roots` or another
@@ -646,9 +663,9 @@ impl<'a> Reader<'a> {
             let mut reifiers = Vec::new();
             self.each(Perm::Pos, &[src.0, x.0], |q| {
                 reifiers.push(q[0]);
-                Ok(reifiers.len() <= MAX_REIFIED)
+                Ok(reifiers.len() <= MAX_FRAGMENT)
             })?;
-            if reifiers.len() > MAX_REIFIED {
+            if self.exhausted() || reifiers.len() > MAX_FRAGMENT {
                 return Ok(false);
             }
             reifiers.sort_unstable();
@@ -731,12 +748,10 @@ impl<'a> Reader<'a> {
         let mut out: BTreeMap<EntityKind, usize> = BTreeMap::new();
         // the subjects of reified type triples: an annotated declaration is an axiom of
         // its own, so these are counted by mapping their fragment
-        let Some(reified) = self.reified()? else {
-            return Ok(None);
-        };
+        let reified = &self.declarations;
         if !reified.is_empty() {
             let mut f = Fragment::default();
-            for s in &reified {
+            for s in reified.keys() {
                 let Some(t) = self.rdf_type else { break };
                 let room = MAX_FRAGMENT.saturating_sub(f.quads.len());
                 let Some(qs) = self.kept_quads(Perm::Spo, &[s.0, t.0], room)? else {
@@ -748,18 +763,18 @@ impl<'a> Reader<'a> {
             }
             // the reifications of the subjects' triples, whose closure rule keeps every
             // annotation of a declaration inside the fragment
-            let roots: FxHashMap<Id, Root> = reified.iter().map(|s| (*s, Root::Subject)).collect();
+            let roots: FxHashMap<Id, Root> = reified.keys().map(|s| (*s, Root::Subject)).collect();
             if !self.add_reifiers(&mut f, &roots)? || !self.add_types(&mut f)? {
                 return Ok(None);
             }
             let own: FxHashSet<String> = reified
-                .iter()
+                .keys()
                 .filter_map(|s| match self.snap.term(*s) {
                     Some(Term::NamedNode(n)) => Some(n.into_string()),
                     _ => None,
                 })
                 .collect();
-            for ax in self.map(&f).axiom_set() {
+            for ax in self.map(f).axiom_set() {
                 if let AxiomKind::Declaration(e) = &ax.kind
                     && own.contains(e.iri().as_str())
                 {
@@ -767,6 +782,11 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        if self.exhausted() {
+            return Ok(None);
+        }
+        // Direct counts deliberately stream the entire declaring POS ranges.
+        self.bounded.set(false);
         let lenient = self.mode == Mode::Lenient;
         // the types that declare each kind, the first one's subjects counted at once and
         // each later one's when no earlier type declares them, with the subjects that the
@@ -808,7 +828,7 @@ impl<'a> Reader<'a> {
                 let mut candidates = Vec::new();
                 let first = i == 0;
                 self.subjects(ids[i], |s| {
-                    if reified.contains(&s) {
+                    if reified.contains_key(&s) {
                         return Ok(());
                     }
                     if *ty == vocab::OWL_CLASS && restrictions.contains(&s) {
@@ -845,30 +865,55 @@ impl<'a> Reader<'a> {
         Ok(Some(out))
     }
 
-    /// The IRI sources of the reified `rdf:type` triples in the graphs read, or `None`
-    /// past [`MAX_REIFIED`].
-    fn reified(&self) -> Result<Option<FxHashSet<Id>>> {
-        let (Some(t), Some(prop), Some(src)) = (
+    /// Start at declaring targets, never at annotatedProperty rdf:type.
+    /// This skips arbitrarily many unrelated class assertions. One index
+    /// serves the vocabulary guard, context checks and declaration counts.
+    fn collect_declarations(&mut self) -> Result<bool> {
+        let (Some(t), Some(prop), Some(src), Some(target)) = (
             self.rdf_type,
             self.id(vocab::OWL_ANNOTATED_PROPERTY),
             self.id(vocab::OWL_ANNOTATED_SOURCE),
+            self.id(vocab::OWL_ANNOTATED_TARGET),
         ) else {
-            return Ok(Some(FxHashSet::default()));
+            return Ok(true);
         };
-        let Some(reifiers) = self.kept_quads(Perm::Pos, &[prop.0, t.0], MAX_REIFIED)? else {
-            return Ok(None);
-        };
-        let mut out = FxHashSet::default();
-        for r in reifiers {
-            let Some(qs) = self.kept_quads(Perm::Spo, &[r[0].0, src.0], 16)? else {
-                return Ok(None);
-            };
-            for q in qs {
-                if self.is_iri(q[2]) {
-                    out.insert(q[2]);
+        let mut count = 0;
+        let mut declarations = FxHashMap::<Id, FxHashSet<Id>>::default();
+        let targets = EntityKind::ALL
+            .into_iter()
+            .map(|k| k.rdf_type())
+            .chain([vocab::OWL_ONTOLOGY_PROPERTY, vocab::RDFS_CLASS]);
+        for ty in targets.filter_map(|iri| self.id(iri)) {
+            let mut last = None;
+            self.each(Perm::Pos, &[target.0, ty.0], |q| {
+                let r = q[0];
+                if last == Some(r) {
+                    return Ok(true);
                 }
+                last = Some(r);
+                let mut typing = false;
+                self.each(Perm::Spo, &[r.0, prop.0, t.0], |_| {
+                    typing = true;
+                    Ok(false)
+                })?;
+                if typing {
+                    let mut previous = None;
+                    self.each(Perm::Spo, &[r.0, src.0], |q| {
+                        if self.is_iri(q[2]) && previous != Some(q[2]) {
+                            previous = Some(q[2]);
+                            count += 1;
+                            declarations.entry(q[2]).or_default().insert(ty);
+                        }
+                        Ok(count <= MAX_REIFIED)
+                    })?;
+                }
+                Ok(count <= MAX_REIFIED && !self.exhausted())
+            })?;
+            if count > MAX_REIFIED || self.exhausted() {
+                return Ok(false);
             }
         }
-        Ok(Some(out))
+        self.declarations = declarations;
+        Ok(true)
     }
 }

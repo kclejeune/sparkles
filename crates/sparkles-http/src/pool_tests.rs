@@ -946,3 +946,32 @@ async fn disconnected_sparql_parsers_hold_decoded_body_credit_through_blocking_h
         assert_eq!(http_bytes(&s, "decodedBodyBytes"), 0, "{uri}");
     }
 }
+
+#[tokio::test]
+async fn feed_admission_leaves_the_rest_of_the_pool_for_readers() {
+    let s = server(64, Duration::from_secs(30));
+    let busy = pool(&s).try_grant(32 * MB).unwrap();
+    let request = Request::post("/ds/update")
+        .header("sparkles-write-source", "station-7")
+        .header(header::CONTENT_TYPE, "application/sparql-update")
+        .body(Body::from("INSERT DATA { <urn:a> <urn:time> 42 }"))
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), s.app.clone().oneshot(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+    let body = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<J>(&body).unwrap()["code"],
+        "write-backpressure"
+    );
+    assert_eq!(pool(&s).waiting(), 0);
+    assert_eq!(pool(&s).granted(), 32 * MB);
+    assert_eq!(get(&s.app, Q).await.0, StatusCode::OK);
+    drop(busy);
+    assert_eq!(pool(&s).granted(), 0);
+}

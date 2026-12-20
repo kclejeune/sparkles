@@ -819,3 +819,13 @@ def test_individual_pages_preserve_graph_cursor_and_revision(tmp_path) -> None:
     assert [i["iri"] for i in last["individuals"]] == [EX + "c"]
     located = d.ontology.individuals(graph, imports=False, iri=EX + "c", at=at)
     assert [t["iri"] for t in located["individuals"][0]["types"]] == [EX + "Person"]
+
+
+def test_fetching_ontology_reads_require_a_live_dataset(ds: sparkles.Dataset) -> None:
+    onto = ds.ontology
+    for read in (onto.summary, onto.entities, onto.axioms, onto.kept_classification):
+        answer = read(imports="fetch")
+        assert answer["fetchedImports"] == []
+        assert answer["fetchWarnings"] == []
+    with pytest.raises((ValueError, sparkles.InvalidInputError)):
+        onto.summary(imports="fetch", at=1)

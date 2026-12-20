@@ -5,7 +5,7 @@
 //! slot under `<store_root>/kept-classification/`. In-memory stores (`store.root() == None`)
 //! never touch disk.
 //!
-//! # On-disk format (`SPKCLSF\0`, version 1)
+//! # On-disk format (`SPKCLSF\0`, version 2)
 //!
 //! ```text
 //! [0..8]    magic:       b"SPKCLSF\0"
@@ -13,7 +13,7 @@
 //! [12..20]  body_len:    u64 LE  (exact bytes following the 52-byte header)
 //! [20..52]  body_sha256: [u8; 32] (SHA-256 of body bytes [52..52 + body_len])
 //! [52..]    body:        pinning & provenance, stats & outcome, unmapped/incomplete/excluded,
-//!                        and taxonomy nodes + sorted lookup table
+//!                        taxonomy nodes + sorted lookup table, and (v2) browsing entailments
 //! ```
 //!
 //! Version validation runs immediately after reading the 12-byte magic+version prefix,
@@ -27,6 +27,8 @@
 //! check every count against remaining body bytes, charge `Memory` via checked arithmetic
 //! before allocating, poll caller cancellation/deadline cooperatively, verify exact EOF and
 //! SHA-256 digest, and check all `Taxonomy` structural invariants before returning.
+
+mod browsing;
 
 use super::super::check;
 use super::super::classify::ClassifiedExclusions;
@@ -819,7 +821,7 @@ fn encode_body<W: Write>(
         w.write_u32(n)?;
         w.write_u32(k)?;
     }
-    Ok(())
+    browsing::write(w, &p.entailments, opts)
 }
 
 // ----------------------------------------------------------------------- reading -------
@@ -1951,6 +1953,12 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
         at.push((n, k));
     }
 
+    let entailments = if version == 1 {
+        super::entailments::KeptEntailments::unavailable(assertions)
+    } else {
+        browsing::read(&mut r, &mut mem, opts, assertions, &nodes)?
+    };
+
     // Verify exact EOF and SHA-256 before trusting any decoded structure.
     r.finish_and_verify(&expected_sha256)?;
 
@@ -2079,14 +2087,14 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
         .saturating_add(super::super::classify::unmapped_bytes(
             &classification.unmapped,
         ))
-        .saturating_add(content_fingerprint.capacity());
+        .saturating_add(content_fingerprint.capacity())
+        .saturating_add(entailments.bytes());
     let publication_bytes = taxonomy_memory.saturating_add(auxiliary_bytes) as u64;
     mem.cover(publication_bytes)?;
     mem.shrink_to(publication_bytes);
     let tax_mem = mem.split(taxonomy_memory as u64)?;
     check(opts)?;
 
-    let assertions = source.assertions;
     Ok(LoadOutcome::Loaded(Box::new(KeptClassification {
         id: result_id,
         source,
@@ -2094,9 +2102,7 @@ pub(crate) fn read_slot(req: ReadSlotRequest<'_>) -> Result<LoadOutcome> {
         classification: Arc::new(classification),
         excluded: Arc::new(ClassifiedExclusions::new(excluded)),
         content_fingerprint,
-        // the file keeps the class taxonomy alone, so a reloaded result reads its
-        // property hierarchies and individual types as unavailable until it is replaced
-        entailments: super::entailments::KeptEntailments::unavailable(assertions),
+        entailments,
         auxiliary_bytes,
         memory: Some(mem),
         taxonomy_memory: Some(tax_mem),

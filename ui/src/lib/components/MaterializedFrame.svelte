@@ -168,6 +168,8 @@
   </div>
   {#if kind !== 'Class'}
     <KeptCoverageNotice
+      {onopen}
+      {iri}
       {target}
       {graph}
       {imports}

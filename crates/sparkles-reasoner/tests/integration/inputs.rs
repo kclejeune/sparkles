@@ -581,6 +581,50 @@ fn imports_fetched_from_files() {
     assert!(fetch_imports(&s, &third, &[], &refused).is_err());
 }
 
+#[test]
+fn import_source_io_warns_but_write_io_is_fatal_even_on_refresh() {
+    use sparkles_core::{Error, guard::Precondition};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ontology.ttl");
+    let store = Store::in_memory(StoreOptions::default());
+    ttl(&store, None, "<urn:o> owl:imports <http://ex.org/onto> .");
+    let iri = format!("{EX}onto");
+    let mut inputs = Inputs {
+        imports: ImportMode::Fetch,
+        ..Default::default()
+    };
+    inputs
+        .location_mapping
+        .names
+        .insert(iri.clone(), format!("file://{}", file.display()));
+    let mut refuse = QueryOptions::default();
+    refuse.write.precondition = Some(Precondition::new(|_| {
+        Err(Error::Io(std::io::Error::other(
+            "write precondition failed",
+        )))
+    }));
+    let opts = QueryOptions::default();
+    for refresh in [Vec::new(), vec![iri.clone()]] {
+        let before = store.snapshot().commit;
+        let report = fetch_imports(&store, &inputs, &refresh, &opts).unwrap();
+        assert!(report.fetched.is_empty());
+        assert_eq!(report.warnings.len(), 1);
+        assert_eq!(store.snapshot().commit, before);
+
+        std::fs::write(&file, format!("<urn:s> <urn:p> {before} .")).unwrap();
+        let error = fetch_imports(&store, &inputs, &refresh, &refuse).unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<Error>(), Some(Error::Io(e)) if e.to_string() == "write precondition failed"),
+            "{error:?}"
+        );
+        assert_eq!(store.snapshot().commit, before);
+        let report = fetch_imports(&store, &inputs, &refresh, &opts).unwrap();
+        assert_eq!(report.fetched, std::slice::from_ref(&iri));
+        std::fs::remove_file(&file).unwrap();
+    }
+}
+
 /// An import fetched over HTTP, under the outbound policy: refused at a loopback address
 /// by default, loaded once allowed.
 #[test]

@@ -4019,3 +4019,5 @@ fn retained_saturation_shrinks_to_its_current_size() {
     assert!(entry.admit_retention(Some(&pool)));
     assert_eq!(pool.domain_stats().retained_reserved, 0);
 }
+
+mod justify;

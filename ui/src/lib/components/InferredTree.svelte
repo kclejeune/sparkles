@@ -125,8 +125,8 @@
       {kind === 'Class'
         ? 'Kept class hierarchy'
         : individuals
-          ? 'Materialized individual types'
-          : 'Materialized property hierarchy'}
+          ? 'Inferred individual types'
+          : 'Inferred property hierarchy'}
     </svelte:element>
     <button
       class="btn sm ghost"
@@ -140,6 +140,7 @@
   <div class="frame-body" class:panel-body={card}>
     {#if kind !== 'Class'}
       <KeptCoverageNotice
+        {onopen}
         {target}
         {graph}
         {imports}

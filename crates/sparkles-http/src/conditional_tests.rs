@@ -508,7 +508,7 @@ async fn cors_allows_the_conditional_headers() {
             ("access-control-request-method", "PATCH"),
             (
                 "access-control-request-headers",
-                "if-match,if-none-match,if-ingest-confirmation,sparkles-commit-message",
+                "if-match,if-none-match,if-ingest-confirmation,sparkles-commit-message,sparkles-write-source",
             ),
         ],
         "",
@@ -523,6 +523,7 @@ async fn cors_allows_the_conditional_headers() {
         "if-none-match",
         "if-ingest-confirmation",
         "sparkles-commit-message",
+        "sparkles-write-source",
     ] {
         assert!(allowed.contains(h), "{allowed}");
     }

@@ -1303,15 +1303,20 @@ async fn execute_update_with_mode(
         sparkles_runtime::otel::update_done(parsed.span, &stats);
         Ok(stats)
     };
+    // A feed must never block a receiving thread on a durability fence. Hand its
+    // source permit to the worker, which can outlive a disconnected HTTP client.
+    let feed = sparkles_runtime::server_memory::feed::admit(&st, &ds, &p, &headers)?;
     // A small update is parsed here, once: the parse tells whether it only inserts or
     // deletes data, and the same parse runs in place and, when the writer is busy, on the
     // blocking pool. A larger update, and a stored update whose list bindings the parse
     // expands into each operation, is parsed on the blocking pool.
-    if update.len() > inline::QUICK_UPDATE_BYTES
+    if feed.is_some()
+        || update.len() > inline::QUICK_UPDATE_BYTES
         || !opts.list_bindings.is_empty()
         || !inline::available()
     {
         return blocking(move || {
+            let _feed = feed;
             let parsed = Parsed::parse(&update, &opts);
             drop(update);
             let r = parsed.and_then(|parsed| run(&ds, &parsed, &opts));

@@ -1265,6 +1265,39 @@ fn compare_partial_and_full(p: Store, f: Store, round: &str) -> (Store, Store) {
 }
 
 #[test]
+fn damaged_sets_force_a_full_compaction() {
+    for format6 in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let s = Store::open(root.path(), Default::default()).unwrap();
+        s.load_base(&[nt(40, 0)]).unwrap();
+        let opts = CompactOptions {
+            format6,
+            partial: Some(PartialMode::Always),
+            ..Default::default()
+        };
+        if format6 {
+            s.compact_with(&opts).unwrap();
+        }
+        let file = root
+            .path()
+            .join(&s.snapshot().generation.name)
+            .join("stats.bin");
+        drop(s);
+        let mut bytes = std::fs::read(&file).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(file, bytes).unwrap();
+        let s = Store::open(root.path(), Default::default()).unwrap();
+        upd(&s, "INSERT DATA { <urn:s1> <urn:q> 999 }");
+        let expected = dump(&s);
+        let report = s.compact_with(&opts).unwrap();
+        assert_eq!(report.mode, "full");
+        assert!(report.full_reason.unwrap().contains("stats.bin"));
+        assert_eq!(dump(&s), expected);
+        s.snapshot().generation.stats.verify_sets().unwrap();
+    }
+}
+
+#[test]
 fn a_partial_compaction_matches_a_full_one() {
     let dir = tempfile::tempdir().unwrap();
     // 90,000 quads: three blocks per permutation

@@ -3,7 +3,7 @@
 //! in the same form and answers it.
 //!
 //! A request is a JSON object. `graph` names the graph read, as a string or a list
-//! (`"default"` or an IRI), `imports` is a boolean, `mode` is `lenient` or `strict`,
+//! (`"default"` or an IRI), `imports` is a boolean or `"fetch"` on live reads, `mode` is `lenient` or `strict`,
 //! `at` names a state as queries do (`commit:N`, a snapshot or a time), and
 //! `inferences` reads the materialized inferences with the ontology. The other members
 //! depend on the operation and are listed on [`call`]. An axiom is given in its JSON form
@@ -1752,39 +1752,92 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
             "keptClassification does not take an inferences selector",
         ));
     }
-    let req = request_of(a)?;
+    let fetching = a.get("imports").and_then(J::as_str) == Some("fetch");
+    let req = if fetching {
+        if !matches!(
+            op,
+            "summary"
+                | "check"
+                | "entity"
+                | "entities"
+                | "search"
+                | "axioms"
+                | "hierarchy"
+                | "individuals"
+                | "term"
+                | "keptClassification"
+        ) {
+            return Err(bad("imports=fetch requires a live ontology read"));
+        }
+        let mut args = a.clone();
+        args.insert("imports".into(), J::Bool(true));
+        request_of(&args)?
+    } else {
+        request_of(a)?
+    };
+    // Parse and validate each operation against its effective dataset scope
+    // before any LOAD. Keep the fetch credit through response construction.
+    let read = |run: &dyn Fn(&QueryOptions) -> Result<J>| {
+        if !fetching {
+            return run(opts);
+        }
+        let mut fetch = req.clone();
+        fetch.imports = ImportMode::Fetch;
+        handle.with_fetched(&fetch, opts, |_, controls, fetched| {
+            let mut answer = run(controls)?;
+            answer["fetchedImports"] =
+                J::Array(fetched.fetched.into_iter().map(J::String).collect());
+            answer["fetchWarnings"] =
+                J::Array(fetched.warnings.into_iter().map(J::String).collect());
+            Ok(answer)
+        })
+    };
     let name = ds.name().unwrap_or("");
     if op == "keptClassification" {
         let query = kept_query_of(a)?;
-        let answer = handle.kept_classification(&req, &query, opts)?;
-        return kept_body(name, &answer);
+        if fetching {
+            query.validate(&req)?;
+        }
+        return read(&|opts| {
+            let answer = handle.kept_classification(&req, &query, opts)?;
+            kept_body(name, &answer)
+        });
     }
     let r = renderer(ds);
     let prefixes: Vec<(String, String)> = ds.prefixes().into_iter().collect();
     match op {
         "summary" => {
-            let opts = handle.anchored(opts)?;
             let metrics = boolean(a, "metrics")?.unwrap_or(false);
             if summary_view(string(a, "view")?)? == SummaryView::Head {
                 if metrics {
                     return Err(bad("metrics needs the full view"));
                 }
-                let h = handle.head(&req, &opts)?;
-                return Ok(head_body(name, &h, &req, &r));
+                return read(&|opts| {
+                    let h = handle.head(&req, opts)?;
+                    Ok(head_body(name, &h, &req, &r))
+                });
             }
-            let o = handle.open(&req, &opts)?;
-            let mut j = summary_body(name, &o, &req, &r);
-            if metrics {
-                j["metrics"] = super::metrics::body(name, &o, &req, &r, &opts)?;
-            }
-            Ok(j)
+            read(&|opts| {
+                let opts = handle.anchored(opts)?;
+                let o = handle.open(&req, &opts)?;
+                let mut j = summary_body(name, &o, &req, &r);
+                if metrics {
+                    j["metrics"] = super::metrics::body(name, &o, &req, &r, &opts)?;
+                }
+                Ok(j)
+            })
         }
         "axioms" if kept_selected(a)? => {
             let q = kept_axiom_query_of(a)?;
+            if fetching {
+                q.validate(&req)?;
+            }
             // one deadline for the scan and the rendering of its rows
-            let opts = handle.anchored(opts)?;
-            let answer = handle.kept_axioms(&req, &q, &opts)?;
-            kept_axioms_body(name, &answer, &r, &opts)
+            read(&|opts| {
+                let opts = handle.anchored(opts)?;
+                let answer = handle.kept_axioms(&req, &q, &opts)?;
+                kept_axioms_body(name, &answer, &r, &opts)
+            })
         }
         "axioms" => {
             let q = AxiomQuery {
@@ -1795,26 +1848,30 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
                 limit: number(a, "limit", 1, MAX_LIMIT)?.unwrap_or(DEFAULT_LIMIT),
                 offset: number(a, "offset", 0, usize::MAX)?.unwrap_or(0),
             };
-            let opts = handle.anchored(opts)?;
-            let o = handle.open(&req, &opts)?;
-            let page = axiom_page(&o, &q, &opts)?;
-            if let Some(about) = &q.about
-                && page.total == 0
-                && !mentioned(&o, about)
-            {
-                return Err(Error::NotFound(format!(
-                    "the ontology neither declares nor uses <{about}>"
-                )));
-            }
-            Ok(page_body(name, &o, &req, &r, &page))
+            read(&|opts| {
+                let opts = handle.anchored(opts)?;
+                let o = handle.open(&req, &opts)?;
+                let page = axiom_page(&o, &q, &opts)?;
+                if let Some(about) = &q.about
+                    && page.total == 0
+                    && !mentioned(&o, about)
+                {
+                    return Err(Error::NotFound(format!(
+                        "the ontology neither declares nor uses <{about}>"
+                    )));
+                }
+                Ok(page_body(name, &o, &req, &r, &page))
+            })
         }
         "entities" => {
             let kinds = string(a, "kind")?.map(parse_entity_kinds).transpose()?;
             let limit = number(a, "limit", 1, MAX_LIMIT)?.unwrap_or(DEFAULT_LIMIT);
             let offset = number(a, "offset", 0, usize::MAX)?.unwrap_or(0);
-            let opts = handle.anchored(opts)?;
-            let o = handle.open(&req, &opts)?;
-            Ok(entities_body(name, &o, &req, kinds.as_ref(), limit, offset))
+            read(&|opts| {
+                let opts = handle.anchored(opts)?;
+                let o = handle.open(&req, &opts)?;
+                Ok(entities_body(name, &o, &req, kinds.as_ref(), limit, offset))
+            })
         }
         "entity" => {
             let iri = string(a, "iri")?
@@ -1841,14 +1898,16 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
             if let Some(k) = &kept {
                 k.validate(&req)?;
             }
-            let opts = handle.anchored(opts)?;
-            let o = handle.open(&req, &opts)?;
-            let mut j = entity_body(name, &o, &req, &r, &q, &opts)?;
-            if let Some(k) = &kept {
-                j["classification"] =
-                    kept_entity_json(&handle.kept_entity_at_opened(&req, &o, k, &opts)?)?;
-            }
-            Ok(j)
+            read(&|opts| {
+                let opts = handle.anchored(opts)?;
+                let o = handle.open(&req, &opts)?;
+                let mut j = entity_body(name, &o, &req, &r, &q, &opts)?;
+                if let Some(k) = &kept {
+                    j["classification"] =
+                        kept_entity_json(&handle.kept_entity_at_opened(&req, &o, k, &opts)?)?;
+                }
+                Ok(j)
+            })
         }
         "check" => {
             let check = CheckRequest {
@@ -1857,10 +1916,12 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
                 max_violations: number(a, "maxViolations", 1, MAX_LIMIT)?
                     .unwrap_or(CheckRequest::default().max_violations),
             };
-            let opts = handle.anchored(opts)?;
-            let o = handle.open(&req, &opts)?;
-            let reports = check_opened(&o, &check, &opts)?;
-            Ok(check_body(name, &o, &req, &r, &reports, check.assertions))
+            read(&|opts| {
+                let opts = handle.anchored(opts)?;
+                let o = handle.open(&req, &opts)?;
+                let reports = check_opened(&o, &check, &opts)?;
+                Ok(check_body(name, &o, &req, &r, &reports, check.assertions))
+            })
         }
         "edit" => {
             let edit = EditRequest {
@@ -1973,23 +2034,48 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
         }
         "search" => {
             let s = search_request_of(a)?;
-            let found = handle.search(&req, &s, opts)?;
-            Ok(search_body(name, &s, &found))
+            if fetching && req.inferences {
+                return Err(bad(
+                    "the entity search reads the asserted triples and does not take inferences",
+                ));
+            }
+            read(&|opts| {
+                let found = handle.search(&req, &s, opts)?;
+                Ok(search_body(name, &s, &found))
+            })
         }
         "hierarchy" => {
             let h = hierarchy_request_of(a)?;
-            let found = handle.hierarchy(&req, &h, opts)?;
-            Ok(hierarchy_body(name, &h, &found))
+            if fetching {
+                browse::validate_fetch(&req, h.source_id.as_deref())?;
+                if h.after.is_some() {
+                    return Err(bad("after requires an inferred hierarchy"));
+                }
+            }
+            read(&|opts| {
+                let found = handle.hierarchy(&req, &h, opts)?;
+                Ok(hierarchy_body(name, &h, &found))
+            })
         }
         "individuals" => {
             let i = individuals_request_of(a)?;
-            let found = handle.individuals(&req, &i, opts)?;
-            Ok(individuals_body(name, &found))
+            if fetching {
+                browse::validate_fetch(&req, i.source_id.as_deref())?;
+            }
+            read(&|opts| {
+                let found = handle.individuals(&req, &i, opts)?;
+                Ok(individuals_body(name, &found))
+            })
         }
         "term" => {
             let t = term_request_of(a)?;
-            let page = handle.term(&req, &t, opts)?;
-            Ok(term_body(name, &page, &r))
+            if fetching {
+                browse::validate_fetch(&req, t.source_id.as_deref())?;
+            }
+            read(&|opts| {
+                let page = handle.term(&req, &t, opts)?;
+                Ok(term_body(name, &page, &r))
+            })
         }
         _ => unreachable!("checked above"),
     }
@@ -2049,6 +2135,7 @@ pub fn search_request_of(a: &Map<String, J>) -> Result<search::SearchRequest> {
     s.offset = number(a, "offset", 0, search::MAX_WINDOW)?.unwrap_or(0);
     s.fuzzy = boolean(a, "fuzzy")?.unwrap_or(true);
     s.definitions = boolean(a, "definitions")?.unwrap_or(true);
+    s.validate()?;
     Ok(s)
 }
 
@@ -2751,7 +2838,7 @@ pub fn dl_query_body(
 
 /// The individuals read's bounded page and membership lookup.
 pub fn individuals_request_of(a: &Map<String, J>) -> Result<browse::IndividualsRequest> {
-    Ok(browse::IndividualsRequest {
+    let q = browse::IndividualsRequest {
         source_id: string(a, "sourceId")?.map(str::to_string),
         class: iri_arg(a, "type")?,
         untyped: boolean(a, "untyped")?.unwrap_or(false),
@@ -2759,7 +2846,9 @@ pub fn individuals_request_of(a: &Map<String, J>) -> Result<browse::IndividualsR
         after: string(a, "after")?.map(str::to_string),
         limit: number(a, "limit", 1, browse::MAX_LIMIT)?.unwrap_or(browse::DEFAULT_LIMIT),
         languages: languages_of(a)?,
-    })
+    };
+    q.validate()?;
+    Ok(q)
 }
 
 /// The JSON page of named individuals or their type buckets.
@@ -3113,6 +3202,7 @@ pub fn kept_query_of(a: &Map<String, J>) -> Result<super::kept::KeptQuery> {
         "dataParents" => Part::DataParents,
         "dataChildren" => Part::DataChildren,
         "dataEquivalents" => Part::DataEquivalents,
+        "typeRoots" => Part::TypeRoots,
         "types" => Part::Types,
         "members" => Part::Members,
         _ => {

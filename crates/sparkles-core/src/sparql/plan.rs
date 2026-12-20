@@ -5868,9 +5868,12 @@ impl<'a> Planner<'a> {
                 }
                 (settled, late, list_credit(credit))
             };
-        if self.ctx.opt.probed_keys && leaves.len() > 1 && !self.ctx.snap.has_cold_ranges() {
-            super::keyprobe::prepare(self.ctx, &leaves)?;
-        }
+        let probes =
+            if self.ctx.opt.probed_keys && leaves.len() > 1 && !self.ctx.snap.has_cold_ranges() {
+                super::keyprobe::prepare(self.ctx, &leaves)?
+            } else {
+                None
+            };
         let mut result = if leaves.is_empty() {
             drop(leaves);
             self.admit_payload(|layout| layout.add("unit".len()))?;
@@ -5890,6 +5893,7 @@ impl<'a> Planner<'a> {
                 reorder_paths.then_some(&mut paths),
             )?
         };
+        drop(probes);
         drop(scan_storage);
         drop(leaf_storage);
         _settled_list = if self.branch_payload.borrow().is_none() {

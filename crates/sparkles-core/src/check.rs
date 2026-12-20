@@ -982,7 +982,11 @@ impl Checker<'_> {
             Err(e) => run.add(Issue::error(e.to_string()).file(&stats_file)),
             Ok(b) => match serde_json::from_slice::<Stats>(&b) {
                 Err(e) => run.add(Issue::error(format!("does not parse: {e}")).file(&stats_file)),
-                Ok(s) => {
+                Ok(mut s) => {
+                    let directory = self.meta.as_ref().and_then(|m| m.directory.as_deref());
+                    if let Err(e) = s.map_sets(dir, directory).and_then(|_| s.verify_sets()) {
+                        run.add(Issue::error(e.to_string()).file(format!("{name}/stats.bin")));
+                    }
                     if let Some(m) = &self.meta
                         && s.quads != m.quads
                     {

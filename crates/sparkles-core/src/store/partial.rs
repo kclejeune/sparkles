@@ -164,6 +164,12 @@ fn new_terms(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<std::result::Result<Option<Extension>, String>> {
     let g = &snap.generation;
+    // Both index formats plan the vocabulary extension before writing any
+    // output. Decline incremental statistics here so a full build can repair them.
+    check()?;
+    if g.stats.verify_sets().is_err() {
+        return Ok(Err("stats.bin failed validation".into()));
+    }
     let mut ids = FxHashMap::default();
     let mut entries = Vec::new();
     let mut last = None;
@@ -661,7 +667,7 @@ pub(crate) fn write(
         patterns: Some(patterns),
         reifiers: Some(reifiers),
     };
-    stats.write(&dir.join("stats.json"))?;
+    stats.write(dir)?;
     write_synced(
         &dir.join("meta.json"),
         &serde_json::to_vec_pretty(&meta).unwrap(),
@@ -712,7 +718,12 @@ struct ChargedStats {
 impl ChargedStats {
     fn copy_from(old: &Stats, pool: &ParentHandle) -> Result<Self> {
         let mut credit = pool.reserve(0).expect("zero-byte reservation");
-        credit.try_admit(old.heap_bytes())?;
+        old.verify_sets()?;
+        let nodes = old
+            .correlations
+            .get()
+            .map_or(0, |c| c.node_sets.copy_bytes());
+        credit.try_admit(old.heap_bytes() + old.charsets.copy_bytes() + nodes)?;
         Ok(Self {
             value: old.clone(),
             credit,
@@ -720,14 +731,9 @@ impl ChargedStats {
     }
 
     fn write(mut self, path: &Path) -> Result<()> {
-        // Avoid another full copy of the statistics in JSON form.
-        const BUFFER: usize = 64 << 10;
-        self.credit.try_admit(BUFFER as u64)?;
-        let mut writer = BufWriter::with_capacity(BUFFER, File::create(path)?);
-        serde_json::to_writer(&mut writer, &self.value).map_err(std::io::Error::from)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
-        Ok(())
+        self.credit
+            .try_admit(crate::builder::binary::BUFFER as u64)?;
+        self.value.write_files(path)
     }
 }
 
@@ -1110,7 +1116,7 @@ fn update_charsets(
     let mut subjects = touched(Perm::Spo).peekable();
     let mut objects = touched(Perm::Ops).peekable();
     let mut subject_sets = Placing::new(
-        std::mem::take(&mut st.charsets),
+        std::mem::take(&mut st.charsets).into_vec(),
         st.correlations.get().map(|c| &c.subject_rest),
         st.charset_others,
         pool,
@@ -1120,7 +1126,7 @@ fn update_charsets(
         .get_mut()
         .map(|c| {
             Placing::new(
-                std::mem::take(&mut c.node_sets),
+                std::mem::take(&mut c.node_sets).into_vec(),
                 Some(&c.node_rest),
                 c.node_rest.n,
                 pool,
@@ -1180,14 +1186,14 @@ fn update_charsets(
         }
     }
     let (kept, rest, others) = subject_sets.finish(MAX_CHARSETS, retained)?;
-    st.charsets = kept;
+    st.charsets = kept.into();
     st.charset_others = others;
     if let (Some(c), Some(r), Some(place)) = (st.correlations.get_mut(), rest, node_sets) {
         // Set indices and maxima can both change, even for an untouched link.
         c.links = None;
         c.subject_rest = r;
         let (kept, rest, _) = place.finish(correlations::MAX_NODE_SETS, retained)?;
-        c.node_sets = kept;
+        c.node_sets = kept.into();
         if let Some(r) = rest {
             c.node_rest = r;
         }
@@ -1269,7 +1275,8 @@ mod tests {
                 preds: vec![1],
                 subjects: 1,
                 triples: vec![1],
-            }],
+            }]
+            .into(),
             ..Default::default()
         };
         let bytes = base.heap_bytes();
@@ -1300,7 +1307,7 @@ mod tests {
         place.add(&[1], &[1]).unwrap();
         let mut result = ChargedStats::copy_from(&Stats::default(), &pool).unwrap();
         let (kept, _, _) = place.finish(1, &mut result.credit).unwrap();
-        result.value.charsets = kept;
+        result.value.charsets = kept.into();
         assert!(pool.reserve(1).is_err());
         drop(result);
         assert!(pool.reserve(1).is_ok());

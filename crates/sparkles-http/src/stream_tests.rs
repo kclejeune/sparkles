@@ -663,3 +663,21 @@ fn wide_in_place_rows_cannot_allocate_past_their_response_credit() {
     drop(sw);
     assert!(meter.reserve(CHUNK).is_ok());
 }
+
+#[test]
+fn the_switch_byte_never_doubles_the_initial_response_allocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = sparkles_runtime::state::AppState::new(
+        dir.path(),
+        Default::default(),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    let mut sw = SwitchWriter::new(STREAM_AFTER, None);
+    sw.response = Some(state.admission.response_meter().reserve(0).unwrap());
+    sw.append(&vec![b'x'; STREAM_AFTER]).unwrap();
+    let allocated = sw.buf.capacity();
+    sw.append(b"\n").unwrap();
+    assert_eq!(sw.buf.capacity(), allocated);
+    assert_eq!(sw.response.as_ref().unwrap().bytes(), STREAM_AFTER + 1);
+}

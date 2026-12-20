@@ -519,16 +519,16 @@ pub fn class_sets(
         };
     let mut of_class = 0u64;
     let mut sets = 0usize;
-    for (i, set) in stats.charsets.iter().enumerate() {
+    for (i, set) in stats.charsets.rows().enumerate() {
         if i % 1024 == 0 {
             ctx.check()?;
         }
-        if set.preds.binary_search(&item).is_err() {
+        if !set.contains(item) {
             continue;
         }
         of_class = of_class.saturating_add(set.subjects);
         sets += 1;
-        for (&p, &t) in set.preds.iter().zip(&set.triples) {
+        for (p, t) in set.pairs() {
             // class items sort after every predicate
             if item_class(p).is_some() {
                 break;

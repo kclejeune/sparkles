@@ -1820,8 +1820,9 @@ fn fetchable(location: &str) -> bool {
 ///
 /// Each document is loaded by a SPARQL `LOAD` with `opts`, in its own commit, so the
 /// outbound policy, the file-load rules, the timeouts and the response ceiling of `opts`
-/// apply, and all the fetches share one request budget. A refused destination, a spent
-/// budget, a timeout or a cancellation fails the call; another failure is a warning.
+/// apply, and all the fetches share one request budget. A refused destination, spent
+/// budget, caller deadline, cancellation or write failure fails the call. A document
+/// that is missing, malformed or over its own time limit produces a warning.
 /// The returned report is owned by the application. Use [`fetch_imports_admitted`]
 /// when an engine operation holds the report while doing additional budgeted work.
 pub fn fetch_imports(
@@ -1868,8 +1869,8 @@ pub fn fetch_imports_admitted(
     refresh: &[String],
     opts: &sparkles_core::sparql::QueryOptions,
 ) -> anyhow::Result<(Fetched, FetchMemory)> {
-    fetch_imports_with_load(store, inputs, refresh.iter(), opts, |_, update, opts| {
-        sparkles_core::sparql::update::update(store, update, opts).map(|_| ())
+    fetch_imports_classified(store, inputs, refresh.iter(), opts, |_, update, opts| {
+        sparkles_core::sparql::update::load_import(store, update, opts, None).map(|_| ())
     })
 }
 
@@ -1898,6 +1899,28 @@ pub fn fetch_imports_with_names(
         &sparkles_core::sparql::QueryOptions,
     ) -> sparkles_core::Result<()>,
 ) -> anyhow::Result<(Fetched, FetchMemory)> {
+    // An opaque callback cannot distinguish a source I/O error from a failed
+    // publication. Only a caller with provenance may downgrade an error.
+    fetch_imports_classified(store, inputs, refresh, opts, |iri, update, load| {
+        execute(iri, update, load).map_err(sparkles_core::store::SparqlLoadError::Store)
+    })
+}
+
+/// Only failures of an optional document are warnings. Store failures retain
+/// their original type, even when a guard returns the same error as a parser.
+#[doc(hidden)]
+pub fn fetch_imports_classified(
+    store: &Store,
+    inputs: &Inputs,
+    refresh: impl Iterator<Item = impl AsRef<str>>,
+    opts: &sparkles_core::sparql::QueryOptions,
+    mut execute: impl FnMut(
+        &str,
+        &str,
+        &sparkles_core::sparql::QueryOptions,
+    ) -> Result<(), sparkles_core::store::SparqlLoadError>,
+) -> anyhow::Result<(Fetched, FetchMemory)> {
+    use sparkles_core::store::SparqlLoadError;
     let mut refresh = refresh.peekable();
     let parent = opts
         .grant
@@ -1928,7 +1951,7 @@ pub fn fetch_imports_with_names(
         .chain(opts.deadline)
         .min();
     opts.deadline = deadline;
-    let mut check = || -> anyhow::Result<()> {
+    let check_request = || -> anyhow::Result<()> {
         if opts
             .cancel
             .as_ref()
@@ -1944,6 +1967,7 @@ pub fn fetch_imports_with_names(
         }
         Ok(())
     };
+    let mut check = check_request;
     let mut held = Held::new(&budget);
     let mut attempted: BTreeSet<String> = BTreeSet::new();
     // `Ok(true)`: a new attempt (whatever its outcome)
@@ -1991,13 +2015,23 @@ pub fn fetch_imports_with_names(
         };
         drop(success);
         match error {
-            e @ (sparkles_core::Error::NotPermitted(_)
-            | sparkles_core::Error::BudgetExceeded(_)
-            | sparkles_core::Error::Timeout
-            | sparkles_core::Error::Cancelled) => {
+            SparqlLoadError::Store(e) => {
                 Err(anyhow::Error::new(e).context(format!("fetching owl:imports <{iri}>")))
             }
-            e => {
+            SparqlLoadError::Source(e) => {
+                // The HTTP body charges its elapsed time on drop. Check the
+                // shared budget here, after LOAD has released the reader.
+                check_request()?;
+                load_opts.write.check()?;
+                if load_opts
+                    .outbound_budget
+                    .as_ref()
+                    .is_some_and(|b| b.remaining_time().is_zero())
+                {
+                    return Err(
+                        anyhow::Error::new(e).context(format!("fetching owl:imports <{iri}>"))
+                    );
+                }
                 push_fetch_warning(
                     out,
                     &mut report,

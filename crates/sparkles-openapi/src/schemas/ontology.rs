@@ -91,7 +91,7 @@ pub(super) fn put_all(put: &mut impl FnMut(&str, J)) {
         *"expansion": string_enum(&["cautious", "eager"]),
         *"sourceCounts": obj_schema! { *"requestedGraphs": n(), *"resolvedGraphs": n(), *"imports": n(), *"warnings": n() },
         *"capabilities": array(string_enum(&["namedClassDirectParents", "namedClassDirectChildren", "namedClassRoots", "namedClassEquivalents", "namedClassUnsatisfiability", "objectPropertyHierarchy", "dataPropertyHierarchy", "namedIndividualTypes"])),
-        *"justifications": const_val("unavailable"),
+        *"justifications": string_enum(&["unavailable", "partial"]),
         *"entailments": obj_schema! {
             *"objectProperties": string_enum(&["available", "unavailable", "tooLarge", "notRequested"]),
             *"dataProperties": string_enum(&["available", "unavailable", "tooLarge", "notRequested"]),
@@ -127,10 +127,14 @@ pub(super) fn put_all(put: &mut impl FnMut(&str, J)) {
         "dataParents",
         "dataChildren",
         "dataEquivalents",
+        "typeRoots",
         "types",
         "members",
     ]);
     put_obj! { put, "KeptClassification" => {
+        "justification": array(string()).max_items(256),
+        "fetchedImports": array(string()),
+        "fetchWarnings": array(string()),
         *"dataset": string(),
         *"commit": n(),
         *"status": string_enum(&["available", "running", "mismatch", "unavailable"]),

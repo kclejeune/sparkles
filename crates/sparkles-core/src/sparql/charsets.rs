@@ -50,7 +50,7 @@
 use super::ctx::Ctx;
 use super::plan::{Kind, Node, ScanSpec};
 use super::table::VarId;
-use crate::builder::CharSet;
+use crate::builder::Sets;
 use crate::builder::correlations::{Rest, in_item, is_in_item};
 use crate::index::{O, P, S};
 use crate::store::Generation;
@@ -78,9 +78,10 @@ const COVERAGE: f64 = 0.95;
 type Postings = Arc<[(u32, f64)]>;
 
 /// The sets of one family (subject sets or node sets) of a generation's statistics.
+#[derive(Default)]
 pub struct Family {
     /// the holders (subjects or nodes) of each set kept
-    holders: Vec<f64>,
+    holders: std::sync::OnceLock<Vec<f64>>,
     /// item → the sets holding it, by index into the family's list, with its triples in
     /// each; found on first use
     postings: Mutex<FxHashMap<u64, Postings>>,
@@ -116,16 +117,8 @@ impl Family {
     /// Lists of items whose sums are kept before the cache starts over.
     const KEPT: usize = 1024;
 
-    fn new(sets: &[CharSet]) -> Family {
-        Family {
-            holders: sets.iter().map(|c| c.subjects as f64).collect(),
-            postings: Default::default(),
-            groups: Default::default(),
-        }
-    }
-
     /// Find the sets holding each of `items` not found before, in one pass over the sets.
-    fn find(&self, sets: &[CharSet], items: &[u64]) {
+    fn find(&self, sets: &Sets, items: &[u64]) {
         let mut new: Vec<u64> = {
             let kept = self.postings.lock();
             items
@@ -140,15 +133,15 @@ impl Family {
             return;
         }
         let mut lists: Vec<Vec<(u32, f64)>> = vec![Vec::new(); new.len()];
-        for (i, c) in sets.iter().enumerate() {
+        for (i, c) in sets.rows().enumerate() {
             // both sorted: walk them together
             let (mut a, mut b) = (0, 0);
-            while a < c.preds.len() && b < new.len() {
-                match c.preds[a].cmp(&new[b]) {
+            while a < c.len() && b < new.len() {
+                match c.pair(a).0.cmp(&new[b]) {
                     std::cmp::Ordering::Less => a += 1,
                     std::cmp::Ordering::Greater => b += 1,
                     std::cmp::Ordering::Equal => {
-                        lists[b].push((i as u32, c.triples[a] as f64));
+                        lists[b].push((i as u32, c.pair(a).1 as f64));
                         a += 1;
                         b += 1;
                     }
@@ -165,7 +158,7 @@ impl Family {
     }
 
     /// The sets holding item `p`, with its triples in each.
-    fn postings(&self, sets: &[CharSet], p: u64) -> Postings {
+    fn postings(&self, sets: &Sets, p: u64) -> Postings {
         if let Some(x) = self.postings.lock().get(&p) {
             return x.clone();
         }
@@ -186,7 +179,7 @@ impl Family {
 
     /// The sets summed by which of the items `preds` they hold, of those whose bit is in
     /// `usable`.
-    fn groups(&self, sets: &[CharSet], preds: &[u64], usable: u64) -> Arc<[Group]> {
+    fn groups(&self, sets: &Sets, preds: &[u64], usable: u64) -> Arc<[Group]> {
         if let Some(g) = self.groups.lock().get(preds) {
             return g.clone();
         }
@@ -200,7 +193,10 @@ impl Family {
             })
             .collect();
         let posting = |i: usize| -> &[(u32, f64)] { &lists[i] };
-        let mut mask = vec![0u64; self.holders.len()];
+        let holders = self
+            .holders
+            .get_or_init(|| sets.rows().map(|r| r.subjects as f64).collect());
+        let mut mask = vec![0u64; holders.len()];
         let mut touched: Vec<u32> = Vec::new();
         for i in 0..preds.len() {
             for &(c, _) in posting(i) {
@@ -213,7 +209,7 @@ impl Family {
         touched.sort_unstable();
         let mut list: Vec<Group> = Vec::new();
         let mut of_mask: FxHashMap<u64, u32> = FxHashMap::default();
-        let mut group_of = vec![u32::MAX; self.holders.len()];
+        let mut group_of = vec![u32::MAX; holders.len()];
         for &c in &touched {
             let m = mask[c as usize];
             let g = *of_mask.entry(m).or_insert_with(|| {
@@ -225,7 +221,7 @@ impl Family {
                 list.len() as u32 - 1
             });
             group_of[c as usize] = g;
-            list[g as usize].subjects += self.holders[c as usize];
+            list[g as usize].subjects += holders[c as usize];
         }
         for i in 0..preds.len() {
             for &(c, t) in posting(i) {
@@ -252,8 +248,8 @@ impl CharIndex {
             .map(|id| id.0);
         CharIndex {
             rdf_type,
-            subject: Family::new(&stats.charsets),
-            node: stats.correlations.get().map(|c| Family::new(&c.node_sets)),
+            subject: Family::default(),
+            node: stats.correlations.get().map(|_| Family::default()),
             cover: Default::default(),
             classes: Default::default(),
         }
@@ -277,13 +273,13 @@ impl CharIndex {
 }
 
 /// The sets of family `kin` in `stats`, and their remainder when the statistics count one.
-fn sets_of(stats: &crate::builder::Stats, kin: Kin) -> (&[CharSet], Option<&Rest>) {
+fn sets_of(stats: &crate::builder::Stats, kin: Kin) -> (&Sets, Option<&Rest>) {
     let c = stats.correlations.get();
     match kin {
         Kin::Subject => (&stats.charsets, c.map(|c| &c.subject_rest)),
         Kin::Node => match c {
             Some(c) => (&c.node_sets, Some(&c.node_rest)),
-            None => (&[], None),
+            None => (&stats.charsets, None),
         },
     }
 }
@@ -456,12 +452,12 @@ pub(super) fn subject_sets_cover(generation: &Generation) -> bool {
             let stats = &generation.stats;
             let mut subjects = 0u64;
             let mut triples = 0u64;
-            for set in &stats.charsets {
-                if set.triples.len() != set.preds.len() {
+            for set in stats.charsets.rows() {
+                if !set.well_formed() {
                     return false;
                 }
                 subjects = subjects.saturating_add(set.subjects);
-                for (&p, &t) in set.preds.iter().zip(&set.triples) {
+                for (p, t) in set.pairs() {
                     // class items sort after every predicate
                     if crate::builder::item_class(p).is_some() {
                         break;
@@ -502,7 +498,10 @@ pub(super) fn incoming(ctx: &Ctx) -> bool {
 pub(super) fn register(ctx: &Ctx, stars: &[(VarId, u64)]) {
     let generation = &ctx.snap.generation;
     let stats = &generation.stats;
-    if (stats.charsets.is_empty() && stats.correlations.get().is_none()) || stars.is_empty() {
+    if stars.is_empty()
+        || (stats.charsets.is_empty() && stats.correlations.get().is_none())
+        || stats.verify_sets().is_err()
+    {
         return;
     }
     let idx = generation
@@ -802,6 +801,11 @@ pub(super) fn register_pairs(ctx: &Ctx, leaves: &[Vec<Node>]) -> crate::Result<(
     // Bound preparation independently of the number of possible DP splits.
     let mut work = 65536usize;
     let mut rules = 32;
+    // Links address variable-width records by ordinal. Index borrowed rows
+    // once, only for a qualifying link. Dereferencing Sets would decode and
+    // retain the entire mapped family in the generation.
+    let mut rows = Vec::new();
+    let mut row_credit = None;
     for leaf in leaves {
         ctx.check()?;
         let Kind::Scan(scan) = &leaf[0].kind else {
@@ -837,6 +841,22 @@ pub(super) fn register_pairs(ctx: &Ctx, leaves: &[Vec<Node>]) -> crate::Result<(
         if lo == hi {
             continue;
         }
+        if row_credit.is_none() {
+            let n = c.node_sets.len();
+            row_credit = ctx.try_charge_optional(
+                (n as u64).saturating_mul(size_of::<crate::builder::binary::Row<'_>>() as u64),
+            );
+            if row_credit.is_none() {
+                return ctx.check();
+            }
+            rows.reserve_exact(n);
+            for (i, row) in c.node_sets.rows().enumerate() {
+                if i.is_multiple_of(256) {
+                    ctx.check()?;
+                }
+                rows.push(row);
+            }
+        }
         for i in 0..reg[&s].preds.len() {
             if i == si {
                 continue;
@@ -851,11 +871,8 @@ pub(super) fn register_pairs(ctx: &Ctx, leaves: &[Vec<Node>]) -> crate::Result<(
                 work -= hi - lo;
                 let (left, right) = (reg[&s].preds[i], reg[&o].preds[j]);
                 let weight = |idx: u32, item: u64| {
-                    let set = c.node_sets.get(idx as usize)?;
-                    let Ok(k) = set.preds.binary_search(&item) else {
-                        return Some(0.0);
-                    };
-                    Some(*set.triples.get(k)? as f64 / set.subjects.max(1) as f64)
+                    let set = rows.get(idx as usize)?;
+                    Some(set.count(item).unwrap_or(0) as f64 / set.subjects.max(1) as f64)
                 };
                 let (mut total, mut x, mut y, mut xy) = (0.0, 0.0, 0.0, 0.0);
                 for (k, &(_, from, to, count)) in links.pairs[lo..hi].iter().enumerate() {

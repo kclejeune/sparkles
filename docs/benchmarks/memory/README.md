@@ -35,3 +35,20 @@ with the workspace test profile. Repeat with `AUDIT_REALLOC=exact` to count
 in-place growth at the new allocation size alone. The budget sweep checks
 every output key against the known descending sequence at each successful
 step and requires the sort itself to spill.
+
+## Footprint checks
+
+The synthetic comparison uses the same 1.05M and 10.5M input files, CPU placement,
+allocator, thread count and memory limit for each repetition. A fresh server stands
+idle for two seconds after readiness. The [RSS probe](../../../scripts/rss-probe.sh)
+records total, anonymous, file-backed and shared resident pages at startup and after
+the query mix. The idle target at each scale is at most 1.5 times the matching
+Oxigraph process. Cache occupancy comes from the server counters and excludes
+allocator slack. The comparison records those counters separately from resident pages.
+
+The Python comparison uses fresh processes for the bindings read workload on the
+same input. Peak RSS should stay within 1.1 times pyoxigraph with each query inside
+the benchmark tie band. Full-text runs record logical file bytes after a checkpoint
+and idle merge at both scales, with the same indexed predicates, analyzers and
+position settings. The reference sizes are 13.1 MB and 122.5 MB. A smaller index must
+preserve phrase answers and keep hit decoding within 5% of the reference time.

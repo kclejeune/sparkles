@@ -24,7 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Entry {
     vars: Vec<String>,
     sorted: Vec<String>,
-    cols: Arc<Vec<Vec<Id>>>,
+    // The entry's Arc already pins these columns for the full duration of a hit.
+    cols: Vec<Vec<Id>>,
+    // Include the namespace key and descriptors even when the table has no rows.
+    weight: u64,
     len: usize,
     /// how a later commit can reuse the entry, for a subtree with a footprint computed
     /// on a plain snapshot
@@ -32,17 +35,11 @@ pub struct Entry {
     _lease: Option<sparkles_budget::MemoryLease>,
 }
 
-impl Entry {
-    fn bytes(&self) -> u64 {
-        (self.len * self.cols.len() * 8 + 64) as u64 + self.reuse.as_ref().map_or(0, Reuse::bytes)
-    }
-}
-
 #[derive(Clone)]
 struct Weighter;
 impl quick_cache::Weighter<NsKey, Arc<Entry>> for Weighter {
-    fn weight(&self, k: &NsKey, v: &Arc<Entry>) -> u64 {
-        v.bytes() + k.key.len() as u64
+    fn weight(&self, _: &NsKey, v: &Arc<Entry>) -> u64 {
+        v.weight
     }
 }
 
@@ -98,7 +95,7 @@ impl ResultStore {
         if let Some(c) = &self.cache {
             for (k, v) in c.iter() {
                 let u = out.entry(k.ns).or_default();
-                u.bytes += v.bytes() + k.key.len() as u64;
+                u.bytes += v.weight;
                 u.entries += 1;
             }
         }
@@ -198,8 +195,7 @@ impl ResultCache {
         self.ns
     }
 
-    /// The weight of the largest result the cache keeps, as [`ResultCache::put`] weighs
-    /// a table: eight bytes a cell.
+    /// Upper bound for a cached result, including its columns and metadata.
     pub(crate) fn max_entry_bytes(&self) -> u64 {
         self.store.max_entry_bytes
     }
@@ -244,7 +240,7 @@ impl ResultCache {
         let sorted: Vec<VarId> = e.sorted.iter().map(|n| ctx.var(key.resolve(n))).collect();
         let table = Table {
             vars,
-            cols: (*e.cols).clone(),
+            cols: e.cols.clone(),
             len: e.len,
             sorted,
         };
@@ -268,7 +264,7 @@ impl ResultCache {
                 let sorted: Vec<VarId> = e.sorted.iter().map(|n| ctx.var(key.resolve(n))).collect();
                 Some(Table {
                     vars,
-                    cols: (*e.cols).clone(),
+                    cols: e.cols.clone(),
                     len: e.len,
                     sorted,
                 })
@@ -318,7 +314,7 @@ impl ResultCache {
         self.hits.fetch_add(1, Ordering::Relaxed);
         out.table.vars = e.vars.iter().map(|n| ctx.var(key.resolve(n))).collect();
         out.table.sorted = e.sorted.iter().map(|n| ctx.var(key.resolve(n))).collect();
-        out.table.cols = (*e.cols).clone();
+        out.table.cols = e.cols.clone();
         out.table.len = e.len;
         if super::algosvc::table_capacity(&out.table)? != bytes {
             return Err(crate::error::Error::invalid(
@@ -343,7 +339,9 @@ impl ResultCache {
 
     fn put_planned(&self, key: CacheKey, plan: Option<KeyPlan<'_>>, t: &Table, ctx: &Ctx) {
         let Some(c) = &self.store.cache else { return };
-        let bytes = (t.len() * t.width() * 8) as u64;
+        let bytes = t.cols.iter().fold(0u64, |sum, col| {
+            sum.saturating_add(size_of_val(col.as_slice()) as u64)
+        });
         if bytes > self.store.max_entry_bytes {
             return;
         }
@@ -381,10 +379,17 @@ impl ResultCache {
             .sum::<usize>();
         let retained = bytes
             .saturating_add(
-                (size_of::<Entry>() + names + t.width() * size_of::<Vec<Id>>() + key.key.capacity())
-                    as u64,
+                (size_of::<Entry>()
+                    + 2 * size_of::<usize>()
+                    + size_of::<NsKey>()
+                    + names
+                    + t.cols.len() * size_of::<Vec<Id>>()
+                    + key.key.len()) as u64,
             )
             .saturating_add(reuse.as_ref().map_or(0, Reuse::bytes));
+        if retained > self.store.max_entry_bytes {
+            return;
+        }
         let Ok(lease) = self.store.retained.reserve(retained) else {
             return;
         };
@@ -392,7 +397,8 @@ impl ResultCache {
             _lease: lease,
             vars,
             sorted,
-            cols: Arc::new(t.cols.clone()),
+            cols: t.cols.clone(),
+            weight: retained,
             len: t.len(),
             reuse,
         });
@@ -518,7 +524,7 @@ impl ResultCache {
             Some(c) if self.shared => c
                 .iter()
                 .filter(|(k, _)| k.ns == self.ns)
-                .map(|(k, v)| v.bytes() + k.key.len() as u64)
+                .map(|(_, v)| v.weight)
                 .sum(),
             Some(c) => c.weight(),
             None => 0,
@@ -1726,7 +1732,8 @@ struct Reuse {
 
 impl Reuse {
     fn bytes(&self) -> u64 {
-        self.footprint.bytes() + size_of::<Reuse>() as u64 + PinSlot::bytes()
+        // Entry already includes the inline Option<Reuse>.
+        self.footprint.bytes() + PinSlot::bytes()
     }
 }
 
@@ -2071,6 +2078,11 @@ mod shard_tests {
         cache.put(key(), &table, &ctx);
         assert!(cache.get(&key(), &ctx).unwrap().is_some());
         assert!(pool.domain_stats().retained_reserved >= 16 * size_of::<Vec<Id>>() as u64);
+        assert_eq!(cache.bytes(), pool.domain_stats().retained_reserved);
+        assert_eq!(cache.store.usage()[&cache.ns].bytes, cache.bytes());
+        let small = ResultCache::new(4096, 0.0);
+        small.put(key(), &table, &ctx);
+        assert_eq!(small.entries(), 0, "metadata alone exceeds the entry limit");
         cache.clear();
         assert_eq!(pool.domain_stats().retained_reserved, 0);
     }
@@ -2120,7 +2132,8 @@ mod shard_tests {
                 _lease: None,
                 vars: vec!["x".into()],
                 sorted: vec![],
-                cols: Arc::new(vec![vec![Id(0); rows]]),
+                cols: vec![vec![Id(0); rows]],
+                weight: store.max_entry_bytes,
                 len: rows,
                 reuse: None,
             });

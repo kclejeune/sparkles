@@ -13,3 +13,19 @@ Cross-engine durability guarantees differ by default. Sparkles and Jena TDB2 syn
 The incremental-view [rewrite gate](../../BENCHMARKING.md#rewrite-gates) stores its baseline in [the results](RESULTS.md#incremental-view-gate-baseline). Changes to incremental-view paths run `mise run bench:incr` on `forge` and compare against that record with `scripts/bench-gate.py compare`.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Write workloads](../../../scripts/bench-writes.py)
+
+## Paced observations
+
+The in-process HTTP workload runs four sources against a fresh persistent store
+with group commit at each offered rate. Sources take turns on a common clock at
+80 and 400 observations per second for ten seconds each. Each source waits for
+its receipt before advancing. Two readers each issue 50 single-row queries per
+second. The write p99 includes delay from the scheduled observation time to
+acknowledgement. The reader p99 and maximum cover request through response body.
+The test checks per-source order, contiguous receipts, and the commit and triple
+counts after reopening. These short runs exercise admission and durability.
+Comparisons on the populated synthetic stores use the mixed-load benchmark.
+
+```sh
+mbx test --locked -p sparkles-http --lib timed_observations_with_concurrent_readers -- --ignored --nocapture
+```

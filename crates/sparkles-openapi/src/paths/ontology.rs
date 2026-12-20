@@ -33,7 +33,7 @@ pub(super) fn ontology(p: &mut Paths) {
         "mode": string_enum(&["lenient", "strict"]),
     };
     let remote_axiom = obj_schema! { "axiom": any(), "ofn": string() };
-    // the summary and the check also take `fetch`, which fetches the missing imports
+    // ontology reads and the check also take `fetch`, which fetches the missing imports
     // first (roadmap item 559)
     let fetching_imports = || {
         one_of([
@@ -230,6 +230,7 @@ pub(super) fn ontology(p: &mut Paths) {
             .errors(&[400, 403, 404, 408, 412, 422, 503, 504, 507]);
 
         GET "/$/ontology/{ds}/axioms" => "getOntologyAxioms", "Ontology axioms"
+            .requery("imports", fetching_imports(), fetching_imports_doc)
             .doc("The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. In an asserted listing, `about` an IRI that the ontology neither declares nor uses is `404`. A `classification=kept` listing instead answers `200` with `entity.present: false` and no axioms for a class the kept result does not hold. A kept listing is admitted to the server's query memory pool and counts the rows it builds against the request's memory limit and the pool. A page past the request's limit or the whole pool is `507`, and one that the busy pool cannot take is `503`.")
             .param("at")
             .q_bool("inferences", "Also read the materialized inferences while the dataset has them, so that the axioms include the materialized closure. The answer's `inferences` says whether they were read and whether they are stale.")
@@ -246,6 +247,7 @@ pub(super) fn ontology(p: &mut Paths) {
             .errors(&[400, 404, 408, 503, 507]);
 
         GET "/$/ontology/{ds}/entities" => "listOntologyEntities", "Ontology entities"
+            .requery("imports", fetching_imports(), fetching_imports_doc)
             .doc("The entities the ontology declares or, in a lenient read, types by their use, with their kinds, in IRI order and one page at a time.")
             .param("at")
             .q_bool("inferences", "Also read the materialized inferences while the dataset has them.")
@@ -256,6 +258,7 @@ pub(super) fn ontology(p: &mut Paths) {
             .errors(&[400, 404, 408]);
 
         GET "/$/ontology/{ds}/entity" => "getOntologyEntity", "Ontology entity"
+            .requery("imports", fetching_imports(), fetching_imports_doc)
             .doc("What the ontology says about one entity: its kinds, labels and annotations, and for each kind the superclasses, subclasses, equivalent and disjoint classes, keys and instances of a class, the domains, ranges, hierarchy, inverses and characteristics of a property, the definitions of a datatype, and the types, equalities and property assertions of an individual. Each expression comes in functional-style syntax and in its JSON form. With `assertions=true`, the instances of a class and the types and property assertions of an individual also come from the assertions the store holds, at most `limit` of each. An IRI that the ontology neither declares nor uses as an entity, or as the `kind` asked for, is `404`.")
             .param("at")
             .q_bool("inferences", "Also read the materialized inferences while the dataset has them, so that the superclasses include the materialized closure.")
@@ -292,9 +295,11 @@ pub(super) fn ontology(p: &mut Paths) {
 
     routes! { p, tag = "Ontology", see = "ontology", wrap = read => {
         GET "/$/ontology/{ds}/classification" => "keptClassification", "Read an existing immutable classification"
-            .doc("Reads kept state only. A miss never maps or classifies an ontology, reserves classifier workers or writes. Status is available, running, mismatch or unavailable. Restricted graph/triple views and synthetic snapshots return unavailable without observing the shared slot. A kept result names its exact store/branch, source commit, input/content/source fingerprints and original producer options. Named-class roots, direct children/parents, equivalents and unsatisfiability are available, with the named object and data property hierarchies and, for a result with assertions, the direct named types of individuals; justifications are not. A property or individual part answers no class `entity`, and one whose entailments the result does not hold, as after a reload from disk, is refused with 422 `entailments-unavailable` instead of an empty page. Outcome distinguishes partial, exclusions and consistency. Nonzero offsets require resultId and at=commit:N. Replacement or eviction refuses a pin instead of switching results. Sources pages include every typed requested graph, resolved graph, import and warning row in digest order. Page output and name buffers are bounded; counts and ordering can scan retained vectors. Historical names use the pinned authorized snapshot and full IRI fallback. Every response is Cache-Control: no-store and bypasses commit-only conditional 304. Unknown selectors, duplicate singleton selectors, inferences (even false), computing options and invalid pins are refused.")
+            .requery("imports", fetching_imports(), fetching_imports_doc)
+            .doc("Reads kept state. Only explicit fetch writes. Only explicit justify runs private classifier trials. Status is available, running, mismatch or unavailable. Restricted graph/triple views and synthetic snapshots return unavailable without observing the shared slot. A kept result names its exact store/branch, source commit, input/content/source fingerprints and original producer options. Named-class roots, direct children/parents, equivalents and unsatisfiability are available, with the named object and data property hierarchies and, for a result with assertions, the direct named types of individuals. A property or individual part answers no class `entity`, and one whose entailments the result does not hold, as after a version 1 reload, is refused with 422 `entailments-unavailable` instead of an empty page. Outcome distinguishes partial, exclusions and consistency. Nonzero offsets require resultId and at=commit:N. Replacement or eviction refuses a pin instead of switching results. Sources pages include every typed requested graph, resolved graph, import and warning row in digest order. Page output and name buffers are bounded; counts and ordering can scan retained vectors. Historical names use the pinned authorized snapshot and full IRI fallback. Every response is Cache-Control: no-store and bypasses commit-only conditional 304. Unknown selectors, duplicate singleton selectors, inferences (even false), computing options and invalid pins are refused.")
             .param("at")
-            .q_enum("part", &["status", "roots", "parents", "children", "equivalents", "sources", "excluded", "objectRoots", "objectParents", "objectChildren", "objectEquivalents", "dataRoots", "dataParents", "dataChildren", "dataEquivalents", "types", "members"], "The bounded portion to read, status by default. The `object` and `data` parts page the property hierarchies, `types` the direct named types of an individual and `members` the individuals of a class, both with `assertions=true`.")
+            .q_enum("part", &["status", "roots", "parents", "children", "equivalents", "sources", "excluded", "objectRoots", "objectParents", "objectChildren", "objectEquivalents", "dataRoots", "dataParents", "dataChildren", "dataEquivalents", "typeRoots", "types", "members"], "The bounded portion to read, status by default. The `object` and `data` parts page the property hierarchies, `types` the direct named types of an individual and `members` the individuals of a class, both with `assertions=true`.")
+            .q_str("justify", "The target IRI at the page offset of a parent, equivalence or direct type, or owl:Nothing for unsatisfiable status. Requires about, resultId and at=commit:N. Rechecks a bounded support from the same authorized input.")
             .q_str("about", "An absolute named-class IRI, required for parents/equivalents and optional for status, a property IRI for the property parts other than the roots, an individual IRI for `types` and a class IRI for `members`.")
             .query("resultId", uuid(), "The immutable result to read, required for continuation.")
             .query("offset", int0(), "The first row, zero by default. Nonzero offsets require an exact commit and resultId.")
@@ -381,6 +386,7 @@ pub(super) fn ontology(p: &mut Paths) {
             .errors(&[400, 404, 408, 410]);
 
         GET "/$/ontology/{ds}/search" => "searchOntology", "Search the entities of an ontology"
+            .requery("imports", fetching_imports(), fetching_imports_doc)
             .doc("The entities whose labels, synonyms, short forms, IRIs or definitions match `q`, in any language and with typo tolerance, ranked for a typeahead: a label equal to the query first, then labels that start with it, synonyms, short forms and IRIs equal to it or starting with it, labels and then synonyms that contain its words, matches within a few edits, and definitions that contain its words. Within each tier the order is the edits, the field, entities that are not deprecated first, the caller's language, the length of the matched text, the text and the IRI. The search reads the head of the branch from an entity index that each commit's changes keep current, and the caller sees only the graphs their grants allow. A query of 1 to 3 characters takes no edits as typed, 4 to 7 characters take one and longer queries two. `at` and `inferences` are refused.")
             .q_str("q", "The text searched for.")
             .q_str("kind", "Entity kinds, comma separated: `class`, `property` (every kind of property), `objectProperty`, `dataProperty`, `annotationProperty`, `individual`, `datatype`, `concept`, `conceptScheme` or `collection` (all kinds by default).")
@@ -422,6 +428,7 @@ pub(super) fn ontology(p: &mut Paths) {
             .errors(&[400, 404, 408, 409]);
 
         GET "/$/ontology/{ds}/individuals" => "ontologyIndividuals", "Page named individuals by asserted type"
+            .requery("imports", fetching_imports(), fetching_imports_doc)
             .doc("Without a selector, list asserted named-type buckets and an Untyped bucket whose type is null. With type=IRI, page named members of that asserted class; with untyped=true, page named individuals without an asserted named class. With iri=IRI, locate one named individual and its memberships. These selectors are mutually exclusive. Anonymous individuals are excluded. Multiple types place a named individual once in each bucket, with duplicate memberships across graphs removed. Pages use lexical IRI order and an exclusive after/next cursor. Reuse the response commit as at for every continuation. Labels follow lang or Accept-Language. No classification or materialization runs. With inferences=true, buckets and memberships include all named types in the fresh recorded materialization, including indirect types, and continuation also requires sourceId. The authorized scope and F21 terminology are read on the server; root discovery and Untyped pages scan the scope and typed pages scan that type's membership. A bounded response does not imply bounded server work. Root discovery refuses more than 100,000 type buckets. A typed page refuses more than 1,000 named types on a returned individual. Candidates before the cursor or outside that page do not trigger this type-list cap. Root discovery and Untyped reads apply the cap to every individual examined, and direct lookup applies it to its individual. No type list is truncated.")
             .param("timeout")
             .q_bool("inferences", "Strict fresh recorded materialization browsing. Requires an exact at=commit:N and a complete authorized producer input scope. Never computes on a miss. Source replacement, stale/unknown evidence and hidden inputs are refused.")
@@ -459,6 +466,7 @@ pub(super) fn ontology(p: &mut Paths) {
             .errors(&[400, 403, 404, 408, 409, 507]);
 
         GET "/$/ontology/{ds}/hierarchy" => "ontologyHierarchy", "List one level of an entity hierarchy"
+            .requery("imports", fetching_imports(), fetching_imports_doc)
             .doc("One level of the class, object property, data property, annotation property or SKOS concept hierarchy, read from the store's indexes without reading the whole ontology: the direct children of `iri`, or the roots, a page at a time in label order with deprecated entities last, each with the numbers of its own children and parents. Classes follow `rdfs:subClassOf` between named classes, properties `rdfs:subPropertyOf`, and concepts `skos:broader` and `skos:narrower` in either direction. The roots of the class hierarchy are the ontology header's `IAO_0000700` root terms when it names some, and otherwise the classes without a parent; the roots of a scheme are its top concepts with its concepts that have no broader one. `ancestors=true` adds the ancestors of `iri` up to the roots, with the edges between them, at most 2,000. The caller sees only the graphs and triples their grants allow. Materialized reads collapse equivalence groups and reduce transitive edges, use lexical after pages and never classify or materialize.")
             .param("at")
             .param("timeout")
@@ -499,6 +507,7 @@ pub(super) fn ontology(p: &mut Paths) {
             .errors(&[400, 403, 404, 408, 409, 507]);
 
         GET "/$/ontology/{ds}/term" => "ontologyTerm", "Describe one entity"
+            .requery("imports", fetching_imports(), fetching_imports_doc)
             .doc("What the graphs read say about one entity, read from the store's indexes without reading the whole ontology: its triples with a named or literal object and the annotations their reifications give (`statements`), the axioms the triples about it map to by the OWL 2 reverse mapping (`axioms`), the axioms of other entities that hold it inside a class expression (`mentions`), the statements of named subjects that point at it by predicate (`incoming`), the statements that use it as their predicate (`usage`), and the label, short form and kinds of every IRI the answer uses (`names`). `format` downloads the triples about the entity, its blank nodes and the reifications of its annotated triples in Turtle, N-Triples, RDF/XML or JSON-LD, or its axioms in functional-style syntax, as an attachment. The caller sees only the graphs and triples their grants allow. With inferences=true only JSON is supported, the answer carries a strict materialization source and every statement/axiom retains its graph provenance.")
             .param("at")
             .param("timeout")

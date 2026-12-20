@@ -164,7 +164,7 @@ pub struct CountCache {
     uid: u64,
     counts: Mutex<FxHashMap<CountKey, Arc<Counts>>>,
     sampled: Mutex<FxHashMap<String, super::sample::Sampled>>,
-    probed: Mutex<FxHashMap<String, Option<super::keyprobe::Measure>>>,
+    probed: Mutex<FxHashMap<super::keyprobe::ProbeKey, super::keyprobe::CachedCounts>>,
     /// non-owning cache of the named graphs each read rule of a graph view sees (see
     /// [`crate::access::GraphAccess::visible_named`]); entries live only while a caller
     /// holds the `Arc<Vec<Id>>`
@@ -249,13 +249,19 @@ impl CountCache {
         m.insert(k, s);
     }
 
-    /// What probing a pattern for the values of a small input measured, by both.
-    #[allow(clippy::option_option)]
-    pub(super) fn probed(&self, k: &str) -> Option<Option<super::keyprobe::Measure>> {
-        self.probed.lock().get(k).copied()
+    /// Counts aligned to the sampled keys, including fixed-subject stars.
+    pub(super) fn probed(
+        &self,
+        k: &super::keyprobe::ProbeKey,
+    ) -> Option<super::keyprobe::CachedCounts> {
+        self.probed.lock().get(k).cloned()
     }
 
-    pub(super) fn set_probed(&self, k: String, m: Option<super::keyprobe::Measure>) {
+    pub(super) fn set_probed(
+        &self,
+        k: super::keyprobe::ProbeKey,
+        m: super::keyprobe::CachedCounts,
+    ) {
         let mut p = self.probed.lock();
         if p.len() >= Self::ENTRIES {
             p.clear();

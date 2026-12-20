@@ -4548,7 +4548,6 @@ impl Store {
             } else {
                 dataset
             };
-            write_synced(&tmp.join("dataset.json"), &dataset)?;
             // the first generation is gen-0001, linked or built (0 names in-memory ones)
             let gen_no: u32 = 1;
             let gen_name = format!("gen-{gen_no:04}");
@@ -4584,6 +4583,22 @@ impl Store {
                 )?;
                 write_synced(&gdir.join("delta.vocab"), &[])?;
             }
+            let stats_dir = if build {
+                gdir.clone()
+            } else {
+                start
+                    .segments
+                    .first()
+                    .expect("linked branch base")
+                    .dir(root)
+            };
+            let dataset = if stats_dir.join("stats.bin").try_exists()? {
+                commit::require_reader(root, crate::builder::binary::READER)?;
+                commit::with_reader(&dataset, crate::builder::binary::READER)?
+            } else {
+                dataset
+            };
+            write_synced(&tmp.join("dataset.json"), &dataset)?;
             super::wal::create(
                 &gdir.join("wal.log"),
                 super::wal::version_for(self.configuration_activated()),

@@ -12,3 +12,17 @@ response cap from the 1 GiB default to 4 GiB (`--max-result-mb 4096`) to allow `
 `q6`.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#standard-suites)
+
+## Response budgets for q4
+
+The [skewed journal fixture](../../../crates/sparkles-core/tests/integration/eager_memory_retry.rs)
+checks the automatic cursor with a 12 MiB query limit. It hands the TSV writer to
+the streaming path after 8 KiB and discards the bytes as they arrive. A 64 KiB
+response limit must stop the stream with a result byte error. A 1 MiB response
+limit must deliver all 19,900 pairs. The test reports time to handoff, total time,
+bytes, rows and peak charged query memory for each limit. The full comparison
+still uses the generated 10M dataset and checks the complete TSV answer.
+
+```sh
+mbx test --locked -p sparkles-core --test integration q4_tsv_handoff -- --nocapture
+```

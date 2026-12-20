@@ -136,7 +136,8 @@ impl ApiError {
         // only a refusal that a retry can pass says when to retry: a request larger than
         // the whole pool answers 507 without it
         let code = body.get("code").and_then(J::as_str);
-        if (budget == Some(BudgetKind::ServerMemory) || code == Some("view-behind"))
+        if (budget == Some(BudgetKind::ServerMemory)
+            || matches!(code, Some("view-behind" | "write-backpressure")))
             && self.0 == StatusCode::SERVICE_UNAVAILABLE
         {
             resp.headers_mut()

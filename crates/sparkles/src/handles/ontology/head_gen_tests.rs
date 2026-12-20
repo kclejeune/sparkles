@@ -74,6 +74,9 @@ fn graph(r: &mut Rng) -> Option<&'static str> {
 /// Add the statement `s` to a graph.
 fn add(r: &mut Rng, st: &mut Statements, s: String) {
     let g = graph(r);
+    if r.p(0.05) && !s.contains("_:") {
+        st.push((if g.is_none() { Some("g1") } else { None }, s.clone()));
+    }
     st.push((g, s));
 }
 
@@ -162,6 +165,12 @@ fn generate(seed: u64) -> Case {
         }
         if r.p(0.1) {
             triple(&mut r, &mut st, &mut reifiable, n, "rdfs:seeAlso", ":A");
+        }
+        if r.p(0.08) {
+            let extra = r.pick(&["owl:AllDisjointProperties ; owl:members (:pp :op)",
+                "owl:AllDifferent ; owl:distinctMembers (:ni :A)",
+                "owl:NegativePropertyAssertion ; owl:sourceIndividual :ni ; owl:assertionProperty :pp ; owl:targetIndividual :A"]);
+            add(&mut r, &mut st, format!("{n} a {extra} ."));
         }
         // other roles of the node
         if r.p(0.07) {
@@ -324,7 +333,8 @@ fn generate(seed: u64) -> Case {
         (":ifp", "owl:InverseFunctionalProperty", 0.08),
     ] {
         if r.p(p_) {
-            triple(&mut r, &mut st, &mut reifiable, s_, "rdf:type", ty);
+            let subject = if r.p(0.45) { ":A" } else { s_ };
+            triple(&mut r, &mut st, &mut reifiable, subject, "rdf:type", ty);
         }
     }
     if r.p(0.1) && !onodes.is_empty() {
@@ -355,6 +365,26 @@ fn generate(seed: u64) -> Case {
         );
     }
 
+    if r.p(0.08) {
+        let predicate = r.pick(&[
+            "rdf:type",
+            "owl:imports",
+            "rdfs:subClassOf",
+            "owl:annotatedTarget",
+        ]);
+        let ty = r.pick(&[
+            "owl:AnnotationProperty",
+            "owl:DatatypeProperty",
+            "owl:ObjectProperty",
+        ]);
+        add(
+            &mut r,
+            &mut st,
+            format!(
+                "[] a owl:Axiom ; owl:annotatedSource {predicate} ; owl:annotatedProperty rdf:type ; owl:annotatedTarget {ty} ."
+            ),
+        );
+    }
     // reifiers, which may name each other
     let reifiers = (r.next() % 4) as usize;
     for k in 0..reifiers {

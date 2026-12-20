@@ -74,10 +74,9 @@ The ontology-editing exclusions of U02 §1 and U07 §1 are lifted for this spec.
 
 Item 624 resolves `owl:imports` within the dataset. Imported content is always an
 ordinary named graph of the dataset, so history, exports, backups, grants and protected
-branches treat it like any other graph, and a read fetches nothing by default. The two
-exceptions are the ontology summary and the profile check with `imports=fetch`, which
-first fetch the unresolved imports of their closure as the explicit fetch below does and
-then resolve every import as this section describes. F21's
+branches treat it like any other graph, and a read fetches nothing by default. Live ontology
+reads with `imports=fetch` first fetch the unresolved imports of their closure as the
+explicit fetch below does and then resolve every import as this section describes. F21's
 [decisions](../F21-ontology-api.md#decisions-and-departures-from-the-design) give their
 rules.
 
@@ -725,10 +724,9 @@ individuals remain outside this named-entity tree. The first page uses the displ
 summary commit, and later reads stay at that revision. A link locates its individual without reading preceding
 pages. Type buckets use separate row identities, so a class that is also an individual
 does not create a cycle. Names use the shared rendering and ordered language preferences.
-This is item 607. Item 749 covers the repeated discovery, lexical-page selection and
-exact-total scans that remain behind these bounded responses. Server root discovery and
-Untyped pages scan the selected scope, and the route retains F21's cold terminology
-mapping cost tracked by item 736.
+Item 749 reuses bounded lexical postings and counts at the displayed revision.
+Cold discovery collects named objects during the subject scan when they fit the
+scratch budget. Masked reads and oversized indexes retain the scan path.
 
 The Individuals filter searches names at the current branch head and reads each candidate's
 memberships at the displayed commit. It skips candidates absent from that revision, keeps
@@ -1220,12 +1218,14 @@ kind in place of a table, with hidden labels behind their toggle. Identifiers sa
 page already has for them, and keep the exact value as their title. Typed literals show their exact value with a datatype chip,
 and copied Manchester text keeps its syntax. A phone puts Metadata and Hierarchy before Axioms.
 
-**Remaining work.** Item 1380 now keeps property hierarchies and direct individual
-types in each kept result, which `GET /$/ontology/{ds}/classification` pages under the
-result pin as [F24's Outcome](../F24-owl-classification/SPEC.md#kept-property-and-individual-entailments-item-1380)
-describes. The trees and frames of items 609 and 622 do not read these parts, and
-item 1380 tracks that wiring. Explanation links depend on item 1381 and F24 justifications for the
-selected axiom and result. Search at a past state remains in item 658 and other servers'
+The trees and frames of items 609 and 622 page kept object and data properties,
+direct types and class members under the [classification pin](../F24-owl-classification/SPEC.md#kept-property-and-individual-entailments-item-1380).
+Individuals use a separate assertion-inclusive pin. Materialized facts retain their
+own source. The Why drawer requests one verified support for a selected kept clause
+with its revision, slot, result ID, subject, relation, offset and target. A changed
+source or an isolated classification cannot silently switch to a live triple proof.
+
+Search at a past state remains in item 658 and other servers'
 term pages in item 461.
 
 ### Ontology summary head
@@ -1248,14 +1248,12 @@ its own entity tag, which an edit's `If-Match` can name.
 **Closure.** The head answers from these reads only when an allow-list shows that no other
 triple can change the answer, and otherwise opens the ontology and answers every member
 from its mapping. An ontology node may hold its type, `owl:imports`, `owl:versionIRI` and
-annotation triples. A reifier is a blank node with exactly one type, `owl:Annotation`, or
-`owl:Axiom` when it annotates a root triple, with its source, property, target and
-annotations, and only the reifiers of its own annotations may name it. A reified property is
-an annotation property, `owl:imports` or `owl:versionIRI` on an ontology node, or
-`rdf:type` with a structural OWL, RDF Schema or RDF type on a root triple. The ontology also opens when a graph types
-`rdf:type` or another structural predicate as an OWL property, when an IRI the header uses
-has an annotated declaration, and past the head's bounds of 1,000 ontology nodes, 100,000
-fragment quads and 10,000 reified type triples. The argument walks each step of the full
+annotation triples. A reifier can be an IRI or blank node. The fragment accepts
+nested reifiers and permits only annotation and axiom roles on them. The declaration
+index starts with declaration targets and serves both structural predicate checks
+and counts. A repeated direct declaration can supply a header IRI's type. The bounds
+are 1,000 ontology nodes, 100,000 inspected fragment rows and 10,000 reified
+declarations. The argument walks each step of the full
 read that can use a triple of the fragment, which are the choice of header candidates, the
 order of first triples, the annotation nodes keyed by source, property and target, the
 blank axiom types and the expression parses that consume blank nodes.
@@ -1277,9 +1275,9 @@ for the full summary, and the server holds 175 to 203 MB after it instead of 1.3
 4.21 GB. The [web UI at scale results](../../benchmarks/web-ui-scale/RESULTS.md#the-head-of-the-summary)
 give the table.
 
-**Remaining work.** Item 1297 narrows the fallbacks, such as nested `owl:Axiom` nodes, IRI
-reifiers, reifiers of custom predicates and the bound on reified type triples, which counts
-class assertions. Item 736 speeds up the mapping that the full summary and a fallback pay.
+Item 1297 also tests shared OWL 1 and declaring types, reified structural predicate
+typings, blank axiom roles on ontology nodes and duplicate triples across graphs.
+Unrelated reified class assertions do not consume the declaration allowance.
 
 ### Rendering preferences
 

@@ -3760,8 +3760,12 @@ fn seq_key_runs(
                 return Err(e);
             }
             ctx.check()?;
-            // a key and a count per run
-            ctx.check_output(runs.get(), 2)?;
+            if charge.is_some() {
+                // push_run already admitted both vectors, including growth.
+                ctx.check_output_rows(runs.get())?;
+            } else {
+                ctx.check_output(runs.get(), 2)?;
+            }
             Ok(true)
         })?;
     Ok((keys, counts))
@@ -5767,7 +5771,7 @@ fn has_undef(t: &Table, c: usize) -> bool {
 }
 
 /// Run `piece` over the rows `0..n` of a probe in pieces of [`PROBE_PIECE`] rows, in
-/// parallel when there are at least two, and collect the pieces in row order.
+/// parallel when there are at least four full pieces, and collect the pieces in row order.
 fn probe_pieces<T: Send>(
     n: usize,
     piece: impl Fn(usize, usize) -> Result<T> + Sync,
@@ -24338,6 +24342,68 @@ mod reach_seen_tests {
             "allocated {largest} bytes"
         );
         assert_eq!(ctx.live_bytes(), base);
+    }
+
+    #[test]
+    fn sequential_run_buffers_are_charged_once() {
+        use crate::index::BLOCK_ROWS;
+        use std::fmt::Write;
+        let store = Store::in_memory(StoreOptions::default());
+        let mut text = String::new();
+        for blocks in 1..=3 {
+            for i in 0..blocks * BLOCK_ROWS {
+                writeln!(
+                    text,
+                    "<urn:s> <urn:p{blocks}> {} .",
+                    blocks * 4 * BLOCK_ROWS + i
+                )
+                .unwrap();
+            }
+        }
+        store
+            .load_base(&[crate::io::Source::from_bytes(
+                text.into_bytes(),
+                crate::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        for (threads, blocks) in [(4, 1), (4, 2), (4, 3), (1, 6)] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let mut ctx = Ctx::new(store.snapshot());
+                    let (perm, prefix) = if threads == 1 {
+                        (Perm::Ops, vec![])
+                    } else {
+                        (
+                            Perm::Pos,
+                            vec![ctx.snap.lookup_iri(&format!("urn:p{blocks}")).unwrap().0],
+                        )
+                    };
+                    let spec = ScanSpec {
+                        perm,
+                        cols: vec![(prefix.len(), 0)],
+                        prefix,
+                        eqs: vec![],
+                        graph: GraphFilter::All,
+                        graph_col: 3,
+                        dedup: false,
+                        src: None,
+                    };
+                    let (lo, hi) = whole_range(&spec);
+                    let (first, end) = ctx.snap.perm(perm).key_block_range(&lo, &hi);
+                    assert_eq!(end - first, blocks);
+                    assert!(!parallel_run_scan(&ctx, &spec));
+                    let n = blocks * BLOCK_ROWS;
+                    let capacity = n.next_power_of_two();
+                    // More than old + new capacity at growth, less than capacity + n.
+                    ctx.mem_limit = ctx.live_bytes() + (16 * capacity + 12 * n) as u64;
+                    let held = ctx.charge(0).unwrap();
+                    assert_eq!(key_run_parts(&ctx, &spec, &held).unwrap().runs, n);
+                });
+        }
     }
 
     /// A run split between pieces is folded into the piece where it starts, however many

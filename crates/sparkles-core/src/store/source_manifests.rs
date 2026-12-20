@@ -679,7 +679,7 @@ mod tests {
             bytes
         };
         let metadata: serde_json::Value = serde_json::from_slice(&bytes("dataset.json")).unwrap();
-        assert_eq!(metadata["minimumReader"], READER);
+        assert_eq!(metadata["minimumReader"], crate::builder::binary::READER);
         let current: Current = serde_json::from_slice(&bytes(CURRENT)).unwrap();
         let record = bytes(&format!("{DIRECTORY}/{seq}.json"));
         let doc = document(&record, &current.bindings[&seq]).unwrap();

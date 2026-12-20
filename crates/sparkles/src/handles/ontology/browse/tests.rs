@@ -1224,7 +1224,7 @@ fn individual_typed_pages_read_types_only_for_returned_rows() {
                 .iter()
                 .all(|n| n.types.len() == 1 && n.types[0].iri == ex("C"))
         );
-        assert_eq!(counts.get("Pos/2"), Some(&257));
+        assert_eq!(counts.get("Pos/2"), (start == 0).then_some(&257));
         assert_eq!(
             counts.get("Spo/2"),
             Some(&14),
@@ -1470,4 +1470,79 @@ fn individual_typed_pages_keep_triple_masks_in_eligibility_and_membership() {
         .individuals(&OntologyRequest::default(), &q, &options)
         .unwrap();
     assert_eq!(lenient.total, 2);
+}
+
+#[test]
+fn discovery_reuses_only_the_exact_revisions_memberships() {
+    let ds = dataset(
+        ":C a owl:Class . :p a owl:ObjectProperty . :x a :C ; :p :objectOnly . :free a owl:NamedIndividual .",
+    );
+    let h = ds.ontology();
+    let opts = QueryOptions::default();
+    individuals::take_scan_rows();
+    let root = h.individuals(&req(), &Default::default(), &opts).unwrap();
+    assert_eq!(root.total, 2);
+    assert!(!individuals::take_scan_rows().contains_key("Osp/0"));
+    let untyped = IndividualsRequest {
+        untyped: true,
+        ..Default::default()
+    };
+    let typed = IndividualsRequest {
+        class: Some(ex("C")),
+        ..Default::default()
+    };
+    assert_eq!(h.individuals(&req(), &untyped, &opts).unwrap().total, 2);
+    assert_eq!(h.individuals(&req(), &typed, &opts).unwrap().total, 1);
+    let counts = individuals::take_scan_rows();
+    for scan in ["Pos/2", "Spo/0", "Osp/0"] {
+        assert!(!counts.contains_key(scan), "{counts:?}");
+    }
+    ds.update("INSERT DATA { <http://ex.org/free> a <http://ex.org/C> }")
+        .unwrap();
+    assert_eq!(h.individuals(&req(), &typed, &opts).unwrap().total, 2);
+    assert_eq!(h.individuals(&req(), &untyped, &opts).unwrap().total, 1);
+}
+
+#[test]
+fn empty_class_cannot_select_the_cached_untyped_bucket() {
+    let ds = dataset(":x a owl:NamedIndividual .");
+    let q = IndividualsRequest {
+        class: Some(String::new()),
+        ..Default::default()
+    };
+    for warm in [false, true] {
+        if warm {
+            assert_eq!(
+                individuals(&ds, IndividualsRequest::default()).groups[0].total,
+                Some(1)
+            );
+        }
+        assert!(matches!(
+            ds.ontology().individuals(&req(), &q, &Default::default()),
+            Err(Error::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn discovery_postings_share_the_limit_with_live_object_scratch() {
+    let ds = dataset(":x a owl:NamedIndividual .");
+    let h = ds.ontology();
+    let q = req();
+    let opts = QueryOptions::default();
+    // Keep the mapping in the dataset so the request only pays for discovery.
+    h.open(&q, &opts).unwrap();
+    let limit = 512 + 1536 + 192 + ex("x").len() as u64;
+    let tight = QueryOptions {
+        max_memory_bytes: Some(limit),
+        ..Default::default()
+    };
+    // The posting alone fits, but the object set overlaps it. Fall back to
+    // scanning, without retaining an index whose peak would exceed the cap.
+    let page = h.individuals(&q, &Default::default(), &tight).unwrap();
+    assert_eq!(page.groups[0].total, Some(1));
+    individuals::take_scan_rows();
+    let next = h.individuals(&q, &Default::default(), &opts).unwrap();
+    assert_eq!(next.groups[0].total, Some(1));
+    assert!(individuals::take_scan_rows().contains_key("Spo/0"));
 }

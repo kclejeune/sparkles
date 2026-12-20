@@ -345,3 +345,119 @@ fn a_capture_past_the_request_memory_is_left_out_and_keeps_its_charge() {
     }
     assert_eq!(page(&ds, Part::Children, Some("B"), true), ["A"]);
 }
+
+#[test]
+fn a_reflexive_chain_operand_entails_an_untold_inclusion() {
+    let ds = Dataset::memory();
+    ds.update(&format!(
+        "{BASE} INSERT DATA {{
+        :p a owl:ObjectProperty . :r a owl:ObjectProperty, owl:ReflexiveProperty .
+        :s a owl:ObjectProperty . :r rdfs:subPropertyOf :s .
+        :q a owl:ObjectProperty ; owl:propertyChainAxiom (:p :s) .
+        :t a owl:ObjectProperty ; owl:propertyChainAxiom (:r :q) .
+    }}"
+    ))
+    .unwrap();
+    classify(&ds, false);
+    assert_eq!(page(&ds, Part::ObjectParents, Some("p"), false), ["q"]);
+    assert_eq!(page(&ds, Part::ObjectChildren, Some("t"), false), ["q"]);
+}
+
+#[test]
+fn pinned_frame_support_checks_the_clause_and_authorized_revision() {
+    use crate::access::{GraphAccess, Graphs};
+    let ds = ds();
+    ds.update(&format!(
+        "{BASE} INSERT DATA {{ :D a owl:Class . :D owl:equivalentClass :A . }}"
+    ))
+    .unwrap();
+    classify(&ds, false);
+    let h = ds.ontology();
+    let opts = QueryOptions::default();
+    let mut req = OntologyRequest::default();
+    let mut q = KeptQuery {
+        part: Part::Parents,
+        about: Some(format!("{EX}D")),
+        limit: 1,
+        ..Default::default()
+    };
+    let reply = h.kept_classification(&req, &q, &opts).unwrap();
+    let id = reply.result.unwrap().result_id;
+    q.result_id = Some(id);
+    let goal = format!("{EX}B");
+    assert!(h.justify_kept(&req, &q, &goal, &opts).is_err());
+    req.at = Some(crate::history::At::Commit(reply.commit));
+    let (_, support) = h.justify_kept(&req, &q, &goal, &opts).unwrap();
+    assert_eq!(support.len(), 2, "{support:?}");
+    assert!(support.iter().any(|a| a.starts_with("EquivalentClasses")));
+    assert!(h.justify_kept(&req, &q, &format!("{EX}C"), &opts).is_err());
+    let masked = QueryOptions {
+        graphs: Some(Arc::new(GraphAccess::graphs(Graphs::All, Graphs::All))),
+        ..Default::default()
+    };
+    assert!(h.justify_kept(&req, &q, &goal, &masked).is_err());
+    q.result_id = Some(Uuid::new_v4());
+    assert!(h.justify_kept(&req, &q, &goal, &opts).is_err());
+    classify(&ds, true);
+    let roots = page(&ds, Part::TypeRoots, None, true);
+    assert!(roots.contains(&"A".to_string()) && roots.contains(&"C".to_string()));
+    for (part, about, iri) in [
+        (Part::Types, "x", "A"),
+        (Part::DataParents, "years", "age"),
+        (Part::ObjectEquivalents, "hasPart", "hasComponent"),
+    ] {
+        let mut q = KeptQuery {
+            part,
+            about: Some(format!("{EX}{about}")),
+            assertions: true,
+            ..Default::default()
+        };
+        q.result_id = Some(
+            h.kept_classification(&req, &q, &opts)
+                .unwrap()
+                .result
+                .unwrap()
+                .result_id,
+        );
+        let (_, support) = h
+            .justify_kept(&req, &q, &format!("{EX}{iri}"), &opts)
+            .unwrap();
+        assert_eq!(support.len(), 1);
+    }
+}
+
+#[test]
+fn reflexive_inverse_chain_operands_hold_in_both_orientations_after_reload() {
+    for chain in [
+        "[owl:inverseOf :r] :p",
+        ":p [owl:inverseOf :r]",
+        ":r :p",
+        ":p :r",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&format!(
+            "{BASE} INSERT DATA {{
+            :p a owl:ObjectProperty . :r a owl:ObjectProperty, owl:ReflexiveProperty .
+            :q a owl:ObjectProperty ; owl:propertyChainAxiom ({chain}) .
+        }}"
+        ))
+        .unwrap();
+        classify(&ds, false);
+        let check = |ds: &Dataset| {
+            assert_eq!(
+                page(ds, Part::ObjectParents, Some("p"), false),
+                ["q"],
+                "{chain}"
+            );
+            assert_eq!(
+                page(ds, Part::ObjectChildren, Some("q"), false),
+                ["p"],
+                "{chain}"
+            );
+        };
+        check(&ds);
+        drop(ds);
+        check(&Dataset::open(dir.path()).unwrap());
+    }
+}

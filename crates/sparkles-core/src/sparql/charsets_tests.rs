@@ -317,7 +317,10 @@ fn gen_dir(root: &std::path::Path) -> std::path::PathBuf {
 /// Rewrite the statistics of the store at `root`, then open it again.
 fn with_stats(root: &std::path::Path, f: impl FnOnce(&mut serde_json::Value)) -> Store {
     let path = gen_dir(root).join("stats.json");
-    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut stats: crate::builder::Stats =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    stats.map_sets(path.parent().unwrap(), None).unwrap();
+    let mut v = serde_json::to_value(stats).unwrap();
     f(&mut v);
     std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
     Store::open(root, StoreOptions::default()).unwrap()
@@ -625,10 +628,22 @@ fn characteristic_pairs_condition_the_second_end_of_a_link() {
             data.push_str(&format!("ex:s{i} ex:left {i} . ex:o{i} ex:right {i} .\n"));
         }
     }
-    let s = load(data);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    s.load_base(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    drop(s);
+    let s = Store::open(&root, StoreOptions::default()).unwrap();
     let snap = s.snapshot();
     let stats = &snap.generation.stats;
-    let links = stats.correlations.get().unwrap().links.as_ref().unwrap();
+    let c = stats.correlations.get().unwrap();
+    assert!(c.node_sets.mapped_undecoded());
+    let links = c.links.as_ref().unwrap();
     assert_eq!(u64::from(links.sampled), stats.quads);
     assert_eq!(links.pairs.iter().map(|x| x.3).sum::<u32>(), links.sampled);
     for q in [
@@ -642,6 +657,40 @@ fn characteristic_pairs_condition_the_second_end_of_a_link() {
         let estimate = root_est(&snap, q, sets());
         assert!((estimate - 200.0).abs() < 0.1, "{q} estimated {estimate}");
     }
+    assert!(c.node_sets.mapped_undecoded());
+    let mut bad = c.clone();
+    let (p, a, b, _) = links.pairs[0];
+    bad.links.as_mut().unwrap().pairs = vec![(p, a, b, 1), (p, a, b, 2)];
+    assert!(crate::builder::correlations::check(stats, &bad).is_some());
+    drop(snap);
+
+    crate::sparql::update::update(
+        &s,
+        &format!("{PREFIXES} DELETE DATA {{ ex:s0 ex:link ex:o0 }}"),
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let report = s
+        .compact_with(&crate::store::CompactOptions {
+            partial: Some(crate::store::PartialMode::Always),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(report.mode, "partial", "{report:?}");
+    let snap = s.snapshot();
+    assert!(
+        snap.generation
+            .stats
+            .correlations
+            .get()
+            .unwrap()
+            .links
+            .is_none()
+    );
+    let q = "SELECT * WHERE { ?s ex:left ?a ; ex:link ?o . ?o ex:right ?b }";
+    let rows = answer(&snap, q, sets());
+    assert_eq!(rows.len(), 199);
+    assert_eq!(rows, answer(&snap, q, off()));
 }
 
 #[test]

@@ -1007,7 +1007,8 @@ impl Store {
 
     /// Refuse ordinary local writes when the dataset is a `Replica` or `Demoted`
     /// (spec F10 §2.4, §2.7).
-    pub(crate) fn check_writable_role(&self) -> Result<()> {
+    #[doc(hidden)]
+    pub fn check_writable_role(&self) -> Result<()> {
         match &*self.role.read() {
             Role::Primary => Ok(()),
             Role::Replica { .. } => Err(Error::ReadReplica { primary: None }),
@@ -2400,10 +2401,7 @@ impl Store {
         let staged_meta = crate::builder::read_index_meta(&staged_gen_dir, None)?;
         if let Some(d) = &staged_meta.directory {
             d.verify(&staged_gen_dir, true, || Ok(()))?;
-            if let Some(family) = self.managed_root() {
-                commit::require_reader(&family, crate::format6::READER)?;
-            }
-            commit::require_reader(root, crate::format6::READER)?;
+            self.require_generation_reader(crate::format6::READER)?;
         }
         let staged_catalog = commit::read_catalog(&staged.join("commits.bin"))?
             .ok_or_else(|| Error::Corrupt("staged copy missing valid commits.bin".into()))?;
@@ -2910,7 +2908,7 @@ impl Store {
             }
         }
 
-        if let Err(f) = self.switch_generation(&mut w, root, &local_gen_name) {
+        if let Err(f) = self.switch_generation(&mut w, root, &gen_) {
             if f.maybe_switched {
                 w.poisoned = true;
                 if same_head_guard.is_none() {
@@ -3560,19 +3558,21 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
         replica.adopt_generation(&stage).unwrap();
         assert_eq!(replica.snapshot().generation.meta.format_version, 6);
+        replica.snapshot().generation.stats.verify_sets().unwrap();
+        assert_eq!(replica.snapshot().generation.stats.charsets.len(), 1);
         assert_eq!(replica.snapshot().len(), 1);
         assert_eq!(
             commit::read_dataset_versions(&root)
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            15
+            crate::builder::binary::READER
         );
     }
 
     #[test]
     fn streamed_source_bindings_survive_prune_promotion_and_clone_without_sidecars() {
-        use crate::store::source_manifests::{ANNOTATION, CURRENT, READER};
+        use crate::store::source_manifests::{ANNOTATION, CURRENT};
         let dir = TempDir::new().unwrap();
         let primary = Store::open(&dir.path().join("primary"), StoreOptions::default()).unwrap();
         let root = dir.path().join("replica");
@@ -3631,7 +3631,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            READER
+            crate::builder::binary::READER
         );
         replica.compact().unwrap();
         replica
@@ -3648,7 +3648,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            READER
+            crate::builder::binary::READER
         );
         replica.promote().unwrap();
         insert_test_quad(&replica, &make_quad("third", "p", "v"), None);

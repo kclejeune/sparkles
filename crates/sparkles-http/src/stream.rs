@@ -435,10 +435,17 @@ impl SwitchWriter {
                 // chunk without waiting while it holds another reservation.
                 credit.grow(CHUNK - held)?;
             } else {
-                let target = needed
+                // The last byte before switching must not double the whole prefix.
+                // Reserve its extra slot as soon as growth reaches the threshold.
+                let rounded = needed
                     .max(4096)
                     .checked_next_power_of_two()
                     .unwrap_or(needed);
+                let target = if rounded >= self.threshold {
+                    self.threshold.saturating_add(1).max(needed)
+                } else {
+                    rounded
+                };
                 if credit.grow(target - held).is_err() {
                     credit.grow(needed - held)?;
                 }

@@ -29,7 +29,8 @@
 //!    names `sparkles migrate`.
 //!
 //! A derived kind ([`Class::Derived`]) never needs a migration: a version this build
-//! does not read is rebuilt from the primary files.
+//! does not read can be rebuilt from the primary files. A required reference
+//! such as [`CHARACTERISTIC_SETS`] can still prevent opening the generation.
 //!
 //! A settings file ([`SETTINGS`]) changes additively, or by raising its `writes` with an
 //! upgrade in its reader, which then rewrites the file at the next settings write. Its
@@ -199,6 +200,7 @@ pub const DATASET: FileKind = FileKind {
         crate::store::source_manifests::READER,
         crate::format6::READER,
         crate::store::tier::READER,
+        crate::builder::binary::READER,
     ],
 };
 
@@ -316,6 +318,18 @@ pub const PLANNER_STATISTICS: FileKind = FileKind {
     class: Class::Derived,
     writes: crate::builder::correlations::VERSION,
     reads: &[1, 2],
+};
+
+/// Subject and node sets referenced by the planner summary. Although derived,
+/// a file named by the summary is required. An unknown version refuses open
+/// because older readers cannot safely copy or interpret that generation.
+pub const CHARACTERISTIC_SETS: FileKind = FileKind {
+    id: "characteristic-sets",
+    files: "gen-*/stats.bin",
+    marker: "little-endian u32 following SPKSETS\\0",
+    class: Class::Derived,
+    writes: crate::builder::binary::VERSION,
+    reads: &[1],
 };
 
 /// The terms added since a generation was built. Version 1, the pre-release file of the
@@ -577,8 +591,8 @@ pub const KEPT_CLASSIFICATION: FileKind = FileKind {
     files: "kept-classification/*.bin",
     marker: "the u32 after the `SPKCLSF\\0` magic; another version is refused and left untouched",
     class: Class::Derived,
-    writes: 1,
-    reads: &[1],
+    writes: 2,
+    reads: &[1, 2],
 };
 
 /// The spill files of cursor operators that outgrow their memory budget. Only the
@@ -844,6 +858,7 @@ pub const KINDS: &[&FileKind] = &[
     &PATTERNS,
     &REIFIERS,
     &PLANNER_STATISTICS,
+    &CHARACTERISTIC_SETS,
     &DELTA_VOCAB,
     &WAL,
     &CONTROL_LOG,
@@ -1772,11 +1787,15 @@ mod tests {
         assert_eq!(VIEW_STATE.reads, crate::incr::persist::FORMATS);
         assert_eq!(PREWARM.writes, crate::store::prewarm::VERSION);
         let kept = kind("kept-classification").expect("kept-classification must be registered");
-        assert_eq!(kept.writes, 1);
-        assert_eq!(kept.reads, [1]);
+        assert_eq!(kept.writes, 2);
+        assert_eq!(kept.reads, [1, 2]);
         assert_eq!(kept.class, Class::Derived);
+        for version in [1, 2] {
+            kept.check("kept-classification/terminology-default.bin", version, None)
+                .unwrap();
+        }
         assert!(matches!(
-            kept.check("kept-classification/terminology-default.bin", 2, None),
+            kept.check("kept-classification/terminology-default.bin", 3, None),
             Err(Error::Unsupported(ref msg)) if msg.contains("newer release")
         ));
         assert_eq!(

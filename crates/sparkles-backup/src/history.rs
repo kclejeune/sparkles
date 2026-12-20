@@ -65,11 +65,13 @@ impl Retained {
         let mut retained = Vec::new();
         let mut files = Vec::new();
         let mut pending = Vec::new();
+        let mut legacy = Vec::new();
         let capture = store.backup_capture_with_metadata(label, control, &mut || {
             // CURRENT may have switched after the previous attempt. Resample
             // the complete inventory and discard all descriptors from that cut.
             files.clear();
             pending.clear();
+            legacy.clear();
             retained = inventory(store);
             let snapshot = store.snapshot();
             let current = &snapshot.generation.name;
@@ -125,6 +127,7 @@ impl Retained {
                     }
                     continue;
                 }
+                legacy.push(g.name.clone());
                 for entry in fs::read_dir(dir)? {
                     control.check()?;
                     let entry = entry?;
@@ -141,6 +144,11 @@ impl Retained {
         })?;
         // The cut and all local descriptors are fixed. A failed GET now
         // abandons the entire capture without publishing a partial inventory.
+        // Validate pinned descriptors after releasing the writer. Collection
+        // may already have unlinked their paths.
+        for generation in legacy {
+            check_sets(&files, &generation, None, || Ok(control.check()?))?;
+        }
         for (path, pin) in pending {
             control.check()?;
             let file = pin.open()?;
@@ -179,6 +187,96 @@ impl Retained {
         source.files.extend(files);
         source.retained = self.generations;
         source
+    }
+}
+
+/// Read only the sidecar descriptor from a potentially large legacy summary.
+/// At publication compare against the bytes actually uploaded, since a pinned
+/// descriptor can still change in place after capture.
+pub(crate) fn check_sets(
+    files: &[CapturedFile],
+    generation: &str,
+    uploaded: Option<&Manifest>,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Summary {
+        binary: Option<Descriptor>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Descriptor {
+        bytes: u64,
+        sha256: String,
+    }
+    let summary = format!("{generation}/stats.json");
+    let binary = format!("{generation}/stats.bin");
+    let bad =
+        |path: &str| BackupError::invalid_backup("files", format!("missing or mismatched {path}"));
+    let file = files
+        .iter()
+        .find(|f| f.path == summary)
+        .ok_or_else(|| bad(&summary))?;
+    check()?;
+    let mut input = SummaryReader {
+        file,
+        offset: 0,
+        hash: crate::blob::Hasher::new(),
+    };
+    let desc: Summary =
+        serde_json::from_reader(std::io::BufReader::new(&mut input)).map_err(|_| bad(&summary))?;
+    if input.offset != file.len {
+        return Err(bad(&summary));
+    }
+    if let Some(m) = uploaded {
+        let digest = input.hash.finish();
+        if !m
+            .files
+            .iter()
+            .any(|f| f.path == summary && f.sha256 == digest)
+        {
+            return Err(bad(&summary));
+        }
+        if let Some(d) = desc.binary
+            && !m
+                .files
+                .iter()
+                .any(|f| f.path == binary && f.size == d.bytes && f.sha256 == d.sha256)
+        {
+            return Err(bad(&binary));
+        }
+    } else if let Some(d) = desc.binary {
+        let f = files
+            .iter()
+            .find(|f| f.path == binary && f.len == d.bytes)
+            .ok_or_else(|| bad(&binary))?;
+        let mut hash = crate::blob::Hasher::new();
+        let mut buf = [0; 16384];
+        let mut offset = 0;
+        while offset < f.len {
+            check()?;
+            let n = (f.len - offset).min(buf.len() as u64) as usize;
+            f.read_exact_at(offset, &mut buf[..n])?;
+            hash.update(&buf[..n]);
+            offset += n as u64;
+        }
+        if hash.finish() != d.sha256 {
+            return Err(bad(&binary));
+        }
+    }
+    Ok(())
+}
+
+struct SummaryReader<'a> {
+    file: &'a CapturedFile,
+    offset: u64,
+    hash: crate::blob::Hasher,
+}
+impl std::io::Read for SummaryReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read_at(self.offset, buf)?;
+        self.hash.update(&buf[..n]);
+        self.offset += n as u64;
+        Ok(n)
     }
 }
 

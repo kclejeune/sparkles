@@ -269,10 +269,11 @@ fn large_sources_and_projected_subplans_use_bounded_key_samples() {
         "SELECT * WHERE { { SELECT ?s WHERE { ?s ex:a ?x } } ?s ex:c ?y }",
         "SELECT * WHERE { { SELECT ?s WHERE { ?s ex:a ?x ; ex:b ?z } } ?s ex:c ?y }",
     ] {
+        let est = root_est(&snap, q, probe);
+        assert_eq!(est, root_est(&snap, q, probe));
         let rows = answer(&snap, q, probe);
         assert_eq!(rows.len(), 2400);
         assert_eq!(rows, answer(&snap, q, off()));
-        let est = root_est(&snap, q, probe);
         assert_eq!(est, root_est(&snap, q, probe));
         assert!((est - 2400.0).abs() < 1.0, "{q}: {est}");
     }
@@ -297,4 +298,86 @@ fn fixed_subject_conditions_each_spoke_on_the_previous_hits() {
     assert_eq!(rows, answer(&snap, q, off()));
     let est = root_est(&snap, q, Optimizations::ALL);
     assert!((est - 16.0).abs() < 0.01, "estimated {est}");
+}
+
+#[test]
+fn unrelated_pending_write_keeps_default_graph_probes() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load_base(&[Source::from_bytes(
+            people(100).into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let q = "SELECT * WHERE { VALUES ?s { ex:s0 ex:s4 ex:s8 ex:s12 } ?s ex:tag ?t }";
+    assert_eq!(root_est(&store.snapshot(), q, Optimizations::ALL), 12.0);
+    crate::sparql::update::update(
+        &store,
+        "INSERT DATA { <urn:s> <urn:p> 0 }",
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    let snap = store.snapshot();
+    assert!(!snap.delta.is_empty());
+    assert_eq!(root_est(&snap, q, Optimizations::ALL), 12.0);
+    crate::sparql::update::update(&store, &format!("{PREFIXES} DELETE DATA {{ ex:s0 ex:tag ex:t1 }} ; INSERT DATA {{ GRAPH ex:g {{ ex:s4 ex:tag ex:x }} ex:s8 ex:tag ex:x, ex:y }}"), &QueryOptions::default()).unwrap();
+    let snap = store.snapshot();
+    assert_eq!(root_est(&snap, q, Optimizations::ALL), 13.0);
+    assert_eq!(answer(&snap, q, off()).len(), 13);
+}
+
+#[test]
+fn probe_plans_survive_cold_warm_and_evicted_blocks() {
+    use crate::index::{BLOCK_ROWS, Perm};
+    use std::fmt::Write;
+    let store = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::new();
+    for i in 0..4 * BLOCK_ROWS {
+        writeln!(ttl, "<urn:s> <urn:p> {i} .").unwrap();
+    }
+    store
+        .load_base(&[Source::from_bytes(
+            ttl.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let index = snap.perm(Perm::Pos);
+    assert_eq!(index.blocks.len(), 4);
+    let plan = |values: &str| {
+        let q = format!("SELECT * WHERE {{ VALUES ?o {{ {values} }} ?s <urn:p> ?o }}");
+        let (_, info) = explain(snap.clone(), &q, &opts(Optimizations::ALL)).unwrap();
+        (serde_json::to_value(&info).unwrap(), info.estimated_rows)
+    };
+    let three = format!("1 {} {}", BLOCK_ROWS + 1, 2 * BLOCK_ROWS + 1);
+    let cold = plan(&three);
+    assert_eq!(cold, plan(&three));
+    for b in 0..4 {
+        snap.cache.get_cols(index, b, 0b1111).unwrap();
+    }
+    assert_eq!(cold, plan(&three));
+    for b in 0..4 {
+        for c in 0..4 {
+            snap.cache.evict_column(index, b, c);
+        }
+    }
+    assert_eq!(cold, plan(&three));
+    // A scan of an entire predicate omits the constant predicate column.
+    for b in 0..4 {
+        snap.cache.get_cols(index, b, 0b1110).unwrap();
+        if snap.cache.has_cols(index, b, 1) {
+            snap.cache.evict_column(index, b, 0);
+        }
+    }
+    let two = format!(
+        "{} {} {} {}",
+        BLOCK_ROWS + 1,
+        BLOCK_ROWS + 2,
+        2 * BLOCK_ROWS + 1,
+        2 * BLOCK_ROWS + 2
+    );
+    assert_eq!(plan(&two).1, 4.0);
+    assert!((1..=2).all(|b| !snap.cache.has_cols(index, b, 1)));
 }

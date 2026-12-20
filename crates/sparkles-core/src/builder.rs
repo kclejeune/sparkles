@@ -22,6 +22,8 @@
 //!    these pairs). Without named graphs GSPO is SPO behind the one graph. Writers run
 //!    in threads of their own. Statistics for the planner are gathered on the way.
 
+pub(crate) mod binary;
+pub use binary::Sets;
 mod codec;
 pub mod correlations;
 mod hotkeys;
@@ -138,7 +140,10 @@ pub struct Stats {
     pub classes: Vec<(u64, u64)>,
     /// the characteristic sets of the subjects, most subjects first (see [`CharSet`])
     #[serde(default)]
-    pub charsets: Vec<CharSet>,
+    pub charsets: Sets,
+    /// Immutable set file, consumed when the generation opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<crate::format6::File>,
     /// subjects whose characteristic set is not in `charsets` (rare sets beyond
     /// [`MAX_CHARSETS`])
     #[serde(default)]
@@ -190,12 +195,7 @@ impl Stats {
     pub fn heap_bytes(&self) -> u64 {
         self.predicates.capacity() as u64 * std::mem::size_of::<PredicateStat>() as u64
             + (self.graphs.capacity() + self.classes.capacity()) as u64 * 16
-            + self.charsets.capacity() as u64 * std::mem::size_of::<CharSet>() as u64
-            + self
-                .charsets
-                .iter()
-                .map(|s| (s.preds.capacity() + s.triples.capacity()) as u64 * 8)
-                .sum::<u64>()
+            + self.charsets.heap_bytes()
             + self.correlations.heap_bytes()
     }
 
@@ -1188,7 +1188,7 @@ impl Builder {
                 &stats.predicates,
                 &|| self.interrupted(),
             )?;
-            c.node_sets = sets;
+            c.node_sets = sets.into();
             c.node_rest = rest;
             c.links = Some(links);
             self.phase_done("node sets");
@@ -1223,14 +1223,7 @@ impl Builder {
             patterns: Some(patterns),
             reifiers: Some(reifiers),
         };
-        {
-            use std::io::Write;
-            let mut writer =
-                std::io::BufWriter::new(std::fs::File::create(self.dir.join("stats.json"))?);
-            serde_json::to_writer(&mut writer, &stats).map_err(std::io::Error::from)?;
-            writer.flush()?;
-            writer.get_ref().sync_all()?;
-        }
+        stats.write_files(&self.dir)?;
         if let Some((dataset, generation)) = origin {
             crate::format6::writer::Build {
                 dir: &self.dir,
