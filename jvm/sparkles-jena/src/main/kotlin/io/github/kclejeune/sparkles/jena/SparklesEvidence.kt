@@ -126,6 +126,23 @@ public class SparklesEvidence internal constructor(private val owner: DatasetGra
         ).asObject
     }
 
+    /** Evaluate a versioned candidate SELECT and its validity records at one retained commit. */
+    @JvmOverloads
+    public fun projectValidity(request: JsonObject, branch: String? = null): JsonObject =
+        SparklesOperation().use { projectValidity(request, branch, it) }
+
+    public fun projectValidity(
+        request: JsonObject,
+        branch: String?,
+        operation: SparklesOperation,
+    ): JsonObject {
+        checkLiveRead("evidence.projectValidity")
+        Registry.checkNoTransactionsForDataset(owner.handle.ownerDatasetId, "evidence.projectValidity")
+        return document(
+            ffi { owner.handle.ffi.evidenceProjectValidity(branch, request.bytes(), operation.native) },
+        ).asObject
+    }
+
     /** Publish an authenticated batch of source records, references, claims, links, assessments or identities. */
     @JvmOverloads
     public fun propose(

@@ -290,6 +290,48 @@ impl PreparedView {
     }
 }
 
+/// Earliest C27 review boundary after the evaluation clock in the declared
+/// analysis footprint. Past deadlines have already been crossed by this run.
+/// The caller pins this same snapshot when it stages the durable job.
+pub fn next_expiry(
+    snap: &crate::store::Snapshot,
+    graphs: &[String],
+    clock_ms: i64,
+    prep: &crate::access::Preparation,
+) -> Result<Option<i64>> {
+    let Some(predicate) = prep.lookup_iri(snap, "urn:x-sparkles:valid-time:expiresAt")? else {
+        return Ok(None);
+    };
+    let _held = prep.reserve(16 * graphs.len() as u64)?;
+    let mut ids = Vec::with_capacity(graphs.len());
+    for graph in graphs {
+        if let Some(id) = prep.lookup_iri(snap, graph)? {
+            ids.push(id);
+        }
+    }
+    let mut next = None;
+    prep.scan(snap, crate::index::Perm::Pso, &[predicate.0], |quad| {
+        if ids.contains(&quad[3]) {
+            let deadline = prep.with_term(snap, quad[2], |term| {
+                match term {
+                    Some(Term::Literal(t)) if t.datatype() == xsd::DATE_TIME => {
+                        crate::access::contract::parse_rfc3339_ms(t.value())
+                    }
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    Error::invalid("vt:expiresAt requires an exact xsd:dateTime with offset")
+                })
+            })?;
+            if deadline > clock_ms && next.is_none_or(|n| deadline < n) {
+                next = Some(deadline);
+            }
+        }
+        Ok(true)
+    })?;
+    Ok(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

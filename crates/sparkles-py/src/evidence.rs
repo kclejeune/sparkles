@@ -163,6 +163,26 @@ impl PyEvidence {
         admin::to_py(py, &v)
     }
 
+    #[pyo3(signature=(request, *, branch=None, cancel=None, progress=None, timeout=None))]
+    fn project_validity<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'py, PyAny>,
+        branch: Option<String>,
+        cancel: Option<&Bound<'py, PyAny>>,
+        progress: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let _ = self.ds(py)?;
+        let bytes = json_bytes(py, request, binding::MAX_REVIEW_BYTES)?;
+        let ds = self.ds(py)?;
+        crate::dataset::check_family_transactions(py, &ds)?;
+        let (v, _credit) = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
+            binding::project_validity_bytes(&ds, branch.as_deref(), &bytes, &ctl)
+        })?;
+        admin::to_py(py, &v)
+    }
+
     #[pyo3(signature=(proposal, *, branch=None, principal=None, author=None, cancel=None, progress=None, timeout=None))]
     #[allow(clippy::too_many_arguments)]
     fn propose<'py>(

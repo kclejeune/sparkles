@@ -706,7 +706,7 @@ export class Dataset extends Queryable implements QueryAdministration {
   get validation() {
     return this.administration.validation;
   }
-  /** Evidence settings, holds, reference resolution, proposals, reviews and withdrawals (spec C25). */
+  /** Evidence management, reference resolution and valid-time projection (C25 and C27). */
   get evidence() {
     return this.administration.evidence;
   }
@@ -777,7 +777,8 @@ export class Dataset extends Queryable implements QueryAdministration {
               cancel,
               progress.callback,
             ),
-          lock,
+          // A projection pins a committed view and cannot use a transaction's private writes.
+          lock || op === 'evidence.projectValidity',
         ),
       );
       if (op === 'graphql.execute') return value as T;

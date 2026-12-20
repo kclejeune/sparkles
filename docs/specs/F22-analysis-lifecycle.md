@@ -5,9 +5,9 @@
 > **Phases:** Phase 1 (immutable run manifests, conservative read dependencies and bounded
 > recomputation) and the core Phase 2 C26 publication and invalidation path (automatic
 > invalidation, guarded full-recompute publication over C26 `analysis` jobs and dataset
-> reader 13) shipped in Wave D12 (`ec06c4577`, closing item 899). Remaining Phase 2 C27
-> timers and CLI/UI/MCP job workflows are tracked under items 341 (`D1`) and 901 (`F1`,
-> `F5`), while Phase 3 incremental maintenance over F13, configurable auto-refresh
+> reader 13) shipped in Wave D12 (`ec06c4577`, closing item 899). Phase 2 includes C27
+> timers. Item 901 covers the remaining job workflows. Phase 3 incremental
+> maintenance over F13, configurable auto-refresh
 > debounce/backoff/quotas and redacted orphaned-UUID listing remain in Wave G under
 > [item 340](../ROADMAP-DETAILS.md#tier-1-now).
 >
@@ -429,12 +429,18 @@ over C26):
   processing one generation per definition per pass under the defining administrator's
   authority fence and bounded half-lease deadlines.
 
+The [C27 expiry integration](C27-valid-time-profiles.md#outcome) records the
+first pending observation deadline in the manifest. The reconciler checks the
+exact generation and deadline under the writer and revalidates the dataset
+opening and the defining principal at admission, claim and publication.
+Manifest profile 2 distinguishes an absent deadline after checking observations
+from an unchecked version 1 pin. Version 1 assessments become stale on upgrade.
+Automatic analyses refresh under a new pin, and manual analyses require a new
+submission. The reader rejects unknown manifest versions.
+
 ### Remaining scope
 
-* **Remaining Phase 2 C27 timers and CLI/UI/MCP workflows (items 341 and 901, v1).**
-  C27 expiry job fencing with F22 invalidation integration is tracked under item 341
-  (`D1`), and durable job handles across Python, Node.js, JVM, MCP and the web UI are
-  tracked under item 901 (`F1`, `F5`).
+* Item 901 covers the remaining CLI, binding, MCP and web UI workflows.
 * **Phase 3 incremental analysis maintenance (item 340, Wave G).** Maintain eligible
   analyses incrementally over [F13](F13-incremental-views-and-provenance.md) graph views
   and per-fact provenance once item 17 ships.

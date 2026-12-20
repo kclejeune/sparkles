@@ -152,6 +152,36 @@ class EvidenceTest {
     }
 
     @Test
+    fun projectValidity() {
+        SparklesDatasets.memory().use { ds ->
+            val saved = ds.queries().put("claims", SavedQueryDefinition("SELECT ?claim WHERE { VALUES ?claim { <urn:missing> } }"))
+            val request = JSON.parse(
+                """
+                { "at":"head", "profile":1, "claimGraphs":["$proposalsG","$sourcesG"],
+                  "candidate":{"name":"claims","version":1,"digest":"${saved.str("digest")}"},
+                  "validAt":"2026-01-01T00:00:00Z" }
+                """.trimIndent(),
+            )
+            val projection = ds.evidence().projectValidity(request)
+            assertEquals(saved.str("digest"), projection.str("candidateDigest"))
+            val row = projection.arr("rows")[0].asObject
+            assertEquals("unknown", row.str("temporalVerdict"))
+            assertEquals("<urn:missing>", row.obj("bindings").str("claim"))
+            SparklesOperation().use { op ->
+                op.cancel()
+                assertThrows(QueryCancelledException::class.java) { ds.evidence().projectValidity(request, null, op) }
+            }
+            ds.begin(TxnType.WRITE)
+            try {
+                assertThrows(JenaTransactionException::class.java) { ds.evidence().projectValidity(request) }
+            } finally {
+                ds.abort()
+                ds.end()
+            }
+        }
+    }
+
+    @Test
     fun `settings configure detach and holds lifecycle`(@TempDir tmp: Path) {
         SparklesDatasets.open(tmp.resolve("db")).use { ds ->
             val initial = ds.evidence().settings()

@@ -131,6 +131,7 @@ const keys: Record<string, readonly string[]> = {
   'schema.profiles': ['classes'],
   'schema.draftShapes': ['support'],
   'graphql.reset': ['ifVersion'],
+  'evidence.projectValidity': ['branch'],
   'evidence.resolve': ['branch'],
   'evidence.propose': evidenceWrite,
   'evidence.review': evidenceWrite,

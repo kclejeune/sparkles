@@ -54,14 +54,13 @@ test only the gaps.
 ### Wave D. Core database and standards completeness
 
 Core Wave D batches have landed, delivering C25 evidence closure, C27
-valid-time HTTP projections, C26 durable jobs scale and Git lease fencing, F05
+valid-time projections and assessment expiry, C26 durable jobs scale and Git lease fencing, F05
 backup hardening and Object Lock recovery libraries, F23 stratified maintenance
 and columnar derivation records, F13 live-query caps and snapshot containment,
 F21/F24 OWL read and classification budgets, X19 charged buffers and X14
 physical kernel sharing, F18 supported-inference protections and F22 maintained
-analyses over C26. Thirty-four items remain open across `D1`–`D4` and
-`D6`–`D11`, including valid-time UI, expiry integration and binding parity
-(`341`), adaptive compaction (`14`), Object Lock CLI and HTTP commands
+analyses over C26. Thirty-three items remain open across `D2`–`D4` and
+`D6`–`D11`, including adaptive compaction (`14`), Object Lock CLI and HTTP commands
 (`1336`), X14 mode removal and remaining executor gates (`453`, `1144`, `854`,
 `1197`, `84`), C25 evidence read-contract `reviewedOnly` filtering (`18`), and
 quiet Intel timing confirmations.

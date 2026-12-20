@@ -725,6 +725,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section class="slider" aria-label="{label} time slider" onkeydown={onrootkeydown}>
   <div class="bar">
+    <strong class="small">Recorded state</strong>
     <div class="group" role="group" aria-label="Move through commits">
       <button
         class="btn ghost icon sm"

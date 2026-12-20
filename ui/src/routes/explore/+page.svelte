@@ -71,6 +71,8 @@
   import { coverage, objectKinds, shortenExpression, valuesRange } from '$lib/schema-history';
   import SimilarPanel from '$components/SimilarPanel.svelte';
   import TermView from '$components/TermView.svelte';
+  import ValidTime from '$components/ValidTime.svelte';
+  import { temporalInputs } from '$lib/temporal';
   import TimeSlider from '$components/TimeSlider.svelte';
   import MemoryTab from '$components/MemoryTab.svelte';
   import OverviewView, { type OverviewCommunity } from '$components/OverviewView.svelte';
@@ -512,7 +514,7 @@
   // Explore. Slider changes already own the matching state when syncUrl runs.
   $effect(() => {
     const params = page.url.searchParams;
-    if (params.get('tab') === 'schema' || params.get('tab') === 'search') return;
+    if (params.get('tab') === 'search') return;
     const at = params.get('at') ?? '';
     const from = params.get('from') ?? '';
     const against = params.get('against') ?? '';
@@ -1953,6 +1955,10 @@
         ? schemaTimeOpen
         : tab === 'graph' && (graphTimeOpen || (!!iri && stripOpen && sideTab === 'props')));
     if (timed) {
+      if (exAt && !exCompare) {
+        const inputs = temporalInputs(page.url.searchParams, resourceTarget);
+        for (const [key, value] of new URLSearchParams(inputs)) p.append(key, value);
+      }
       if (exAt) p.set('at', exAt);
       if (exCompare && exFrom) p.set('from', exFrom);
       if (exCompare && exAgainst) p.set('against', exAgainst);
@@ -3074,6 +3080,9 @@
                 syncUrl(selected?.term.type === 'uri' ? selected.iri : null);
               }}
             />
+            {#key resourceTarget ?? ds}
+              <ValidTime target={resourceTarget ?? ds} at={exAt} url={page.url} />
+            {/key}
             {#if graphNote}<p class="faint small graph-note">{graphNote}</p>{/if}
           </div>
         {/if}
@@ -3485,6 +3494,11 @@
                         syncUrl(n.iri);
                       }}
                     />
+                    {#if !graphTimeOpen}
+                      {#key resourceTarget ?? ds}
+                        <ValidTime target={resourceTarget ?? ds} at={exAt} url={page.url} />
+                      {/key}
+                    {/if}
                     {#if hist.commits.length === 0}
                       <p class="faint small">No changes to this resource.</p>
                     {/if}
@@ -3853,23 +3867,26 @@
           </button>
         </div>
         {#if schemaTimeOpen && ds}
-          <TimeSlider
-            bind:this={schemaSlider}
-            {ds}
-            bind:at={exAt}
-            bind:from={exFrom}
-            bind:compare={exCompare}
-            memory={app.datasets.find((d) => d.name === ds)?.type === 'mem'}
-            busy={schemaLoading}
-            lastReadMs={schemaReadMs}
-            announcement={schemaAnnounce}
-            branches={branchNames}
-            bind:against={exAgainst}
-            label="Schema history"
-            canFollow={false}
-            onchange={() => syncUrl(null)}
-            onclose={closeSchemaTime}
-          />
+          {#key resourceTarget ?? ds}
+            <TimeSlider
+              bind:this={schemaSlider}
+              ds={resourceTarget ?? ds}
+              bind:at={exAt}
+              bind:from={exFrom}
+              bind:compare={exCompare}
+              memory={app.datasets.find((d) => d.name === ds)?.type === 'mem'}
+              busy={schemaLoading}
+              lastReadMs={schemaReadMs}
+              announcement={schemaAnnounce}
+              branches={branchNames}
+              bind:against={exAgainst}
+              label="Schema history"
+              canFollow={false}
+              onchange={() => syncUrl(null)}
+              onclose={closeSchemaTime}
+            />
+            <ValidTime target={resourceTarget ?? ds} at={exAt} url={page.url} />
+          {/key}
         {/if}
         <div class="schema-body scroll">
           {#if schemaLoading && !schema}

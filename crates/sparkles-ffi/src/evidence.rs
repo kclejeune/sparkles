@@ -71,6 +71,22 @@ impl FfiDataset {
         )?)
     }
 
+    pub fn evidence_project_validity(
+        &self,
+        branch: Option<String>,
+        request: Vec<u8>,
+        operation: Arc<FfiOperation>,
+    ) -> FfiResult<Vec<u8>> {
+        operation.control.check()?;
+        let (value, _credit) = binding::project_validity_bytes(
+            &self.inner.ds,
+            branch.as_deref(),
+            &request,
+            &operation.control,
+        )?;
+        encode(&value)
+    }
+
     pub fn evidence_propose(
         &self,
         branch: Option<String>,

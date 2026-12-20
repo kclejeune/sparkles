@@ -77,6 +77,8 @@
   import ResultMap from '$components/ResultMap.svelte';
   import Modal from '$components/Modal.svelte';
   import ResultTable from '$components/ResultTable.svelte';
+  import ValidTime from '$components/ValidTime.svelte';
+  import { clearTemporalInputs, temporalInputs } from '$lib/temporal';
   import TimeSlider, { type TimeChange } from '$components/TimeSlider.svelte';
   import SparqlEditor from '$components/SparqlEditor.svelte';
   import PatternPane, { type CountAnswer } from '$components/PatternPane.svelte';
@@ -2846,6 +2848,7 @@
   }
 
   function readHistoryLink() {
+    if (page.url.searchParams.has('validAt') || page.url.searchParams.has('validBetween')) return;
     if (!active.stored && kind !== 'UPDATE' && active.query.trim()) void run('history');
   }
 
@@ -2888,6 +2891,8 @@
     const name = ds;
     untrack(() => {
       const url = new URL(location.href);
+      if (!open || !at || comparing || !temporalInputs(url.searchParams, target))
+        clearTemporalInputs(url.searchParams);
       for (const k of ['ds', 'at', 'from', 'against', 'branch']) url.searchParams.delete(k);
       if (name || open) {
         if (name) url.searchParams.set('ds', name);
@@ -4122,6 +4127,9 @@
         onchange={onTimeChange}
         onclose={closeTime}
       />
+      {#key target}
+        <ValidTime {target} at={app.queryAt} url={page.url} />
+      {/key}
     {/if}
   </div>
 

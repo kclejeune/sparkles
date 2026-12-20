@@ -1021,3 +1021,120 @@ mod availability {
         assert_eq!(ds.store().head_commit(), head);
     }
 }
+
+#[test]
+fn embedded_projection_keeps_branch_history_and_candidate_identity() {
+    use sparkles::evidence::binding::project_validity_bytes;
+    use sparkles::task::Control;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let def = serde_json::from_value(json!({
+        "query": "SELECT ?claim WHERE { ?claim <urn:p> <urn:o> }"
+    }))
+    .unwrap();
+    let saved = ds.queries().put("claims", def, Default::default()).unwrap();
+    ds.store()
+        .create_branch("draft", &Default::default())
+        .unwrap();
+    let draft = ds.branch("draft").unwrap();
+    draft
+        .update("INSERT DATA { <urn:draft> <urn:p> <urn:o> }")
+        .unwrap();
+    let mut request = json!({
+        "at":"head","profile":1,"claimGraphs":[GRAPH],"validAt":instant(0),
+        "candidate":{"name":"claims","version":1,"digest":saved.stored.version.digest}
+    });
+    let project = |branch, request: &Value| {
+        project_validity_bytes(
+            &ds,
+            branch,
+            &serde_json::to_vec(request).unwrap(),
+            &Control::none(),
+        )
+        .map(|(value, _credit)| value)
+    };
+    assert_eq!(project(None, &request).unwrap()["rows"], json!([]));
+    let original = project(Some("draft"), &request).unwrap();
+    assert_eq!(original["rows"][0]["bindings"]["claim"], "<urn:draft>");
+    request["branchId"] = original["branchId"].clone();
+    assert!(matches!(
+        project(None, &request),
+        Err(sparkles::Error::Conflict(_))
+    ));
+    draft
+        .update("DELETE DATA { <urn:draft> <urn:p> <urn:o> }")
+        .unwrap();
+    request["at"] = json!(format!("commit:{}", original["commit"]));
+    assert_eq!(project(Some("draft"), &request).unwrap(), original);
+    request["candidate"]["digest"] = json!("changed");
+    assert!(matches!(
+        project(Some("draft"), &request),
+        Err(sparkles::Error::NotFound(_))
+    ));
+}
+
+#[test]
+fn embedded_projection_retains_credit_and_interrupts_catalog_waits() {
+    use sparkles::evidence::binding::project_validity_bytes;
+    use sparkles::task::Control;
+    use std::time::{Duration, Instant};
+
+    let pool = sparkles::sparql::pool::QueryPool::new(128 << 20);
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open_with(
+        dir.path(),
+        sparkles::DatasetOptions {
+            pool: Some(pool.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let def = serde_json::from_value(json!({
+        "query": "SELECT ?claim WHERE { VALUES ?claim { <urn:c> } }"
+    }))
+    .unwrap();
+    let saved = ds.queries().put("claims", def, Default::default()).unwrap();
+    let request = serde_json::to_vec(&json!({
+        "at":"head","profile":1,"claimGraphs":[GRAPH],"validAt":instant(0),
+        "candidate":{"name":"claims","version":1,"digest":saved.stored.version.digest}
+    }))
+    .unwrap();
+    let baseline = pool.granted();
+    let (result, credit) = project_validity_bytes(&ds, None, &request, &Control::none()).unwrap();
+    assert!(credit.bytes() > 4096 + 16 * request.len() as u64);
+    let encoded = serde_json::to_vec(&result).unwrap();
+    assert!(!encoded.is_empty());
+    assert!(pool.granted() > baseline);
+    drop((result, credit));
+    assert_eq!(pool.granted(), baseline);
+
+    for cancel in [false, true] {
+        let lock = ds.state().queries.hold_writes();
+        let (send, recv) = std::sync::mpsc::channel();
+        let mut ctl = Control::none();
+        if !cancel {
+            ctl.deadline = Some(Instant::now() + Duration::from_millis(100));
+        }
+        std::thread::scope(|scope| {
+            let task = ctl.clone();
+            let (dataset, bytes) = (&ds, &request);
+            scope.spawn(move || {
+                let result = project_validity_bytes(dataset, None, bytes, &task);
+                send.send(result.err()).unwrap();
+            });
+            if cancel {
+                assert!(recv.recv_timeout(Duration::from_millis(50)).is_err());
+                ctl.cancel.cancel();
+            }
+            let stopped = recv.recv_timeout(Duration::from_secs(3));
+            drop(lock);
+            match (cancel, stopped.unwrap()) {
+                (true, Some(sparkles::Error::Cancelled))
+                | (false, Some(sparkles::Error::Timeout)) => {}
+                (_, other) => panic!("unexpected lookup outcome {other:?}"),
+            }
+        });
+        assert_eq!(pool.granted(), baseline);
+    }
+}

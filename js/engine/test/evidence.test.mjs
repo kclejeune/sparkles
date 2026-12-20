@@ -575,3 +575,43 @@ test('evidence transaction-owner, in-txn holds, branch errors, integer precision
   await assert.rejects(ro.evidence.configure(makeSettings()), PermissionDeniedError);
   await assert.rejects(ro.evidence.propose(makeProposal()), PermissionDeniedError);
 });
+
+test('evidence.projectValidity pins the candidate and reports uncertain rows', async (t) => {
+  const ds = Dataset.memory();
+  t.after(() => ds.close());
+  const { stored } = await ds.queries.put('claims', {
+    query: 'SELECT ?claim WHERE { VALUES ?claim { <urn:missing> 42 } }',
+  });
+  const request = {
+    at: 'head',
+    profile: 1,
+    candidate: { name: 'claims', version: stored.version, digest: stored.digest },
+    claimGraphs: [PROPOSALS_G, SOURCES_G],
+    validBetween: ['2026-01-01T00:00:00Z', '2026-02-01T00:00:00Z'],
+  };
+  const result = await ds.evidence.projectValidity(request);
+  assert.equal(typeof result.commit, 'bigint');
+  assert.equal(result.candidate.version, 1n);
+  assert.equal(result.profile, 1);
+  assert.equal(result.validTime.kind, 'between');
+  assert.equal(result.rows.length, 2);
+  assert.ok(result.rows.every((r) => r.temporalVerdict === 'unknown'));
+  assert.ok(result.rows.some((r) => r.reason === 'claim-not-iri'));
+  const filtered = await ds.evidence.projectValidity({
+    ...request,
+    at: result.commit,
+    verdictPolicy: 'definiteOnly',
+  });
+  assert.deepEqual(filtered.rows, []);
+  await ds.transaction(async () => {
+    await assert.rejects(ds.evidence.projectValidity(request), ConflictError);
+  });
+  await assert.rejects(
+    ds.evidence.projectValidity({ ...request, validAt: request.validBetween[0] }),
+    InvalidInputError,
+  );
+  await assert.rejects(
+    ds.evidence.projectValidity(request, { signal: AbortSignal.abort(new Error('stop')) }),
+    /stop/,
+  );
+});

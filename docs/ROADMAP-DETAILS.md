@@ -58,8 +58,8 @@ All Pre-Wave D delivery checks (Steps 1 through 4, including
 [Test the limits](#test-the-limits)) are complete, and the Wave D core database
 and standards batches have landed and are archived in the
 [changelog](../CHANGELOG.md#wave-d) and in the affected
-[specification outcomes](specs/README.md). Thirty-four items remain open across
-Wave D (`D1`–`D4`, `D6`–`D11`), and all twelve Wave E implementation
+[specification outcomes](specs/README.md). Thirty-three items remain open across
+Wave D (`D2`–`D4`, `D6`–`D11`), and all twelve Wave E implementation
 workstreams (`E1`–`E12`) have landed with quiet Intel timing confirmations
 remaining before Wave F. Extension evaluations are recorded in the
 [extension decision records](specs/EXTENSION-DECISIONS.md), and the quiet Intel
@@ -114,8 +114,8 @@ kept-path costs in item 1754, the encoder and demand-closure costs in 1195 and
 layout-only query entries in 1754 and the F24 EL/Horn layout ledger in 1028
 remain intact for post-merge re-baseline in Wave G.
 
-After the delivery checks, Waves D through F cover **179 v1 items**
-organized into **31 conflict-free workstreams** (`D1`–`D4`, `D6`–`D11`,
+After the delivery checks, Waves D through F cover **178 v1 items**
+organized into **30 conflict-free workstreams** (`D2`–`D4`, `D6`–`D11`,
 `E1`–`E12`, `F1`–`F9`) across **9 parallel execution batches**. Wave G holds
 **310 evidence-gated post-release items** and the deferred tail phases of
 narrowed v1 umbrellas so that multi-quarter rewrites and speculative breadth do
@@ -149,9 +149,8 @@ parallel grouping tuning (1066) stay in Wave G.
 #### Wave B. Memory and entities
 
 C25 evidence, A01 shared entity resolution, C27 time semantics and Phase 1 and
-core Phase 2 maintained analyses over C26 underpin the remaining valid-time UI,
-expiry and binding-parity work in 341 (`D1`) and the agent memory reference
-workflow in Wave E (Demo 2.1).
+core Phase 2 maintained analyses over C26 support validity projections,
+assessment expiry and the agent memory reference workflow in Wave E.
 
 #### Wave C. Ontology and data platform
 
@@ -198,12 +197,11 @@ CLI recovery and the F11 §6.4 backup chunking and codec measurement gate,
 unified executor mode removal and Intel timing gates, external performance gates
 for the F23 reasoner maintenance core and derivation records, view write-screen
 verification, ontology scale and off-writer classification measurements, and C25
-evidence read-contract `reviewedOnly` and demand/witness follow-ups across 10
-remaining workstreams (34 items).
+evidence read-contract `reviewedOnly` and demand/witness follow-ups across nine
+remaining workstreams covering 33 items.
 
 | Workstream | Items and goal | Primary module ownership | Dependencies | Conflict group |
 |---|---|---|---|---|
-| **D1** | `341` — Complete C27 valid-time event-time UI controls, C26 expiry and F22 invalidation integration, and `evidence.project_validity` binding parity (converging with `F5`). | `crates/sparkles-core/src/evidence/`, `crates/sparkles-runtime/src/jobs/`, `ui/src/` | None | `CG-EVIDENCE` |
 | **D2** | `935` (v1 sanity check) — Run one quiet Intel idle-overhead check confirming writer tail latency under mixed reads and writes without jobs matches the pre-control-log baseline. | `crates/sparkles-core/src/control.rs`, `docs/benchmarks/` | None | `CG-INTEL-BENCH` |
 | **D3** | `14`, `848`, `409` — Complete adaptive compaction thresholds and embedded auto-compaction (`14`), cold-open `vocab.idx` v2 measurements at 10.5M and billion scale (`848`), and quiet Intel timing for C29 controlled preparation (`409`). | `crates/sparkles-core/src/store/`, `crates/sparkles-core/src/vocab/`, `crates/sparkles-core/src/access/`, `crates/sparkles-runtime/src/compaction.rs` | None *(serialize after `D10` on `vocab/`)* | `CG-CORE-STORE`, `CG-INTEL-BENCH` |
 | **D4** | `1336`, `1755` — Expose CLI and HTTP operator commands for exporting, checking and restoring external S3 Object Lock `ProtectedVersions` inventories over the delivered `sparkles-backup` library recovery API (`1336`), and run the F11 §6.4 / A11 10.5M-quad (1% and 10% new terms) upload-byte measurement gate to decide FastCDC default enablement and record comparative evidence for the reserved repository zstd codec (`1755`). | `crates/sparkles-backup/src/`, `crates/sparkles-runtime/src/backup/`, `crates/sparkles-server/src/cli/commands/backup/` | None | `CG-BACKUP` |
@@ -229,7 +227,7 @@ large predicates over eight blocks and short WatDiv `F`/`C` queries).
 | **E1** | Part 1 landed (`stats.bin` Reader 17 in `700`, small-write feeds in `996`, cache alignment in `40`/`88`, bounded `q4` streaming in `91`). Part 2 quiet Intel confirmations (`700`, `996`, `40`, `88`, `91`, `1246`, `600`, `448`, `170` and core cells `1`/`452`) remain open. | `crates/sparkles-core/src/sparql/stats.rs`, `crates/sparkles-core/src/store/`, `crates/sparkles-core/src/commit.rs`, `crates/sparkles-runtime/src/server_memory/`, `docs/benchmarks/` | `D10`, `D3`, `D9` | `CG-CORE-STORE`, `CG-INTEL-BENCH` |
 | **E2** | Implementation landed (`1031`, `1030`, `24`, `34`, `82`, `35`, `250`, `251`, `50`, `75`). Cell 4 1M-vector hybrid benchmark qualification tracks with `1` and `452`. | `crates/sparkles-text/src/`, `crates/sparkles-geometry/src/`, `crates/sparkles-core/src/text/`, `crates/sparkles-core/src/vector/`, `crates/sparkles-core/src/geo/`, `crates/sparkles-core/src/access/`, `crates/sparkles-server/src/cli/commands/serve.rs`, `crates/sparkles-server/src/cli/commands/index.rs` | `D10`, `D3` | `CG-SEARCH-GEO` |
 | **E3** | All implementation items (`593`, `263`, `717`, `718`, `503`, `262`, `270`) have landed on `main`. | `crates/sparkles-assist/src/ask/`, `crates/sparkles-assist/src/graphrag/`, `crates/sparkles-mcp/src/` | `D10` | `CG-ASSIST-MCP` |
-| **E4** | C33 shape templates, composite tools, memory parity (`462` core) and the deterministic Demo 2.1 replay suite have landed on `main`. | `crates/sparkles-mcp/src/memory_cmd/`, `crates/sparkles-memory-import/src/`, `crates/sparkles/`, `docs/` | `D1`, `E2`, `E3` | `CG-ASSIST-MCP` |
+| **E4** | C33 shape templates, composite tools, memory parity (`462` core) and the deterministic Demo 2.1 replay suite have landed on `main`. | `crates/sparkles-mcp/src/memory_cmd/`, `crates/sparkles-memory-import/src/`, `crates/sparkles/`, `docs/` | `E2`, `E3` | `CG-ASSIST-MCP` |
 | **E5** | C30 resumable downloads (`1390`), persistent manifests (`1391`, Reader 14), licence gates (`1470`) and credentialed ingestion (`458` core) have landed. Quiet Intel timing for Graph Store licence checks (`1472`) remains open. | `crates/sparkles/src/catalog/`, `crates/sparkles-runtime/src/resources/` | `D4` | `CG-CATALOG-GOV` |
 | **E6** | C31 merge requests (`1139`), preview verdicts (`1375`), lint checks (`1138`), managed `urn:x-sparkles:checks:runs` registration (`1378`) and configurable gate bounds (`1455`) have landed on `main`. | `crates/sparkles/src/gate/`, `crates/sparkles-http/src/branches.rs`, `crates/sparkles-http/src/governance.rs`, `crates/sparkles-runtime/src/governance/` | `D8`, `E5` | `CG-CATALOG-GOV` |
 | **E7** | F13 `view.json` format 3 (branch selection, `keepCommits` and provenance), WebSocket live queries (`423`), parallel passes (`223`), branch views (`427`), inferred views (`221`) and `view:witness`/`view:why` provenance (`429`) have landed on `main`. Asynchronous `graph` views and `declassify: true` (`420`) remain open in Wave G. | `crates/sparkles-incremental/src/`, `crates/sparkles-core/src/view_contract/`, `crates/sparkles-http/src/live.rs` | None | `CG-INCREMENTAL` |
@@ -360,7 +358,6 @@ flowchart TD
         D8["D8: OWL Scale & SNOMED Hold-Time Checks"]
         D10["D10: X19 Gates + X14 Merge + Intel Screens"]
         D11["D11: C25 reviewedOnly + Witness + Demand Checks"]
-        D1["D1: C27 Event-Time UI, Expiry & Parity"]
         D3["D3: Adaptive Compaction + Cold-Open & C29 Intel"]
     end
 
@@ -398,7 +395,6 @@ flowchart TD
     D10 --> E2
     D3 --> E2
     D10 --> E3
-    D1 --> E4
     E2 --> E4
     E3 --> E4
     D4 --> E5
@@ -453,7 +449,7 @@ flowchart TD
 |---|---|---|---|
 | **Batch 1** | Wave D backup CLI, chunking gate & quiet-host checks (5 workstreams) | `D2`, `D4`, `D6`, `D7`, `D9` | `D4` Object Lock CLI and FastCDC/zstd gate run concurrently; `D2`, `D6`, `D7` and `D9` serialize quiet Intel and write-screen verifications on the benchmark host. |
 | **Batch 2** | Wave D core, X14 merge and scale checks (3 workstreams) | `D10`, `D8`, `D11` | `D10` SPARQL/vocab mode removal and Intel screens, `D8` ontology/SNOMED scale measurements, `D11` C25 `reviewedOnly`, witness accounting and demand Intel checks (benchmark-host runs serialize via `CG-INTEL-BENCH`). |
-| **Batch 3** | Wave D close and Wave E start (7 workstreams) | `D1`, `D3`, `E3`, `E5`, `E7`, `E8`, `E9` | `D1` C27 UI/expiry/parity, `D3` adaptive compaction and cold-open/C29 Intel checks, `E3` assist/MCP, `E5` catalog/resources, `E7` incremental/HTTP live, `E8` reasoner/SHACL incremental, `E9` OWL/ontology/HTTP ontology. Zero code overlap. |
+| **Batch 3** | Wave D close and Wave E start (6 workstreams) | `D3`, `E3`, `E5`, `E7`, `E8`, `E9` | `D3` adaptive compaction and cold-open/C29 Intel checks, `E3` assist/MCP, `E5` catalog/resources, `E7` incremental/HTTP live, `E8` reasoner/SHACL incremental, `E9` OWL/ontology/HTTP ontology. Zero code overlap. |
 | **Batch 4** | Wave E core and early Wave F (5 workstreams) | `E1`, `E2`, `E6`, `F3`, `F4` | `E1` stats/store/commit, `E2` text/geometry/vector/geo/CLI, `E6` gate/HTTP governance, `F3` git sync/ROBOT CLI, `F4` workbench/browse UI and OWL Manchester/transform. Zero overlap. |
 | **Batch 5** | Wave E scale/join and Wave F server/UI (5 workstreams) | `E4`, `E10`, `E12`, `F2`, `F5` | `E4` memory-import/MCP memory/Demo 2.1, `E10` reasoner derived layer/sameAs, `E12` X15 join estimation/factorized joins, `F2` graph/mapping/SERVICE/Fuseki/history, `F5` query/explore/admin UI and SHACL forms. Zero overlap. |
 | **Batch 6** | Wave E storage scale, Wave F bindings and API freeze (3 workstreams) | `E11`, `F1`, `F6` | `E11` serial WAL recovery, X16 partitioned vocabularies and X17 tiered hot/cold segments, `F1` Python/Node/JVM/FFI bindings and MCP tools, `F6` runtime startup/settings/memory, OpenAPI and compatibility scripts. Zero overlap. |
@@ -465,7 +461,7 @@ The release critical path spans eight engineering batches to exit sign-off
 (`D10` -> `D3` -> `E1` -> `E10` -> `E11` -> `F7` -> `F8`, alongside
 `D10` -> `D3` -> `E2` -> `E4` -> `F1` -> `F7` -> `F8`), followed by `F9` for
 final documentation. Reasoning (`D11` -> `E8` -> `E10`), governance
-(`D8` -> `E6` -> `F5`/`F1`), evidence/time (`D1` -> `E4`),
+(`D8` -> `E6` -> `F5`/`F1`),
 incremental views (`E7` -> `F5`/`F1`), join estimation (`D10` -> `E1` -> `E12`)
 and the ontology workbench (`D8` -> `E9` -> `F4`) all converge on `F7` or `F8`.
 
@@ -508,7 +504,7 @@ The F24 spec records the [split-arm comparison and its bounds](specs/F24-owl-cla
 |---|---|
 | Executor baseline (`D10`) | Pass the delivered X06/X14 regression gates, recover the >5% algorithmic regressions and unresolved Stage 5 kept-path costs in items 293, 534 and 1754, and pass spec correctness and durability tests. Every query stays under the 5% slowdown threshold on a quiet Intel host at 12 threads, and queries below 0.3 ms pass the Intel regression gate. |
 | Classification (`D8`, `E9`) | Complete the LUBM-1000/OBO ontology read scale and SNOMED CT off-writer hold-time measurements (539, 1497) and pass quiet Intel confirmations for default counting, rooted and Horn-with-individuals routes (1605, 1690, 1621, Cell 1) with honest completeness and strict refusal. Full Phase 8 global proof (1220) and DL tableau search (895) stay in Wave G. |
-| Trusted sources and analyses (`D1`, `E4`, `E5`) | Preserve source identity, authorized revisions and valid and known times. Recompute maintained analyses (Phases 1–2) after input changes, withdrawals and permission changes. Preserve grants and pause external effects across restore. |
+| Trusted sources and analyses (`E4`, `E5`) | Preserve source identity, authorized revisions and valid and known times. Recompute maintained analyses (Phases 1–2) after input changes, withdrawals and permission changes. Preserve grants and pause external effects across restore. |
 | Release (`F6`, `F7`, `F8`) | Pass v1 adopted scope, installed-artifact compatibility, multi-dataset recovery, Demos 2.1 and 2.4 and the 6 core benchmark cells. Retain evidence and explicit recovery items for accepted benchmark costs. |
 | Replicas (Wave G) | Verify exact primary identity, bounded lag, restore and bootstrap before enabling synchronous acknowledgement and fenced failover. |
 
@@ -524,7 +520,7 @@ own domain rules and prompts, while the numbered items own shared primitives.
 ### Pre-release fixtures
 
 Wave E ships the reference workflow (Demo 2.1) over item 462's v1 core and the
-C25, A01, F22 and C27 interfaces (`D1`, `E4`). Use application wrappers for episode
+C25, A01, F22 and C27 interfaces (`E4`). Use application wrappers for episode
 and timeline reads, reviewed stored updates and migration receipts. Use
 explicitly authored SHACL guards and keep the generic APIs in items 1330–1332
 and broader ecosystem work under 468 in Wave G. Grounding and caching follow-ups
@@ -699,7 +695,7 @@ not to every extension in a spec or to phases that have already shipped.
 | **Engine architecture** | 453 unifies the executors under the delivered X06/X14 regression gates, with 293, 534, 1195 and 1754 remaining before the merge. Items 454 (`E12`) and 455 (`E11`) have landed their core implementations and await quiet Intel timing gates, with Format 6 default switching and server tier wiring following item 14. | X14, X15, X16, X17, X05 |
 | **Ontology and data platform** | Items 457–460 index remaining workbench, catalog, merge and Git remotes work. Item 71 provides the axiom model, and C32 records the delivered local publishing scope. | F21, F24, U12, C30, X18, C31, F25, C32 |
 | **Agent platform** | 462 core (shape templates, composite tools, in-process memory APIs and Demo 2.1 replay) has landed in `E4`, while framework adapters and A2A skills remain deferred under item 468 in Wave G. | C33, C11, C17, C18 |
-| **Evidence and maintained analyses** | C25 evidence, A01 shared entity resolution and F22 Phase 1 and core Phase 2 maintained analyses over C26 are available. Item 341 adds valid-time UI, expiry integration and binding parity, item 901 adds the remaining CLI, UI and MCP workflows, and item 340 Phase 3 later adds incremental maintenance over item 17 in Wave G. | C25, C26, A01, F22, C27, C22b |
+| **Evidence and maintained analyses** | C25 evidence, A01 shared entity resolution and F22 Phase 1 and core Phase 2 maintained analyses over C26 are available. Item 901 adds the remaining CLI, UI and MCP workflows, and item 340 Phase 3 later adds incremental maintenance over item 17 in Wave G. | C25, C26, A01, F22, C27, C22b |
 
 The diagram shows dependencies between the remaining phases.
 
@@ -719,7 +715,7 @@ flowchart TD
     CA --> FR["458 · X18 fragment composition"]
     SC --> FR
     I66["66 · Replication"] --> GR["460 · F25 git remotes"]
-    I341["341 · Valid time UI & expiry"] --> AP["462 · C33 agent platform controls"]
+    C27["C27 · Valid time and expiry"] --> AP["462 · C33 agent platform controls"]
 ```
 
 The following dependencies describe the remaining phase contracts. Independent work can
@@ -738,8 +734,7 @@ flowchart TD
 Item 226 is the follow-up to measure on forge and reduce the commit-path cost of the change ring that views, live queries and GraphRAG automatic refresh circuits now incur while attached. The remaining item 17 parts in Stage B and Stage C are listed in the
 [table of its parts](#parts-of-item-17).
 
-Item 100 Phase 1's report configurations and item 341's validity profile can proceed
-independently. Item 100 Phase 2 uses C26 durable jobs and item 340 for durable refresh, without holding up
+Item 100 Phase 2 uses C26 durable jobs and item 340 for durable refresh, without holding up
 existing GraphRAG refresh. Items 58 to 60 prepare the release, and item 65's new
 encrypted formats use the existing X12 format registry and compatibility window.
 
@@ -770,8 +765,7 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 | [C15](specs/C15-write-previews.md#outcome) | 49, 642 | Complete local `load`, `patch` and `infer` previews, remote CLI admission, general `If-Match` commit preconditions across unscoped editing forms and SPARQL Update, read-only server checks and bounded bulk previews while preserving branch and head verification. |
 | [C17](specs/C17-agent-memory.md#outcome) | — | Pre-limit inferred-graph exclusion (`1031`) has landed; server model calls use the successor C18 contract. |
 | [C18](specs/C18-natural-language-questions-and-ingest/SPEC.md#outcome) | 6, 15, 27 tail, 914 *(Wave G)* | Redirect/alias linking (`263`, `593`), prompt-cache billing and diagnostics (`503`), structured page grounding (`717`) and pinned disclosure footprints (`718`) have landed in Wave E. Broader multi-model evaluation (`6`), multimodal ingestion (`15`), verified rewrites (`27` tail) and cold CLI schema caches (`914`) follow in Wave G. |
-| [C25](specs/C25-evidence-and-assessments.md#outcome) | 341 *(v1)*; 340 *(Wave G)* | Integrate C27 expiry fencing with F22 invalidation (`D1`) over the delivered C25 records, A01 entity resolution and F22 Phase 1 and core Phase 2 analyses; Phase 3 incremental analyses (`340`) follow in Wave G. |
-| [C27](specs/C27-valid-time-profiles.md#outcome) | 341 | Add event-time UI controls (`A11`), C26 expiry fencing with F22 invalidation (`A12`–`A14`) and `evidence.project_validity` binding parity on top of `POST /{ds}/temporal/select` and `temporal` settings. |
+| [C25](specs/C25-evidence-and-assessments.md#outcome) | 340 *(Wave G)* | Phase 3 adds incremental analysis over C25 evidence and A01 entity resolution. |
 | [C21](specs/C21-outbound-notifications.md#outcome) | 785 *(Wave G)* | Add schema bounds and the last two events (`repository.refresh.failed` and `backup.overdue` for a new policy whose scheduled runs never start) in Wave G, retaining the existing retry, outbound, secret, disabled-channel and backup-failure guarantees. |
 | [C22](specs/C22-graph-rag-community-summaries.md#outcome) | 100, 260, 261, 264 *(Wave G)* | Global-question routing (`262`) has landed in Wave E. Person-checked and broader-corpus evaluations (`260`, `261`), schema property-order tests (`264`) and multi-audience report configurations (`100`) follow in Wave G. |
 | [F03](specs/F03-full-text-search/SPEC.md#outcome) | 1345 *(Wave G)* | Multi-field BM25F entity documents (`35`), CJK/Thai/Fuseki analyzers (`250`, `251`) and restricted-view scoring (`50`, `75`) have landed in Wave E. Online configuration write-latency measurement (`1345`) follows in Wave G. |
@@ -788,7 +782,7 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 | [F17](specs/F17-query-time-reasoning.md#outcome) | 190 (v1 core), 913, 986 *(v1)*; 910 *(Wave G)* | Phase 3 F13-maintained demand tables and `why` provenance (`19`) have landed in `E8`. Confirm quiet Intel LUBM 10u demand latency and `auto` dispatch (`190`), and add query-page helpers (`986`) and binding parity (`913`) in `F1`/`F5`. Per-pattern `auto` selection (`910`) follows in Wave G. |
 | [F18](specs/F18-explanations-and-entailment-diffs.md#outcome) | 18, 285, 558, 836 *(v1)*; 286, 556, 557 *(Wave G)* | Replace the conservative C25 evidence read-contract `reviewedOnly` fallback over materialized inferences (`18`, `D11`), finish allocator-exact witness accounting (`558`), confirm quiet Intel/Nemo parity for `836`'s derivation records (`D6`) and add result-cell `Why?` actions (`285`, `F5`). Storing derivation records with the derived layer (`556`), absence-atom negation witnesses (`557`) and unbound why-not (`286`) follow in Wave G. |
 | [F21](specs/F21-ontology-api.md#outcome) | 457 (v1 core), 539 *(v1)*; 977 *(Wave G)* | `imports=fetch` across all ontology reads (`559`) has landed in `E9`. Run LUBM-1000 and large OBO A7 scale measurements (`539`) and finish Manchester syntax and refactoring (`457` core in `F4`). OML textual import (`977`) follows in Wave G. |
-| [F22](specs/F22-analysis-lifecycle.md#outcome) | 341, 901 *(v1)*; 340 *(Wave G)* | Phase 1 and the core Phase 2 C26 publication and invalidation path (`KIND_ANALYSIS`) are complete under `899`; remaining Phase 2 C27 timers (`341`, `D1`) and CLI/UI/MCP job workflows (`901`, `F1`/`F5`) remain open in v1, while Phase 3 incremental analysis maintenance over item 17, configurable auto-refresh debounce/backoff/quotas and redacted list entries for orphaned private analysis UUIDs follow in Wave G under `340`. |
+| [F22](specs/F22-analysis-lifecycle.md#outcome) | 901 *(v1)*; 340 *(Wave G)* | Phase 1 and the core Phase 2 C26 publication and invalidation path (`KIND_ANALYSIS`) are complete under `899`; remaining Phase 2 CLI/UI/MCP job workflows (`901`, `F1`/`F5`) remain open in v1, while Phase 3 incremental analysis maintenance over item 17, configurable auto-refresh debounce/backoff/quotas and redacted list entries for orphaned private analysis UUIDs follow in Wave G under `340`. |
 | [F24](specs/F24-owl-classification/SPEC.md#outcome) | 457 (v1 core), 603 (v1 core), 1339, 1497, 1605, 1621, 1690 *(v1)*; 895, 1028, 1220, 1540, 1705 and DL tail *(Wave G)* | Persisted kept property hierarchies and direct individual types (`1380`) and frame justification links (`1381`) have landed in `E9` Part 1. Complete SNOMED CT off-writer hold-time measurements (`1497`), binding selectors (`1339`), quiet Intel default confirmations (`1605`, `1621`, `1690`) and the external bridge/justifications (`457`). Tableau counting search (`895`), global proof (`1220`), wine ablations (`1705`), rooted scheduling (`1540`) and ORE tuning remain in Wave G. |
 | [C30](specs/C30-resource-catalog/SPEC.md#outcome) | 1472 *(v1 Intel check)*; 458 tail, 526, 1471 *(Wave G)* | Verified credentialed ingestion, resumable downloads (`1390`), persistent manifests (`1391`, Reader 14), search/OLS4 licence gates (`1470`) and vocabulary lock-bump proposals have landed in `E5`. Graph Store licence check Intel latency confirmation (`1472`) remains open; automatic remote mirroring, X18 composition, offline backup licence gates (`1471`) and Croissant export (`526`) follow in Wave G. |
 | [C31](specs/C31-checks-and-protected-merges/SPEC.md#outcome) | 459 (v1 `F1`/`F5`), 1376, 1456 *(v1)*; 1163, 1377, 1457, 1730 *(Wave G)* | Lint checks (`1138`), general merge requests (`1139`), preview verdicts (`1375`), managed runs-graph registration (`1378`) and configurable bounds (`1455`) have landed in `E6`. CLI/MCP/binding/UI gate controls (`1376`, `1456`) remain in `F1`/`F5`; gated replays (`1377`), graph-restricted MCP merges (`1457`), assertion-aware checks (`1163`) and conservativity (`1730`) follow in Wave G. |
@@ -826,7 +820,7 @@ These decisions fix what completes the adopted v1 capabilities and boundary area
 * Hybrid ranking completes for v1 with authorized reciprocal rank fusion over full-text and vector ranks under Wave E search qualification (`E2`: items 34, 35, 50, 75, 82, 1030 and 1031). Deeper search extensions (464), typeahead, spatial matches, graph paths and learned rankers stay in Wave G.
 * Incremental views (`17`) reach Core complete for v1 via asynchronous table, branch and inferred views with provenance, containment and WebSocket/MCP/bindings/UI support (`D7`, `E7`, `F1`, `F5`). Asynchronous graph views (`420`), synchronous commit-time views (`421`, `422`) and compiled C12b protections (`428`) stay in Wave G.
 * OWL 2 classification (`603`) remains honestly Partial with bounded DL and strict refusal for v1 after completing ontology scale and SNOMED CT hold-time measurements (`539`, `1497`) and quiet Intel default confirmations (`1605`, `1621`, `1690`), alongside the external DL bridge in 457. Full DL tableau search (`895`) and global proof completion (`1220`) stay in Wave G.
-* Maintained analyses (`340`) cover Phase 1 and the core Phase 2 C26 publication and invalidation path (`KIND_ANALYSIS`, item `899`); remaining Phase 2 C27 timers (`341`) and CLI/UI/MCP workflows (`901`) complete in v1, while Phase 3 incremental analysis maintenance over item 17, configurable auto-refresh debounce/backoff/quotas and redacted orphaned-UUID listing stay in Wave G under `340`.
+* Maintained analyses (`340`) cover Phase 1 and the core Phase 2 C26 publication and invalidation path (`KIND_ANALYSIS`, item `899`); remaining Phase 2 CLI/UI/MCP workflows (`901`) complete in v1, while Phase 3 incremental analysis maintenance over item 17, configurable auto-refresh debounce/backoff/quotas and redacted orphaned-UUID listing stay in Wave G under `340`.
 * SHACL 1.2 and ShEx 2.2 compatibility boundaries (`RESTRICTS` and `EXACTLY` in ShEx 2.2; reifier constraints, `sh:uniqueValuesFor`, `sh:subsetOf`, `sh:someValue`, `sh:rootClass`, `sh:singleLine`, custom functions and node expressions in SHACL 1.2) remain explicitly deferred under Wave G (item 465) until the W3C drafts stabilize or an adopted workload requires them.
 
 ### Shared acceptance and ownership
@@ -864,8 +858,7 @@ continues within its caller-visible evidence and measured-latency scope.
 | 901 | **Job and analysis handles in the CLI, bindings, MCP and the UI.** Python, Node and JVM handles mirror `Dataset::jobs()`, the CLI adds `sparkles analysis` subcommands (`define`, `run`, `status`, `results`, `reconcile`) per F22 §8, MCP exposes redacted inspection, and the UI gains job and delivery pages. Existing task routes link to a durable job where one exists. | [C26](specs/C26-durable-jobs-and-delivery.md#9-delivery-phases), [F22](specs/F22-analysis-lifecycle.md#8-routes-and-surfaces) | M | Medium |
 | 935 | **Overhead of the control log and its checkpoints (v1 core in `D2`, tail in Wave G).** Run one quiet Intel sanity check in `D2` confirming writer tail latency under mixed reads and writes on a store without jobs matches the build before the control keyspace. Submission, renewal and publication latency sweeps, the cost of synchronizing a control-only frame, recovery time at open, resident memory of the control state per run and `control.bin` 64 MiB checkpoint threshold tuning follow in Wave G. | [C26](specs/C26-durable-jobs-and-delivery.md#8-acceptance-and-verification) | S | Medium |
 | 936 | **Clones that keep job records.** A clone starts with an empty ledger and the source's settings. Copy the source's records into the clone under new run, attempt and lease identities, paused as restored work is, so a clone used for testing or a fork can resume the source's queue on purpose. | [C26](specs/C26-durable-jobs-and-delivery.md#73-backup-restore-and-clone) | S–M | Low |
-| 341 | **Valid time event-time UI, expiry integration and binding parity.** Version 1 RDF resources, authenticated availability and validity records, `temporal` settings and the `POST /{ds}/temporal/select` NDJSON projection helper are available. Add the event-time UI controls (**Recorded state** and **Valid time**, A11), C26 expiry job fencing with F22 invalidation integration (Phase 3, A12–A14) and `evidence.project_validity` binding parity across Python, JVM and Node.js. | [C27](specs/C27-valid-time-profiles.md) | M | High |
-| 340 | **Maintained analyses Phase 3 and auto-refresh follow-ups (Wave G).** Phase 1 and the core Phase 2 C26 publication and invalidation path (`KIND_ANALYSIS`) are complete under item 899, while remaining Phase 2 C27 timers and CLI/UI/MCP workflows are tracked under items 341 and 901. Deliver Phase 3 incremental analysis maintenance over item 17, configurable auto-refresh debounce, backoff and quota controls, and redacted list entries for orphaned private analysis UUIDs in Wave G. | [F22](specs/F22-analysis-lifecycle.md) | L | High |
+| 340 | **Maintained analyses Phase 3 and auto-refresh follow-ups (Wave G).** Phase 1 and the core Phase 2 C26 publication and invalidation path (`KIND_ANALYSIS`) are complete under item 899, while item 901 covers remaining Phase 2 CLI, UI and MCP workflows. Deliver Phase 3 incremental analysis maintenance over item 17, configurable auto-refresh debounce, backoff and quota controls, and redacted list entries for orphaned private analysis UUIDs in Wave G. | [F22](specs/F22-analysis-lifecycle.md) | L | High |
 | 58 | **Packages and async coverage (v1 core in `F7`, tail in Wave G).** Python async queries, bounded cursors and transactions are available. For v1 (`F7`), publish PyPI, Maven Central and npm packages for Linux, macOS and Windows x64/arm64 and finish Python async admin and bulk coverage against the X16 Phase 1 compatibility boundary. PyPy wheels, free-threaded Python wheels and musl JVM native builds follow in Wave G. | [X12](specs/X12-release-engineering.md), [P01](specs/P01-python-bindings.md#async-datasets-and-cursors), [P04](specs/P04-jvm-bindings/OUTCOME.md#roadmap-follow-ups-2026-10-12), [P05](specs/P05-node-bindings.md#roadmap-follow-ups-2026-10-12) | M–L | High |
 | 59 | **Server binaries and published container images.** Linux glibc (`manylinux_2_28`) and static musl candidate pipelines pass packaging, symbol-version and installed persistence checks. Other platforms, provenance, releases and container publication remain. The HTTP client should start without a system CA store, and the candidate workflow should run on demand, on a schedule and for packaging changes, with tests that import its preflight script. The delivered X16 Phase 1 format cutoff established the release compatibility boundary ahead of publication. | [X12](specs/X12-release-engineering.md) | M | High |
 | 60 | **API stability policy (v1 core in `F6`, tail in Wave G).** Lock v1 HTTP, CLI and core library/binding compatibility checks and verbose version reporting in `F6`. Extended deprecation signaling and metrics/MCP compatibility harnesses follow in Wave G. | [X12](specs/X12-release-engineering.md) | S–M | High |
@@ -1066,7 +1059,7 @@ numbered item when it is ready to start.
 | 1741 | **Literal value equality in the OWL 2 RL reference.** Sparkles states the canonical form of each literal value of a key, an inverse functional property or a literal `owl:hasValue`, which is `dt-eq` with `eq-rep-o`, and the Nemo reference program leaves `dt-eq` out, so an input with such a value in another form gives facts on Sparkles' side only. Add the canonical forms to the reference, through `rl_terms.py`'s description of each literal, and run the aligned comparison again. | [F23](specs/F23-reasoner-core/SPEC.md#literal-value-equality), [reference](benchmarks/reasoning/README.md#the-owl-2-rl-reference) | S |
 | 995 | **Spatiotemporal index and kinematic functions.** Queries that join observations near each other in space and time have no index over geometry and valid time together, since G01 indexes geometry alone and C27 adds no temporal index. Add a versioned index over a geometry and its validity interval that answers distance-and-interval joins and nearest neighbours at a time, and SPARQL functions for speed, bearing, interpolation between timed positions and the closest point of approach of two tracks. | [G01](specs/G01-geosparql.md#outcome), [C27](specs/C27-valid-time-profiles.md#outcome) | L |
 | 996 | **Sustained small-write ingestion under read load (quiet-host qualification).** Opt-in `Sparkles-Write-Source` ordered per-source appends, `503 write-backpressure` with `Retry-After` and reserved initial query-pool reader headroom have landed in `E1` Part 1. Measure sustained timed-observation feeds at fixed rates with concurrent readers on a quiet Intel host alongside `600`. | [X16](specs/X16-storage-consolidation/README.md) | S |
-| 997 | **Moving windows and expiry of observations.** An incremental view cannot keep only the observations of the last few minutes, and C27's expiry integration under item 341 removes records without maintaining views over a moving horizon. Let a view or a rule program declare a valid-time window, retract observations that leave it as time advances, and keep optional summaries of what expired. | [F13](specs/F13-incremental-views-and-provenance.md), [C27](specs/C27-valid-time-profiles.md#outcome) | M |
+| 997 | **Moving windows and expiry of observations.** An incremental view cannot keep only the observations of the last few minutes, and C27 invalidates assessment freshness without retracting expired observations. Let a view or a rule program declare a valid-time window, retract observations that leave it as time advances, and keep optional summaries of what expired. | [F13](specs/F13-incremental-views-and-provenance.md), [C27](specs/C27-valid-time-profiles.md#outcome) | M |
 | 998 | **Uncertainty on claims and scored associations.** C25 claims carry no measurement uncertainty or association probability. Represent a position's error region, a classification's confidence and a candidate identity link's score with standard vocabularies, and give queries, SHACL and rules functions and thresholds that read them, so that an application can propose, accept and reverse scored identity decisions. | [C25](specs/C25-evidence-and-assessments.md#outcome), [A01](specs/A01-shared-entity-representation/README.md) | M |
 | 999 | **Latency of rules over a moving window.** Rule programs are measured on batch changes, not on a continuous feed. Measure the time from a write to an updated rule conclusion for SHACL-AF, Jena and OWL RL rules over item 997's windows while item 996's feed runs, set a latency target from item 1000's workload, and remove what stands in its way after items 837 and 958. | [F23](specs/F23-reasoner-core/SPEC.md) | M |
 | 1000 | **Sensor-fusion acceptance workload.** Build an application-level fusion profile on A01, C25 and C27 outside the engine. Load a public AIS archive with simulated radar and camera tracks of the same vessels, propose and review identity decisions between tracks, and write rules for identity conflicts, gaps in AIS reports and rendezvous. Use it as the acceptance workload of items 995 to 999, and record each engine gap it finds as a roadmap item. | [A01](specs/A01-shared-entity-representation/README.md) | M |

@@ -20,7 +20,7 @@ fn principal(st: &AppState, dataset: &str, id: &str) -> Option<Caller> {
     .then_some(c)
 }
 
-fn tick(st: &AppState, dataset: &str, jobs: &Jobs) -> sparkles::Result<()> {
+fn tick(st: &AppState, dataset: &str, open_id: u64, jobs: &Jobs) -> sparkles::Result<()> {
     let settings = jobs.settings()?;
     if !settings.settings.enabled {
         return Ok(());
@@ -32,7 +32,7 @@ fn tick(st: &AppState, dataset: &str, jobs: &Jobs) -> sparkles::Result<()> {
         if !def.enabled || def.kind != KIND_ANALYSIS {
             continue;
         }
-        if let Err(error) = dispatch(st, dataset, jobs, name, def) {
+        if let Err(error) = dispatch(st, dataset, open_id, jobs, name, def) {
             tracing::warn!(target: "sparkles::jobs", %dataset, definition = %name, %error, "analysis dispatch failed");
         }
     }
@@ -42,6 +42,7 @@ fn tick(st: &AppState, dataset: &str, jobs: &Jobs) -> sparkles::Result<()> {
 fn dispatch(
     st: &AppState,
     dataset: &str,
+    open_id: u64,
     jobs: &Jobs,
     name: &String,
     def: &sparkles::jobs::Definition,
@@ -52,7 +53,7 @@ fn dispatch(
     };
     let fence = || {
         let hold = authority_hold(st);
-        if !ready(st) {
+        if !ready(st) || !st.is_live_opening(dataset, open_id) {
             return Err(sparkles::Error::Cancelled);
         }
         if principal(st, dataset, id).is_none() {
@@ -62,7 +63,7 @@ fn dispatch(
         }
         Ok(hold)
     };
-    jobs.reconcile_analysis(name, &owner)?;
+    jobs.reconcile_analysis_with_fence(name, &owner, fence)?;
     if !jobs.waiting_at_revision(name, &def.revision())? {
         return Ok(());
     }
@@ -136,7 +137,7 @@ pub(super) fn spawn(st: &Arc<AppState>) {
                 for (name, ds) in st.datasets() {
                     if !ready(&st) { break; }
                     let jobs = ds.dataset.jobs();
-                    if jobs.has_analyses() && let Err(error) = tick(&st, &name, &jobs) {
+                    if jobs.has_analyses() && let Err(error) = tick(&st, &name, ds.open_id, &jobs) {
                         tracing::warn!(target: "sparkles::jobs", dataset = %name, %error, "analysis tick failed");
                     }
                 }

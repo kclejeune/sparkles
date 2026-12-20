@@ -33,6 +33,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod temporal;
+pub use temporal::project_validity_bytes;
+
 /// The principal IRI recorded when an embedded binding caller does not pass one.
 pub const DEFAULT_PRINCIPAL: &str = "urn:x-sparkles:principal:local";
 
