@@ -280,13 +280,17 @@ writer raises `minimumReader` to 14 and atomically saves the contributing digest
 and latest provenance break at the retention boundary in `source-current.json`
 format 1. Older readers refuse the dataset. Backups read annotations before the
 checkpoint and require reader 14 whenever they carry that checkpoint. In-memory
-backups keep the original load numbers and remove replaced or absent graphs from
+backups of main keep the original load numbers and remove replaced or absent graphs from
 shared recipes and plans before binding the filtered documents.
 
 A new identity preserves the authoring ID in each verified manifest. Snapshot
 clones bind one filtered recipe at commit zero. The writer captures provenance
-with the RDF snapshot. Branch clones resolve the upstream cut on main and carry
-forward uncertainty from merges and replay. Streamed replication can deliver a
+with the RDF snapshot. Branch clones and standalone branch backups resolve the
+upstream cut on main and carry forward uncertainty from merges and replay.
+Materialized branch backups include only graphs present in the snapshot.
+The memory store tracks the range of historical cuts that may have lost source
+bindings to eviction. Exports and clones at those cuts treat provenance as
+unknown, even when a fork still holds the RDF snapshot. Streamed replication can deliver a
 digest without the corresponding file. Pruning retains that digest. A clone or
 generation adoption with unresolved source bindings marks its provenance unknown
 so the redistribution policy covers all visible data. Startup removes abandoned
@@ -381,7 +385,9 @@ monitoring open. The [X18 compose path](../X18-fragment-composition/README.md)
 remains planned.
 Phase 2 verifies and resumes pinned HTTP and HTTPS distributions, including
 operator-authenticated ingestion. Graph provenance survives pruning, backup,
-restore and snapshot cloning. Search and OLS4 discovery check redistribution
+restore and snapshot cloning. Standalone branch restores retain inherited
+restrictions. Historical memory snapshots with evicted bindings fail closed
+under enforcement. Search and OLS4 discovery check redistribution
 against authorized matches and hierarchy data. Vocabulary lock proposals record
 the closure diff and licence gates on a review branch. The
 [source manager API](../../API.md#source-manager) describes the credential file,

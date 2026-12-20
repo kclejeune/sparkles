@@ -1294,7 +1294,7 @@ impl BranchSet {
         &self,
         mut from: CommitRef,
         mut unresolved: bool,
-        opts: &CloneOptions,
+        includes: &dyn Fn(&str) -> Result<bool>,
     ) -> Result<Option<super::source_manifests::SnapshotSources>> {
         // Follow branch-local sequence spaces to the cut on main. A merge
         // or replay may bring in sources from beyond that cut.
@@ -1324,7 +1324,7 @@ impl BranchSet {
             .get(&self.dataset_id)
             .and_then(|records| records.iter().rev().find(|r| r.seq <= cut).map(|r| r.seq));
         let main = self.main_sources.lock().clone();
-        main.clone_at(cut, merged, unresolved, opts)
+        main.clone_at(cut, merged, unresolved, includes)
     }
 
     /// The predicates exempt from conflicts in every merge of the dataset.

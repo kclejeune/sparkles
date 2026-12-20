@@ -1443,6 +1443,38 @@ fn protect_source_checkpoint(files: &mut [CapturedFile]) -> Result<()> {
     Ok(())
 }
 
+// Called under the writer so a later commit cannot change the provenance
+// cut or evict its memory records before the capture owns them.
+fn capture_snapshot_sources(
+    store: &Store,
+    snap: &super::Snapshot,
+    materialized: bool,
+    control: &crate::guard::WriteOptions,
+) -> Result<Vec<CapturedFile>> {
+    use super::source_manifests::{CURRENT, DIRECTORY};
+    let Some((current, records)) = store.backup_sources(snap, materialized, control)? else {
+        return Ok(Vec::new());
+    };
+    let mut files = Vec::with_capacity(records.len() + 1);
+    for (seq, bytes) in records {
+        control.check()?;
+        files.push(CapturedFile {
+            path: format!("{DIRECTORY}/{seq}.json"),
+            kind: FileKind::Immutable,
+            len: bytes.len() as u64,
+            src: FileSource::Bytes(bytes),
+        });
+    }
+    let bytes = current.encode()?;
+    files.push(CapturedFile {
+        path: CURRENT.into(),
+        kind: FileKind::Meta,
+        len: bytes.len() as u64,
+        src: FileSource::Bytes(bytes.into()),
+    });
+    Ok(files)
+}
+
 fn capture_source_manifests(
     store: &Store,
     root: &Path,
@@ -1812,7 +1844,7 @@ impl Store {
         control.check()?;
         let t0 = Instant::now();
         let control_state;
-        let mut memory_sources = Vec::new();
+        let snapshot_sources;
         let (
             snap,
             next_bnode,
@@ -1832,29 +1864,6 @@ impl Store {
             if w.poisoned {
                 return Err(Error::Poisoned);
             }
-            // The snapshot retains its head sequence. Pin the contributing
-            // immutable documents before the memory ring can evict them.
-            if self.root().is_none()
-                && let Some((current, records)) =
-                    self.memory_backup_sources(&self.snapshot(), &control)?
-            {
-                for (seq, bytes) in records {
-                    control.check()?;
-                    memory_sources.push(CapturedFile {
-                        path: format!("{}/{seq}.json", super::source_manifests::DIRECTORY),
-                        kind: FileKind::Immutable,
-                        len: bytes.len() as u64,
-                        src: FileSource::Bytes(bytes),
-                    });
-                }
-                let bytes = current.encode()?;
-                memory_sources.push(CapturedFile {
-                    path: super::source_manifests::CURRENT.into(),
-                    kind: FileKind::Meta,
-                    len: bytes.len() as u64,
-                    src: FileSource::Bytes(bytes.into()),
-                });
-            }
             control_state = self.control_state();
             let state = self.managed_state_shared();
             let history = matches!(state.as_deref(), Some(crate::managed::ManagedState::Installed(installed)) if installed.configuration_history.is_some());
@@ -1864,6 +1873,7 @@ impl Store {
                 self.managed_files_at(state.as_deref())?
             };
             let snap = self.snapshot().without_cache_fill();
+            snapshot_sources = capture_snapshot_sources(self, &snap, true, &control)?;
             let (binding, branch_capture) = if history {
                 let adm_prep = super::managed_history::administrative_preparation_with(
                     crate::task::Control {
@@ -2230,7 +2240,7 @@ impl Store {
         {
             files.extend(capture_source_manifests(self, root, head.seq, &control)?);
         }
-        files.extend(memory_sources);
+        files.extend(snapshot_sources);
         files.extend(history_files);
         files.push(meta_file(
             "prefixes.json",
@@ -2400,12 +2410,13 @@ impl Store {
         if w.poisoned {
             return Err(Error::Poisoned);
         }
-        // Under the lock only lengths, the prefixes and the lease: no write transaction is
+        // Pin inherited provenance alongside the branch snapshot. No write transaction is
         // open, and every commit flushed and synced its WAL records, so the WAL ends at the
         // head's commit record. The lease keeps the generation directory until dropped, so
         // its files can be opened after the lock (commits.bin is only ever appended to
         // while the store is open).
         let snap = self.snapshot();
+        let snapshot_sources = capture_snapshot_sources(self, &snap, false, control)?;
         let head = w.head;
         let generation = snap.generation.name.clone();
         let gen_no = crate::commit::generation_number(&generation);
@@ -2739,6 +2750,7 @@ impl Store {
         if self.branching.ident.is_none() {
             files.extend(capture_source_manifests(self, root, head.seq, control)?);
         }
+        files.extend(snapshot_sources);
         files.extend(history_files);
         files.push(meta(
             "prefixes.json",
@@ -2746,6 +2758,9 @@ impl Store {
         ));
         for name in OPTIONAL_META {
             check_preparation()?;
+            if name == super::source_manifests::CURRENT && self.is_branch() {
+                continue;
+            }
             match std::fs::read(root.join(name)) {
                 Ok(b) => files.push(meta(name, b)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

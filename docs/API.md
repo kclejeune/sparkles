@@ -7100,9 +7100,12 @@ each graph at the oldest retained cut. Datasets and backups with this checkpoint
 require dataset reader 14. The original commit number still selects
 a current manifest after pruning or an identity-changing restore. A snapshot
 clone binds the copied graphs' current inputs at commit zero. A branch clone
-inherits the source restrictions at its fork. A streamed replica can hold a
-digest without the source file. A clone with unresolved sources applies the
-redistribution policy to all visible data. Cloning fails if
+or standalone branch backup inherits the source restrictions at its fork.
+A streamed replica can hold a digest without the source file. A fork can
+also keep a historical memory snapshot readable after its source records
+have been evicted. When provenance is unknown, the redistribution policy
+covers all visible data at the affected cut and in copies of it.
+Cloning or creating a standalone branch backup fails if
 the combined recipe exceeds 256 inputs, 256 files or a 4 MiB manifest. Missing or corrupt
 bytes for a bound digest answer `503 source-manifest-unreadable`. A failed manifest
 write blocks further writes until reopen. In-memory source loads share a limit

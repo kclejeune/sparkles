@@ -1143,8 +1143,16 @@ async fn later_source_load_stays_hidden_at_earlier_commit() {
     hidden_source_load_stays_hidden(SourceHistory::Historical).await;
 }
 
-#[tokio::test]
-async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
+async fn replaced_source_with_fork(
+    dir: &Path,
+    kind: DbType,
+    options: StoreOptions,
+) -> (
+    Arc<AppState>,
+    Arc<sparkles_runtime::state::Dataset>,
+    Router,
+    u64,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1165,12 +1173,10 @@ async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
             socket.write_all(source_data).await.unwrap();
         }
     });
-    let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    let mut st = AppState::new(dir, options, Duration::from_secs(30)).unwrap();
     st.outbound.allow_private = true;
     st.license_policy = license::Policy::Enforce;
-    let ds = st.attach("ds", DbType::Persistent, None).unwrap();
+    let ds = st.attach("ds", kind, None).unwrap();
     let st = Arc::new(st);
     let app = crate::router(st.clone());
     for (id, terms, bytes) in [
@@ -1204,7 +1210,7 @@ async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
     )
     .await;
     assert!(accepted.status.is_success(), "{}", accepted.text());
-    provision_token(dir.path(), &format!("http://{addr}/restricted.nt"));
+    provision_token(dir, &format!("http://{addr}/restricted.nt"));
     let mut restricted_commit = 0;
     for (idx, (resource, graph)) in [
         ("restricted", "urn:g"),
@@ -1241,6 +1247,162 @@ async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
         }
     }
     served.await.unwrap();
+    (st, ds, app, restricted_commit)
+}
+
+#[tokio::test]
+async fn historical_memory_export_and_clone_fail_closed_after_source_eviction() {
+    use sparkles::history::At;
+    use sparkles::store::CloneOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let (st, ds, app, cut) = replaced_source_with_fork(
+        dir.path(),
+        DbType::Memory,
+        StoreOptions {
+            memory_commit_ring: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    for i in 0..3 {
+        let update = Request::builder()
+            .method("POST")
+            .uri("/ds/update")
+            .header(header::CONTENT_TYPE, "application/sparql-update")
+            .body(Body::from(format!(
+                "INSERT DATA {{ <urn:bump{i}> <urn:p> <urn:o> }}"
+            )))
+            .unwrap();
+        assert!(send(&app, update).await.status.is_success());
+    }
+    assert_eq!(cut, 1);
+    assert!(ds.store.source_manifest_digest(cut).is_none());
+    assert!(!ds.store.has_source_manifest(0));
+    // A fork holds the RDF snapshot independently of the annotation ring.
+    ds.store
+        .snapshot_at(&At::Commit(cut), &Default::default())
+        .unwrap();
+    let out = dir.path().join("historical");
+    ds.store
+        .clone_to(
+            &out,
+            &CloneOptions {
+                at: Some(At::Commit(cut)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let cloned = st
+        .attach("historical", DbType::Persistent, Some(&out))
+        .unwrap();
+    assert!(cloned.store.source_provenance_unknown());
+    for uri in [
+        "/ds/data?graph=urn:g&at=commit:1",
+        "/historical/data?graph=urn:g",
+        "/ds@fork/data?graph=urn:g",
+    ] {
+        let response = send(&app, req("GET", uri, None)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "{uri}: {}",
+            response.text()
+        );
+        assert_eq!(response.code(), export::REFUSED_CODE);
+    }
+    let head = send(&app, req("GET", "/ds/data?graph=urn:g", None)).await;
+    assert_eq!(head.status, StatusCode::OK, "{}", head.text());
+}
+
+#[cfg(feature = "backup")]
+async fn standalone_fork_backup(kind: DbType, native: bool) {
+    use sparkles::store::MemoryCaptureOptions;
+    use sparkles_backup::{
+        CreateOptions, Identity, OpenEnv, RepoConfig, Repository, RestoreOptions,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (st, ds, app, _) =
+        replaced_source_with_fork(dir.path(), kind, StoreOptions::default()).await;
+    let fork = ds.store.branch("fork").unwrap();
+    let capture = if native {
+        fork.load(&[Source::from_bytes(
+            b"<urn:extra> <urn:p> <urn:o> .".to_vec(),
+            oxrdfio::RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+        fork.compact().unwrap();
+        fork.backup_capture("standalone").unwrap()
+    } else {
+        fork.materialized_backup_capture(
+            "standalone",
+            &MemoryCaptureOptions {
+                tmp_dir: dir.path().join("scratch"),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert!(capture.file("source-current.json").is_some());
+    assert!(capture.file("source-manifests/0.json").is_some());
+    let repo = Repository::open(
+        &RepoConfig::from_url("fork", "memory://").unwrap(),
+        &OpenEnv::default(),
+    )
+    .await
+    .unwrap();
+    repo.create(
+        capture.into(),
+        &CreateOptions {
+            name: "standalone".into(),
+            dataset_name: "ds".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let restored = dir.path().join("restored");
+    repo.restore(
+        "standalone",
+        &restored,
+        &RestoreOptions {
+            identity: Identity::New,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    st.attach("restored", DbType::Persistent, Some(&restored))
+        .unwrap();
+    let manifest = send(&app, req("GET", "/$/sources/restored/manifests/0", None)).await;
+    assert_eq!(manifest.status, StatusCode::OK, "{}", manifest.text());
+    assert_eq!(
+        manifest.json()["plan"]["files"][0]["source"]["resource"],
+        "restricted"
+    );
+    let read = send(&app, req("GET", "/restored/data?graph=urn:g", None)).await;
+    assert_eq!(read.status, StatusCode::FORBIDDEN, "{}", read.text());
+    assert_eq!(read.code(), export::REFUSED_CODE);
+}
+
+#[cfg(feature = "backup")]
+#[tokio::test]
+async fn standalone_memory_branch_restore_enforces_inherited_licence() {
+    standalone_fork_backup(DbType::Memory, false).await;
+}
+
+#[cfg(feature = "backup")]
+#[tokio::test]
+async fn standalone_persistent_branch_restore_enforces_inherited_licence() {
+    standalone_fork_backup(DbType::Persistent, false).await;
+    standalone_fork_backup(DbType::Persistent, true).await;
+}
+
+#[tokio::test]
+async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let (st, ds, app, restricted_commit) =
+        replaced_source_with_fork(dir.path(), DbType::Persistent, StoreOptions::default()).await;
     for uri in [
         format!("/ds/data?graph=urn:g&at=commit:{restricted_commit}"),
         "/ds@fork/data?graph=urn:g".into(),

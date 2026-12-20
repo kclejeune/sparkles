@@ -429,7 +429,7 @@ impl DatasetCut<'_> {
             // after pruning cannot enable a read gate.
             return Ok(false);
         }
-        if self.main.source_provenance_unknown() {
+        if self.main.source_provenance_unknown_at(walk_through) {
             return includes(Graphs::Any);
         }
         let latest_break = self.main.source_provenance_break(walk_through);
@@ -442,6 +442,11 @@ impl DatasetCut<'_> {
         loop {
             control.check(&resources.stop)?;
             let commits = self.main.source_manifest_commits(through, 128);
+            // Ring eviction can drop a binding between the initial check
+            // and a page read. Recheck the original cut after listing.
+            if self.main.root().is_none() && self.main.source_provenance_unknown_at(walk_through) {
+                return includes(Graphs::Any);
+            }
             if commits.is_empty() {
                 return Ok(false);
             }

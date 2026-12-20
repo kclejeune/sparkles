@@ -135,6 +135,9 @@ pub(crate) struct Annotations {
     source_manifests: BTreeSet<u64>,
     pub(crate) current: Current,
     pub(crate) memory_sources: BTreeMap<u64, Arc<[u8]>>,
+    // A fork can keep a memory snapshot readable after the ring and its
+    // superseded source records are gone. Bound the uncertain cuts in O(1).
+    evicted_sources: Option<std::ops::Range<u64>>,
     saw_source_manifest: bool,
     /// compute change digests for new commits
     digests: bool,
@@ -160,6 +163,7 @@ impl Annotations {
             source_manifests: BTreeSet::new(),
             current: Current::default(),
             memory_sources: BTreeMap::new(),
+            evicted_sources: None,
             saw_source_manifest: false,
             digests,
             direct: false,
@@ -256,6 +260,7 @@ impl Annotations {
         Ok(Annotations {
             current,
             memory_sources: BTreeMap::new(),
+            evicted_sources: None,
             path: Some(path),
             tail,
             len,
@@ -363,8 +368,16 @@ impl Annotations {
         self.current = current;
     }
 
-    pub(crate) fn has_source_manifest(&self, through: u64) -> bool {
+    pub(crate) fn source_unknown_at(&self, through: u64) -> bool {
         self.current.unknown
+            || self
+                .evicted_sources
+                .as_ref()
+                .is_some_and(|cuts| cuts.contains(&through))
+    }
+
+    pub(crate) fn has_source_manifest(&self, through: u64) -> bool {
+        self.source_unknown_at(through)
             || self
                 .source_manifests
                 .first()
@@ -659,6 +672,11 @@ impl Annotations {
                 }
             }
             for s in obsolete {
+                // Each covering replacement is older than the first retained
+                // commit. Neither that commit nor the head loses provenance.
+                let cuts = self.evicted_sources.get_or_insert(s..seq);
+                cuts.start = cuts.start.min(s);
+                cuts.end = seq;
                 self.current.bindings.remove(&s);
                 self.source_manifests.remove(&s);
                 self.memory_sources.remove(&s);

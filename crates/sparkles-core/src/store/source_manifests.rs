@@ -111,7 +111,7 @@ pub(crate) fn document(bytes: &[u8], digest: &str) -> Result<serde_json::Value> 
     Ok(doc)
 }
 
-type MemoryBackupSources = (Current, BTreeMap<u64, Arc<[u8]>>);
+type BackupSources = (Current, BTreeMap<u64, Arc<[u8]>>);
 
 pub(super) type SnapshotSources = (Current, Option<Arc<[u8]>>);
 
@@ -148,7 +148,7 @@ impl MainSources {
         cut: u64,
         merged: Option<u64>,
         unresolved: bool,
-        opts: &super::CloneOptions,
+        includes: &dyn Fn(&str) -> Result<bool>,
     ) -> Result<Option<SnapshotSources>> {
         let catalog = self.catalog.upgrade().ok_or(Error::Poisoned)?;
         let annotations = self.annotations.upgrade().ok_or(Error::Poisoned)?;
@@ -169,7 +169,7 @@ impl MainSources {
             root: self.root.as_deref(),
             annotations: &a,
         }
-        .clone_at(cut, boundary, self.dataset, opts)
+        .clone_at(cut, boundary, self.dataset, includes)
     }
 }
 
@@ -180,7 +180,8 @@ fn resolved_break(latest: Option<u64>, first: u64, through: u64, current: &Curre
             if first > 0
                 && boundary == first - 1
                 && through >= first
-                && current.through >= boundary =>
+                && current.through >= boundary
+                && current.broken.is_none_or(|b| b <= through) =>
         {
             previous
         }
@@ -219,6 +220,11 @@ impl Store {
     #[doc(hidden)]
     pub fn source_provenance_unknown(&self) -> bool {
         self.annotations.lock().current.unknown
+    }
+
+    #[doc(hidden)]
+    pub fn source_provenance_unknown_at(&self, through: u64) -> bool {
+        self.annotations.lock().source_unknown_at(through)
     }
 
     /// The reader fence must reach stable storage before a checkpoint
@@ -261,15 +267,35 @@ impl Store {
         Ok(Some(current))
     }
 
-    // A materialized memory backup has no historical states. Retain only
-    // the still-represented winning graphs of each source document. A
-    // shared recipe must not smuggle in a replaced graph's source details.
-    pub(super) fn memory_backup_sources(
+    // A standalone branch restore has no upstream. Pin its inherited
+    // sources at sequence zero, as for a clone, but retain the backup head.
+    // Native captures may expose historical graphs. Materialized captures
+    // carry only winning source records represented in the snapshot.
+    pub(super) fn backup_sources(
         &self,
         snap: &super::Snapshot,
+        materialized: bool,
         control: &crate::guard::WriteOptions,
-    ) -> Result<Option<MemoryBackupSources>> {
-        if !self.has_source_manifest(snap.commit) {
+    ) -> Result<Option<BackupSources>> {
+        let includes = |graph: &str| {
+            control.check()?;
+            if !materialized {
+                return Ok(true);
+            }
+            let Some(id) = snap.lookup_iri(graph) else {
+                return Ok(false);
+            };
+            Ok(snap.count(super::Perm::Gspo, &[id.0])? > 0)
+        };
+        if self.is_branch() {
+            let Some((mut current, bytes)) = self.snapshot_sources(snap.commit, &includes)? else {
+                return Ok(None);
+            };
+            current.through = snap.commit;
+            return Ok(Some((current, bytes.into_iter().map(|b| (0, b)).collect())));
+        }
+        // A persistent main already has its own annotations and sidecars.
+        if self.root().is_some() || !self.has_source_manifest(snap.commit) {
             return Ok(None);
         }
         let mut current = Current {
@@ -291,12 +317,9 @@ impl Store {
                 return Ok(());
             };
             for g in graphs.clone() {
-                if let Some(id) = snap.lookup_iri(&g)
-                    && snap.count(super::Perm::Gspo, &[id.0])? > 0
-                {
-                    continue;
+                if !includes(&g)? {
+                    graphs.remove(&g);
                 }
-                graphs.remove(&g);
             }
             if graphs.is_empty() {
                 return Ok(());
@@ -325,10 +348,24 @@ impl Store {
         cut: u64,
         opts: &super::CloneOptions,
     ) -> Result<Option<SnapshotSources>> {
+        self.snapshot_sources(cut, &|g| {
+            Ok(opts.graphs.as_ref().is_none_or(|v| v.allows_named_iri(g))
+                && !opts
+                    .exclude_graphs
+                    .iter()
+                    .any(|excluded| excluded.as_str() == g))
+        })
+    }
+
+    fn snapshot_sources(
+        &self,
+        cut: u64,
+        includes: &dyn Fn(&str) -> Result<bool>,
+    ) -> Result<Option<SnapshotSources>> {
         if let Some(from) = self.branch_from() {
             let set = self.branching.set().ok_or(Error::Poisoned)?;
             let unresolved = self.latest_provenance_break(from.seq, cut).is_some();
-            return set.inherited_sources(from, unresolved, opts);
+            return set.inherited_sources(from, unresolved, includes);
         }
         if !self.has_source_manifest(cut) {
             return Ok(None);
@@ -339,7 +376,7 @@ impl Store {
             root: self.root(),
             annotations: &a,
         }
-        .clone_at(cut, boundary, self.dataset_id(), opts)
+        .clone_at(cut, boundary, self.dataset_id(), includes)
     }
 }
 
@@ -411,24 +448,22 @@ impl SourceView<'_> {
         cut: u64,
         boundary: Option<u64>,
         dataset: uuid::Uuid,
-        opts: &super::CloneOptions,
+        includes: &dyn Fn(&str) -> Result<bool>,
     ) -> Result<Option<SnapshotSources>> {
         let mut inputs = Vec::new();
         let mut files = Vec::new();
-        let mut unknown = self.annotations.current.unknown;
+        let mut unknown = self.annotations.source_unknown_at(cut);
         let mut broken = None;
         self.walk_sources(cut, |seq, _, doc, mut graphs| {
             let Some(doc) = doc else {
                 unknown = true;
                 return Ok(());
             };
-            graphs.retain(|g| {
-                opts.graphs.as_ref().is_none_or(|v| v.allows_named_iri(g))
-                    && !opts
-                        .exclude_graphs
-                        .iter()
-                        .any(|excluded| excluded.as_str() == g)
-            });
+            for g in graphs.clone() {
+                if !includes(&g)? {
+                    graphs.remove(&g);
+                }
+            }
             if graphs.is_empty() {
                 return Ok(());
             }
@@ -539,6 +574,17 @@ mod tests {
     use crate::guard::WriteOptions;
     use crate::io::Source;
     use crate::store::{ReplaceTarget, StoreOptions};
+
+    #[test]
+    fn newer_break_cannot_clear_an_evicted_break_at_a_historical_cut() {
+        let current = Current {
+            through: 6,
+            broken: Some(6),
+            ..Default::default()
+        };
+        assert_eq!(resolved_break(Some(2), 3, 4, &current), Some(2));
+        assert_eq!(resolved_break(Some(2), 3, 6, &current), Some(6));
+    }
 
     fn memory_load(store: &Store, graphs: &[(&str, &str)]) -> u64 {
         let seq = store.head_commit().seq + 1;
