@@ -379,29 +379,41 @@ pub(super) fn reuse(
     let name = r.owner.stem(perm.name());
     let path = source.canonicalize()?.join(&name).with_extension("dat");
     let s = slot(&path);
-    let _guard = s.local.lock();
-    if path.try_exists()? {
-        return link();
+    // Check membership before taking the slot. Forced deletion takes
+    // table then publication fence, and tier publication takes fence then
+    // slot. Neither the data link nor the receipt may re-enter the table.
+    let reuse_local = || {
+        let _guard = s.local.lock();
+        #[cfg(test)]
+        if perm == Perm::Sop {
+            store.failpoint("partial-sop-slot");
+        }
+        if path.try_exists()? {
+            return link();
+        }
+        let e = Evidence::local(&path, perm, r)?;
+        if store
+            .tier_binding
+            .as_ref()
+            .is_none_or(|b| b.tier.id != e.tier.id)
+        {
+            return Err(bad("incompatible candidate tier"));
+        }
+        let bytes = record(&path.with_extension("tier"))?;
+        if Receipt::parse(&bytes, e.tier.id, perm, r)? != e.receipt {
+            return Err(bad("changed tier receipt"));
+        }
+        store.require_tier()?;
+        install(&dest.join(name).with_extension("tier"), &bytes)?;
+        super::sync_dir(dest.parent().ok_or_else(|| bad("candidate parent"))?)
+    };
+    if store.is_branch() {
+        store
+            .with_sidecar_write_fence(|_| reuse_local())?
+            .ok_or(Error::Cancelled)
+    } else {
+        reuse_local()
     }
-    let e = Evidence::local(&path, perm, r)?;
-    if store
-        .tier_binding
-        .as_ref()
-        .is_none_or(|b| b.tier.id != e.tier.id)
-    {
-        return Err(bad("incompatible candidate tier"));
-    }
-    let bytes = record(&path.with_extension("tier"))?;
-    if Receipt::parse(&bytes, e.tier.id, perm, r)? != e.receipt {
-        return Err(bad("changed tier receipt"));
-    }
-    store
-        .with_sidecar_write_fence(|_| {
-            store.require_tier()?;
-            install(&dest.join(name).with_extension("tier"), &bytes)?;
-            super::sync_dir(dest.parent().ok_or_else(|| bad("candidate parent"))?)
-        })?
-        .ok_or(Error::Cancelled)
 }
 
 /// Only this phase talks to the backend. Its inputs are immutable metadata
@@ -497,6 +509,8 @@ impl Target<'_> {
             return Err(Error::Poisoned);
         }
         let _fence = self.store.lock_branch_publish_fence()?;
+        #[cfg(test)]
+        self.store.failpoint("tier-publish-fenced");
         self.check_current()?;
         let _guard = s.local.lock();
         if !path.try_exists()? {
@@ -582,11 +596,119 @@ impl super::Store {
                 };
                 check_metadata(&path, r)?;
                 let (receipt, proof) = upload(&binding.tier, perm, r, &mut file)?;
+                #[cfg(test)]
+                self.failpoint("tier-before-publish");
                 if target.publish(&path, &s, file, receipt, &proof)? {
                     count += 1;
                 }
             }
         }
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{CompactOptions, PartialMode, Store, StoreOptions};
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering::SeqCst},
+        mpsc,
+    };
+
+    #[derive(Default)]
+    struct Backend {
+        enabled: AtomicBool,
+        objects: Mutex<HashMap<String, Vec<u8>>>,
+    }
+    impl SegmentBackend for Backend {
+        fn id(&self) -> Uuid {
+            Uuid::from_u128(1)
+        }
+        fn create(&self, key: &str, _: u64, data: &mut dyn Read) -> Result<String> {
+            if !self.enabled.load(SeqCst) {
+                return Err(Error::Cancelled);
+            }
+            let mut bytes = Vec::new();
+            data.read_to_end(&mut bytes)?;
+            self.objects.lock().insert(key.into(), bytes);
+            Ok("1".into())
+        }
+        fn get(&self, key: &str, _: &str) -> Result<Box<dyn Read + Send>> {
+            Ok(Box::new(std::io::Cursor::new(
+                self.objects.lock()[key].clone(),
+            )))
+        }
+    }
+
+    #[test]
+    fn partial_reuse_releases_slot_while_publication_and_forced_delete_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(Backend::default());
+        let tier = SegmentTier::open(&dir.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+        let main = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                segment_tier: Some(tier),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::sparql::update::update(
+            &main,
+            "INSERT DATA { <urn:s> <urn:p> <urn:o> }",
+            &Default::default(),
+        )
+        .unwrap();
+        main.create_branch("dev", &Default::default()).unwrap();
+        let dev = main.branch("dev").unwrap();
+        let opts = CompactOptions {
+            format6: true,
+            partial: Some(PartialMode::Always),
+            ..Default::default()
+        };
+        dev.compact_with(&opts).unwrap();
+        backend.enabled.store(true, SeqCst);
+        // Let the uploader pin its source before the compactor locks SOP.
+        // Release the compactor only once deletion holds the table and
+        // publication holds its read fence. No timing assumptions are needed.
+        let (tx, rx) = mpsc::channel();
+        let pinned = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        for (store, name, wait) in [
+            (&*dev, "tier-before-publish", Some(pinned.clone())),
+            (&*dev, "partial-sop-slot", Some(release.clone())),
+            (&*dev, "tier-publish-fenced", None),
+            (&main, "branch-delete-table-locked", None),
+        ] {
+            let tx = tx.clone();
+            store.set_failpoint(
+                name,
+                Some(Arc::new(move |s| {
+                    s.set_failpoint(name, None);
+                    tx.send(name).unwrap();
+                    if let Some(wait) = &wait {
+                        wait.wait();
+                    }
+                })),
+            );
+        }
+        let event = || rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap();
+        std::thread::scope(|scope| {
+            let tiering = scope.spawn(|| dev.tier_current());
+            assert_eq!(event(), "tier-before-publish");
+            let compact = scope.spawn(|| dev.compact_with(&opts));
+            assert_eq!(event(), "partial-sop-slot");
+            pinned.wait();
+            assert_eq!(event(), "tier-publish-fenced");
+            let delete = scope.spawn(|| main.delete_branch("dev", true));
+            assert_eq!(event(), "branch-delete-table-locked");
+            release.wait();
+            delete.join().unwrap().unwrap();
+            let _ = tiering.join().unwrap();
+            assert!(compact.join().unwrap().is_err());
+        });
+        assert!(main.branch("dev").is_err());
     }
 }

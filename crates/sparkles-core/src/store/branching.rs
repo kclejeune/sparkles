@@ -4996,6 +4996,8 @@ impl Store {
                 .filter_map(|id| stores.get(id).cloned())
                 .collect()
         };
+        #[cfg(test)]
+        self.failpoint("branch-delete-table-locked");
         let publish_fences: Vec<_> = stores_to_fence
             .iter()
             .map(|s| s.branching.publish_fence.write())

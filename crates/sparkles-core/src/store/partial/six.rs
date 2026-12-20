@@ -39,6 +39,9 @@ fn allocate(mut left: u64, right: u64, g: u8, mut count: u64, mut emit: impl FnM
         return true;
     }
     let stride = ((right - left - 1) / count).min(256);
+    if stride == 0 {
+        return false;
+    }
     let from_right =
         left == 0 || (right != END && left.is_multiple_of(step) && !right.is_multiple_of(step));
     for i in 0..count {
@@ -107,32 +110,33 @@ impl Candidate<'_> {
     }
 
     fn link(&self, stem: &str, ext: &str, file: &Descriptor) -> Result<()> {
+        if self.store.is_branch() {
+            self.store
+                .with_sidecar_write_fence(|_| self.link_fenced(stem, ext, file))?
+                .ok_or(Error::Cancelled)
+        } else {
+            self.link_fenced(stem, ext, file)
+        }
+    }
+
+    fn link_fenced(&self, stem: &str, ext: &str, file: &Descriptor) -> Result<()> {
         (self.build.interrupt)()?;
         let from = self.source.join(stem).with_extension(ext);
         let to = self.build.dir.join(stem).with_extension(ext);
-        let link = || -> Result<()> {
-            let info = from.symlink_metadata()?;
-            if !info.is_file() || info.len() != file.bytes {
-                return Err(bad("invalid reuse source"));
-            }
-            if fs::hard_link(&from, &to).is_err() {
-                // Never truncate a preexisting target, even on an unsupported filesystem.
-                let mut output = File::create_new(&to)?;
-                std::io::copy(&mut File::open(&from)?, &mut output)?;
-                output.sync_all()?;
-                if Descriptor::read(&to, self.build.interrupt)? != *file {
-                    return Err(bad("copied member digest"));
-                }
-            }
-            Ok(())
-        };
-        if self.store.is_branch() {
-            self.store
-                .with_sidecar_write_fence(|_| link())?
-                .ok_or(Error::Cancelled)
-        } else {
-            link()
+        let info = from.symlink_metadata()?;
+        if !info.is_file() || info.len() != file.bytes {
+            return Err(bad("invalid reuse source"));
         }
+        if fs::hard_link(&from, &to).is_err() {
+            // Never truncate a preexisting target, even on an unsupported filesystem.
+            let mut output = File::create_new(&to)?;
+            std::io::copy(&mut File::open(&from)?, &mut output)?;
+            output.sync_all()?;
+            if Descriptor::read(&to, self.build.interrupt)? != *file {
+                return Err(bad("copied member digest"));
+            }
+        }
+        Ok(())
     }
 
     fn partitions(
@@ -310,7 +314,7 @@ impl Candidate<'_> {
                     self.build.dir,
                     perm,
                     r,
-                    || self.link(&stem, "dat", &r.dat),
+                    || self.link_fenced(&stem, "dat", &r.dat),
                 )?;
                 copied += u64::from(r.blocks);
                 out.push(r.clone());
@@ -446,6 +450,22 @@ pub(in crate::store) fn compact(
     if g.dir.is_none() || g.vocab.is_empty() {
         return Ok(Err("no partitioned base vocabulary".into()));
     }
+    // Numeric columns are optional on open. A partial build must not
+    // preserve a descriptor whose derived file disappeared.
+    let source = g
+        .linked()
+        .map_or_else(|| g.dir.as_deref().unwrap(), |l| l.base_dir());
+    for partition in &old.partitions {
+        interrupt()?;
+        if partition.num.is_some()
+            && !source
+                .join(partition.owner.stem("v"))
+                .with_extension("num")
+                .try_exists()?
+        {
+            return Ok(Err("missing numeric column".into()));
+        }
+    }
     let extension = match new_terms(snap, &**interrupt)? {
         Ok(e) => e,
         Err(reason) => return Ok(Err(reason)),
@@ -470,9 +490,7 @@ pub(in crate::store) fn compact(
             interrupt: &**interrupt,
         },
         uuid: uuid::Uuid::new_v4(),
-        source: g
-            .linked()
-            .map_or_else(|| g.dir.as_deref().unwrap(), |l| l.base_dir()),
+        source,
         store,
     };
     let (target, blocks) = targets(terms, quads);
@@ -568,6 +586,7 @@ mod tests {
             run(END - 2048, END, 10, 3).unwrap(),
             [END - 1024, END - 768, END - 512]
         );
+        assert!(run(END - 1024, END, 9, 513).is_none());
         for g in 0..60 {
             // Operands are at most 2^60. Products are bounded by the gap and
             // even the sentinel plus a step is representable in u64.
@@ -576,6 +595,46 @@ mod tests {
             assert_eq!(run(last - step, END, g, 1).unwrap(), [last]);
             assert_eq!(run(last, END, g, 1).is_some(), g > 0);
         }
+    }
+
+    #[test]
+    fn format6_missing_numeric_column_falls_back_before_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path(), Default::default()).unwrap();
+        crate::sparql::update::update(&store, r#"INSERT DATA { <urn:a> <urn:b> "00001"^^<http://www.w3.org/2001/XMLSchema#integer> }"#, &Default::default()).unwrap();
+        let options = CompactOptions {
+            format6: true,
+            partial: Some(PartialMode::Always),
+            ..Default::default()
+        };
+        store.compact_with(&options).unwrap();
+        let snap = store.snapshot();
+        let part = snap
+            .generation
+            .meta
+            .directory
+            .as_ref()
+            .unwrap()
+            .partitions
+            .iter()
+            .find(|p| p.num.is_some())
+            .unwrap();
+        fs::remove_file(
+            snap.generation
+                .dir
+                .as_ref()
+                .unwrap()
+                .join(part.owner.stem("v"))
+                .with_extension("num"),
+        )
+        .unwrap();
+        let report = store.compact_with(&options).unwrap();
+        assert_eq!(report.mode, "full");
+        assert_eq!(
+            report.full_reason.as_deref(),
+            Some("missing numeric column")
+        );
+        assert_eq!(store.snapshot().len(), 1);
     }
 
     #[cfg(unix)]
