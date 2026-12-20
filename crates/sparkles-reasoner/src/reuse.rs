@@ -224,13 +224,13 @@ impl Relevance {
 
 /// The view of one commit whose tables answer the commits whose differing quads the
 /// rules cannot read or give.
-struct Anchor {
+pub(crate) struct Anchor {
     /// the view key without the commit, and the rules' digest
     key: (String, u64),
     commit: u64,
     /// the cache's view key of the commit, under which its tables are kept
-    view: String,
-    delta: Delta,
+    pub(crate) view: String,
+    pub(crate) delta: Delta,
     dvocab_len: u64,
     relevance: Arc<Relevance>,
     /// commits already checked, and whether the anchor answers them
@@ -265,6 +265,16 @@ fn singletons(rule: &CRule) -> FxHashSet<usize> {
 }
 
 static ANCHORS_HELD: Mutex<VecDeque<Arc<Anchor>>> = Mutex::new(VecDeque::new());
+
+/// Pin the old delta before specialization can replace the anchor. A reader
+/// of an older snapshot must never import terms from a newer vocabulary.
+pub(crate) fn previous(key: &(String, u64), snap: &Snapshot) -> Option<Arc<Anchor>> {
+    ANCHORS_HELD
+        .lock()
+        .iter()
+        .find(|a| a.key == *key && a.commit < snap.commit && a.dvocab_len <= snap.dvocab_len)
+        .cloned()
+}
 
 /// The cache's view key for a session over `snap` that reads the input `graphs`: the
 /// anchor's, when the view has an anchor of another commit whose tables answer `snap`'s

@@ -71,7 +71,7 @@ own vectors and distance metric before choosing a mode.
 | Capability | Scope | What to expect |
 |---|---|---|
 | [Reasoning](reasoning/README.md#reasoning) | Partial | Sparkles derives facts with RDFS, OWL 2 RL, Jena and Datalog rules and rewrites QL queries. Some edits require full recomputation. |
-| [SHACL rules](reasoning/validation.md#shacl-rules) | Core complete | SHACL-AF and SPIN rules derive triples. Updates can run incrementally when rules read only the focus node’s edges. |
+| [SHACL rules](reasoning/validation.md#shacl-rules) | Core complete | SHACL-AF and SPIN rules derive triples. Updates revisit affected focus nodes or replay the affected rule orders. |
 | [Explanations](reasoning/README.md#explanations-entailment-diffs-and-justifications) | Partial | Inspect derivations, enforce supported-inference protections and Ask `reviewedOnly` visibility, or ask why a bound fact is missing. C25 evidence read-contract `reviewedOnly` filtering remains open, and hidden SWRL rules fail closed. |
 | [Validation and forms](reasoning/validation.md#write-time-validation) | Core complete | SHACL and ShEx guards can check the same proposed write. [Nested forms](visualization/ontology-workbench.md#nested-forms-lists-and-alternatives) cannot edit every nested path or alternative. |
 | [Schema discovery](reasoning/validation.md#schema-discovery-and-drafted-shapes) | Complete | Compare profiles and draft SHACL or ShEx shapes from observed data. Review the [drafting limits](#compatibility-boundaries) before enforcing a shape. |

@@ -2454,47 +2454,30 @@ fn collect_encoded_id_bnodes(
 
 fn collect_input_bnodes_budgeted(
     snap: &Snapshot,
-    inputs: &Inputs,
-    profile: &Profile,
+    graphs: &[Id],
     budget: Option<&Arc<Budget>>,
 ) -> anyhow::Result<(HashSet<BlankNode>, Option<Held>)> {
-    let resolved = crate::inputs::resolve(snap, inputs);
-    let mut graphs = resolved.watched();
-    if let Profile::ShaclAf(cfg) = profile {
-        for s in &cfg.shapes {
-            let g = if s == sparkles_core::sparql::ctx::DEFAULT_GRAPH_IRI {
-                GraphRef::Default
-            } else {
-                GraphRef::Named(s.clone())
-            };
-            if !graphs.contains(&g) {
-                graphs.push(g);
-            }
-        }
-    }
     let mut held = budget.map(Held::new);
     let mut out = HashSet::new();
-    for g in &graphs {
-        if let Some(gid) = g.id(snap) {
-            stream_graph_keys(snap, gid, |k| {
-                let q = Perm::Gspo.to_quad(&k);
-                for id in [q[0], q[2]] {
-                    match snap.term_kind(id) {
-                        TermKind::BNode if id.tag() == Tag::BNode => {
-                            let scratch = budget.map(|b| Held::try_new(b, 32)).transpose()?;
-                            let bnode = sparkles_core::store::bnode_for(id);
-                            insert_bnode_admitted(bnode, &mut out, &mut held)?;
-                            drop(scratch);
-                        }
-                        TermKind::BNode | TermKind::Triple => {
-                            collect_encoded_id_bnodes(snap, id, &mut out, &mut held, budget)?;
-                        }
-                        TermKind::Iri | TermKind::Literal | TermKind::Other => {}
+    for &gid in graphs {
+        stream_graph_keys(snap, gid, |k| {
+            let q = Perm::Gspo.to_quad(&k);
+            for id in [q[0], q[2]] {
+                match snap.term_kind(id) {
+                    TermKind::BNode if id.tag() == Tag::BNode => {
+                        let scratch = budget.map(|b| Held::try_new(b, 32)).transpose()?;
+                        let bnode = sparkles_core::store::bnode_for(id);
+                        insert_bnode_admitted(bnode, &mut out, &mut held)?;
+                        drop(scratch);
                     }
+                    TermKind::BNode | TermKind::Triple => {
+                        collect_encoded_id_bnodes(snap, id, &mut out, &mut held, budget)?;
+                    }
+                    TermKind::Iri | TermKind::Literal | TermKind::Other => {}
                 }
-                Ok(())
-            })?;
-        }
+            }
+            Ok(())
+        })?;
     }
     Ok((out, held))
 }
@@ -2563,10 +2546,29 @@ fn compute_reference_triples(
     HashSet<BlankNode>,
     Option<Held>,
 )> {
+    let resolved = crate::inputs::resolve(snap, inputs);
+    let mut graph_held = Held::new(ref_budget);
+    let mut graphs = Vec::new();
+    for g in resolved.watched() {
+        if let Some(id) = g.try_id(snap)? {
+            crate::incremental::push_charged(&mut graphs, id, &mut graph_held)?;
+        }
+    }
+    if let Profile::ShaclAf(cfg) = profile {
+        crate::shacl_af::parity_graphs(
+            snap,
+            cfg,
+            &resolved.ids(snap),
+            &mut graphs,
+            &mut graph_held,
+        )?;
+        graphs.sort_unstable_by_key(|g| g.0);
+        graphs.dedup();
+    }
     let (fixed_bnodes, fixed_held) =
-        collect_input_bnodes_budgeted(snap, inputs, profile, Some(ref_budget))?;
+        collect_input_bnodes_budgeted(snap, &graphs, Some(ref_budget))?;
     let (reference, ref_held, ref_report) = match profile {
-        Profile::ShaclAf(cfg) => {
+        Profile::ShaclAf(_) => {
             // SHACL-AF materializes inside a write transaction to intern computed terms;
             // isolate the reference recomputation in a private in-memory store copied
             // from the exact watched graphs of `snap`, charging copied quads to
@@ -2576,46 +2578,32 @@ fn compute_reference_triples(
             // input labels.
             let iso_held = Held::new(ref_budget);
             let isolated = Store::in_memory(StoreOptions::default());
-            let resolved = crate::inputs::resolve(snap, inputs);
-            let mut graphs = resolved.watched();
-            for s in &cfg.shapes {
-                let g = if s == sparkles_core::sparql::ctx::DEFAULT_GRAPH_IRI {
-                    GraphRef::Default
-                } else {
-                    GraphRef::Named(s.clone())
-                };
-                if !graphs.contains(&g) {
-                    graphs.push(g);
-                }
-            }
             let mut txn = isolated.write();
             let mut labels: HashMap<String, Id> = HashMap::new();
             let mut iso_held_opt = Some(iso_held);
-            for g in &graphs {
-                if let Some(gid) = g.id(snap) {
-                    stream_graph_keys(snap, gid, |k| {
-                        let (q, q_held) = decode_snapshot_quad_admitted(
-                            snap,
-                            &Perm::Gspo.to_quad(&k),
-                            Some(ref_budget),
-                        )?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("input quad could not be decoded at snapshot")
-                        })?;
-                        merge_held_opt(&mut iso_held_opt, q_held)?;
-                        let before_labels = labels.len();
-                        let encoded = txn.encode_quad(&q, &mut labels)?;
-                        if labels.len() > before_labels {
-                            charge_opt(
-                                &mut iso_held_opt,
-                                (labels.len() - before_labels)
-                                    .saturating_mul(size_of::<(String, Id)>() + 32),
-                            )?;
-                        }
-                        txn.insert(encoded)?;
-                        Ok(())
+            for &gid in &graphs {
+                stream_graph_keys(snap, gid, |k| {
+                    let (q, q_held) = decode_snapshot_quad_admitted(
+                        snap,
+                        &Perm::Gspo.to_quad(&k),
+                        Some(ref_budget),
+                    )?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("input quad could not be decoded at snapshot")
                     })?;
-                }
+                    merge_held_opt(&mut iso_held_opt, q_held)?;
+                    let before_labels = labels.len();
+                    let encoded = txn.encode_quad(&q, &mut labels)?;
+                    if labels.len() > before_labels {
+                        charge_opt(
+                            &mut iso_held_opt,
+                            (labels.len() - before_labels)
+                                .saturating_mul(size_of::<(String, Id)>() + 32),
+                        )?;
+                    }
+                    txn.insert(encoded)?;
+                    Ok(())
+                })?;
             }
             txn.commit()?;
             let mut rev_held = Some(Held::new(ref_budget));
@@ -4558,8 +4546,7 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                 };
                 let (fixed_bnodes, _fixed_held) = collect_input_bnodes_budgeted(
                     &target_snap,
-                    &Inputs::default(),
-                    &Profile::Rules(String::new()),
+                    &[Id::DEFAULT_GRAPH],
                     Some(&ref_budget),
                 )?;
                 let mut report = verify_rdf_graph_parity_budgeted(

@@ -66,6 +66,33 @@ impl Rule {
 }
 
 impl Shapes {
+    /// Why a rule program cannot be replayed from changes to the selected
+    /// input graphs. Check translated rules and compiled constraints and
+    /// expressions, including nested shape references and function bodies.
+    pub fn rule_replay_blocker(&self, graphs: &[String]) -> Option<String> {
+        self.visit_rule_queries(|q| {
+            if !crate::memo::query_is_replayable(q, graphs) {
+                bail!(
+                    "query reads outside the input graphs or uses a volatile or unknown function"
+                );
+            }
+            Ok(())
+        })
+        .err()
+        .map(|e| format!("{e:#}"))
+    }
+
+    /// Visit the compiled queries, including translated SPIN bodies and the
+    /// conditions and expressions that the rules can evaluate.
+    pub fn visit_rule_queries(&self, mut visit: impl FnMut(&Query) -> Result<()>) -> Result<()> {
+        for rule in &self.rules {
+            if let RuleKind::Sparql { query, .. } = &rule.kind {
+                visit(query).with_context(|| format!("rule {}", rule.node))?;
+            }
+        }
+        crate::sparql::check_compiled_queries(self, None, visit)
+    }
+
     /// The shapes of the store graphs `graphs` (a graph that does not exist gives
     /// nothing) for their rules, with their SPIN rules translated to SPARQL rules
     /// ([`crate::spin`], whose queries get the declarations of `prefixes`). Blank nodes
@@ -424,7 +451,8 @@ pub struct RuleSchema {
     pub spin: bool,
     /// the nodes that describe shapes, rules, paths, node expressions and their lists:
     /// the subjects of SHACL predicates and SHACL types, and the blank nodes and the
-    /// cells of RDF lists, named or not, that their triples reach. When the shapes are
+    /// cells of RDF lists, named or not, that their triples reach. This includes every
+    /// resource reachable from a SPIN rule, including named calls. When the shapes are
     /// read from the data graph, a triple with one of these subjects, a SHACL predicate,
     /// a SHACL type or `rdfs:subPropertyOf` changes the shapes.
     pub nodes: Vec<Term>,
@@ -439,6 +467,25 @@ impl RuleSchema {
         let spin = crate::spin::has_rules(g);
         let mut seen: rustc_hash::FxHashSet<Term> = Default::default();
         let mut stack: Vec<Term> = Vec::new();
+        let rule_properties = crate::spin::rule_property_aliases(g);
+        // A template call may use arbitrary argument predicates on a named
+        // resource. Follow the entire rule description, including aliases,
+        // before the narrower walk from SHACL subjects can mark it visited.
+        if spin {
+            for p in &rule_properties {
+                for t in g.triples_for_predicate(p) {
+                    stack.push(t.object.into_owned());
+                }
+            }
+            while let Some(n) = stack.pop() {
+                if let Some(s) = as_subject(&n)
+                    && !seen.contains(&n)
+                {
+                    stack.extend(g.triples_for_subject(s).map(|t| t.object.into_owned()));
+                    seen.insert(n);
+                }
+            }
+        }
         for t in g.iter() {
             if Self::schema_triple(t.predicate.as_str(), &t.object.into_owned()) {
                 let s: Term = t.subject.into_owned().into();
@@ -469,7 +516,6 @@ impl RuleSchema {
         }
         let mut nodes: Vec<Term> = seen.into_iter().collect();
         nodes.sort_by_cached_key(|t| t.to_string());
-        let rule_properties = crate::spin::rule_property_aliases(g);
         RuleSchema {
             spin,
             nodes,

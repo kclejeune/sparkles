@@ -1,13 +1,13 @@
 # F17: Query-time reasoning
 
-> **Status:** implemented in part, Phases 1 and 2.
+> **Status:** implemented for Phases 1 and 2 and positive demand tables in Phase 3.
 >
 > **Phases:** Demand derivation, Jena backward rules, tables cached per snapshot and
 > view, budgets and EXPLAIN are available, with `auto`, its cost model and the dataset
 > setting, reuse of tables across commits, the MCP argument and the Fuseki converter's
 > rule modes, the UI selector, OWL 2 QL rewriting and Jena hybrid rules under
-> `@hybrid jena`. Incremental maintenance through F13 and later
-> provenance remain planned in Phase 3.
+> `@hybrid jena`. Phase 3 adds F13 maintenance and proof records for
+> eligible fixed-seed tables.
 >
 > **User docs:** [Query-time reasoning](../API.md#query-time-reasoning) and
 > [features](../reasoning/README.md#reasoning-validation-and-schema).
@@ -63,7 +63,7 @@ materialized facts and deriving them.
    (§4), with fresh materialization preferred and stale materialization never used
    silently.
 4. Derived tables cached per snapshot and caller view, reused across commits that do not
-   touch their inputs, and later kept current by F13 (§6).
+   touch their inputs, and maintained by F13 for eligible stages (§6).
 5. OWL 2 QL query rewriting for ontologies in that profile (§7).
 6. Bounded work: every derivation runs under the query's deadline and memory budget and
    a fact limit, and fails with a clear error (§8).
@@ -1153,8 +1153,30 @@ terms, which its checkpoints carry. The operator keeps each derived triple with 
 rule instance that derived it first and maintains deletions by backward and forward
 rederivation, so cycles of classes and symmetric relations need no counts. Tests check
 random histories against a naive closure and check that each `why` witness derives its
-triple. Tables are not views on the operator, and Phase 3 remains to build them from the
-demand program with its seeds fixed.
+triple.
+
+### Maintained demand tables
+
+The cache keeps an unfiltered checkpoint of a positive demand stage alongside its
+result table. The checkpoint includes intermediate facts, internal demand predicates
+and rule instances. It consumes the same cache allowance and leaves with its lease.
+A matching request after a relevant commit compares the seeds, lower rows, local
+constants and compiled stage with the preceding view in the same generation.
+It resolves the net delta of the selected graph union and calls the reasoner's F13
+`FixedPoint` adapter on a private copy. This advances lazily across any intervening
+commits. A deletion can remove an entire cycle once its last independent support
+disappears. The result table exposes only the requested facts.
+
+A masked view never borrows or publishes this state. A missing checkpoint, a changed
+stage, more than 100,000 changed quads or a refused maintenance attempt can require
+fresh evaluation. Programs with list dependencies, generated values, negation or
+declared relations use ordinary demand evaluation. The request pays for the private
+candidate and the compacted result while the cache holds the old rows. The
+session keeps its seed graph intact until the entire result and its proof records
+fit. A memory refusal releases the private graphs before ordinary evaluation
+starts. Copying rows and repacking proofs poll the request's cancellation check.
+The differential test in `query.rs` checks actual advancement and compares every
+reachable pair with a fresh run.
 
 ### The OWL 2 QL check
 

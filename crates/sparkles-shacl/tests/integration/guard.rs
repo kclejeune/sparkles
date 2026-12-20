@@ -609,13 +609,13 @@ fn anchored_sparql_constraints_are_validated_incrementally() {
         ),
         (Strategy::Incremental, 2, Some(2))
     );
-    // a query that is not anchored is validated in full on every write
+    // A disconnected read is watched by predicate.
     let global = UNIQUE_SPARQL.replace("$this <http://ex.org/key> ?value .", "");
     let g = match guard::set_config(&s, Some(inline(GuardMode::Warn, &global))).unwrap() {
         SetOutcome::Installed(g, _) => g,
         _ => panic!("installed"),
     };
-    assert_eq!(g.status().incremental.full_shapes[0].reason, "sparql");
+    assert!(g.status().incremental.full_shapes.is_empty());
 }
 
 #[test]
@@ -897,5 +897,33 @@ fn graph_moves_of_blank_focus_nodes_match_full_validation_even_at_the_change_bou
         if limit == 1 {
             assert_eq!(v.strategy, Strategy::Full);
         }
+    }
+}
+
+#[test]
+fn graph_watch_sees_external_edits_in_mixed_writes() {
+    let s = Store::in_memory(StoreOptions::default());
+    upd(&s, r#"INSERT DATA { GRAPH <urn:shapes> {
+        ex:S a <http://www.w3.org/ns/shacl#NodeShape> ;
+            <http://www.w3.org/ns/shacl#targetNode> ex:a ;
+            <http://www.w3.org/ns/shacl#sparql> [
+                <http://www.w3.org/ns/shacl#select> "SELECT $this WHERE { GRAPH <urn:ref> { $this <urn:bad> ?v } }"
+            ] } }"#).unwrap();
+    let config = cfg(GuardMode::Warn);
+    enable(&s, config.clone());
+    for (op, extra, expected) in [("INSERT", "ex:x ex:other ex:y .", 1), ("DELETE", "", 0)] {
+        let v = summary(
+            upd(
+                &s,
+                &format!("{op} DATA {{ {extra} GRAPH <urn:ref> {{ ex:a <urn:bad> 1 }} }}"),
+            )
+            .unwrap(),
+        );
+        let SetOutcome::Installed(_, full) = guard::set_config(&s, Some(config.clone())).unwrap()
+        else {
+            panic!("fresh validation")
+        };
+        assert_eq!(full.blocking, expected);
+        assert_eq!((v.blocking, v.total), (full.blocking, full.total));
     }
 }

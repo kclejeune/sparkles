@@ -85,6 +85,8 @@ pub(crate) struct Table {
     /// A borrower can outlive eviction. Keep the shared credit on the table.
     pub(crate) lease: std::sync::OnceLock<sparkles_budget::MemoryLease>,
     pub chunks: Vec<Chunk>,
+    /// Fixed-seed stage checkpoints retain intermediate rows and their proofs.
+    pub records: Option<Box<crate::tier::records::Records>>,
     /// the session's local ids of the facts' terms the store does not have, with keys
     pub keys: Vec<(u64, Vec<u8>)>,
     /// Optional pre-indexed shared overlay for store-stable default-graph facts.
@@ -125,6 +127,11 @@ impl Table {
             .saturating_add(vec_bytes::<(u64, Vec<u8>)>(self.keys.capacity()))
             .saturating_add(key_bufs)
             .saturating_add(overlay_bytes)
+            .saturating_add(
+                self.records
+                    .as_ref()
+                    .map_or(0, |r| alloc_bytes(size_of_val(&**r) + r.bytes())),
+            )
     }
 }
 

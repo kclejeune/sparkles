@@ -557,10 +557,30 @@ pub(crate) fn query_is_pure(q: &Query) -> bool {
         | Query::Construct { pattern, .. }
         | Query::Describe { pattern, .. } => pattern,
     };
-    pattern_is_pure(root)
+    stable_pattern(root, None)
 }
 
-fn pattern_is_pure(root: &GraphPattern) -> bool {
+/// Whole-order replay permits property functions over the input graphs, but
+/// cannot observe other graphs or reproduce volatile expression results.
+pub(crate) fn query_is_replayable(q: &Query, inputs: &[String]) -> bool {
+    let (dataset, root) = match q {
+        Query::Select {
+            dataset, pattern, ..
+        }
+        | Query::Ask {
+            dataset, pattern, ..
+        }
+        | Query::Construct {
+            dataset, pattern, ..
+        }
+        | Query::Describe {
+            dataset, pattern, ..
+        } => (dataset, pattern),
+    };
+    dataset.is_none() && stable_pattern(root, Some(inputs))
+}
+
+fn stable_pattern(root: &GraphPattern, replay_inputs: Option<&[String]>) -> bool {
     enum Item<'a> {
         Pat(&'a GraphPattern),
         Expr(&'a Expression),
@@ -572,12 +592,12 @@ fn pattern_is_pure(root: &GraphPattern) -> bool {
         match item {
             Item::Pat(gp) => match gp {
                 GraphPattern::Bgp { patterns } => {
-                    if !bgp_is_plain(patterns) {
+                    if replay_inputs.is_none() && !bgp_is_plain(patterns) {
                         return false;
                     }
                 }
                 GraphPattern::Path { path, .. } => {
-                    if !path_is_plain(path) {
+                    if replay_inputs.is_none() && !path_is_plain(path) {
                         return false;
                     }
                 }
@@ -607,8 +627,20 @@ fn pattern_is_pure(root: &GraphPattern) -> bool {
                     stack.push(Item::Pat(inner));
                     stack.push(Item::Expr(expr));
                 }
-                GraphPattern::Graph { inner, .. }
-                | GraphPattern::Distinct { inner }
+                GraphPattern::Graph { name, inner } => {
+                    if let Some(inputs) = replay_inputs {
+                        let NamedNodePattern::NamedNode(name) = name else {
+                            return false;
+                        };
+                        if name.as_str() == sparkles_core::sparql::ctx::UNION_GRAPH_IRI
+                            || !inputs.iter().any(|g| g == name.as_str())
+                        {
+                            return false;
+                        }
+                    }
+                    stack.push(Item::Pat(inner));
+                }
+                GraphPattern::Distinct { inner }
                 | GraphPattern::Reduced { inner }
                 | GraphPattern::Slice { inner, .. }
                 | GraphPattern::Project { inner, .. } => {

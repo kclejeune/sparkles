@@ -1223,6 +1223,44 @@ fn explain_body(s: &str, p: &str, o: &str, extra: &str) -> String {
 const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
 #[tokio::test]
+async fn explain_route_tracks_replaced_demand_premises() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = open(dir.path(), None, false);
+    st.create("t", DbType::Persistent).unwrap();
+    load(
+        &st,
+        "t",
+        "ex:C rdfs:subClassOf ex:B . ex:D rdfs:subClassOf ex:B . ex:x a ex:C .",
+    );
+    let app = router(st);
+    let why = explain_body(
+        "http://ex.org/x",
+        TYPE,
+        "http://ex.org/B",
+        r#","source":"demand","profile":"rdfs-simple""#,
+    );
+    let path = "/$/reason/t/explain";
+    let first = post_json(&app, path, &why).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert!(first.text().contains("http://ex.org/C"));
+    update(
+        &app,
+        "t",
+        "DELETE DATA { ex:x a ex:C }; INSERT DATA { ex:x a ex:D }",
+    )
+    .await;
+    let next = post_json(&app, path, &why).await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.text());
+    assert_eq!(next.json()["source"], "demand");
+    assert!(next.text().contains("http://ex.org/D"));
+    assert!(!next.text().contains("http://ex.org/C"));
+    update(&app, "t", "DELETE DATA { ex:x a ex:D }").await;
+    let gone = post_json(&app, path, &why).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.text());
+    assert_eq!(gone.json()["code"], "no-visible-derivation");
+}
+
+#[tokio::test]
 async fn explain_route_answers_why() {
     let dir = tempfile::tempdir().unwrap();
     let st = open(dir.path(), None, false);

@@ -65,7 +65,7 @@ fn server() -> (tempfile::TempDir, Arc<AppState>, Router) {
     (dir, st, app)
 }
 
-async fn explain(app: &Router, user: &str, s: &str, o: &str) -> R {
+async fn explain(app: &Router, user: &str, s: &str, o: &str, source: &str) -> R {
     let body = json!({
         "triple": {
             "s": {"type": "uri", "value": format!("http://ex.org/{s}")},
@@ -73,6 +73,7 @@ async fn explain(app: &Router, user: &str, s: &str, o: &str) -> R {
             "o": {"type": "uri", "value": format!("http://ex.org/{o}")},
         },
         "maxTrees": 5,
+        "source": source,
     });
     post_json_user(app, user, "/$/reason/ex/explain", &body.to_string()).await
 }
@@ -80,22 +81,25 @@ async fn explain(app: &Router, user: &str, s: &str, o: &str) -> R {
 #[tokio::test]
 async fn a_hidden_ontology_answers_as_not_entailed() {
     let (_dir, _st, app) = server();
-    let full = explain(&app, "efull", "alice", "Employee").await;
-    assert_eq!(full.status, StatusCode::OK, "{}", full.text());
-    assert_eq!(full.json()["trees"][0]["rule"]["name"], "rdfs9");
-    let both = explain(&app, "eboth", "alice", "Employee").await;
-    assert_eq!(both.status, StatusCode::OK, "{}", both.text());
+    for source in ["materialized", "demand"] {
+        let full = explain(&app, "efull", "alice", "Employee", source).await;
+        assert_eq!(full.status, StatusCode::OK, "{}", full.text());
+        assert_eq!(full.json()["source"], source);
+        assert_eq!(full.json()["trees"][0]["rule"]["name"], "rdfs9");
+        let both = explain(&app, "eboth", "alice", "Employee", source).await;
+        assert_eq!(both.status, StatusCode::OK, "{}", both.text());
 
-    let hidden = explain(&app, "ehr", "alice", "Employee").await;
-    let absent = explain(&app, "efull", "bob", "Employee").await;
-    for r in [&hidden, &absent] {
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
-        assert_eq!(r.json()["code"], "no-visible-derivation");
+        let hidden = explain(&app, "ehr", "alice", "Employee", source).await;
+        let absent = explain(&app, "efull", "bob", "Employee", source).await;
+        for r in [&hidden, &absent] {
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+            assert_eq!(r.json()["code"], "no-visible-derivation");
+        }
+        let strip = |r: &R| {
+            let mut j = r.json();
+            j.as_object_mut().unwrap().remove("requestId");
+            j
+        };
+        assert_eq!(strip(&hidden), strip(&absent));
     }
-    let strip = |r: &R| {
-        let mut j = r.json();
-        j.as_object_mut().unwrap().remove("requestId");
-        j
-    };
-    assert_eq!(strip(&hidden), strip(&absent));
 }

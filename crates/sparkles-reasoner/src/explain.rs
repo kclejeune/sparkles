@@ -212,7 +212,6 @@ struct Search<'a> {
     g: &'a Graph,
     terms: &'a Terms,
     rs: &'a RuleSet<'a>,
-    plans: &'a Plans,
     inputs: &'a [Id],
     /// the facts of a why-not hypothesis, leaves of their own
     extra: &'a FxHashSet<Triple>,
@@ -407,7 +406,7 @@ impl<'a> Search<'a> {
     }
 
     /// Enumerate the instances of fact `f`, returning the facts they reached first.
-    fn expand(&mut self, f: u32, next: &mut Vec<u32>) -> Result<(), Stop> {
+    fn expand(&mut self, plans: &Plans, f: u32, next: &mut Vec<u32>) -> Result<(), Stop> {
         self.check_time()?;
         let t = self.facts[f as usize];
         // Every new positive fact has a witness in the preceding immutable
@@ -429,10 +428,9 @@ impl<'a> Search<'a> {
                 self.keep_one(f, GEO_RULE, &[premise], &[], next)?;
             }
         }
-        let plans = self.plans;
         for (ri, hi) in plans.heads(t[1]) {
             self.check_time()?;
-            let Some((steps, pre)) = &self.plans.back[ri][hi] else {
+            let Some((steps, pre)) = &plans.back[ri][hi] else {
                 continue;
             };
             let _limited_allocation = cutoff
@@ -1244,9 +1242,6 @@ pub(crate) fn recorded_witness(
     root: &oxrdf::Triple,
     opts: &ExplainOptions,
 ) -> anyhow::Result<Option<sparkles_incremental::prov::Witness>> {
-    use crate::incremental::{insert_set_charged, push_charged};
-    use sparkles_incremental::prov::{Atom, Witness};
-
     let budget = Budget::with_parent(opts.max_memory, opts.memory_parent.clone());
     let Some(t) = c
         .terms
@@ -1254,7 +1249,18 @@ pub(crate) fn recorded_witness(
     else {
         return Ok(None);
     };
-    let mut held = Held::new(&budget);
+    support(&c.graph, &c.terms, t, &budget, opts)
+}
+
+fn support(
+    graph: &Graph,
+    terms: &Terms,
+    t: Triple,
+    budget: &Arc<Budget>,
+    opts: &ExplainOptions,
+) -> anyhow::Result<Option<sparkles_incremental::prov::Witness>> {
+    use sparkles_incremental::prov::{Atom, Witness};
+    let mut held = Held::new(budget);
     let mut stack = Vec::new();
     let mut done = FxHashSet::default();
     let mut pending = FxHashSet::default();
@@ -1266,10 +1272,10 @@ pub(crate) fn recorded_witness(
         if expanded {
             pending.remove(&fact);
             insert_set_charged(&mut done, fact, &mut held)?;
-        } else if done.contains(&fact) {
+        } else if done.contains(&fact) || graph.hides_pred(fact[1]) {
             continue;
-        } else if c.graph.position(&fact).is_none() {
-            let Some(base) = c.graph.base() else {
+        } else if graph.position(&fact).is_none() {
+            let Some(base) = graph.base() else {
                 return Ok(None);
             };
             if fact.iter().any(|&x| Id(x).tag() == Tag::Local) {
@@ -1277,14 +1283,14 @@ pub(crate) fn recorded_witness(
             }
             let [s, p, o] = fact.map(Id);
             let Some(key) = recorded_fact_key(
-                &c.terms,
+                terms,
                 fact,
                 base.iter_graph_ids(),
                 |graph| {
                     check_controls(opts)?;
                     Ok(base.snap.contains(&[s, p, o, graph])?)
                 },
-                &budget,
+                budget,
             )?
             else {
                 return Ok(None);
@@ -1292,7 +1298,7 @@ pub(crate) fn recorded_witness(
             insert_set_charged(&mut done, fact, &mut held)?;
             push_charged(&mut atoms, Atom::Fact(key), &mut held)?;
         } else {
-            let Some((schema, bindings)) = c.graph.record(&fact) else {
+            let Some((schema, bindings)) = graph.record(&fact) else {
                 return Ok(None);
             };
             if !insert_set_charged(&mut pending, fact, &mut held)? {
@@ -1677,7 +1683,7 @@ fn search(
     opts: &ExplainOptions,
     rounds: &[u32],
 ) -> anyhow::Result<Explained> {
-    let (plans, _plans_held) = Plans::charged(g, rs.rules, budget, |_| false)?;
+    let (plans, plans_held) = Plans::charged(g, rs.rules, budget, |_| false)?;
     let g: &Graph = g;
     let max_trees = opts.max_trees.clamp(1, MAX_TREES_LIMIT);
     let mut s = Search {
@@ -1685,7 +1691,6 @@ fn search(
         g,
         terms,
         rs,
-        plans: &plans,
         inputs,
         extra,
         budget,
@@ -1781,7 +1786,7 @@ fn search(
         let mut next = Vec::new();
         let mut stopped = None;
         for f in std::mem::take(&mut frontier) {
-            if let Err(e) = s.expand(f, &mut next) {
+            if let Err(e) = s.expand(&plans, f, &mut next) {
                 stopped = Some(e);
                 break;
             }
@@ -1807,6 +1812,10 @@ fn search(
         frontier = next;
         level += 1;
     }
+    // Expansion is over. Neither proof settlement nor decoding visits a
+    // join plan. Return their storage before allocating terms for the tree.
+    drop(plans);
+    drop(plans_held);
     s.minimum_depths().map_err(stop)?;
     s.check_cancel().map_err(stop)?;
     if found_at.is_none() {
@@ -1956,6 +1965,13 @@ pub(crate) fn search_session(
     root: Triple,
     opts: &ExplainOptions,
 ) -> anyhow::Result<Explained> {
+    // The full search reconstructs original instances, including alternatives
+    // and specialized-away schema premises. Release the checkpoint copy before
+    // admitting its plans and settlement arrays.
+    session
+        .graph_mut()
+        .map_err(session_error)?
+        .discard_records();
     let p = session.parts().map_err(session_error)?;
     let rs = RuleSet {
         rules: p.rules,
@@ -1981,6 +1997,120 @@ pub(crate) fn search_session(
     )
 }
 
+fn derive_root(
+    input: &DemandInput<'_>,
+    triple: &[Term; 3],
+    opts: &ExplainOptions,
+) -> anyhow::Result<Option<(crate::query::Session, Triple)>> {
+    let mut session = demand_session(input, opts, true)?;
+    let root = {
+        let terms = session.terms();
+        [
+            terms.try_id_for_controlled(&triple[0], || check_controls(opts))?,
+            terms.try_id_for_controlled(&triple[1], || check_controls(opts))?,
+            terms.try_id_for_controlled(&triple[2], || check_controls(opts))?,
+        ]
+    };
+    session
+        .derive_ids(&[[Some(root[0]), Some(root[1]), Some(root[2])]])
+        .map_err(session_error)?;
+    let holds = session
+        .graph()
+        .map(|g| g.try_contains(&root))
+        .transpose()?
+        .unwrap_or(false);
+    if !holds {
+        return Ok(None);
+    }
+    Ok(Some((session, root)))
+}
+
+/// One complete positive support for a demand, in F13 fact keys. A specialized
+/// rule may have dropped schema premises, so use the original rule search for
+/// those tables. A cut tree or an unsupported dependency gives no witness.
+pub fn why_demand(
+    input: &DemandInput<'_>,
+    triple: &[Term; 3],
+    opts: &ExplainOptions,
+) -> anyhow::Result<Option<sparkles_incremental::prov::Witness>> {
+    use sparkles_incremental::prov::{Atom, Witness};
+    // QL compiles ontology inclusions into rules with no corresponding
+    // premise atom. Neither recorded nor searched proofs can recover the
+    // missing input quads from these rules.
+    if matches!(input.reasoner.profile(), crate::Profile::OwlQl) {
+        check_controls(opts)?;
+        return Ok(None);
+    }
+    budget_errors((|| {
+        let Some((mut session, root)) = derive_root(input, triple, opts)? else {
+            return Ok(None);
+        };
+        if !session.positive_support() {
+            return Ok(None);
+        }
+        if session.original_premises()
+            && let Some(w) = support(
+                session.graph().unwrap(),
+                session.terms(),
+                root,
+                session.budget(),
+                opts,
+            )?
+        {
+            return Ok(Some(w));
+        }
+        let Explained::Found { trees, .. } =
+            search_session(&mut session, &FxHashSet::default(), root, opts)?
+        else {
+            return Ok(None);
+        };
+        let Some(tree) = trees.first() else {
+            return Ok(None);
+        };
+        let mut held = Held::new(session.budget());
+        let mut stack = Vec::new();
+        let mut atoms = Vec::new();
+        push_charged(&mut stack, tree, &mut held)?;
+        while let Some(node) = stack.pop() {
+            check_controls(opts)?;
+            match node.kind {
+                DerivationKind::Asserted => {
+                    let Some(base) = session.graph().and_then(Graph::base) else {
+                        return Ok(None);
+                    };
+                    let terms = session.terms();
+                    let id = |t| terms.try_id_for_controlled(t, || check_controls(opts));
+                    let [s, p, o] = &node.triple;
+                    let fact = [id(s)?, id(p)?, id(o)?];
+                    let [s, p, o] = fact.map(Id);
+                    let Some(key) = recorded_fact_key(
+                        terms,
+                        fact,
+                        base.iter_graph_ids(),
+                        |g| {
+                            check_controls(opts)?;
+                            Ok(base.snap.contains(&[s, p, o, g])?)
+                        },
+                        session.budget(),
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    push_charged(&mut atoms, Atom::Fact(key), &mut held)?;
+                }
+                DerivationKind::Ref | DerivationKind::Unexplained => return Ok(None),
+                DerivationKind::Derived | DerivationKind::Axiom => {
+                    for child in &node.premises {
+                        push_charged(&mut stack, child, &mut held)?;
+                    }
+                }
+            }
+        }
+        held.try_grow(atoms.len() * size_of::<Atom>())?;
+        Ok(Some(Witness::new(atoms)))
+    })())
+}
+
 /// Explain why `triple` is entailed, with F17's demand engine over the caller's view
 /// (spec F18 §3.1): the demand program derives what the triple needs, and the search
 /// reads the input graphs and the facts derived. Answers [`Explained::NotFound`] when the
@@ -1991,22 +2121,9 @@ pub fn explain_demand(
     opts: &ExplainOptions,
 ) -> anyhow::Result<Explained> {
     budget_errors((|| {
-        let mut session = demand_session(input, opts, true)?;
-        let root = {
-            let terms = session.terms();
-            [
-                terms.try_id_for_controlled(&triple[0], || check_controls(opts))?,
-                terms.try_id_for_controlled(&triple[1], || check_controls(opts))?,
-                terms.try_id_for_controlled(&triple[2], || check_controls(opts))?,
-            ]
-        };
-        session
-            .derive_ids(&[[Some(root[0]), Some(root[1]), Some(root[2])]])
-            .map_err(session_error)?;
-        let holds = session.graph().is_some_and(|g| g.contains(&root));
-        if !holds {
+        let Some((mut session, root)) = derive_root(input, triple, opts)? else {
             return Ok(Explained::NotFound);
-        }
+        };
         search_session(&mut session, &FxHashSet::default(), root, opts)
     })())
 }

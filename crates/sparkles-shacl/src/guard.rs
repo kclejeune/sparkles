@@ -18,8 +18,8 @@
 //! difference, and the decision is the one a full validation would make. It falls back
 //! to a full validation when the state of the head is unknown, the shapes change,
 //! `rdfs:subClassOf` changes while shapes read classes, the write is a bulk rebuild, or
-//! too many focus nodes are affected; shapes with SHACL-SPARQL constraints and recursive
-//! shapes are validated in full on every write.
+//! too many focus nodes are affected. A disconnected SPARQL pattern can invalidate
+//! all targets of its shape when a matching triple changes.
 
 use crate::data::DataGraph;
 use crate::incremental::{Fallback, Model, Tuning};
@@ -224,12 +224,16 @@ impl ValidationConfig {
 struct Loaded {
     shapes: Arc<Shapes>,
     model: Arc<Model>,
+    // GRAPH and dataset clauses may read outside the configured data graph.
+    // Their global plans must run even on an entirely out-of-selection write.
+    reads_dataset: bool,
 }
 
 impl Loaded {
     fn new(shapes: Shapes) -> Loaded {
         let model = Model::new(&shapes);
         Loaded {
+            reads_dataset: crate::sparql::check_gate_queries(&shapes, None).is_err(),
             shapes: Arc::new(shapes),
             model: Arc::new(model),
         }
@@ -689,7 +693,13 @@ impl ShaclEngine {
             fallback.get_or_insert(f);
         }
         for (si, nodes) in affected.into_iter().enumerate() {
-            if let Some(nodes) = nodes
+            if nodes.is_none() && model.validated(si) && matches!(sel_post[si], Sel::Skip) {
+                // A watched pattern changed. Local writes since the last such
+                // change may have moved the counts, so always run both states.
+                sel_pre[si] = Sel::All;
+                sel_post[si] = Sel::All;
+                fallback.get_or_insert(Fallback::Sparql);
+            } else if let Some(nodes) = nodes
                 && !nodes.is_empty()
             {
                 sel_pre[si] = Sel::Nodes(nodes.clone());
@@ -918,7 +928,7 @@ impl GuardEngine for ShaclEngine {
         } else {
             (data, shapes_changed) = (true, !self.cfg.shapes_graphs().is_empty());
         }
-        if !data && !shapes_changed {
+        if !data && !shapes_changed && !loaded.reads_dataset {
             return Ok(CheckAction::Skipped);
         }
         let unknown = base_baseline.is_none_or(|b| b.conforms.is_none());
@@ -988,7 +998,7 @@ impl GuardEngine for ShaclEngine {
         } else {
             let base_exact = base_exact.filter(|_| !selection_changed);
             // a write no shape can read: with the state of the head known, it carries over
-            if base_exact.is_some() && !self.reads_changes(c, loaded)? {
+            if base_exact.is_some() && !loaded.reads_dataset && !self.reads_changes(c, loaded)? {
                 return Ok(CheckAction::Skipped);
             }
             (self.check_data(c, loaded, base_exact, ctx)?, None)
