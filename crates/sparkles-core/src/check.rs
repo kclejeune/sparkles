@@ -558,6 +558,49 @@ pub(crate) fn retained_generation(root: &Path, g: &crate::history::GenEntry) -> 
 }
 
 #[cfg(test)]
+mod branch_tests {
+    use super::*;
+
+    #[test]
+    fn branch_switch_discards_only_the_retired_generations_issues() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let store = crate::store::Store::open(root, Default::default()).unwrap();
+        store.create_branch("dev", &Default::default()).unwrap();
+        let dev = store.branch("dev").unwrap();
+        let dir = dev.root().unwrap();
+        let main = std::fs::read(root.join("CURRENT")).unwrap();
+        let checker = Checker::new(root, true);
+        let mut run = Run::new("branches");
+        let mut passes = 0;
+        let linked = checker.branch_generation(dir, "dev", &mut run, |first, pass| {
+            passes += 1;
+            if passes == 1 {
+                assert!(checker.branch_link(first, "dev", pass));
+                dev.compact().unwrap();
+                // Model a retired overlay disappearing between the two opens.
+                pass.add(Issue::error("missing overlay"));
+                return true;
+            }
+            checker.branch_link(first, "dev", pass)
+        });
+        assert_eq!(passes, 2);
+        assert!(!linked);
+        assert_eq!(run.errors, 0);
+        assert_eq!(std::fs::read(root.join("CURRENT")).unwrap(), main);
+
+        let current = std::fs::read_to_string(dir.join("CURRENT")).unwrap();
+        std::fs::write(dir.join(current.trim()).join("link.json"), b"{").unwrap();
+        let report = check(root, &Default::default()).unwrap();
+        assert!(
+            report.get("branches").unwrap().errors > 0,
+            "{}",
+            report.to_text()
+        );
+    }
+}
+
+#[cfg(test)]
 mod text_probe_tests {
     use super::*;
 
@@ -2433,48 +2476,10 @@ impl Checker<'_> {
                     continue;
                 }
             }
-            let first = std::fs::read_to_string(dir.join("CURRENT"))
-                .map(|c| dir.join(c.trim()))
-                .unwrap_or_else(|_| dir.join("gen-0001"));
-            let link = match crate::store::read_link_file(&first) {
-                Ok(link) => link,
-                Err(e) => {
-                    run.add(
-                        Issue::error(format!("branch {name}: {e}")).file(
-                            first
-                                .join("link.json")
-                                .strip_prefix(self.root)
-                                .unwrap()
-                                .to_string_lossy(),
-                        ),
-                    );
-                    None
-                }
-            };
-            if let Some(link) = link {
+            if self.branch_generation(&dir, name, &mut run, |first, pass| {
+                self.branch_link(first, name, pass)
+            }) {
                 linked += 1;
-                for seg in link {
-                    let sdir = self.root.join(&seg.0);
-                    let wal = std::fs::metadata(sdir.join("wal.log"))
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    if wal < seg.1 {
-                        run.add(Issue::error(format!(
-                            "branch {name}: its link reads {} bytes of {}/wal.log, which has {wal}",
-                            seg.1, seg.0
-                        )).file(file));
-                    }
-                    let terms = std::fs::read(sdir.join("delta.vocab"))
-                        .ok()
-                        .and_then(|b| Some(parse_delta(&b).ok()?.keys.len() as u64))
-                        .unwrap_or(0);
-                    if !seg.0.contains("branches/") && terms < seg.2 {
-                        run.add(Issue::error(format!(
-                            "branch {name}: its link names {} delta terms of {}, which has {terms}",
-                            seg.2, seg.0
-                        )).file(file));
-                    }
-                }
             }
             for (m, what) in [
                 (self.root.join("merges.bin"), "main"),
@@ -2498,6 +2503,110 @@ impl Checker<'_> {
             }
         );
         self.checks.push(run.done(summary));
+    }
+
+    /// Branch compaction can switch its own CURRENT without changing main's.
+    /// Keep each attempt's counts and issues private until its pointer is stable.
+    fn branch_generation(
+        &self,
+        dir: &Path,
+        name: &str,
+        run: &mut Run,
+        mut inspect: impl FnMut(&Path, &mut Run) -> bool,
+    ) -> bool {
+        let current = dir.join("CURRENT");
+        let file = current.strip_prefix(self.root).unwrap().to_string_lossy();
+        for attempt in 0..3 {
+            let before = match std::fs::read_to_string(&current) {
+                Ok(value) => value,
+                Err(e) => {
+                    run.add(Issue::error(format!("branch {name}: CURRENT: {e}")).file(file));
+                    return false;
+                }
+            };
+            let generation = before.trim();
+            let first = dir.join(generation);
+            let mut pass = Run::new("branches");
+            let linked = if is_gen_name(generation) && first.is_dir() {
+                inspect(&first, &mut pass)
+            } else {
+                pass.add(Issue::error(format!(
+                    "branch {name}: CURRENT names an invalid or missing generation {generation:?}"
+                )).file(&*file));
+                false
+            };
+            if std::fs::read_to_string(&current)
+                .as_deref()
+                .map(str::trim)
+                .ok()
+                != Some(generation)
+            {
+                if attempt < 2 {
+                    continue;
+                }
+                pass.add(Issue::warning(format!(
+                    "branch {name}: CURRENT changed during the check (from {generation}); check again"
+                )).file(&*file));
+            }
+            run.status = run.status.max(pass.status);
+            run.errors += pass.errors;
+            run.warnings += pass.warnings;
+            run.issues
+                .extend(pass.issues.into_iter().take(MAX_ISSUES - run.issues.len()));
+            return linked;
+        }
+        unreachable!()
+    }
+
+    fn branch_link(&self, first: &Path, name: &str, run: &mut Run) -> bool {
+        let file = crate::store::BRANCHES_FILE;
+        let link = match crate::store::read_link_file(first) {
+            Ok(link) => link,
+            Err(e) => {
+                run.add(
+                    Issue::error(format!("branch {name}: {e}")).file(
+                        first
+                            .join("link.json")
+                            .strip_prefix(self.root)
+                            .unwrap()
+                            .to_string_lossy(),
+                    ),
+                );
+                None
+            }
+        };
+        let Some(link) = link else {
+            return false;
+        };
+        for seg in link {
+            let sdir = self.root.join(&seg.0);
+            let wal = std::fs::metadata(sdir.join("wal.log"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if wal < seg.1 {
+                run.add(
+                    Issue::error(format!(
+                        "branch {name}: its link reads {} bytes of {}/wal.log, which has {wal}",
+                        seg.1, seg.0
+                    ))
+                    .file(file),
+                );
+            }
+            let terms = std::fs::read(sdir.join("delta.vocab"))
+                .ok()
+                .and_then(|b| Some(parse_delta(&b).ok()?.keys.len() as u64))
+                .unwrap_or(0);
+            if !seg.0.contains("branches/") && terms < seg.2 {
+                run.add(
+                    Issue::error(format!(
+                        "branch {name}: its link names {} delta terms of {}, which has {terms}",
+                        seg.2, seg.0
+                    ))
+                    .file(file),
+                );
+            }
+        }
+        true
     }
 
     fn reasoning(&mut self) {

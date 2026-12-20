@@ -302,8 +302,7 @@ fn inspect_store(plan: &mut Plan, dir: &Path, prefix: &str, by: Option<&str>) ->
 }
 
 /// The index features of a generation whose `meta.json` (`meta`) is of a format this
-/// build reads: a feature it does not know is refused by name, and the FSST tables of an
-/// FSST-coded vocabulary are checked for their version, as opening the store checks them.
+/// build reads. Check the required sparse index and any FSST tables by version.
 fn inspect_features(plan: &mut Plan, gdir: &Path, rel: &str, meta: &[u8], by: Option<&str>) {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(meta) else {
         return;
@@ -321,6 +320,11 @@ fn inspect_features(plan: &mut Plan, gdir: &Path, rel: &str, meta: &[u8], by: Op
     if let Err(e) = crate::builder::check_features(rel, &features, by) {
         plan.refused.push(e.to_string());
         return;
+    }
+    let file = format!("{rel}/vocab.idx");
+    match crate::vocab::sparse_index_version(&gdir.join("vocab.idx")) {
+        Ok(v) => add(plan, &formats::VOCAB_INDEX, file, v, by),
+        Err(e) => plan.refused.push(format!("{file}: {e}")),
     }
     if features
         .iter()
@@ -1258,6 +1262,36 @@ pub(crate) mod tests {
             .filter(|n| !n.starts_with(".migrate.lock-"))
             .collect();
         assert_eq!(left, vec!["db".to_string()], "{left:?}");
+    }
+
+    #[test]
+    fn sparse_index_versions_are_planned_before_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        drop(Store::open(&root, StoreOptions::default()).unwrap());
+        let path = root.join("gen-0001/vocab.idx");
+        for version in [2, 1, 9] {
+            std::fs::write(&path, format!("SPKVIDX{version}")).unwrap();
+            let p = plan(&root).unwrap();
+            let index = p
+                .files
+                .iter()
+                .find(|f| f.kind == formats::VOCAB_INDEX.id)
+                .unwrap();
+            assert_eq!(index.file, "gen-0001/vocab.idx");
+            assert_eq!(index.version, version);
+            assert_eq!(index.readable, version <= 2);
+            assert_eq!(p.in_window(), index.readable, "{:?}", p.refused);
+            if !index.readable {
+                assert!(
+                    p.refused
+                        .iter()
+                        .any(|e| e.contains("vocab.idx") && e.contains("version 9")),
+                    "{:?}",
+                    p.refused
+                );
+            }
+        }
     }
 
     #[test]

@@ -263,6 +263,33 @@ test('prepared queries preserve Auto streaming and strict allowMaterialization p
   }
 });
 
+for (const stop of ['abort', 'close']) {
+  test(`compact resolves when final progress triggers ${stop}`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sparkles-node-compact-'));
+    const ds = await Dataset.open(dir);
+    const controller = new AbortController();
+    let closing;
+    let completions = 0;
+    try {
+      await ds.update('INSERT DATA { <urn:s> <urn:p> 1 }');
+      await ds.compact({
+        signal: controller.signal,
+        onProgress({ fraction }) {
+          if (fraction !== 1) return;
+          completions++;
+          if (stop === 'abort') controller.abort();
+          else closing = ds.close();
+        },
+      });
+      assert.equal(completions, 1);
+      assert.ok(stop === 'abort' ? controller.signal.aborted : closing);
+    } finally {
+      await (closing ?? ds.close());
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test('onProgress delivers final completion update and tolerates throwing or rejecting consumers', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sparkles-node-progress-'));
   const cloneDir = join(dir, 'clone');

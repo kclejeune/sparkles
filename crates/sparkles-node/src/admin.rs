@@ -360,6 +360,7 @@ fn writes(op: &str) -> bool {
             | "schema.predicates"
             | "schema.diff"
             | "branches.commitGraph"
+            | "branches.exempt.get"
             | "indexes.geo.features"
             | "indexes.vector.recall"
             | "indexes.vector.projection"

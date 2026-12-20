@@ -2853,6 +2853,32 @@ impl Store {
         self.check_branch_info_writers(set, name)
     }
 
+    /// A binding that dispatches a fork to a worker must check inherited
+    /// history on the caller thread. Persistent capture visits the immediate
+    /// parent, while memory history can follow the commit to its original owner.
+    #[doc(hidden)]
+    pub fn check_branch_create_caller(&self, name: &str, at: &At) -> Result<()> {
+        let set = self.owned_set()?;
+        let source = self.branch(name)?;
+        self.check_branch_writer(set, source.branch_id())?;
+        if name == MAIN || matches!(at, At::Head) {
+            return Ok(());
+        }
+        // Probe the committed catalog without taking a writer. Creation itself
+        // resolves the request again and reports any history or input errors.
+        if let Err(error) =
+            source.resolve_in_seq(at, source.snapshot().commit, &crate::budgeted::Unlimited)
+            && let Some(parent) = branch::inherited_commit(&error)
+        {
+            self.check_branch_writer(set, parent.branch_id)?;
+            let owner = set.normalize(parent);
+            if owner.branch_id != parent.branch_id {
+                self.check_branch_writer(set, owner.branch_id)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Every branch, `main` first, then by name.
     pub fn branches(&self) -> Result<Vec<BranchInfo>> {
         self.branches_until(&Default::default())
@@ -2924,7 +2950,7 @@ impl Store {
     /// Refuse before a branch operation waits for this thread's own transaction,
     /// compaction, or admitted direct publication tail. Other threads retain the
     /// ordinary writer-mutex / drain serialization.
-    fn check_branch_writer(&self, set: &BranchSet, id: uuid::Uuid) -> Result<()> {
+    pub(super) fn check_branch_writer(&self, set: &BranchSet, id: uuid::Uuid) -> Result<()> {
         self.check_transaction_caller(Some(id))?;
         let held = if id == self.dataset_id() {
             self.branching.publish_tails.owns_current_thread()

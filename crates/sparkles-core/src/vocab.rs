@@ -45,6 +45,19 @@ const IDX_MAGIC_V1: &[u8; 8] = b"SPKVIDX1";
 const IDX_MAGIC: &[u8; 8] = b"SPKVIDX2";
 pub(crate) const IDX_HEADER: usize = 24 + 32;
 
+/// Migration planning needs only the SPKVIDX marker and its ASCII version digit.
+pub(crate) fn sparse_index_version(path: &Path) -> Result<u32> {
+    use std::io::Read;
+    let mut magic = [0; 8];
+    File::open(path)?.read_exact(&mut magic)?;
+    if magic[..7] != IDX_MAGIC[..7] || !magic[7].is_ascii_digit() {
+        return Err(crate::Error::Corrupt(
+            "invalid sparse vocabulary index header".into(),
+        ));
+    }
+    Ok(u32::from(magic[7] - b'0'))
+}
+
 /// The number of indexes `i` in `0..n` for which `pred(i)` holds, when it holds for a
 /// prefix of them.
 fn partition_point_by(n: usize, pred: impl Fn(usize) -> bool) -> usize {

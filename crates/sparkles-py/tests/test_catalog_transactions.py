@@ -77,6 +77,7 @@ with Catalog(path / "catalog") as cat:
     calls = {
         "clone": lambda: ds.clone_to(path / "copy"),
         "memory_clone": lambda: ds.clone_to_memory(),
+        "commit_graph": lambda: ds.branches.commit_graph(branches=["main"]),
         "catalog_clone": lambda: cat.clone_dataset("wiki", "copy", kind="mem"),
     }
     if kind == "persistent":
@@ -116,7 +117,7 @@ with Catalog(path / "catalog") as cat:
     [
         (operation, kind, "main")
         for kind in ("mem", "persistent")
-        for operation in ("clone", "memory_clone", "catalog_clone", "backup_create", "backup_policy", "backup_catalog_policy")
+        for operation in ("clone", "memory_clone", "catalog_clone", "commit_graph", "backup_create", "backup_policy", "backup_catalog_policy")
     ]
     + [
         ("relink", "persistent", "main"),
@@ -210,7 +211,12 @@ with Catalog(path / "catalog") as cat:
     other = cat.create("other", kind=kind)
     ds.branches.create("work", note="original")
     ds.branches.create("peer")
-    if operation == "nested":
+    if operation == "inherited":
+        parent = ds.branch("work")
+        parent.settings.retention.set(keep_commits=10)
+        parent.update("INSERT DATA { <urn:first> <urn:p> 1 }")
+        parent.update("INSERT DATA { <urn:second> <urn:p> 2 }")
+    if operation in ("nested", "inherited"):
         ds.branches.create("child", from_branch="work")
     aliases = []
     opened = threading.Barrier(3)
@@ -236,6 +242,9 @@ with Catalog(path / "catalog") as cat:
         "get": lambda: alias.branches.get("work"),
         "nested": lambda: alias.branches.update("child", note="bad"),
         "list": lambda: alias.branches.list(),
+        "graph": lambda: alias.branches.commit_graph(),
+        "selected": lambda: alias.branches.commit_graph(branches=["work"]),
+        "inherited": lambda: alias.branches.create("early", from_branch="child", at=1),
         "cleanup": lambda: alias.branches.delete("peer", force=True),
     }
     with work.transaction() as tx:
@@ -278,6 +287,9 @@ with Catalog(path / "catalog") as cat:
                 raise AssertionError(operation + " accepted the transaction owner")
             assert tx.query("ASK { <urn:pending> <urn:p> 3 }") is True
             tx.update("INSERT DATA { <urn:continued> <urn:p> 4 }")
+            if operation in ("graph", "selected"):
+                graph = alias.branches.commit_graph(branches=["peer"])
+                assert [b["name"] for b in graph["branches"]] == ["peer"]
             # Unrelated note changes and another dataset keep working.
             ds.branches.update("peer", note="allowed")
             other.branches.update("main", note="independent")
@@ -300,7 +312,11 @@ with Catalog(path / "catalog") as cat:
             assert ds.branch("work").dataset_id != old_id
         else:
             calls[operation]()
-            if operation == "note":
+            if operation == "inherited":
+                early = ds.branch("early")
+                assert early.ask("ASK { <urn:first> <urn:p> 1 }")
+                assert not early.ask("ASK { <urn:second> <urn:p> 2 }")
+            elif operation == "note":
                 assert ds.branches.get("work")["note"] == "replacement"
             elif operation == "none":
                 assert ds.branches.get("work")["note"] is None
@@ -315,7 +331,10 @@ with Catalog(path / "catalog") as cat:
 @pytest.mark.parametrize("kind", ["mem", "persistent"])
 @pytest.mark.parametrize(
     "operation",
-    ["omitted", "note", "none", "delete", "force", "get", "list", "nested", "cleanup", "thread-note", "thread-none", "thread-delete"],
+    [
+        "omitted", "note", "none", "delete", "force", "get", "list", "graph", "selected",
+        "nested", "inherited", "cleanup", "thread-note", "thread-none", "thread-delete",
+    ],
 )
 def test_branch_transaction_owner(tmp_path: Path, kind: str, operation: str) -> None:
     result = subprocess.run(

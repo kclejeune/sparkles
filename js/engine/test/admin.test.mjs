@@ -1690,6 +1690,17 @@ test('individual pages preserve graph scope, empty cursors and retained revision
   );
 });
 
+test('manual transactions can read merge exemptions on their own dataset', async (t) => {
+  const ds = t.resource(Dataset.memory());
+  const expected = await ds.branches.exempt.get();
+  const tx = await ds.beginTransaction();
+  try {
+    assert.deepEqual(await ds.branches.exempt.get({ timeout: 1000 }), expected);
+  } finally {
+    await tx.rollback();
+  }
+});
+
 test('manual branch transactions refuse dependent administration before mutation', async (t) => {
   const ds = t.resource(Dataset.memory());
   await ds.branches.create('parent');

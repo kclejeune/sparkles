@@ -358,6 +358,10 @@ mod tests {
         let alias = FfiDataset::new(ds.inner.ds.clone(), options.clone());
         for err in [
             alias.branches_list().unwrap_err(),
+            alias.commit_graph(None, None, 10).unwrap_err(),
+            alias
+                .commit_graph(Some(vec!["parent".into()]), None, 10)
+                .unwrap_err(),
             alias.branches_get("child".into()).unwrap_err(),
             alias
                 .branches_note("child".into(), Some("blocked".into()))
@@ -372,8 +376,24 @@ mod tests {
         alias
             .branches_note("peer".into(), Some("allowed".into()))
             .unwrap();
+        alias
+            .commit_graph(Some(vec!["peer".into()]), None, 10)
+            .unwrap();
         FfiDataset::memory(options).branches_list().unwrap();
         tx.abort();
+        alias.commit_graph(None, None, 10).unwrap();
+        let main_tx = ds.begin_write(None, false).unwrap().unwrap();
+        assert_eq!(
+            alias
+                .commit_graph(Some(vec!["main".into()]), None, 10)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Conflict
+        );
+        alias
+            .commit_graph(Some(vec!["parent".into()]), None, 10)
+            .unwrap();
+        main_tx.abort();
         assert_eq!(ds.branches_list().unwrap().len(), 4);
         assert_eq!(ds.branches_get("child".into()).unwrap().note, None);
         assert!(!ds.branches_get("parent".into()).unwrap().protected);
