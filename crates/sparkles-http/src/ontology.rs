@@ -41,7 +41,6 @@ fn imports_of(v: &str) -> ApiResult<ImportMode> {
     match v {
         "true" | "dataset" => Ok(ImportMode::Dataset),
         "false" | "none" => Ok(ImportMode::None),
-        // fetching writes, so only the summary and check reads take it (item 559)
         "fetch" => Ok(ImportMode::Fetch),
         v => Err(bad(format!(
             "imports must be true, false or fetch, not '{v}'"
@@ -145,6 +144,61 @@ fn read_fetch(
         },
         guard,
     )))
+}
+
+/// Keep the client cancellation guard on the async side of blocking work.
+/// Validate page selectors against the effective post-fetch dataset scope.
+fn fetching_read(
+    st: &AppState,
+    ds: &Arc<Dataset>,
+    p: &Principal,
+    method: &axum::http::Method,
+    params: &Params,
+    headers: &HeaderMap,
+) -> ApiResult<(
+    OntologyRequest,
+    Option<imports::ReadFetchOptions>,
+    Option<CancelOnDrop>,
+)> {
+    let mut req = request_of(st, ds, params)?;
+    if *method == axum::http::Method::HEAD && req.imports == ImportMode::Fetch {
+        return Err(bad(
+            "imports=fetch requires GET and writes the dataset head",
+        ));
+    }
+    let (fetch, guard) = read_fetch(st, ds, p, &req, params, headers)?.unzip();
+    if fetch.is_some() {
+        req.imports = ImportMode::Dataset;
+    }
+    Ok((req, fetch, guard))
+}
+
+fn prepare_read(
+    st: &AppState,
+    ds: &Arc<Dataset>,
+    req: &mut OntologyRequest,
+    fetch: Option<&imports::ReadFetchOptions>,
+    mut opts: sparkles::sparql::QueryOptions,
+) -> ApiResult<(sparkles::sparql::QueryOptions, Option<imports::ReadFetch>)> {
+    if let Some(f) = fetch {
+        opts.cancel = Some(f.cancel.clone());
+    }
+    let opts = ds
+        .dataset
+        .ontology()
+        .anchored(&opts)
+        .map_err(ontology_error)?;
+    let report = fetch
+        .map(|f| imports::fetch_for_read(st, ds, req, f, &opts))
+        .transpose()?;
+    Ok((opts, report))
+}
+
+fn dataset_only(req: OntologyRequest) -> ApiResult<OntologyRequest> {
+    if req.imports == ImportMode::Fetch {
+        return Err(bad("this operation does not fetch ontology imports"));
+    }
+    Ok(req)
 }
 
 /// The ontology the query parameters name, with the import map and the vocabulary
@@ -398,11 +452,12 @@ pub(super) async fn axioms(
     st: St,
     name: Path<String>,
     p: Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
     let kept = kept_requested(&uri);
-    let answer = axioms_read(st, name, p, uri, headers).await;
+    let answer = axioms_read(st, name, p, method, uri, headers).await;
     if kept { no_store(answer) } else { answer }
 }
 
@@ -410,12 +465,13 @@ async fn axioms_read(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
-    let req = request_of(&st, &ds, &params)?;
+    let (mut req, fetch, _fetch_guard) = fetching_read(&st, &ds, &p, &method, &params, &headers)?;
     if let Some(a) = kept_args(&params, &headers, &["type", "about", "limit", "offset"])? {
         if params.get("format").is_some_and(|f| f != "json") {
             return Err(bad("classification=kept answers JSON: leave out 'format'"));
@@ -428,15 +484,19 @@ async fn axioms_read(
         let (cancel, _guard) = cancel_on_drop();
         opts.cancel = Some(cancel);
         return blocking(move || {
+            let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
             let handle = ds.dataset.ontology();
             // one deadline for the scan, the rendering and the serialization, each of
             // which polls the request's controls
-            let opts = handle.anchored(&opts).map_err(ontology_error)?;
+
             let found = handle
                 .kept_axioms(&req, &query, &opts)
                 .map_err(ontology_error)?;
-            let body = onto::wire::kept_axioms_body(&ds.name, &found, &renderer(&ds), &opts)
+            let mut body = onto::wire::kept_axioms_body(&ds.name, &found, &renderer(&ds), &opts)
                 .map_err(ontology_error)?;
+            if let Some(f) = fetched {
+                f.annotate(&mut body);
+            }
             let bytes = onto::wire::json_bytes_controlled(&body, &opts).map_err(ontology_error)?;
             drop(body);
             let resp = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
@@ -474,12 +534,9 @@ async fn axioms_read(
     let offset = number("offset", 0, usize::MAX)?;
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     blocking(move || {
+        let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
         // one deadline for the read and everything after it
-        let opts = ds
-            .dataset
-            .ontology()
-            .anchored(&opts)
-            .map_err(ontology_error)?;
+
         let o = ds
             .dataset
             .ontology()
@@ -522,7 +579,10 @@ async fn axioms_read(
             }
             return Ok(with_commit(resp, &ds, seq));
         }
-        let j = page_body(&ds.name, &o, &req, &r, &page);
+        let mut j = page_body(&ds.name, &o, &req, &r, &page);
+        if let Some(f) = fetched {
+            f.annotate(&mut j);
+        }
         Ok(with_commit(Json(j).into_response(), &ds, seq))
     })
     .await
@@ -551,11 +611,13 @@ pub(super) async fn entities(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
+    headers: HeaderMap,
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
-    let req = request_of(&st, &ds, &params)?;
+    let (mut req, fetch, _fetch_guard) = fetching_read(&st, &ds, &p, &method, &params, &headers)?;
     let kinds = match params.get("kind") {
         None => None,
         Some(k) => Some(onto::wire::parse_entity_kinds(k).map_err(|e| bad(e.to_string()))?),
@@ -564,10 +626,14 @@ pub(super) async fn entities(
     let offset = number_param(&params, "offset", 0, 0, usize::MAX)?;
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     blocking(move || {
+        let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
         let handle = ds.dataset.ontology();
-        let opts = handle.anchored(&opts).map_err(ontology_error)?;
+
         let o = handle.open(&req, &opts).map_err(ontology_error)?;
-        let j = onto::wire::entities_body(&ds.name, &o, &req, kinds.as_ref(), limit, offset);
+        let mut j = onto::wire::entities_body(&ds.name, &o, &req, kinds.as_ref(), limit, offset);
+        if let Some(f) = fetched {
+            f.annotate(&mut j);
+        }
         Ok(with_commit(Json(j).into_response(), &ds, o.snapshot.commit))
     })
     .await
@@ -582,11 +648,12 @@ pub(super) async fn entity(
     st: St,
     name: Path<String>,
     p: Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
     let kept = kept_requested(&uri);
-    let answer = entity_read(st, name, p, uri, headers).await;
+    let answer = entity_read(st, name, p, method, uri, headers).await;
     if kept { no_store(answer) } else { answer }
 }
 
@@ -594,12 +661,13 @@ async fn entity_read(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
-    let req = request_of(&st, &ds, &params)?;
+    let (mut req, fetch, _fetch_guard) = fetching_read(&st, &ds, &p, &method, &params, &headers)?;
     let kept_args = kept_args(&params, &headers, &[])?;
     let iri = params
         .get("iri")
@@ -640,8 +708,9 @@ async fn entity_read(
         guard
     });
     blocking(move || {
+        let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
         let handle = ds.dataset.ontology();
-        let opts = handle.anchored(&opts).map_err(ontology_error)?;
+
         let o = handle.open(&req, &opts).map_err(ontology_error)?;
         let mut j = onto::wire::entity_body(&ds.name, &o, &req, &renderer(&ds), &q, &opts)
             .map_err(ontology_error)?;
@@ -650,6 +719,9 @@ async fn entity_read(
                 .kept_entity_at_opened(&req, &o, k, &opts)
                 .map_err(ontology_error)?;
             j["classification"] = onto::wire::kept_entity_json(&found).map_err(ontology_error)?;
+        }
+        if let Some(f) = fetched {
+            f.annotate(&mut j);
         }
         Ok(with_commit(Json(j).into_response(), &ds, o.snapshot.commit))
     })
@@ -842,7 +914,7 @@ pub(super) async fn parse(
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     let o = body_object(&bytes, &["graph", "imports", "mode", "text", "as"])?;
-    let req = request_body(&o, request_of(&st, &ds, &params)?)?;
+    let req = dataset_only(request_body(&o, request_of(&st, &ds, &params)?)?)?;
     if req.inferences {
         return Err(bad(
             "a parse reads the asserted axioms: leave out 'inferences'",
@@ -915,7 +987,7 @@ pub(super) async fn dl_query(
             "maxDerived",
         ],
     )?;
-    let req = request_body(&o, request_of(&st, &ds, &params)?)?;
+    let req = dataset_only(request_body(&o, request_of(&st, &ds, &params)?)?)?;
     let (q, limit) = onto::wire::dl_query_of(&o).map_err(ontology_error)?;
     let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     // a client that goes away stops the run
@@ -1015,7 +1087,7 @@ pub(super) async fn edit(
             "merge", "entity",
         ],
     )?;
-    let req = request_body(&o, request_of(&st, &ds, &params)?)?;
+    let req = dataset_only(request_body(&o, request_of(&st, &ds, &params)?)?)?;
     let merge = match o.get("merge") {
         None | Some(J::Null) => false,
         Some(J::Bool(b)) => *b,
@@ -1262,7 +1334,7 @@ pub(super) async fn remove_entity(
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     history::reject_at(&params)?;
-    let req = request_of(&st, &ds, &params)?;
+    let req = dataset_only(request_of(&st, &ds, &params)?)?;
     if req.inferences {
         return Err(bad(
             "a removal changes the asserted axioms: leave out 'inferences'",
@@ -1360,7 +1432,7 @@ pub(super) async fn diff(
     if params.get("at").is_some() {
         return Err(bad("a diff takes from and to, not at"));
     }
-    let req = request_of(&st, &ds, &params)?;
+    let req = dataset_only(request_of(&st, &ds, &params)?)?;
     let from = super::diff::selector(&params, "from")?
         .ok_or_else(|| bad("from names the earlier commit"))?;
     let to = super::diff::selector(&params, "to")?.unwrap_or(sparkles::history::At::Head);
@@ -1459,12 +1531,13 @@ pub(super) async fn search(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
-    let req = request_of(&st, &ds, &params)?;
+    let (mut req, fetch, _fetch_guard) = fetching_read(&st, &ds, &p, &method, &params, &headers)?;
     let mut a = serde_json::Map::new();
     let q = params
         .get("q")
@@ -1495,12 +1568,16 @@ pub(super) async fn search(
     let s = onto::wire::search_request_of(&a).map_err(|e| bad(e.to_string()))?;
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     blocking(move || {
+        let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
         let found = ds
             .dataset
             .ontology()
             .search(&req, &s, &opts)
             .map_err(ontology_error)?;
-        let j = onto::wire::search_body(&ds.name, &s, &found);
+        let mut j = onto::wire::search_body(&ds.name, &s, &found);
+        if let Some(f) = fetched {
+            f.annotate(&mut j);
+        }
         Ok(with_commit(Json(j).into_response(), &ds, found.commit))
     })
     .await
@@ -1633,6 +1710,7 @@ pub(super) async fn hierarchy(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
@@ -1640,7 +1718,7 @@ pub(super) async fn hierarchy(
     let inferred = params.all("inferences").iter().any(|value| truthy(value))
         || params.get("sourceId").is_some();
     materialized_response(
-        hierarchy_read(State(st), Path(name), Extension(p), uri, headers).await,
+        hierarchy_read(State(st), Path(name), Extension(p), method, uri, headers).await,
         inferred,
     )
 }
@@ -1649,6 +1727,7 @@ pub(super) async fn individuals(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
@@ -1656,7 +1735,7 @@ pub(super) async fn individuals(
     let inferred = params.all("inferences").iter().any(|value| truthy(value))
         || params.get("sourceId").is_some();
     materialized_response(
-        individuals_read(State(st), Path(name), Extension(p), uri, headers).await,
+        individuals_read(State(st), Path(name), Extension(p), method, uri, headers).await,
         inferred,
     )
 }
@@ -1665,6 +1744,7 @@ pub(super) async fn term(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
@@ -1672,7 +1752,7 @@ pub(super) async fn term(
     let inferred = params.all("inferences").iter().any(|value| truthy(value))
         || params.get("sourceId").is_some();
     materialized_response(
-        term_read(State(st), Path(name), Extension(p), uri, headers).await,
+        term_read(State(st), Path(name), Extension(p), method, uri, headers).await,
         inferred,
     )
 }
@@ -1681,6 +1761,7 @@ async fn hierarchy_read(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
@@ -1699,7 +1780,7 @@ async fn hierarchy_read(
             "deprecated",
         ],
     )?;
-    let req = request_of(&st, &ds, &params)?;
+    let (mut req, fetch, _fetch_guard) = fetching_read(&st, &ds, &p, &method, &params, &headers)?;
     let mut a = browse_args(
         &params,
         &headers,
@@ -1712,12 +1793,17 @@ async fn hierarchy_read(
     let h = onto::wire::hierarchy_request_of(&a).map_err(|e| bad(e.to_string()))?;
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     blocking(move || {
+        let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
         let found = ds
             .dataset
             .ontology()
             .hierarchy(&req, &h, &opts)
             .map_err(ontology_error)?;
-        let j = onto::wire::hierarchy_body(&ds.name, &h, &found);
+        let mut j = onto::wire::hierarchy_body(&ds.name, &h, &found);
+        if let Some(f) = fetched {
+            f.annotate(&mut j);
+            return Ok(with_commit(Json(j).into_response(), &ds, found.commit));
+        }
         browse_tagged(
             &ds,
             &headers,
@@ -1735,13 +1821,14 @@ async fn individuals_read(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     materialized_selectors(&params, &["type", "iri", "after", "limit", "untyped"])?;
-    let req = request_of(&st, &ds, &params)?;
+    let (mut req, fetch, _fetch_guard) = fetching_read(&st, &ds, &p, &method, &params, &headers)?;
     let mut a = browse_args(
         &params,
         &headers,
@@ -1752,12 +1839,17 @@ async fn individuals_read(
     let q = onto::wire::individuals_request_of(&a).map_err(|e| bad(e.to_string()))?;
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     blocking(move || {
+        let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
         let found = ds
             .dataset
             .ontology()
             .individuals(&req, &q, &opts)
             .map_err(ontology_error)?;
-        let j = onto::wire::individuals_body(&ds.name, &found);
+        let mut j = onto::wire::individuals_body(&ds.name, &found);
+        if let Some(f) = fetched {
+            f.annotate(&mut j);
+            return Ok(with_commit(Json(j).into_response(), &ds, found.commit));
+        }
         browse_tagged(
             &ds,
             &headers,
@@ -1776,6 +1868,7 @@ pub(super) async fn kept_classification(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
@@ -1797,6 +1890,7 @@ pub(super) async fn kept_classification(
             "branch",
             "assertions",
             "elOnly",
+            "justify",
         ];
         for (key, _) in &params.0 {
             if !allowed.contains(&key.as_str()) {
@@ -1813,7 +1907,12 @@ pub(super) async fn kept_classification(
                 return Err(bad(format!("{key}: true or false")));
             }
         }
-        let req = request_of(&st, &ds, &params)?;
+        let (mut req, fetch, _fetch_guard) =
+            fetching_read(&st, &ds, &p, &method, &params, &headers)?;
+        let justify = params.get("justify").map(str::to_owned);
+        if justify.is_some() && (fetch.is_some() || method != axum::http::Method::GET) {
+            return Err(bad("justify requires GET with an exact existing revision"));
+        }
         let mut a = browse_args(
             &params,
             &headers,
@@ -1827,12 +1926,28 @@ pub(super) async fn kept_classification(
         let (cancel, _guard) = cancel_on_drop();
         opts.cancel = Some(cancel);
         blocking(move || {
-            let found = ds
-                .dataset
-                .ontology()
-                .kept_classification(&req, &query, &opts)
-                .map_err(ontology_error)?;
-            let body = onto::wire::kept_body(&ds.name, &found).map_err(ontology_error)?;
+            let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
+            let handle = ds.dataset.ontology();
+            let (found, support) = if let Some(iri) = justify {
+                let (found, support) = handle
+                    .justify_kept(&req, &query, &iri, &opts)
+                    .map_err(ontology_error)?;
+                (found, Some(support))
+            } else {
+                (
+                    handle
+                        .kept_classification(&req, &query, &opts)
+                        .map_err(ontology_error)?,
+                    None,
+                )
+            };
+            let mut body = onto::wire::kept_body(&ds.name, &found).map_err(ontology_error)?;
+            if let Some(support) = support {
+                body["justification"] = json!(support);
+            }
+            if let Some(f) = fetched {
+                f.annotate(&mut body);
+            }
             Ok(with_commit(Json(body).into_response(), &ds, found.commit))
         })
         .await
@@ -1918,13 +2033,14 @@ async fn term_read(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
+    method: axum::http::Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     materialized_selectors(&params, &["iri", "mentions", "incoming", "format"])?;
-    let req = request_of(&st, &ds, &params)?;
+    let (mut req, fetch, _fetch_guard) = fetching_read(&st, &ds, &p, &method, &params, &headers)?;
     let mut a = browse_args(
         &params,
         &headers,
@@ -1939,6 +2055,7 @@ async fn term_read(
     }
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     blocking(move || {
+        let (opts, fetched) = prepare_read(&st, &ds, &mut req, fetch.as_ref(), opts)?;
         let page = ds
             .dataset
             .ontology()
@@ -1946,7 +2063,11 @@ async fn term_read(
             .map_err(ontology_error)?;
         let r = renderer(&ds);
         let Some((fmt, mime, ext)) = format else {
-            let j = onto::wire::term_body(&ds.name, &page, &r);
+            let mut j = onto::wire::term_body(&ds.name, &page, &r);
+            if let Some(f) = fetched {
+                f.annotate(&mut j);
+                return Ok(with_commit(Json(j).into_response(), &ds, page.commit));
+            }
             return browse_tagged(
                 &ds,
                 &headers,
@@ -2035,7 +2156,7 @@ pub(super) async fn classify(
             "lang",
         ],
     )?;
-    let req = request_body(&o, request_of(&st, &ds, &params)?)?;
+    let req = dataset_only(request_body(&o, request_of(&st, &ds, &params)?)?)?;
     let flag_or = |k: &str, default: bool| -> ApiResult<bool> {
         match o.get(k) {
             None | Some(J::Null) => Ok(params.get(k).map_or(default, truthy)),

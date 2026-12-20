@@ -270,12 +270,15 @@ public data class OntologyRead @JvmOverloads public constructor(
     public val at: String? = null,
     public val inferences: Boolean = false,
     public val sourceId: String? = null,
+    /** Fetch missing imports before reading the live dataset. Each load writes a graph. */
+    public val fetchImports: Boolean = false,
 ) {
     public constructor(graph: String?) : this(graphs = listOfNotNull(graph))
 
     internal fun value(): JsonObject = JsonObject().also { j ->
         if (graphs.isNotEmpty()) j.put("graph", JsonArray().also { a -> graphs.forEach { a.add(it) } })
-        j.put("imports", imports)
+        require(!fetchImports || (imports && at == null)) { "fetchImports requires a live read with imports enabled" }
+        if (fetchImports) j.put("imports", "fetch") else j.put("imports", imports)
         j.put("mode", mode)
         at?.let { j.put("at", it) }
         if (inferences) j.put("inferences", true)
@@ -346,7 +349,7 @@ public data class AxiomChange @JvmOverloads public constructor(
  */
 public class SparklesOntology internal constructor(private val owner: DatasetGraphSparkles) {
     private fun call(op: String, args: JsonObject, operation: SparklesOperation, write: Boolean): JsonObject {
-        if (write) owner.checkNoTxn("ontology.$op") else owner.checkOpen()
+        if (write || args.get("imports")?.isString == true) owner.checkNoTxn("ontology.$op") else owner.checkOpen()
         return document(ffi { owner.handle.ffi.ontologyCall(op, args.bytes(), operation.native) }).asObject
     }
 

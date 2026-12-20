@@ -690,3 +690,42 @@ fn the_head_reads_through_a_masked_view() {
         &o,
     );
 }
+
+#[test]
+fn unrelated_reified_assertions_do_not_exhaust_the_declaration_budget() {
+    let mut data = String::from(":o a owl:Ontology . :C a owl:Class . ");
+    for n in 0..=super::head::MAX_REIFIED {
+        data.push_str(&format!(
+            "[] a owl:Axiom ; owl:annotatedSource <http://ex.org/i{n}> ; owl:annotatedProperty rdf:type ; owl:annotatedTarget :C . "
+        ));
+    }
+    let ds = dataset(&data);
+    let opts = QueryOptions::default();
+    assert!(
+        !ds.ontology()
+            .head(&Default::default(), &opts)
+            .unwrap()
+            .opened
+    );
+    same(&ds, json!({}), &opts);
+}
+
+#[test]
+fn closed_nested_and_custom_reifications_stay_in_the_fragment() {
+    let opts = QueryOptions::default();
+    for data in [
+        ":o a owl:Ontology ; rdfs:label 'label' . _:a a owl:Axiom, owl:Annotation ; owl:annotatedSource :o ; owl:annotatedProperty rdfs:label ; owl:annotatedTarget 'label' ; rdfs:comment 'one' . _:b a owl:Axiom ; owl:annotatedSource _:a ; owl:annotatedProperty rdfs:comment ; owl:annotatedTarget 'one' .",
+        ":o a owl:Ontology . :r a owl:Axiom ; owl:annotatedSource :o ; owl:annotatedProperty :custom ; owl:annotatedTarget :v .",
+        ":o a owl:Ontology ; rdfs:seeAlso :C . :C a owl:Class . [] a owl:Axiom ; owl:annotatedSource :C ; owl:annotatedProperty rdf:type ; owl:annotatedTarget owl:Class .",
+    ] {
+        let ds = dataset(data);
+        same(&ds, json!({}), &opts);
+        assert!(
+            !ds.ontology()
+                .head(&Default::default(), &opts)
+                .unwrap()
+                .opened,
+            "{data}"
+        );
+    }
+}

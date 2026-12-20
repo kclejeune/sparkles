@@ -1224,7 +1224,7 @@ fn individual_typed_pages_read_types_only_for_returned_rows() {
                 .iter()
                 .all(|n| n.types.len() == 1 && n.types[0].iri == ex("C"))
         );
-        assert_eq!(counts.get("Pos/2"), Some(&257));
+        assert_eq!(counts.get("Pos/2"), (start == 0).then_some(&257));
         assert_eq!(
             counts.get("Spo/2"),
             Some(&14),
@@ -1470,4 +1470,35 @@ fn individual_typed_pages_keep_triple_masks_in_eligibility_and_membership() {
         .individuals(&OntologyRequest::default(), &q, &options)
         .unwrap();
     assert_eq!(lenient.total, 2);
+}
+
+#[test]
+fn discovery_reuses_only_the_exact_revisions_memberships() {
+    let ds = dataset(
+        ":C a owl:Class . :p a owl:ObjectProperty . :x a :C ; :p :objectOnly . :free a owl:NamedIndividual .",
+    );
+    let h = ds.ontology();
+    let opts = QueryOptions::default();
+    individuals::take_scan_rows();
+    let root = h.individuals(&req(), &Default::default(), &opts).unwrap();
+    assert_eq!(root.total, 2);
+    assert!(!individuals::take_scan_rows().contains_key("Osp/0"));
+    let untyped = IndividualsRequest {
+        untyped: true,
+        ..Default::default()
+    };
+    let typed = IndividualsRequest {
+        class: Some(ex("C")),
+        ..Default::default()
+    };
+    assert_eq!(h.individuals(&req(), &untyped, &opts).unwrap().total, 2);
+    assert_eq!(h.individuals(&req(), &typed, &opts).unwrap().total, 1);
+    let counts = individuals::take_scan_rows();
+    for scan in ["Pos/2", "Spo/0", "Osp/0"] {
+        assert!(!counts.contains_key(scan), "{counts:?}");
+    }
+    ds.update("INSERT DATA { <http://ex.org/free> a <http://ex.org/C> }")
+        .unwrap();
+    assert_eq!(h.individuals(&req(), &typed, &opts).unwrap().total, 2);
+    assert_eq!(h.individuals(&req(), &untyped, &opts).unwrap().total, 1);
 }

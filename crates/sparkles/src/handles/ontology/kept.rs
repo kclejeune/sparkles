@@ -840,8 +840,10 @@ pub enum Part {
     DataChildren,
     #[serde(rename = "dataEquivalents")]
     DataEquivalents,
-    /// the direct named types of the named individual `about`, from a result of
-    /// classification with assertions
+    /// Classes with direct members in the assertion-inclusive result.
+    #[serde(rename = "typeRoots")]
+    TypeRoots,
+    /// Direct named types of the named individual `about`.
     Types,
     /// the named individuals whose direct types include the class `about`
     Members,
@@ -865,7 +867,7 @@ impl Part {
     /// `Some(None)` for the individual types, and `None` for a class part.
     fn entailment(self) -> Option<Option<bool>> {
         match self {
-            Part::Types | Part::Members => Some(None),
+            Part::TypeRoots | Part::Types | Part::Members => Some(None),
             p => p.property().map(Some),
         }
     }
@@ -945,12 +947,17 @@ impl KeptQuery {
         }
         if matches!(
             self.part,
-            Part::Sources | Part::Excluded | Part::Roots | Part::ObjectRoots | Part::DataRoots
+            Part::Sources
+                | Part::Excluded
+                | Part::Roots
+                | Part::ObjectRoots
+                | Part::DataRoots
+                | Part::TypeRoots
         ) && self.about.is_some()
         {
             return Err(Error::invalid("sources/excluded/roots do not take about"));
         }
-        if matches!(self.part, Part::Types | Part::Members) && !self.assertions {
+        if matches!(self.part, Part::TypeRoots | Part::Types | Part::Members) && !self.assertions {
             return Err(Error::invalid(
                 "types and members read a classification with assertions: add assertions=true",
             ));
@@ -1023,9 +1030,8 @@ pub struct EntailmentsMetadata {
     pub object_properties: &'static str,
     pub data_properties: &'static str,
     pub individuals: &'static str,
-    /// how the property hierarchies were derived: the closure of the told subproperty,
-    /// equivalence and inverse axioms in the classifier's role table, every edge of
-    /// which is entailed
+    /// how the property hierarchies were derived: the classifier's role closure,
+    /// including chain inclusions derived from reflexivity
     pub property_basis: &'static str,
     pub object_property_count: usize,
     pub data_property_count: usize,
@@ -1073,7 +1079,11 @@ impl KeptClassification {
                 }
                 c
             },
-            justifications: "unavailable",
+            justifications: if self.classification.consistent {
+                "partial"
+            } else {
+                "unavailable"
+            },
             entailments: EntailmentsMetadata {
                 object_properties: self.entailments.object_kept.as_str(),
                 data_properties: self.entailments.data_kept.as_str(),
@@ -1174,7 +1184,7 @@ fn entailments_unavailable(part: Part, status: entailments::Kept) -> Error {
         entailments::Kept::TooLarge => "passed the bounds of a kept result",
         entailments::Kept::NotRequested => "were not classified with the assertions",
         _ => {
-            "are not held, because keeping them ran out of the request's memory or time or the result was reloaded from disk; classify again after the next commit"
+            "are not held, because keeping them ran out of the request's memory or time or the result was reloaded from a version 1 file; classify again after the next commit"
         }
     };
     Error::Component(Box::new(crate::error::ComponentError::new(
@@ -1440,6 +1450,14 @@ impl Ontologies {
         query: &KeptQuery,
         opts: &QueryOptions,
     ) -> Result<KeptRead> {
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            let mut effective = req.clone();
+            effective.imports = sparkles_reasoner::inputs::ImportMode::Dataset;
+            query.validate(&effective)?;
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.kept_classification(effective, query, controls)
+            });
+        }
         query.validate_for(req, self.pinned.is_some())?;
         let (snapshot, opts) = self.state(req, opts)?;
         check(&opts)?;
@@ -1587,6 +1605,14 @@ impl Ontologies {
         query: &KeptEntityQuery,
         opts: &QueryOptions,
     ) -> Result<KeptEntityRead> {
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            let mut effective = req.clone();
+            effective.imports = sparkles_reasoner::inputs::ImportMode::Dataset;
+            query.validate(&effective)?;
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.kept_entity(effective, query, controls)
+            });
+        }
         query.validate(req)?;
         let (snapshot, opts) = self.state(req, opts)?;
         self.kept_entity_at(req, &snapshot, query, &opts)
@@ -1672,6 +1698,14 @@ impl Ontologies {
         query: &KeptAxiomQuery,
         opts: &QueryOptions,
     ) -> Result<KeptAxioms> {
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            let mut effective = req.clone();
+            effective.imports = sparkles_reasoner::inputs::ImportMode::Dataset;
+            query.validate(&effective)?;
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.kept_axioms(effective, query, controls)
+            });
+        }
         query.validate_for(req, self.pinned.is_some())?;
         let (snapshot, opts) = self.state(req, opts)?;
         check(&opts)?;
@@ -2089,6 +2123,37 @@ impl Ontologies {
                             "equivalenceCount":t.node(n).classes.len(),
                         }));
                     }
+                }
+            }
+            Part::TypeRoots => {
+                let t = &p.classification.taxonomy;
+                let mut iris = Vec::with_capacity(q.limit);
+                if let Some(i) = &p.entailments.individuals {
+                    let mut previous = None;
+                    for &(node, _) in &i.members {
+                        check(opts)?;
+                        if previous == Some(node) {
+                            continue;
+                        }
+                        previous = Some(node);
+                        if (q.offset..end).contains(&page.total) {
+                            let class = entailments::type_name(t.node(node as usize))
+                                .expect("a named type");
+                            iris.push(class.as_str().to_owned());
+                        }
+                        page.total += 1;
+                    }
+                }
+                for n in Self::kept_names_at(
+                    req,
+                    snapshot.clone(),
+                    &iris,
+                    &q.languages,
+                    opts.clone(),
+                    prepared,
+                )? {
+                    page.items
+                        .push(json!({"iri":n.iri,"label":n.label,"labelLang":n.label_lang}));
                 }
             }
             Part::Members => {

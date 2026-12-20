@@ -10,7 +10,7 @@ description: OWL 2 axiom model, functional and Manchester syntax, concurrent EL,
 
 Sparkles maps RDF graphs to OWL 2 structural axioms, checks profile grammars and datatypes, and exposes atomic axiom edits across Rust (`ds.ontology()`), HTTP (`/$/ontology/{ds}`), CLI (`sparkles ontology`), Python, Node.js, JVM (`SparklesOnt.model` and `jena-ontapi`), and MCP ([API.md](../API.md#ontology)).
 
-- Structural reads map default or named graphs while following caller-readable `owl:imports`, and `imports=fetch` retrieves missing imports on summary and check reads under the outbound policy. Lenient mode infers undeclared types with diagnostics, while strict mode preserves unmapped triples and rejects shared list cells.
+- Structural reads map default or named graphs while following caller-readable `owl:imports`, and `imports=fetch` retrieves missing imports on live ontology reads under the outbound policy. Lenient mode infers undeclared types with diagnostics, while strict mode preserves unmapped triples and rejects shared list cells.
 - A lenient read infers named classes from `owl:AllDisjointClasses`, including `rdf:Statement` in imported lists. It leaves other reserved vocabulary in its original role. It warns for each n-ary axiom that remains unmapped, such as a list with no evidence for the property kind.
 - Profile checks validate OWL 2 DL global restrictions alongside EL, QL, and RL grammars, datatype lexical forms, facets, XML Schema regexes, RFC 4647 language ranges, and exclusive-canonical `rdf:XMLLiteral`.
 - OWL 2 Functional-Style Syntax (`.ofn`, `text/owl-functional`) streams into triples across loaders, `LOAD`, and Graph Store writes. `POST /$/ontology/{ds}/parse`, the CLI, bindings, and MCP parse Manchester expressions and one-line axioms against dataset prefixes, local names, and labels. Axiom edits auto-declare entities, clean orphan blank nodes, and support commit diffs and [entity search](../search/README.md#entity-search).
@@ -59,7 +59,12 @@ curl -G http://localhost:3030/$/ontology/ds/classification \
   --data-urlencode 'about=http://ex.org/Professor'
 ```
 
-Persistent datasets and branches store kept class taxonomies in checksummed `SPKCLSF` v1 files for lazy reload after restarts (restarts restore the class taxonomy and report property and individual entailments unavailable until the next run). Large ontologies run as durable `classify` server jobs with lease renewal, and `PUT /$/ontology/{ds}/auto` debounces post-commit classification without reclassifying its own writes ([API: Automatic classification](../API.md#automatic-classification)). Asserted and inferred hierarchies can also be compared in [Ontology workbench](../visualization/ontology-workbench.md#ontology-editor).
+Persistent datasets and branches store class taxonomies, bounded property hierarchies
+and direct individual types in checksummed `SPKCLSF` version 2 files. Version 1 files
+restore class taxonomies alone. The [classification API](../API.md#reading-a-kept-classification)
+also checks one bounded support for a named clause under its exact result pin.
+
+Large ontologies run as durable `classify` server jobs with lease renewal, and `PUT /$/ontology/{ds}/auto` debounces post-commit classification without reclassifying its own writes ([API: Automatic classification](../API.md#automatic-classification)). Asserted and inferred hierarchies can also be compared in [Ontology workbench](../visualization/ontology-workbench.md#ontology-editor).
 
 ## DL Query and ROBOT commands
 

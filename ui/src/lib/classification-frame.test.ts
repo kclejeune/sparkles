@@ -603,3 +603,113 @@ describe('one pinned class frame', () => {
     expect(controller.parts.parents.items).toEqual([name('urn:Parent')]);
   });
 });
+
+describe('pinned frame justifications', () => {
+  it('locates comparison rows only within the publication that produced them', async () => {
+    const { comparisonProof, explainKeptClause } = await import('./classification-read');
+    const classification = {
+      commit: view.commit,
+      classificationSource: { ...result, commit: view.commit },
+      resultId: result.resultId,
+      consistent: true,
+      complete: true,
+      classes: 3,
+      nodeCount: 3,
+      unsatisfiableCount: 0,
+      unsatisfiable: [],
+      excludedCount: 0,
+      excluded: [],
+      nodes: [],
+      stats: { incremental: false, saturationMs: 1 },
+    };
+    const proof = comparisonProof(view.target, view.selection, view.commit, classification);
+    const clause = proof!({} as HTMLElement, view.iri, 'parents', 'urn:C').clause;
+    const signal = new AbortController().signal;
+    const calls = server(({ url }) => {
+      const explain = url.searchParams.has('justify');
+      return response(
+        available({
+          page: {
+            part: 'parents',
+            about: view.iri,
+            offset: explain ? 1 : 0,
+            limit: explain ? 1 : 100,
+            items: explain ? [name('urn:C')] : [name('urn:B'), name('urn:C')],
+            total: 2,
+            nextOffset: null,
+          },
+          justification: explain ? ['SubClassOf(<urn:A> <urn:C>)'] : undefined,
+        }),
+      );
+    });
+    expect(await explainKeptClause(clause, signal)).toEqual(['SubClassOf(<urn:A> <urn:C>)']);
+    expect(calls.map((c) => c.url.searchParams.get('resultId'))).toEqual(['result-a', 'result-a']);
+    expect(calls[1].url.searchParams.get('offset')).toBe('1');
+    expect(comparisonProof(view.target, view.selection, 8, classification)).toBeNull();
+    expect(
+      comparisonProof(view.target, view.selection, 7, {
+        ...classification,
+        partial: true,
+      }),
+    ).toBeNull();
+    server(() => response(available({ result: { ...result, boundStoreId: 'other' } })));
+    await expect(explainKeptClause(clause, signal)).rejects.toThrow();
+  });
+
+  it('checks the revision, assertion slot, exact row and immutable source', async () => {
+    const { explainKeptClause } = await import('./classification-read');
+    const source = {
+      ...result,
+      assertions: true,
+      justifications: 'partial' as const,
+    };
+    const clause = {
+      view,
+      source,
+      part: 'types' as const,
+      about: 'urn:x',
+      iri: 'urn:A',
+      offset: 2,
+    };
+    const answer = available({
+      result: source,
+      page: {
+        part: 'types',
+        about: 'urn:x',
+        offset: 2,
+        limit: 1,
+        total: 3,
+        items: [name('urn:A')],
+        nextOffset: null,
+      },
+      justification: ['ClassAssertion(<urn:A> <urn:x>)'],
+    });
+    const calls = server(() => response(answer));
+    const signal = new AbortController().signal;
+    expect(await explainKeptClause(clause, signal)).toEqual(answer.justification);
+    const { url } = calls[0];
+    expect(url.pathname).toContain('/classification');
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({
+      graph: 'urn:open',
+      imports: 'true',
+      at: 'commit:7',
+      resultId: 'result-a',
+      assertions: 'true',
+      about: 'urn:x',
+      part: 'types',
+      offset: '2',
+      justify: 'urn:A',
+    });
+    for (const changed of [
+      { commit: 8 },
+      { result: { ...source, sourceFingerprint: 'different' } },
+      { result: { ...source, resultId: 'replacement' } },
+      { result: { ...source, assertions: false } },
+      { page: { ...answer.page, items: [name('urn:B')] } },
+      { justification: null },
+    ]) {
+      server(() => response({ ...answer, ...changed }));
+      await expect(explainKeptClause(clause, signal)).rejects.toThrow();
+    }
+  });
+});

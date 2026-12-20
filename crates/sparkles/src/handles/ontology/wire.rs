@@ -3,7 +3,7 @@
 //! in the same form and answers it.
 //!
 //! A request is a JSON object. `graph` names the graph read, as a string or a list
-//! (`"default"` or an IRI), `imports` is a boolean, `mode` is `lenient` or `strict`,
+//! (`"default"` or an IRI), `imports` is a boolean or `"fetch"` on live reads, `mode` is `lenient` or `strict`,
 //! `at` names a state as queries do (`commit:N`, a snapshot or a time), and
 //! `inferences` reads the materialized inferences with the ontology. The other members
 //! depend on the operation and are listed on [`call`]. An axiom is given in its JSON form
@@ -1752,6 +1752,38 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
             "keptClassification does not take an inferences selector",
         ));
     }
+    if a.get("imports").and_then(J::as_str) == Some("fetch") {
+        if !matches!(
+            op,
+            "summary"
+                | "check"
+                | "entity"
+                | "entities"
+                | "search"
+                | "axioms"
+                | "hierarchy"
+                | "individuals"
+                | "term"
+                | "keptClassification"
+        ) {
+            return Err(bad("imports=fetch requires a live ontology read"));
+        }
+        let mut args = a.clone();
+        args.insert("imports".into(), J::Bool(true));
+        let mut req = request_of(&args)?;
+        if op == "keptClassification" {
+            kept_query_of(&args)?.validate(&req)?;
+        }
+        req.imports = ImportMode::Fetch;
+        return handle.with_fetched(&req, opts, |_, controls, fetched| {
+            let mut answer = call_on(handle, op, &J::Object(args), controls)?;
+            answer["fetchedImports"] =
+                J::Array(fetched.fetched.into_iter().map(J::String).collect());
+            answer["fetchWarnings"] =
+                J::Array(fetched.warnings.into_iter().map(J::String).collect());
+            Ok(answer)
+        });
+    }
     let req = request_of(a)?;
     let name = ds.name().unwrap_or("");
     if op == "keptClassification" {
@@ -3113,6 +3145,7 @@ pub fn kept_query_of(a: &Map<String, J>) -> Result<super::kept::KeptQuery> {
         "dataParents" => Part::DataParents,
         "dataChildren" => Part::DataChildren,
         "dataEquivalents" => Part::DataEquivalents,
+        "typeRoots" => Part::TypeRoots,
         "types" => Part::Types,
         "members" => Part::Members,
         _ => {

@@ -248,7 +248,7 @@ export interface OntologySelection {
   /** the graphs read, the default graph when absent; the first takes edits */
   graph?: OntologyGraph | OntologyGraph[];
   /** follow `owl:imports` to graphs of the dataset (true by default) */
-  imports?: boolean;
+  imports?: boolean | 'fetch';
   mode?: 'lenient' | 'strict';
 }
 /** A read of an ontology at a state, with or without its materialized inferences. */
@@ -309,6 +309,8 @@ export interface OntologyInferences {
 }
 /** What every ontology answer says about the read. */
 export interface OntologyState {
+  fetchedImports?: string[];
+  fetchWarnings?: string[];
   dataset: string;
   commit: bigint;
   mode: string;
@@ -632,7 +634,7 @@ export interface ClassificationResult {
     warnings: number;
   };
   capabilities: string[];
-  justifications: 'unavailable';
+  justifications: 'unavailable' | 'partial';
 }
 export interface ClassificationOutcome {
   tier: string;
@@ -655,7 +657,11 @@ export type ClassificationPart =
   | 'children'
   | 'equivalents'
   | 'sources'
-  | 'excluded';
+  | 'excluded'
+  | `${'object' | 'data'}${'Roots' | 'Parents' | 'Children' | 'Equivalents'}`
+  | 'typeRoots'
+  | 'types'
+  | 'members';
 export type ClassificationName = Pick<OntologyName, 'iri' | 'label' | 'labelLang'>;
 export interface KeptClassification {
   dataset: string;
@@ -1289,18 +1295,20 @@ export class Administration {
           [Symbol.asyncIterator]: async function* () {
             let offset = 0;
             let at = rest.at;
+            let imports = rest.imports;
             const end = timeout === undefined ? undefined : Date.now() + timeout;
             for (;;) {
               const left = end === undefined ? undefined : end - Date.now();
               if (left !== undefined && left <= 0) throw new QueryTimeoutError();
               const page = await call<OntologyAxiomPage>(
                 'ontology.axioms',
-                ontologyArgs({ ...rest, at, limit: batch, offset }),
+                ontologyArgs({ ...rest, imports, at, limit: batch, offset }),
                 { ...rest, timeout: left },
                 false,
               );
               // the later batches read the commit the first one read, whatever `at` named
               at = 'commit:' + page.commit.toString();
+              if (imports === 'fetch') imports = true;
               yield* page.axioms;
               if (page.next === null || page.next === undefined) return;
               offset = Number(page.next);

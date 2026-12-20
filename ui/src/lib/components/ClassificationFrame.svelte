@@ -16,12 +16,6 @@
   import { ClassifyOptionsState } from '$lib/explicit-classification.svelte';
   import type { InferredPins } from '$lib/inferred-read';
   import type { PrefixMap } from '$lib/rdf';
-  import {
-    buildClassJustificationInputs,
-    classJustificationScopeNotice,
-    OWL_EQUIVALENT_CLASS,
-    RDFS_SUBCLASS_OF,
-  } from '$lib/reasoning-ux';
   import type { WhyDrawerTarget } from './WhyDrawer.svelte';
   import MaterializedFrame from './MaterializedFrame.svelte';
 
@@ -138,6 +132,41 @@
       return page.loaded && !page.loading && !page.error && page.total === page.items.length;
     }),
   );
+  function why(
+    opener: HTMLElement,
+    part: 'parents' | 'equivalents' | 'status',
+    goal: string,
+    offset: number,
+  ) {
+    if (
+      !result ||
+      !onwhy ||
+      model.isolated ||
+      commit == null ||
+      result.classifiedCommit !== commit ||
+      result.justifications !== 'partial' ||
+      offset < 0
+    )
+      return;
+    onwhy({
+      opener,
+      kind: 'ontology',
+      clause: {
+        view: {
+          target,
+          selection: { graph, imports },
+          mode,
+          commit,
+          languages: [...iriForm.languages],
+        },
+        source: result,
+        part,
+        about: iri,
+        iri: goal,
+        offset,
+      },
+    });
+  }
 </script>
 
 {#snippet classifyForm(buttonLabel: string)}
@@ -269,25 +298,14 @@
     {:else}
       {#if model.reply?.entity?.unsatisfiable}<p class="note error unsat-row">
           <span>This class is unsatisfiable.</span>
-          {#if onwhy && commit != null}
+          {#if onwhy && !model.isolated && result.justifications === 'partial' && result.classifiedCommit === commit}
             <button
               type="button"
               class="btn xs ghost"
               onclick={(e) =>
-                onwhy({
-                  opener: e.currentTarget,
-                  kind: 'class',
-                  classIri: iri,
-                  commit,
-                  profile: 'owl-rl',
-                  inputs: buildClassJustificationInputs(graph, imports),
-                  scopeNotice: classJustificationScopeNotice(outcome.tier, graph, imports),
-                  title: 'Why is this class unsatisfiable?',
-                  subtitle: 'Minimal asserted support axioms',
-                })}
+                why(e.currentTarget, 'status', 'http://www.w3.org/2002/07/owl#Nothing', 0)}
+              >Why?</button
             >
-              Why?
-            </button>
           {/if}
         </p>{/if}
       {#if outcome.consistency === 'unknown'}<p class="note warn" role="status">
@@ -325,31 +343,13 @@
                     >{:else}<span title={row.iri}>{display(row)}</span>{/if}
                   <span class="badge inferred">Inferred</span>
                   {#if row.asserted}<span class="badge asserted">Asserted</span>{/if}
-                  {#if onwhy}
+                  {#if onwhy && !model.isolated && result.justifications === 'partial' && result.classifiedCommit === commit}
                     <button
                       type="button"
                       class="btn xs ghost"
-                      title="Explain why this {key === 'parents'
-                        ? 'superclass'
-                        : 'equivalence'} is inferred"
-                      onclick={(e) =>
-                        onwhy({
-                          opener: e.currentTarget,
-                          kind: 'triple',
-                          badge:
-                            key === 'parents' ? 'Inferred SubClassOf' : 'Inferred EquivalentTo',
-                          triple: {
-                            s: { type: 'uri', value: iri },
-                            p: {
-                              type: 'uri',
-                              value: key === 'parents' ? RDFS_SUBCLASS_OF : OWL_EQUIVALENT_CLASS,
-                            },
-                            o: { type: 'uri', value: row.iri },
-                          },
-                        })}
+                      onclick={(e) => why(e.currentTarget, key, row.iri, page.items.indexOf(row))}
+                      >Why?</button
                     >
-                      Why?
-                    </button>
                   {/if}
                   {#if (row.equivalenceCount ?? 0) > 1}<span class="note"
                       >parent group of {row.equivalenceCount} equivalent classes</span

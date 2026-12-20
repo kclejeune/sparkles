@@ -356,6 +356,11 @@ impl Ontologies {
         search: &SearchRequest,
         opts: &QueryOptions,
     ) -> Result<SearchResults> {
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.search(effective, search, controls)
+            });
+        }
         req.validate()?;
         self.refuse_pinned("the entity search reads the head")?;
         // a search of a retained commit or of inferences is roadmap item 658

@@ -443,15 +443,25 @@ fn safe(m: &Method) -> bool {
     matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-/// Whether a request on a safe method writes: a read of an ontology's summary with
+/// Whether a request on a safe method writes: an ontology read with
 /// `imports=fetch` fetches the missing imports and commits each into its graph (spec F21,
 /// roadmap item 559), so it needs admin access and passes both CSRF gates as a write
 /// does (spec C09 §5.3). Any `imports=fetch` among repeated parameters counts.
 pub fn writes_on_read(route: &str, uri: &Uri) -> bool {
-    route == "/$/ontology/{ds}"
-        && uri.query().is_some_and(|q| {
-            form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "imports" && v == "fetch")
-        })
+    matches!(
+        route,
+        "/$/ontology/{ds}"
+            | "/$/ontology/{ds}/axioms"
+            | "/$/ontology/{ds}/entities"
+            | "/$/ontology/{ds}/entity"
+            | "/$/ontology/{ds}/classification"
+            | "/$/ontology/{ds}/hierarchy"
+            | "/$/ontology/{ds}/individuals"
+            | "/$/ontology/{ds}/term"
+            | "/$/ontology/{ds}/search"
+    ) && uri.query().is_some_and(|q| {
+        form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "imports" && v == "fetch")
+    })
 }
 
 fn has_param(uri: &Uri, k: &str) -> bool {
@@ -560,6 +570,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/ingest/{ds}/{task}/confirm"
         | "/$/ingest/{ds}/{task}/approve" => Dataset(Read),
         "/$/assistant/{ds}" if get => Dataset(Read),
+        _ if get && writes_on_read(route, uri) => Dataset(Admin),
         // the axioms of the ontology are read with read access and edited with write
         "/$/ontology/{ds}/axioms" if get => Dataset(Read),
         "/$/ontology/{ds}/axioms" => Dataset(Write),
@@ -569,8 +580,6 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         // the import map is read with read access and changed with admin, since a
         // catalog upload or a fetch also changes the dataset's map (spec U12)
         "/$/ontology/{ds}/imports" if get => Dataset(Read),
-        // a summary that fetches the missing imports writes them, as the explicit fetch
-        "/$/ontology/{ds}" if writes_on_read(route, uri) => Dataset(Admin),
         "/$/ontology/{ds}/imports"
         | "/$/ontology/{ds}/imports/catalog"
         | "/$/ontology/{ds}/imports/fetch" => Dataset(Admin),
@@ -2191,7 +2200,20 @@ mod tests {
         assert!(origin_gated(&Method::GET, a));
         let fetching: Uri = "/$/ontology/ds?view=head&imports=fetch".parse().unwrap();
         assert!(writes_on_read("/$/ontology/{ds}", &fetching));
-        assert!(!writes_on_read("/$/ontology/{ds}/axioms", &fetching));
+        for suffix in [
+            "axioms",
+            "entities",
+            "entity",
+            "hierarchy",
+            "classification",
+            "individuals",
+            "term",
+            "search",
+        ] {
+            let route = format!("/$/ontology/{{ds}}/{suffix}");
+            assert!(writes_on_read(&route, &fetching));
+            assert_eq!(need(&route, &Method::GET, &fetching, &h(&[])), Some(a));
+        }
         assert!(!writes_on_read(
             "/$/ontology/{ds}",
             &"/$/ontology/ds?imports=true".parse().unwrap()

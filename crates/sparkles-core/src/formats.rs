@@ -545,8 +545,8 @@ pub const KEPT_CLASSIFICATION: FileKind = FileKind {
     files: "kept-classification/*.bin",
     marker: "the u32 after the `SPKCLSF\\0` magic; another version is refused and left untouched",
     class: Class::Derived,
-    writes: 1,
-    reads: &[1],
+    writes: 2,
+    reads: &[1, 2],
 };
 
 /// The spill files of cursor operators that outgrow their memory budget. Only the
@@ -1726,11 +1726,15 @@ mod tests {
         assert_eq!(VIEW_STATE.reads, crate::incr::persist::FORMATS);
         assert_eq!(PREWARM.writes, crate::store::prewarm::VERSION);
         let kept = kind("kept-classification").expect("kept-classification must be registered");
-        assert_eq!(kept.writes, 1);
-        assert_eq!(kept.reads, [1]);
+        assert_eq!(kept.writes, 2);
+        assert_eq!(kept.reads, [1, 2]);
         assert_eq!(kept.class, Class::Derived);
+        for version in [1, 2] {
+            kept.check("kept-classification/terminology-default.bin", version, None)
+                .unwrap();
+        }
         assert!(matches!(
-            kept.check("kept-classification/terminology-default.bin", 2, None),
+            kept.check("kept-classification/terminology-default.bin", 3, None),
             Err(Error::Unsupported(ref msg)) if msg.contains("newer release")
         ));
         assert_eq!(

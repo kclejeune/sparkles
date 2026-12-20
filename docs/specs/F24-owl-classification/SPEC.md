@@ -370,9 +370,10 @@ premise in its store. Item 1220 remains open for a compatible choice of stage,
 outside sources and the remaining ordered pivots. The differential runs below use the
 comparison controls from item 823.
 
-Item 1495 persists kept classifications across restarts under
-`<store-root>/kept-classification/` using version 1 of the binary `SPKCLSF` format
-registered in `crates/sparkles-core/src/formats.rs` as `KEPT_CLASSIFICATION`. Each of item 590's independently
+Item 1495 introduced persistent classifications under `<store-root>/kept-classification/`
+with version 1 of the binary `SPKCLSF` format. Item 1380 writes version 2 and retains
+the version 1 reader. The format is registered in `crates/sparkles-core/src/formats.rs`
+as `KEPT_CLASSIFICATION`. Each of item 590's independently
 retained `(assertions, el_only)` slots has its own file. The files are
 `terminology-default.bin`, `terminology-el-only.bin`, `assertions-default.bin` and
 `assertions-el-only.bin`. Writes stream through a SHA-256
@@ -4524,30 +4525,42 @@ cap covers with the taxonomy. This is the memory traded for reading property tre
 individual types without classifying again, and it grows with the number of
 properties, individuals and direct types.
 
-Every listed property subsumption is entailed, since the role table closes the told
-subproperty, equivalence and inverse axioms. The table is that told closure, which the
-result's `entailments.propertyBasis` names as `roleClosure`, so a subsumption that only
-follows from a property's emptiness through an unsatisfiable domain or range, or from a
-chain through a reflexive property, can be missing. Properties the table puts under the
-bottom property are marked `empty`.
+The role closure includes the told subproperty, equivalence and inverse axioms.
+For a chain below a superproperty, a reflexive link can stand for the identity.
+The classifier propagates reflexivity through superproperties and chains and adds
+the remaining link below the superproperty. The same rule applies to inverse roles.
+The result calls this basis `roleClosure`. A subsumption due only to an unsatisfiable
+domain or range can still be missing.
 
 `GET /$/ontology/{ds}/classification` and the wire operation `keptClassification` take
 the new parts `objectRoots`, `objectParents`, `objectChildren`, `objectEquivalents`,
-their `data` forms, `types` and `members`, which page one immutable result like the
+their `data` forms, `typeRoots`, `types` and `members`, which page one immutable result like the
 class parts do, at the selected authorized revision, with the same result pin,
-continuation rule, labels and limits. `types` and `members` need `assertions=true`. The
+continuation rule, labels and limits. `typeRoots` lists classes with direct members. All three individual parts need `assertions=true`. The
 result metadata lists the new capabilities that the result holds and reports each part
 as `available`, `unavailable`, `tooLarge` or `notRequested`, with its counts. A part the
 result does not hold is refused with `422` and the code `entailments-unavailable`, on the
 first page as on a continuation, instead of answering an empty page. The property and
 individual parts answer no class `entity` status, which the class parts and `members`
-keep. A result reloaded from an `SPKCLSF` version 1 file keeps its class taxonomy only
-and reports the entailments unavailable. A classification of the same commit reuses that
-result, so the entailments return once the slot holds a result of a later commit. Unit
-tests cover the group and edge reduction, declared properties without axioms, a long
-chain within its admission, and the step bound, controls and refused admission, and
-handle tests cover both hierarchies, direct types, a class equivalent to `owl:Thing`,
-members, selector validation, the refusal after a reload and a stale result pin.
+keep. The checksummed `SPKCLSF` version 2 body appends the status of each part,
+property names and empty properties, equivalence groups and direct parents, and
+individual names with direct taxonomy node IDs. Reload validates bounds, order,
+group membership and acyclicity before deriving children, roots and reverse
+memberships. Version 1 remains readable with class pages alone. Unknown versions
+refuse both read and replacement.
+
+### Pinned frame justifications (item 1381)
+
+A classification read with `justify` validates the exact commit, input, result ID,
+slot, clause and page offset before opening the authorized source. A restricted view
+cannot use the shared publication. The classifier checks one support for a named
+class or property parent or equivalence, an unsatisfiable class or a direct named
+type. Private single-worker trials replay the producer's rules and expansion under
+the same request controls. Each successful deletion keeps a sufficient support.
+The final trial must still prove the clause and the pin must still select the result.
+The check accepts at most 256 logical axioms and 1 MiB of estimated axiom storage.
+General OWL expressions, all minimal justifications and laconic explanations remain
+part of the broader justification work under item 457.
 
 ### Diagonal role atoms in Tier D
 
@@ -5027,8 +5040,7 @@ representative without changing its asserted edit target. The same revision, pub
 source and access checks apply to hierarchy continuation and frame clauses. Materialized
 property/individual views use a separate recorded-profile source and never advertise the
 class-only publication as their producer. Item 588's entity and axiom reads use the same
-revision, publication, source and access checks. Matching arbitrary-axiom justifications
-remain open under item 1381 and F24's remaining phases.
+revision, publication, source and access checks. Named frame clauses use the pinned support check described above.
 
 An optional explicit `projection=frame` on classify branches before legacy whole-node
 and ancestor arrays. It preserves useful direct-parent/equivalent clauses even for an

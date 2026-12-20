@@ -11144,6 +11144,50 @@ fn roles(
             check(memory.push(&mut direct[r], top))?;
         }
     }
+    // A reflexive operand can be replaced by the identity. For example,
+    // r ∘ s ⊑ t and Ref(s) imply r ⊑ t. Propagate reflexivity through
+    // inclusions and through both operands of a chain, including prefixes
+    // of longer chains. Each operand wakes its posting at most once.
+    if !ax.reflexive.is_empty() && !binary.is_empty() {
+        let before = memory.mark();
+        check(
+            memory.grow(n.saturating_mul(size_of::<Vec<(Role, Role)>>() + size_of::<Role>() + 1)),
+        )?;
+        let mut waiting = vec![Vec::new(); n];
+        let mut marked = vec![false; n];
+        let mut pending = Vec::with_capacity(n);
+        for &(a, b, c) in &binary {
+            tick(1)?;
+            check(memory.push(&mut waiting[a as usize], (b, c)))?;
+            check(memory.push(&mut waiting[b as usize], (a, c)))?;
+        }
+        let scratch = memory.mark() - before;
+        for &r in &ax.reflexive {
+            tick(1)?;
+            if !std::mem::replace(&mut marked[r as usize], true) {
+                pending.push(r);
+            }
+        }
+        while let Some(r) = pending.pop() {
+            tick(1)?;
+            for &s in &direct[r as usize] {
+                tick(1)?;
+                if !std::mem::replace(&mut marked[s as usize], true) {
+                    pending.push(s);
+                }
+            }
+            for &(other, parent) in &waiting[r as usize] {
+                tick(1)?;
+                check(memory.push(&mut direct[other as usize], parent))?;
+                if marked[other as usize] && !std::mem::replace(&mut marked[parent as usize], true)
+                {
+                    pending.push(parent);
+                }
+            }
+        }
+        drop((pending, marked, waiting));
+        memory.free(scratch);
+    }
     // The direct lists, stamps and frontier all drop after the closure. The
     // outer sup array is the part of the initial reservation that stays.
     let temporary = memory.mark() - n * size_of::<Vec<Role>>();

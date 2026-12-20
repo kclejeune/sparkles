@@ -898,6 +898,27 @@ async fn kept_classification_get_is_fresh_read_only_and_pins_pages() {
         parents.json()["page"]["items"][0]["iri"],
         "http://ex.org/Person"
     );
+    let clause = format!(
+        "{uri}?{pin}&part=parents&about={}&limit=1&justify={}",
+        enc("http://ex.org/Professor"),
+        enc("http://ex.org/Person")
+    );
+    let support = get(&s.app, &clause).await;
+    assert_eq!(support.status, StatusCode::OK, "{}", support.text());
+    assert_eq!(
+        support.json()["result"]["resultId"],
+        j["result"]["resultId"]
+    );
+    assert!(
+        !support.json()["justification"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_ne!(
+        get(&s.app, &clause.replace("Person", "Other")).await.status,
+        StatusCode::OK
+    );
     let sources = get(&s.app, &format!("{uri}?{pin}&part=sources&limit=1")).await;
     assert_eq!(sources.json()["page"]["items"][0]["kind"], "requestedGraph");
     let next = sources.json()["page"]["nextOffset"].as_u64().unwrap();
@@ -5167,6 +5188,32 @@ async fn a_read_with_imports_fetch_fetches_missing_imports_first() {
     assert_eq!(again["commit"], j["commit"]);
     let entries = get(&s.app, "/$/ontology/t/imports").await.json();
     assert_eq!(entries["entries"][0]["iri"], far);
+    for path in [
+        "axioms",
+        "entities",
+        "entity",
+        "hierarchy",
+        "term",
+        "individuals",
+        "classification",
+        "entity?classification=kept",
+        "axioms?classification=kept",
+    ] {
+        let sep = if path.contains('?') { "&" } else { "?" };
+        let args = if path.starts_with("entity") || path == "term" {
+            "&iri=http%3A%2F%2Fex.org%2FFar"
+        } else {
+            ""
+        };
+        let r = get(
+            &s.app,
+            &format!("/$/ontology/t/{path}{sep}imports=fetch{args}"),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{path} {}", r.text());
+        assert_eq!(r.json()["fetchedImports"], json!([]), "{path}");
+        assert!(!r.headers.contains_key(header::ETAG));
+    }
     // the check read takes it too
     let r = post(
         &s.app,
@@ -5199,9 +5246,29 @@ async fn a_read_with_imports_fetch_keeps_the_fetch_guards() {
     // a past state cannot fetch, since the fetch writes the head
     let r = get(&s.app, "/$/ontology/t?imports=fetch&at=commit:1").await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
-    // the other reads follow imports to graphs of the dataset only
-    let r = get(&s.app, "/$/ontology/t/axioms?imports=fetch").await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    for path in [
+        "axioms",
+        "entities",
+        "entity",
+        "classification",
+        "hierarchy",
+        "term",
+        "individuals",
+        "search",
+    ] {
+        let args = if matches!(path, "entity" | "term") {
+            "&iri=urn:a"
+        } else if path == "search" {
+            "&q=test"
+        } else {
+            ""
+        };
+        let url = format!("/$/ontology/t/{path}?imports=fetch{args}");
+        let r = get(&s.app, &url).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}: {}", r.text());
+        let r = send(&s.app, "HEAD", &url, &[], "").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}");
+    }
     // a document that does not parse is a warning, and the read goes on
     let bad = serve_turtle("this is not turtle <", "\"v1\"");
     let s = server_with_outbound(true);

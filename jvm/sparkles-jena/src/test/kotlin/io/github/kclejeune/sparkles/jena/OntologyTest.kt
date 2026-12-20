@@ -10,6 +10,22 @@ import org.junit.jupiter.api.io.TempDir
 
 /** Spec F21 Phase 2 on the JVM: jena-ontapi over a Sparkles graph, and the native handle. */
 class OntologyTest {
+    @Test fun fetched_imports_require_a_live_dataset() {
+        SparklesDatasets.memory().use { ds ->
+            val read = OntologyRead(fetchImports = true)
+            assertTrue(ds.ontology().summary(read).get("fetchedImports").asArray.isEmpty())
+            assertThrows(IllegalArgumentException::class.java) {
+                ds.ontology().summary(read.copy(at = "commit:0"))
+            }
+            ds.begin(ReadWrite.READ)
+            try {
+                assertThrows(RuntimeException::class.java) { ds.ontology().summary(read) }
+            } finally {
+                ds.end()
+            }
+        }
+    }
+
     @Test fun strict_materialized_browse_preserves_source_and_read_only_hierarchy() {
         SparklesDatasets.memory().use { ds ->
             UpdateAction.parseExecute("""$prefixes INSERT DATA {

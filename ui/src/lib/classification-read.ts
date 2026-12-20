@@ -3,6 +3,7 @@ import { ApiError, request } from './api';
 import {
   formatTimeoutSeconds,
   type AxiomItem,
+  type Classification,
   type ClassificationExpansion,
   type ClassifyOptions,
   type Selection,
@@ -13,7 +14,14 @@ export type { ClassificationExpansion, ClassifyOptions };
 export const CLASSIFICATION_PAGE_SIZE = 100;
 export const CLASSIFICATION_DISPLAY_CAP = 1000;
 export type ClassificationFramePart = 'parents' | 'equivalents' | 'sources' | 'excluded';
-export type ClassificationPart = ClassificationFramePart | 'roots' | 'children';
+export type ClassificationPart =
+  | ClassificationFramePart
+  | 'roots'
+  | 'children'
+  | `${'object' | 'data'}${'Roots' | 'Parents' | 'Children' | 'Equivalents'}`
+  | 'typeRoots'
+  | 'types'
+  | 'members';
 export type KeptEntityKind = 'Class' | 'ObjectProperty' | 'DataProperty' | 'NamedIndividual';
 export type JustificationAvailability = 'unavailable' | 'available' | 'partial';
 export type ClassificationName = {
@@ -93,6 +101,7 @@ export type ClassificationPage = {
   nextOffset: number | null;
 };
 export type KeptClassification = {
+  justification?: string[];
   commit: number;
   status: 'available' | 'running' | 'mismatch' | 'unavailable';
   reason: string | null;
@@ -167,7 +176,9 @@ function scope(view: ClassificationScope) {
 export async function readKeptClassification(
   view: ClassificationScope & { iri?: string },
   query: {
-    part?: ClassificationPart;
+    part?: ClassificationPart | 'status';
+    assertions?: boolean;
+    justify?: string;
     offset?: number;
     resultId?: string;
     about?: string;
@@ -177,8 +188,16 @@ export async function readKeptClassification(
 ): Promise<KeptClassification> {
   const params = scope(view);
   params.set('part', query.part ?? 'status');
+  if (query.assertions) params.set('assertions', 'true');
+  if (query.justify) params.set('justify', query.justify);
   const about = query.about ?? view.iri;
-  if (about && query.part !== 'sources' && query.part !== 'excluded' && query.part !== 'roots')
+  if (
+    about &&
+    query.part !== 'sources' &&
+    query.part !== 'excluded' &&
+    query.part !== 'roots' &&
+    !query.part?.endsWith('Roots')
+  )
     params.set('about', about);
   params.set('limit', String(query.limit ?? CLASSIFICATION_PAGE_SIZE));
   if (query.resultId) params.set('resultId', query.resultId);
@@ -372,4 +391,152 @@ export async function projectClassification(
     signal,
   });
   return await res.json();
+}
+
+type ClauseSource = Pick<
+  ClassificationResult,
+  | 'resultId'
+  | 'inputFingerprint'
+  | 'contentFingerprint'
+  | 'familyId'
+  | 'boundStoreId'
+  | 'assertions'
+> & { sourceFingerprint?: string };
+export type KeptClause = {
+  view: ClassificationScope;
+  source: ClauseSource;
+  part: ClassificationPart | 'status';
+  about: string;
+  iri: string;
+  offset?: number;
+};
+
+/** Explicit comparison pages have the publication ID but no kept-page offset.
+ * Locate the clause only within that publication when the drawer opens. */
+export function comparisonProof(
+  target: string,
+  selection: Selection,
+  commit: number | undefined,
+  classification: Classification | null | undefined,
+) {
+  const identity = classification?.classificationSource;
+  const resultId = classification?.resultId;
+  if (
+    !identity?.inputFingerprint ||
+    !resultId ||
+    classification?.partial ||
+    !classification?.consistent ||
+    classification.commit !== commit ||
+    identity.commit !== commit ||
+    !Number.isSafeInteger(commit)
+  )
+    return null;
+  const view: ClassificationScope = {
+    target,
+    selection: { ...selection },
+    mode: 'lenient',
+    commit: identity.commit,
+    languages: [],
+  };
+  const source = {
+    ...identity,
+    inputFingerprint: identity.inputFingerprint,
+    resultId,
+    assertions: false,
+  };
+  return (
+    opener: HTMLElement,
+    about: string,
+    part: 'parents' | 'equivalents' | 'status' = 'status',
+    iri = 'http://www.w3.org/2002/07/owl#Nothing',
+  ) => ({
+    kind: 'ontology' as const,
+    opener,
+    clause: { view, source, part, about, iri },
+  });
+}
+
+export async function explainKeptClause(clause: KeptClause, signal: AbortSignal) {
+  const { view, source, part, about, iri } = clause;
+  const changed = () => new Error('The selected clause or its reasoning source changed.');
+  if (
+    !source.resultId ||
+    !source.inputFingerprint ||
+    !source.contentFingerprint ||
+    !source.boundStoreId ||
+    !source.familyId ||
+    !Number.isSafeInteger(view.commit)
+  )
+    throw changed();
+  const verify = (answer: KeptClassification) => {
+    validateKeptSelection(answer, view, source);
+    const result = answer.result;
+    if (
+      answer.status !== 'available' ||
+      !result ||
+      result.resultId !== source.resultId ||
+      result.inputFingerprint !== source.inputFingerprint ||
+      result.familyId !== source.familyId ||
+      (source.sourceFingerprint != null && result.sourceFingerprint !== source.sourceFingerprint) ||
+      result.contentFingerprint !== source.contentFingerprint ||
+      result.boundStoreId !== source.boundStoreId
+    )
+      throw changed();
+  };
+  const pin = {
+    part,
+    about,
+    assertions: source.assertions,
+    resultId: source.resultId,
+  };
+  let offset = clause.offset ?? 0;
+  if (clause.offset == null && part !== 'status') {
+    for (;;) {
+      const answer = await readKeptClassification(view, { ...pin, offset }, signal);
+      verify(answer);
+      const page = answer.page;
+      if (
+        page?.part !== part ||
+        page.about !== about ||
+        page.offset !== offset ||
+        page.items.length > CLASSIFICATION_PAGE_SIZE
+      )
+        throw changed();
+      const index = page.items.findIndex((row) => 'iri' in row && row.iri === iri);
+      if (index >= 0) {
+        offset += index;
+        break;
+      }
+      if (
+        !page.items.length ||
+        page.nextOffset !== offset + page.items.length ||
+        page.nextOffset >= CLASSIFICATION_DISPLAY_CAP
+      )
+        throw changed();
+      offset = page.nextOffset;
+    }
+  }
+  const answer = await readKeptClassification(
+    view,
+    { ...pin, offset, limit: 1, justify: iri },
+    signal,
+  );
+  verify(answer);
+  const { page, justification } = answer;
+  if (
+    (part === 'status'
+      ? answer.entity?.iri !== about ||
+        !answer.entity.unsatisfiable ||
+        iri !== 'http://www.w3.org/2002/07/owl#Nothing'
+      : page?.part !== part ||
+        page.about !== about ||
+        page.offset !== offset ||
+        page.items.length !== 1 ||
+        (page.items[0] as ClassificationName).iri !== iri) ||
+    !Array.isArray(justification) ||
+    justification.length > 256 ||
+    justification.some((a) => typeof a !== 'string')
+  )
+    throw changed();
+  return justification;
 }

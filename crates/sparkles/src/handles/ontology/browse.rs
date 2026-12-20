@@ -36,7 +36,7 @@
 //! # Ok::<_, sparkles::Error>(())
 //! ```
 
-mod individuals;
+pub(super) mod individuals;
 mod materialized;
 mod materialized_tree;
 pub use individuals::{IndividualGroup, IndividualNode, Individuals, IndividualsRequest};
@@ -523,6 +523,11 @@ impl Ontologies {
         h: &HierarchyRequest,
         opts: &QueryOptions,
     ) -> Result<Hierarchy> {
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.hierarchy(effective, h, controls)
+            });
+        }
         if h.limit == 0 || h.limit > MAX_LIMIT {
             return Err(Error::invalid(format!(
                 "limit must be an integer from 1 to {MAX_LIMIT}"
@@ -651,6 +656,11 @@ impl Ontologies {
         t: &TermRequest,
         opts: &QueryOptions,
     ) -> Result<TermPage> {
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.term(effective, t, controls)
+            });
+        }
         if t.mentions > MAX_MENTIONS {
             return Err(Error::invalid(format!(
                 "mentions must be an integer from 0 to {MAX_MENTIONS}"

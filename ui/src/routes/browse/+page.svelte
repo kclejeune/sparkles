@@ -131,16 +131,10 @@
   import ReasoningTelemetry from '$components/ReasoningTelemetry.svelte';
   import UnsatDebugger from '$components/UnsatDebugger.svelte';
   import WhyDrawer, { type WhyDrawerTarget } from '$components/WhyDrawer.svelte';
+  import { comparisonProof } from '$lib/classification-read';
   import { InferredPins } from '$lib/inferred-read';
   import type { InferredKind } from '$lib/inferred-tree.svelte';
-  import {
-    buildClassJustificationInputs,
-    classJustificationScopeNotice,
-    mergeHierarchyDiff,
-    OWL_EQUIVALENT_CLASS,
-    RDFS_SUBCLASS_OF,
-    type HierarchyViewMode,
-  } from '$lib/reasoning-ux';
+  import { mergeHierarchyDiff, type HierarchyViewMode } from '$lib/reasoning-ux';
   import StatChips from '$components/StatChips.svelte';
   import LeadBlock from '$components/browse/LeadBlock.svelte';
   import PageActions from '$components/PageActions.svelte';
@@ -621,6 +615,14 @@
   let browseClassifyError = $state<string | null>(null);
   let browseClassifyKey = '';
   let browseClassifyCtl: AbortController | null = null;
+  const comparisonWhy = $derived(
+    comparisonProof(
+      target,
+      { graph, imports: sel.imports ?? true },
+      term?.commit,
+      browseClassification,
+    ),
+  );
   let whyTarget = $state<WhyDrawerTarget | null>(null);
 
   $effect(() => {
@@ -630,6 +632,7 @@
       browseClassifyCtl?.abort();
       browseClassifyCtl = null;
       browseClassification = null;
+      whyTarget = null;
       browseClassifyError = null;
       browseClassifying = false;
     }
@@ -1794,6 +1797,7 @@
                 />
               {/snippet}
               <TermAxioms
+                onwhy={(t) => (whyTarget = t)}
                 kind={editorKind}
                 iri={term.iri}
                 {groups}
@@ -2039,32 +2043,16 @@
                                   ? 'Unsatisfiable (Propagated)'
                                   : 'Unsatisfiable'}
                             </span>
-                            <button
-                              type="button"
-                              class="btn xs ghost"
-                              onclick={(e) => {
-                                whyTarget = {
-                                  opener: e.currentTarget,
-                                  kind: 'class',
-                                  classIri: term!.iri,
-                                  commit: term!.commit,
-                                  profile: 'owl-rl',
-                                  inputs: buildClassJustificationInputs(graph, sel.imports),
-                                  scopeNotice: classJustificationScopeNotice(
-                                    browseClassification?.tier,
-                                    graph,
-                                    sel.imports,
-                                  ),
-                                  title: 'Why is this class unsatisfiable?',
-                                  subtitle:
-                                    termDiffMeta?.unsatRole === 'root'
-                                      ? 'Root unsatisfiable cause'
-                                      : termDiffMeta?.unsatRole === 'downstream'
-                                        ? 'Propagated unsatisfiable class'
-                                        : 'Minimal asserted support axioms',
-                                };
-                              }}>Why?</button
-                            >
+                            {#if comparisonWhy}
+                              <button
+                                type="button"
+                                class="btn xs ghost"
+                                onclick={(e) => {
+                                  if (comparisonWhy)
+                                    whyTarget = comparisonWhy(e.currentTarget, term!.iri);
+                                }}>Why?</button
+                              >
+                            {/if}
                           </div>
                         {/if}
                         {#if termDiffMeta?.newParents.length}
@@ -2076,22 +2064,21 @@
                               {#each termDiffMeta.newParents as sup (sup)}
                                 <li>
                                   <a href={hrefOf(sup)} title={sup}>{linker.name(sup)}</a>
-                                  <button
-                                    type="button"
-                                    class="btn xs ghost"
-                                    onclick={(e) => {
-                                      whyTarget = {
-                                        opener: e.currentTarget,
-                                        kind: 'triple',
-                                        badge: 'Inferred SubClassOf',
-                                        triple: {
-                                          s: { type: 'uri', value: term!.iri },
-                                          p: { type: 'uri', value: RDFS_SUBCLASS_OF },
-                                          o: { type: 'uri', value: sup },
-                                        },
-                                      };
-                                    }}>Why?</button
-                                  >
+                                  {#if comparisonWhy}
+                                    <button
+                                      type="button"
+                                      class="btn xs ghost"
+                                      onclick={(e) => {
+                                        if (comparisonWhy)
+                                          whyTarget = comparisonWhy(
+                                            e.currentTarget,
+                                            term!.iri,
+                                            'parents',
+                                            sup,
+                                          );
+                                      }}>Why?</button
+                                    >
+                                  {/if}
                                 </li>
                               {/each}
                             </ul>
@@ -2105,22 +2092,21 @@
                               {#each termDiffMeta.equivalents as eq (eq)}
                                 <li>
                                   <a href={hrefOf(eq)} title={eq}>{linker.name(eq)}</a>
-                                  <button
-                                    type="button"
-                                    class="btn xs ghost"
-                                    onclick={(e) => {
-                                      whyTarget = {
-                                        opener: e.currentTarget,
-                                        kind: 'triple',
-                                        badge: 'Inferred EquivalentTo',
-                                        triple: {
-                                          s: { type: 'uri', value: term!.iri },
-                                          p: { type: 'uri', value: OWL_EQUIVALENT_CLASS },
-                                          o: { type: 'uri', value: eq },
-                                        },
-                                      };
-                                    }}>Why?</button
-                                  >
+                                  {#if comparisonWhy}
+                                    <button
+                                      type="button"
+                                      class="btn xs ghost"
+                                      onclick={(e) => {
+                                        if (comparisonWhy)
+                                          whyTarget = comparisonWhy(
+                                            e.currentTarget,
+                                            term!.iri,
+                                            'equivalents',
+                                            eq,
+                                          );
+                                      }}>Why?</button
+                                    >
+                                  {/if}
                                 </li>
                               {/each}
                             </ul>
@@ -2143,27 +2129,11 @@
                             nameOf={(i) => linker.name(i)}
                             compact
                             onopen={(i) => void goto(hrefOf(i))}
-                            onjustify={(i, role, opener) => {
-                              whyTarget = {
-                                opener,
-                                kind: 'class',
-                                classIri: i,
-                                commit: term!.commit,
-                                profile: 'owl-rl',
-                                inputs: buildClassJustificationInputs(graph, sel.imports),
-                                scopeNotice: classJustificationScopeNotice(
-                                  browseClassification?.tier,
-                                  graph,
-                                  sel.imports,
-                                ),
-                                title:
-                                  browseDiff?.unsatReport.clustered === false
-                                    ? 'Unsatisfiable class justification'
-                                    : role === 'root'
-                                      ? 'Root unsatisfiable class justification'
-                                      : 'Propagated unsatisfiable class justification',
-                              };
-                            }}
+                            onjustify={comparisonWhy
+                              ? (i, _role, opener) => {
+                                  if (comparisonWhy) whyTarget = comparisonWhy(opener, i);
+                                }
+                              : undefined}
                           />
                         {/if}
                         {#if !termDiffMeta?.newParents.length && !termDiffMeta?.equivalents.length && !termDiffMeta?.unsatisfiable}

@@ -4315,3 +4315,80 @@ fn terminology_gate_streams_mapped_assertions_without_retaining_witnesses() {
     let work = classify::file_working(&options);
     classify::check_terminology(&opened, &options, &work).unwrap();
 }
+
+#[test]
+fn fetched_reads_enforce_policy_and_use_the_post_load_commit() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/import.ttl", listener.local_addr().unwrap());
+    let ds = dataset(&format!(":o a owl:Ontology ; owl:imports <{url}> ."));
+    let before = ds.snapshot().commit;
+    let req = OntologyRequest {
+        imports: ImportMode::Fetch,
+        ..Default::default()
+    };
+    let mut opts = QueryOptions::default();
+    let h = ds.ontology();
+    assert!(h.open(&req, &opts).is_err());
+    opts.outbound.allow_private = true;
+    let historical = OntologyRequest {
+        at: Some(crate::history::At::Commit(before)),
+        ..req.clone()
+    };
+    assert!(h.open(&historical, &opts).is_err());
+    let mut restricted = opts.clone();
+    restricted.graphs = Some(Arc::new(GraphAccess::graphs(Graphs::All, Graphs::All)));
+    assert!(h.open(&req, &restricted).is_err());
+    assert_eq!(ds.snapshot().commit, before);
+    let service = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        assert!(buf[..n].starts_with(b"GET /import.ttl "));
+        let body = "<urn:remote> a <http://www.w3.org/2002/07/owl#Class> .";
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/turtle\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    });
+    let opened = h.open(&req, &opts).unwrap();
+    assert!(opened.snapshot.commit > before);
+    service.join().unwrap();
+    assert_eq!(opened.snapshot.commit, ds.snapshot().commit);
+    assert_eq!(
+        opened.summary().entities[&sparkles_owl::EntityKind::Class],
+        1
+    );
+    let answer = wire::call(
+        &ds,
+        "entities",
+        &serde_json::json!({"imports":"fetch"}),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(answer["fetchedImports"], serde_json::json!([]));
+    assert_eq!(answer["commit"], opened.snapshot.commit);
+}
+
+/// Run with the N-Triples output of ui/scripts/perf-gen-taxon.mjs --classes 1000000.
+#[test]
+#[ignore = "requires SPARKLES_TAXON_MILLION and a large mapping budget"]
+fn million_class_mapping_is_reused_within_the_cache_budget() {
+    let path = std::env::var_os("SPARKLES_TAXON_MILLION").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    ds.load_file(path).unwrap();
+    let h = ds.ontology();
+    let req = OntologyRequest::default();
+    let opts = QueryOptions::default();
+    let first = h.open(&req, &opts).unwrap();
+    eprintln!(
+        "{} terminology triples, {} retained bytes",
+        first.ontology.triples.len(),
+        first.inner.retained_bytes
+    );
+    assert_eq!(first.summary().entities[&EntityKind::Class], 1_000_000);
+    assert!(first.inner.retained_bytes <= CACHE_MAX_BYTES);
+    let second = h.open(&req, &opts).unwrap();
+    assert!(second.cached && Arc::ptr_eq(&first.inner, &second.inner));
+}

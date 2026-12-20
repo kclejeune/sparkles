@@ -70,6 +70,108 @@ pub(super) fn take_scan_rows() -> BTreeMap<String, usize> {
     SCAN_ROWS.with(|rows| std::mem::take(&mut *rows.borrow_mut()))
 }
 
+// One bounded set of lexical postings per exact ontology cache entry.
+// A new commit always starts empty, even when its terminology was reused.
+// Typed-only requests populate just their POS range. Discovery already sees
+// every membership and can retain all ranges, including the empty key.
+type Postings = BTreeMap<String, Id>;
+pub(in crate::handles::ontology) struct Memberships {
+    only: Option<String>,
+    buckets: BTreeMap<String, (Option<Id>, Postings)>,
+    memory: crate::reasoning::memory::Memory,
+}
+
+impl Memberships {
+    fn new(s: &Scope, q: &IndividualsRequest) -> Option<Self> {
+        if s._prepared.is_some() || !s.snap.cacheable || s.opts.no_cache {
+            return None;
+        }
+        let mut memory = crate::reasoning::memory::Memory::query(&s.opts);
+        let initial = 512 + q.class.as_ref().map_or(0, |c| c.len() as u64);
+        if initial > 64 << 20 {
+            return None;
+        }
+        memory.grow(initial).ok()?;
+        Some(Self {
+            only: q.class.clone(),
+            buckets: BTreeMap::new(),
+            memory,
+        })
+    }
+
+    fn record(index: &mut Option<Self>, s: &Scope, key: &str, class: Option<Id>, id: Id) {
+        let Some(m) = index else {
+            return;
+        };
+        let name = s.iri(id);
+        // Conservative B-tree node allowance, including mostly empty buckets.
+        let cost = 192
+            + name.len()
+            + if m.buckets.contains_key(key) {
+                0
+            } else {
+                1536 + key.len()
+            };
+        if m.memory.bytes().saturating_add(cost as u64) > 64 << 20
+            || m.memory.grow(cost as u64).is_err()
+        {
+            *index = None;
+            return;
+        }
+        let bucket = match m.buckets.get_mut(key) {
+            Some(b) => b,
+            None => m
+                .buckets
+                .entry(key.to_owned())
+                .or_insert_with(|| (class, BTreeMap::new())),
+        };
+        bucket.1.insert(name, id);
+    }
+
+    fn page(
+        &self,
+        s: &mut Scope,
+        o: &read::Ontology,
+        q: &IndividualsRequest,
+        result: &mut Individuals,
+    ) -> Result<()> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let range = (q.after.as_deref().map_or(Unbounded, Excluded), Unbounded);
+        if q.class.is_some() || q.untyped {
+            let Some((_, bucket)) = self.buckets.get(q.class.as_deref().unwrap_or("")) else {
+                return Ok(());
+            };
+            result.total = bucket.len();
+            for (key, &id) in bucket.range::<str, _>(range).take(q.limit + 1) {
+                check(&s.opts)?;
+                if result.individuals.len() == q.limit {
+                    result.next = result.individuals.last().map(|i| i.name.iri.clone());
+                    break;
+                }
+                let types = s.individual_types(o, id)?;
+                debug_assert_eq!(*key, s.iri(id));
+                result.individuals.push(s.individual_node(id, &types)?);
+            }
+        } else {
+            result.total = self.buckets.len();
+            let mut prev = None;
+            for (key, (class, bucket)) in self.buckets.range::<str, _>(range).take(q.limit + 1) {
+                check(&s.opts)?;
+                if result.groups.len() == q.limit {
+                    result.next = prev;
+                    break;
+                }
+                prev = Some(key.clone());
+                result.groups.push(IndividualGroup {
+                    class: class.map(|c| s.name(c)).transpose()?,
+                    total: Some(bucket.len()),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 fn keep_member(
     s: &Scope,
     id: Id,
@@ -94,6 +196,11 @@ impl Ontologies {
         q: &IndividualsRequest,
         opts: &QueryOptions,
     ) -> Result<Individuals> {
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.individuals(effective, q, controls)
+            });
+        }
         if q.limit == 0 || q.limit > MAX_LIMIT {
             return Err(Error::invalid(format!(
                 "limit must be an integer from 1 to {MAX_LIMIT}"
@@ -164,6 +271,28 @@ impl Ontologies {
             self.verify_browse_source(&s)?;
             return Ok(result);
         }
+        let cacheable = s._prepared.is_none() && !s.opts.no_cache && s.snap.cacheable;
+        let matches = |entry: &super::super::CacheEntry| {
+            entry.commit == o.snapshot.commit
+                && entry.generation == o.snapshot.generation.name
+                && Arc::ptr_eq(&entry.inner, &o.inner)
+                && entry.graphs == o.graphs
+        };
+        if cacheable {
+            let cached = self
+                .lock_cache(&s.opts)?
+                .iter()
+                .find(|e| matches(e))
+                .and_then(|e| e.individuals.clone());
+            if let Some(index) = cached
+                && (index.only.is_none() || index.only == q.class)
+            {
+                index.page(&mut s, &o.ontology, q, &mut result)?;
+                self.verify_browse_source(&s)?;
+                return Ok(result);
+            }
+        }
+        let mut building = Memberships::new(&s, q);
         let members = q.class.is_some() || q.untyped;
         let mut page = BTreeMap::<String, Id>::new();
         let mut groups = BTreeMap::<String, (Option<Id>, usize)>::new();
@@ -201,7 +330,9 @@ impl Ontologies {
                         class_eligible = Some(eligible);
                         eligible
                     };
-                    if eligible && s.is_individual(&o.ontology, quad[0])? {
+                    // The visible class assertion itself proves membership.
+                    if eligible {
+                        Memberships::record(&mut building, s, class, Some(t), quad[0]);
                         keep_member(s, quad[0], q, &mut result.total, &mut page);
                     }
                     Ok(())
@@ -210,47 +341,77 @@ impl Ontologies {
         } else {
             let mut visit = |s: &mut Scope, id: Id| -> Result<()> {
                 let types = s.individual_types(&o.ontology, id)?;
-                if q.untyped {
-                    if types.is_empty() {
-                        keep_member(s, id, q, &mut result.total, &mut page);
-                    }
-                } else {
-                    let keys: Vec<(String, Option<Id>)> = if types.is_empty() {
-                        vec![(String::new(), None)]
-                    } else {
-                        types.iter().map(|t| (s.iri(*t), Some(*t))).collect()
-                    };
-                    for (key, id) in keys {
-                        groups.entry(key).or_insert((id, 0)).1 += 1;
+                let mut add = |key: String, class| -> Result<()> {
+                    Memberships::record(&mut building, s, &key, class, id);
+                    if !q.untyped {
+                        groups.entry(key).or_insert((class, 0)).1 += 1;
                         if groups.len() > MAX_GROUPS {
                             return Err(Error::invalid(format!(
                                 "individual type buckets exceed {MAX_GROUPS}"
                             )));
                         }
                     }
+                    Ok(())
+                };
+                if types.is_empty() {
+                    add(String::new(), None)?;
+                    if q.untyped {
+                        keep_member(s, id, q, &mut result.total, &mut page);
+                    }
+                } else {
+                    for t in types {
+                        add(s.iri(t), Some(t))?;
+                    }
                 }
                 Ok(())
             };
-            // Enumerate each named node once without retaining the whole signature:
-            // subjects first, then object-only resources. Eligibility uses the same
-            // mapper as F21's entity/accessor routes, including untyped assertions.
-            for perm in [Perm::Spo, Perm::Osp] {
-                let mut last = None;
-                s.visit(perm, &[], |s, quad| {
-                    let id = if perm == Perm::Spo { quad[0] } else { quad[2] };
-                    if last == Some(id) {
-                        return Ok(());
+            // Most objects here are labels and a small vocabulary of types. Keep
+            // distinct named objects while enumerating subjects, so discovery needs
+            // only one full scan. Fall back to ordered OSP if scratch runs out.
+            let mut scratch = crate::reasoning::memory::Memory::query(&s.opts);
+            let mut objects = Some(BTreeSet::new());
+            let mut last = None;
+            s.visit(Perm::Spo, &[], |s, quad| {
+                let id = quad[2];
+                if let Some(set) = &mut objects
+                    && s.snap.term_kind(id) == TermKind::Iri
+                    && !set.contains(&id)
+                {
+                    if set.len() >= 65_536 || scratch.grow(64).is_err() {
+                        objects = None;
+                        scratch.shrink_to(0);
+                    } else {
+                        set.insert(id);
                     }
+                }
+                let id = quad[0];
+                if last != Some(id) {
                     last = Some(id);
-                    if s.snap.term_kind(id) != TermKind::Iri {
-                        return Ok(());
-                    }
-                    if perm == Perm::Osp && !s.quads(Perm::Spo, &[id.0], 1)?.is_empty() {
-                        return Ok(());
-                    }
-                    if s.is_individual(&o.ontology, id)? {
+                    if s.snap.term_kind(id) == TermKind::Iri && s.is_individual(&o.ontology, id)? {
                         visit(s, id)?;
                     }
+                }
+                Ok(())
+            })?;
+            let mut object_only = |s: &mut Scope, id: Id| -> Result<()> {
+                check(&s.opts)?;
+                if s.quads(Perm::Spo, &[id.0], 1)?.is_empty() && s.is_individual(&o.ontology, id)? {
+                    visit(s, id)?;
+                }
+                Ok(())
+            };
+            if let Some(objects) = objects {
+                for id in objects {
+                    object_only(&mut s, id)?;
+                }
+            } else {
+                let mut last = None;
+                s.visit(Perm::Osp, &[], |s, quad| {
+                    let id = quad[2];
+                    if last != Some(id) && s.snap.term_kind(id) == TermKind::Iri {
+                        object_only(s, id)?;
+                    }
+                    last = Some(id);
                     Ok(())
                 })?;
             }
@@ -284,6 +445,21 @@ impl Ontologies {
             }
         }
         self.verify_browse_source(&s)?;
+        if let Some(mut index) = building
+            && index.buckets.len() <= MAX_GROUPS
+            && (self.ds.pool().is_some_and(|pool| {
+                super::super::kept::admit_cached_memory(&s.opts, pool, &mut index.memory)
+            }) || (self.ds.pool().is_none() && s.opts.grant.is_none() && s.opts.pool.is_none()))
+        {
+            let mut cache = self.lock_cache(&s.opts)?;
+            if let Some(entry) = cache.iter_mut().find(|e| matches(e))
+                && entry.individuals.as_ref().is_none_or(|m| m.only.is_some())
+            {
+                let previous = entry.individuals.replace(Arc::new(index));
+                drop(cache);
+                drop(previous);
+            }
+        }
         Ok(result)
     }
 }
@@ -296,27 +472,41 @@ impl Scope {
         prefix: &[u64],
         mut f: impl FnMut(&mut Self, [Id; 4]) -> Result<()>,
     ) -> Result<()> {
+        self.visit_until(perm, prefix, |s, q| {
+            f(s, q)?;
+            Ok(true)
+        })
+    }
+
+    fn visit_until(
+        &mut self,
+        perm: Perm,
+        prefix: &[u64],
+        mut f: impl FnMut(&mut Self, [Id; 4]) -> Result<bool>,
+    ) -> Result<()> {
         let snap = self.snap.clone();
         let mut n = 0usize;
         check(&self.opts)?;
         snap.scan(perm, prefix, |chunk| {
-            let mut each = |quad: [Id; 4]| -> Result<()> {
+            let mut each = |quad: [Id; 4]| -> Result<bool> {
                 n += 1;
                 if n.is_multiple_of(1024) {
                     check(&self.opts)?;
                 }
                 if self.graphs.contains_key(&quad[3]) {
-                    f(self, quad)?;
+                    return f(self, quad);
                 }
-                Ok(())
+                Ok(true)
             };
             match chunk {
                 Chunk::Block(b, start, end) => {
                     for i in start..end {
-                        each(perm.to_quad(&b.key(i)))?;
+                        if !each(perm.to_quad(&b.key(i)))? {
+                            return Ok(false);
+                        }
                     }
                 }
-                Chunk::Row(key) => each(perm.to_quad(&key))?,
+                Chunk::Row(key) => return each(perm.to_quad(&key)),
             }
             Ok(true)
         })?;
@@ -339,19 +529,16 @@ impl Scope {
         // terminology's signature. Check both ends of property/equality assertions.
         let mut found = false;
         for perm in [Perm::Spo, Perm::Osp] {
-            self.visit(perm, &[id.0], |s, quad| {
-                if found {
-                    return Ok(());
-                }
+            self.visit_until(perm, &[id.0], |s, quad| {
                 let Some(triple) = triple_of(&s.snap, &quad) else {
-                    return Ok(());
+                    return Ok(true);
                 };
                 if let Some(ax) = o.map_assertion(&triple) {
                     found = ax.signature().iter().any(|e| {
                         e.kind() == EntityKind::NamedIndividual && e.iri().as_str() == iri
                     });
                 }
-                Ok(())
+                Ok(!found)
             })?;
             if found {
                 break;

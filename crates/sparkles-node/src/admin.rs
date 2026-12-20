@@ -611,6 +611,8 @@ impl NativeDataset {
         };
         // a classification writes only when it names a target graph
         let write = writes(&op)
+            || (op.starts_with("ontology.")
+                && a.get("imports").and_then(|v| v.as_str()) == Some("fetch"))
             || (op == "ontology.classify" && a.get("target").is_some_and(|t| !t.is_null()));
         let shared = self.get(write)?;
         if op.starts_with("branches.") {
