@@ -26,6 +26,7 @@ use oxrdf::vocab::rdf;
 use oxrdf::{GraphName, Literal, NamedNode, Term};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
+use sparkles_core::access::triples::support::{Registration, Supports};
 use sparkles_core::history::At;
 use sparkles_core::id::Id;
 use sparkles_core::index::Perm;
@@ -48,19 +49,23 @@ impl std::ops::Deref for ProofSlot {
 
 impl CacheSlot {
     fn take_kept(&mut self) -> Option<Kept> {
-        self.registration = None;
-        self.kept.take()
+        let kept = self.kept.take()?;
+        if let Some(registration) = &kept.registration {
+            registration.set_provider(None);
+        }
+        Some(kept)
     }
 
     fn install(&mut self, slot: &Arc<ProofSlot>, k: Kept) -> Option<Kept> {
-        let provider: Arc<dyn sparkles_core::access::triples::support::Supports> = slot.clone();
-        self.registration = sparkles_core::access::triples::support::register(&k.snap, &provider);
+        if let Some(registration) = &k.registration {
+            let provider: Arc<dyn Supports> = slot.clone();
+            registration.set_provider(Some(&provider));
+        }
         self.kept.replace(k)
     }
 }
 
 struct CacheSlot {
-    registration: Option<sparkles_core::access::triples::support::Registration>,
     kept: Option<Kept>,
     /// the state of the last `shacl-af` run: a run of either kind replaces the other's
     shacl: Option<ShaclEntry>,
@@ -116,7 +121,6 @@ impl Cache {
     pub fn new(max_triples: usize) -> Cache {
         Cache {
             kept: Arc::new(ProofSlot(Mutex::new(CacheSlot {
-                registration: None,
                 kept: None,
                 shacl: None,
                 generation: 0,
@@ -749,6 +753,7 @@ enum Taken {
 }
 
 pub(crate) struct Kept {
+    registration: Option<Registration>,
     dataset_id: uuid::Uuid,
     branch_id: uuid::Uuid,
     /// the commit the closure is the materialization of
@@ -1921,6 +1926,7 @@ fn delta_changes(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn keep(
     store: &Store,
+    registration: Option<Registration>,
     cache: Option<&Cache>,
     receipt: &sparkles_core::commit::Receipt,
     before: &Arc<Snapshot>,
@@ -2038,6 +2044,7 @@ pub(crate) fn keep(
     debug_assert_eq!(prepared.bytes(), 0);
     drop(prepared);
     cache.put(Kept {
+        registration,
         dataset_id: store.dataset_id(),
         branch_id: store.branch_id(),
         commit: receipt.commit.seq,

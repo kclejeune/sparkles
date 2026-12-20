@@ -19,36 +19,63 @@ pub trait Supports: Send + Sync {
     ) -> Result<()>;
 }
 
-// A weak reference per active closure. A cache replacement must never extend
-// the lifetime of a snapshot, its budget or its rules.
-type Providers = FxHashMap<SnapshotContentKey, (u64, Weak<dyn Supports>)>;
-static PROVIDERS: LazyLock<parking_lot::Mutex<Providers>> = LazyLock::new(Default::default);
-
-/// A publication owns its entry. Removing a displaced closure must not
-/// unregister its successor, even if both publish at the very same commit.
-pub struct Registration {
+// One current rule program per store, even when two programs publish
+// exactly the same RDF. The results UID belongs to the store's own view.
+struct Publication {
     key: SnapshotContentKey,
     id: u64,
+    provider: Option<Weak<dyn Supports>>,
+}
+
+type Providers = FxHashMap<u64, Publication>;
+static PROVIDERS: LazyLock<parking_lot::Mutex<Providers>> = LazyLock::new(Default::default);
+
+/// Owns the right to serve proofs for one successful materialization.
+/// An older cache cannot regain that right by restoring a detached closure.
+pub struct Registration {
+    store: u64,
+    id: u64,
+}
+
+impl Registration {
+    pub fn set_provider(&self, provider: Option<&Arc<dyn Supports>>) {
+        if let Some(current) = PROVIDERS.lock().get_mut(&self.store)
+            && current.id == self.id
+        {
+            current.provider = provider.map(Arc::downgrade);
+        }
+    }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
         let mut providers = PROVIDERS.lock();
-        if providers
-            .get(&self.key)
-            .is_some_and(|(id, _)| *id == self.id)
-        {
-            providers.remove(&self.key);
+        if providers.get(&self.store).is_some_and(|p| p.id == self.id) {
+            providers.remove(&self.store);
         }
     }
 }
 
-pub fn register(snapshot: &Snapshot, provider: &Arc<dyn Supports>) -> Option<Registration> {
+/// Retire the previous proofs before attempting to keep the new closure.
+/// Without a replacement, the store stays closed to supported inference reads.
+pub fn publish(snapshot: &Snapshot) -> Option<Registration> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let key = GuardSnapshot::new(snapshot).content_key()?;
+    let store = snapshot.results.uid();
+    let mut providers = PROVIDERS.lock();
+    let Some(key) = GuardSnapshot::new(snapshot).content_key() else {
+        providers.remove(&store);
+        return None;
+    };
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    PROVIDERS.lock().insert(key, (id, Arc::downgrade(provider)));
-    Some(Registration { key, id })
+    providers.insert(
+        store,
+        Publication {
+            key,
+            id,
+            provider: None,
+        },
+    );
+    Some(Registration { store, id })
 }
 
 /// A mask keeps the results identity of its source. Look up that identity
@@ -62,7 +89,13 @@ pub(super) fn generation(access: &GraphAccess, snap: &Snapshot) -> Option<u64> {
         generation_uid: snap.generation.uid,
         commit: snap.commit,
     };
-    Some(PROVIDERS.lock().get(&key).map_or(0, |(id, _)| *id))
+    Some(
+        PROVIDERS
+            .lock()
+            .get(&key.results_uid)
+            .filter(|p| p.key == key && p.provider.is_some())
+            .map_or(0, |p| p.id),
+    )
 }
 
 pub(super) fn validate(access: &GraphAccess, snap: &Snapshot, expected: Option<u64>) -> Result<()> {
@@ -109,11 +142,11 @@ pub(super) fn filter(
     // mask is being built must never add visible facts to that mask.
     let provider = GuardSnapshot::new(snap).content_key().and_then(|key| {
         let providers = PROVIDERS.lock();
-        let (id, weak) = providers.get(&key)?;
-        if Some(*id) != expected {
+        let current = providers.get(&key.results_uid)?;
+        if current.key != key || Some(current.id) != expected {
             return None;
         }
-        weak.upgrade().map(|p| (key, p))
+        current.provider.as_ref()?.upgrade().map(|p| (key, p))
     });
     if let Some((key, provider)) = provider {
         provider.with_proofs(key, access, hidden, prep, &mut scan)?;
@@ -127,4 +160,50 @@ pub(super) fn filter(
         crate::access::preparation::sort_keys(hidden, prep)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::Graphs;
+    use crate::store::{Store, StoreOptions};
+
+    struct Proofs;
+
+    impl Supports for Proofs {
+        fn with_proofs(
+            &self,
+            _: SnapshotContentKey,
+            _: &GraphAccess,
+            _: &[Key],
+            _: &Preparation,
+            _: &mut Visit<'_>,
+        ) -> Result<()> {
+            unreachable!("publication checks never read proofs")
+        }
+    }
+
+    #[test]
+    fn uncached_publication_retires_only_its_store_and_cannot_be_undone_by_restore() {
+        let a = Store::in_memory(StoreOptions::default()).snapshot();
+        let b = Store::in_memory(StoreOptions::default()).snapshot();
+        let access = GraphAccess::graphs(Graphs::All.supported(), Graphs::none());
+        let provider: Arc<dyn Supports> = Arc::new(Proofs);
+        let old = publish(&a).unwrap();
+        let other = publish(&b).unwrap();
+        old.set_provider(Some(&provider));
+        other.set_provider(Some(&provider));
+        assert_eq!(generation(&access, &a), Some(old.id));
+
+        drop(publish(&a));
+        old.set_provider(Some(&provider));
+        assert_eq!(generation(&access, &a), Some(0));
+        assert_eq!(generation(&access, &b), Some(other.id));
+
+        let current = publish(&a).unwrap();
+        current.set_provider(Some(&provider));
+        old.set_provider(None);
+        drop(old);
+        assert_eq!(generation(&access, &a), Some(current.id));
+    }
 }

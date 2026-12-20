@@ -1072,7 +1072,7 @@ fn review_mask_follows_proof_replacement_at_the_same_commit() {
     change(&store, None, &[t("a", "public", "b")], &[]);
     change(&store, Some("agent"), &[t("a", "hidden", "b")], &[]);
     let cache = Cache::default();
-    let replace = |predicate: &str| {
+    let replace = |predicate: &str, cache: Option<&Cache>| {
         let profile = Profile::Rules(format!(
             "@prefix ex: <http://ex.org/>. [r: (?x ex:{predicate} ?y) -> (?x ex:result ?y)]"
         ));
@@ -1090,15 +1090,12 @@ fn review_mask_follows_proof_replacement_at_the_same_commit() {
             &store,
             &profile,
             &Extras::default(),
-            Incremental {
-                since: None,
-                cache: Some(&cache),
-            },
+            Incremental { since: None, cache },
             &opts,
         )
         .unwrap();
     };
-    replace("public");
+    replace("public", Some(&cache));
     let snap = store.snapshot();
     let id = |name: &str| snap.lookup_iri(iri(name).as_str()).unwrap();
     let q = [
@@ -1129,7 +1126,7 @@ fn review_mask_follows_proof_replacement_at_the_same_commit() {
     };
     let (old, old_checked) = masks();
     assert!(old.contains(&q).unwrap() && seen(&old_checked));
-    replace("hidden");
+    replace("hidden", Some(&cache));
     assert_eq!(snap.commit, store.snapshot().commit);
     let (new, new_checked) = masks();
     assert_eq!(
@@ -1138,9 +1135,25 @@ fn review_mask_follows_proof_replacement_at_the_same_commit() {
     );
     assert!(policy.masked(&old).is_err());
     assert!(policy.masked_controlled_read_only(&old, &prep).is_err());
-    replace("public");
+    replace("public", Some(&cache));
     let (live, live_checked) = masks();
     assert!(live.contains(&q).unwrap() && seen(&live_checked));
+    // A second materializer need not own the old cache. Its no-op RDF
+    // commit still replaces the rule program that justified this result.
+    replace("hidden", None);
+    assert_eq!(snap.commit, store.snapshot().commit);
+    assert!(cache.kept().is_some());
+    let (uncached, uncached_checked) = masks();
+    assert_eq!(
+        (uncached.contains(&q).unwrap(), seen(&uncached_checked)),
+        (false, false)
+    );
+    assert!(policy.masked(&live).is_err());
+    assert!(policy.masked_controlled_read_only(&live, &prep).is_err());
+
+    replace("public", Some(&cache));
+    let (restored, restored_checked) = masks();
+    assert!(restored.contains(&q).unwrap() && seen(&restored_checked));
     cache.clear();
     let (cleared, cleared_checked) = masks();
     assert!(!cleared.contains(&q).unwrap() && !seen(&cleared_checked));

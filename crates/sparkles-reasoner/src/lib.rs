@@ -4707,6 +4707,9 @@ fn finish(
     laps.lap("checks");
     // Capture the exact published snapshot atomically before the writer lock is released.
     let (receipt, committed_snap) = txn.commit_with_snapshot()?;
+    // A different program may produce identical RDF without advancing the
+    // commit. Its publication supersedes even proofs held by another cache.
+    let registration = sparkles_core::access::triples::support::publish(&committed_snap);
     drop(done.written.staging_held.take());
     if let Some(guard) = cache_guard {
         guard.disarm();
@@ -4858,6 +4861,7 @@ fn finish(
         {
             match maintain::keep(
                 store,
+                registration,
                 inc.cache,
                 &receipt,
                 snap,
