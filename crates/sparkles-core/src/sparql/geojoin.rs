@@ -399,6 +399,11 @@ mod on {
         filters: &mut Vec<Expr>,
         ctx: &Ctx,
     ) -> Result<()> {
+        // Neither the spatial index nor its delta contains virtual geometries.
+        // Leave the filter on the ordinary join of the visible scans.
+        if ctx.snap.derived_layer().is_some() {
+            return Ok(());
+        }
         let mut i = 0;
         while parts.len() >= 2 && i < filters.len() {
             let Some((a, b, shape)) = conjunct(&filters[i], ctx)? else {
@@ -970,7 +975,7 @@ mod on {
                     }
                     let est = ctx
                         .snap
-                        .count(p.scan.perm, &p.scan.prefix)
+                        .count_checked(p.scan.perm, &p.scan.prefix, &|| ctx.check())
                         .map_or(n.est, |c| c as f64);
                     let mut leaf = Node::leaf(
                         Kind::Scan(p.scan.clone()),
@@ -1022,6 +1027,9 @@ mod on {
     }
 
     pub(super) fn spatial_knn(n: Node, ctx: &Ctx) -> Result<Node> {
+        if ctx.snap.derived_layer().is_some() {
+            return Ok(n);
+        }
         let Kind::OrderBy {
             keys,
             limit: Some(k),
@@ -1827,7 +1835,7 @@ mod on {
     ) -> Result<Option<Node>> {
         use spargebra::algebra::{GraphPattern as GP, OrderExpression};
         let ctx = p.ctx;
-        if !ctx.opt.spatial_knn || ctx.calls_extensions {
+        if ctx.snap.derived_layer().is_some() || !ctx.opt.spatial_knn || ctx.calls_extensions {
             return Ok(None);
         }
 
@@ -2442,6 +2450,7 @@ mod tests {
             None,
         )])
         .unwrap();
+        s.compact().unwrap();
         s.enable_geo(GeoConfig {
             predicates: vec!["urn:west".into(), "urn:east".into()],
             ..Default::default()
@@ -2573,6 +2582,7 @@ mod tests {
     #[test]
     fn clean_wgs84_knn_eliminates_error_scan_at_plan_time() {
         let s = store();
+        s.compact().unwrap();
         s.enable_geo(GeoConfig::default()).unwrap();
         let snap = s.snapshot();
         // Without FILTER(BOUND(?d)), the clean WGS84 grid still sets errors=false.

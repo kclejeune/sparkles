@@ -229,7 +229,8 @@ impl Dataset {
         // classes: distinct subjects typed with each class over every graph, as the
         // build statistics count them; after updates, from one ordered pass over
         // POS[rdf:type], where a subject typed in several graphs counts once
-        let mut classes: Vec<(u64, u64)> = if snap.delta.is_empty() {
+        let base_only = snap.delta.is_empty() && snap.derived_layer().is_none();
+        let mut classes: Vec<(u64, u64)> = if base_only {
             gen_.stats.classes.clone()
         } else {
             let mut v: Vec<(u64, u64)> = Vec::new();

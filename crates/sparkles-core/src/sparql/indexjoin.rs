@@ -342,7 +342,11 @@ pub(super) fn index_join_for_first_rows(
     ctx: &Ctx,
     batch_rows: usize,
 ) -> Option<Node> {
-    if !ctx.opt.batched_join || ctx.max_rows_produced != u64::MAX {
+    // first_rows_fit bounds eager expansion from physical rows alone.
+    if ctx.snap.derived_layer().is_some()
+        || !ctx.opt.batched_join
+        || ctx.max_rows_produced != u64::MAX
+    {
         return None;
     }
     let offer = offer(drive, probe, ctx, false)?;
@@ -499,6 +503,57 @@ mod first_rows_admission_tests {
     use super::*;
     use crate::io::Source;
     use crate::store::{Store, StoreOptions};
+
+    #[test]
+    fn layer_only_probes_do_not_use_physical_bounds_or_bridge_virtual_gaps() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut txn = store.write_as(crate::commit::CommitKind::Reason);
+        let [p, a, b, c] = ["urn:p", "urn:a", "urn:b", "urn:c"]
+            .map(|iri| txn.intern_key(&crate::id::iri_key(iri)).unwrap().0);
+        let rows = (0..256)
+            .map(|i| [b, p, Id::from_i64(i).unwrap().0])
+            .collect();
+        txn.stage_derived(crate::store::DerivedFacts {
+            rows,
+            ..Default::default()
+        })
+        .unwrap();
+        txn.commit().unwrap();
+        let snap = store.snapshot();
+        assert!(snap.delta.is_empty());
+        let mut ctx = Ctx::new(snap.clone());
+        ctx.max_rows = 100;
+        let key = ctx.var("s");
+        let value = ctx.var("o");
+        let scan = ScanSpec {
+            perm: Perm::Pso,
+            prefix: vec![p],
+            cols: vec![(1, key), (2, value)],
+            eqs: Vec::new(),
+            graph: GraphFilter::Named,
+            graph_col: 3,
+            dedup: false,
+            src: None,
+        };
+        let mut probe = Node::leaf(Kind::Scan(scan), vec![key, value], 1.0, "probe".into());
+        probe.sorted = vec![key, value];
+        let mut table = Table::new(vec![key]);
+        table.cols[0].push(Id(b));
+        table.len = 1;
+        let driver = Node::leaf(Kind::Values(table), vec![key], 1.0, "driver".into());
+        let ranges = Ranges::Keys {
+            prefix: &[p],
+            keys: &[a, c],
+        };
+        let mut plain = Ctx::new(snap.asserted());
+        plain.max_rows = ctx.max_rows;
+        assert_eq!(plain.var("s"), key);
+        assert_eq!(plain.var("o"), value);
+        assert!(index_join_for_first_rows(&driver, &probe, &plain, 4096).is_some());
+        assert!(index_join_for_first_rows(&driver, &probe, &ctx, 4096).is_none());
+        assert_eq!(clusters(&plain, Perm::Pso, &ranges).0, [(0, 2)]);
+        assert_eq!(clusters(&ctx, Perm::Pso, &ranges).0, [(0, 1), (1, 2)]);
+    }
 
     #[test]
     fn first_rows_admission_uses_actual_fanout_and_unique_keys() {
@@ -1309,6 +1364,8 @@ fn clusters(ctx: &Ctx, perm: Perm, ranges: &Ranges) -> (Vec<(usize, usize)>, usi
     let pi = perm.index();
     let (ins, del) = (&ctx.snap.delta.ins[pi], &ctx.snap.delta.del[pi]);
     let delta = !ins.is_empty() || !del.is_empty();
+    // Even adjacent base blocks can enclose a large virtual product.
+    let layered = ctx.snap.derived_layer().is_some();
     let gallop = ctx.opt.gallop_index_join;
     let mut out = Vec::new();
     let mut blocks = 0;
@@ -1319,13 +1376,14 @@ fn clusters(ctx: &Ctx, perm: Perm, ranges: &Ranges) -> (Vec<(usize, usize)>, usi
         let (lo, hi) = ranges.get(i);
         let (b0, b1) = block_range(idx, &lo, &hi, at, gallop);
         at = (b0, b1);
-        let join = cur.is_some_and(|(_, _, c1, prev)| {
-            b0 <= c1
-                && !(delta && {
-                    let gap = (Bound::Excluded(prev), Bound::Excluded(lo));
-                    ins.intersects(gap) || del.intersects(gap)
-                })
-        });
+        let join = !layered
+            && cur.is_some_and(|(_, _, c1, prev)| {
+                b0 <= c1
+                    && !(delta && {
+                        let gap = (Bound::Excluded(prev), Bound::Excluded(lo));
+                        ins.intersects(gap) || del.intersects(gap)
+                    })
+            });
         match &mut cur {
             Some((_, _, c1, prev)) if join => {
                 *c1 = (*c1).max(b1);

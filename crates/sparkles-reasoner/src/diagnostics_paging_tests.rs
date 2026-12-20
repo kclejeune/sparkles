@@ -267,6 +267,8 @@ fn f16_delta_scan_stops_at_the_snapshot() {
 #[test]
 fn f16_ill_typed_list_waits_and_grows() {
     let s = ill_typed_store(5);
+    // Only the base vocabulary participates in the generation's cached list.
+    s.compact().unwrap();
     let snap = s.snapshot();
     let generation = snap.generation.clone();
     {

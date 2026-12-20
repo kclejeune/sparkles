@@ -41,7 +41,12 @@ fn rewrite(n: &Node, ctx: &Ctx) -> Result<Option<Node>> {
     else {
         return Ok(None);
     };
-    if !ctx.opt.vector_topk || keys.len() != 1 || keys[0].1 || !(1..=vector::MAX_K).contains(k) {
+    if ctx.snap.derived_layer().is_some()
+        || !ctx.opt.vector_topk
+        || keys.len() != 1
+        || keys[0].1
+        || !(1..=vector::MAX_K).contains(k)
+    {
         return Ok(None);
     }
     // BINDs (which drop no row) over one scan

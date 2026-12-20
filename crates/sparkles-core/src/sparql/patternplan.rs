@@ -82,7 +82,11 @@ impl PatternUse {
 /// The patterns for a plan over the graphs `gf` selects, when they give the scan's
 /// answer on this snapshot and view.
 pub fn usable(ctx: &Ctx, gf: &GraphFilter) -> Option<PatternUse> {
-    if !ctx.opt.predicate_patterns || ctx.rdfs.is_some() || ctx.snap.mask.is_some() {
+    if !ctx.opt.predicate_patterns
+        || ctx.rdfs.is_some()
+        || ctx.snap.mask.is_some()
+        || ctx.snap.derived_layer().is_some()
+    {
         return None;
     }
     let scope = match gf {

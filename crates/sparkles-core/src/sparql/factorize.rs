@@ -142,7 +142,7 @@ fn scan_node_from_spec(spec: ScanSpec, est: f64, desc: String) -> Node {
 
 fn probe_scan_rows(ctx: &Ctx, spec: &ScanSpec) -> f64 {
     ctx.snap
-        .count(spec.perm, &spec.prefix)
+        .count_checked(spec.perm, &spec.prefix, &|| ctx.check())
         .map_or(f64::INFINITY, |n| (n as f64).max(1.0))
 }
 

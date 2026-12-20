@@ -666,11 +666,9 @@ pub(crate) fn keep_shacl(
     let Some(cache) = cache else {
         return false;
     };
-    let snap = if receipt.committed {
-        committed_snap.clone()
-    } else {
-        before.clone()
-    };
+    // commit_with_snapshot returns the unchanged store base on a no-op.
+    // The evaluation view can carry the writer's local-only tier policy.
+    let snap = committed_snap.clone();
     if snap.commit != receipt.commit.seq || !Arc::ptr_eq(&snap.generation, &before.generation) {
         return false;
     }
@@ -1946,11 +1944,8 @@ pub(crate) fn keep(
     if closure.graph.live() > cache.max_triples.load(Ordering::Relaxed) {
         return Ok(false);
     }
-    let snap = if receipt.committed {
-        committed_snap.clone()
-    } else {
-        before.clone()
-    };
+    // As in keep_shacl, retain the store view even when the run wrote nothing.
+    let snap = committed_snap.clone();
     if snap.commit != receipt.commit.seq || !Arc::ptr_eq(&snap.generation, &before.generation) {
         return Ok(false);
     }
