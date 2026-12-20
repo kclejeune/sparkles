@@ -3789,6 +3789,35 @@ fn has_due_finds_an_older_due_retry_behind_newer_waiting_runs() {
 }
 
 #[test]
+fn queued_pages_skip_retained_history_and_survive_rebuild_and_cancellation() {
+    let ds = Dataset::memory();
+    configured(&ds);
+    let jobs = ds.jobs();
+    for i in 0..32 {
+        let run = submit(&ds, &i.to_string());
+        jobs.cancel(run.run, &admin()).unwrap();
+    }
+    let old = submit(&ds, "old");
+    let new = submit(&ds, "new");
+    *jobs.runtime().index.lock() = Default::default();
+    let queued = ListFilter {
+        state: Some(State::Queued),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let page = jobs.list_page(&queued, &admin(), None).unwrap();
+    assert_eq!(page.runs[0].id, new.run);
+    assert_eq!(jobs.runtime().index.lock().queued.len(), 2);
+    jobs.cancel(new.run, &admin()).unwrap();
+    let page = jobs.list_page(&queued, &admin(), page.next_cursor).unwrap();
+    assert_eq!(page.runs[0].id, old.run);
+    assert!(page.next_cursor.is_none());
+    let index = jobs.runtime().index.lock();
+    assert_eq!(index.queued.len(), 1);
+    assert_eq!(index.newest.len(), 34);
+}
+
+#[test]
 fn dispatch_and_inspection_cross_a_recovery_page_and_rebuild() {
     let ds = Dataset::memory();
     let jobs = ds.jobs();

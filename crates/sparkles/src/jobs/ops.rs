@@ -147,7 +147,19 @@ impl Submission {
         }
     }
 
-    /// The operation kind the idempotency key is scoped to (spec C26 §3).
+    /// The durable idempotency scope for submissions and replay (spec C26 §3).
+    fn operation(&self, ds: &crate::Dataset, caller: &Caller, revision: &str) -> Uuid {
+        operation_id(
+            ds.dataset_id(),
+            ds.store().branch_id(),
+            self.operation_kind(),
+            caller.principal.as_str(),
+            &self.definition,
+            revision,
+            &self.idempotency_key,
+        )
+    }
+
     fn operation_kind(&self) -> &'static str {
         if self.retry_of.is_some() {
             OPERATION_RETRY
@@ -1325,6 +1337,30 @@ impl Jobs {
         self.submit_with_delivery_authority(s, caller, true)
     }
 
+    /// A full webhook window may still return a durable receipt. Use the
+    /// exact submission scope and payload check, without ever staging a run
+    /// if the definition changed or the operation was collected.
+    #[doc(hidden)]
+    pub fn replay_git_import(&self, s: &Submission, caller: &Caller) -> Result<Option<Submitted>> {
+        let ds = self.main()?;
+        let (settings, _) = self.enabled_settings()?;
+        let Some(def) = settings.definitions.get(&s.definition) else {
+            return Ok(None);
+        };
+        if def.kind != super::KIND_GIT_IMPORT {
+            return Ok(None);
+        }
+        Self::may_submit(def, &s.definition, caller)?;
+        let op = s.operation(ds, caller, &def.revision());
+        let state = self.published()?;
+        let mut ledger = Ledger::new(&state);
+        let Some(found) = ledger.operation(op)? else {
+            return Ok(None);
+        };
+        self.replay(&mut ledger, found, &s.digest(), state.follows)
+            .map(Some)
+    }
+
     /// Submit with a credential that may or may not authorize durable delivery.
     /// The credential does not change the run's owner or idempotency key.
     pub fn submit_with_delivery_authority(
@@ -1407,15 +1443,7 @@ impl Jobs {
         let digest = s.digest();
         let revision = def.revision();
         let store = ds.store();
-        let op = operation_id(
-            ds.dataset_id(),
-            store.branch_id(),
-            s.operation_kind(),
-            caller.principal.as_str(),
-            &s.definition,
-            &revision,
-            key,
-        );
+        let op = s.operation(ds, caller, &revision);
         // A repeated key answers before anything is held or locked.
         {
             let state = self.published()?;
@@ -2951,8 +2979,12 @@ impl Jobs {
         let mut previous = None;
         let mut settings = None;
         let index = self.index(&state)?;
-        for &(seq, id) in index
-            .newest
+        let ordered = if filter.state == Some(State::Queued) {
+            &index.queued
+        } else {
+            &index.newest
+        };
+        for &(seq, id) in ordered
             .range(..(cursor.unwrap_or(u64::MAX), Uuid::nil()))
             .rev()
         {

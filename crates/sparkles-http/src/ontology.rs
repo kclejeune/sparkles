@@ -554,7 +554,36 @@ async fn axioms_read(
             limit,
             offset,
         };
-        let page = axiom_page(&o, &q, &opts).map_err(ontology_error)?;
+        let seq = o.snapshot.commit;
+        let id = ds.store.dataset_id();
+        let tag = conditional::etag(id, seq, &tag_format("owl", &req));
+        let pinned = fetched.is_none();
+        if pinned && !conditional::ontology_matches(&headers, id, seq, &tag) {
+            return Err(err_code(
+                StatusCode::PRECONDITION_FAILED,
+                "precondition-failed",
+                "the ontology commit or import targets changed",
+            ));
+        }
+        let respond = |mut resp: axum::response::Response| {
+            // This is the summary validator, not a cache validator for
+            // this particular page or its serialization.
+            if pinned {
+                resp.headers_mut().insert(
+                    "sparkles-ontology-etag",
+                    tag.parse().expect("generated entity tag"),
+                );
+            }
+            with_commit(resp, &ds, seq)
+        };
+        let (page, unmapped) =
+            if !ofn && assertions && offset == 0 && q.types.is_none() && q.about.is_none() {
+                let (page, unmapped) =
+                    onto::wire::axiom_page_with_unmapped(&o, &q, &opts).map_err(ontology_error)?;
+                (page, Some(unmapped))
+            } else {
+                (axiom_page(&o, &q, &opts).map_err(ontology_error)?, None)
+            };
         if let Some(a) = &q.about
             && page.total == 0
             && !mentioned(&o, a)
@@ -566,7 +595,6 @@ async fn axioms_read(
             ));
         }
         let r = renderer(&ds);
-        let seq = o.snapshot.commit;
         if ofn {
             let doc = owl::ofn::document(&r, &o.ontology.header, page.items.iter().map(|(a, _)| a));
             let mut resp = (
@@ -582,13 +610,22 @@ async fn axioms_read(
                 resp.headers_mut()
                     .insert(sparkles_runtime::reasoning::SPARKLES_INFERENCES, v);
             }
-            return Ok(with_commit(resp, &ds, seq));
+            return Ok(respond(resp));
         }
         let mut j = page_body(&ds.name, &o, &req, &r, &page);
+        if let Some(u) = unmapped {
+            j["unmapped"] = json!(u.count);
+            j["unmappedTriples"] = json!(
+                u.triples
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            );
+        }
         if let Some(f) = fetched {
             f.annotate(&mut j);
         }
-        Ok(with_commit(Json(j).into_response(), &ds, seq))
+        Ok(respond(Json(j).into_response()))
     })
     .await
 }
@@ -1157,6 +1194,46 @@ pub(super) async fn edit(
         wopts.opts.precondition =
             conditional::write_precondition(&headers, ds.store.dataset_id(), &Target::Dataset);
     }
+    // A summary If-Match pins more than the RDF commit. Check the exact
+    // context used to open the ontology, under the writer, and recheck it
+    // at publication in case the vocabulary catalog changed during the edit.
+    let conditional_edit = merge_base.is_none() && headers.contains_key(header::IF_MATCH);
+    if conditional_edit {
+        let prior = wopts.opts.precondition.take();
+        let conditions = headers.clone();
+        let id = ds.store.dataset_id();
+        let format = tag_format("owl", &req);
+        wopts.opts.precondition = Some(sparkles::guard::Precondition::new(move |head| {
+            if let Some(check) = &prior {
+                check.check(head)?;
+            }
+            let tag = conditional::etag(id, head.commit, &format);
+            if !conditional::ontology_matches(&conditions, id, head.commit, &tag) {
+                return Err(Error::PreconditionFailed(
+                    "the ontology import targets changed".into(),
+                ));
+            }
+            Ok(())
+        }));
+    }
+    let map_lock =
+        (conditional_edit && req.imports != ImportMode::None).then(|| imports::lock(&ds));
+    if map_lock.is_some() {
+        use sparkles::guard::PublishHook;
+        let (app, dataset, targets) = (st.clone(), ds.clone(), req.import_targets.clone());
+        let check = PublishHook::new(move || {
+            if imports::targets(&app, &dataset) != targets {
+                return Err(Error::PreconditionFailed(
+                    "the ontology import targets changed".into(),
+                ));
+            }
+            Ok(())
+        });
+        wopts.opts.before_publish = Some(match wopts.opts.before_publish.take() {
+            Some(prior) => PublishHook::compose(prior, check),
+            None => check,
+        });
+    }
     let dry = wopts
         .opts
         .dry_run
@@ -1268,6 +1345,26 @@ pub(super) async fn edit(
                 }
             }
         } else {
+            // Match the map-before-writer ordering of catalog loads and
+            // fetches. Never wait on the map while holding the dataset writer.
+            let _guard = if let Some(lock) = &map_lock {
+                let held = loop {
+                    opts.write.check().map_err(|e| write_error(e, restricted))?;
+                    if let Some(held) = lock.try_lock_for(std::time::Duration::from_millis(50)) {
+                        break held;
+                    }
+                };
+                if imports::targets(&st, &ds) != req.import_targets {
+                    return Err(err_code(
+                        StatusCode::PRECONDITION_FAILED,
+                        "precondition-failed",
+                        "the ontology import targets changed",
+                    ));
+                }
+                Some(held)
+            } else {
+                None
+            };
             let r = ds.dataset.ontology().edit(&req, &edit, &opts);
             let e = match (r, dry) {
                 (Err(Error::DryRun(preview)), Some(d)) => return Ok(d.respond(&ds, &preview)),

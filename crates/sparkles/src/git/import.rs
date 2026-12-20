@@ -369,6 +369,22 @@ fn import_lock(dataset_id: Uuid, branch: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
+/// Stored quad IDs are valid only for the vocabulary of the compared
+/// generation. Compaction can replace it without advancing the commit.
+fn compared_head(snap: &crate::store::Snapshot) -> Precondition {
+    let generation = Arc::clone(&snap.generation);
+    let seq = snap.commit;
+    Precondition::new(move |head| {
+        if head.commit == seq && Arc::ptr_eq(&head.generation, &generation) {
+            Ok(())
+        } else {
+            Err(crate::Error::PreconditionFailed(format!(
+                "the tracking head moved or was compacted since commit {seq}"
+            )))
+        }
+    })
+}
+
 /// Import a Git ref from `repo_dir` onto `git/<remote>/<ref>` as a net-change commit,
 /// and optionally merge it into `options.target_branch` via F09.
 pub fn import_git_ref(
@@ -487,21 +503,16 @@ pub fn import_git_ref(
     // A stop immediately after branch creation is recoverable. Only clear
     // inherited quads, never an independent tracking write.
     if let Some(from) = &tracking_info.from {
-        let inherited = tracking_ds.snapshot();
-        let seq = from.seq;
-        if inherited.commit == seq && !inherited.is_empty() {
+        for attempt in 0..3 {
+            let inherited = tracking_ds.snapshot();
+            if inherited.commit != from.seq || inherited.is_empty() {
+                break;
+            }
             hook(options, GitImportStage::TrackingCommit)?;
             let refusal = PublishCheck::new(options);
             let opts = WriteOptions {
                 before_publish: refusal.hook(),
-                precondition: Some(Precondition::new(move |s| {
-                    if s.commit != seq {
-                        return Err(crate::Error::PreconditionFailed(
-                            "the Git fork moved".into(),
-                        ));
-                    }
-                    Ok(())
-                })),
+                precondition: Some(compared_head(&inherited)),
                 message: Some("Initialize empty Git tracking base".into()),
                 ..Default::default()
             };
@@ -510,7 +521,11 @@ pub fn import_git_ref(
                 inherited.for_each_quad(|q| tx.remove_ids(*q).map(|_| ()))
             });
             refusal.take()?;
-            result?;
+            match result {
+                Ok(_) => break,
+                Err(crate::Error::PreconditionFailed(_)) if attempt < 2 => continue,
+                Err(e) => return Err(GitError::Store(e)),
+            }
         }
     }
     let author = Some(
@@ -574,21 +589,14 @@ pub fn import_git_ref(
             outcome = Some((true, head, 0, 0));
             break;
         }
+        let generation = Arc::downgrade(&snap.generation);
+        let compared = compared_head(&snap);
         drop(snap);
         hook(options, GitImportStage::TrackingCommit)?;
         let mut opts = write_opts.clone();
         let refusal = PublishCheck::new(options);
         opts.before_publish = refusal.hook();
-        opts.precondition = Some(Precondition::new(move |s| {
-            if s.commit == head {
-                Ok(())
-            } else {
-                Err(crate::Error::PreconditionFailed(format!(
-                    "the tracking branch moved from commit {head} to {}",
-                    s.commit
-                )))
-            }
-        }));
+        opts.precondition = Some(compared);
         let (del, ins) = (to_delete.len() as u64, to_insert.len() as u64);
         let _effect = effect_gate(dataset, options);
         match tracking_ds.transaction_receipt_with(opts, |tx| {
@@ -603,7 +611,9 @@ pub fn import_git_ref(
         }) {
             Ok((_, receipt)) => {
                 let current = tracking_ds.snapshot();
-                if current.commit == receipt.commit.seq {
+                if current.commit == receipt.commit.seq
+                    && generation.ptr_eq(&Arc::downgrade(&current.generation))
+                {
                     verified.remember(&current);
                 }
                 outcome = Some((false, receipt.commit.seq, ins, del));
@@ -3415,6 +3425,88 @@ mod tests {
     }
 
     #[test]
+    fn compaction_between_comparison_and_write_retries_raw_deletions() {
+        let removed = ground("urn:removed", "urn:old");
+        let kept = ground("urn:kept", "urn:value");
+        let (_s, src, repo) = exported_repo(&[kept.clone(), removed.clone()]);
+        let (_d, dst) = open_temp_dataset();
+        dst.import_git_ref(repo.path(), &Default::default())
+            .unwrap();
+        let tracking = dst.branch("git/origin/main").unwrap();
+        remove_all(&src, &[removed]);
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let compact = tracking.clone();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&attempts);
+        let opts = GitImportOptions {
+            before_effect: Some(GitEffectHook(Arc::new(move |stage| {
+                if stage == GitImportStage::TrackingCommit
+                    && seen.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    let before = compact.snapshot();
+                    compact.store().compact()?;
+                    let after = compact.snapshot();
+                    assert_eq!(before.commit, after.commit);
+                    assert!(!Arc::ptr_eq(&before.generation, &after.generation));
+                }
+                Ok(())
+            }))),
+            ..Default::default()
+        };
+        let report = dst.import_git_ref(repo.path(), &opts).unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(report.quads_deleted, 1);
+        assert_eq!(quad_set(&tracking), HashSet::from([kept]));
+        assert!(
+            dst.import_git_ref(repo.path(), &opts)
+                .unwrap()
+                .already_imported
+        );
+    }
+
+    #[test]
+    fn first_import_refuses_an_over_budget_blank_component_before_creating_a_branch() {
+        let (_s, _src, repo) = exported_repo(&[ground("urn:s", "urn:o")]);
+        let mut manifest = profile::verify_git_tree(repo.path()).unwrap().manifest;
+        let n = profile::DEFAULT_MAX_AMBIGUOUS_GROUP + 1;
+        let data: String = (1..=n)
+            .map(|i| format!("_:c14n0 <urn:edge> _:c14n{i} .\n"))
+            .collect();
+        let graph = &mut manifest.graphs[0];
+        graph.quads = n as u64;
+        graph.sha256 = profile::sha256_hex(data.as_bytes());
+        fs::write(repo.path().join(&graph.path), data).unwrap();
+        fs::write(
+            repo.path().join(profile::MANIFEST_REL_PATH),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        run_git(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-am",
+                "ambiguous component",
+                "--no-gpg-sign",
+            ],
+        )
+        .unwrap();
+        let (_d, dst) = open_temp_dataset();
+        let err = dst
+            .import_git_ref(repo.path(), &Default::default())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("canonicalization budget exceeded"),
+            "{err}"
+        );
+        assert!(dst.branch_info("git/origin/main").is_err());
+    }
+
+    #[test]
     fn a_ground_edit_skips_linked_blobs_and_unchanged_blank_partitions() {
         let b = BlankNode::new_unchecked("shared");
         let (_s, src, repo) = exported_repo(&[
@@ -3710,6 +3802,32 @@ mod tests {
 
     fn quad_set(ds: &Dataset) -> HashSet<Quad> {
         collect_dataset_quads(ds).unwrap().into_iter().collect()
+    }
+
+    #[test]
+    fn populated_clone_refuses_fast_forward_before_staging_fork_keys() {
+        let (_s, src) = open_temp_dataset();
+        insert_all(
+            &src,
+            &[ground("urn:s1", "urn:a"), ground("urn:s2", "urn:b")],
+        );
+        let out = tempfile::tempdir().unwrap();
+        let dir = out.path().join("clone");
+        src.store().clone_to(&dir, &Default::default()).unwrap();
+        let dst = Dataset::from_store(Store::open(&dir, StoreOptions::default()).unwrap());
+        let (_r, _upstream, repo) = exported_repo(&[ground("urn:s3", "urn:c")]);
+        dst.import_git_ref(repo.path(), &Default::default())
+            .unwrap();
+        let result = dst.merge(
+            "git/origin/main",
+            MAIN,
+            &MergeOptions {
+                require_unchanged_target: true,
+                max_quads: 1,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(result, Err(crate::Error::Branch(e)) if e.code == "not-fast-forward"));
     }
 
     #[test]

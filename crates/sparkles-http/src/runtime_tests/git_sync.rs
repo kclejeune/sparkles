@@ -1059,6 +1059,13 @@ async fn webhook_limit_is_per_remote_and_only_queued_deliveries_of_one_ref_coale
             .0,
         StatusCode::OK
     );
+    // The same signed delivery under a different job definition would
+    // make a new run. It cannot spend the original receipt's exemption.
+    config["webhook"]["jobDefinition"] = json!("git-sync-other");
+    let (status, body) = put_config(&srv.app, json!({"origin":config})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body, _) = push(&srv.app, "origin", &format!("{:040x}", 1), "again").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
     let latest = locations.pop().unwrap();
     for loc in locations {
         assert_eq!(

@@ -2268,13 +2268,13 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Ontology axioms
-         * @description The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. In an asserted listing, `about` an IRI that the ontology neither declares nor uses is `404`. A `classification=kept` listing instead answers `200` with `entity.present: false` and no axioms for a class the kept result does not hold. A kept listing is admitted to the server's query memory pool and counts the rows it builds against the request's memory limit and the pool. A page past the request's limit or the whole pool is `507`, and one that the busy pool cannot take is `503`.
+         * @description The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. The first unfiltered JSON page with assertions includes the classification count `unmapped` and up to 100 `unmappedTriples` in N-Triples syntax. Asserted pages without fetching honor the ontology summary tag in `If-Match` and refuse a changed commit or import resolution with `412`. In an asserted listing, `about` an IRI that the ontology neither declares nor uses is `404`. A `classification=kept` listing instead answers `200` with `entity.present: false` and no axioms for a class the kept result does not hold. A kept listing is admitted to the server's query memory pool and counts the rows it builds against the request's memory limit and the pool. A page past the request's limit or the whole pool is `507`, and one that the busy pool cannot take is `503`.
          */
         get: operations["getOntologyAxioms"];
         put?: never;
         /**
          * Add and remove axioms
-         * @description Adds and removes axioms, each in its JSON form or in functional-style syntax with the dataset's prefixes, as one commit. The ontology is read from the head under the writer lock. A removed axiom takes its triples with it, except those another axiom or triple still uses, and removing an axiom the ontology does not hold is not an error. An added axiom goes to `target` (the first graph read by default) with the declarations of the entities it uses that the ontology lacks, unless `declare` is false. An axiom the forward mapping cannot write is `400` with code `invalid-axiom`.
+         * @description Adds and removes axioms, each in its JSON form or in functional-style syntax with the dataset's prefixes, as one commit. The ontology is read from the head under the writer lock. For a non-merge edit, the summary tag in `If-Match` also pins import targets. A removed axiom takes its triples with it, except those another axiom or triple still uses, and removing an axiom the ontology does not hold is not an error. An added axiom goes to `target` (the first graph read by default) with the declarations of the entities it uses that the ontology lacks, unless `declare` is false. An axiom the forward mapping cannot write is `400` with code `invalid-axiom`.
          */
         post: operations["editOntology"];
         delete?: never;
@@ -23802,7 +23802,10 @@ export interface operations {
                 /** @description With `classification=kept`, the immutable result to read. */
                 resultId?: string;
             };
-            header?: never;
+            header?: {
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -23814,6 +23817,16 @@ export interface operations {
             /** @description One page of axioms. */
             200: {
                 headers: {
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The commit a read saw, or a write produced. */
+                    "Sparkles-Commit"?: number;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
+                    /** @description The summary validator for this asserted page, covering the commit and import targets. */
+                    "Sparkles-Ontology-ETag"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -23826,6 +23839,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            412: components["responses"]["PreconditionFailed"];
             503: components["responses"]["Unavailable"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];

@@ -88,7 +88,7 @@ enum Roots {
 
 #[derive(Default)]
 struct Admissions {
-    recent: HashMap<(Uuid, String), HashMap<String, Instant>>,
+    recent: HashMap<(Uuid, String), Vec<Instant>>,
 }
 
 /// Process-local state of Git sync: the operator's repository root, the config of
@@ -1343,21 +1343,28 @@ async fn inbound_webhook(
         let id = ds.dataset.dataset_id();
         let mut admissions = state.git_sync.admissions(id).lock();
         let now = Instant::now();
-        admissions.recent.retain(|_, keys| {
-            keys.retain(|_, at| now.duration_since(*at) < WINDOW);
-            !keys.is_empty()
+        admissions.recent.retain(|_, times| {
+            times.retain(|at| now.duration_since(*at) < WINDOW);
+            !times.is_empty()
         });
-        let keys = admissions.recent.entry((id, limit_remote)).or_default();
-        if keys.len() >= WEBHOOK_LIMIT && !keys.contains_key(&idem_key) {
-            return Err(err_code(
-                StatusCode::TOO_MANY_REQUESTS,
-                "webhook-rate-limit",
-                format!("at most {WEBHOOK_LIMIT} Git sync deliveries per remote per minute"),
-            ));
+        let times = admissions.recent.entry((id, limit_remote)).or_default();
+        let jobs = ds.dataset.jobs();
+        if times.len() >= WEBHOOK_LIMIT {
+            return jobs
+                .replay_git_import(&submission, &submitter())?
+                .ok_or_else(|| {
+                    err_code(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "webhook-rate-limit",
+                        format!(
+                            "at most {WEBHOOK_LIMIT} Git sync deliveries per remote per minute"
+                        ),
+                    )
+                });
         }
-        let submitted = ds.dataset.jobs().submit(&submission, &submitter())?;
+        let submitted = jobs.submit(&submission, &submitter())?;
         if !submitted.replayed {
-            keys.insert(idem_key, now);
+            times.push(now);
             coalesce(&ds.dataset)?;
         }
         Ok(submitted)

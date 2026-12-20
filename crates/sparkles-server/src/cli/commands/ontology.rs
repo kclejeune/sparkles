@@ -1538,15 +1538,15 @@ fn remote_prefixes(at: &Target) -> Result<std::collections::BTreeMap<String, Str
     }
 }
 
-/// Read a single committed ontology. The summary supplies the edit validator
-/// and the unmapped count. A one-row OFN page preserves prefixes and header
-/// annotations, while JSON pages carry the structural axioms losslessly.
+/// Read a single committed ontology. Pin every request to the summary
+/// validator. OFN preserves the header, while the first JSON page includes
+/// unmapped assertions and terminology from the same scan as the axioms.
 #[cfg(feature = "auth")]
 pub(super) fn read_chain(
     at: &Target,
     read: &Read,
 ) -> Result<(onto::transform::WorkingOntology, String)> {
-    use crate::cli::common::{encode_query_pairs, open_remote_dataset, send_remote_request};
+    use crate::cli::common::{encode_query_pairs, open_remote_dataset};
     use crate::remote::JsonBody;
     let (client, ds) = open_remote_dataset(
         at.server.as_deref(),
@@ -1556,12 +1556,14 @@ pub(super) fn read_chain(
     if !sparkles::catalog::valid_name(ds) {
         bail!("invalid --dataset {ds:?}");
     }
-    let get = |suffix: &str, query: &[(String, String)]| {
-        let path = format!("/$/ontology/{ds}{suffix}?{}", encode_query_pairs(query));
-        send_remote_request(&client, reqwest::Method::GET, &path, Some(ds), None)
-    };
     let mut query = read.query();
-    let response = get("", &query)?;
+    let path = |suffix: &str, query: &[(String, String)]| {
+        format!("/$/ontology/{ds}{suffix}?{}", encode_query_pairs(query))
+    };
+    let response = client.check(
+        client.req(reqwest::Method::GET, &path("", &query)).send(),
+        Some(ds),
+    )?;
     let etag = response
         .headers()
         .get("etag")
@@ -1589,18 +1591,26 @@ pub(super) fn read_chain(
     if summary["commit"].as_u64() != Some(commit) {
         bail!("inconsistent ontology summary");
     }
-    let unmapped = summary["unmapped"]
-        .as_u64()
-        .context("missing unmapped count")?;
+    let mut unmapped = None;
     query.push(("assertions".into(), "true".into()));
     let page = |offset: usize, limit: usize, format: &str| {
         let mut q = query.clone();
         q.push(("format".into(), format.into()));
         q.push(("offset".into(), offset.to_string()));
         q.push(("limit".into(), limit.to_string()));
-        let response = get("/axioms", &q)?;
-        if identity(&response)? != source {
-            bail!("the dataset changed while reading its axioms, retry the command");
+        let request = client
+            .req(reqwest::Method::GET, &path("/axioms", &q))
+            .header("if-match", &etag);
+        let response = client.check(request.send(), Some(ds))?;
+        if identity(&response)? != source
+            || response
+                .headers()
+                .get("sparkles-ontology-etag")
+                .context("missing ontology page validator")?
+                .to_str()?
+                != etag
+        {
+            bail!("the dataset or import map changed while reading its axioms, retry the command");
         }
         Ok(response)
     };
@@ -1624,6 +1634,23 @@ pub(super) fn read_chain(
         {
             bail!("inconsistent ontology page at offset {offset}");
         }
+        if offset == 0 {
+            let count = usize::try_from(j["unmapped"].as_u64().context("missing unmapped count")?)?;
+            let triples = j["unmappedTriples"]
+                .as_array()
+                .context("missing unmapped samples")?
+                .iter()
+                .map(|v| -> Result<_> {
+                    Ok(v.as_str()
+                        .context("invalid unmapped sample")?
+                        .parse::<sparkles::oxrdf::Triple>()?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if triples.len() > count {
+                bail!("inconsistent unmapped count");
+            }
+            unmapped = Some(owl::classify::Unmapped::from_sample(count, triples));
+        }
         for row in rows {
             doc.axioms
                 .insert(onto::wire::axiom_of(&row["axiom"], "axioms", &[])?);
@@ -1639,7 +1666,7 @@ pub(super) fn read_chain(
             name: ds.to_owned(),
             doc,
             prefixes: header.prefixes.into_iter().collect(),
-            unmapped: owl::classify::Unmapped::from_sample(usize::try_from(unmapped)?, Vec::new()),
+            unmapped: unmapped.context("missing assertion diagnostics")?,
         },
         etag,
     ))
@@ -1669,13 +1696,13 @@ pub(super) fn write_chain(
             .map(owl::json::axiom)
             .collect(),
     );
-    body["remove"] = J::Array(
-        before
-            .axioms
-            .difference(&after.axioms)
-            .map(owl::json::axiom)
-            .collect(),
-    );
+    let remove: Vec<_> = before
+        .axioms
+        .difference(&after.axioms)
+        .map(owl::json::axiom)
+        .collect();
+    let expected = remove.len();
+    body["remove"] = J::Array(remove);
     let (client, ds) = crate::cli::common::open_remote_dataset(
         at.server.as_deref(),
         at.dataset.as_deref(),
@@ -1686,8 +1713,34 @@ pub(super) fn write_chain(
         .header("if-match", etag)
         .header("content-type", "application/json")
         .body(body.to_string());
-    client.check(request.send(), Some(ds))?;
+    use crate::remote::JsonBody;
+    let result = client.check(request.send(), Some(ds))?.json_value()?;
+    check_chain_edit(&result, expected)
+}
+
+#[cfg(feature = "auth")]
+fn check_chain_edit(result: &J, expected: usize) -> Result<()> {
+    let removed = result["removed"]
+        .as_u64()
+        .context("missing removed axiom count")?;
+    let absent = result["absent"]
+        .as_array()
+        .context("missing absent axiom list")?;
+    if removed != expected as u64 || !absent.is_empty() {
+        bail!(
+            "server edit removed {removed} of {expected} expected axioms and reported {} absent. Check the dataset before retrying",
+            absent.len()
+        );
+    }
     Ok(())
+}
+
+#[cfg(all(test, feature = "auth"))]
+#[test]
+fn chain_edit_detects_missing_removals_even_when_the_list_is_truncated() {
+    assert!(check_chain_edit(&json!({"removed": 1, "absent": []}), 1).is_ok());
+    assert!(check_chain_edit(&json!({"removed": 1, "absent": ["missing"]}), 1).is_err());
+    assert!(check_chain_edit(&json!({"removed": 0, "absent": []}), 1).is_err());
 }
 
 fn remote_get(at: &Target, path: &str, query: &[(String, String)]) -> Result<J> {

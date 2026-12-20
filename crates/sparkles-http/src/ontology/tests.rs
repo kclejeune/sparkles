@@ -2947,6 +2947,39 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
     );
     // an edit's If-Match takes the digest-bearing tag of the head
     let body = json!({"add": [sub("http://ex.org/Lecturer", json!("http://ex.org/Person"))]});
+    // A pager pinned to the previous summary cannot mix the two maps,
+    // even though neither the dataset identity nor its commit moved.
+    for format in ["json", "ofn"] {
+        let path = format!("/$/ontology/t/axioms?assertions=true&format={format}&offset=1");
+        let page = send(&s.app, "GET", &path, &[("if-match", &tag)], "").await;
+        assert_eq!(
+            page.status,
+            StatusCode::PRECONDITION_FAILED,
+            "{}",
+            page.text()
+        );
+        let page = send(&s.app, "GET", &path, &[("if-match", &mapped)], "").await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+        assert_eq!(page.headers["sparkles-ontology-etag"], mapped);
+    }
+    let stale = send(
+        &s.app,
+        "POST",
+        "/$/ontology/t/axioms",
+        &[ct, ("if-match", &tag)],
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.text()
+    );
+    assert_eq!(
+        get(&s.app, "/$/ontology/t").await.json()["commit"],
+        before["commit"]
+    );
     let r = send(
         &s.app,
         "POST",

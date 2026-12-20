@@ -589,6 +589,20 @@ impl Store {
                     return Err(Error::Branch(Box::new(e)));
                 }
             };
+            let check_target_count = |base_quads: u64| -> Result<()> {
+                let target_quads = self
+                    .resolve_following(&tgt, &At::Commit(t_head))?
+                    .0
+                    .commit
+                    .quads;
+                if base_quads != target_quads {
+                    return Err(changed_target(
+                        target,
+                        &format!("it holds {target_quads} quads and the merge base {base_quads}"),
+                    ));
+                }
+                Ok(())
+            };
             // A Git branch forked from a populated clone or restored head
             // clears its inherited data before importing. Until the target
             // descends from a tracking commit, those removals are private to
@@ -604,6 +618,9 @@ impl Store {
                 let owner = self.branch_by_id(base.branch_id)?;
                 let at = At::Commit(base.seq);
                 if self.resolve_following(&owner, &at)?.0.commit.quads > 0 {
+                    if o.require_unchanged_target {
+                        check_target_count(0)?;
+                    }
                     let (snap, _) = owner.snapshot_at(&at, &Default::default()).map_err(gone)?;
                     let mut keys = diff::Keys::new(&snap.generation);
                     let mut changes = Toggles::default();
@@ -644,6 +661,9 @@ impl Store {
             let ff = virtual_base.is_none() && base == tc;
             let up_to_date = virtual_base.is_none() && base == sc;
             let check_base_quad_count = || -> Result<()> {
+                if empty_git_base {
+                    return Ok(());
+                }
                 // The counts in the commit records refuse a target of another size
                 // before any change is read.
                 let base_store = self.branch_by_id(base.branch_id)?;
@@ -654,19 +674,7 @@ impl Store {
                     .commit
                     .quads;
                 drop(base_store);
-                let target_quads = self
-                    .resolve_following(&tgt, &At::Commit(t_head))?
-                    .0
-                    .commit
-                    .quads;
-                let base_quads = if empty_git_base { 0 } else { base_quads };
-                if base_quads != target_quads {
-                    return Err(changed_target(
-                        target,
-                        &format!("it holds {target_quads} quads and the merge base {base_quads}"),
-                    ));
-                }
-                Ok(())
+                check_target_count(base_quads)
             };
             if up_to_date {
                 if o.require_unchanged_target && !ff {

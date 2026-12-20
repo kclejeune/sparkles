@@ -1036,4 +1036,33 @@ fn server_chain_pages_assertions_and_writes_only_the_final_delta() {
         Some(after["commit"].as_u64().unwrap() + 1)
     );
     assert_eq!(inferred["axioms"]["SubClassOf"], 3);
+
+    std::fs::write(
+        dir.join("missing.ttl"),
+        "@prefix : <http://ex.org/> . :x a _:missing .",
+    )
+    .unwrap();
+    ok(&["load", "--server", &url, "--dataset", "onto", "missing.ttl"]);
+    let head = summary()["commit"].clone();
+    let strict = sparkles(
+        dir,
+        &[
+            "ontology",
+            "reason",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--strict",
+            "true",
+            "--write-back",
+        ],
+    );
+    assert!(!strict.status.success(), "{}", out(&strict));
+    assert!(
+        err(&strict).contains("<http://ex.org/x>"),
+        "{}",
+        err(&strict)
+    );
+    assert_eq!(summary()["commit"], head);
 }

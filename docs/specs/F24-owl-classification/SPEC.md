@@ -12126,12 +12126,16 @@ and `obographs`.
 
 **Server chains (item 685).** A chain reads a server dataset with `--server URL --dataset NAME` on its first
 command. It pages the structural axioms with assertions, checking the dataset,
-branch and commit on every page. The chain runs locally and `--output` writes
+branch, commit and import targets on every page. The first JSON page reports
+unmapped triples, including assertions, so strict mode rejects the same
+incomplete input as a local read. The chain runs locally and `--output` writes
 local files. The first command can also specify `--write-back`. After every step
 succeeds, Sparkles sends the final added and removed axioms to the ontology
 edit endpoint in one request with the original `If-Match` validator. An unchanged
-result sends no edit. A stale head, header replacement or oversized edit fails
-without splitting the change across commits.
+result sends no edit. A stale head, changed import map, header replacement
+or oversized edit prevents publication. If the server reports a missing
+removal or a different removal count, the command fails after the edit.
+Inspect the dataset before retrying.
 
 **Limits.** The commands refuse
 `--prevent-invalid-references true` (item 687). `reason --reasoner emr` asserts

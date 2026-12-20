@@ -2035,6 +2035,13 @@ document of the page, as `text/owl-functional`. When `inferences=true` is also g
 `unknown; profile=P`, with `; reason=…` when present) so document-format clients can
 report materialization freshness without a second request.
 
+With `assertions=true`, the first unfiltered asserted JSON page includes
+`unmapped`, the number of triples the ontology reader could not map, and
+`unmappedTriples`, up to 100 samples as N-Triples strings. The count includes
+unmapped assertions. Unless the read fetches imports, asserted pages return
+the summary validator in `Sparkles-Ontology-ETag`. Send the summary's ETag in
+`If-Match` on each page to receive `412` if the commit or import targets change.
+
 With `classification=kept` the listing reads the axioms that the dataset's kept
 classification infers instead of the asserted axioms, without classifying, mapping or
 warming anything on a miss. Each group of several equivalent classes gives an
@@ -2341,7 +2348,9 @@ list is cut. Each entry has the `type`, `ofn` and `axiom` of a listing. An added
 several classes or individuals, such as an `EquivalentClasses`, is listed whole when part
 of it was already present, so the lists do not always undo the edit. A revert of the
 edit's commit through `POST /$/revert/{ds}` undoes it exactly. The route takes the parameters of the other writes, such as `dryRun` and
-`receipt`, and an `If-Match` with the summary's tag. An axiom the forward mapping cannot
+`receipt`, and an `If-Match` with the summary's tag. A non-merge edit with that tag
+returns `412` if the import targets change even when the commit stays the same.
+An axiom the forward mapping cannot
 write, such as a `DisjointClasses` of one class, is `400` with code `invalid-axiom`.
 Writing needs write access to the target graph, and a removal needs it on the graphs the
 removed triples are in.
@@ -17583,7 +17592,10 @@ Each server process admits 30 new signed pushes per dataset and remote in a
 rolling minute. Excess pushes receive `429` with code `webhook-rate-limit`.
 The newest delivery cancels older queued webhook runs for the same remote
 and canonical ref. Their receipts remain available for replay. Manual runs,
-leased attempts and scheduled retries remain independent.
+leased attempts and scheduled retries remain independent. At the limit a
+replay must match the stored operation, including its job definition and payload.
+A `429` queues nothing. If the final push gets this response, an earlier run
+may have fetched an older tip. Retry after the window clears or sync manually.
 
 Each persistent dataset keeps its configuration in `git-sync.json`. The file has
 `formatVersion` 1, and a server that finds another version refuses to read it and does

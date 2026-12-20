@@ -308,7 +308,9 @@ impl Comparison {
                 .push(rows.into_iter().map(|(_, id)| id).collect());
         }
         for rows in self.new.groups.into_iter().filter(|g| !g.is_empty()) {
-            if !old.is_empty() && old.get_mut(&signature(&rows)?).and_then(Vec::pop).is_some() {
+            // Even a first insert must pass the same admission as a cold
+            // reread. Otherwise a later sync could not even delete it.
+            if old.get_mut(&signature(&rows)?).and_then(Vec::pop).is_some() {
                 self.net.verified.labels = None;
             } else {
                 self.net.to_insert.extend(rows.into_iter().map(|(q, _)| q));

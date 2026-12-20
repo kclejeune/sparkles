@@ -115,6 +115,24 @@ fn names_commit(opaque: &str, id: DatasetId, seq: u64) -> bool {
     FORMATS.contains(&fmt) && s.parse() == Ok(seq) && d.parse::<DatasetId>() == Ok(id)
 }
 
+/// A summary tag also pins the import targets. Keep the ordinary
+/// dataset-wide matching rules for other representations and wildcards.
+#[cfg(feature = "ontology")]
+pub fn ontology_matches(headers: &HeaderMap, id: DatasetId, seq: u64, summary: &str) -> bool {
+    let Some(Tags::List(list)) = tags(headers, header::IF_MATCH) else {
+        return true;
+    };
+    let expected = summary.trim_start_matches("W/").trim_matches('"');
+    list.iter().any(|opaque| {
+        let format = opaque.rsplit(':').next().unwrap_or_default();
+        if format == "owl" || format.starts_with("owl.") {
+            opaque == expected
+        } else {
+            names_commit(opaque, id, seq)
+        }
+    })
+}
+
 /// Extract the commit number from a single-tag `If-Match` header naming dataset `id`.
 #[cfg(feature = "ontology")]
 pub fn if_match_commit(headers: &HeaderMap, id: DatasetId) -> Option<u64> {
