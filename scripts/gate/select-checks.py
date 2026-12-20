@@ -201,7 +201,7 @@ WORKFLOWS = [
         "crates/sparkles-shacl/**",
         "crates/sparkles-shex/**", "crates/sparkles-text/**",
         "!crates/sparkles*/tests/**", "crates/sparkles-py/tests/**",
-        "crates/sparkles-core/tests/patch/**", "!crates/sparkles*/benches/**", "!crates/sparkles*/examples/**",
+        "crates/sparkles-core/tests/patch/**", "testsuite/memory/demo21-core.json", "!crates/sparkles*/benches/**", "!crates/sparkles*/examples/**",
         "vendor/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "scripts/install-mbx-container.sh",
         "mise.toml", "scripts/py-sdist.py", "scripts/py-wheel-test.sh", ".github/workflows/python-wheels.yml",
     ]),
