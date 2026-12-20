@@ -1270,6 +1270,28 @@ async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
         );
     }
 
+    // The fork inherits the restricted pin even though main has since
+    // replaced the graph with open data. A clone has no upstream of its own.
+    let copied = dir.path().join("copied-fork");
+    ds.store
+        .branch("fork")
+        .unwrap()
+        .clone_to(&copied, &Default::default())
+        .unwrap();
+    st.attach("fork-copy", DbType::Persistent, Some(&copied))
+        .unwrap();
+    let response = send(&app, req("GET", "/fork-copy/data?graph=urn:g", None)).await;
+    assert_eq!(
+        response.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        response.text()
+    );
+    let manifest = send(&app, req("GET", "/$/sources/fork-copy/manifests/0", None)).await;
+    assert_eq!(
+        manifest.json()["plan"]["files"][0]["source"]["resource"],
+        "restricted"
+    );
     // The same source history survives closing and reopening the store.
     let loc = ds.store.root().unwrap().to_path_buf();
     drop(app);

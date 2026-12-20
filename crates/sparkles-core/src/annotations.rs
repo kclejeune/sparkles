@@ -364,9 +364,11 @@ impl Annotations {
     }
 
     pub(crate) fn has_source_manifest(&self, through: u64) -> bool {
-        self.source_manifests
-            .first()
-            .is_some_and(|&seq| seq <= through)
+        self.current.unknown
+            || self
+                .source_manifests
+                .first()
+                .is_some_and(|&seq| seq <= through)
     }
 
     pub(crate) fn source_manifest_commits(&self, through: u64, limit: usize) -> Vec<u64> {
@@ -379,7 +381,7 @@ impl Annotations {
     }
 
     pub(crate) fn saw_source_manifest(&self) -> bool {
-        self.saw_source_manifest
+        self.current.unknown || self.saw_source_manifest
     }
 
     fn remember(&mut self, seq: u64, annotation: Annotation) {

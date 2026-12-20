@@ -235,6 +235,12 @@ pub(super) fn ontology_list(
 ) -> ApiResult {
     let (number, window) = page(params)?;
     let scopes = search::corpus(read, catalog, |_| true)?;
+    // Every readable scope contributes to totalElements and the page links,
+    // even when the requested page is empty.
+    for (_, terms) in scopes.values() {
+        read.check()?;
+        read.include_scope(terms);
+    }
     let mut documents = Vec::new();
     for &(resource, ref terms) in scopes.values().skip(window.start).take(window.size) {
         documents.push(ontology_document(

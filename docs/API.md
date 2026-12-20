@@ -7096,9 +7096,13 @@ both against the load limits and discards a mismatched file before publication.
 
 A manifest records the authoring dataset ID. The commit annotation binds its
 digest until pruning, when a checkpoint retains the digests needed to resolve
-each graph at the oldest retained cut. The original commit number still selects
+each graph at the oldest retained cut. Datasets and backups with this checkpoint
+require dataset reader 14. The original commit number still selects
 a current manifest after pruning or an identity-changing restore. A snapshot
-clone binds the copied graphs' current inputs at commit zero. Cloning fails if
+clone binds the copied graphs' current inputs at commit zero. A branch clone
+inherits the source restrictions at its fork. A streamed replica can hold a
+digest without the source file. A clone with unresolved sources applies the
+redistribution policy to all visible data. Cloning fails if
 the combined recipe exceeds 256 inputs, 256 files or a 4 MiB manifest. Missing or corrupt
 bytes for a bound digest answer `503 source-manifest-unreadable`. A failed manifest
 write blocks further writes until reopen. In-memory source loads share a limit
@@ -7219,7 +7223,9 @@ before paging.
 
 Discovery checks the [redistribution verdict](#resource-licences) for the visible
 terms that contribute to a response. Matching terms count before pagination
-because totals and facets include them. Hidden graphs and masked facts cannot
+because totals and facets include them. The OLS ontology list checks every
+readable scope counted by its pagination links, even on an empty page.
+Hidden graphs and masked facts cannot
 trigger a warning or refusal.
 
 Documentation, search and OLS use live asserted data from the main branch. Each

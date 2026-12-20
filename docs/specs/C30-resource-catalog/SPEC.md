@@ -166,7 +166,9 @@ carry earlier data and source records.
 
 Catalog search and OLS4 JSON discovery apply the verdict after graph selection
 and triple masking. They count matching terms before pagination for facets and
-totals, and include the visible terms used by hierarchy links and counts. Offline
+totals, and include the visible terms used by hierarchy links and counts. An OLS
+ontology list counts all readable scopes even on an empty page. An authorized
+blank-node object can establish graph visibility without a searchable fact. Offline
 repository-to-repository copies follow item 1471. Those copies currently check neither
 catalog declarations nor Phase 2 manifests retained inside a backup.
 
@@ -273,15 +275,23 @@ layer, locks and limits as loads. An existing different binding refuses the load
 The commit records a digest of its load manifest. The versioned manifest names the
 authoring dataset, the recipe, the resolved distribution URLs and digests and the
 original commit on reload. The manifest is persisted before publication, and only a
-commit with a matching digest exposes it. Before pruning annotations, the writer
-atomically saves the contributing digests and latest provenance break at the
-retention boundary in `source-current.json` format 1. Unknown versions refuse open.
-Backups capture the checkpoint and bound files through their cut. In-memory
-backups preserve the sequence numbers of the contributing loads.
+commit with a matching digest exposes it. Before pruning either commit log, the
+writer raises `minimumReader` to 14 and atomically saves the contributing digests
+and latest provenance break at the retention boundary in `source-current.json`
+format 1. Older readers refuse the dataset. Backups read annotations before the
+checkpoint and require reader 14 whenever they carry that checkpoint. In-memory
+backups keep the original load numbers and remove replaced or absent graphs from
+shared recipes and plans before binding the filtered documents.
+
 A new identity preserves the authoring ID in each verified manifest. Snapshot
-clones bind one filtered recipe at commit zero. Startup removes abandoned files.
-The reader
-refuses unrecognized manifest formats before interpreting their fields. A reload
+clones bind one filtered recipe at commit zero. The writer captures provenance
+with the RDF snapshot. Branch clones resolve the upstream cut on main and carry
+forward uncertainty from merges and replay. Streamed replication can deliver a
+digest without the corresponding file. Pruning retains that digest. A clone or
+generation adoption with unresolved source bindings marks its provenance unknown
+so the redistribution policy covers all visible data. Startup removes abandoned
+files. The reader refuses unrecognized manifest formats before interpreting
+their fields. A reload
 recalculates the plan from the catalog and verifies the original checksums again.
 
 An import lock gives the root and a sorted set of transitive pins. Version digest

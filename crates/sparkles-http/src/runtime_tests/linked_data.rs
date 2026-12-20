@@ -5126,6 +5126,8 @@ endpoints = ["gsp-r"]
                 "/ols4/api/select?q=private",
                 "/ols4/api/suggest?q=private",
                 "/ols4/api/ontologies",
+                "/ols4/api/ontologies?page=1&size=1",
+                "/ols4/api/ontologies?page=99&size=1",
                 "/ols4/api/ontologies/secret",
                 "/ols4/api/ontologies/all-data",
                 "/ols4/api/ontologies/all-data/terms",
@@ -5163,6 +5165,30 @@ endpoints = ["gsp-r"]
                 assert_eq!(result.status, StatusCode::OK, "{uri}: {}", result.text());
                 assert_eq!(result.header(export::WARNING_HEADER), None, "{uri}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_node_only_ontology_keeps_its_authorized_graph_witness() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = state(&dir);
+        st.license_policy = sparkles_runtime::resources::license::Policy::Enforce;
+        let ds = st.attach("vocabulary", DbType::Mem, None).unwrap();
+        ds.store.load(&[Source::from_bytes(
+            format!("GRAPH <{PRIVATE}> {{ <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> _:restriction . }}").into_bytes(),
+            RdfFormat::TriG, None
+        )]).unwrap();
+        let app = crate::router(Arc::new(st));
+        register(&app, None).await;
+        for uri in ["/ols4/api/ontologies/secret", "/ols4/api/ontologies"] {
+            let response = get(&app, uri, None).await;
+            assert_eq!(
+                response.status,
+                StatusCode::FORBIDDEN,
+                "{uri}: {}",
+                response.text()
+            );
+            assert_eq!(response.json()["code"], export::REFUSED_CODE);
         }
     }
 

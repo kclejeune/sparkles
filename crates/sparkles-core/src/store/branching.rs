@@ -959,6 +959,9 @@ pub struct BranchSet {
     /// the dataset's own store's current state, whose generation a linked branch shares
     /// cached blocks with
     main_current: Mutex<Weak<ArcSwap<Snapshot>>>,
+    // A branch cannot own the main store. Its clone still needs the
+    // authoritative digest bindings and retained history at its fork.
+    main_sources: Mutex<super::source_manifests::MainSources>,
     pub(super) me: Arc<super::lifecycle::WeakLink<BranchSet>>,
     /// Outlive all resident member resources without owning the main Store.
     family: Arc<family::Family>,
@@ -1069,6 +1072,7 @@ impl BranchSet {
             rename_epochs: Default::default(),
             unlinked: AtomicBool::new(false),
             main_current: Default::default(),
+            main_sources: Default::default(),
             me: super::lifecycle::WeakLink::new(me.clone()),
             family,
             #[cfg(any(test, feature = "failpoints"))]
@@ -1212,6 +1216,7 @@ impl BranchSet {
             rename_epochs: Default::default(),
             unlinked: AtomicBool::new(false),
             main_current: Mutex::new(Weak::new()),
+            main_sources: Default::default(),
             me: super::lifecycle::WeakLink::new(me.clone()),
             family,
             #[cfg(any(test, feature = "failpoints"))]
@@ -1280,8 +1285,46 @@ impl BranchSet {
     }
 
     /// Remember the dataset's own store's current state (at its open).
-    pub(crate) fn set_main(&self, current: &Arc<ArcSwap<Snapshot>>) {
-        *self.main_current.lock() = Arc::downgrade(current);
+    pub(crate) fn set_main(&self, store: &Store) {
+        *self.main_current.lock() = Arc::downgrade(&store.current);
+        *self.main_sources.lock() = super::source_manifests::MainSources::new(store);
+    }
+
+    pub(super) fn inherited_sources(
+        &self,
+        mut from: CommitRef,
+        mut unresolved: bool,
+        opts: &CloneOptions,
+    ) -> Result<Option<super::source_manifests::SnapshotSources>> {
+        // Follow branch-local sequence spaces to the cut on main. A merge
+        // or replay may bring in sources from beyond that cut.
+        let mut seen = HashSet::new();
+        while from.branch_id != self.dataset_id {
+            if !seen.insert(from.branch_id) {
+                return Err(Error::Corrupt("cyclic branch ancestry".into()));
+            }
+            let parent = self.open_store(from.branch_id)?;
+            let fork = parent
+                .branch_from()
+                .ok_or_else(|| Error::Corrupt("missing branch fork".into()))?;
+            unresolved |= parent.latest_provenance_break(fork.seq, from.seq).is_some();
+            from = fork;
+        }
+        let head = self
+            .main_current
+            .lock()
+            .upgrade()
+            .ok_or(Error::Poisoned)?
+            .load()
+            .commit;
+        let cut = if unresolved { head } else { from.seq };
+        let merged = self
+            .merges
+            .read()
+            .get(&self.dataset_id)
+            .and_then(|records| records.iter().rev().find(|r| r.seq <= cut).map(|r| r.seq));
+        let main = self.main_sources.lock().clone();
+        main.clone_at(cut, merged, unresolved, opts)
     }
 
     /// The predicates exempt from conflicts in every merge of the dataset.

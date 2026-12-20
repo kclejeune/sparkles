@@ -1402,8 +1402,9 @@ const APPEND_FILES: [&str; 2] = ["wal.log", "delta.vocab"];
 /// Meta files at the root, besides `CURRENT`, `dataset.json` and `prefixes.json`, that a
 /// backup holds when present.
 const OPTIONAL_META: [&str; 17] = [
-    super::source_manifests::CURRENT,
+    // Reverse publication order so a concurrent prune cannot hide both bindings.
     crate::annotations::FILE,
+    super::source_manifests::CURRENT,
     super::describe::DESCRIBE_FILE,
     super::aggregates::AGGREGATE_ERRORS_FILE,
     super::REMOVED_PREFIXES_FILE,
@@ -1421,6 +1422,26 @@ const OPTIONAL_META: [&str; 17] = [
     // the GraphQL configuration (crate sparkles-graphql)
     "graphql.json",
 ];
+
+// A prune can install a checkpoint after the capture read dataset.json.
+// Fence the actual file set, including materialized and memory snapshots.
+fn protect_source_checkpoint(files: &mut [CapturedFile]) -> Result<()> {
+    if files
+        .iter()
+        .any(|f| f.path == super::source_manifests::CURRENT)
+    {
+        let dataset = files
+            .iter_mut()
+            .find(|f| f.path == "dataset.json")
+            .expect("dataset metadata");
+        let FileSource::Bytes(bytes) = &mut dataset.src else {
+            unreachable!("dataset metadata is captured in memory")
+        };
+        *bytes = crate::commit::with_reader(bytes, super::source_manifests::READER)?.into();
+        dataset.len = bytes.len() as u64;
+    }
+    Ok(())
+}
 
 fn capture_source_manifests(
     store: &Store,
@@ -1814,11 +1835,11 @@ impl Store {
             // The snapshot retains its head sequence. Pin the contributing
             // immutable documents before the memory ring can evict them.
             if self.root().is_none()
-                && let Some(current) = self.checkpoint_sources(w.head.seq)?
+                && let Some((current, records)) =
+                    self.memory_backup_sources(&self.snapshot(), &control)?
             {
-                for &seq in current.bindings.keys() {
+                for (seq, bytes) in records {
                     control.check()?;
-                    let bytes = self.source_bytes(seq)?;
                     memory_sources.push(CapturedFile {
                         path: format!("{}/{seq}.json", super::source_manifests::DIRECTORY),
                         kind: FileKind::Immutable,
@@ -2247,6 +2268,7 @@ impl Store {
                 ));
             }
         }
+        protect_source_checkpoint(&mut files)?;
         report(1.0, "built");
         check_preparation()?;
         Ok((
@@ -2730,6 +2752,7 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
+        protect_source_checkpoint(&mut files)?;
         control.check()?;
         check_preparation()?;
         if !self.same_managed_state(&managed_state) {

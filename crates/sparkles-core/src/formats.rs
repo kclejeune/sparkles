@@ -196,6 +196,7 @@ pub const DATASET: FileKind = FileKind {
         11,
         crate::jobs::DELIVERY_READER,
         crate::jobs::ANALYSIS_READER,
+        crate::store::source_manifests::READER,
     ],
 };
 

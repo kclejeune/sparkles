@@ -585,12 +585,15 @@ impl<'a> Read<'a> {
                     };
                     terms.visible = true;
                     let graph = self.graph_number(dataset_id, row.get(3)?)?;
+                    // A blank-node object can establish visibility without
+                    // creating a searchable fact.
+                    terms.witness.get_or_insert(graph);
                     self.insert(terms, subject.as_str(), predicate.as_str(), object, graph)?;
                 }
             }
         }
         if !terms.visible {
-            // The probe only needs a projected constant. Hidden data cannot
+            // The probe keeps a visible graph witness. Hidden data cannot
             // establish visibility or become an index record.
             opts.max_memory_bytes = self.charge.engine_budget()?;
             let probe = format!("SELECT ?g (1 AS ?witness) WHERE {{ {pattern} }} LIMIT 1");
