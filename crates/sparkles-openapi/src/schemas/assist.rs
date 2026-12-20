@@ -430,9 +430,11 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
     put_closed! { put, "LinkEntitiesRequest", "Arguments of link_entities on this dataset.", a => {
         ..read_args(),
         "branch": string(),
-        *"mentions": array(obj_schema! { *"text": string(), "types": strings(), "context": string() }),
-        "graphs": strings(),
-        "labelPredicates": strings(),
+        *"mentions": array(closed_schema! {
+            *"text": str_len(1, 200), "types": strings().max_items(5), "context": string().max_len(500)
+        }).min_items(1).max_items(20),
+        "graphs": strings().min_items(1).max_items(20),
+        "labelPredicates": strings().min_items(1).max_items(20),
         "vectors": boolean(),
         "evidence": boolean(),
         "popularity": boolean(),
@@ -451,7 +453,7 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
     put_closed! { put, "ShapeTemplateRequest", "Omit class for the catalog. Supply subject, graph and values for a draft.", a => {
         "branch": string(), "timeoutSeconds": num(), "shapesGraph": string(), "class": string(),
         "subject": string(), "graph": string(),
-        "values": any_object("Predicate IRIs mapped to arrays of RDF term strings."),
+        "values": map_of(strings().max_items(500)).desc("Predicate IRIs mapped to arrays of RDF term strings."),
     }};
     put_obj! { put, "ShapeTemplateResult", "A visible class catalog or an assertion template.", a => {
         *"dataset": string(), *"commit": int(), "branch": string(), "classes": strings(),

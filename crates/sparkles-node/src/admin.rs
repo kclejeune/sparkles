@@ -624,7 +624,9 @@ impl NativeDataset {
         let write = writes(&op)
             || (op == "ontology.classify" && a.get("target").is_some_and(|t| !t.is_null()));
         let shared = self.get(write)?;
-        if memory.is_some() && write {
+        if let Some(operation) = memory
+            && operation.needs_writer_check(&args).map_err(err)?
+        {
             shared
                 .ds
                 .store()

@@ -152,11 +152,21 @@ reads a visible shapes graph or the dataset guard. The class form returns a
 JSON Schema and an example. The application form checks supplied RDF terms
 against direct property constraints and prepares a dry run for `assert_facts`.
 The normal assertion path retains responsibility for write permission,
-provenance, full guard validation and approval.
+provenance, full guard validation and approval. Catalog discovery skips
+property expansion. The selected class's paths and constraints are read
+under the caller's cancellation, deadline and memory allowance. Optional
+properties without a valid ground example are omitted.
+
+The transfer checks apply both to a queue's recorded owner on any target
+and to a reviewed principal publishing an intermediate branch to `main`.
+HTTP and MCP repeat the checks immediately before publication.
 
 The explore profile adds `impact_analysis`, `recommend` and `explain_path`.
 The component reads share a snapshot, grant, cancellation flag, deadline and
-result budget. Recommendations use stored vectors. The
+result budget. Query authorization precedes history resolution. A path
+visit limit marks just that component and preserves completed results with
+`status` set to `partial`. Recommendations use stored vectors and retain
+full identifiers when searching for connections. The
 [agent memory guide](../../ai/README.md#agent-memory) maps the CLI, Python,
 Node and HTTP operations. Python and Node use the existing dataset handle,
 including its transaction and close checks.

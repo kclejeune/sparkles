@@ -85,6 +85,15 @@ impl Tools<'_> {
         name: &str,
         args: Map<String, Value>,
     ) -> Result<Outcome, ToolError> {
+        self.composite_with_limit(name, args, 100_000)
+    }
+
+    pub(super) fn composite_with_limit(
+        &self,
+        name: &str,
+        args: Map<String, Value>,
+        max_visited: u64,
+    ) -> Result<Outcome, ToolError> {
         let a: Request = parse(args)?;
         if (name == "explain_path") != a.target.is_some()
             || (name != "explain_path" && a.graph.is_some())
@@ -99,6 +108,7 @@ impl Tools<'_> {
             return Err(ToolError::bad_argument("no result rows allowed"));
         }
         let ds = self.dataset(a.dataset.as_deref())?;
+        self.read_endpoint(&ds.name, crate::auth::Endpoint::Query)?;
         let timeout = self.timeout(a.timeout_seconds)?;
         let deadline = self.deadline(timeout);
         let ctx = self.ctx(&[], timeout.as_secs_f64());
@@ -130,13 +140,13 @@ impl Tools<'_> {
                      both: bool|
          -> Result<Value, ToolError> {
             check()?;
-            let value = t.find_paths(arguments(json!({
+            let value = t.search_paths(arguments(json!({
                 "dataset":ds.name,"source":from,"target":to,"graph":a.graph,"predicates":a.predicates,
                 "direction":if both {"both"} else {"forward"},
                 "algorithm":if name == "explain_path" {"allShortest"} else {"shortest"},
                 "limit":if both {1} else {limit},"reasoning":a.reasoning,"timeoutSeconds":a.timeout_seconds,
-                "maxVisited":100_000
-            })))?.into_json_value();
+                "maxVisited":max_visited
+            })), true)?.into_json_value();
             budget.charge(&value).map_err(|e| ctx.engine(e))?;
             Ok(value)
         };
@@ -155,6 +165,7 @@ impl Tools<'_> {
                         "reasoning":a.reasoning
                     })),
                     timeout,
+                    true,
                 )?
                 .into_json_value();
             result["prefixes"] = ranking["prefixes"].take();
@@ -173,7 +184,7 @@ impl Tools<'_> {
                         continue;
                     }
                     let path = paths(&mut budget, &a.source, Some(target), true)?;
-                    partial |= path["edgesTruncated"] == true;
+                    partial |= path["edgesTruncated"] == true || path["visitLimitReached"] == true;
                     hit["connection"] = path;
                 }
             }

@@ -669,3 +669,23 @@ fn temporal_select_describes_the_request_and_stream_frames() {
     let kinds = &doc["components"]["schemas"]["SettingsKind"]["properties"]["kind"]["enum"];
     assert!(kinds.as_array().unwrap().contains(&json!("temporal")));
 }
+
+#[test]
+fn agent_request_limits_match_the_memory_tools() {
+    let schemas = &doc()["components"]["schemas"];
+    let values = &schemas["ShapeTemplateRequest"]["properties"]["values"]["additionalProperties"];
+    assert_eq!(values["maxItems"], 500);
+    assert_eq!(values["items"]["type"], "string");
+    let link = &schemas["LinkEntitiesRequest"]["properties"];
+    for name in ["mentions", "graphs", "labelPredicates"] {
+        assert_eq!(link[name]["minItems"], 1);
+        assert_eq!(link[name]["maxItems"], 20);
+    }
+    let item = &link["mentions"]["items"];
+    assert_eq!(item["additionalProperties"], false);
+    let mention = &item["properties"];
+    assert_eq!(mention["text"]["minLength"], 1);
+    assert_eq!(mention["text"]["maxLength"], 200);
+    assert_eq!(mention["types"]["maxItems"], 5);
+    assert_eq!(mention["context"]["maxLength"], 500);
+}

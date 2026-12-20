@@ -6204,6 +6204,59 @@ async fn demo21_e4_template_review_and_visibility() {
         assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
         assert_eq!(head(&s, DS), before);
     }
+    // Refuse either hop, even when a reviewer staged a real unmarked copy.
+    let scratch = "inbox-stage";
+    mcp_ok(&s, worker, "create_branch", json!({"name":scratch})).await;
+    let branch_head = |name: &str| {
+        s.state
+            .get(DS)
+            .unwrap()
+            .store
+            .branch_info(name)
+            .unwrap()
+            .head
+            .unwrap()
+            .seq
+    };
+    for (source, target) in [(branch, scratch), (scratch, "main")] {
+        let commit = branch_head(source);
+        let target_before = branch_head(target);
+        for dry in [true, false] {
+            let args = json!({"source":source, "target":target, "dryRun":dry,
+                "expect":{"source":commit,"target":target_before}});
+            let err = mcp_call(&s, worker, "merge_branch", args.clone()).await;
+            assert_eq!(tool_error(&err), "forbidden", "{err}");
+            let err = http_json(&s, "POST", &format!("/$/merge/{DS}"), worker, Some(&args)).await;
+            assert_eq!(err.status, StatusCode::FORBIDDEN, "{}", err.text());
+            let err = http_json(&s,"POST",&format!("/$/cherry-pick/{DS}?source={source}&target={target}&commit={commit}&dryRun={dry}"),worker,Some(&json!({}))).await;
+            assert_eq!(err.status, StatusCode::FORBIDDEN, "{}", err.text());
+            assert_eq!(branch_head(target), target_before);
+        }
+        if target == scratch {
+            let preview = mcp_ok(
+                &s,
+                admin,
+                "merge_branch",
+                json!({"source":source,"target":target,"dryRun":true}),
+            )
+            .await;
+            let staged = mcp_ok(&s,admin,"merge_branch",json!({"source":source,"target":target,"dryRun":false,"expect":preview["expect"],"squash":true})).await;
+            assert_eq!(staged["committed"], true, "{staged}");
+            assert!(
+                s.state
+                    .get(DS)
+                    .unwrap()
+                    .store
+                    .branch_info(scratch)
+                    .unwrap()
+                    .scratch
+                    .unwrap()
+                    .review_queue
+                    .is_none()
+            );
+        }
+    }
+    assert_eq!(head(&s, DS), before);
     let preview = mcp_ok(
         &s,
         admin,
@@ -6463,4 +6516,37 @@ datasets = {{ "{DS}" = "read" }}
     assert!(!impact.to_string().contains("urn:e4:secret"), "{impact}");
     let hidden = mcp_call(&s, user, "shape_template", json!({"shapesGraph":"default"})).await;
     assert_eq!(tool_error(&hidden), "template-unavailable", "{hidden}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn demo21_e4_composites_authorize_query_before_resolving_history() {
+    let user = "info-only";
+    let s = build(Fixture {
+        mcp: Some(vec![]),
+        extra: format!(
+            r#"
+[[users]]
+name = "{user}"
+password = "{}"
+[[users.grants]]
+dataset = "{DS}"
+level = "read"
+endpoints = ["info"]
+"#,
+            hash_password_with(&format!("{user}-pw"), 8, 1, 1).unwrap()
+        ),
+        ..Default::default()
+    });
+    s.state.attach(DS, DbType::Memory, None).unwrap();
+    for (name, mut args) in [
+        ("impact_analysis", json!({})),
+        ("recommend", json!({"vectorPredicate":"urn:e4:vec"})),
+        ("explain_path", json!({"target":"urn:e4:b"})),
+    ] {
+        args["source"] = json!("urn:e4:a");
+        args["atCommit"] = json!(50000);
+        let denied = mcp_call(&s, user, name, args).await;
+        assert_eq!(tool_error(&denied), "forbidden", "{denied}");
+        assert!(!denied.to_string().contains("head is"));
+    }
 }

@@ -24,6 +24,28 @@ impl Operation {
         }
     }
 
+    /// Check logical transaction ownership on the caller's thread, before a
+    /// worker can wait on the caller's writer permit. Live reads need no lock.
+    pub fn needs_writer_check(self, input: &str) -> sparkles::Result<bool> {
+        if matches!(self, Self::Assert) {
+            return Ok(true);
+        }
+        let args = Self::arguments(input)?;
+        Ok(
+            ["at", "atCommit", "reviewPolicy", "matchingPolicy", "branch"]
+                .iter()
+                .any(|k| args.get(*k).is_some_and(|v| !v.is_null())),
+        )
+    }
+
+    fn arguments(input: &str) -> sparkles::Result<Map<String, Value>> {
+        if input.len() > 1 << 20 {
+            return Err(Error::invalid("memory arguments exceed 1 MiB"));
+        }
+        serde_json::from_str(input)
+            .map_err(|e| Error::invalid(format!("invalid memory arguments: {e}")))
+    }
+
     pub fn run(
         self,
         ds: &sparkles::Dataset,
@@ -31,11 +53,7 @@ impl Operation {
         ctl: &Control,
     ) -> sparkles::Result<Value> {
         ctl.check()?;
-        if input.len() > 1 << 20 {
-            return Err(Error::invalid("memory arguments exceed 1 MiB"));
-        }
-        let mut args: Map<String, Value> = serde_json::from_str(input)
-            .map_err(|e| Error::invalid(format!("invalid memory arguments: {e}")))?;
+        let mut args = Self::arguments(input)?;
         // Node transports u64 selectors as decimal strings to avoid rounding.
         for key in ["ifHead", "atCommit"] {
             if let Some(Value::String(raw)) = args.get(key) {
@@ -183,4 +201,51 @@ fn embedded_guard_catalog_and_bound_request() {
         "<urn:facts>"
     );
     assert_eq!(ds.store().head_commit().seq, 0);
+}
+
+#[cfg(all(test, feature = "shacl"))]
+#[test]
+fn template_examples_skip_optional_blanks_and_vary_temporal_values() {
+    use serde_json::json;
+    let ds = sparkles::Dataset::memory();
+    // C17 requires known vocabulary and entities even for a dry run.
+    ds.update(
+        r#"PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+        INSERT DATA {
+            <urn:example:subject> a <urn:Thing> .
+            <urn:Event> a <http://www.w3.org/2000/01/rdf-schema#Class> .
+            <urn:day> a rdf:Property .
+            <urn:when> a rdf:Property .
+        }"#,
+    )
+    .unwrap();
+    let guard = serde_json::from_value(json!({
+        "format":2,"language":"shacl","mode":"reject","dataGraph":"union",
+        "shapes":{"inline":r#"@prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        <urn:Shape> a sh:NodeShape ; sh:targetClass <urn:Event> ;
+        sh:property [ sh:path <urn:blank> ; sh:nodeKind sh:BlankNode ],
+          [ sh:path <urn:day> ; sh:minCount 2 ; sh:datatype xsd:date ],
+          [ sh:path <urn:when> ; sh:minCount 2 ; sh:datatype xsd:dateTime ] ."#}
+    }))
+    .unwrap();
+    ds.validation().guard().set_shacl(guard).unwrap();
+    let out = Operation::Template
+        .run(&ds, r#"{"class":"urn:Event"}"#, &Control::none())
+        .unwrap();
+    let facts = out["example"]["facts"].as_array().unwrap();
+    assert_eq!(facts.len(), 5);
+    assert!(!facts.iter().any(|f| f["p"] == "<urn:blank>"));
+    for path in ["<urn:day>", "<urn:when>"] {
+        let values = facts
+            .iter()
+            .filter(|f| f["p"] == path)
+            .map(|f| f["o"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(values.len(), 2);
+    }
+    // The actual guard checks the lexical forms and the distinct cardinalities.
+    Operation::Assert
+        .run(&ds, &out["example"].to_string(), &Control::none())
+        .unwrap();
 }

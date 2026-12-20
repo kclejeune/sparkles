@@ -85,6 +85,11 @@ main handle and pass `branch` in the request to select a scratch branch.
 | `assert_facts` | `assertFacts` | `assert --file request.json` | `POST /facts` |
 | `recall` | `recall` | `recall --seed IRI --json` | `POST /recall` |
 
+Embedded memory calls default to 30 seconds. An explicit `timeoutSeconds`
+must be positive and at most 60 seconds. An earlier Python or Node deadline
+reduces both the default and the maximum to the remaining time. Finish a
+manual transaction before selecting a historical revision or branch.
+
 The `memory` profile includes `shape_template` in SHACL builds. Omit the file on
 `memory template` to list the write guard's target classes. The
 [replay fixture](../../testsuite/memory/demo21-core.json) includes an explicit

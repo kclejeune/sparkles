@@ -224,13 +224,14 @@ impl Tools<'_> {
     }
 
     pub(super) fn similar_entities(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
-        self.similar_entities_with_timeout(args, self.cfg().default_timeout())
+        self.similar_entities_with_timeout(args, self.cfg().default_timeout(), false)
     }
 
     pub(super) fn similar_entities_with_timeout(
         &self,
         args: Map<String, Value>,
         timeout: std::time::Duration,
+        full_iris: bool,
     ) -> Result<Outcome, ToolError> {
         let a: SimilarArgs = parse(args)?;
         let k = bounded("k", a.k, 10, 1, 100)? as usize;
@@ -371,7 +372,13 @@ impl Tools<'_> {
         let hits: Vec<Value> = hits
             .iter()
             .map(|(s, score)| {
-                let mut h = json!({ "iri": terms.term(s), "score": score_json(*score) });
+                // A component consumes the actual RDF identifier, never the clipped display term.
+                let iri = if full_iris {
+                    s.to_string()
+                } else {
+                    terms.term(s)
+                };
+                let mut h = json!({ "iri": iri, "score": score_json(*score) });
                 if let Some(l) = label_of(&labels, s, "en") {
                     h["label"] = l.into();
                 }

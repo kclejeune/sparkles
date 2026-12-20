@@ -19071,6 +19071,8 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 20,
+            "minItems": 1,
             "type": "array"
           },
           "k": {
@@ -19082,21 +19084,28 @@
             "items": {
               "type": "string"
             },
+            "maxItems": 20,
+            "minItems": 1,
             "type": "array"
           },
           "mentions": {
             "items": {
+              "additionalProperties": false,
               "properties": {
                 "context": {
+                  "maxLength": 500,
                   "type": "string"
                 },
                 "text": {
+                  "maxLength": 200,
+                  "minLength": 1,
                   "type": "string"
                 },
                 "types": {
                   "items": {
                     "type": "string"
                   },
+                  "maxItems": 5,
                   "type": "array"
                 }
               },
@@ -19105,6 +19114,8 @@
               ],
               "type": "object"
             },
+            "maxItems": 20,
+            "minItems": 1,
             "type": "array"
           },
           "popularity": {
@@ -31151,7 +31162,13 @@
             "type": "number"
           },
           "values": {
-            "additionalProperties": true,
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 500,
+              "type": "array"
+            },
             "description": "Predicate IRIs mapped to arrays of RDF term strings.",
             "type": "object"
           }

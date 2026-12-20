@@ -14182,7 +14182,7 @@ export interface components {
             timeoutSeconds?: number;
             /** @description Predicate IRIs mapped to arrays of RDF term strings. */
             values?: {
-                [key: string]: unknown;
+                [key: string]: string[];
             };
         };
         /** @description A visible class catalog or an assertion template. */

@@ -758,12 +758,15 @@ impl Tools<'_> {
             .store
             .branch_info(&source)
             .map_err(|e| store_error(e, rid))?;
-        // C33 approval queue (P1-1): enforce reviewer eligibility before publishing to main
-        // so a reviewed principal cannot self-approve its own queued update.
-        if target == MAIN {
-            crate::assist::check_publish_to_main(&self.server.state, &ds, &p, Some(&source_info))
-                .map_err(|(status, code, msg)| ToolError::new(code, status, msg))?;
-        }
+        crate::assist::check_review_transfer(
+            &self.server.state,
+            &ds,
+            &p,
+            &source,
+            source_info.scratch.as_ref(),
+            target == MAIN,
+        )
+        .map_err(|(status, code, msg)| ToolError::new(code, status, msg))?;
         let restricted = p.restricted(&sq) || p.restricted(&tq);
         let deadline = self.call.arrived + timeout;
         let mut o = MergeOptions {
@@ -815,7 +818,7 @@ impl Tools<'_> {
         // (preventing rename to an unreadable name), scratch handoff membership, and
         // reviewer eligibility on main under `metadata_publish_gate.read()` right before
         // publication (and before returning dry-run previews).
-        if restricted || target == MAIN {
+        {
             let check_ds = ds.clone();
             let check_st = self.server.state.clone();
             let check_principal = p.clone();
@@ -846,30 +849,21 @@ impl Tools<'_> {
                         "scratch branch authorization was revoked before merge publication".into(),
                     ));
                 }
-                if check_main {
-                    let settings = crate::assist::try_memory_settings(&check_st, &check_ds)
-                        .map_err(|msg| {
-                            Error::invalid(format!("cannot enforce sparqlUpdates policy: {msg}"))
-                        })?;
-                    if crate::assist::matched_agent_policy(&check_principal, &settings, |a| {
-                        a.sparql_updates == crate::assist::ConversationFacts::Review
-                    })
-                    .is_some()
-                    {
-                        return Err(Error::NotPermitted(
-                            "sparqlUpdates review policy requires another reviewer to merge into main"
-                                .into(),
-                        ));
+                crate::assist::check_review_transfer(
+                    &check_st,
+                    &check_ds,
+                    &check_principal,
+                    &live_name,
+                    scratch.as_ref(),
+                    check_main,
+                )
+                .map_err(|(status, _, msg)| {
+                    if status == 403 {
+                        Error::NotPermitted(msg)
+                    } else {
+                        Error::invalid(msg)
                     }
-                    if let Some(s) = &scratch
-                        && crate::assist::is_own_review_queue(&check_principal, s)
-                    {
-                        return Err(Error::NotPermitted(
-                            "another reviewer must approve and merge this review queue into main"
-                                .into(),
-                        ));
-                    }
-                }
+                })?;
                 #[cfg(test)]
                 {
                     let hook = BEFORE_MERGE_PUBLISH

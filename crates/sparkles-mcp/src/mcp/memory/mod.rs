@@ -131,7 +131,11 @@ impl Reader {
         Ok(opts)
     }
 
-    fn execute(&self, q: &str, mut opts: QueryOptions) -> Result<sparql::QueryResult, Error> {
+    pub(super) fn execute(
+        &self,
+        q: &str,
+        mut opts: QueryOptions,
+    ) -> Result<sparql::QueryResult, Error> {
         match &self.source {
             ReaderSource::Snapshot(snap) => sparql::query(snap.clone(), q, &opts),
             ReaderSource::Evidence { view, ds } => {

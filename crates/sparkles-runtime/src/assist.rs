@@ -787,7 +787,7 @@ pub fn principal_matches_agent_key(p: &Principal, agent_key: &str) -> bool {
 
 /// Both the initial authorization and the final publication check use the
 /// queue's recorded identity, including after a policy has been removed.
-pub fn is_own_review_queue(p: &Principal, scratch: &sparkles::branch::Scratch) -> bool {
+fn is_own_review_queue(p: &Principal, scratch: &sparkles::branch::Scratch) -> bool {
     scratch.review_queue.as_ref().is_some_and(|queue| {
         matches!(queue.kind.as_str(), "sparqlUpdates" | "conversationFacts")
             && queue.target == sparkles::branch::MAIN
@@ -796,30 +796,38 @@ pub fn is_own_review_queue(p: &Principal, scratch: &sparkles::branch::Scratch) -
     })
 }
 
-/// Enforce reviewer eligibility when publishing (merging or cherry-picking) changes into
-/// `main` (C33 approval queue). Refuses self-approval by any principal subject to
-/// `sparqlUpdates: "review"`, or by the creator or agent of a review-queue
-/// branch, and fails closed if `memory.json` cannot be read.
-pub fn check_publish_to_main(
+/// Check both ends of every transfer, including dry runs. A reviewed caller
+/// cannot publish an unmarked intermediate branch to main, or export an
+/// inbox to a different branch. Recorded owners remain ineligible even if
+/// their policy has since been removed.
+pub fn check_review_transfer(
     st: &AppState,
     ds: &Dataset,
     p: &Principal,
-    source_info: Option<&sparkles::branch::BranchInfo>,
+    source: &str,
+    scratch: Option<&sparkles::branch::Scratch>,
+    to_main: bool,
 ) -> std::result::Result<(), (u16, &'static str, String)> {
+    if !to_main && scratch.is_none_or(|s| s.review_queue.is_none()) {
+        return Ok(());
+    }
     let settings = try_memory_settings(st, ds).map_err(|msg| (500, "invalid-settings", msg))?;
     if let Some((agent, _)) = matched_agent_policy(p, &settings, |a| {
         a.sparql_updates == ConversationFacts::Review
+            || a.conversation_facts == ConversationFacts::Review
     }) {
+        let policy = if settings.agents[&agent].sparql_updates == ConversationFacts::Review {
+            "sparqlUpdates"
+        } else {
+            "conversationFacts"
+        };
         return Err((
             403,
             "forbidden",
-            format!(
-                "sparqlUpdates is review for {agent}: another reviewer must approve and merge changes into main"
-            ),
+            format!("{policy} is review for {agent}: another reviewer must approve this transfer"),
         ));
     }
-    if let Some(info) = source_info
-        && let Some(scratch) = &info.scratch
+    if let Some(scratch) = scratch
         && let Some(queue) = &scratch.review_queue
         && is_own_review_queue(p, scratch)
     {
@@ -827,8 +835,8 @@ pub fn check_publish_to_main(
             403,
             "forbidden",
             format!(
-                "branch {} is a {} review queue for {}: another reviewer must approve and merge it into main",
-                info.name, queue.kind, queue.agent
+                "branch {source} is a {} review queue for {}: another reviewer must approve this transfer",
+                queue.kind, queue.agent
             ),
         ));
     }

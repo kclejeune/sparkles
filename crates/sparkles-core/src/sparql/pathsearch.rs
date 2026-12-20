@@ -134,6 +134,26 @@ pub fn is_search(name: &NamedNodePattern) -> bool {
     matches!(name, NamedNodePattern::NamedNode(n) if n.as_str() == SEARCH)
 }
 
+/// Only a path traversal's own visit cap is recoverable by a composing caller.
+pub fn is_visit_limit(error: &Error) -> bool {
+    matches!(error, Error::Component(c) if c.component == "path:search" && c.code == "visit-limit")
+}
+
+fn visit_limit(max: u64, typed: bool) -> Error {
+    let message = format!(
+        "a search visited more than {max} nodes; raise path:maxVisited, lower path:maxLength or add predicates"
+    );
+    if typed {
+        Error::Component(Box::new(crate::error::ComponentError::new(
+            "path:search",
+            "visit-limit",
+            message,
+        )))
+    } else {
+        bad(message)
+    }
+}
+
 fn bad(m: impl std::fmt::Display) -> Error {
     Error::invalid(format!("path:search: {m}"))
 }

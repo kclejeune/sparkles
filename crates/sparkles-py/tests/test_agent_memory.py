@@ -50,3 +50,22 @@ def test_demo21_agent_memory():
     ds.close()
     with pytest.raises(sparkles.InvalidInputError, match="closed"):
         memory.recall(pack["recall"])
+
+
+def test_agent_memory_manual_transaction_history():
+    pack = json.loads(PACK.read_text())
+    ds = sparkles.Dataset()
+    try:
+        ds.update(pack["setup"])
+        memory = ds.agent_memory
+        with ds.transaction() as tx:
+            for selector in [{"at": "time:2026-01-01T00:00:00Z"}, {"atCommit": 1}]:
+                with pytest.raises(sparkles.ConflictError):
+                    memory.recall(dict(pack["recall"], **selector))
+                with pytest.raises(sparkles.ConflictError):
+                    memory.link_entities(dict(pack["link"], **selector))
+            tx.rollback()
+        assert memory.recall(dict(pack["recall"], atCommit=1))["commit"] == 1
+        assert memory.link_entities(dict(pack["link"], atCommit=1))["commit"] == 1
+    finally:
+        ds.close()

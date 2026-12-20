@@ -702,17 +702,25 @@ impl Tools<'_> {
 
     /// [`ToolError`] 403 unless the caller's grants reach the `info` endpoint of `ds`.
     pub(super) fn info_endpoint(&self, ds: &str) -> Result<(), ToolError> {
+        self.read_endpoint(ds, crate::auth::Endpoint::Info)
+    }
+
+    pub(super) fn read_endpoint(
+        &self,
+        ds: &str,
+        endpoint: crate::auth::Endpoint,
+    ) -> Result<(), ToolError> {
         if self
             .call
             .principal
-            .can_at(ds, crate::auth::Endpoint::Info, crate::auth::Level::Read)
+            .can_at(ds, endpoint, crate::auth::Level::Read)
         {
             Ok(())
         } else {
             Err(ToolError::new(
                 "forbidden",
                 403,
-                format!("the info endpoint of /{ds} is not allowed"),
+                format!("the {} endpoint of /{ds} is not allowed", endpoint.as_str()),
             ))
         }
     }
@@ -732,6 +740,43 @@ impl Tools<'_> {
         at: Option<&Value>,
         deadline: Instant,
     ) -> Result<Arc<Snapshot>, ToolError> {
+        // Embedded calls have no server pin table. Resolve directly under
+        // the request controls, including the wait for a concurrent writer.
+        if self.server.embedded.is_some()
+            && let Some(at) = selector(at_commit, at)?
+        {
+            let ctx = self.ctx(
+                &[],
+                deadline
+                    .saturating_duration_since(self.call.arrived)
+                    .as_secs_f64(),
+            );
+            let opts = self
+                .query_options(
+                    &ds.name,
+                    crate::auth::Endpoint::Query,
+                    false,
+                    deadline,
+                    &BTreeMap::new(),
+                )
+                .map_err(|e| ctx.engine(e))?;
+            let controlled = self
+                .call
+                .preparation
+                .as_ref()
+                .ok_or_else(|| ToolError::internal(&self.call.request_id))?
+                .checked_for_query(&opts)
+                .map_err(|e| ctx.engine(e))?;
+            return ds
+                .store
+                .snapshot_at_controlled(&at, &controlled)
+                .map_err(|e| match e {
+                    Error::NotFound(_) | Error::HistoryGone(_) | Error::HistoryUnsupported(_) => {
+                        ToolError::new("unknown-commit", 404, e.to_string())
+                    }
+                    _ => ctx.engine(e),
+                });
+        }
         Ok(self.read_pin(ds, at_commit, at, deadline)?.snap)
     }
 

@@ -13708,7 +13708,13 @@ deadline across their component reads. Each accepts `branch`, `atCommit` or `at`
 `reasoning` and `timeoutSeconds`. The default `limit` is 5 and the maximum is 20,
 subject to the server's row limit. Up to 20 predicate IRIs select edges to follow.
 The result gives the dataset, commit and a `status` of `complete` or `partial`.
-A hit or path limit can make the answer partial. An empty connection means the
+Query authorization on the selected branch precedes historical lookup.
+A hit or path limit can make the answer partial. Each path search visits at
+most 100,000 nodes. A search that reaches this bound returns an empty path
+list with `limited` and `visitLimitReached` set to true and `maxVisited`
+set to the bound. Other components and ranked hits remain in the result.
+Cancellation, timeout and memory exhaustion fail the entire call.
+An empty connection means the
 search found no visible path within its bounds. `recommend` uses stored vectors
 and calls no model. Disabling a component tool also disables its compositions.
 
@@ -13716,7 +13722,11 @@ and calls no model. Disabling a component tool also disables its compositions.
 An explicit `shapesGraph` selects a named graph IRI or `default` with at most
 4096 triples. The caller needs both query and information access to the shapes.
 A hidden graph and a missing graph both give `template-unavailable`. A view that
-filters individual triples cannot supply a complete shape.
+filters individual triples cannot supply a complete shape. Discovery reads
+only class targets. An explicit graph supplies the selected class's static
+template constraints without compiling executable rules or validators.
+Path expansion and constraint extraction share the request's memory and
+time limits. Examples omit optional properties without a valid ground value.
 
 Omit `class` to list target classes. Supply a class to get `constraints`, a JSON
 Schema for the assertion envelope and predicate counts, and an `example`.
@@ -15094,8 +15104,11 @@ With `conversationFacts: "review"` for an agent in the memory settings, an
 instead, which is created when needed. The result names the branch and carries a
 `notice`, and `main` is unchanged. The agent is matched by the caller's user name or
 one of its roles. The queue creator and principals matching its recorded agent
-cannot approve its merge or cherry-pick into `main`. A separate reviewer with
-the appropriate grants previews and publishes the change.
+cannot merge or cherry-pick the queue into any branch. A principal subject
+to either conversation or SPARQL review cannot publish changes into `main`,
+including changes staged on an ordinary scratch branch, or transfer a queue
+to another branch. A separate reviewer with the appropriate grants previews
+and publishes the change.
 
 When every error of an `assert_facts` call is `possible-duplicate` and the client uses
 the protocol revision `2026-07-28` and declares elicitation, the call answers

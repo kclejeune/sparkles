@@ -767,6 +767,15 @@ impl<'g> G<'g> {
 
     /// Elements of an RDF list.
     pub fn list(&self, head: &Term, deadline: Option<Instant>) -> Result<Vec<Term>> {
+        self.list_controlled(head, deadline, &|_| Ok(()))
+    }
+
+    pub(crate) fn list_controlled(
+        &self,
+        head: &Term,
+        deadline: Option<Instant>,
+        charge: &crate::constraints::Charge<'_>,
+    ) -> Result<Vec<Term>> {
         let mut out = Vec::new();
         let mut cur = head.clone();
         let mut seen = FxHashSet::default();
@@ -780,6 +789,7 @@ impl<'g> G<'g> {
             #[cfg(test)]
             compile_control_tests::observe(compile_control_tests::Phase::ReadList);
             crate::data::check_deadline(deadline)?;
+            charge(4 * size_of::<Term>() as u64)?;
             if !seen.insert(cur.clone()) {
                 bail!("cyclic RDF list at {head}");
             }
@@ -913,6 +923,7 @@ const SHAPE_PARAMS: &[NamedNodeRef<'static>] = &[
 ];
 
 pub(crate) struct Parser<'g> {
+    template: Option<&'g crate::constraints::Charge<'g>>,
     pub(crate) g: G<'g>,
     pub(crate) out: Shapes,
     pub(crate) gate: bool,
@@ -929,6 +940,7 @@ impl<'g> Parser<'g> {
     pub(crate) fn new(graph: &'g Graph) -> Parser<'g> {
         Parser {
             g: G { g: graph },
+            template: None,
             out: Shapes::default(),
             gate: false,
             deadline: None,
@@ -947,6 +959,9 @@ impl<'g> Parser<'g> {
     }
 
     pub(crate) fn check_deadline(&self) -> Result<()> {
+        if let Some(charge) = self.template {
+            charge(0)?;
+        }
         crate::data::check_deadline(self.deadline).map_err(Into::into)
     }
 
@@ -1050,6 +1065,64 @@ impl<'g> Parser<'g> {
         Ok((self.out, expr))
     }
 
+    /// Compile only the class targets and constraints used for drafts. This
+    /// projection never compiles validators, rules or executable expressions,
+    /// and must never be installed as a validation guard.
+    pub(crate) fn template_shapes(
+        graph: &'g Graph,
+        class: Option<&str>,
+        deadline: Instant,
+        charge: &'g crate::constraints::Charge<'g>,
+    ) -> Result<Shapes> {
+        let mut parser = Self::new(graph);
+        parser.deadline = Some(deadline);
+        parser.template = Some(charge);
+        let mut seen = FxHashSet::default();
+        for predicate in [sh::TARGET_CLASS, rdf::TYPE] {
+            for t in graph.triples_for_predicate(predicate) {
+                parser.check_deadline()?;
+                let node = Term::from(t.subject.into_owned());
+                if !seen.insert(node.clone()) {
+                    continue;
+                }
+                let mut targets = Vec::new();
+                parser.class_targets(&node, &mut targets)?;
+                if targets.is_empty()
+                    || parser
+                        .g
+                        .is_true_until(&node, sh::DEACTIVATED, parser.deadline)?
+                {
+                    continue;
+                }
+                if let Some(class) = class {
+                    if !targets.iter().any(|t| matches!(t, Target::Class(c) if matches!(parser.out.term(*c), Term::NamedNode(n) if n.as_str() == class))) {
+                        continue;
+                    }
+                    let id = parser.shape(&node)?;
+                    parser.out.shapes[id].targets = targets;
+                } else {
+                    // Catalog discovery needs no property constraints or paths.
+                    charge(size_of::<Shape>() as u64)?;
+                    parser.out.shapes.push(Shape {
+                        node,
+                        path: None,
+                        targets,
+                        deactivated: false,
+                        deactivated_expr: None,
+                        values: None,
+                        default_value: None,
+                        severity: sh::VIOLATION.into_owned(),
+                        messages: Vec::new(),
+                        constraints: Vec::new(),
+                        info: None,
+                    });
+                }
+            }
+        }
+        parser.check_deadline()?;
+        Ok(parser.out)
+    }
+
     pub(crate) fn shape(&mut self, node: &Term) -> Result<ShapeId> {
         self.check_deadline()?;
         if let Some(&i) = self.out.by_node.get(node) {
@@ -1065,12 +1138,21 @@ impl<'g> Parser<'g> {
         if as_subject(node).is_none() {
             bail!("a literal cannot be a shape: {node}");
         }
+        if let Some(charge) = self.template {
+            charge((2 * size_of::<Shape>() + 2 * size_of::<Term>()) as u64)?;
+        }
         let id = self.out.shapes.len();
         let g = self.g;
         let path = match g.object(node, sh::PATH) {
             Some(p) => Some(
-                PropertyPath::from_graph(&g, &p, self.deadline)
-                    .with_context(|| format!("sh:path of shape {node}"))?,
+                PropertyPath::parse(
+                    &g,
+                    &p,
+                    0,
+                    self.deadline,
+                    self.template.unwrap_or(&|_| Ok(())),
+                )
+                .with_context(|| format!("sh:path of shape {node}"))?,
             ),
             None => None,
         };
@@ -1079,7 +1161,11 @@ impl<'g> Parser<'g> {
             Some(Term::NamedNode(n)) => n,
             _ => sh::VIOLATION.into_owned(),
         };
-        let messages = g.literals_until(node, sh::MESSAGE, self.deadline)?;
+        let messages = if self.template.is_some() {
+            Vec::new()
+        } else {
+            g.literals_until(node, sh::MESSAGE, self.deadline)?
+        };
         self.out.shapes.push(Shape {
             node: node.clone(),
             path,
@@ -1094,6 +1180,10 @@ impl<'g> Parser<'g> {
             info: None,
         });
         self.out.by_node.insert(node.clone(), id);
+        if self.template.is_some() {
+            self.out.shapes[id].constraints = self.constraints(node, id)?;
+            return Ok(id);
+        }
         let info = self.info(node)?;
         if !info.is_empty() {
             self.out.shapes[id].info = Some(Box::new(info));
@@ -1174,6 +1264,30 @@ impl<'g> Parser<'g> {
         Ok(info)
     }
 
+    fn class_targets(&mut self, node: &Term, out: &mut Vec<Target>) -> Result<()> {
+        let g = self.g;
+        for t in g.values_until(node, sh::TARGET_CLASS, self.deadline) {
+            self.check_deadline()?;
+            out.push(Target::Class(self.target_iri(
+                node,
+                sh::TARGET_CLASS,
+                t?,
+            )?));
+        }
+        // Implicit class targets can traverse an entire subclass hierarchy.
+        let instance = |class| g.is_instance_with(node, class, || self.check_deadline());
+        if matches!(node, Term::NamedNode(_))
+            && instance(rdfs::CLASS)?
+            && (instance(sh::NODE_SHAPE)? || instance(sh::PROPERTY_SHAPE)?)
+        {
+            let t = self.out.intern(node.clone());
+            if !out.contains(&Target::Class(t)) {
+                out.push(Target::Class(t));
+            }
+        }
+        Ok(())
+    }
+
     fn targets(&mut self, node: &Term) -> Result<Vec<Target>> {
         let mut out = Vec::new();
         let g = self.g;
@@ -1197,28 +1311,7 @@ impl<'g> Parser<'g> {
             }
             out.push(Target::Node(self.out.intern(t)));
         }
-        for t in g.values_until(node, sh::TARGET_CLASS, self.deadline) {
-            out.push(Target::Class(self.target_iri(
-                node,
-                sh::TARGET_CLASS,
-                t?,
-            )?));
-        }
-        // implicit class target: the shape is also an rdfs:Class
-        if matches!(node, Term::NamedNode(_))
-            && self.g.is_instance_until(node, rdfs::CLASS, self.deadline)?
-            && (self
-                .g
-                .is_instance_until(node, sh::NODE_SHAPE, self.deadline)?
-                || self
-                    .g
-                    .is_instance_until(node, sh::PROPERTY_SHAPE, self.deadline)?)
-        {
-            let t = self.out.intern(node.clone());
-            if !out.contains(&Target::Class(t)) {
-                out.push(Target::Class(t));
-            }
-        }
+        self.class_targets(node, &mut out)?;
         for t in g.values_until(node, sh::TARGET_SUBJECTS_OF, self.deadline) {
             out.push(Target::SubjectsOf(self.target_iri(
                 node,
@@ -1251,7 +1344,9 @@ impl<'g> Parser<'g> {
     }
 
     fn shape_list(&mut self, head: &Term) -> Result<Vec<ShapeId>> {
-        let items = self.g.list(head, self.deadline)?;
+        let items =
+            self.g
+                .list_controlled(head, self.deadline, self.template.unwrap_or(&|_| Ok(())))?;
         items.iter().map(|t| self.shape(t)).collect()
     }
 
@@ -1266,10 +1361,12 @@ impl<'g> Parser<'g> {
         let mut cs = Vec::new();
         let g = G { g: self.g.g };
         for t in g.values_until(node, sh::CLASS, self.deadline) {
+            self.check_deadline()?;
             let t = t?;
             cs.push(Constraint::Class(self.out.intern(t)));
         }
         for t in g.values_until(node, sh::DATATYPE, self.deadline) {
+            self.check_deadline()?;
             let t = t?;
             match t {
                 Term::NamedNode(n) => cs.push(Constraint::Datatype(n)),
@@ -1277,6 +1374,7 @@ impl<'g> Parser<'g> {
             }
         }
         for t in g.values_until(node, sh::NODE_KIND, self.deadline) {
+            self.check_deadline()?;
             let t = t?;
             let k = match &t {
                 Term::NamedNode(n) => NodeKind::from_iri(n.as_str()),
@@ -1287,12 +1385,32 @@ impl<'g> Parser<'g> {
             ));
         }
         for t in g.values_until(node, sh::MIN_COUNT, self.deadline) {
+            self.check_deadline()?;
             let t = t?;
             cs.push(Constraint::MinCount(literal_u64(&t, "sh:minCount")?));
         }
         for t in g.values_until(node, sh::MAX_COUNT, self.deadline) {
+            self.check_deadline()?;
             let t = t?;
             cs.push(Constraint::MaxCount(literal_u64(&t, "sh:maxCount")?));
+        }
+        if self.template.is_some() {
+            for t in g.values_until(node, sh::AND, self.deadline) {
+                cs.push(Constraint::And(self.shape_list(&t?)?));
+            }
+            for t in g.values_until(node, sh::NODE, self.deadline) {
+                cs.push(Constraint::Node(self.shape(&t?)?));
+            }
+            for t in g.values_until(node, sh::PROPERTY, self.deadline) {
+                cs.push(Constraint::Property(self.shape(&t?)?));
+            }
+            if g.is_true_until(node, sh::CLOSED, self.deadline)? {
+                cs.push(Constraint::Closed {
+                    allowed: Vec::new(),
+                    ignored: Vec::new(),
+                });
+            }
+            return Ok(cs);
         }
         type Mk = fn(Term, Value) -> Constraint;
         let ranges: [(NamedNodeRef<'_>, Mk); 4] = [

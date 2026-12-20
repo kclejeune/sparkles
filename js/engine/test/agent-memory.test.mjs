@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { Dataset, InvalidInputError, NotFoundError } from '../dist/index.js';
+import { ConflictError, Dataset, InvalidInputError, NotFoundError } from '../dist/index.js';
 
 const pack = JSON.parse(
   readFileSync(new URL('../../../testsuite/memory/demo21-core.json', import.meta.url), 'utf8'),
@@ -42,6 +42,27 @@ test('Demo 2.1 embedded memory replay', async () => {
     assert.equal(recall.commit, receipt.commit);
     assert.ok(recall.citations.some((c) => c.reifier));
     assert.ok(recall.entities.some((e) => e.facts.some((f) => f.o === pack.expected.o)));
+  } finally {
+    await ds.close();
+  }
+});
+
+test('historical memory reads reject their own manual transaction', async () => {
+  const ds = Dataset.memory();
+  try {
+    await ds.update(pack.setup);
+    const memory = ds.agentMemory;
+    const tx = await ds.beginTransaction();
+    try {
+      for (const selector of [{ at: 'time:2026-01-01T00:00:00Z' }, { atCommit: 1n }]) {
+        await assert.rejects(memory.recall({ ...pack.recall, ...selector }), ConflictError);
+        await assert.rejects(memory.linkEntities({ ...pack.link, ...selector }), ConflictError);
+      }
+    } finally {
+      await tx.rollback();
+    }
+    assert.equal(Number((await memory.recall({ ...pack.recall, atCommit: 1n })).commit), 1);
+    assert.equal(Number((await memory.linkEntities({ ...pack.link, atCommit: 1n })).commit), 1);
   } finally {
     await ds.close();
   }

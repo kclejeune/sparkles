@@ -23,6 +23,12 @@ impl PyAgentMemory {
             })?
         } else {
             let ds = self.ds(py)?;
+            if op
+                .needs_writer_check(&input)
+                .map_err(|e| crate::errors::engine(py, e))?
+            {
+                crate::dataset::check_family_transactions(py, &ds)?;
+            }
             interrupt::controlled(py, cancel, None, timeout, move |ctl| {
                 op.run(&ds, &input, &ctl)
             })?

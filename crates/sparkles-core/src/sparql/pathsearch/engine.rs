@@ -362,10 +362,10 @@ impl<'a> Engine<'a> {
         self.visited.set(v);
         self.visited_total.set(self.visited_total.get() + n);
         if v > self.spec.max_visited {
-            return Err(bad(format!(
-                "a search visited more than {} nodes; raise path:maxVisited, lower path:maxLength or add predicates",
-                self.spec.max_visited
-            )));
+            return Err(super::visit_limit(
+                self.spec.max_visited,
+                self.ctx.typed_path_limits,
+            ));
         }
         Ok(())
     }

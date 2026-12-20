@@ -11,7 +11,7 @@ use oxrdf::{Graph, NamedOrBlankNode, Term, Triple};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sparkles::schema::constraints::PropertyConstraint;
-use sparkles_shacl::constraints::{Checked, class_constraints};
+use sparkles_shacl::constraints::{Checked, graph_templates, template_constraints};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
@@ -66,6 +66,23 @@ impl Tools<'_> {
                         }
                 })
         };
+        let class = a.class.as_deref().map(iri).transpose()?;
+        let selected = class.as_ref().map(|n| n.as_str());
+        let preparation = self
+            .call
+            .preparation
+            .as_ref()
+            .ok_or_else(|| ToolError::internal(&self.call.request_id))?
+            .checked_for_query(&reader.opts)
+            .map_err(|e| ctx.engine(e))?;
+        let held = std::cell::RefCell::new(preparation.reserve(0).map_err(|e| ctx.engine(e))?);
+        let charge = |bytes| {
+            if bytes == 0 {
+                preparation.check()
+            } else {
+                held.borrow_mut().grow_by(bytes)
+            }
+        };
         let classes = if let Some(g) = &a.shapes_graph {
             let pattern = if g == "default" {
                 if !readable(g) {
@@ -82,10 +99,11 @@ impl Tools<'_> {
             // Resolve through the normal query view, including evidence protections.
             // Never compile a prefix of a larger graph as a complete shape.
             let rows = reader
-                .rows(
+                .execute(
                     &format!("SELECT ?s ?p ?o WHERE {{ {pattern} }} LIMIT 4097"),
-                    vec![],
+                    reader.timed().map_err(|e| ctx.engine(e))?,
                 )
+                .and_then(|r| r.rows())
                 .map_err(|e| ctx.engine(e))?;
             if rows.is_empty() {
                 return Err(unavailable());
@@ -94,9 +112,16 @@ impl Tools<'_> {
                 return Err(ToolError::bad_argument("shapesGraph exceeds 4096 triples"));
             }
             let mut graph = Graph::new();
-            for row in rows {
-                check()?;
-                let mut cells = row.into_iter().flatten();
+            for row in rows.iter() {
+                let bytes = row
+                    .values()
+                    .iter()
+                    .flatten()
+                    .map(sparkles::access::preparation::term_heap_bytes)
+                    .sum::<usize>();
+                // Graph indexes, term copies and parser-owned RDF terms.
+                charge(1024 + 4 * bytes as u64).map_err(|e| ctx.engine(e))?;
+                let mut cells = row.values().iter().flatten().cloned();
                 let s = match cells.next() {
                     Some(Term::NamedNode(n)) => NamedOrBlankNode::NamedNode(n),
                     Some(Term::BlankNode(n)) => NamedOrBlankNode::BlankNode(n),
@@ -107,9 +132,13 @@ impl Tools<'_> {
                 };
                 graph.insert(Triple::new(s, p, o).as_ref());
             }
-            let shapes = sparkles_shacl::Shapes::from_graph_with_stored_blank_nodes(graph)
-                .map_err(|e| ToolError::bad_argument(format!("invalid shapesGraph: {e}")))?;
-            class_constraints(&shapes, Checked::OnRequest).0
+            drop(rows);
+            graph_templates(&graph, selected, deadline, &charge).map_err(|e| match e
+                .downcast::<sparkles::Error>()
+            {
+                Ok(error) => ctx.engine(error),
+                Err(error) => ToolError::bad_argument(format!("invalid shapesGraph: {error}")),
+            })?
         } else {
             let guard = ds.dataset.write_guard().ok_or_else(unavailable)?;
             let shacl = guard.shacl().ok_or_else(unavailable)?;
@@ -122,11 +151,16 @@ impl Tools<'_> {
             {
                 return Err(unavailable());
             }
-            sparkles_shacl::constraints::guard_source(shacl).classes
+            let checked = Checked::OnWrite {
+                mode: shacl.config().mode,
+                threshold: shacl.config().threshold,
+            };
+            template_constraints(&shacl.shapes(), checked, selected, &charge)
+                .map_err(|e| ctx.engine(e))?
         };
         check()?;
         let mut out = json!({"dataset":ds.name,"commit": reader.commit()});
-        let Some(class) = a.class else {
+        let Some(class) = class else {
             if a.subject.is_some() || a.graph.is_some() || a.values.is_some() {
                 return Err(ToolError::bad_argument(
                     "class is required to fill a template",
@@ -138,13 +172,13 @@ impl Tools<'_> {
                 .collect();
             return Ok(Outcome::Structured(out));
         };
-        let class = iri(&class)?;
         let c = classes
             .into_iter()
             .find(|c| c.class == class.as_str())
             .ok_or_else(unavailable)?;
         let mut fields: BTreeMap<&str, Vec<&PropertyConstraint>> = BTreeMap::new();
         for p in &c.properties {
+            charge(128 + p.path.len() as u64).map_err(|e| ctx.engine(e))?;
             fields.entry(&p.path).or_default().push(p);
         }
         let mut supplied = BTreeMap::new();
@@ -230,12 +264,19 @@ impl Tools<'_> {
                 for i in objects.len() as u64..required {
                     check()?;
                     let term = example_term(&constraints, i);
-                    let parsed = sparql_term(&term, &pv).map_err(|_| {
-                        ToolError::bad_argument("cannot generate a ground term for this shape")
-                    })?;
-                    for p in &constraints {
-                        validate_term(p, &parsed)?;
+                    let validation = sparql_term(&term, &pv)
+                        .map_err(|_| {
+                            ToolError::bad_argument("cannot generate a ground term for this shape")
+                        })
+                        .and_then(|parsed| {
+                            constraints
+                                .iter()
+                                .try_for_each(|p| validate_term(p, &parsed))
+                        });
+                    if min == 0 && validation.is_err() {
+                        break;
                     }
+                    validation?;
                     objects.insert(term);
                 }
             }
@@ -325,8 +366,8 @@ fn example_term(properties: &[&PropertyConstraint], index: u64) -> String {
         return format!("\"value {index}\"");
     };
     let lexical = match datatype.rsplit('#').next().unwrap_or_default() {
-        "date" => "2000-01-01".into(),
-        "dateTime" => "2000-01-01T00:00:00Z".into(),
+        "date" => format!("{}-01-01", 2000 + index),
+        "dateTime" => format!("{}-01-01T00:00:00Z", 2000 + index),
         "boolean" => (index == 0).to_string(),
         "string" => format!("value {index}"),
         _ => (index + 1).to_string(),
