@@ -13,7 +13,7 @@ This page consolidates the current technical and operational boundaries across a
 - The `SERVICE` cache lacks a dataset HTTP route and Prometheus metrics, and in-flight calls end on response or timeout only.
 - Exact integer and decimal arithmetic caps at 4,096 digits, non-terminating division keeps 18 digits, and `AVG` rounds repeating quotients to 24 fractional digits.
 - Unprofiled joins use distinct-value estimates.
-- Sparkles maintains asynchronous `table` and `graph` views across branches and inferred data with `view:witness`, `view:why`, and `declassify: true`, while synchronous commit-time views (`onFailure: reject`) return `unsupported-option`.
+- Sparkles maintains asynchronous `table` views across branches and inferred data with `view:witness` and `view:why` provenance, while `mode: graph`, `onFailure: reject`, and `declassify: true` return `unsupported-option`.
 - Live queries support SSE and WebSocket (`/{ds}/live/ws`), while MCP, Node.js, JVM, and UI views remain open.
 - Large window offsets shift sorted vectors, window witnesses are unknown, and historical window reads are unordered.
 - Unordered `LIMIT`, unlimited `ORDER BY`, and `DISTINCT` on unprojected keys recompute, omit `position`, ignore `coalesceMs`, and resume with `reset`.
@@ -31,7 +31,7 @@ This page consolidates the current technical and operational boundaries across a
 - Datalog and materialization omit existential heads, standalone `?-` queries, generalized-fact proofs, and custom relations beside included OWL rules.
 - Derived facts write to `urn:x-sparkles:inferred`, and history-less compaction forces a rebuild.
 - Explicit `owl-ql` checks edited terminology at commit, and rewrites past `budget.maxUnion` fall back to demand.
-- [Auto reasoning](API.md#query-time-reasoning) skips cost comparison, while demand reasoning lacks views and invalidates its cache per commit under universal rules.
+- [Auto reasoning](API.md#query-time-reasoning) skips cost comparison, while demand reasoning invalidates cached tables per commit for rules outside the maintained positive, stable-seed path.
 - Provenance-aware visibility conservatively hides SWRL-derived facts and skips flattened witnesses whenever any SWRL rule triple is hidden from the caller, and the C25 evidence read contract still hides all materialized inferences under `reviewedOnly`. Query table cells lack **Why?**, `why_empty` omits unbound targets, and witnesses rebuild on reload and may truncate.
 - Live [ontology reads](API.md#ontology) can fetch missing `owl:imports` with write access. Historical and pinned reads cannot fetch.
 - ROBOT commands omit `--server` and `--prevent-invalid-references true`, and ill-typed literal support is incomplete.
@@ -55,7 +55,7 @@ This page consolidates the current technical and operational boundaries across a
 - Weighted betweenness requires finite positive weights, write-back lacks deadline and queue ordering, the UI lacks algorithm completion, Sparkles omits openCypher, and Graphalytics covers small BFS, WCC, and PageRank only.
 - `geo-epsg` covers part of EPSG. Datum shift grids must be supplied by the operator.
 - GeoSPARQL does not support GML solids, 3D constructions, exact curves, intersection-splitting line unions, or [Jena-compatible geometry mode](COMPARISON.md#geosparql).
-- Homonymous entities can collide in Ask, context chips do not seed entity linking, and pinned saved answers require unrestricted access.
+- Homonymous entities can collide in Ask; context chips seed entity linking when `groundAbout` is enabled, and pinned saved answers require unrestricted access when their backing reports or policy view cannot be verified.
 - Fresh CLI runs rebuild schema context, background embeddings use provider timeouts, and ChatGPT plans cannot replace provider keys.
 - [Provider benchmarks](benchmarks/natural-language/RESULTS.md#ask-across-providers) omit local models, LC-QuAD 2.0, and Anthropic cache hit rates.
 - Denied admin MCP calls emit `sparkles:admin` scope challenges, except deleting a broken branch without `sparkles:admin` currently returns `503`.

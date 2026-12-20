@@ -119,15 +119,15 @@ tracked in `docs/ROADMAP-DETAILS.md`.
   (`35`), SmartCN/CJK user dictionary CLI and Thai/19-Lucene Fuseki analyzer
   mapping (`250`, `251`), and enforced caller-visible partial-grant text
   scoring and disclosure (`50`, `75`).
-- **F13 asynchronous graph views, WebSocket live queries, parallel passes,
-  per-branch and inferred views and provenance (E7: items 420, 423, 223, 427,
-  221, 429).** Landed in `d583f68b3` (`c27ddc0ed`, `20ad452ef`, `90ccb4d0c`).
-  Delivered asynchronous `graph` views with `view.json` format 3 and persistent
-  declassification marks (`420`), WebSocket live-query transport under global
-  caps (`423`), multi-threaded view worker pool (`223`), per-branch views and
-  `keepCommits` (`427`), incremental views over inferred data (`221`) and
-  `view:witness`/`view:why` provenance (`429`). MCP, Node, JVM and UI view
-  surfaces (`424`–`426`) remain in Wave F.
+- **F13 WebSocket live queries, parallel passes, branch and inferred views and
+  provenance (E7: items 423, 223, 427, 221, 429).** Landed in `d583f68b3`
+  (`c27ddc0ed`, `20ad452ef`, `90ccb4d0c`). Delivered `view.json` format 3 for
+  branch selection, `keepCommits` and provenance, WebSocket live-query
+  transport under global caps (`423`), multi-threaded view worker pool (`223`),
+  per-branch views and `keepCommits` (`427`), incremental views over inferred
+  data (`221`) and `view:witness`/`view:why` provenance (`429`). Asynchronous
+  graph views (`420`) remain open alongside MCP, Node, JVM and UI view surfaces
+  (`424`–`426`).
 - **Ask grounding through redirects and `about` context, prompt-cache billing,
   GraphRAG global routing and MCP admin challenges (E3: items 263, 593, 503,
   717, 718, 262, 270).** Landed in `50215fcd3` (`f46ccbea1`, `5b94b7246`).
