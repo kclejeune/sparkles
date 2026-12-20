@@ -292,7 +292,7 @@ fn source_query_uses_original_pool_and_refuses_foreign_domain_without_leak() {
 /// keeps it on its pool. Construction frees its duplicate set before the result returns,
 /// so a nested account that shrank on release would hand that excess back early.
 #[test]
-fn source_graph_results_keep_their_admitted_high_point_until_dropped() {
+fn source_graph_results_keep_their_live_credit_until_the_last_clone_drops() {
     let store = Store::in_memory(StoreOptions::default());
     let object = "x".repeat(100_000);
     let mut body = String::new();
@@ -305,7 +305,6 @@ fn source_graph_results_keep_their_admitted_high_point_until_dropped() {
         &Default::default(),
     )
     .unwrap();
-    // DESCRIBE's decoded-output estimate charges about 960 MB here.
     let preparation = Preparation::new(Control::none(), 2 << 30).unwrap();
     let view = GraphAccess::all()
         .masked_controlled(&store.snapshot(), &preparation)
@@ -318,16 +317,16 @@ fn source_graph_results_keep_their_admitted_high_point_until_dropped() {
     ] {
         let result = query_source(view.read_source(), &store, q, &opts()).unwrap();
         assert_eq!(result.len(), 300, "{q}");
-        let peak = result.mem_peak_bytes;
-        assert!(peak >= 30_000_000, "{q}");
+        let live = preparation.inner_used() - source_bytes;
+        assert!(live >= 30_000_000, "{q}: payload missing from {live}");
         assert!(
-            preparation.inner_used() - source_bytes >= peak,
-            "{q}: {} retained below the admitted high point {peak}",
-            preparation.inner_used() - source_bytes
+            live <= result.mem_peak_bytes,
+            "{q}: live {live} exceeds the peak {}",
+            result.mem_peak_bytes
         );
         let kept = result.clone();
         drop(result);
-        assert!(preparation.inner_used() - source_bytes >= peak, "{q}");
+        assert_eq!(preparation.inner_used() - source_bytes, live, "{q}");
         drop(kept);
         assert_eq!(preparation.inner_used(), source_bytes, "{q}");
     }

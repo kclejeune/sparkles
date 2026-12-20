@@ -486,3 +486,215 @@ fn wide_pure_star_has_bounded_depth_and_keeps_multiplicity() {
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0], rows[1]);
 }
+
+#[test]
+fn wide_shuffled_chains_stay_connected_and_preserve_bags() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:a> <urn:p> <urn:b> . <urn:b> <urn:p> <urn:a> . <urn:a> <urn:q> 1, 2 .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let mut text = String::from("SELECT ?v0 ?v4097 ?x WHERE { ?v0 <urn:q> ?x . ");
+    for k in 0..4097 {
+        let i = (k * 19) % 4097;
+        text.push_str(&format!("?v{i} <urn:p> ?v{} . ", i + 1));
+    }
+    text.push_str("FILTER(?v4097 = <urn:b> || ?x = 3) }");
+    let tree = plan(&snap, &text, Optimizations::ALL);
+    assert!(tree.depth() < 48, "depth {}", tree.depth());
+    assert_connected(&tree);
+    let rows = answer(&snap, &text, Optimizations::ALL);
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0], rows[1]);
+}
+
+fn assert_connected(tree: &Node) {
+    let mut todo = vec![tree];
+    while let Some(node) = todo.pop() {
+        assert!(!matches!(
+            node.kind,
+            super::plan::Kind::Join {
+                algo: super::plan::JoinAlgo::Cross,
+                ..
+            }
+        ));
+        todo.extend(&node.children);
+    }
+}
+
+fn check_hub(snap: &Arc<Snapshot>, text: &str) {
+    let parsed = parse_query(text, None, &[]).unwrap();
+    let bound = depth::check_query(&parsed).unwrap();
+    depth::with_stack(bound, || {
+        let tree = plan(snap, text, Optimizations::ALL);
+        assert_connected(&tree);
+        assert!(tree.depth() <= bound, "{} > {bound}", tree.depth());
+    });
+    let opts = QueryOptions {
+        optimizations: Some(Optimizations::ALL),
+        no_cache: true,
+        max_rows_produced: Some(4096),
+        ..Default::default()
+    };
+    let result = query(snap.clone(), text, &opts).unwrap();
+    let expected = Some(oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+        "urn:s",
+    )));
+    assert_eq!(result.test_application_rows(), vec![vec![expected; 2]; 2]);
+}
+
+#[test]
+fn wide_values_subquery_and_optional_hubs_preserve_duplicate_rows() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> . <urn:s> <urn:q> 1 .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let n = 257;
+    let vars: String = (0..n).map(|i| format!("?v{i} ")).collect();
+    let triples: String = (0..n)
+        .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+        .collect();
+    let row = "<urn:s> ".repeat(n);
+    let values = format!("VALUES ({vars}) {{ ({row}) ({row}) }}");
+    for hub in [
+        values.clone(),
+        format!("{{ SELECT * {{ {values} }} LIMIT 2 }}"),
+        format!("{{ {values} OPTIONAL {{ ?v0 <urn:q> ?extra }} }}"),
+    ] {
+        let text = format!("SELECT ?v0 ?v256 WHERE {{ {hub} {triples} }}");
+        check_hub(&snap, &text);
+    }
+}
+
+/// Each of the ten stars is smaller than the minimum balanced edge cut.
+/// Only the hub restricts their two subjects to a single compatible one.
+#[test]
+fn wide_hub_joins_each_thirteen_pattern_star_on_its_key() {
+    let store = Store::in_memory(StoreOptions::default());
+    let data: String = (0..13)
+        .map(|p| format!("<urn:s> <urn:p{p}> <urn:o> . <urn:t> <urn:p{p}> <urn:o> .\n"))
+        .collect();
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let vars: String = (0..10).map(|v| format!("?v{v} ")).collect();
+    let triples: String = (0..10)
+        .flat_map(|v| (0..13).map(move |p| format!("?v{v} <urn:p{p}> <urn:o> . ")))
+        .collect();
+    let row = "<urn:s> ".repeat(10);
+    let values = format!("VALUES ({vars}) {{ ({row}) ({row}) }}");
+    for hub in [
+        values.clone(),
+        format!("{{ SELECT * {{ {values} }} LIMIT 2 }}"),
+    ] {
+        check_hub(
+            &store.snapshot(),
+            &format!("SELECT ?v0 ?v9 {{ {hub} {triples} }}"),
+        );
+    }
+}
+
+/// The intact VALUES input holds every column in the singleton. Splitting
+/// the latter used to add a long sequence of joins below the depth check.
+#[test]
+fn wide_singleton_beside_an_intact_hub_respects_the_stack_bound() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let width = 900;
+    let vars: String = (0..width).map(|i| format!("?v{i} ")).collect();
+    let row = "<urn:s> ".repeat(width);
+    let branches: String = (0..127)
+        .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+        .collect();
+    for (extra_var, extra_value) in [("", ""), ("?extra", "<urn:s>")] {
+        let q = format!(
+            "SELECT ?v0 WHERE {{
+            VALUES ({vars}?z) {{ ({row}UNDEF) }}
+            VALUES ({vars}{extra_var}) {{ ({row}{extra_value}) }}
+            {branches} }}"
+        );
+        let bound = depth::check_query(&parse_query(&q, None, &[]).unwrap()).unwrap();
+        depth::with_stack(bound, || {
+            let tree = plan(&store.snapshot(), &q, Optimizations::ALL);
+            assert!(tree.depth() <= bound, "{} > {bound}", tree.depth());
+            assert_connected(&tree);
+            if extra_var.is_empty() {
+                assert!(
+                    tree.depth() <= 260,
+                    "unnecessary projection chain of depth {}",
+                    tree.depth()
+                );
+            } else {
+                // This singleton is not covered. The walk has to allow
+                // for its projections even before it knows the join order.
+                assert!(bound >= 2 * (width / 3));
+            }
+        });
+    }
+}
+
+#[test]
+fn wide_hub_charges_retained_join_metadata_while_planning() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let width = 513;
+    let vars: String = (0..width).map(|i| format!("?v{i} ")).collect();
+    let row = "<urn:s> ".repeat(width);
+    let branches: String = (0..width)
+        .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+        .collect();
+    let q = format!("SELECT ?v0 WHERE {{ VALUES ({vars}) {{ ({row}) ({row}) }} {branches} }}");
+    let parsed = parse_query(&q, None, &[]).unwrap();
+    let bound = depth::check_query(&parsed).unwrap();
+    depth::with_stack(bound, || {
+        for limit in [2 << 20, 64 << 20] {
+            let (pattern, dataset, base) = split(&parsed);
+            let opts = QueryOptions {
+                max_memory_bytes: Some(limit),
+                no_cache: true,
+                ..Default::default()
+            };
+            let ctx = make_ctx(store.snapshot(), &opts, dataset, base).unwrap();
+            let result = Planner::new(&ctx).plan(pattern, &ActiveGraph::Default, Vec::new());
+            if limit == 2 << 20 {
+                assert!(
+                    matches!(result, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory)
+                );
+                assert_eq!(ctx.plan_lease_count(), 0);
+            } else {
+                let tree = result.unwrap();
+                assert_connected(&tree);
+                // Even just the two variable lists span every key at each join.
+                assert!(
+                    ctx.live_bytes()
+                        >= (2 * width * width * size_of::<super::table::VarId>()) as u64
+                );
+            }
+        }
+    });
+}

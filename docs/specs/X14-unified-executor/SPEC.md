@@ -245,10 +245,27 @@ improvements ahead of full mode removal:
   dense-integer `BIND` hits index directly (`4d5c50d81` for `855` and `293`), whole-row
   encoder boundary movement encodes in the open output offset (`0bce4bc5d` for `1195`) and
   wide pure subject stars plan as balanced joins without the pair queue (`018c979ae` for
-  `84`). Full mode removal, spooled merge writer `create_charged` (`1144`/`1192`),
-  conditional merge and EXISTS key-set warm-up (`854`/`1197`) and quiet Intel timing
-  confirmations (`7`, `453`, `534`, `293`, `1185`, `1187`, `1192`, `1195`, `855`, `1754`)
-  remain open in Wave D10.
+  `84`).
+
+### Cursor demand and result ownership
+
+Text and parsed queries enter the same delivery policy. A fresh cursor can
+serve unbounded demand with a borrowed whole-input kernel. A prefix opens
+resumable state, as does a barrier that must spill its input as it arrives.
+The drain takes the first complete batch with its credit and appends later
+batches under the same account. ASK uses one-row demand through the same
+kernel as LIMIT. A strict reader validates the plan before pulling. Streaming
+promotes the account after planning, when a batch can outlive its producer.
+Both consumers pay for retained EXISTS syntax during preparation. Collected graph results release the plan's high-water
+reservation and keep their output credit.
+
+The [wide planner](../X05-streaming-query-execution.md#large-basic-graph-patterns),
+[conditional merge](../X05-streaming-query-execution.md#the-cursors-conditional-merge-optional-2026-11-19)
+and [charged merge writer and arithmetic filter](../X19-charged-buffers/SPEC.md#outcome)
+are covered by the planning and heap audits. The combined Wave D and E quiet
+Intel benchmark sweep must verify recovery of the conditional `OPTIONAL`
+slowdowns on `knows-exists` (1.0850×) and `knows-mixed` (1.0668×) under
+item 1754. The key-set counters alone cannot establish recovery.
 
 Stages 1 and 3 have shipped, apart from item 484 of stage 3, which X16 holds with item
 479 of stage 2. Stage 4's query-memory accounting, mode-neutral kernels, decoding twins
@@ -1366,12 +1383,12 @@ checked answers and under-`1.10` automatic-mode timing on `knows-exists` (1.0850
 conditions, and `merge_left_join = false` plans eager. See the
 [memory results](../../benchmarks/memory/RESULTS.md#automatic-exists) and
 [forge run record](../../benchmarks/memory/records/conditional-merge-forge-2026-12-01/README.md).
-Item 854 holds the two accepted default-route costs on `forge` (`cand-eager-vs-auto` on
-`92db6953` + `b9e603b6`, 10.5M quads, one Rayon thread), alongside item 1197 for the
-EXISTS key-set warm-up, with recovery required before the item 453 executor merge lands:
+Item 854 recorded two default-route costs on `forge` with 10.5M quads and
+one Rayon thread. Item 1754 retains the recovery gate for the combined
+Wave D and E quiet Intel benchmark sweep.
 
-* `knows-exists` (`forge`, `cand-eager-vs-auto` on `b9e603b6`): `1.0850` (`104.25` to `113.11 ms`, 95% round CI `1.0840–1.0870`, all 6 rounds slower); recovery in item 854 and item 1197 before item 453 merges.
-* `knows-mixed` (`forge`, `cand-eager-vs-auto` on `b9e603b6`): `1.0668` (`545.16` to `581.56 ms`, 95% round CI `1.0627–1.0684`, all 6 rounds slower); recovery in item 854 and item 1197 before item 453 merges.
+* `knows-exists` (`forge`, `cand-eager-vs-auto` on `b9e603b6`): `1.0850` (`104.25` to `113.11 ms`, 95% round CI `1.0840–1.0870`, all 6 rounds slower); recovery tracked in item 1754.
+* `knows-mixed` (`forge`, `cand-eager-vs-auto` on `b9e603b6`): `1.0668` (`545.16` to `581.56 ms`, 95% round CI `1.0627–1.0684`, all 6 rounds slower); recovery tracked in item 1754.
 
 The cursor hash build can group a certainly bound column without first copying its
 row numbers when the build has fewer than `PART_MIN` rows. Hash gathering reads a
@@ -2979,10 +2996,7 @@ Wave D5 (`ccf486be6`: `9fd93a818` through `47003aca5`) completed items 1308 (Wav
 1104, 1124, 1173, 1175, 1051, 441, 1137, 1196, 1211 and 1320, and landed the
 `cursor_memory_audit.rs` `Allowance::EXACT` cores for X19 items 1185, 1187 and 1192
 plus sealed-header merge bounds for item 1144 (item 1103 had already landed earlier
-in `1c0c1e065`; narrowed items 1144, 1185, 1187 and 1192 remain open in `D10` for
-spooled merge writer `create_charged` charging, `cursor_alloc_audit.rs`
-`SPOOLED_ALLOWED` tightening and X19 criterion 4 Intel timing, while item 453 tracks
-eager arithmetic `FILTER` heap parity):
+in `1c0c1e065`). X19 records the subsequent writer and filter audits.
 
 - **Strict decoding Wave 3 (item 1308).** Scoped `FILTER` description decode credit
   admits temporary terms before allocation and releases credit after rendering, and the
@@ -3000,8 +3014,7 @@ eager arithmetic `FILTER` heap parity):
   older records (`1175`); `CountJoin` and eager counts had already aligned
   `max_rows_produced` in `1c0c1e065` (`1103`);
   whole-piece ordered top-k applies generic tie order before truncation (`3ad7102e6`);
-  merge frames admit from sealed headers with decompression scratch (`1144` core; writer
-  `create_charged` and `SPOOLED_ALLOWED` remain open in `D10`) and variable maps
+  merge frames admit from sealed headers with decompression scratch (`1144` core) and variable maps
   size after `EXISTS` planning (`296548d53`, `4b06923f9`, `f0accc029`); live timezone
   calls (`afn:system-timezone()`, `afn:nowtz()`) are excluded from expression-cache
   reuse (`e389a111c`); and RDFS initial bindings apply only to original query variables

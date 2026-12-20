@@ -1974,16 +1974,20 @@ fn from_prepared(
     kind: QueryKind,
 ) -> Result<(QueryCursor, Option<graph::Spec>, QueryKind)> {
     let ctx = prepared.ctx;
+    // Promote the inline account when batches can outlive their producer.
+    // Planning, sampling and expression admission are independent of delivery.
+    ctx.share_batch_credit()?;
     // The plan holds the terms and tables the text names, which `plan_bytes` counts. What
     // an open cursor keeps of the text itself, such as a graph template or the names of
     // its variables, is at most the text, so a long literal is not charged many times
     // over and a LIMIT over it answers within the budget it does eagerly.
-    // Keep the checked source reservation with the plan and charge only the
-    // balance here. The query text is separate from both plan estimates.
+    // Checked plans keep their source reservation. Ordinary plans keep
+    // their leases on the context, even if admitting the balance fails.
+    // Neither covers the query text.
     let covered = prepared
         .plan_payload
         .as_ref()
-        .map_or(0, |held| held.bytes());
+        .map_or_else(|| ctx.plan_lease_bytes(), |held| held.bytes());
     let bytes = plan_bytes(&prepared.node)
         .saturating_sub(covered)
         .saturating_add(query.len() as u64);
@@ -2181,7 +2185,9 @@ impl MaterializedResult {
 }
 impl Drop for MaterializedResult {
     fn drop(&mut self) {
-        depth::with_stack(self.depth, || drop(self.result.take()));
+        if let Some(result) = self.result.take() {
+            depth::with_stack(self.depth, || drop(result));
+        }
     }
 }
 
@@ -2333,7 +2339,7 @@ pub fn query_execution_parsed_with_plan(
 /// prepared cursor at once. Only a resumable response retains the query text's
 /// variable order and the operator state between requests.
 #[allow(clippy::too_many_arguments)]
-fn deliver(
+pub(super) fn deliver(
     snapshot: Arc<Snapshot>,
     parsed: &spargebra::Query,
     levels: usize,
@@ -2349,22 +2355,23 @@ fn deliver(
         return Err(Error::invalid("cursor batch rows and bytes must be positive").into());
     }
     let planning = Instant::now();
-    // Only a resumable reader needs independently owned batch reservations.
-    let prepared =
-        super::prepare_query(snapshot, parsed, options, (!collected).then_some(started))?;
+    let prepared = super::prepare_query(snapshot, parsed, options, Some(started))?;
     let plan_ms = planning.elapsed().as_secs_f64() * 1000.0;
     let levels = levels.max(prepared.plan_depth);
-    depth::with_stack(levels, || {
+    depth::with_stack(prepared.plan_depth, || {
+        // Streaming and automatic ASK go through finish_ask_with_plan,
+        // which pulls just one row even from an in-memory VALUES table.
         if collected {
             let mut result = prepared.collect(parsed, options, parse_ms, plan_ms)?;
-            if result.kind == QueryKind::Select {
+            if result.kind == QueryKind::Select && !query.is_empty() {
                 super::select_star_order(query, &mut result)?;
             }
             let depth = levels.max(result.plan().depth());
-            return Ok(QueryExecution::Eager(Box::new(MaterializedResult {
+            let answer = Box::new(MaterializedResult {
                 result: Some(result),
                 depth,
-            })));
+            });
+            return Ok(QueryExecution::Eager(answer));
         }
         let kind = prepared.kind;
         let (where_cursor, spec, kind) = from_prepared(
@@ -2489,19 +2496,7 @@ pub fn query_cursor(
     options: &QueryOptions,
     cursor: &CursorOptions,
 ) -> Result<QueryExecution> {
-    query_cursor_with_plan(snapshot, query, options, cursor).map_err(|f| f.error)
-}
-
-/// [`query_cursor`], with the plan as far as it ran of an ASK that failed while it
-/// pulled its answer, as an eager query that fails keeps its plan.
-fn query_cursor_with_plan(
-    snapshot: Arc<Snapshot>,
-    query: &str,
-    options: &QueryOptions,
-    cursor: &CursorOptions,
-) -> std::result::Result<QueryExecution, Box<super::Failed>> {
-    let (where_cursor, spec, kind) = open_pattern_cursor(snapshot, query, options, cursor, None)?;
-    execution_of(where_cursor, spec, kind, query.len())
+    query_execution(snapshot, query, options, cursor, ExecutionMode::Streaming)
 }
 
 /// The execution of an opened pattern cursor of `kind`: the cursor of a SELECT or a
@@ -3076,13 +3071,9 @@ impl QueryCursor {
         }
         // Pull already projects and fills bound variables. Keep the first
         // buffer and its admission, including for a single-batch result.
-        let mut output = match self.pull_demand(None)? {
-            Some(batch) => batch,
-            None => Buffer::new(&self.ctx, &self.variables.ids, 0)?,
-        };
-        while let Some(buffer) = self.pull_demand(None)? {
-            merge::append(&self.ctx, &mut output, &buffer.table, 0..buffer.table.len)?;
-        }
+        let ctx = self.ctx.clone();
+        let vars = self.variables.clone();
+        let output = collect::drain(&ctx, &vars.ids, usize::MAX, |_| self.pull_demand(None))?;
         let stats = self.stats();
         let plan = self.take_plan_info()?;
         let output = super::table::Materialized::with_owned(output.table, output.charge)?
@@ -3246,22 +3237,29 @@ pub(super) fn pull<'ctx>(
     node: &Node,
     want: usize,
 ) -> Result<(super::table::Materialized<'ctx>, PlanInfo, bool)> {
-    pull_planned(ctx, node, want, true)
+    pull_planned(ctx, node, Some(want), true)
 }
 
 /// Whether `node` has a solution, pulled through cursor operators as [`pull`] pulls
 /// it, without its plan, for the per-row evaluation of an EXISTS pattern.
 pub(super) fn has_solution(ctx: &Ctx, node: &Node) -> Result<bool> {
-    let (rows, _, _) = pull_planned(ctx, node, 1, false)?;
+    let (rows, _, _) = pull_planned(ctx, node, Some(1), false)?;
     Ok(!rows.table.is_empty())
 }
 
+/// A fresh plan can satisfy unbounded demand in a single borrowed morsel.
+/// A prefix or a barrier that needs bounded input opens resumable state,
+/// even for a drain to exhaustion. Neither choice depends on the response.
 fn pull_planned<'ctx>(
     ctx: &'ctx Ctx,
     node: &Node,
-    want: usize,
+    want: Option<usize>,
     planned: bool,
 ) -> Result<(super::table::Materialized<'ctx>, PlanInfo, bool)> {
+    let Some(want) = want else {
+        let (rows, plan) = collect::collect_with_header(ctx, node, collect::Header::Full)?;
+        return Ok((rows, plan, true));
+    };
     let Some(shared) = ctx.shared() else {
         // Only the crate's unit tests build a context that is never shared, so a debug
         // build outside them flags a caller that would read its whole input here.
@@ -3284,29 +3282,12 @@ fn pull_planned<'ctx>(
         true,
         planned,
     )?;
-    let mut out = Buffer::new(&shared, &root.vars, 0)?;
-    let ran = (|| {
-        while out.table.len < want {
-            match root.next(&shared, &options, want - out.table.len)? {
-                Some(batch) => {
-                    if out.table.len == 0 && want == usize::MAX {
-                        out = batch;
-                    } else {
-                        let rows = out.table.len + batch.table.len;
-                        if want != usize::MAX {
-                            ctx.check_output(rows, out.table.width())?;
-                        }
-                        merge::append(&shared, &mut out, &batch.table, 0..batch.table.len)?;
-                    }
-                }
-                None => break,
-            }
-        }
-        Ok(())
-    })();
+    let ran = collect::drain(&shared, &node.vars, want, |remaining| {
+        root.next(&shared, &options, remaining)
+    });
     let ended = root.done;
     if !planned {
-        ran?;
+        let out = ran?;
         return Ok((
             super::table::Materialized::with_owned(out.table, out.charge)?,
             PlanInfo::default(),
@@ -3321,15 +3302,18 @@ fn pull_planned<'ctx>(
         }
     };
     root.update_plan(&mut plan);
-    if let Err(error) = ran {
-        // The rows produced were not delivered. If diagnostics also refuse,
-        // the original execution error still determines the result.
-        if let Ok(mut plan) = consuming_plan_info(ctx, plan, false, true) {
-            plan.fidelity_mut().incomplete = true;
-            ctx.set_failed(node, plan);
+    let mut out = match ran {
+        Ok(out) => out,
+        Err(error) => {
+            // The rows produced were not delivered. If diagnostics also refuse,
+            // the original execution error still determines the result.
+            if let Ok(mut plan) = consuming_plan_info(ctx, plan, false, true) {
+                plan.fidelity_mut().incomplete = true;
+                ctx.set_failed(node, plan);
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
     let mut info = consuming_plan_info(ctx, plan, !ended, false)?;
     // a filter's EXISTS notes and counters, as the eager filter reports them
     fn annotate(ctx: &Ctx, node: &Node, info: &mut PlanInfo) {
@@ -7205,6 +7189,80 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn wide_hub_cursor_admits_retained_join_metadata_once() {
+        use crate::io::{RdfFormat, Source};
+        let store = crate::store::Store::in_memory(Default::default());
+        store
+            .load(&[Source::from_bytes(
+                b"<urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let width = 257;
+        let vars: String = (0..width).map(|i| format!("?v{i} ")).collect();
+        let row = "<urn:s> ".repeat(width);
+        let branches: String = (0..width)
+            .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+            .collect();
+        let query =
+            format!("SELECT ?v0 WHERE {{ VALUES ({vars}) {{ ({row}) ({row}) }} {branches} }}");
+        let parsed = super::super::parse_query(&query, None, &[]).unwrap();
+        let levels = depth::check_query(&parsed).unwrap();
+        depth::with_stack(levels, || {
+            let mut options = QueryOptions {
+                no_cache: true,
+                max_memory_bytes: Some(64 << 20),
+                ..Default::default()
+            };
+            let prepared =
+                super::super::prepare_query(store.snapshot(), &parsed, &options, None).unwrap();
+            let bytes = plan_bytes(&prepared.node) + query.len() as u64;
+            // Force admission to fail while another owner can still
+            // observe the original plan credit.
+            let ctx = prepared.ctx.clone();
+            ctx.share_batch_credit().unwrap();
+            let leased = ctx.plan_lease_bytes();
+            assert!(leased > 0);
+            let pressure = OwnedCharge::new(&ctx, ctx.memory_remaining()).unwrap();
+            let refused = from_prepared(
+                prepared,
+                &parsed,
+                &query,
+                &options,
+                &CursorOptions::default(),
+                Instant::now(),
+                0.0,
+                0.0,
+                levels,
+                QueryKind::Select,
+            );
+            assert!(
+                matches!(refused, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory)
+            );
+            assert_eq!(ctx.plan_lease_bytes(), leased);
+            drop(pressure);
+
+            // Allow the operators' column mappings, but set the limit
+            // below what a second charge for the same plan would need
+            // even before the first operator opens.
+            options.max_memory_bytes = Some(bytes + leased - 1);
+            let cursor = select_cursor(
+                store.snapshot(),
+                &query,
+                &options,
+                &CursorOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                cursor.ctx.plan_lease_bytes() + cursor._plan_charge.bytes(),
+                bytes
+            );
+            assert!(cursor.ctx.live_bytes() >= bytes);
+        });
+    }
+
     fn unconfigured_cursor(
         query: &str,
         max_rows_produced: Option<u64>,
@@ -9416,6 +9474,10 @@ mod retained_variable_tests {
         let probe_p =
             super::super::prepare_query(store.snapshot(), &parsed, &QueryOptions::default(), None)
                 .unwrap();
+        // The prepared cursor already owns the syntax of the EXISTS.
+        // Bound the additional space for its plan independently of that syntax.
+        let retained = probe_p.ctx.live_bytes();
+        assert!(retained > 0);
         let mut probe_specs = Vec::new();
         for e in own_exprs(&probe_p.node.children[0].kind) {
             e.exists_specs(&mut probe_specs);
@@ -9432,7 +9494,7 @@ mod retained_variable_tests {
 
         // Budget strictly between 1x and 2x the VALUES plan size: first cached plan fits,
         // cloning a second copy in `exists_streams` or `drain` must fail with BudgetExceeded.
-        let tight_limit = one_copy + one_copy / 2;
+        let tight_limit = retained + one_copy + one_copy / 2;
         let pool = super::super::pool::QueryPool::new(tight_limit);
         let tight_opts = QueryOptions {
             max_memory_bytes: Some(tight_limit),
@@ -9475,7 +9537,7 @@ mod retained_variable_tests {
         assert_eq!(pool.granted(), 0);
 
         // With >= 3x budget, both strict validation and drain succeed and release the copy.
-        let roomy_limit = one_copy * 4;
+        let roomy_limit = retained + one_copy * 4;
         let roomy_pool = super::super::pool::QueryPool::new(roomy_limit);
         let roomy_opts = QueryOptions {
             max_memory_bytes: Some(roomy_limit),
@@ -9533,7 +9595,14 @@ mod retained_variable_tests {
             "SELECT ?s {{ ?s <urn:e0> ?v0 FILTER EXISTS {{ ?v0 <urn:e1> ?v1 . {values} }} }}"
         );
         let parsed = super::super::parse_query(&q, None, &[]).unwrap();
-        let limit = 96 << 10;
+        let probe =
+            super::super::prepare_query(store.snapshot(), &parsed, &QueryOptions::default(), None)
+                .unwrap();
+        let retained = probe.ctx.live_bytes();
+        assert!(retained > 0);
+        drop(probe);
+        // Keep the 96 KiB working limit above the paid syntax.
+        let limit = retained + (96 << 10);
         let pool = super::super::pool::QueryPool::new(limit);
         let opts = QueryOptions {
             max_memory_bytes: Some(limit),

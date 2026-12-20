@@ -1629,6 +1629,9 @@ pub(super) fn filter_values(
     if let Some(kf) = super::keyfilter::KeyFilter::new_for(ctx, exprs, v) {
         return Ok((key_filter_mask(ctx, &kf, uniq, v, exprs)?, true));
     }
+    // The caller still owns the sorted runs. The evaluator's table holds
+    // a second column for the duration of filter_mask, including on error.
+    let _column = ctx.charge(std::mem::size_of_val(uniq) as u64)?;
     let mut values = Table::new(vec![v]);
     values.len = uniq.len();
     values.cols[0] = uniq.to_vec();

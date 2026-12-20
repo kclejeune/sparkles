@@ -20,6 +20,7 @@ use spargebra::algebra::{
 };
 use spargebra::term::{GroundTerm, GroundTermPattern, TermPattern, TriplePattern};
 use spargebra::{GraphUpdateOperation, Query, Update};
+use std::cell::Cell;
 
 /// The deepest algebra the engine plans and evaluates. A level of the text may be more
 /// than one level of the algebra (a subquery is a projection, a slice and a group, a
@@ -27,9 +28,8 @@ use spargebra::{GraphUpdateOperation, Query, Update};
 /// with room for the levels a query form adds.
 pub const MAX_ALGEBRA_DEPTH: usize = 2 * spargebra::nesting::MAX_DEPTH + 64;
 
-/// The deepest plan the engine builds. The planner joins the triple patterns of a basic
-/// graph pattern one after the other and puts a sort before a join, so the walk counts
-/// two levels per triple pattern, and the unrolled steps of a path range. A text far
+/// The deepest recursive plan the engine builds. The walk counts join and
+/// sort levels, including the unrolled steps of a path range. A text far
 /// below the body limit could otherwise ask for more stack than [`STACK_MAX`]. The plan,
 /// its description and its JSON form are all recursive, and at this depth they fit the
 /// stack of any thread the server runs.
@@ -60,14 +60,16 @@ const _: () = assert!(STACK_BASE + MAX_PLAN_DEPTH * STACK_PER_LEVEL <= STACK_MAX
 /// nests deeper than [`MAX_PLAN_DEPTH`]; else the depth of its plan, for [`with_stack`].
 pub fn check_query(q: &Query) -> Result<usize> {
     limit(Walk::new(MAX_ALGEBRA_DEPTH, false).query(q))?;
-    plan_limit(Walk::new(MAX_PLAN_DEPTH, true).query(q))
+    let walk = Walk::new(MAX_PLAN_DEPTH, true);
+    walk.plan_bound(walk.query(q))
 }
 
 /// Refuse an update whose algebra nests deeper than [`MAX_ALGEBRA_DEPTH`] or whose plans
 /// nest deeper than [`MAX_PLAN_DEPTH`]; else the depth of its plans, for [`with_stack`].
 pub fn check_update(u: &Update) -> Result<usize> {
     limit(Walk::new(MAX_ALGEBRA_DEPTH, false).update(u))?;
-    plan_limit(Walk::new(MAX_PLAN_DEPTH, true).update(u))
+    let walk = Walk::new(MAX_PLAN_DEPTH, true);
+    walk.plan_bound(walk.update(u))
 }
 
 /// [`check_query`] for a query the caller gives up when it is refused: a refused query is
@@ -336,8 +338,7 @@ pub fn check_plan(depth: usize) -> Result<usize> {
     if let Some(limit) = probe::PLAN_LIMIT.get() {
         return if depth > limit {
             Err(Error::invalid(format!(
-                "query plan nested deeper than {MAX_PLAN_DEPTH} levels; a basic graph \
-                 pattern counts two levels per triple pattern"
+                "query plan nested deeper than {MAX_PLAN_DEPTH} levels"
             )))
         } else {
             Ok(depth)
@@ -373,8 +374,7 @@ fn limit(depth: usize) -> Result<usize> {
 fn plan_limit(depth: usize) -> Result<usize> {
     if depth > MAX_PLAN_DEPTH {
         return Err(Error::invalid(format!(
-            "query plan nested deeper than {MAX_PLAN_DEPTH} levels; a basic graph pattern \
-             counts two levels per triple pattern"
+            "query plan nested deeper than {MAX_PLAN_DEPTH} levels"
         )));
     }
     Ok(depth)
@@ -435,11 +435,31 @@ pub fn update_depth(u: &Update, limit: usize) -> usize {
 struct Walk {
     limit: usize,
     bgp: bool,
+    mixed: Cell<bool>,
+    extra: Cell<usize>,
 }
 
 impl Walk {
     fn new(limit: usize, bgp: bool) -> Self {
-        Self { limit, bgp }
+        Self {
+            limit,
+            bgp,
+            mixed: Cell::new(false),
+            extra: Cell::new(0),
+        }
+    }
+
+    /// Flattening a join can turn a non-quad operand into a hub. Reserve
+    /// stack for a join and a sort per branch in that case. Only the
+    /// spanning tree reveals how many branches must be joined in sequence,
+    /// so the builder checks that spine against the limit as it grows.
+    fn plan_bound(&self, levels: usize) -> Result<usize> {
+        plan_limit(levels)?;
+        if self.mixed.get() {
+            Ok(levels.saturating_add(self.extra.get()).min(MAX_PLAN_DEPTH))
+        } else {
+            Ok(levels)
+        }
     }
 
     fn query(&self, q: &Query) -> usize {
@@ -513,9 +533,29 @@ impl Walk {
                     .max()
                     .unwrap_or(if self.bgp { n } else { d });
                 if self.bgp {
-                    // a join, and the sort before it, per triple pattern; a blank node
-                    // is a variable to the planner
-                    terms.saturating_add(patterns.len().saturating_mul(2))
+                    // For quads alone an edge always cuts off at least
+                    // min_partition. Allow a small component and the tree
+                    // of products between disconnected components as well.
+                    // Nested triple terms can introduce sequential unpack steps.
+                    let count = patterns.len();
+                    let joins = if count > super::joinorder::WIDE && terms == n {
+                        let products = (count - 1).ilog2() as usize + 1;
+                        let mut remaining = count;
+                        let mut levels = 0;
+                        while remaining > 1 {
+                            remaining -= super::joinorder::min_partition(remaining);
+                            levels += 1;
+                        }
+                        count.min(2 * super::joinorder::WIDE + levels + products)
+                    } else {
+                        count
+                    };
+                    self.extra.set(
+                        self.extra
+                            .get()
+                            .saturating_add((count - joins).saturating_mul(2)),
+                    );
+                    terms.saturating_add(joins.saturating_mul(2))
                 } else {
                     terms
                 }
@@ -538,8 +578,11 @@ impl Walk {
             GraphPattern::Join { left, right } | GraphPattern::Lateral { left, right }
                 if self.bgp =>
             {
+                self.mixed.set(true);
                 let l = self.pattern(left, n);
-                self.pattern(right, l.max(n))
+                // A non-quad operand can contribute a whole subtree as
+                // one input. Allow both a join and a sort above it.
+                self.pattern(right, l.max(n).saturating_add(1))
             }
             GraphPattern::Join { left, right }
             | GraphPattern::Lateral { left, right }
@@ -572,13 +615,28 @@ impl Walk {
             | GraphPattern::Unfold {
                 inner, expression, ..
             } => self.pattern(inner, n).max(self.expr(expression, n)),
-            GraphPattern::Values { bindings, .. } => bindings
-                .iter()
-                .flatten()
-                .flatten()
-                .map(|t| self.ground(t, n))
-                // the planner joins a VALUES block, with a sort
-                .fold(if self.bgp { d.saturating_add(2) } else { d }, usize::max),
+            GraphPattern::Values {
+                variables,
+                bindings,
+            } => {
+                if self.bgp && !bindings.is_empty() {
+                    // Substitution can leave one fully bound row even if
+                    // the original table has several rows or UNDEF. A
+                    // projection can cost a join and a sort on a hub.
+                    let parts = super::joinorder::singleton_parts(variables.len());
+                    self.extra.set(
+                        self.extra
+                            .get()
+                            .saturating_add((parts - 1).saturating_mul(2)),
+                    );
+                }
+                bindings
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .map(|t| self.ground(t, n))
+                    .fold(if self.bgp { d.saturating_add(2) } else { d }, usize::max)
+            }
             GraphPattern::OrderBy { inner, expression } => expression
                 .iter()
                 .map(|e| match e {
@@ -766,6 +824,5 @@ mod tests {
             )),
             "{e}"
         );
-        assert!(e.contains("two levels per triple pattern"), "{e}");
     }
 }

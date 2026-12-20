@@ -27,6 +27,7 @@
 //! program's, but never more than the greedy plan. A group of more than 16 inputs, or
 //! one whose inputs share more than 128 variables, keeps the greedy plan.
 
+mod nary;
 #[cfg(test)]
 pub(super) mod physical;
 
@@ -48,6 +49,26 @@ const DP_BITMASK_MAX: usize = 16;
 /// Maximum inputs planned by star-collapsing DPccp (`u64` subset masks). Groups with
 /// more non-collapsible inputs keep the greedy plan.
 const DP_MAX_ITEMS: usize = 48;
+
+/// Above the bounded search, even a single shared variable can create
+/// quadratically many greedy candidates.
+pub(super) const WIDE: usize = 128;
+
+/// Overlapping four-column projections advance by three columns. The
+/// depth walk must count every possible input before planning starts.
+pub(super) fn singleton_parts(width: usize) -> usize {
+    if width > WIDE {
+        (width - 1).div_ceil(3)
+    } else {
+        1
+    }
+}
+
+/// Minimum number of inputs removed by a balanced edge cut. A tree of
+/// quad patterns always has such an edge, since its degree is at most eight.
+pub(super) fn min_partition(inputs: usize) -> usize {
+    (inputs - 1).div_ceil(8)
+}
 
 /// Maximum connected subgraphs enumerated in a single DPccp pass.
 const DPCCP_MAX_CSGS: usize = 1 << 13;
@@ -302,7 +323,7 @@ fn filtered(cost: f64, est: f64, sel: f64, unsorted: bool) -> (f64, f64) {
 }
 
 /// The variables of `a` that `b` also has, in `a`'s order.
-fn shared_vars<'a>(a: &'a Node, b: &'a Node) -> impl Iterator<Item = VarId> + 'a {
+fn shared_vars<'a>(a: &'a Node, b: &'a Node) -> impl Iterator<Item = VarId> + Clone + 'a {
     a.vars.iter().filter(|v| b.vars.contains(v)).copied()
 }
 
@@ -314,36 +335,46 @@ fn join_build_bound(
     b: &Node,
     how: How,
     ctx: &Ctx,
+    shared: impl Iterator<Item = VarId> + Clone,
 ) -> Result<()> {
-    let keys = shared_vars(a, b).count();
+    let keys = shared.clone().count();
     layout.slots::<VarId>(keys)?;
     match how {
         How::Merge(v) => plan::merge_join_bound(layout, a, b, v, keys, ctx),
-        How::Hash => plan::hash_join_bound(layout, a, b, shared_vars(a, b), ctx),
+        How::Hash => plan::hash_join_bound(layout, a, b, shared, ctx),
         How::ProbeRight | How::ProbeLeft => {
             let (drive, probe) = match how {
                 How::ProbeRight => (a, b),
                 _ => (b, a),
             };
             indexjoin::index_join_bound(layout, drive, probe, ctx)?;
-            plan::hash_join_bound(layout, a, b, shared_vars(a, b), ctx)
+            plan::hash_join_bound(layout, a, b, shared, ctx)
         }
     }
+}
+
+/// Only the new join and its input sorts own new storage. The subtrees
+/// below them already have their own credit.
+fn built_layout(
+    layout: &mut super::checked_layout::Layout<'_>,
+    n: &Node,
+    sorts: [bool; 2],
+) -> Result<()> {
+    layout.shallow(n)?;
+    for (child, sorted) in n.children.iter().zip(sorts) {
+        if sorted {
+            layout.shallow(child)?;
+        }
+    }
+    Ok(())
 }
 
 /// Keep, of `held`'s credit, what `n` and the sorts that made it (`sorts`, per child)
 /// keep, and add it to the branch's plan storage.
 fn keep_built(pl: &Planner, mut held: Reservation, n: &Node, sorts: [bool; 2]) -> Result<()> {
-    let kept = {
-        let mut layout = super::checked_layout::Layout::retained(held.preparation());
-        layout.shallow(n)?;
-        for (child, sorted) in n.children.iter().zip(sorts) {
-            if sorted {
-                layout.shallow(child)?;
-            }
-        }
-        layout.bytes()
-    };
+    let mut layout = super::checked_layout::Layout::retained(held.preparation());
+    built_layout(&mut layout, n, sorts)?;
+    let kept = layout.bytes();
     debug_assert!(
         kept <= held.bytes(),
         "the plan keeps {kept} bytes of the {} admitted",
@@ -432,15 +463,42 @@ pub(super) fn join_admitted(a: Node, b: Node, pl: &Planner) -> Result<Node> {
 /// the checked route the most the join allocates is admitted before it is made, and what
 /// the plan keeps of it stays with the branch's plan storage.
 fn build_join(a: Node, b: Node, how: How, pl: &Planner) -> Result<Node> {
+    build_with_keys(a, b, how, pl, None, None)
+}
+
+/// Reuse the intersection paid for during costing. Looking it up again by
+/// linear searches would compare every variable of two large subtrees.
+fn build_with_keys(
+    a: Node,
+    b: Node,
+    how: How,
+    pl: &Planner,
+    costed: Option<Vec<VarId>>,
+    retained: Option<&Charge>,
+) -> Result<Node> {
     #[cfg(test)]
     let _stage = crate::test_alloc::Stage::enter(7);
     let ctx = pl.ctx;
-    let held =
-        refused(pl.planning_stage(JOIN_BUILD_PHASE).and_then(|()| {
-            pl.planning_scratch(|layout| join_build_bound(layout, &a, &b, how, ctx))
-        }))?;
-    let keys: Vec<VarId> = match &held {
-        Some(_) => {
+    let measure = |layout: &mut super::checked_layout::Layout<'_>| match &costed {
+        Some(keys) => join_build_bound(layout, &a, &b, how, ctx, keys.iter().copied()),
+        None => join_build_bound(layout, &a, &b, how, ctx, shared_vars(&a, &b)),
+    };
+    let held = refused(
+        pl.planning_stage(JOIN_BUILD_PHASE)
+            .and_then(|()| pl.planning_scratch(measure)),
+    )?;
+    // Ordinary snapshots have no checked branch reservation. Admit the
+    // selected join's peak before cloning metadata, then keep only the
+    // new nodes' backing alongside the previously built joins.
+    let previous = retained.map_or(0, Charge::bytes);
+    if let Some(charge) = retained {
+        let mut layout = super::checked_layout::Layout::unchecked(false);
+        measure(&mut layout)?;
+        charge.add(layout.bytes())?;
+    }
+    let keys = match costed {
+        Some(keys) => keys,
+        None if held.is_some() => {
             let mut keys = Vec::with_capacity(shared_vars(&a, &b).count());
             keys.extend(shared_vars(&a, &b));
             keys
@@ -471,6 +529,11 @@ fn build_join(a: Node, b: Node, how: How, pl: &Planner) -> Result<Node> {
     };
     if let Some(held) = held {
         keep_built(pl, held, &n, sorts)?;
+    }
+    if let Some(charge) = retained {
+        let mut layout = super::checked_layout::Layout::unchecked(true);
+        built_layout(&mut layout, &n, sorts)?;
+        charge.resize(previous.saturating_add(layout.bytes()))?;
     }
     Ok(n)
 }
@@ -1125,7 +1188,7 @@ fn bits_of(mut m: u32) -> impl Iterator<Item = usize> + Clone {
 /// are priced as worst-case optimal [`Kind::MultiwayJoin`] operators against binary join
 /// trees via AGM/characteristic-set bounds. Groups of up to 16 inputs run dense bitmask
 /// DP, larger groups collapse subject stars and run DPccp up to [`DP_MAX_ITEMS`], and
-/// wider groups keep the greedy plan.
+/// groups above `WIDE` use balanced partitions instead of a pair queue.
 pub(super) fn order(pl: &Planner, items: Vec<Vec<Node>>, filters: &mut Vec<Expr>) -> Result<Node> {
     #[cfg(test)]
     if let Some(threshold) = physical::THRESHOLD.get()
@@ -1144,6 +1207,9 @@ fn order_inner(
     filters: &mut Vec<Expr>,
     multiway: bool,
 ) -> Result<Node> {
+    if items.len() > WIDE {
+        return nary::order(pl, &mut items, filters);
+    }
     if multiway && items.len() >= 3 && pl.ctx.snap.derived_layer().is_none() {
         collapse_cyclic_multiway(pl, &mut items, filters)?;
         if items.len() == 1 {
@@ -4783,7 +4849,7 @@ fn collapse_stars(pl: &Planner, items: &mut Vec<Vec<Node>>, filters: &mut Vec<Ex
                 None => leaf,
                 Some(left) => {
                     // Pick cheapest binary join between `left` and `leaf` (index join / merge / hash).
-                    let joined = cheapest_star_step(left, leaf, hub, pl)?;
+                    let joined = cheapest_step(left, leaf, pl, None)?;
                     pl.place_filters(joined, filters)?
                 }
             });
@@ -4833,22 +4899,32 @@ fn balanced_star(
     let (a, b) = spokes.split_at(spokes.len() / 2);
     let left = balanced_star(pl, items, hub, a)?;
     let right = balanced_star(pl, items, hub, b)?;
-    cheapest_star_step(left, right, hub, pl)
+    cheapest_step(left, right, pl, None)
 }
 
-/// Join one spoke `leaf` onto a growing subject star `left` on `hub`, picking the
+/// Join connected groups using the same cost model as the DP, picking the
 /// cheapest valid physical join (`IndexJoin` / `Merge` / `Hash`).
-fn cheapest_star_step(left: Node, leaf: Node, hub: VarId, pl: &Planner) -> Result<Node> {
+fn cheapest_step(left: Node, leaf: Node, pl: &Planner, retained: Option<&Charge>) -> Result<Node> {
     let ctx = pl.ctx;
     let batched = plan::Costing::of(ctx);
-    let key_count = shared_vars(&left, &leaf).count();
+    let _membership = PlanCredit::new(pl, STAR_COLLAPSE_PHASE, |layout| {
+        if left.vars.len() > 32 && leaf.vars.len() > 32 {
+            layout.map::<VarId, ()>(leaf.vars.len())?;
+        }
+        Ok(())
+    })?;
+    let members = plan::VarSet::new(&leaf.vars, left.vars.len());
+    let shared_keys = left.vars.iter().filter(|v| members.contains(v)).copied();
+    let key_count = shared_keys.clone().count();
+    debug_assert_ne!(key_count, 0, "the two inputs must be connected");
     let _step_credit = PlanCredit::new(pl, STAR_COLLAPSE_PHASE, |layout| {
         layout.slots::<VarId>(key_count)?;
         layout.slots::<Shared>(key_count)?;
         layout.slots::<Cand>(key_count + 3)
     })?;
     let mut keys: Vec<VarId> = Vec::with_capacity(key_count);
-    keys.extend(shared_vars(&left, &leaf));
+    keys.extend(shared_keys);
+    drop(members);
     let mut best_how = How::Hash;
     let mut best_cost = f64::INFINITY;
 
@@ -4895,8 +4971,7 @@ fn cheapest_star_step(left: Node, leaf: Node, hub: VarId, pl: &Planner) -> Resul
             best_how = c.how;
         }
     }
-    let _ = hub;
-    build_join(left, leaf, best_how, pl)
+    build_with_keys(left, leaf, best_how, pl, Some(keys), retained)
 }
 
 // ------------------------------------------------------------------------------

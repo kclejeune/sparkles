@@ -23,6 +23,14 @@ struct PreparedVariables {
     vector: Option<Reservation>,
 }
 
+/// An optional index of the append-only variable names. Store only ids,
+/// so lookup borrows the original spelling and names never need a second copy.
+/// The names lock always precedes the index lock.
+struct VariableIndex {
+    ids: hashbrown::HashTable<VarId>,
+    _credit: RetainedCharge,
+}
+
 /// Jena's IRI for the default graph (`Quad.defaultGraphIRI`).
 pub const DEFAULT_GRAPH_IRI: &str = "urn:x-arq:DefaultGraph";
 /// Jena's name for the default graph in quads it builds, such as a CONSTRUCT template's
@@ -1379,6 +1387,7 @@ pub struct Ctx {
     now: std::sync::OnceLock<oxsdatatypes::DateTime>,
     pub base_iri: Option<oxiri::Iri<String>>,
     pub var_names: RwLock<Vec<String>>,
+    var_index: std::sync::OnceLock<parking_lot::Mutex<Option<Box<VariableIndex>>>>,
     prepared_var_names: parking_lot::Mutex<PreparedVariables>,
     /// Maximum number of rows any intermediate result may have (memory guard).
     pub max_rows: usize,
@@ -2077,6 +2086,7 @@ impl Ctx {
             now: initial_now(),
             base_iri: None,
             var_names: RwLock::new(Vec::new()),
+            var_index: Default::default(),
             prepared_var_names: Default::default(),
             max_rows: 200_000_000,
             mem_limit: u64::MAX,
@@ -2490,6 +2500,12 @@ impl Ctx {
     }
 
     pub(super) fn enable_cursor_accounting(&mut self) -> Result<()> {
+        self.share_batch_credit()
+    }
+
+    /// A prepared query is already shared when its consumer requests
+    /// independently owned batches. Its live reservations move with it.
+    pub(super) fn share_batch_credit(&self) -> Result<()> {
         self.memory().check_cursor_transition()?;
         // A cursor reserves its decoding on the ledger, so the eager envelope goes.
         self.release_decode_envelope();
@@ -2647,9 +2663,17 @@ impl Ctx {
         }
     }
 
-    /// Release the state that only running work needs: the decode envelope and the
-    /// query's regular expressions. Execution ends with it in both accounting modes.
+    /// The names remain valid when the optional planning index goes away.
+    pub(super) fn release_variable_index(&self) {
+        if let Some(index) = self.var_index.get() {
+            index.lock().take();
+        }
+    }
+
+    /// Release the scratch that only running work needs, including any
+    /// variable index rebuilt by a lazily planned expression.
     pub(super) fn release_work(&self) {
+        self.release_variable_index();
         self.regex.clear();
         self.release_decode_envelope();
     }
@@ -3472,6 +3496,15 @@ impl Ctx {
         self.plan_scratch_leases.lock().push(lease);
     }
 
+    /// Credit for the prepared plan that stays live with this context.
+    /// Cursor admission reads it before execution can add temporary plans.
+    pub(super) fn plan_lease_bytes(&self) -> u64 {
+        self.plan_scratch_leases
+            .lock()
+            .iter()
+            .fold(0, |bytes, lease| bytes.saturating_add(lease.bytes))
+    }
+
     pub(super) fn plan_lease_count(&self) -> usize {
         self.plan_scratch_leases.lock().len()
     }
@@ -3590,24 +3623,75 @@ impl Ctx {
     // ------------------------------------------------------------ variables ------
 
     pub fn var(&self, name: &str) -> VarId {
-        if let Some(i) = self.var_names.read().iter().position(|n| n == name) {
-            return i as VarId;
+        use std::hash::BuildHasher;
+        if let Some(id) = self.find_var(name) {
+            return id;
         }
-        let mut w = self.var_names.write();
-        if let Some(i) = w.iter().position(|n| n == name) {
-            return i as VarId;
+        let mut names = self.var_names.write();
+        // Another thread can have interned it between the two locks.
+        if let Some(id) = self.lookup_var(&names, name) {
+            return id;
         }
-        w.push(name.to_string());
-        (w.len() - 1) as VarId
+        let id = names.len() as VarId;
+        names.push(name.to_string());
+        if names.len() > super::joinorder::WIDE && self.source_preparation.is_none() {
+            let mut slot = self.var_index.get_or_init(Default::default).lock();
+            if slot
+                .as_ref()
+                .is_none_or(|index| index.ids.capacity() < names.len())
+            {
+                // Reserve a replacement beside the previous backing. A tight
+                // budget falls back to searching the unindexed tail.
+                let cap = names.len().saturating_mul(2);
+                let bytes = super::charged::table_bound(cap, size_of::<VarId>())
+                    .saturating_add(size_of::<VariableIndex>() as u64);
+                // Leave room for the mandatory variable maps of row
+                // expressions, including those evaluated during planning.
+                if bytes > self.memory_room() / 64 {
+                    return id;
+                }
+                let Some(credit) = self
+                    .try_charge_optional(bytes)
+                    .and_then(|held| held.into_retained(bytes).ok().flatten())
+                else {
+                    return id;
+                };
+                *slot = Some(Box::new(VariableIndex {
+                    ids: hashbrown::HashTable::with_capacity(cap),
+                    _credit: credit,
+                }));
+            }
+            let index = &mut slot.as_mut().unwrap().ids;
+            let hash = |v: VarId| rustc_hash::FxBuildHasher.hash_one(names[v as usize].as_str());
+            // Template and fresh variables append through other entry points.
+            for i in index.len()..names.len() {
+                index.insert_unique(hash(i as VarId), i as VarId, |&v| hash(v));
+            }
+        }
+        id
+    }
+
+    fn lookup_var(&self, names: &[String], name: &str) -> Option<VarId> {
+        use std::hash::BuildHasher;
+        let mut start = 0;
+        if let Some(slot) = self.var_index.get()
+            && let Some(index) = slot.lock().as_ref()
+        {
+            let hash = rustc_hash::FxBuildHasher.hash_one(name);
+            if let Some(&id) = index.ids.find(hash, |&v| names[v as usize] == name) {
+                return Some(id);
+            }
+            start = index.ids.len();
+        }
+        names[start..]
+            .iter()
+            .position(|n| n == name)
+            .map(|i| (start + i) as VarId)
     }
 
     /// Look up an already-interned variable id without allocating.
     pub(crate) fn find_var(&self, name: &str) -> Option<VarId> {
-        self.var_names
-            .read()
-            .iter()
-            .position(|n| n == name)
-            .map(|i| i as VarId)
+        self.lookup_var(&self.var_names.read(), name)
     }
 
     /// Create a [`VarCharge`] for admitting template-only variable names and
@@ -3768,7 +3852,7 @@ impl Ctx {
 
     /// Is `name` a variable of this query (without creating it)?
     pub fn has_var(&self, name: &str) -> bool {
-        self.var_names.read().iter().any(|n| n == name)
+        self.find_var(name).is_some()
     }
 
     pub fn var_name(&self, v: VarId) -> String {
@@ -7856,6 +7940,25 @@ mod charge_tests {
         drop((planned, executed, again));
         context.release_work();
         assert_eq!(context.live_bytes(), before);
+    }
+
+    #[test]
+    fn wide_variable_index_tracks_fresh_names_and_releases_its_scratch() {
+        let store = Store::in_memory(StoreOptions::default());
+        let ctx = Ctx::new(store.snapshot()).into_shared();
+        let before = ctx.live_bytes();
+        for i in 0..1024 {
+            assert_eq!(ctx.var(&format!("v{i}")), i);
+        }
+        let fresh = ctx.fresh_var();
+        assert_eq!(ctx.find_var(&ctx.var_name(fresh)), Some(fresh));
+        assert_eq!(ctx.var("v999"), 999);
+        assert_eq!(ctx.var("after"), fresh + 1);
+        assert_eq!(ctx.find_var(&ctx.var_name(fresh)), Some(fresh));
+        assert!(ctx.live_bytes() > before);
+        ctx.release_variable_index();
+        assert_eq!(ctx.live_bytes(), before);
+        assert_eq!(ctx.find_var("v999"), Some(999));
     }
 
     #[test]

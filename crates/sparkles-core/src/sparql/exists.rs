@@ -262,6 +262,39 @@ pub struct Decor {
     reason: Mutex<Option<String>>,
     /// distinct outer keys of the cursor batches filtered before the key set was built
     seen: Mutex<Seen>,
+    /// Estimated distinct values of a single certain correlation variable
+    /// among a merge OPTIONAL's candidate pairs. Never proves eligibility.
+    merge_keys: std::sync::OnceLock<(VarId, usize)>,
+}
+
+/// A merge tests only matched pairs, so a variable certain on the right
+/// is bound here even when it is nullable in the output. Do no inner planning
+/// or reading until a pair actually reaches the expression.
+pub(super) fn estimate_merge_keys(expr: &Expr, left: &Node, right: &Node) {
+    let mut specs = Vec::new();
+    expr.exists_specs(&mut specs);
+    for spec in specs {
+        let mut shared = spec
+            .vars
+            .iter()
+            .copied()
+            .filter(|v| left.vars.contains(v) || right.vars.contains(v));
+        let (Some(v), None) = (shared.next(), shared.next()) else {
+            continue;
+        };
+        if !spec.bound.is_empty() {
+            continue;
+        }
+        let mut estimate = f64::INFINITY;
+        for input in [left, right] {
+            if input.certain.contains(&v) {
+                estimate = estimate.min(input.d(v).min(input.est));
+            }
+        }
+        if estimate.is_finite() {
+            let _ = spec.decor.merge_keys.set((v, estimate as usize));
+        }
+    }
 }
 
 /// Cursor plans keep only these counts when an operator drops its key sets.
@@ -1085,7 +1118,19 @@ fn prepare(
     // worth it when the pattern costs less than evaluating it for every distinct key of
     // the rows a probe can answer
     let cost = plan.node.cost.max(plan.node.est);
-    let need = if forced() {
+    // A single observed, eligible pair suffices when the merge's distinct
+    // estimate already pays for the build. Keep the ordinary warm-up for
+    // uncertain keys, risky substitution and tight budgets. The normal
+    // admission and actual set-growth checks below still apply.
+    let predicted = decor.merge_keys.get().is_some_and(|&(v, distinct)| {
+        risky_count == 0
+            && plan.meta.keys.len() - unbound_keys == 1
+            && plan.meta.keys.contains(&v)
+            && t.col_of(v).is_some()
+            && distinct as f64 * ROW_EVAL_COST >= cost
+            && plan.node.est * 32.0 + 1024.0 < (ctx.memory_room() / 4) as f64
+    });
+    let need = if forced() || predicted {
         1
     } else {
         ((cost / ROW_EVAL_COST).ceil() as usize).max(1)
@@ -1226,12 +1271,15 @@ fn prepare(
             Ok(Some(b))
         }
         Err(e @ (Error::Timeout | Error::Cancelled | Error::Io(_) | Error::Corrupt(_))) => Err(e),
-        Err(Error::BudgetExceeded(_)) => {
+        Err(e) if super::ctx::is_memory_refusal(&e) => {
             decor.note("its key set does not fit in the memory budget");
             *st = State::Rejected;
             spec.plan_cache.release_plan();
             Ok(None)
         }
+        // A charged build may have spent a work or spill budget already.
+        // Falling back would hide the refusal and spend it a second time.
+        Err(e @ Error::BudgetExceeded(_)) => Err(e),
         Err(e) => {
             decor.note(&format!("building its key set failed ({e})"));
             *st = State::Rejected;

@@ -41,13 +41,14 @@ and [aggregate errors](querying/README.md#aggregate-errors) when porting a query
 The [command-line tools](querying/formats-and-tooling.md#command-line) and
 [editor support](querying/formats-and-tooling.md#formatter-and-editor-support)
 help check syntax before execution. The [native JSON format](API.md#applicationx-sparklesjson-ui-result-format)
-returns a graph in `triples` or a dataset in `quads` in both execution modes.
+returns a graph in `triples` or a dataset in `quads` for both collected and streamed answers.
 
 For joins on several variables, [query execution](querying/README.md#planning-and-execution)
 reads memory-mapped binary planner statistics (`stats.bin`), characteristic
 pairs, bounded key probes and single-pattern degree caps, counts matching
-tuples without storing every pair of rows, plans wide pure subject stars as
-balanced joins and costs factorized joins. Query operators, grouping, sort-key
+tuples without storing every pair of rows, balances wide basic graph
+patterns and costs factorized joins. Collection and streaming share a pull
+executor. Query operators, grouping, sort-key
 decoding, spill files, MCP compact pages and language-binding result buffers
 charge allocations to the originating query credit, and large sorts and deep
 offsets [spill sorted runs](querying/README.md#disk-spill) within the query’s

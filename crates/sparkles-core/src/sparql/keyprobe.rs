@@ -251,21 +251,22 @@ pub(super) fn prepare<'a>(ctx: &'a Ctx, leaves: &[Vec<Node>]) -> Result<Option<G
         return Ok(None);
     }
     let _local = crate::store::tier::LocalOnly::enter();
+    // Group holders by variable and preserve their original order. A
+    // wide chain otherwise scans all leaves twice for every shared key.
     let slots = leaves.iter().map(|l| l[0].vars.len()).sum::<usize>();
     let Some(_var_credit) =
-        ctx.try_charge_optional((slots as u64).saturating_mul(size_of::<VarId>() as u64))
+        ctx.try_charge_optional((slots as u64).saturating_mul(size_of::<(VarId, usize)>() as u64))
     else {
         return ctx.check().map(|()| None);
     };
     let mut vars = Vec::with_capacity(slots);
-    for leaf in leaves {
-        vars.extend_from_slice(&leaf[0].vars);
+    for (i, leaf) in leaves.iter().enumerate() {
+        vars.extend(leaf[0].vars.iter().map(|&v| (v, i)));
     }
     vars.sort_unstable();
     let mut shared = vars
-        .chunk_by(|a, b| a == b)
+        .chunk_by(|a, b| a.0 == b.0)
         .filter(|c| c.len() > 1)
-        .map(|c| c[0])
         .peekable();
     if shared.peek().is_none() {
         return Ok(None);
@@ -283,12 +284,13 @@ pub(super) fn prepare<'a>(ctx: &'a Ctx, leaves: &[Vec<Node>]) -> Result<Option<G
         return Ok(None);
     };
     let mut budget = Budget::default();
-    for v in shared {
+    for holders in shared {
+        let v = holders[0].0;
         ctx.check()?;
         if budget.work.rows == 0 {
             break;
         }
-        match probe_var(ctx, leaves, v, &mut budget) {
+        match probe_var(ctx, leaves, v, &mut budget, holders.iter().map(|&(_, i)| i)) {
             Ok(Some(p)) => group.retain(v, p)?,
             Ok(None) => {}
             Err(e) => {
@@ -717,11 +719,12 @@ fn probe_var(
     leaves: &[Vec<Node>],
     v: VarId,
     budget: &mut Budget,
+    holders: impl Iterator<Item = usize> + Clone,
 ) -> Result<Option<VarProbe>> {
     // the small input: the VALUES table or the pattern of fewest rows that always binds v
-    let small = leaves
-        .iter()
-        .enumerate()
+    let small = holders
+        .clone()
+        .map(|i| (i, &leaves[i]))
         .filter(|(_, l)| {
             let n = &l[0];
             n.certain.contains(&v)
@@ -770,7 +773,8 @@ fn probe_var(
         if s.prefix.len() == 2 && s.perm.order()[2] == crate::index::O && sorted_on(s,v));
     let mut fanouts = Vec::new();
     let mut targets = Vec::new();
-    for (i, opts) in leaves.iter().enumerate() {
+    for i in holders {
+        let opts = &leaves[i];
         if targets.len() == u32::BITS as usize {
             break;
         }
@@ -1298,7 +1302,9 @@ mod tests {
             leaf(short.clone(), 1),
         ];
         let mut budget = Budget::default();
-        let probe = probe_var(&ctx, &leaves, 0, &mut budget).unwrap().unwrap();
+        let probe = probe_var(&ctx, &leaves, 0, &mut budget, 0..leaves.len())
+            .unwrap()
+            .unwrap();
         assert_eq!(probe.targets.len(), 1);
         let (sigs, m) = &probe.targets[0];
         assert_eq!(sigs, &[scan_sig(&short).unwrap()]);
@@ -1330,7 +1336,9 @@ mod tests {
         // must actually produce an estimate against four target blocks.
         let leaves = [leaf(scan("source", 4), 4), leaf(wide, 9)];
         let mut budget = Budget::default();
-        let probe = probe_var(&ctx, &leaves, 0, &mut budget).unwrap().unwrap();
+        let probe = probe_var(&ctx, &leaves, 0, &mut budget, 0..leaves.len())
+            .unwrap()
+            .unwrap();
         let m = &probe.targets[0].1;
         assert!(!m.complete);
         assert_eq!(m.keys, 4);

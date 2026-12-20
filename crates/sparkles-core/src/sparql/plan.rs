@@ -1115,6 +1115,9 @@ pub struct Planner<'a> {
     /// True only while planning the substituted pattern of a per-row `EXISTS` evaluation.
     /// Scoped to this planner so nested queries run inside callbacks never inherit it.
     pub(super) in_substituted_exists: bool,
+    /// A finite slice (including ASK) can stop before the estimated number
+    /// of OPTIONAL matches arrives. Only observed keys pay for a build.
+    prefix_demand: bool,
     bnode_scope: u32,
     pub(super) view_patterns: Option<&'a super::viewsvc::ViewPatterns>,
     /// RDF 1.2 triple-term patterns created while translating triple patterns
@@ -1198,6 +1201,7 @@ impl<'a> Planner<'a> {
             scoped: FxHashSet::default(),
             property_inputs: FxHashSet::default(),
             in_substituted_exists: false,
+            prefix_demand: false,
             bnode_scope: 0,
             view_patterns: None,
             unpacks: Default::default(),
@@ -2600,7 +2604,11 @@ impl<'a> Planner<'a> {
                 start,
                 length,
             } => {
-                let mut child = self.plan(inner, g, Vec::new())?;
+                let previous = self.prefix_demand;
+                self.prefix_demand |= length.is_some();
+                let planned = self.plan(inner, g, Vec::new());
+                self.prefix_demand = previous;
+                let mut child = planned?;
                 super::demand::plan_slice(self.ctx, &mut child, *start, *length);
                 let n = slice(child, *start, *length, self.ctx)?;
                 self.apply_filters(n, filters)
@@ -5727,7 +5735,10 @@ impl<'a> Planner<'a> {
         // exactly one row binds that variable to a constant for the rest of the group, as
         // the filter-equality substitution above does. Its FILTERs then test the constant,
         // so they can narrow scans of the group's other patterns.
-        if self.ctx.opt.point_patterns && !self.ctx.calls_extensions {
+        if self.ctx.opt.point_patterns
+            && !self.ctx.calls_extensions
+            && triples.len() <= super::joinorder::WIDE
+        {
             let mut i = 0;
             while i < triples.len() {
                 let point =
@@ -6242,6 +6253,25 @@ impl<'a> Planner<'a> {
         }
         // cross products between components, smallest first
         parts.sort_by(|a, b| a.est.total_cmp(&b.est));
+        if parts.len() > super::joinorder::WIDE {
+            // Pair adjacent cost ranks in place. Disconnected components have
+            // no shared key, but can still join on a residual FILTER.
+            while parts.len() > 1 {
+                self.ctx.check()?;
+                let mut out = 0;
+                for i in (0..parts.len()).step_by(2) {
+                    let a = std::mem::replace(&mut parts[i], Node::unit());
+                    parts[out] = if i + 1 == parts.len() {
+                        a
+                    } else {
+                        let b = std::mem::replace(&mut parts[i + 1], Node::unit());
+                        self.join_components(a, b, filters)?
+                    };
+                    out += 1;
+                }
+                parts.truncate(out);
+            }
+        }
         let mut it = parts.into_iter();
         let mut acc = it.next().unwrap();
         for p in it {
@@ -7075,7 +7105,10 @@ impl<'a> Planner<'a> {
             }
             Ok(())
         })?;
-        let n = left_join(l, r, expr, self.ctx);
+        let predict = !self.prefix_demand
+            && !self.in_substituted_exists
+            && self.ctx.max_rows_produced == u64::MAX;
+        let n = left_join(l, r, expr, self.ctx, predict);
         if let Some(mut held) = scratch {
             // The compiled condition moves into the join with its existing credit.
             let mut kept = super::checked_layout::Layout::retained(held.preparation());
@@ -8023,7 +8056,7 @@ fn checked_graph_binding_join(
     Ok(winner.node)
 }
 
-fn left_join(l: Node, r: Node, expr: Option<Expr>, ctx: &Ctx) -> Node {
+fn left_join(l: Node, r: Node, expr: Option<Expr>, ctx: &Ctx, predict: bool) -> Node {
     let keys: Vec<VarId> = l
         .vars
         .iter()
@@ -8061,6 +8094,15 @@ fn left_join(l: Node, r: Node, expr: Option<Expr>, ctx: &Ctx) -> Node {
             && r.sorted.first() == Some(k)
             && l.certain.contains(k)
             && r.certain.contains(k));
+    if merge
+        && predict
+        && ctx.opt.decorrelate_exists
+        && let Some(e) = &expr
+        && e.has_exists()
+        && super::exprcache::observable(ctx, e).is_none()
+    {
+        super::exists::estimate_merge_keys(e, &l, &r);
+    }
     let (sorted, base) = if merge {
         (l.sorted.clone(), (l.est + r.est) * merge_row_cost())
     } else if ctx.opt.merge_left_join {

@@ -25,7 +25,7 @@ in place of `ROADMAP.md`, while archived delivery-step sections live in the
 ## Delivery checks
 
 Pre-Wave D delivery checks are complete, and the Wave D core database and
-standards batches have landed while 30 remaining Wave D items stay open
+standards batches have landed while 24 remaining Wave D measurement gates stay open
 alongside the Wave E quiet Intel timing confirmations. Completed checks and
 landed waves are archived in the
 [changelog](../CHANGELOG.md#wave-d) and in the affected
@@ -57,12 +57,13 @@ Core Wave D batches have landed, delivering C25 evidence closure, C27
 valid-time projections and assessment expiry, C26 durable jobs scale and Git lease fencing, F05
 backup hardening and Object Lock recovery commands, F23 stratified maintenance
 and columnar derivation records, F13 live-query caps and snapshot containment,
-F21/F24 OWL read and classification budgets, X19 charged buffers and X14
-physical kernel sharing, F18 supported-inference protections and F22 maintained
-analyses over C26. Thirty items remain open across `D2`–`D4` and
-`D6`–`D11`, including adaptive compaction measurements (`14`), X14 mode removal and remaining executor gates (`453`, `1144`, `854`,
-`1197`, `84`), and
-quiet Intel timing confirmations.
+F21/F24 OWL read and classification budgets, F18 supported-inference
+protections and F22 maintained analyses over C26. D10 unified collected and
+streamed execution (`453`), charged merge spill writers (`1144`, `1192`),
+updated conditional merge and `EXISTS` key-set admission (`854`, `1197`) and
+balanced wide joins beyond subject stars (`84`). Twenty-four measurement gates
+remain open across `D2`–`D4` and `D6`–`D11` for the combined Wave D and E quiet
+Intel benchmark sweep.
 [Wave D workstreams](ROADMAP-DETAILS.md#wave-d-core-database-and-standards-completeness)
 
 ### Wave E. Competitive benchmarks and scale optimization

@@ -603,70 +603,76 @@ fn delete_where(n: usize) -> String {
     u
 }
 
-/// The most triple patterns a [`bgp`] may hold: the planner can join and sort each of
-/// them, and the projection and the group around them are plan levels too.
-fn largest_bgp() -> usize {
-    let n = (MAX_PLAN_DEPTH - 3) / 2;
-    let check = |n: usize| {
-        let parsed = spargebra::SparqlParser::new().parse_query(&bgp(n)).unwrap();
-        check_query(&parsed)
-    };
-    assert!(check(n).unwrap() <= MAX_PLAN_DEPTH);
-    assert!(check(n + 1).is_err());
-    n
-}
-
-/// The most triple patterns a [`delete_where`] may hold.
-fn largest_delete_where() -> usize {
-    let n = (MAX_PLAN_DEPTH - 2) / 2;
-    let check = |n: usize| {
-        let parsed = spargebra::SparqlParser::new()
-            .parse_update(&delete_where(n))
-            .unwrap();
-        check_update(&parsed)
-    };
-    assert!(check(n).unwrap() <= MAX_PLAN_DEPTH);
-    assert!(check(n + 1).is_err());
-    n
-}
-
+/// A flat group can contain more triples than the recursive plan limit.
 #[test]
-fn a_basic_graph_pattern_at_the_plan_limit_runs_and_explains() {
+fn wide_basic_graph_patterns_run_and_explain_on_a_small_stack() {
     on_small_stack(|| {
         let ds = dataset();
-        let n = largest_bgp();
-        assert_eq!(ds.query(&bgp(n)).unwrap().len(), 1);
-        let opts = sparkles::sparql::QueryOptions::default();
-        let (_, plan) = sparkles::sparql::explain(ds.snapshot(), &bgp(n), &opts).unwrap();
-        // writing the plan grows the stack as it needs
+        let n = MAX_PLAN_DEPTH + 1;
+        let q = bgp(n);
+        let parsed = spargebra::SparqlParser::new().parse_query(&q).unwrap();
+        let measured = check_query(&parsed).unwrap();
+        assert_eq!(ds.query(&q).unwrap().len(), 1);
+        let (_, plan) = sparkles::sparql::explain(ds.snapshot(), &q, &Default::default()).unwrap();
+        assert!(plan.depth() <= measured);
+        assert!(plan.depth() < 32);
         let text = serde_json::to_string(&plan).unwrap();
         assert!(text.len() > 100 * n, "{}", text.len());
-        assert_eq!(plan.depth(), n + 1);
-        // a JSON value of the plan nests twice as deep, and it is dropped by recursion
         with_stack(plan.depth(), || {
             let value = serde_json::to_value(&plan).unwrap();
             assert_eq!(serde_json::to_string(&value).unwrap().len(), text.len());
         });
-        drop(plan);
-        ds.update(&delete_where(largest_delete_where())).unwrap();
+        let u = delete_where(n);
+        let parsed = spargebra::SparqlParser::new().parse_update(&u).unwrap();
+        assert!(check_update(&parsed).unwrap() < MAX_PLAN_DEPTH);
+        ds.update(&u).unwrap();
+    });
+}
+
+/// Every triple shares its only variable with the VALUES input. Cutting
+/// single edges in this tree would recurse once for every triple.
+#[test]
+fn a_values_hub_with_ten_thousand_branches_plans_on_a_small_stack() {
+    on_small_stack(|| {
+        let ds = dataset();
+        let n = 10_001;
+        let vars: String = (0..n).map(|i| format!("?v{i} ")).collect();
+        let triples: String = (0..n)
+            .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+            .collect();
+        let row = "<urn:s> ".repeat(n);
+        let q = format!("SELECT ?v0 {{ VALUES ({vars}) {{ ({row}) }} {triples} }}");
+        let parsed = spargebra::SparqlParser::new().parse_query(&q).unwrap();
+        let bound = check_query(&parsed).unwrap();
+        let (_, plan) = sparkles::sparql::explain(ds.snapshot(), &q, &Default::default()).unwrap();
+        assert!(plan.depth() <= bound, "{} > {bound}", plan.depth());
+        assert!(plan.depth() < 96, "depth {}", plan.depth());
+
+        // A second row makes splitting the binding unsafe. The irreducible
+        // chain is refused before it can exhaust the small stack.
+        let q = format!("SELECT ?v0 {{ VALUES ({vars}) {{ ({row}) ({row}) }} {triples} }}");
+        refused(ds.query(&q), "multi-row hub", MAX_PLAN_DEPTH);
     });
 }
 
 #[test]
-fn a_basic_graph_pattern_past_the_plan_limit_is_refused() {
+fn singleton_hub_restricts_every_branch_on_a_small_stack() {
     on_small_stack(|| {
         let ds = dataset();
-        let opts = sparkles::sparql::QueryOptions::default();
-        let sizes = [
-            (largest_bgp(), largest_delete_where()),
-            (MAX_PLAN_DEPTH, MAX_PLAN_DEPTH),
-            (100_000, 100_000),
-        ];
-        for (q, u) in sizes {
-            plan_refused(ds.query(&bgp(q + 1)));
-            plan_refused(sparkles::sparql::explain(ds.snapshot(), &bgp(q + 1), &opts));
-            plan_refused(ds.update(&delete_where(u + 1)));
-        }
+        ds.load_str("<urn:t> <urn:p> <urn:o> .", RdfFormat::Turtle)
+            .unwrap();
+        let vars: String = (0..257).map(|i| format!("?v{i} ")).collect();
+        let triples: String = (0..257)
+            .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+            .collect();
+        let row: String = (0..257)
+            .map(|i| if i % 2 == 0 { "<urn:s> " } else { "<urn:t> " })
+            .collect();
+        let q = format!(
+            "SELECT ?v0 {{ VALUES ({vars}) {{ ({row}) }} {triples}
+            FILTER(?v0 = ?v256 && ?v3 != ?v4 && ?v255 = <urn:t>) }}"
+        );
+        assert_eq!(ds.query(&q).unwrap().len(), 1);
     });
 }
 
@@ -892,20 +898,19 @@ fn the_measured_plan_depth_bounds_the_plan() {
                 plan.depth()
             );
         }
-        // so plans the parts of a query stack into are refused whole
+        // Each flat group has a bounded join depth, including blank nodes.
         let ds = dataset();
         let half = MAX_PLAN_DEPTH / 4;
-        plan_refused(ds.query(&format!(
-            "SELECT * {{ {} BIND(1 AS ?z) {} }}",
-            ground(half),
-            ground(half)
-        )));
-        plan_refused(ds.query(&format!(
-            "SELECT * {{ {} {{ SELECT * {{ {} }} }} }}",
-            ground(half),
-            ground(half)
-        )));
-        plan_refused(ds.query(&format!("SELECT * {{ {} }}", blank(MAX_PLAN_DEPTH / 4 + 1))));
+        for body in [
+            format!("{} BIND(1 AS ?z) {}", ground(half), ground(half)),
+            format!("{} {{ SELECT * {{ {} }} }}", ground(half), ground(half)),
+            blank(half + 1),
+        ] {
+            let q = format!("SELECT * {{ {body} }}");
+            let parsed = spargebra::SparqlParser::new().parse_query(&q).unwrap();
+            let (_, plan) = sparkles::sparql::explain(ds.snapshot(), &q, &opts).unwrap();
+            assert!(plan.depth() <= check_query(&parsed).unwrap());
+        }
     });
 }
 
@@ -1214,8 +1219,14 @@ fn a_deep_plan_is_written_without_ids() {
         assert_eq!(text.matches(r#""id":"0"#).count(), per_node(&plan, "").1);
         assert!(text.contains(r#""id":"0.0.1.0.1""#));
         assert!(!text.contains("planFormat"));
-        let n = (MAX_PLAN_DEPTH - 3) / 2;
-        let (_, plan) = sparkles::sparql::explain(ds.snapshot(), &chain(n), &opts).unwrap();
+        // Sequential BINDs still produce a deep plan after flat chains balance.
+        let deep = format!(
+            "SELECT * {{ {} }}",
+            (0..MAX_ID_DEPTH + 1)
+                .map(|i| format!("BIND({i} AS ?a{i}) "))
+                .collect::<String>()
+        );
+        let (_, plan) = sparkles::sparql::explain(ds.snapshot(), &deep, &opts).unwrap();
         assert!(plan.depth() > MAX_ID_DEPTH);
         let text = serde_json::to_string(&plan).unwrap();
         let start = format!(r#"{{"planFormat":{PLAN_FORMAT},"operator":"#);
@@ -1227,8 +1238,7 @@ fn a_deep_plan_is_written_without_ids() {
         with_stack(plan.depth(), || drop(plan));
         // a streamed plan
         let cursor = sparkles::sparql::CursorOptions::default();
-        let exec =
-            sparkles::sparql::query_cursor(ds.snapshot(), &chain(n), &opts, &cursor).unwrap();
+        let exec = sparkles::sparql::query_cursor(ds.snapshot(), &deep, &opts, &cursor).unwrap();
         let text = exec.plan_json().unwrap();
         let start = format!(r#"{{"planFormat":{PLAN_FORMAT},"operator":"#);
         assert!(text.starts_with(&start), "{}", &text[..100]);

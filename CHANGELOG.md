@@ -144,6 +144,12 @@ tracked in `docs/ROADMAP-DETAILS.md`.
 
 ### Wave D
 
+- **D10 query execution and planning (453, 1144, 1192, 854, 1197, 84).**
+  Collected and streamed queries share one pull executor. Merge spill writers
+  and arithmetic filters charge their working buffers. Conditional merges can
+  build an `EXISTS` key set on the first match. Wide joins now balance
+  non-star patterns and inputs with many variables. The combined Wave D and E
+  quiet Intel sweep will check the remaining timing gates.
 - **Reviewed inferences and witness accounting (D11, items 18 and 558).**
   The Rust C25 evidence read contract now checks `reviewedOnly` proofs against
   visible accepted projections in graph and layer storage. Missing or truncated
@@ -184,10 +190,7 @@ tracked in `docs/ROADMAP-DETAILS.md`.
   fills (`1099`), anti-join MINUS counting with spill recovery (`1252`), ID-filter
   distinct-pass skipping (`855`), dense-integer BIND direct indexing (`293`), open-offset
   whole-row output boundary movement (`1195`) and balanced pure subject-star join
-  planning (`84`). Full X14 mode removal, spooled merge writer `create_charged`
-  (`1144`/`1192`), conditional merge/EXISTS warm-up (`854`/`1197`), non-star n-ary
-  planning (`84`) and quiet Intel timing screens (`7`, `453`, `534`, `293`, `1185`,
-  `1187`, `1192`, `1195`, `855`, `1754`) remain open in `D10`.
+  planning (`84`).
 - **A01 shared entity integration and F22 Phase 1 and core Phase 2 maintained analyses
   over C26 (items 396, 899; item 340 Phase 1 and core Phase 2).** Landed in `ec06c4577`
   (`a2c8d6203`, `cb3660f89`, `95b9e01e6`). Completed A01 managed integration over live
@@ -317,11 +320,7 @@ tracked in `docs/ROADMAP-DETAILS.md`.
   (`9fd93a818`–`47003aca5`). Moved grouping, sort/filter key decoding, spill
   reading, BIND miss admission and the audited cursor operators onto pre-allocation
   `Charged` buffers so every cursor heap-parity fixture in `cursor_memory_audit.rs` passes
-  `Allowance::EXACT` (item 1320 closed; narrowed items 1144, 1185, 1187 and 1192
-  remain open in `D10` for the spooled merge writer's `create_charged` migration
-  and `cursor_alloc_audit.rs` `SPOOLED_ALLOWED` tightening plus X19 criterion 4
-  instruction counts and Intel timing, including `ORDER BY` and `FILTER` in both
-  modes, while item 453 tracks eager arithmetic `FILTER` heap parity), completed
+  `Allowance::EXACT` (item 1320), completed
   strict decoding Wave 3 with scoped `FILTER` description credit and retired the
   unused FFI decode bypass (item 1308), bounded shared root-scan headroom by
   `Vocab::max_key_bound` and reconstruction scratch (item 1051), closed

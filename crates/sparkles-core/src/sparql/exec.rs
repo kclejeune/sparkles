@@ -2798,7 +2798,9 @@ fn count_filter_scan(
             ),
         ));
     }
-    let (keys, counts) = key_runs(ctx, spec)?;
+    let runs = ctx.charge(0)?;
+    let (keys, counts) = key_runs(ctx, spec, &runs)?;
+    let _mask = ctx.charge(keys.len() as u64)?;
     ctx.check()?;
     let (hit, on_keys) = super::exprcache::filter_values(ctx, &keys, key, filter)?;
     let passed = hit.iter().filter(|h| **h).count();
@@ -3075,18 +3077,28 @@ fn filter_scan_runs(
     }
     let kf = super::keyfilter::KeyFilter::new_for(ctx, &on_key, key);
     let ranges = key_ranges(ctx, spec, kf.as_ref());
-    let Some((keys, counts)) = par_key_runs(ctx, spec, &ranges)? else {
+    let runs = ctx.charge(0)?;
+    let Some((keys, counts)) = par_key_runs(ctx, spec, &ranges, &runs)? else {
         return Ok(None);
     };
     let read: u64 = counts.iter().sum();
+    let _mask = ctx.charge(keys.len() as u64)?;
     let (hit, on_keys) = super::exprcache::filter_values(ctx, &keys, key, &on_key)?;
     drop(counts);
+    runs.resize((keys.capacity() * size_of::<Id>()) as u64)?;
     let passed = hit.iter().filter(|h| **h).count();
     let width = spec.cols.len();
     let parts =
         ctx.snap
             .par_blocks_in_ranges(spec.perm, &ranges, scan_mask(spec), PIECE, |b, s, e| {
-                let mut cols: Vec<Vec<Id>> = vec![Vec::new(); width];
+                // These per-block columns coexist with the final contiguous
+                // table. Keep their capacity charged until each part is copied.
+                let mut cols = Vec::with_capacity(width);
+                for _ in 0..width {
+                    cols.push(super::charged::Charged::<Vec<Id>, _>::empty(
+                        ctx.charge(0)?,
+                    )?);
+                }
                 if s >= e {
                     return Ok(cols);
                 }
@@ -3107,7 +3119,10 @@ fn filter_scan_runs(
                         }
                         if hit[j] {
                             for (c, &(kc, _)) in spec.cols.iter().enumerate() {
-                                cols[c].extend(b.cols[kc][i..i + run].iter().map(|&x| Id(x)));
+                                cols[c].reserve(run)?;
+                                for &id in &b.cols[kc][i..i + run] {
+                                    cols[c].push(Id(id))?;
+                                }
                             }
                         }
                         i += run;
@@ -3125,7 +3140,7 @@ fn filter_scan_runs(
                         }
                         if hit[j] {
                             for (c, &(kc, _)) in spec.cols.iter().enumerate() {
-                                cols[c].push(Id(k[kc]));
+                                cols[c].push(Id(k[kc]))?;
                             }
                         }
                     }
@@ -3144,7 +3159,7 @@ fn filter_scan_runs(
     }
     for p in parts {
         for (c, part) in p.into_iter().enumerate() {
-            table.cols[c].extend(part);
+            table.cols[c].extend_from_slice(&part);
         }
     }
     table.len = rows;
@@ -3322,6 +3337,7 @@ fn par_key_runs(
     ctx: &Ctx,
     spec: &ScanSpec,
     ranges: &[(Key, Key)],
+    held: &Charge<'_>,
 ) -> Result<Option<(Vec<Id>, Vec<u64>)>> {
     if spec.dedup {
         return Ok(None);
@@ -3331,21 +3347,26 @@ fn par_key_runs(
             .par_blocks_in_ranges(spec.perm, ranges, run_mask(spec), PIECE, |b, s, e| {
                 let mut keys: Vec<Id> = Vec::new();
                 let mut counts: Vec<u64> = Vec::new();
+                let charge = ctx.charge(0)?;
+                let mut result = Ok(());
                 block_runs(spec, b, s, e, |k, n| {
-                    keys.push(Id(k));
-                    counts.push(n);
+                    if result.is_ok() {
+                        result = push_run(&mut keys, &mut counts, k, n, &charge);
+                    }
                 });
+                result?;
                 ctx.check()?;
-                Ok((keys, counts))
+                Ok((keys, counts, charge))
             })?;
     let Some(parts) = parts else {
         return Ok(None);
     };
     let total: usize = parts.iter().map(|p| p.0.len()).sum();
     // a key and a count per run
-    ctx.check_output(total, 2)?;
+    ctx.check_output_rows(total)?;
+    held.add((total as u64).saturating_mul(16))?;
     let (mut keys, mut counts) = (Vec::with_capacity(total), Vec::with_capacity(total));
-    for (k, c) in parts {
+    for (k, c, _charge) in parts {
         // a run that continues from the block before
         let skip = match (keys.last(), k.first()) {
             (Some(a), Some(b)) if a == b => {
@@ -3370,8 +3391,10 @@ fn collected_count_join(
     kept: &ScanSpec,
     streamed: &ScanSpec,
 ) -> Result<(u64, usize, usize)> {
-    let (lk, lc) = key_runs(ctx, kept)?;
-    let (rk, rc) = key_runs(ctx, streamed)?;
+    let left = ctx.charge(0)?;
+    let (lk, lc) = key_runs(ctx, kept, &left)?;
+    let right = ctx.charge(0)?;
+    let (rk, rc) = key_runs(ctx, streamed, &right)?;
     let (mut i, mut j, mut total) = (0, 0, 0u64);
     while i < lk.len() && j < rk.len() {
         match lk[i].cmp(&rk[j]) {
@@ -3448,7 +3471,7 @@ fn key_run_parts(ctx: &Ctx, spec: &ScanSpec, held: &Charge<'_>) -> Result<RunPar
     }
     // the rows in order, each run admitted before the buffers grow, as a piece above
     let charge = ctx.charge(0)?;
-    let (keys, counts) = seq_key_runs(ctx, spec, Some(&charge))?;
+    let (keys, counts) = seq_key_runs(ctx, spec, &charge)?;
     held.adopt_charge(&mut Some(charge))?;
     RunParts::new(vec![(keys, counts)])
 }
@@ -3682,21 +3705,17 @@ fn dot_key_runs(ctx: &Ctx, spec: &ScanSpec, runs: &RunParts) -> Result<(u64, usi
 
 /// The distinct values of a scan's first free key column with the number of rows of each,
 /// in key order.
-fn key_runs(ctx: &Ctx, spec: &ScanSpec) -> Result<(Vec<Id>, Vec<u64>)> {
-    if let Some(runs) = par_key_runs(ctx, spec, &[whole_range(spec)])? {
+fn key_runs(ctx: &Ctx, spec: &ScanSpec, held: &Charge<'_>) -> Result<(Vec<Id>, Vec<u64>)> {
+    if let Some(runs) = par_key_runs(ctx, spec, &[whole_range(spec)], held)? {
         return Ok(runs);
     }
-    seq_key_runs(ctx, spec, None)
+    seq_key_runs(ctx, spec, held)
 }
 
 /// [`key_runs`] read in order, row by row where rows need comparing with their
-/// neighbours. With `charge`, each new run is admitted on it before the buffers grow
+/// neighbours. Each new run is admitted on it before the buffers grow
 /// ([`push_run`]), and a refusal ends the scan.
-fn seq_key_runs(
-    ctx: &Ctx,
-    spec: &ScanSpec,
-    charge: Option<&Charge<'_>>,
-) -> Result<(Vec<Id>, Vec<u64>)> {
+fn seq_key_runs(ctx: &Ctx, spec: &ScanSpec, charge: &Charge<'_>) -> Result<(Vec<Id>, Vec<u64>)> {
     let kc = spec.cols[0].0;
     let kcs: Vec<usize> = spec.cols.iter().map(|(k, _)| *k).collect();
     let mut keys: Vec<Id> = Vec::new();
@@ -3708,17 +3727,9 @@ fn seq_key_runs(
             *counts.last_mut().unwrap() += n;
             return;
         }
-        match charge {
-            Some(charge) => {
-                if let Err(e) = push_run(&mut keys, &mut counts, k, n, charge) {
-                    refused.set(Some(e));
-                    return;
-                }
-            }
-            None => {
-                keys.push(Id(k));
-                counts.push(n);
-            }
+        if let Err(e) = push_run(&mut keys, &mut counts, k, n, charge) {
+            refused.set(Some(e));
+            return;
         }
         runs.set(keys.len());
     };
@@ -3762,12 +3773,8 @@ fn seq_key_runs(
                 return Err(e);
             }
             ctx.check()?;
-            if charge.is_some() {
-                // push_run already admitted both vectors, including growth.
-                ctx.check_output_rows(runs.get())?;
-            } else {
-                ctx.check_output(runs.get(), 2)?;
-            }
+            // push_run already admitted both vectors, including growth.
+            ctx.check_output_rows(runs.get())?;
             Ok(true)
         })?;
     Ok((keys, counts))

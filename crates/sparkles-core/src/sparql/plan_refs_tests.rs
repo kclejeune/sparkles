@@ -539,10 +539,13 @@ fn redaction_keeps_the_patterns_and_drops_the_estimates() {
 #[test]
 fn a_plan_in_format_2_still_names_its_patterns() {
     let s = people();
-    // a chain deep enough for format 2
+    // Flat chains balance. Sequential assignments force format 2.
     let mut q = String::from("SELECT * WHERE { ");
     for i in 0..300 {
         q.push_str(&format!("?v{i} ex:boss ?v{} . ", i + 1));
+    }
+    for i in 0..257 {
+        q.push_str(&format!("BIND(?v{i} AS ?b{i}) "));
     }
     q.push('}');
     let j = explained(&s, &q);

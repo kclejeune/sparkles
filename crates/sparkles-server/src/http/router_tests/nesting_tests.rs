@@ -254,12 +254,10 @@ fn plan_refused(r: &Resp) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_basic_graph_pattern_at_the_plan_limit_runs_and_explains() {
+async fn a_wide_basic_graph_pattern_runs_and_explains() {
     use sparkles::sparql::depth::MAX_PLAN_DEPTH;
     let (_dir, app) = server();
-    // each triple pattern is a join and a sort, and the projection and the group are plan
-    // levels too
-    let n = (MAX_PLAN_DEPTH - 3) / 2;
+    let n = MAX_PLAN_DEPTH + 1;
     let ct = "application/sparql-query";
     let r = send(&app, post("/c/sparql", ct, bgp(n))).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
@@ -270,16 +268,18 @@ async fn a_basic_graph_pattern_at_the_plan_limit_runs_and_explains() {
     // route comes with the MCP tools
     #[cfg(feature = "mcp")]
     {
+        let binds: String = (0..257).map(|i| format!("BIND({i} AS ?v{i}) ")).collect();
+        let deep = format!("SELECT * WHERE {{ {binds} }}");
         let explain = Request::post("/c/sparql/explain")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json")
-            .body(Body::from(json!({ "query": bgp(n) }).to_string()))
+            .body(Body::from(json!({ "query": deep }).to_string()))
             .unwrap();
         let r = send(&app, explain).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
         assert!(r.text().contains("the plan nests deeper than 256 levels"));
     }
-    let u = delete_where((MAX_PLAN_DEPTH - 2) / 2);
+    let u = delete_where(n);
     let r = send(&app, post("/c/update", "application/sparql-update", u)).await;
     assert!(r.status.is_success(), "{}", r.text());
 }
@@ -305,19 +305,16 @@ async fn nested_ranges_get_a_400() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_basic_graph_pattern_past_the_plan_limit_gets_a_400() {
-    use sparkles::sparql::depth::MAX_PLAN_DEPTH;
+async fn a_deep_update_plan_gets_a_400() {
     let (_dir, app) = server();
-    let ct = "application/sparql-query";
-    for n in [(MAX_PLAN_DEPTH - 3) / 2 + 1, MAX_PLAN_DEPTH + 1, 100_000] {
-        for path in ["/c/sparql", "/c/explain"] {
-            plan_refused(&send(&app, post(path, ct, bgp(n))).await);
-        }
-    }
-    for n in [(MAX_PLAN_DEPTH - 2) / 2 + 1, MAX_PLAN_DEPTH + 1, 100_000] {
-        let u = delete_where(n);
-        plan_refused(&send(&app, post("/c/update", "application/sparql-update", u)).await);
-    }
+    let update = "DELETE { ?s <urn:p> ?o } WHERE { ?s ((<urn:p>{32}){32}){4} ?o }";
+    plan_refused(
+        &send(
+            &app,
+            post("/c/update", "application/sparql-update", update.into()),
+        )
+        .await,
+    );
 }
 
 /// The JSON of a failed plan nests twice as deep as the plan, and writing it and dropping

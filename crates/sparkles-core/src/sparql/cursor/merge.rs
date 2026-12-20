@@ -201,7 +201,7 @@ impl Input {
             .spill
             .is_some()
             .then(|| (ctx.memory_room() / 4).max(SPOOL_MIN_BYTES));
-        let mut spool: Option<SpillWriter> = None;
+        let mut spool: Option<Spool> = None;
         let mut spooled_rows = 0usize;
         self.hold(
             ctx,
@@ -238,8 +238,8 @@ impl Input {
                 break;
             }
         }
-        if let Some(writer) = spool {
-            let run = writer.finish()?;
+        if let Some(open) = spool {
+            let run = open.writer.finish()?;
             return Ok(Run {
                 owned: None,
                 rows: 0..spooled_rows,
@@ -303,7 +303,7 @@ impl Input {
         &self,
         ctx: &Arc<Ctx>,
         held: &mut Buffer,
-        spool: &mut Option<SpillWriter>,
+        spool: &mut Option<Spool>,
         spooled_rows: &mut usize,
         threshold: Option<u64>,
         range: Range<usize>,
@@ -324,12 +324,25 @@ impl Input {
                 Ok(()) => return Ok(()),
                 Err(error) if super::binary::spills(ctx, &error) => {
                     let query = ctx.spill.clone().expect("a query that may spill");
-                    let mut writer = query.create(SpillKind::JoinPartition, table.width())?;
-                    // Frames that a quarter of the run's room holds a few of.
-                    let room = threshold.unwrap_or(SPOOL_MIN_BYTES);
-                    writer.set_frame_rows(
-                        ((room / 4) / (table.width().max(1) as u64 * 16)).max(64) as usize,
-                    );
+                    let width = table.width();
+                    let mut writer = query.create_charged(ctx, SpillKind::JoinPartition, width)?;
+                    // Keep the compressor, its growing payload and the slice headers
+                    // admitted until finish drops the writer. Leave room for the next
+                    // input batch while the run is still open.
+                    let room = threshold.unwrap_or(SPOOL_MIN_BYTES).min(ctx.memory_room());
+                    let mut rows = crate::spill::FRAME_ROWS;
+                    let scratch = loop {
+                        let bytes = query
+                            .frame_writer_bytes(width, rows)
+                            .saturating_add((width * size_of::<&[Id]>()) as u64);
+                        // The compressor has a fixed dictionary. Keep frames
+                        // of at least 64 rows when they fit the remaining room.
+                        if rows == 1 || bytes <= room / 4 || (rows <= 64 && bytes <= room) {
+                            break ctx.retained_charge(bytes)?;
+                        }
+                        rows /= 2;
+                    };
+                    writer.set_frame_rows(rows);
                     let slices: Vec<&[Id]> = held.table.cols.iter().map(Vec::as_slice).collect();
                     writer.write(&slices, held.table.len)?;
                     *spooled_rows += held.table.len;
@@ -338,18 +351,26 @@ impl Input {
                     }
                     held.table.len = 0;
                     held.reconcile()?;
-                    *spool = Some(writer);
+                    *spool = Some(Spool {
+                        writer,
+                        _scratch: scratch,
+                    });
                 }
                 Err(error) => return Err(error),
             }
         }
         ctx.check()?;
-        let writer = spool.as_mut().expect("a spooled run");
+        let open = spool.as_mut().expect("a spooled run");
         let slices: Vec<&[Id]> = table.cols.iter().map(|c| &c[range.clone()]).collect();
-        writer.write(&slices, range.len())?;
+        open.writer.write(&slices, range.len())?;
         *spooled_rows += range.len();
         Ok(())
     }
+}
+
+struct Spool {
+    writer: SpillWriter,
+    _scratch: Option<RetainedCharge>,
 }
 
 /// The least room a run may take before it is spooled to disk.
