@@ -1260,3 +1260,96 @@ async fn format6_repository_roundtrip() {
         .unwrap();
     assert_eq!(nquads(&root), nquads(&dest));
 }
+
+#[tokio::test]
+async fn merge_requests_survive_restore_and_clone_and_reject_unknown_formats() {
+    use sparkles_core::store::merge_requests::{MergeRequest, Review, Status};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    fixture::make_db(&root);
+    let id = uuid::Uuid::new_v4();
+    let gate = br#"{"format":1,"maxResults":42}"#;
+    std::fs::write(root.join("gate.json"), gate).unwrap();
+    let store = Store::open(&root, StoreOptions::default()).unwrap();
+    let source = store.create_branch("work", &Default::default()).unwrap();
+    store.set_branch_protected("main", true).unwrap();
+    let request = MergeRequest {
+        format: 1,
+        id,
+        revision: 1,
+        dataset_id: store.dataset_id(),
+        source: "work".into(),
+        source_id: source.id,
+        source_head: store.branch("work").unwrap().snapshot().commit,
+        target: "main".into(),
+        target_id: store.branch_id(),
+        target_head: store.snapshot().commit,
+        title: "example".into(),
+        description: String::new(),
+        author: "user:alice".into(),
+        created: "2026-01-01T00:00:00Z".into(),
+        status: Status::Approved,
+        reviews: vec![Review {
+            by: "user:bob".into(),
+            at: "2026-01-01T00:01:00Z".into(),
+            verdict: "approve".into(),
+            body: String::new(),
+        }],
+        suites: vec![],
+        gate: Some(serde_json::json!({"passed":false})),
+        commit: None,
+    };
+    store
+        .save_merge_request(request.clone(), &Default::default())
+        .unwrap();
+    assert!(
+        store
+            .save_merge_request(request.clone(), &Default::default())
+            .is_err()
+    );
+    let verify = |s: &Store| {
+        let found = s.merge_request(id).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&*found).unwrap(),
+            serde_json::to_value(&request).unwrap()
+        );
+    };
+    let copy = dir.path().join("copy");
+    store.clone_to(&copy, &Default::default()).unwrap();
+    let clone = Store::open(&copy, StoreOptions::default()).unwrap();
+    verify(&clone);
+    assert_eq!(std::fs::read(copy.join("gate.json")).unwrap(), gate);
+    assert_ne!(clone.dataset_id(), request.dataset_id);
+    drop(clone);
+    let (mem, _) = store
+        .clone_to_memory(&Default::default(), StoreOptions::default())
+        .unwrap();
+    verify(&mem);
+    let repo = fixture::memory_repo().await;
+    let capture = store.backup_capture("b1").unwrap();
+    repo.create(
+        crate::Source::from(capture),
+        &crate::CreateOptions {
+            name: "b1".into(),
+            dataset_name: "ds".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    drop(store);
+    let restored = dir.path().join("restored");
+    repo.restore("b1", &restored, &RestoreOptions::default())
+        .await
+        .unwrap();
+    verify(&Store::open(&restored, StoreOptions::default()).unwrap());
+    assert_eq!(std::fs::read(restored.join("gate.json")).unwrap(), gate);
+    let mut unknown = request;
+    unknown.format = 2;
+    std::fs::write(
+        restored.join(format!("merge-requests/{id}/merge-request.json")),
+        serde_json::to_vec(&unknown).unwrap(),
+    )
+    .unwrap();
+    assert!(Store::open(&restored, StoreOptions::default()).is_err());
+}

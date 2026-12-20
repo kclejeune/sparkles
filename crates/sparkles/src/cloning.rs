@@ -48,6 +48,8 @@ impl Inferences {
 /// What a clone copies, and how.
 #[derive(Clone, Debug, Default)]
 pub struct Spec {
+    /// Proposal revisions the caller may copy. None keeps all review history.
+    pub merge_request_revisions: Option<std::collections::BTreeMap<uuid::Uuid, u64>>,
     pub inferences: Inferences,
     /// the graphs to copy: `default` (or `urn:x-arq:DefaultGraph`), graph IRIs and IRI
     /// patterns with `*`, as in a graph grant; `None`: every graph
@@ -67,6 +69,7 @@ impl Spec {
         cancel: Option<Arc<AtomicBool>>,
     ) -> CloneOptions {
         CloneOptions {
+            merge_request_revisions: self.merge_request_revisions.clone(),
             exclude_graphs: match self.inferences {
                 Inferences::Copy => Vec::new(),
                 Inferences::Drop => {

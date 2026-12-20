@@ -54,6 +54,7 @@ pub fn run(args: CloneArgs, opts: StoreOptions) -> Result<()> {
         graphs: (!graphs.is_empty()).then_some(graphs),
         mode,
         at,
+        ..Default::default()
     };
     if !loc.join("CURRENT").exists() {
         bail!("{} is not a Sparkles database (no CURRENT)", loc.display());

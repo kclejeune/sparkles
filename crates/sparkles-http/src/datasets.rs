@@ -562,7 +562,21 @@ async fn clone_dataset_inner(
             format!("graph '{g}' is not default, an absolute IRI or an IRI pattern with *"),
         ));
     }
+    // A clone has a new administrator. Authorize each proposal against
+    // the source, before it becomes archived history in the destination.
+    let allowed = if src.store.is_branch() {
+        // Only the dataset's main store owns request definitions.
+        Default::default()
+    } else {
+        src.store
+            .merge_requests()?
+            .into_iter()
+            .filter(|r| crate::merge_requests::visible(&src, &p, r))
+            .map(|r| (r.id, r.revision))
+            .collect()
+    };
     let spec = sparkles_runtime::clone::Spec {
+        merge_request_revisions: Some(allowed),
         inferences,
         graphs: (!graphs.is_empty()).then_some(graphs),
         mode,

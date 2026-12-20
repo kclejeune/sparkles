@@ -89,6 +89,11 @@ impl Annotation {
 /// message that is empty after trimming is no message (`Ok(None)`).
 pub fn validate_message(m: &str) -> Result<Option<Arc<str>>> {
     let m = m.trim();
+    if m.starts_with(crate::store::merge_requests::ANNOTATION) {
+        return Err(Error::invalid(
+            "the merge request commit message prefix is reserved",
+        ));
+    }
     if m.is_empty() {
         return Ok(None);
     }
@@ -570,9 +575,29 @@ impl Annotations {
         Ok(())
     }
 
+    // An interrupted approval still needs its publication proof after the
+    // commit leaves the catalog. Reconsider these exceptions on the next sweep.
+    fn retain_from(&mut self, cutoff: u64, mut pending: impl FnMut(u64, &str) -> bool) {
+        let mut retained = self.map.split_off(&cutoff);
+        for (seq, annotation) in std::mem::take(&mut self.map) {
+            if let Some(message) = annotation.message.as_deref()
+                && message.starts_with(crate::store::merge_requests::ANNOTATION)
+                && pending(seq, message)
+            {
+                retained.insert(seq, annotation);
+            }
+        }
+        self.map = retained;
+    }
+
     /// Drop the annotations of the commits before `cutoff` (the catalog no longer has
     /// them). A file is rewritten and replaces the old one atomically.
-    pub fn prune_before(&mut self, cutoff: u64, dataset_id: uuid::Uuid) -> Result<()> {
+    pub fn prune_before(
+        &mut self,
+        cutoff: u64,
+        dataset_id: uuid::Uuid,
+        pending: impl FnMut(u64, &str) -> bool,
+    ) -> Result<()> {
         if self.map.first_key_value().is_none_or(|(s, _)| *s >= cutoff) {
             return Ok(());
         }
@@ -582,7 +607,7 @@ impl Annotations {
                 "commit annotations cannot be pruned while a group commit fence has records to write".into(),
             ));
         }
-        self.map = self.map.split_off(&cutoff);
+        self.retain_from(cutoff, pending);
         self.source_manifests = self.source_manifests.split_off(&cutoff);
         self.source_manifests.extend(self.current.bindings.keys());
         let Some(path) = &self.path else {
@@ -626,7 +651,12 @@ impl Annotations {
     }
 
     /// In-memory stores forget the annotations of commits the catalog no longer has.
-    pub fn forget_before(&mut self, seq: u64, commit: &CommitInfo) {
+    pub fn forget_before(
+        &mut self,
+        seq: u64,
+        commit: &CommitInfo,
+        pending: impl FnMut(u64, &str) -> bool,
+    ) {
         if self.path.is_some() {
             return;
         }
@@ -648,7 +678,7 @@ impl Annotations {
                 changed = true;
             }
         }
-        self.map = self.map.split_off(&seq);
+        self.retain_from(seq, pending);
         if changed {
             // The memory manifest pool is bounded. Reclaim a record only
             // after every graph has a newer verified replacement.
@@ -1382,7 +1412,7 @@ mod tests {
             .unwrap();
         let (_, before) = a.take_prealloc();
         assert!(before > 0);
-        a.prune_before(2, id).unwrap();
+        a.prune_before(2, id, |_, _| false).unwrap();
         assert_eq!(a.take_prealloc(), (before, 0));
         drop(a);
         let reopened = Annotations::open(root.path(), id, 2, false, true).unwrap();
@@ -1408,14 +1438,14 @@ mod tests {
         let (_, zeros) = a.take_prealloc();
         assert!(zeros > 0);
         a.fail_reopen = true;
-        assert!(a.prune_before(2, id).is_err());
+        assert!(a.prune_before(2, id, |_, _| false).is_err());
         // the replaced file's zeros are withdrawn once, and a close withdraws nothing more
         assert_eq!(a.take_prealloc(), (zeros, 0));
         a.trim();
         assert_eq!(a.take_prealloc(), (0, 0));
         assert!(a.append(3, message("three"), id, || MAX_PREALLOC).is_err());
         assert!(a.append_queued(3, message("three"), id).is_err());
-        assert!(a.prune_before(3, id).is_err());
+        assert!(a.prune_before(3, id, |_, _| false).is_err());
         drop(a);
         let reopened = Annotations::open(root.path(), id, 3, false, true).unwrap();
         assert_eq!(reopened.get(2).unwrap().message.as_deref(), Some("two"));

@@ -4,6 +4,49 @@
 use super::*;
 
 pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
+    let a = "merge-requests";
+    put_closed! { put, "MergeProposalCreate", "A proposed merge into a protected target.", a => {
+        *"source": string(),
+        "target": string() => "Defaults to main.",
+        *"title": string(),
+        "description": string(),
+        "review": boolean() => "Submit for review immediately.",
+    }};
+    put_closed! { put, "MergeProposalUpdate", "An author action on the current revision.", a => {
+        *"revision": int(),
+        *"status": string_enum(&["draft", "review", "rejected"]),
+    }};
+    put_closed! { put, "MergeProposalReview", "A decision by a target writer.", a => {
+        *"revision": int(),
+        *"verdict": string_enum(&["approve", "changes", "reject", "comment"]),
+        "body": string(),
+    }};
+    put_closed! { put, "MergeProposalPublish", "Publish an approved revision.", a => {
+        *"revision": int(),
+        "timeout": num().excl_min(0),
+        "gateOverride": sref("GateOverride"),
+    }};
+    put_obj! { put, "MergeProposalList", "Visible proposals.", a => {
+        *"requests": array(obj_schema! {
+            *"id": string(), *"revision": int(), *"source": string(), *"target": string(),
+            *"title": string(), *"status": string_enum(&["draft","review","approved","rejected","merged"]),
+            *"archived": boolean(),
+        }),
+    }};
+    put_obj! { put, "MergeProposal", "A review bound to the proposed branch heads and suite revisions.", a => {
+        *"format": int(), *"id": string(), *"revision": int(), *"datasetId": string(),
+        *"source": string(), *"sourceId": string(), *"sourceHead": int(),
+        *"target": string(), *"targetId": string(), *"targetHead": int(),
+        *"title": string(), *"description": string(), *"author": string(), *"created": string(),
+        *"status": string_enum(&["draft","review","approved","rejected","merged"]),
+        *"reviews": array(obj_schema! {
+            *"by": string(), *"at": string(), *"verdict": string(), *"body": string(),
+        }),
+        *"suites": array(any_obj()),
+        *"gate": or_null(sref("GateVerdict")),
+        *"commit": nullable("integer"),
+        *"archived": boolean(), *"stale": boolean(),
+    }};
     let a = "change-requests";
     let members = |what: &str| {
         strings().desc(&format!(

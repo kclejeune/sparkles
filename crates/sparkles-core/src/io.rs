@@ -91,6 +91,15 @@ pub struct Source {
 }
 
 impl Source {
+    /// Dataset dumps include the runs graph for inspection. Its records have
+    /// authority only in their original history, never as imported RDF.
+    pub(crate) fn skip_dump_record(&self, q: &Quad) -> bool {
+        matches!(self.format, RdfSyntax::Rdf(RdfFormat::NQuads))
+            && self.graph.is_none()
+            && !self.triples_only
+            && matches!(&q.graph_name, oxrdf::GraphName::NamedNode(g) if g.as_str() == crate::guard::RUNS_GRAPH)
+    }
+
     #[inline]
     pub(crate) fn as_io_ref(&self) -> sparkles_io::io::SourceRef<'_> {
         sparkles_io::io::SourceRef {

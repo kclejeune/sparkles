@@ -912,6 +912,8 @@ pub struct GateOptions {
 /// runs unbounded.
 #[derive(Clone, Debug, Default)]
 pub struct GateLimits {
+    /// Dataset gate settings, before the caller's query limits are applied.
+    pub settings: Option<GateSettings>,
     /// the estimated memory of one query's intermediate results
     pub max_memory_bytes: Option<u64>,
     /// the rows of any intermediate result of one query
@@ -926,9 +928,25 @@ pub struct GateLimits {
     pub pool: Option<Arc<crate::sparql::pool::QueryPool>>,
 }
 
+/// Finite merge gate budgets, shared by HTTP requests and background tasks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GateSettings {
+    pub timeout_ms: u64,
+    pub check_timeout_ms: u64,
+    pub query_memory_bytes: u64,
+    pub max_rows: usize,
+    pub max_rows_produced: u64,
+    pub max_results: usize,
+    pub max_report_bytes: u64,
+    pub gate_report_bytes: usize,
+}
+
 /// The merge a run record describes.
 #[derive(Clone, Debug)]
 pub struct GateRecordContext {
+    /// Random namespace installed before the first trusted record.
+    pub namespace: uuid::Uuid,
     pub source: crate::branch::NamedCommitRef,
     /// the target head the merge commit follows
     pub target: crate::branch::NamedCommitRef,

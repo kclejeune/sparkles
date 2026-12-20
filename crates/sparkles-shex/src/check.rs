@@ -77,7 +77,16 @@ fn addr<T>(x: &T) -> usize {
 
 /// Check a closed schema (imports merged, see [`crate::resolve::close`]).
 pub fn check(schema: &Schema) -> Result<Checked<'_>, SchemaError> {
+    check_until(schema, &|| Ok(()))
+}
+
+pub(crate) fn check_until<'a>(
+    schema: &'a Schema,
+    poll: &dyn Fn() -> Result<(), SchemaError>,
+) -> Result<Checked<'a>, SchemaError> {
+    poll()?;
     let mut cx = Cx {
+        poll,
         schema,
         decls: FxHashMap::default(),
         tes: FxHashMap::default(),
@@ -88,7 +97,7 @@ pub fn check(schema: &Schema) -> Result<Checked<'_>, SchemaError> {
     cx.check_reference_cycles()?;
     let hierarchy = cx.hierarchy()?;
     cx.check_abstract_references(&hierarchy)?;
-    let graph = Graph::build(&cx, &hierarchy);
+    let graph = Graph::build(&cx, &hierarchy)?;
     let strata = graph.strata(&cx)?;
     let nd = schema.shapes.len();
     let num_strata = strata.iter().max().map_or(0, |m| m + 1);
@@ -228,13 +237,14 @@ pub fn show_iri(iri: &str, prefixes: &PrefixMap) -> String {
 
 // ------------------------------------------------------------------ the walk ------
 
-struct Cx<'a> {
+struct Cx<'a, 'p> {
+    poll: &'p dyn Fn() -> Result<(), SchemaError>,
     schema: &'a Schema,
     decls: FxHashMap<&'a Label, usize>,
     tes: FxHashMap<&'a Label, &'a TripleExpr>,
 }
 
-impl<'a> Cx<'a> {
+impl<'a> Cx<'a, '_> {
     fn show(&self, l: &Label) -> String {
         show_label(l, &self.schema.prefixes)
     }
@@ -246,12 +256,14 @@ impl<'a> Cx<'a> {
     /// Declared labels and triple-expression labels: unique, and disjoint.
     fn collect_labels(&mut self) -> Result<(), SchemaError> {
         for (i, d) in self.schema.shapes.iter().enumerate() {
+            (self.poll)()?;
             if self.decls.insert(&d.label, i).is_some() {
                 return Err(self.err(format!("duplicate shape label {}", self.show(&d.label))));
             }
         }
         let mut found = Vec::new();
         for e in self.top_exprs() {
+            (self.poll)()?;
             each_te_label(e, &mut found);
         }
         for (label, te) in found {
@@ -281,6 +293,7 @@ impl<'a> Cx<'a> {
     /// definition; the facet rules.
     fn resolve(&self) -> Result<(), SchemaError> {
         for e in self.top_exprs() {
+            (self.poll)()?;
             self.resolve_se(e)?;
         }
         Ok(())
@@ -315,6 +328,7 @@ impl<'a> Cx<'a> {
     }
 
     fn resolve_te(&self, t: &'a TripleExpr) -> Result<(), SchemaError> {
+        (self.poll)()?;
         match t {
             TripleExpr::EachOf(g) | TripleExpr::OneOf(g) => {
                 g.exprs.iter().try_for_each(|x| self.resolve_te(x))
@@ -385,12 +399,13 @@ impl<'a> Cx<'a> {
     }
 }
 
-impl Cx<'_> {
+impl Cx<'_, '_> {
     /// The extension hierarchy graph, or the error for a cycle in it.
     fn hierarchy(&self) -> Result<Hierarchy, SchemaError> {
         let n = self.schema.shapes.len();
         let mut parents: Vec<Vec<usize>> = Vec::with_capacity(n);
         for d in &self.schema.shapes {
+            (self.poll)()?;
             let mut labels = Vec::new();
             let mut seen = FxHashSet::default();
             self.nested_extends(&d.expr, &mut seen, &mut labels);
@@ -418,15 +433,16 @@ impl Cx<'_> {
                 let mut seen = FxHashSet::default();
                 let mut stack = children[i].clone();
                 while let Some(c) = stack.pop() {
+                    (self.poll)()?;
                     if seen.insert(c) {
                         stack.extend(&children[c]);
                     }
                 }
                 let mut v: Vec<usize> = seen.into_iter().collect();
                 v.sort_unstable();
-                v
+                Ok(v)
             })
-            .collect();
+            .collect::<Result<_, SchemaError>>()?;
         Ok(Hierarchy {
             parents,
             descendants,
@@ -466,6 +482,7 @@ impl Cx<'_> {
         };
         let mut refs = Vec::new();
         for e in self.top_exprs() {
+            (self.poll)()?;
             all_refs(e, &mut refs);
         }
         for l in refs {
@@ -709,7 +726,7 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    fn build(cx: &Cx<'a>, hierarchy: &'a Hierarchy) -> Graph<'a> {
+    fn build(cx: &Cx<'a, '_>, hierarchy: &'a Hierarchy) -> Result<Graph<'a>, SchemaError> {
         let n = cx.schema.shapes.len();
         let mut g = Graph {
             edges: vec![Vec::new(); n + 1],
@@ -719,6 +736,7 @@ impl<'a> Graph<'a> {
             hierarchy,
         };
         for (i, d) in cx.schema.shapes.iter().enumerate() {
+            (cx.poll)()?;
             g.walk_se(cx, i, &d.expr, false);
         }
         if let Some(s) = &cx.schema.start {
@@ -727,14 +745,15 @@ impl<'a> Graph<'a> {
         // value expressions found on the way, each walked once
         let mut i = 0;
         while let Some(v) = g.values.get(i) {
+            (cx.poll)()?;
             let e = v.expr;
             g.walk_se(cx, n + 1 + i, e, false);
             i += 1;
         }
-        g
+        Ok(g)
     }
 
-    fn walk_se(&mut self, cx: &Cx<'a>, from: usize, e: &'a ShapeExpr, odd: bool) {
+    fn walk_se(&mut self, cx: &Cx<'a, '_>, from: usize, e: &'a ShapeExpr, odd: bool) {
         match e {
             ShapeExpr::Or(v) | ShapeExpr::And(v) => {
                 v.iter().for_each(|x| self.walk_se(cx, from, x, odd))
@@ -763,7 +782,14 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn walk_te(&mut self, cx: &Cx<'a>, from: usize, s: &'a Shape, t: &'a TripleExpr, odd: bool) {
+    fn walk_te(
+        &mut self,
+        cx: &Cx<'a, '_>,
+        from: usize,
+        s: &'a Shape,
+        t: &'a TripleExpr,
+        odd: bool,
+    ) {
         if !self.walked.insert((from, addr(s), addr(t), odd)) {
             return;
         }
@@ -789,7 +815,7 @@ impl<'a> Graph<'a> {
     /// The triple constraints that a shape's ancestors contribute for a predicate of its
     /// EXTRA: whether their values conform decides whether an arc may be left over, as
     /// for the shape's own, so the edges to those values are negative.
-    fn extra_edges(&mut self, cx: &Cx<'a>, from: usize, s: &'a Shape) {
+    fn extra_edges(&mut self, cx: &Cx<'a, '_>, from: usize, s: &'a Shape) {
         let mut stack: Vec<usize> = s.extends.iter().map(|l| cx.decls[l]).collect();
         let mut seen = FxHashSet::default();
         while let Some(d) = stack.pop() {
@@ -804,7 +830,7 @@ impl<'a> Graph<'a> {
 
     fn extra_in_expr(
         &mut self,
-        cx: &Cx<'a>,
+        cx: &Cx<'a, '_>,
         from: usize,
         e: &'a ShapeExpr,
         of: &'a Shape,
@@ -826,7 +852,7 @@ impl<'a> Graph<'a> {
 
     fn extra_in_te(
         &mut self,
-        cx: &Cx<'a>,
+        cx: &Cx<'a, '_>,
         from: usize,
         t: &'a TripleExpr,
         of: &'a Shape,
@@ -852,7 +878,7 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn value_node(&mut self, cx: &Cx<'a>, e: &'a ShapeExpr, pred: &'a str) -> usize {
+    fn value_node(&mut self, cx: &Cx<'a, '_>, e: &'a ShapeExpr, pred: &'a str) -> usize {
         let base = cx.schema.shapes.len() + 1;
         let next = self.values.len();
         let i = *self.value_index.entry(addr(e)).or_insert(next);
@@ -864,7 +890,7 @@ impl<'a> Graph<'a> {
     }
 
     /// The stratum of every node, or the error for a negated reference cycle.
-    fn strata(&self, cx: &Cx<'a>) -> Result<Vec<u32>, SchemaError> {
+    fn strata(&self, cx: &Cx<'a, '_>) -> Result<Vec<u32>, SchemaError> {
         let plain: Vec<Vec<usize>> = self
             .edges
             .iter()
@@ -872,6 +898,7 @@ impl<'a> Graph<'a> {
             .collect();
         let sccs = tarjan(&plain);
         for (u, es) in self.edges.iter().enumerate() {
+            (cx.poll)()?;
             for (v, neg) in es {
                 if neg.is_some() && sccs.of[u] == sccs.of[*v] {
                     let mut cycle = vec![u];
@@ -886,6 +913,7 @@ impl<'a> Graph<'a> {
         // components come sinks first, so the targets of their edges are done
         let mut scc_stratum = vec![0u32; sccs.members.len()];
         for (c, members) in sccs.members.iter().enumerate() {
+            (cx.poll)()?;
             let mut s = 0;
             for &u in members {
                 for (v, neg) in &self.edges[u] {
@@ -902,7 +930,7 @@ impl<'a> Graph<'a> {
 
     /// `ex:S -[NOT]-> ex:T -> ex:S`: the declarations of a cycle (its first node
     /// repeated at the end), with the first negative edge between two of them.
-    fn show_cycle(&self, cx: &Cx<'a>, cycle: &[usize]) -> String {
+    fn show_cycle(&self, cx: &Cx<'a, '_>, cycle: &[usize]) -> String {
         let n = cx.schema.shapes.len();
         let prefixes = &cx.schema.prefixes;
         let name = |u: usize| {

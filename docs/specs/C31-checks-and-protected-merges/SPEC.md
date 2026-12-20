@@ -26,9 +26,9 @@ override recorded otherwise. Check results are kept per commit.
 
 **Ontology quality report pack.** Ship SPARQL and SHACL checks for the ROBOT report set, OOPS! pitfalls, qSKOS and SKOS integrity, OBO principles and FOOPS! FAIR checks with ERROR, WARN and INFO levels, a report UI and sparkles ontology report, usable as a guard and a release gate. The checks are cheap and declarative. It depends on item 31.
 
-**Gate suites.** Item 1136 delivered SHACL, ShEx, reasoning diagnostics and stored-query checks with severities. The [Outcome](#outcome) gives the contract. Lint, broader quality checks and semantic change checks remain planned.
+**Gate suites.** Item 1136 delivered SHACL, ShEx, reasoning diagnostics and stored-query checks with severities. The [Outcome](#outcome) gives the contract. Item 1138 adds lint. Broader quality checks and semantic change checks remain planned.
 
-**Required checks on protected branches.** Item 1136 delivered required suites on the merge candidate, including failure and authorized override handling. The [Outcome](#outcome) describes it. Item 1139 tracks general proposed merges.
+**Required checks on protected branches.** Item 1136 delivered required suites on the merge candidate, including failure and authorized override handling. The [Outcome](#outcome) describes it. Item 1139 adds general proposed merges.
 
 **Breaking-change analysis for vocabularies.** Diff a vocabulary release against dependents' pinned usage, classify it as major, minor or patch, and block or warn. Shared vocabularies must not silently break datasets.
 
@@ -84,8 +84,8 @@ Items 1138 and 1139 cover lint and general proposed merges. Item 1730 owns the
 shared conservativity contract. [Item 459](../../ROADMAP-DETAILS.md#tier-3-big-bets) indexes remaining phases.
 
 A suite is stored in the named graph whose name is its IRI, and a protected branch pins
-each suite it requires at its revision in `branches.json`. A table that requires suites is
-stamped format 4, so an older build refuses the dataset instead of merging without the
+each suite it requires at its revision in `branches.json`. A table that requires suites needs
+at least format 4, so an older build refuses the dataset instead of merging without the
 checks. Requiring suites needs a protected branch, and a branch keeps its protection while
 it requires them. The requirement is read from the branch table by the target's id on
 every merge, so a store opened without the gate refuses with
@@ -136,8 +136,11 @@ deadline. That read waits for a pending group commit under the same controls and
 the commit's own writer to write it, unless that writer failed before writing it, when
 the read writes it as the next writer would. A budget too small for the compact
 verdicts refuses the merge, a gate budget is at most 64 MiB, and a gate past its own
-deadline at its last record refuses. ShEx polls between its stages only, and [item 1455](../../ROADMAP-DETAILS.md#tier-3-big-bets) makes
-the bounds configurable. A request merge stops when its client disconnects. A merge's
+deadline at its last record refuses. Item 1455 adds server and dataset settings for
+the gate, check, query, result and report limits. The defaults are five minutes per
+gate and sixty seconds per check. MCP and HTTP resolve the same dataset settings.
+ShEx polls inside lexing, parsing, structural
+checking and compilation. A request merge stops when its client disconnects. A merge's
 dry run, through HTTP or MCP, returns the verdict it would merge under, and its merge
 fields describe the same source head. The task of a merge is visible only to callers who may read both branches
 whole, and it is bound to the incarnations of both, so a branch listed again under a
@@ -145,8 +148,9 @@ name neither inherits the task's visibility nor receives its queued merge. Setti
 required suites checks that the branch table still lists the incarnation whose writer it
 holds. A page of run history is bounded in the records it selects and the bytes it
 decodes. It decodes only the properties a record uses and charges each kept term before
-it keeps it, and the staleness pass remembers at most 16 MiB of the suites it read. It still scans the subjects of the whole runs graph, and
-[item 1378](../../ROADMAP-DETAILS.md#tier-3-big-bets) covers an index. MCP callers limited to some graphs cannot
+it keeps it, and the staleness pass remembers at most 16 MiB of the suites it read. Item 1378 indexes
+parent commit numbers under a branch-specific subject in the same commit. Pages
+seek from the cursor and read complete groups of records. MCP callers limited to some graphs cannot
 merge into a gated branch, a refusal that core makes again under the target's writer
 ([item 1457](../../ROADMAP-DETAILS.md#tier-3-big-bets)), and the UI has no gate view
 ([item 1456](../../ROADMAP-DETAILS.md#tier-3-big-bets)).
@@ -155,23 +159,55 @@ The record design writes each run into `urn:x-sparkles:checks:runs` in the merge
 itself rather than in a second write after it, so a crash cannot leave an overridden merge
 without its record. Three-way merges leave both sides' changes to the runs graph out of
 the plan, so a record never reaches another branch and a source branch cannot forge one.
-An unprotected branch still accepts ordinary writes to that graph, and
-[item 1378](../../ROADMAP-DETAILS.md#tier-3-big-bets) registers it as a managed graph. A record keeps the digest of
+The managed registry reserves the graph on every branch. Format 8 of `branches.json`
+records a fresh namespace on the first gated publication. The history API excludes
+older triples because ordinary writers could have created them. Forks inherit
+the graph and broad SPARQL clears and drops leave it intact. N-Quads dumps
+include the graph for inspection. Dataset loads skip all its quads in both old
+and new N-Quads dumps so imports cannot create trusted records.
+A record keeps the digest of
 each shapes graph its suite read, and a record is stale when the suite's revision or one
 of those digests differs on the branch now, or when a stored query that the suite pins no
 longer resolves to its digest. Replays leave the runs graph out as three-way merges do.
 The run history reads a page of the branch's records by their IRIs without decoding the
 rest of the graph, so it stays available past the gate's graph read cap. Reverts and cherry-picks never reach a gated branch,
-since a protected branch refuses them. A merge with `dryRun` runs the gate as the merge
-would, but the merge preview does not ([item 1375](../../ROADMAP-DETAILS.md#tier-3-big-bets)), and the CLI, MCP and bindings run the gate on their
+since a protected branch refuses them. Item 1375 runs the gate on complete preview candidates and
+returns even a failing verdict without publishing. The preview rolls back interned
+terms and blank node allocations on every exit. Entailment previews pin both named
+branch identities across planning and simulation. A dry run also judges the candidate.
+On other surfaces the CLI, MCP and bindings run the gate on their
 merges but cannot require suites or override ([item 1376](../../ROADMAP-DETAILS.md#tier-3-big-bets)). Commits of
 the embedding worker, which a protected branch accepts beside merges, are not gated.
 
-Item 1136 leaves lint out of the gate suites, since lint reads document text and not a
-dataset state, and [item 1138](../../ROADMAP-DETAILS.md#tier-3-big-bets) adds a lint check for stored queries and
-SHACL-SPARQL literals. Gate results attach to the merge response, the task detail and the
-run record in the merge commit, and [item 1139](../../ROADMAP-DETAILS.md#tier-3-big-bets) adds a first-class merge
-request.
+Item 1138 adds `chk:LintCheck` for a stored query pinned by version and digest or
+for the `sh:select` and `sh:ask` literals of a pinned target shapes graph. The linter
+uses the holder's SHACL prefixes and prebound variables. Its deadline checks
+also poll the merge cancellation flag.
+
+Item 1139 adds [merge requests](../../API.md#merge-requests) for protected branches.
+The proposal binds both branch identities, their heads, required suites, the preview
+verdict and a revisioned review history. A target writer reviews the proposal.
+Publication verifies approval and runs the ordinary merge checks again. An OIDC
+or proxy approver must perform the merge. The candidate and second parent use
+the reviewed source commit even when the branch advances during the gate. Recovery
+checks the reserved request ID and revision marker, target slot and source parent.
+Ordinary writes cannot supply the marker. Memory eviction and catalog pruning
+preserve it for pending approvals. The merge worker checks its receipt so that
+concurrent recovery and pruning cannot turn a published merge into a failed
+revision check. Recovery skips unreadable targets and continues with other
+requests. Mutations check the target writer and pending publication before
+changing a request. A file rename replaces the live registry entry immediately.
+If the directory sync fails, retention keeps the publication marker so recovery
+can reconcile an earlier approval after a power loss. Reopening the registry
+checks directory durability for completed requests before releasing their markers.
+
+Dataset administrators can close abandoned drafts. The registry reserves space
+for closure and repairs missed completion writes under count or byte pressure
+before pruning the oldest merged, rejected or archived requests. Format 1
+definitions travel with repository backups and main-store clones. HTTP clones
+include only authorized source revisions. A non-main branch carries no proposals.
+A new dataset lineage keeps copied definitions as read-only history. Unknown
+versions prevent opening the dataset.
 
 The Rust gate runner evaluates standalone queries and supported SHACL and ShEx checks
 against the candidate. These checks refuse `SERVICE` even inside an expression. SHACL
@@ -225,5 +261,4 @@ A review workflow for governed vocabularies shipped under item 627, as the
 governed release branch takes merges only through approved change requests, which
 `branches.json` records beside the required suites and stamps format 5, and a
 change-request merge meets the branch's gate suites like any other merge. A general
-merge request for every protected branch, which [item 1139](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks,
-remains open.
+merge request cannot substitute for vocabulary approval.

@@ -1439,7 +1439,7 @@ const APPEND_FILES: [&str; 2] = ["wal.log", "delta.vocab"];
 
 /// Meta files at the root, besides `CURRENT`, `dataset.json` and `prefixes.json`, that a
 /// backup holds when present.
-const OPTIONAL_META: [&str; 17] = [
+const OPTIONAL_META: [&str; 18] = [
     // Reverse publication order so a concurrent prune cannot hide both bindings.
     crate::annotations::FILE,
     super::source_manifests::CURRENT,
@@ -1459,6 +1459,7 @@ const OPTIONAL_META: [&str; 17] = [
     crate::algo::catalog::FILE,
     // the GraphQL configuration (crate sparkles-graphql)
     "graphql.json",
+    "gate.json",
 ];
 
 // A prune can install a checkpoint after the capture read dataset.json.

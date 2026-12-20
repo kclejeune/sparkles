@@ -411,7 +411,7 @@ pub(super) fn turtle(
     let Some(quads) = quads else {
         return Ok(());
     };
-    let facts = Facts::new(&quads, out.opts.deadline)?;
+    let facts = Facts::new(&quads, out.opts)?;
     run(sites, prefixes, &facts, sources, out)
 }
 
@@ -475,7 +475,7 @@ pub(super) fn query_text(t: &Term) -> Option<&str> {
 
 impl Facts {
     /// The facts of `quads`, with the deadline checked every so many quads.
-    pub fn new(quads: &[Quad], deadline: Option<std::time::Instant>) -> Result<Facts, LintError> {
+    pub fn new(quads: &[Quad], opts: &super::LintOptions) -> Result<Facts, LintError> {
         let mut f = Facts {
             by_subject: HashMap::new(),
             parents: HashMap::new(),
@@ -483,7 +483,7 @@ impl Facts {
         };
         for (i, q) in quads.iter().enumerate() {
             if i % 1024 == 0 {
-                crate::check::deadline(deadline).map_err(|_| LintError::Timeout)?;
+                opts.check()?;
             }
             let p = q.predicate.as_str();
             let g = q.graph_name.clone();
@@ -658,18 +658,7 @@ pub(super) fn run(
         let Some(holder) = holder else {
             continue;
         };
-        let info = facts.info(std::slice::from_ref(&holder));
-        let mut prelude = String::new();
-        for (label, ns) in document_prefixes.iter().chain(&info.prefixes) {
-            if writable(label, ns) {
-                prelude.push_str(&format!("PREFIX {label}: <{ns}>\n"));
-            }
-        }
-        let mut prebound: Vec<String> = ["this", "shapesGraph", "currentShape", "value", "PATH"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        prebound.extend(info.params);
+        let (prelude, prebound) = context(facts, &holder, document_prefixes);
         let combined = format!("{prelude}{query}");
         let found = super::lint_embedded(&combined, out.opts, prebound)?;
         for d in found {
@@ -736,4 +725,67 @@ fn map_fix(fix: &Fix, site: &Site, prelude: &str, combined: &str) -> Option<Fix>
         title: fix.title.clone(),
         edits,
     })
+}
+
+fn context(
+    facts: &Facts,
+    holder: &Node,
+    document_prefixes: &[(String, String)],
+) -> (String, Vec<String>) {
+    let info = facts.info(std::slice::from_ref(holder));
+    let mut prelude = String::new();
+    for (label, ns) in document_prefixes.iter().chain(&info.prefixes) {
+        if writable(label, ns) {
+            prelude.push_str(&format!("PREFIX {label}: <{ns}>\n"));
+        }
+    }
+    let mut prebound: Vec<String> = ["this", "shapesGraph", "currentShape", "value", "PATH"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    prebound.extend(info.params);
+    (prelude, prebound)
+}
+
+/// Lint the SELECT and ASK strings in a shapes graph. Each query uses its own
+/// SHACL prefixes and prebound variables. Positions refer to the literal text.
+pub fn lint_shapes(
+    quads: &[Quad],
+    opts: &super::LintOptions,
+    mut visit: impl FnMut(&Quad, &[super::Diagnostic]) -> bool,
+) -> Result<(), LintError> {
+    opts.check()?;
+    let facts = Facts::new(quads, opts)?;
+    for (i, q) in quads.iter().enumerate() {
+        if i % 1024 == 0 {
+            opts.check()?;
+        }
+        if !matches!(
+            q.predicate.as_str().strip_prefix(SH),
+            Some("select" | "ask")
+        ) {
+            continue;
+        }
+        let Some(text) = query_text(&q.object) else {
+            continue;
+        };
+        opts.check()?;
+        let (prelude, prebound) = context(&facts, &(q.graph_name.clone(), q.subject.clone()), &[]);
+        let mut found = super::lint_embedded(&format!("{prelude}{text}"), opts, prebound)?;
+        found.retain_mut(|d| {
+            if d.start < prelude.len() {
+                return false;
+            }
+            d.start -= prelude.len();
+            d.end = d.end.saturating_sub(prelude.len());
+            d.fix = None;
+            true
+        });
+        super::locate(text, &mut found, opts)?;
+        opts.check()?;
+        if !visit(q, &found) {
+            break;
+        }
+    }
+    Ok(())
 }

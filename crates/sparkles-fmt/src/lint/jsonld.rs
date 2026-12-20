@@ -75,7 +75,7 @@ pub(super) fn run(text: &str, out: &mut Out<'_>) -> Result<(), LintError> {
     if let Some(quads) = &quads {
         let mut strings: HashMap<&str, Vec<&Str>> = HashMap::new();
         value_strings(&root, &mut strings);
-        let facts = embedded::Facts::new(quads, out.opts.deadline)?;
+        let facts = embedded::Facts::new(quads, out.opts)?;
         let sites = query_sites(quads, &facts, &strings, text, out.opts.deadline, &mut work)?;
         // every site has its holder, so no count of source texts is needed
         embedded::run(sites, &scan.prefixes(), &facts, &HashMap::new(), out)?;

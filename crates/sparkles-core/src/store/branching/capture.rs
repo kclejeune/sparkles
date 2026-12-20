@@ -47,6 +47,8 @@ struct BorrowedTable<'a> {
     format: u32,
     dataset_id: uuid::Uuid,
     next_ordinal: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runs_namespace: Option<uuid::Uuid>,
     main: &'a MainEntry,
     branches: &'a [Entry],
     #[serde(skip_serializing_if = "<[Entry]>::is_empty")]
@@ -62,6 +64,7 @@ impl<'a> BorrowedTable<'a> {
             format: table.stamped_format(),
             dataset_id: table.dataset_id,
             next_ordinal: table.next_ordinal,
+            runs_namespace: table.runs_namespace,
             main: &table.main,
             branches: &table.branches,
             retired: &table.retired,

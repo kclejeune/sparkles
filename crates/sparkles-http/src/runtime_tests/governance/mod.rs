@@ -58,11 +58,28 @@ fn auth_config() -> String {
             h(&format!("{name}-pw"))
         ));
     }
+    s.push_str(&format!(
+        r#"
+[[users]]
+name = "cloner"
+password = "{}"
+datasets = {{ copy = "admin" }}
+[[users.grants]]
+dataset = "ds"
+level = "admin"
+branches = ["main"]
+"#,
+        h("cloner-pw")
+    ));
     s.push_str("\n[roles.stewards]\ndatasets = { ds = \"write\" }\n");
     s
 }
 
 fn server() -> Srv {
+    server_with_kind(DbType::Persistent)
+}
+
+fn server_with_kind(kind: DbType) -> Srv {
     let dir = tempfile::tempdir().unwrap();
     let mut st = AppState::new(
         &dir.path().join("data"),
@@ -79,7 +96,7 @@ fn server() -> Srv {
     ));
     sparkles_runtime::settings::server::start(&mut st, None, &Default::default()).unwrap();
     let st = Arc::new(st);
-    st.create("ds", DbType::Persistent).unwrap();
+    st.create("ds", kind).unwrap();
     st.set_phase(sparkles_runtime::obs::Phase::Ready);
     let store = &st.get("ds").unwrap().store;
     store
@@ -1086,6 +1103,37 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
         )
         .await;
     assert!(code.is_success(), "{code} {j}");
+    let before = s.head("main");
+    let (code, preview) = s
+        .call("GET", "/$/merge/ds?source=work", "ed", J::Null)
+        .await;
+    assert_eq!(code, StatusCode::OK, "{preview}");
+    assert_eq!(preview["gate"]["passed"], false, "{preview}");
+    let ds = s.st.get("ds").unwrap();
+    let limits = &sparkles_runtime::settings::gate::GATE;
+    sparkles_runtime::settings::store_runtime(&s.st, &ds, limits, &json!({"gateReportBytes":1}))
+        .unwrap();
+    let (code, bounded) = s
+        .call("GET", "/$/merge/ds?source=work", "ed", J::Null)
+        .await;
+    assert!(
+        code.is_client_error() || code.is_server_error(),
+        "{code} {bounded}"
+    );
+    assert_eq!(bounded["budget"], "result-bytes", "{bounded}");
+    assert_eq!(bounded["limit"], 1);
+    sparkles_runtime::settings::store_runtime(&s.st, &ds, limits, &json!({})).unwrap();
+    let (code, proposal) = s
+        .call(
+            "POST",
+            "/$/merge-requests/ds",
+            "ed",
+            json!({"title":"Bad","source":"work"}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{proposal}");
+    assert_eq!(proposal["gate"]["passed"], false, "{proposal}");
+    assert_eq!(s.head("main"), before);
     let (code, j) = s
         .call(
             "POST",
@@ -1135,3 +1183,351 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
 mod tests_r2;
 #[path = "tests_r3.rs"]
 mod tests_r3;
+
+#[tokio::test]
+async fn protected_merge_requests_bind_the_approval_and_check_branch_access() {
+    let s = server();
+    let path = "/$/merge-requests/ds";
+    s.edit("ed", "dev", "urn:New").await;
+    let create = json!({"title":"Class","source":"dev","review":true});
+    assert_eq!(
+        s.call("POST", path, "reader", create.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (code, r) = s.call("POST", path, "ed", create).await;
+    assert_eq!(code, StatusCode::CREATED, "{r}");
+    let item = format!("{path}/{}", r["id"].as_str().unwrap());
+    let reviews = format!("{item}/reviews");
+    let publish = format!("{item}/merge");
+    assert_eq!(
+        s.call("GET", &item, "mainr", J::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        s.call("GET", path, "mainr", J::Null).await.1["requests"],
+        json!([])
+    );
+    let approve = json!({"revision":1,"verdict":"approve"});
+    for user in ["ed", "reader"] {
+        assert_eq!(
+            s.call("POST", &reviews, user, approve.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let (code, r) = s.call("POST", &reviews, "rev", approve.clone()).await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    assert_eq!(r["status"], "approved");
+    assert_eq!(
+        s.call("POST", &reviews, "rev", approve).await.0,
+        StatusCode::CONFLICT
+    );
+    let (code, r) = s.call("POST", &publish, "ed", json!({"revision":2})).await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let r = s.call("GET", &item, "ed", J::Null).await.1;
+    assert_eq!(r["status"], "merged", "{r}");
+    assert_eq!(r["commit"], s.head("main"));
+    assert_eq!(r["reviews"][0]["by"], "user:rev");
+}
+
+#[tokio::test]
+async fn merge_request_http_completion_survives_concurrent_recovery_and_pruning() {
+    use sparkles::store::merge_requests::Status;
+    use uuid::Uuid;
+
+    for prune in [false, true] {
+        let s = server_with_kind(DbType::Mem);
+        s.edit("ed", "dev", "urn:New").await;
+        let path = "/$/merge-requests/ds";
+        let (code, proposal) = s
+            .call(
+                "POST",
+                path,
+                "ed",
+                json!({"title":"Class","source":"dev","review":true}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::CREATED, "{proposal}");
+        let id: Uuid = proposal["id"].as_str().unwrap().parse().unwrap();
+        let item = format!("{path}/{id}");
+        let (code, review) = s
+            .call(
+                "POST",
+                &format!("{item}/reviews"),
+                "rev",
+                json!({"revision":1,"verdict":"approve"}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK, "{review}");
+        let ds = s.st.get("ds").unwrap();
+        let store = &ds.store;
+        let mut draft = (*store.merge_request(id).unwrap().unwrap()).clone();
+        let seq = draft.target_head + 1;
+        draft.status = Status::Draft;
+        draft.revision = 1;
+        draft.reviews.clear();
+        draft.created = "9999-01-01".into();
+        for _ in 1..4096 {
+            draft.id = Uuid::new_v4();
+            store
+                .save_merge_request(draft.clone(), &Default::default())
+                .unwrap();
+        }
+        // Interleave another admission after the worker sees the approval
+        // but before its compare-and-replace. Updating only needs recovery,
+        // while inserting also prunes the just-completed request.
+        store.set_failpoint(
+            "merge-request-before-completion",
+            Some(Arc::new(move |store| {
+                let mut next = draft.clone();
+                next.target_head = seq;
+                if prune {
+                    next.id = Uuid::new_v4();
+                } else {
+                    next.revision += 1;
+                    next.status = Status::Rejected;
+                }
+                store.save_merge_request(next, &Default::default()).unwrap();
+                let live = store.merge_request(id).unwrap();
+                if prune {
+                    assert!(live.is_none());
+                } else {
+                    assert_eq!(live.unwrap().status, Status::Merged);
+                }
+            })),
+        );
+        let (code, response) = s
+            .call(
+                "POST",
+                &format!("{item}/merge"),
+                "rev",
+                json!({"revision":2}),
+            )
+            .await;
+        store.set_failpoint("merge-request-before-completion", None);
+        assert_eq!(code, StatusCode::OK, "{response}");
+        assert_eq!(s.head("main"), seq);
+        let live = store.merge_request(id).unwrap();
+        assert_eq!(live.is_none(), prune);
+        if let Some(live) = live {
+            assert_eq!(live.status, Status::Merged);
+            assert_eq!(live.commit, Some(seq));
+            assert_eq!(live.revision, 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn merge_requests_refuse_a_new_source_head() {
+    let s = server();
+    s.edit("ed", "dev", "urn:New").await;
+    let (_, r) = s
+        .call(
+            "POST",
+            "/$/merge-requests/ds",
+            "ed",
+            json!({"title":"Class","source":"dev","review":true}),
+        )
+        .await;
+    let path = format!("/$/merge-requests/ds/{}", r["id"].as_str().unwrap());
+    let (code, r) = s
+        .call(
+            "POST",
+            &format!("{path}/reviews"),
+            "rev",
+            json!({"revision":1,"verdict":"approve"}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let before = s.head("main");
+    s.edit("ed", "dev", "urn:Newer").await;
+    let (code, r) = s
+        .call(
+            "POST",
+            &format!("{path}/merge"),
+            "rev",
+            json!({"revision":2}),
+        )
+        .await;
+    assert!(code.is_client_error(), "{code} {r}");
+    assert_eq!(s.head("main"), before);
+    assert_eq!(s.call("GET", &path, "rev", J::Null).await.1["stale"], true);
+    let (code, r) = s
+        .call(
+            "PATCH",
+            &path,
+            "ed",
+            json!({"revision":2,"status":"rejected"}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+}
+
+#[tokio::test]
+async fn merge_requests_hidden_on_the_source_are_absent_from_a_clone() {
+    let s = server();
+    s.edit("ed", "dev", "urn:New").await;
+    let (code, r) = s
+        .call(
+            "POST",
+            "/$/merge-requests/ds",
+            "ed",
+            json!({"title":"Private","source":"dev","review":true}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{r}");
+    let (code, task) = s
+        .call("POST", "/$/datasets/ds/clone?name=copy", "cloner", J::Null)
+        .await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{task}");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let state =
+                s.st.tasks
+                    .lock()
+                    .iter()
+                    .find(|t| t.id == task["id"].as_str().unwrap())
+                    .unwrap()
+                    .clone();
+            if !state.active() {
+                assert_eq!(state.state, "done", "{state:?}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s.st.get("ds")
+            .unwrap()
+            .store
+            .merge_requests()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        s.st.get("copy")
+            .unwrap()
+            .store
+            .merge_requests()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn merge_request_recovery_requires_a_trusted_marker_and_the_reviewed_source() {
+    for (moved_first, reviewed) in [(false, true), (false, false), (true, false)] {
+        let s = server();
+        s.edit("ed", "dev", "urn:Reviewed").await;
+        let (_, r) = s
+            .call(
+                "POST",
+                "/$/merge-requests/ds",
+                "ed",
+                json!({"title":"Class","source":"dev","review":true}),
+            )
+            .await;
+        let id = r["id"].as_str().unwrap();
+        let path = format!("/$/merge-requests/ds/{id}");
+        let (code, r) = s
+            .call(
+                "POST",
+                &format!("{path}/reviews"),
+                "rev",
+                json!({"revision":1,"verdict":"approve"}),
+            )
+            .await;
+        assert_eq!(code, StatusCode::OK, "{r}");
+        if moved_first {
+            s.edit("ed", "dev", "urn:Newer").await;
+        }
+        // Neither an ordinary merge at the reviewed slot nor a matching
+        // human-readable message establishes request publication.
+        let (code, _) = s
+            .call(
+                "POST",
+                "/$/merge/ds",
+                "rev",
+                json!({
+                    "source":"dev","message":format!("sparkles:merge-request:{id}:2")
+                }),
+            )
+            .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        if reviewed {
+            // Simulate loss of the final definition write after publication.
+            let o = sparkles::branch::MergeOptions {
+                merge_request: Some((id.parse().unwrap(), 2)),
+                reviewed_suites: Some(vec![]),
+                ..Default::default()
+            };
+            s.st.get("ds")
+                .unwrap()
+                .store
+                .merge("dev", "main", &o)
+                .unwrap();
+        } else {
+            let (code, r) = s
+                .call(
+                    "POST",
+                    "/$/merge/ds",
+                    "rev",
+                    json!({
+                        "source":"dev","message":format!("merge request {id}")
+                    }),
+                )
+                .await;
+            assert_eq!(code, StatusCode::OK, "{r}");
+        }
+        if !moved_first {
+            s.edit("ed", "dev", "urn:Newer").await;
+        }
+        let (code, r) = s.call("GET", &path, "rev", J::Null).await;
+        assert_eq!(code, StatusCode::OK, "{r}");
+        if !reviewed {
+            assert_eq!(r["status"], "approved", "{r}");
+            assert_eq!(r["stale"], true);
+            assert!(r["commit"].is_null());
+        } else {
+            assert_eq!(r["status"], "merged", "{r}");
+            assert_eq!(r["commit"], s.head("main"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn merge_request_abandoned_draft_can_be_closed_by_dataset_admin_only() {
+    let s = server();
+    s.edit("ed", "dev", "urn:Draft").await;
+    let (code, r) = s
+        .call(
+            "POST",
+            "/$/merge-requests/ds",
+            "ed",
+            json!({"title":"Draft","source":"dev"}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{r}");
+    let path = format!("/$/merge-requests/ds/{}", r["id"].as_str().unwrap());
+    let close = json!({"revision":1,"status":"rejected"});
+    assert_eq!(
+        s.call("PATCH", &path, "rev", close.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        s.call(
+            "PATCH",
+            &path,
+            "alice",
+            json!({"revision":1,"status":"review"})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (code, r) = s.call("PATCH", &path, "alice", close).await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    assert_eq!(r["status"], "rejected");
+}

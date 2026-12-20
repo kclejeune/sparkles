@@ -5878,9 +5878,24 @@ A protected branch can require gate suites on every merge into it. A protected b
 refuses reverts and cherry-picks, so none reaches a gated branch. A gate suite is an RDF description of checks with severities, as the
 [reasoning and validation guide](reasoning/validation.md#gate-suite-validation) describes,
 stored in the named graph whose name is the suite's IRI. Suites can combine SHACL,
-ShEx, SPARQL, and `chk:UnsatisfiableClassesCheck` checks; `chk:UnsatisfiableClassesCheck`
-runs over the fail-closed OWL terminology reader, refuses unmapped structural
-constructors, and normalizes repeated operands uniformly. `PUT /$/gate/{ds}/{name}` with
+ShEx, SPARQL, lint and `chk:UnsatisfiableClassesCheck` checks. The last uses the
+fail-closed OWL terminology reader, refuses unmapped structural constructors and
+normalizes repeated operands uniformly.
+
+A `chk:LintCheck` uses the vocabulary `urn:x-sparkles:checks#`. It lints a stored query
+identified by `chk:storedQuery`, `chk:storedQueryVersion` and `chk:storedQueryDigest`,
+or all `sh:select` and `sh:ask` strings in the target's `chk:shapesGraph`. The graph
+is pinned like a SHACL check's input. The linter uses SHACL prefix declarations and
+prebound variables. It reports diagnostics without executing the queries. Severity
+on the check determines whether findings block the merge.
+
+```turtle
+@prefix chk: <urn:x-sparkles:checks#> .
+<urn:release> a chk:Suite ; chk:check <urn:lint> .
+<urn:lint> a chk:LintCheck ; chk:shapesGraph <urn:shapes> .
+```
+
+`PUT /$/gate/{ds}/{name}` with
 `{"suites": [IRI, …]}` requires the suites and pins each one at the revision the branch
 holds now, together with the digest of each shapes graph the suite reads. The route
 waits for the branch's writer lock and reads the suites under it, so a merge in progress
@@ -5892,8 +5907,8 @@ branch that requires suites keeps its protection, and removing it answers
 pinned `inputs` and the `state` of each on the branch, which is `current`, `changed`,
 `missing` or `invalid`. A suite is `changed` when its revision or one of its pinned
 shapes graphs differs on the branch now.
-The requirement is kept in `branches.json`, which a build that requires suites stamps
-format 4, so that older builds refuse the dataset rather than merge without the checks.
+The requirement needs at least format 4 of `branches.json`. The first trusted run
+sets format 8 and records a fresh identifier for the dataset's run history.
 
 A merge into such a branch builds its candidate, reads each suite and its shapes graphs
 from the state the merge starts from and runs the suite on the candidate under the
@@ -5912,8 +5927,10 @@ again. Requiring the suite again pins the new revision and shapes. A replay answ
 running stops with `cannot-replay` at its next commit once suites are required. A merge
 that passes returns the verdict under `gate` in its result. A merge with
 `dryRun: true` runs the gate as the merge would and returns the verdict under
-`merge.gate`, for a passing gate and for an override it would accept, while the preview
-`GET /$/merge/{ds}` does not run it.
+`merge.gate`, for a passing gate and for an override it would accept.
+`GET /$/merge/{ds}?source=work` returns the verdict under `gate` even when it fails.
+A preview uses the same candidate and limits as a merge. It writes no commit or run
+record. An unresolved conflict or an up-to-date target leaves no candidate to judge.
 
 An administrator of the target overrides a failing gate with
 `"gateOverride": {"reason": "…", "checks": [IRI, …]}` in the merge body. The override
@@ -5945,17 +5962,30 @@ run writes the event only for the authorization refusal, since it would not merg
 case. The event repeats at most 512 characters of the reason and the first 32 checks.
 
 The gate runs under the target's writer lock, so it always has a deadline and finite
-budgets. Its deadline is the earlier of the request's deadline and 5 minutes from the
-gate's start, so the 5-minute bound also caps a request that brings a longer timeout,
-and a merge task, which has no request deadline, gets the 5 minutes. Each check also
-stops after 60 seconds. These bounds are fixed in this release. A check that reaches its
+budgets. Server settings in `defaults.gate`, dataset settings in `datasets.{ds}.gate`
+and the runtime layer at `/$/settings/{ds}/gate` set positive bounds. The runtime
+file is `gate.json` format 1. Changing it requires admin on the whole dataset. A synchronous request's `timeout` in seconds can
+shorten the server deadline. The gate stops at the earlier of that deadline and
+`timeoutMs` from its start. Tasks keep the gate and task bounds after the HTTP
+request ends. Cancellation reaches the ShEx schema reader and compiler.
+
+| Setting | Default | Applies to |
+| --- | ---: | --- |
+| `timeoutMs` | 300000 | The entire gate. |
+| `checkTimeoutMs` | 60000 | Each check within the gate. |
+| `queryMemoryBytes` | 2147483648 | Query memory per check. |
+| `maxRows` | 1000000000 | Rows per intermediate result. |
+| `maxRowsProduced` | 1000000000 | Produced rows. |
+| `maxResults` | 100000 | Retained results per check. |
+| `maxReportBytes` | 16777216 | Report bytes per check. |
+| `gateReportBytes` | 67108864 | The combined report budget, with a hard maximum of 64 MiB. |
+
+A check that reaches its
 bound ends with `check-timeout`, and a gate that reaches its deadline refuses the merge
 with `timeout`. A merge request stops when its client disconnects, and cancelling a
 merge task stops the check that is running, including the reading of its shapes, and
-the merge then writes nothing. The checks' queries run under the server's query memory,
-row and produced-row limits and its query memory pool, and under the gate's own bounds
-of 2 GiB of query memory and 1 billion produced rows per check, whichever is lower. A
-check retains at most 100,000 results and 16 MiB of report while it runs. Its result
+the merge then writes nothing. The server's query limits and memory pool still apply.
+The lower limit governs when two bounds cover the same resource. Each result
 keeps at most 20 messages of at most 4 KiB each. One gate holds at most 64 MiB of
 reports, and each result is charged against that budget as it is retained. Each suite is
 then charged the whole run record it writes, as a page of run history charges it, and a
@@ -5979,9 +6009,9 @@ refuses the merge.
 Each gated merge writes one run record per required suite into the graph
 `urn:x-sparkles:checks:runs` in the merge commit itself. A record names the suite and its
 revision, the source and target heads, the report, the digests of the shapes graphs the
-suite read and any override. Merges never carry the runs graph from one branch to
-another, so a record exists only on the branch whose gated merge wrote it.
-A replay carries no runs-graph changes either. `GET /$/gate/{ds}/{name}/runs` lists
+suite read and any override. Forks inherit the graph at the fork point. Merges
+and replays omit changes to it. Broad `CLEAR ALL`, `CLEAR NAMED`, `DROP ALL` and
+`DROP NAMED` operations preserve the graph. Direct writes to it are refused. `GET /$/gate/{ds}/{name}/runs` lists
 the records of the gated merges into the branch, oldest first, leaving out the records
 it inherited from its upstream. It answers one page of at least `limit` records (100 by
 default, at most 1,000) in whole merges, and `next`, when set, is the `after` parameter
@@ -5990,10 +6020,12 @@ of the next page. A page ends after the merge that brings its decoded records pa
 each record as a page does and keeps them within 64 MiB, which leaves 16 MiB for the
 override's name and reason. The cursor still moves past such a merge. A page decodes
 only the properties a record uses, and it charges each literal its value, datatype and
-language. Only subjects named
-`urn:x-sparkles:checks:run:{branch}:{parent}:{i}`, with `i` below 32 in its plain form,
-are read as records. Each page scans the subjects of the whole runs graph, so its cost
-grows with the number of records the branch holds. A record is marked `stale` when the suite, a shapes graph or a pinned
+language. The runs graph is managed on every branch, including unprotected branches.
+Only a gated merge writes its records and the index entries for its branch and parent
+commit. History seeks past the cursor in that index. The record names have the form
+`urn:x-sparkles:checks:run:{namespace}:{branch}:{parent}:{i}`. A run from before
+graph protection has no trusted namespace. Its triples remain readable as RDF and
+the history route leaves it out. A record is marked `stale` when the suite, a shapes graph or a pinned
 stored query it read is different on the branch now, with the changed inputs under
 `staleInputs`, where a stored query is named by its check's IRI. The gate and run routes
 need read on the branch and grants without graph restrictions, run under the server's
@@ -6002,11 +6034,70 @@ with `Prefer: respond-async` is visible only to callers who may read both branch
 without graph restrictions, since its detail holds the verdict and any conflicts. The
 task names the incarnations of both branches, and the queued merge is bound to them. Once
 a branch is deleted or renamed and another is listed under the name, only server admins
-see the task, including the caller who started it. Merges through MCP and the CLI run
-the same gate, and an override is given through the HTTP API. An MCP caller whose access
+see the task, including the caller who started it. MCP merges and dry runs use the same
+server and dataset gate limits as HTTP merges. CLI merges also run the gate.
+An override is given through the HTTP API. An MCP caller whose access
 is limited to some graphs or triples cannot merge into a branch that requires gate
 suites. The merge answers `forbidden`, also when the suites were required after the
 merge started, and the gate does not run.
+
+### Merge requests
+
+`POST /$/merge-requests/{ds}` proposes a conflict-free change to a protected branch.
+The body takes `source`, `title`, optional `target` (default `main`), `description`
+and `review`. The author needs write access on the source through the branch routes.
+All participants need read access to both whole branches through the merge routes.
+The server stores the branch identities and heads, required suites and preview verdict.
+A failed verdict is available for review. A draft starts at revision 1.
+
+```json
+{"source":"work","target":"main","title":"Review new classes","review":true}
+```
+
+`GET /$/merge-requests/{ds}` lists visible summaries. `GET /$/merge-requests/{ds}/{id}`
+returns the proposal, its reviews, `gate` and whether it is `stale`. Each mutation below
+takes the current `revision` and advances it once. The suffixes are relative to that
+individual request.
+
+| Method | Suffix | Action |
+| --- | --- | --- |
+| PATCH | The request itself | The author sets `status` to `draft`, `review` or `rejected`. A dataset administrator can also reject an abandoned request. |
+| POST | `/reviews` | A target writer submits `verdict` and optional `body`. The verdict is `approve`, `changes`, `reject` or `comment`. A comment requires text. |
+| POST | `/merge` | A target writer merges an approved revision. The body also accepts `timeout` and an administrator's `gateOverride`. |
+
+With authentication, another principal must review the author's proposal. For OIDC
+and trusted proxy identities, the approver must also perform the merge. The server
+can recheck a different approver's grants only for a configured user.
+A request for changes returns the proposal to draft. Rejection and merge close it.
+A changed head, branch identity or suite requirement needs a new proposal. A stale
+request can still be rejected while both branch identities exist. Publication checks
+the approval again, runs the current gate and applies ordinary merge permissions.
+If the source advances during the gate, only the reviewed commit can land.
+A governed vocabulary still requires its own [change request](#change-requests).
+
+A request merge records `sparkles:merge-request:{id}:{revision}` as its commit
+message. Ordinary writes cannot use that prefix. Recovery checks the approved
+revision, target commit slot and source parent together. History retention keeps
+the marker until the registry records completion durably. A merge still returns success
+if recovery has already completed or pruned its request. If a request update
+meets a busy non-main target writer, the server can return `503 writer-busy`.
+Read the current request before retrying.
+
+The dataset stores up to 4,096 requests in 16 MiB, with a 1 MiB limit per request
+including its reviews and verdict. The registry reserves space for approval and
+closure. Before pruning, it records completed merges whose final request update
+was interrupted. Recovery skips targets it cannot open and leaves those requests
+unchanged. When space runs short it removes the oldest merged, rejected or archived
+requests first. If open requests alone fill the registry, creation fails until a
+request closes.
+
+Repository backups and clones preserve the format 1 files under
+`merge-requests/{id}/merge-request.json`. An HTTP clone copies only revisions the
+caller could read on the source dataset when starting the clone. A clone of a
+non-main branch contains no merge requests. New or changed revisions during
+capture are omitted. A new lineage or a missing branch identity
+archives a request. Only dataset-wide administrators can read archived requests.
+Their approvals cannot authorize a merge there.
 
 ### Change requests
 
@@ -7266,7 +7357,11 @@ Backups are made, listed, restored and verified per dataset under `/$/backups/{d
 Repositories are registered and maintained under `/$/repositories`. Lifecycle policies,
 which hold schedules and retention, live under `/$/backup-policies`. The web UI has a
 Backups page for all three. The older `POST /$/backup/{ds}`, which writes an N-Quads dump
-in the data directory, is unchanged and works for in-memory datasets too.
+in the data directory, also works for in-memory datasets. N-Quads dumps include
+`urn:x-sparkles:checks:runs` for inspection. Dataset loads of current and older
+N-Quads dumps skip every quad in that graph, even if a record names the current
+namespace. Importing RDF cannot establish trusted merge history. Use a repository
+backup to retain the dataset's history.
 
 Fuseki uses `POST /$/backups/{ds}` as another name for `POST /$/backup/{ds}`, and its
 clients send no body. So a `POST /$/backups/{ds}` is a backup into a repository only when
@@ -10571,7 +10666,8 @@ Merge, revert and cherry-pick JSON dry-run bodies accept `entailments: true` wit
 program and controls. `GET /$/merge/{ds}?source=feature&entailments=true` compares the
 actual merged target candidate against the pinned target state, preserving the target's
 independent changes. Unresolved merge conflicts leave the candidate unavailable.
-Heads that move between inspection and simulation refuse the stale preview.
+A change to either head or branch identity between inspection and simulation
+invalidates the preview.
 
 The library exposes `Dataset::reasoning().diff` and `.diff_preview`. Python uses
 `ds.reasoning.diff(from_state, to_state, options=options)`. Node uses
@@ -16667,7 +16763,7 @@ figures of the runs and reviews since the server started.
 ### Settings
 
 A dataset's `assistant`, `memory`, `ingest`, `prefixes`, `graphrag`, `paths`, `forms`,
-[`temporal`](#temporal-select), [`evidence`](#evidence-settings) and [`index`](#index-settings) settings are settings kinds.
+[`temporal`](#temporal-select), [`evidence`](#evidence-settings), [`gate`](#required-gate-suites) and [`index`](#index-settings) settings are settings kinds.
 The effective value of a kind is computed from four layers, and a later layer overrides
 an earlier one.
 

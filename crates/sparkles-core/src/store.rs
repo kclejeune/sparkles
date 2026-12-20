@@ -109,6 +109,7 @@ mod mem_history_tests;
 #[cfg(test)]
 mod memory_branch_tests;
 mod merge;
+pub mod merge_requests;
 #[cfg(test)]
 mod par_blocks_tests;
 mod partial;
@@ -1722,6 +1723,10 @@ impl Snapshot {
         };
         check()?;
         Ok(found)
+    }
+
+    pub fn runs_namespace(&self) -> Option<uuid::Uuid> {
+        self.managed.as_ref()?.runs.get().copied()
     }
 
     pub fn lookup_iri(&self, iri: &str) -> Option<Id> {
@@ -7247,7 +7252,9 @@ impl Store {
         let n = self.catalog.lock().prune_before(cutoff)?;
         {
             let mut a = self.annotations.lock();
-            let pruned = a.prune_before(cutoff, self.dataset_id());
+            let pruned = a.prune_before(cutoff, self.dataset_id(), |seq, message| {
+                self.pending_request_marker(seq, message)
+            });
             let (_, now) = a.take_prealloc();
             self.quota.account_annotations(self.dataset_id(), now, None);
             pruned?;
@@ -7542,12 +7549,16 @@ impl Store {
         crate::annotations::Annotation { message, digest }
     }
 
-    /// In-memory stores keep annotations only for the commits their catalog keeps.
+    /// In-memory stores retain catalog annotations and pending merge request proofs.
     fn forget_annotations(&self, commit: &CommitInfo) {
         if self.root.is_none()
             && let Some(first) = self.catalog.lock().first()
         {
-            self.annotations.lock().forget_before(first.seq, commit);
+            self.annotations
+                .lock()
+                .forget_before(first.seq, commit, |seq, message| {
+                    self.pending_request_marker(seq, message)
+                });
         }
     }
 
@@ -9657,6 +9668,8 @@ impl Store {
             merge: None,
             managed: None,
             configuration: crate::history::ConfigurationBinding::LegacyUnbound,
+            gate_records_start: None,
+            request_marker: None,
             managed_admission: None,
             configuration_expected: matches!(self.family.managed.load().state.as_deref(),
                 Some(crate::managed::ManagedState::Installed(i)) if i.configuration_history.is_some()),
@@ -10053,6 +10066,9 @@ impl Store {
                 let mut sink_err: Option<Error> = None;
                 let res = crate::io::parse_source_into(s, |q| {
                     let step = (|| -> Result<()> {
+                        if s.skip_dump_record(&q) {
+                            return o.check();
+                        }
                         parsed = parsed
                             .checked_add(1)
                             .ok_or_else(|| Error::invalid("load input count overflow"))?;
@@ -10291,7 +10307,7 @@ impl Store {
         let mut prefixes = BTreeMap::new();
         for s in sources {
             o.check()?;
-            let (quads, p) = if hook.is_some() {
+            let (mut quads, p) = if hook.is_some() {
                 let mut quads = Vec::new();
                 let prefixes = crate::io::parse_source_into(s, |q| {
                     if quads.len().is_multiple_of(1024) {
@@ -10304,6 +10320,7 @@ impl Store {
             } else {
                 crate::io::parse_to_vec(s)?
             };
+            quads.retain(|q| !s.skip_dump_record(q));
             prefixes.extend(p);
             parsed.push(quads);
         }
@@ -12504,6 +12521,11 @@ pub struct WriteTxn<'s> {
     merge: Option<branching::MergeRec>,
     /// the capability to change one owner's managed graphs ([`Self::set_managed`])
     managed: Option<crate::managed::ManagedWrite>,
+    /// Only the merge implementation may append a validated gate record suffix.
+    gate_records_start: Option<usize>,
+    // Set only after binding a reviewed merge. Ordinary messages cannot use
+    // this prefix, including writes made with the infallible write_with API.
+    request_marker: Option<Arc<str>>,
     /// The immutable generation returned by the one actual managed admission.
     configuration: crate::history::ConfigurationBinding,
     managed_admission: Option<managed::AdmittedManaged>,
@@ -14089,7 +14111,7 @@ impl WriteTxn<'_> {
                 .store
                 .admit_managed_commit(
                     &self.base,
-                    &self.log,
+                    &self.log[..self.gate_records_start.unwrap_or(self.log.len())],
                     self.bulk
                         .iter()
                         .map(|q| q[3])
@@ -14392,6 +14414,16 @@ impl WriteTxn<'_> {
         armed.retire(&mut self.guard, cleaned);
     }
 
+    fn publication_message(&self) -> Result<Option<Arc<str>>> {
+        if let Some(marker) = &self.request_marker {
+            return Ok(Some(marker.clone()));
+        }
+        match &self.opts.message {
+            Some(m) => crate::annotations::validate_message(m),
+            None => Ok(None),
+        }
+    }
+
     /// Publish a commit of an in-memory store, which has no write-ahead log (X16 Phase 6).
     fn publish_memory(
         &mut self,
@@ -14401,15 +14433,12 @@ impl WriteTxn<'_> {
         staged: Option<StagedCommitPrefixes<'_>>,
     ) -> Result<(Receipt, Arc<Snapshot>)> {
         let gen_ = &self.base.generation;
-        let message = match &self.opts.message {
-            Some(m) => match crate::annotations::validate_message(m) {
-                Ok(msg) => msg,
-                Err(e) => {
-                    self.abort_pre_durable(staged, fences, armed, true);
-                    return Err(e);
-                }
-            },
-            None => None,
+        let message = match self.publication_message() {
+            Ok(msg) => msg,
+            Err(e) => {
+                self.abort_pre_durable(staged, fences, armed, true);
+                return Err(e);
+            }
         };
         if let Err(e) = self.check_storage() {
             self.abort_pre_durable(staged, fences, armed, true);

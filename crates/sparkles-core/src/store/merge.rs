@@ -828,7 +828,11 @@ impl Store {
         // Merges get no exemption from the managed-graph boundary. A preview reports
         // the refusal that the commit would meet.
         tgt.admit_managed_keys(plan.changes.keys().map(|k| &*k[0]))?;
-        if preview {
+        if preview
+            && (o.preview_plan_only
+                || !matches!(w.kind, CommitKind::Merge)
+                || set.required_suites_by_id(tgt.dataset_id()).is_empty())
+        {
             let publish_gate = tgt.check_publish_gated(&o.write)?;
             drop(publish_gate);
             o.progress.report(1.0, "previewed");
@@ -836,6 +840,11 @@ impl Store {
         }
         o.progress.report(0.7, "committing");
         let mut wo = o.write.clone();
+        // The candidate interns source terms in the live target vocabulary.
+        // Drop rolls back a dry transaction after the candidate on every exit.
+        if preview {
+            wo.dry_run.get_or_insert_with(Default::default);
+        }
         if wo.message.is_none() {
             wo.message = Some(w.message.into());
         }
@@ -868,10 +877,16 @@ impl Store {
         // writer, which a change of it also takes, so a merge without an approval never
         // lands on a branch that requires one. The approval's bindings were checked
         // against the heads this merge read.
-        if o.approval.is_none() && set.change_requests_by_id(tgt.dataset_id()) {
+        if !preview && o.approval.is_none() && set.change_requests_by_id(tgt.dataset_id()) {
             return Err(branch::change_request_required(
                 report.target.branch.as_deref().unwrap_or("the target"),
             ));
+        }
+        if let Some((id, revision)) = o.merge_request {
+            if !matches!(w.kind, CommitKind::Merge) || w.record.is_none() {
+                return Err(Error::invalid("a merge request requires a direct merge"));
+            }
+            self.bind_merge_request(&mut txn, id, revision, &report, o)?;
         }
         txn.force = w.force;
         txn.merge = w.record.map(|r| MergeRec {
@@ -899,6 +914,13 @@ impl Store {
         // lock, so the verdict is about the commit that lands. The requirement is read
         // from the branch table by the target's id, and a missing gate refuses.
         let required = set.required_suites_by_id(tgt.dataset_id());
+        if let Some(reviewed) = &o.reviewed_suites
+            && (!tgt.branch_protected() || reviewed != &required)
+        {
+            return Err(Error::PreconditionFailed(
+                "branch protection or required suites changed since review".into(),
+            ));
+        }
         if !required.is_empty() {
             let gate = self
                 .merge_gate()
@@ -921,14 +943,27 @@ impl Store {
             let mut verdict = gate.check(&base, &candidate, &required, &gate_opts)?;
             verdict.source = Some(report.source.clone());
             verdict.target = Some(report.target.clone());
+            if preview {
+                txn.opts.check()?;
+                let _publish_gate = tgt.check_publish_gated(&o.write)?;
+                report.gate = Some(verdict);
+                return Ok(Step::Done(MergeOutcome::Merged(report)));
+            }
             let verdict = admit_override(verdict, o)?;
             txn.opts.check()?;
+            let namespace = if txn.opts.dry_run.is_some() {
+                base.runs_namespace().unwrap_or_else(uuid::Uuid::new_v4)
+            } else {
+                set.runs_namespace()?
+            };
             let ctx = crate::guard::GateRecordContext {
+                namespace,
                 source: report.source.clone(),
                 target: report.target.clone(),
                 at_millis: crate::commit::now_ms(),
             };
             let mut labels = std::collections::HashMap::new();
+            txn.gate_records_start = Some(txn.log.len());
             for q in gate.record(&verdict, &ctx)? {
                 if !matches!(&q.graph_name, oxrdf::GraphName::NamedNode(g) if g.as_str() == crate::guard::RUNS_GRAPH)
                 {
@@ -940,6 +975,10 @@ impl Store {
                 txn.insert(ids)?;
             }
             report.gate = Some(verdict);
+        }
+        if preview {
+            let _publish_gate = tgt.check_publish_gated(&o.write)?;
+            return Ok(Step::Done(MergeOutcome::Merged(report)));
         }
         // a cancel that came while the changes were applied publishes nothing
         txn.opts.check()?;

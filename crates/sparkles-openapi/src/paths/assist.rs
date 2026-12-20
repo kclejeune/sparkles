@@ -668,7 +668,7 @@ pub(super) fn assist(p: &mut Paths) {
         index_branch(o)
             .json_inline_body(
                 true,
-                "Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `index` kind accepts `IndexSettings`.",
+                "Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`.",
                 any_obj().open_obj(),
             )
             .hdr_str("If-Match", "The `etag` of the runtime layer the change is based on.")
@@ -682,22 +682,22 @@ pub(super) fn assist(p: &mut Paths) {
             .errors(&[503]);
 
         GET "/$/settings/{ds}/{kind}" => "getSettings", "Get a settings kind"
-            .doc("The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.")
+            .doc("The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. The `gate` kind reports the effective `GateSettings`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.")
             .ok("The kind.", "SettingsKind")
             .errors(&[401, 403, 404, 503])
             .pipe(index_branch);
 
         PATCH "/$/settings/{ds}/{kind}" => "patchSettings", "Change settings fields"
-            .doc("Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. A change to a locked field is a `409` with `locked-by-config` and `fields`, and an `endpoint` or `apiKey` anywhere is a `400`. Needs `admin` on the whole dataset for `index`, including when `?branch=NAME` selects a branch.")
+            .doc("Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. A change to a locked field is a `409` with `locked-by-config` and `fields`, and an `endpoint` or `apiKey` anywhere is a `400`. Needs `admin` on the whole dataset for `gate` and `index`, including when `?branch=NAME` selects a branch.")
             .hdr_str("If-Ingest-Confirmation", "For an assistant ingestion enable patch, percent-encoded JSON naming the approved settings fields, document recipients, and the modelRevision from assistant status. A changed proposal returns 412.")
             .pipe(kind_body);
 
         PUT "/$/settings/{ds}/{kind}" => "putSettings", "Set a settings kind"
-            .doc("Makes the effective object equal to the body, with built-in defaults for the members it leaves out and the current value for locked fields it leaves out. The runtime layer keeps the fields where the body differs from the declared values and the defaults. For `index`, explicit values including equal ones are stored, and omitted or null fields inherit the resolved base. The `index` kind accepts `?branch=NAME` and requires `admin` on the whole dataset.")
+            .doc("Makes the effective object equal to the body, with built-in defaults for the members it leaves out and the current value for locked fields it leaves out. The runtime layer keeps the fields where the body differs from the declared values and the defaults. For `index`, explicit values including equal ones are stored, and omitted or null fields inherit the resolved base. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `?branch=NAME` and requires `admin` on the whole dataset.")
             .pipe(kind_body);
 
         DELETE "/$/settings/{ds}/{kind}" => "resetSettings", "Reset settings"
-            .doc("Clears the runtime layer, or with `field` one field of it, so the declared values and the defaults apply. Needs `admin` on the whole dataset for `index`, including when `?branch=NAME` selects a branch.")
+            .doc("Clears the runtime layer, or with `field` one field of it, so the declared values and the defaults apply. Needs `admin` on the whole dataset for `gate` and `index`, including when `?branch=NAME` selects a branch.")
             .q_str("field", "A dotted field such as `historyDays` or `budget.perRequest`.")
             .hdr_str("If-Match", "The `etag` of the runtime layer the change is based on.")
             .ok("The kind after the change.", "SettingsKind")

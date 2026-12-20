@@ -12,7 +12,7 @@
 //! node constraint in a declaration (`<S> LITERAL %ex:a{ … %}`), but ShExJ 2.1 has no
 //! place for them, so the parser rejects them rather than drop them.
 
-use super::lexer::{Token, TokenKind, is_local_escape, lex, uchar};
+use super::lexer::{Token, TokenKind, is_local_escape, lex, lex_until, uchar};
 use crate::ast::*;
 use crate::check::check_facets;
 use crate::{ParseError, PrefixMap};
@@ -23,6 +23,16 @@ const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
 /// Parse a ShExC schema (see [`Schema::parse_shexc`]).
 pub fn parse(text: &str, base: Option<&str>) -> std::result::Result<Schema, ParseError> {
+    parse_until(text, base, &|| Ok(()))
+}
+
+/// Poll during lexing, declarations and nested expressions.
+pub fn parse_until(
+    text: &str,
+    base: Option<&str>,
+    poll: &dyn Fn() -> Result<()>,
+) -> Result<Schema> {
+    poll()?;
     let base = match base {
         Some(b) => Some(
             IriRef::parse(b.to_string())
@@ -30,11 +40,12 @@ pub fn parse(text: &str, base: Option<&str>) -> std::result::Result<Schema, Pars
         ),
         None => None,
     };
-    let toks = lex(text)
+    let toks = lex_until(text, poll)?
         .into_iter()
         .filter(|t| !t.kind.is_trivia())
         .collect();
     let mut p = Parser {
+        poll,
         src: text,
         toks,
         pos: 0,
@@ -59,6 +70,7 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
 const SHEX_2_2: &[(&str, &str)] = &[("RESTRICTS", "restricting shapes")];
 
 struct Parser<'a> {
+    poll: &'a dyn Fn() -> Result<()>,
     src: &'a str,
     /// the tokens without trivia; the last one is `Eof`
     toks: Vec<Token>,
@@ -190,6 +202,7 @@ impl<'a> Parser<'a> {
         // start actions may only come before the first statement, in one run
         let mut acts_open = true;
         loop {
+            (self.poll)()?;
             let t = self.peek();
             if t.kind == TokenKind::Eof {
                 break;
@@ -421,6 +434,7 @@ impl<'a> Parser<'a> {
     }
 
     fn shape_atom(&mut self, inline: bool) -> Result<ShapeExpr> {
+        (self.poll)()?;
         if self.starts_non_lit() {
             let nc = self.node_constraint(inline, false)?;
             if self.starts_shape_or_ref() {
@@ -756,6 +770,7 @@ impl<'a> Parser<'a> {
     }
 
     fn value_set_value(&mut self) -> Result<ValueSetValue> {
+        (self.poll)()?;
         let t = self.peek();
         if self.starts_iri() {
             let iri = self.iri()?;
@@ -989,6 +1004,7 @@ impl<'a> Parser<'a> {
     }
 
     fn unary(&mut self) -> Result<TripleExpr> {
+        (self.poll)()?;
         if self.eat(TokenKind::Amp) {
             if !self.starts_label() {
                 return Err(self.expected(&["a triple expression label after '&'"]));

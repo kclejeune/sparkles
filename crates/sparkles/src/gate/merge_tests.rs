@@ -44,6 +44,14 @@ fn a_failing_merge_is_refused_with_each_failed_check() {
     let (_dir, ds) = gated();
     let dev = ds.branch("dev").unwrap();
     dev.update("INSERT DATA { <urn:x> a <urn:Bad> }").unwrap();
+    let head = ds.store().snapshot().commit;
+    let preview = ds
+        .store()
+        .preview_merge("dev", MAIN, &Default::default())
+        .unwrap();
+    assert_eq!(preview.gate.unwrap().suites[0].blocked, [CHECK]);
+    assert_eq!(ds.store().snapshot().commit, head);
+    assert!(ds.store().snapshot().runs_namespace().is_none());
     let e = ds.merge("dev", MAIN, &Default::default()).unwrap_err();
     let Error::GateFailed(v) = &e else {
         panic!("not refused by the gate: {e}");
@@ -353,6 +361,7 @@ fn the_gate_bounds_are_finite_and_the_merge_lowers_them() {
             max_results: Some(5),
             max_report_bytes: Some(1024),
             pool: None,
+            settings: None,
         },
         ..Default::default()
     };
@@ -404,15 +413,14 @@ fn a_check_past_the_merge_limits_refuses_the_merge() {
     assert_eq!(v.suites[0].error, None);
 }
 
-/// A page of a branch's run history is read from a runs graph past the read cap of
-/// [`super::merge::MAX_GRAPH_TRIPLES`], and holds only the branch's own records (C31).
+/// History ignores unrelated lookalikes and keeps its trusted namespace on reopen.
 #[test]
-fn a_page_of_run_history_is_read_past_the_graph_read_cap() {
+fn run_history_skips_lookalikes_in_other_graphs() {
     let dir = tempfile::tempdir().unwrap();
     let ds = Dataset::open(dir.path().join("ds")).unwrap();
     ds.update(&suite_update("SELECT ?s WHERE { ?s a <urn:Bad> }"))
         .unwrap();
-    // records that are not this branch's, beyond the cap, written before protection
+    // A different graph can hold any number of lookalikes.
     let junk = super::merge::MAX_GRAPH_TRIPLES + 10;
     let mut txn = ds.store().write();
     let mut labels = std::collections::HashMap::new();
@@ -421,9 +429,7 @@ fn a_page_of_run_history_is_read_past_the_graph_read_cap() {
             oxrdf::NamedNode::new_unchecked(format!("urn:x-sparkles:checks:run:other:{i}:0")),
             oxrdf::NamedNode::new_unchecked("urn:p"),
             oxrdf::Literal::new_simple_literal("x"),
-            oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(
-                sparkles_core::guard::RUNS_GRAPH,
-            )),
+            oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:other")),
         );
         let ids = txn.encode_quad(&q, &mut labels).unwrap();
         txn.insert(ids).unwrap();
@@ -439,7 +445,7 @@ fn a_page_of_run_history_is_read_past_the_graph_read_cap() {
         ds.merge("dev", MAIN, &Default::default()).unwrap();
     }
     let snap = ds.store().snapshot();
-    assert!(runs(&snap).is_err(), "the whole graph is past the read cap");
+    assert_eq!(runs(&snap).unwrap().len(), 3);
     let id = ds.store().branch_id().to_string();
     let first = super::merge::runs_page(&snap, &id, None, 2, None, None).unwrap();
     assert_eq!(first.runs.len(), 2);
@@ -448,6 +454,20 @@ fn a_page_of_run_history_is_read_past_the_graph_read_cap() {
     assert_eq!(rest.runs.len(), 1);
     assert_eq!(rest.next, None);
     assert!(rest.runs[0].parent_commit > first.runs[1].parent_commit);
+    let namespace = snap.runs_namespace().unwrap();
+    drop(snap);
+    drop(dev);
+    drop(ds);
+    let reopened = Dataset::open(dir.path().join("ds")).unwrap();
+    let snap = reopened.store().snapshot();
+    assert_eq!(snap.runs_namespace(), Some(namespace));
+    assert_eq!(
+        super::merge::runs_page(&snap, &id, first.next, 2, None, None)
+            .unwrap()
+            .runs
+            .len(),
+        1
+    );
 }
 
 /// A run that pinned a stored query is stale once that version no longer resolves to
@@ -685,23 +705,32 @@ fn a_gate_past_its_deadline_at_the_last_record_writes_nothing() {
     assert_eq!(ds.store().head_commit().seq, head, "nothing was merged");
 }
 
+// Synthetic malformed records live outside the protected graph.
+fn fixture_index(txn: &mut sparkles_core::store::WriteTxn<'_>, id: &str, parent: u64) {
+    let mut q = super::merge::index_quad(uuid::Uuid::nil(), id, parent).unwrap();
+    q.graph_name = oxrdf::NamedNode::new_unchecked("urn:fixture").into();
+    let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+    txn.insert(ids).unwrap();
+}
+
 /// A page of run history holds whole merges within its decode budgets and passes over
 /// subjects a gate cannot have written: an index past the most required suites, a name
 /// that is not the one a gate writes, and the records of a merge past its budget,
 /// after which the cursor still moves on (C31).
 #[test]
 fn a_page_of_run_history_holds_whole_merges_within_its_bounds() {
-    use super::merge::{RunsBudget, runs_page_within};
+    use super::merge::{RunsBudget, fixture_page};
     let dir = tempfile::tempdir().unwrap();
     let ds = Dataset::open(dir.path().join("ds")).unwrap();
     let id = ds.store().branch_id().to_string();
-    let prefix = format!("urn:x-sparkles:checks:run:{id}:");
-    let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(
-        sparkles_core::guard::RUNS_GRAPH,
-    ));
+    let prefix = format!("urn:x-sparkles:checks:run:00000000-0000-0000-0000-000000000000:{id}:");
+    let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:fixture"));
     let chk = |l: &str| oxrdf::NamedNode::new_unchecked(format!("{}{l}", super::NS));
     let mut txn = ds.store().write();
     let mut labels = std::collections::HashMap::new();
+    for parent in 1..=5 {
+        fixture_index(&mut txn, &id, parent);
+    }
     let mut add = |subject: String, parent: u64, report: usize| {
         let s = oxrdf::NamedNode::new_unchecked(subject);
         let lit = |v: String| oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(v));
@@ -738,9 +767,7 @@ fn a_page_of_run_history_holds_whole_merges_within_its_bounds() {
     let parents = |p: &super::merge::RunsPage| -> Vec<u64> {
         p.runs.iter().map(|r| r.parent_commit).collect()
     };
-    let page = |after, limit, budget| {
-        runs_page_within(&snap, &id, after, limit, budget, None, None).unwrap()
-    };
+    let page = |after, limit, budget| fixture_page(&snap, &id, after, limit, budget).unwrap();
     let first = page(None, 2, budget);
     assert_eq!(parents(&first), vec![1], "merge 2 is passed over whole");
     assert_eq!(first.next, Some(2));
@@ -767,16 +794,16 @@ fn a_long_run_history_is_paged_to_its_end() {
     let dir = tempfile::tempdir().unwrap();
     let ds = Dataset::open(dir.path().join("ds")).unwrap();
     let id = ds.store().branch_id().to_string();
-    let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(
-        sparkles_core::guard::RUNS_GRAPH,
-    ));
+    let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:fixture"));
     let chk = |l: &str| oxrdf::NamedNode::new_unchecked(format!("{}{l}", super::NS));
     let mut txn = ds.store().write();
     let mut labels = std::collections::HashMap::new();
     // written newest first, so the scan meets the larger names first
     for parent in (1..=40u64).rev() {
-        let s =
-            oxrdf::NamedNode::new_unchecked(format!("urn:x-sparkles:checks:run:{id}:{parent}:0"));
+        fixture_index(&mut txn, &id, parent);
+        let s = oxrdf::NamedNode::new_unchecked(format!(
+            "urn:x-sparkles:checks:run:00000000-0000-0000-0000-000000000000:{id}:{parent}:0"
+        ));
         let lit = |v: String| oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(v));
         for (p, o) in [
             (
@@ -796,7 +823,7 @@ fn a_long_run_history_is_paged_to_its_end() {
     let mut seen = Vec::new();
     let mut after = None;
     for _ in 0..50 {
-        let page = super::merge::runs_page(&snap, &id, after, 1, None, None).unwrap();
+        let page = super::merge::fixture_page(&snap, &id, after, 1, Default::default()).unwrap();
         seen.extend(page.runs.iter().map(|r| r.parent_commit));
         match page.next {
             Some(n) => after = Some(n),
@@ -931,6 +958,7 @@ fn a_record_the_gate_admits_fits_the_history_budget() {
         seq: 12_345,
     };
     let ctx = GateRecordContext {
+        namespace: uuid::Uuid::nil(),
         source: at.clone(),
         target: at,
         at_millis: 1_790_000_000_000,
@@ -938,8 +966,9 @@ fn a_record_the_gate_admits_fits_the_history_budget() {
     let quads = gate.record(&verdict, &ctx).unwrap();
     let mut txn = out.store().write();
     let mut labels = std::collections::HashMap::new();
-    for q in &quads {
-        let ids = txn.encode_quad(q, &mut labels).unwrap();
+    for mut q in quads {
+        q.graph_name = oxrdf::NamedNode::new_unchecked("urn:fixture").into();
+        let ids = txn.encode_quad(&q, &mut labels).unwrap();
         txn.insert(ids).unwrap();
     }
     txn.commit().unwrap();
@@ -948,7 +977,7 @@ fn a_record_the_gate_admits_fits_the_history_budget() {
         merge_bytes: hi,
     };
     let read = |snap: &sparkles_core::store::Snapshot| {
-        super::merge::runs_page_within(snap, &id.to_string(), None, 10, budget, None, None).unwrap()
+        super::merge::fixture_page(snap, &id.to_string(), None, 10, budget).unwrap()
     };
     let page = read(&out.store().snapshot());
     assert_eq!(
@@ -972,14 +1001,15 @@ fn write_run(
     extra: &[(oxrdf::NamedNode, oxrdf::Term)],
 ) {
     let id = ds.store().branch_id().to_string();
-    let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(
-        sparkles_core::guard::RUNS_GRAPH,
-    ));
+    let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:fixture"));
     let chk = |l: &str| oxrdf::NamedNode::new_unchecked(format!("{}{l}", super::NS));
-    let s = oxrdf::NamedNode::new_unchecked(format!("urn:x-sparkles:checks:run:{id}:{parent}:0"));
+    let s = oxrdf::NamedNode::new_unchecked(format!(
+        "urn:x-sparkles:checks:run:00000000-0000-0000-0000-000000000000:{id}:{parent}:0"
+    ));
     let lit = |v: String| oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(v));
     let mut txn = ds.store().write();
     let mut labels = std::collections::HashMap::new();
+    fixture_index(&mut txn, &id, parent);
     let mut quads = vec![
         (
             oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
@@ -1003,7 +1033,7 @@ fn write_run(
 /// quads of predicates a record does not use are not decoded or charged (C31).
 #[test]
 fn a_run_page_charges_every_term_it_keeps_and_skips_the_rest() {
-    use super::merge::{RunsBudget, runs_page_within};
+    use super::merge::{RunsBudget, fixture_page};
     let dir = tempfile::tempdir().unwrap();
     let ds = Dataset::open(dir.path().join("ds")).unwrap();
     let id = ds.store().branch_id().to_string();
@@ -1035,7 +1065,7 @@ fn a_run_page_charges_every_term_it_keeps_and_skips_the_rest() {
     };
     let check = |label: &str| {
         let snap = ds.store().snapshot();
-        let page = runs_page_within(&snap, &id, None, 10, budget, None, None).unwrap();
+        let page = fixture_page(&snap, &id, None, 10, budget).unwrap();
         let parents: Vec<u64> = page.runs.iter().map(|r| r.parent_commit).collect();
         assert_eq!(
             parents,
@@ -1047,7 +1077,7 @@ fn a_run_page_charges_every_term_it_keeps_and_skips_the_rest() {
         let mut seen = Vec::new();
         let mut after = None;
         for _ in 0..5 {
-            let page = runs_page_within(&snap, &id, after, 1, budget, None, None).unwrap();
+            let page = fixture_page(&snap, &id, after, 1, budget).unwrap();
             seen.push((
                 page.runs
                     .iter()
@@ -1103,16 +1133,14 @@ fn a_staleness_pass_remembers_within_its_bound() {
 /// from the compacted vocabulary (C31).
 #[test]
 fn a_run_page_refuses_a_subject_longer_than_a_record_name() {
-    use super::merge::{REFUSED_TERMS, RunsBudget, runs_page_within};
+    use super::merge::{REFUSED_TERMS, RunsBudget, fixture_page};
     let dir = tempfile::tempdir().unwrap();
     let ds = Dataset::open(dir.path().join("ds")).unwrap();
     let id = ds.store().branch_id().to_string();
     let plain = || oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("{}"));
     write_run(&ds, 1, plain(), &[]);
     {
-        let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(
-            sparkles_core::guard::RUNS_GRAPH,
-        ));
+        let g = oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked("urn:fixture"));
         let chk = |l: &str| oxrdf::NamedNode::new_unchecked(format!("{}{l}", super::NS));
         let lit = |v: String| oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal(v));
         let mut txn = ds.store().write();
@@ -1122,9 +1150,15 @@ fn a_run_page_refuses_a_subject_longer_than_a_record_name() {
             let ids = txn.encode_quad(&q, &mut labels).unwrap();
             txn.insert(ids).unwrap();
         };
-        let long = format!("urn:x-sparkles:checks:run:{id}:{}", "9".repeat(100_000));
+        let long = format!(
+            "urn:x-sparkles:checks:run:00000000-0000-0000-0000-000000000000:{id}:{}",
+            "9".repeat(100_000)
+        );
         add(&long, chk("targetBranch"), lit(id.clone()));
-        let widest = format!("urn:x-sparkles:checks:run:{id}:{}:31", u64::MAX);
+        let widest = format!(
+            "urn:x-sparkles:checks:run:00000000-0000-0000-0000-000000000000:{id}:{}:31",
+            u64::MAX
+        );
         let rdf_type =
             oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
         add(&widest, rdf_type, oxrdf::Term::NamedNode(chk("Run")));
@@ -1140,12 +1174,11 @@ fn a_run_page_refuses_a_subject_longer_than_a_record_name() {
     };
     let check = |label: &str| {
         let before = REFUSED_TERMS.with(|c| c.get());
-        let page =
-            runs_page_within(&ds.store().snapshot(), &id, None, 10, budget, None, None).unwrap();
+        let page = fixture_page(&ds.store().snapshot(), &id, None, 10, budget).unwrap();
         let parents: Vec<u64> = page.runs.iter().map(|r| r.parent_commit).collect();
-        assert_eq!(parents, vec![1, u64::MAX], "{label}");
+        assert_eq!(parents, vec![1], "{label}");
         assert!(
-            REFUSED_TERMS.with(|c| c.get()) > before,
+            REFUSED_TERMS.with(|c| c.get()) == before,
             "{label}: the long subject was decoded"
         );
     };
@@ -1207,4 +1240,112 @@ fn lowering_the_memo_bound_forgets_what_passes_it() {
     let mut stale = stale.with_memo_bytes(1);
     assert_eq!(stale.memo_bytes(), 0);
     assert!(stale.of(&record).unwrap().is_empty());
+}
+
+#[test]
+fn gated_dumps_load_without_importing_history_and_forks_can_clear_user_graphs() {
+    use sparkles_core::guard::RUNS_GRAPH;
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::store::{Store, StoreOptions};
+    let (dir, ds) = gated();
+    ds.branch("dev")
+        .unwrap()
+        .update("INSERT DATA { GRAPH <urn:data> { <urn:x> a <urn:Good> } }")
+        .unwrap();
+    ds.merge("dev", MAIN, &Default::default()).unwrap();
+    let mut dump = Vec::new();
+    ds.store().dump_nquads(&mut dump).unwrap();
+    assert!(std::str::from_utf8(&dump).unwrap().contains(RUNS_GRAPH));
+    dump.extend(format!("<urn:legacy> <urn:forged> <urn:proof> <{RUNS_GRAPH}> .\n").as_bytes());
+    for threshold in [1, u64::MAX] {
+        let store = Store::open(
+            &dir.path().join(threshold.to_string()),
+            StoreOptions {
+                bulk_threshold: threshold,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .load(&[Source::from_bytes(dump.clone(), RdfFormat::NQuads, None)])
+            .unwrap();
+        assert!(runs(&store.snapshot()).unwrap().is_empty());
+        // On a populated generation a second bulk load takes the staged path.
+        let mut again = dump.clone();
+        again.extend_from_slice(b"<urn:second> <urn:p> <urn:o> .\n");
+        store
+            .load(&[Source::from_bytes(again, RdfFormat::NQuads, None)])
+            .unwrap();
+        assert!(runs(&store.snapshot()).unwrap().is_empty());
+        let mut copy = Vec::new();
+        store.dump_nquads(&mut copy).unwrap();
+        let data = std::str::from_utf8(&copy).unwrap();
+        assert!(data.contains("urn:Good"));
+        assert!(data.contains("urn:second"));
+        assert!(!data.contains(RUNS_GRAPH));
+    }
+    for (branch, op) in [
+        ("all", "CLEAR ALL"),
+        ("named", "CLEAR NAMED"),
+        ("drop", "DROP ALL"),
+    ] {
+        ds.create_branch(branch, &Default::default()).unwrap();
+        let fork = ds.branch(branch).unwrap();
+        fork.update(op).unwrap();
+        let mut data = Vec::new();
+        fork.store().dump_nquads(&mut data).unwrap();
+        let data = std::str::from_utf8(&data).unwrap();
+        assert!(!data.contains("urn:Good"));
+        assert!(data.contains(RUNS_GRAPH));
+        assert!(fork.update(&format!("CLEAR GRAPH <{RUNS_GRAPH}>")).is_err());
+    }
+}
+
+#[test]
+fn merge_request_source_advancing_inside_gate_cannot_change_the_reviewed_parent() {
+    use std::sync::Arc;
+    let (_dir, ds) = gated();
+    let dev = ds.branch("dev").unwrap();
+    dev.update("INSERT DATA { <urn:reviewed> a <urn:Good> }")
+        .unwrap();
+    let reviewed = dev.store().head_commit().seq;
+    let opts = MergeOptions {
+        expect_source: Some(reviewed),
+        expect_target: Some(ds.store().head_commit().seq),
+        expect_source_id: Some(dev.store().branch_id()),
+        expect_target_id: Some(ds.store().branch_id()),
+        reviewed_suites: Some(ds.store().required_suites(MAIN).unwrap()),
+        ..Default::default()
+    };
+    let mut gate = super::merge::SuiteGate::new(ds.store().root());
+    let advancing = dev.clone();
+    gate.before_admit = Some(Arc::new(move || {
+        advancing
+            .update("INSERT DATA { <urn:unreviewed> a <urn:Bad> }")
+            .unwrap();
+    }));
+    ds.store().set_merge_gate(Some(Arc::new(gate)));
+    ds.merge("dev", MAIN, &opts).unwrap();
+    ds.store().set_merge_gate(None);
+    assert!(dev.store().head_commit().seq > reviewed);
+    let snap = ds.store().snapshot();
+    assert!(snap.lookup_iri("urn:reviewed").is_some());
+    assert!(snap.lookup_iri("urn:unreviewed").is_none());
+    assert_eq!(runs(&snap).unwrap()[0].source_commit, reviewed);
+    let parent = sparkles_core::branch::CommitRef {
+        branch_id: dev.store().branch_id(),
+        seq: reviewed,
+    };
+    assert_eq!(
+        ds.store()
+            .merge_commits_of(
+                ds.store().branch_id(),
+                snap.commit,
+                parent,
+                opts.expect_target,
+                true
+            )
+            .unwrap(),
+        vec![snap.commit]
+    );
 }

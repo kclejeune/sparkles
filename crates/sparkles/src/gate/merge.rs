@@ -178,11 +178,20 @@ impl SuiteGate {
                 None => own,
             })
         }
-        let (l, own) = (&opts.limits, self.budgets);
+        let l = &opts.limits;
+        let own = l.settings.map_or(self.budgets, |s| GateBudgets {
+            memory_bytes: s.query_memory_bytes,
+            rows_produced: s.max_rows_produced,
+            results: s.max_results,
+            report_bytes: s.max_report_bytes,
+            gate_report_bytes: s.gate_report_bytes.min(MAX_GATE_REPORT_BYTES),
+        });
         GateControls {
             budgets: crate::Budgets {
                 timeout: None,
-                max_rows: l.max_rows,
+                max_rows: l
+                    .settings
+                    .map_or(l.max_rows, |s| low(s.max_rows, l.max_rows)),
                 max_memory_bytes: low(own.memory_bytes, l.max_memory_bytes),
                 max_rows_produced: low(own.rows_produced, l.max_rows_produced),
                 max_spill_bytes: None,
@@ -250,6 +259,17 @@ pub fn read_graph(
             cancel: None,
         },
     )
+}
+
+#[cfg(feature = "fmt")]
+pub(super) fn lint_graph(
+    snap: &Snapshot,
+    iri: &str,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Triple>, String> {
+    read_graph_capped(snap, iri, Stop { deadline, cancel }, Some(MAX_INPUT_BYTES))?
+        .ok_or_else(|| format!("the shapes graph <{iri}> is empty"))
 }
 
 fn read_graph_until(
@@ -451,7 +471,8 @@ fn input_graphs(suite: &Suite) -> Vec<String> {
             CheckKind::Shacl {
                 shapes: Shapes::Graph(g),
                 ..
-            } => Some(g.as_str().to_string()),
+            }
+            | CheckKind::LintShapes(g) => Some(g.as_str().to_string()),
             _ => None,
         })
         .collect();
@@ -497,8 +518,14 @@ impl MergeGate for SuiteGate {
         // The gate runs under the target's writer lock, so it always has a deadline: the
         // merge's, or its own default when the merge has none (a merge task). Its clock
         // starts before anything is read.
+        let settings = opts.limits.settings;
+        let report_limit = settings.map_or(self.budgets.gate_report_bytes, |s| {
+            s.gate_report_bytes.min(MAX_GATE_REPORT_BYTES)
+        });
         let own = Instant::now()
-            .checked_add(self.gate_timeout)
+            .checked_add(
+                settings.map_or(self.gate_timeout, |s| Duration::from_millis(s.timeout_ms)),
+            )
             .ok_or_else(|| sparkles_core::Error::invalid("the merge gate's bound is too large"))?;
         let deadline = Some(opts.deadline.map_or(own, |d| d.min(own)));
         let stop = Stop {
@@ -507,7 +534,13 @@ impl MergeGate for SuiteGate {
         };
         stop.check()?;
         let controls = self.controls(opts, deadline);
-        let timeout = Some(opts.timeout_per_check.unwrap_or(self.check_timeout));
+        let per_check = settings.map_or(self.check_timeout, |s| {
+            Duration::from_millis(s.check_timeout_ms)
+        });
+        let timeout = Some(
+            opts.timeout_per_check
+                .map_or(per_check, |t| t.min(per_check)),
+        );
         let mut full = false;
         let too_large = |r: &RequiredSuite| {
             unjudged(
@@ -516,7 +549,7 @@ impl MergeGate for SuiteGate {
                     "gate-report-too-large",
                     format!(
                         "the reports of the required gate suites hold more than {} bytes",
-                        self.budgets.gate_report_bytes
+                        report_limit
                     ),
                 ),
             )
@@ -531,11 +564,11 @@ impl MergeGate for SuiteGate {
             .map(|r| record_bytes(&too_large(r)))
             .collect();
         let reserved = reserves.iter().fold(0usize, |a, b| a.saturating_add(*b));
-        let Some(mut left) = self.budgets.gate_report_bytes.checked_sub(reserved) else {
+        let Some(mut left) = report_limit.checked_sub(reserved) else {
             return Err(sparkles_core::Error::BudgetExceeded(
                 sparkles_core::Budget {
                     kind: sparkles_core::BudgetKind::ResultBytes,
-                    limit: self.budgets.gate_report_bytes as u64,
+                    limit: report_limit as u64,
                     requested: reserved as u64,
                 },
             ));
@@ -741,12 +774,37 @@ impl MergeGate for SuiteGate {
         ctx: &GateRecordContext,
     ) -> sparkles_core::Result<Vec<Quad>> {
         let mut out = Vec::new();
+        out.push(index_quad(
+            ctx.namespace,
+            &ctx.target.branch_id.to_string(),
+            ctx.target.seq,
+        )?);
         for (i, s) in verdict.suites.iter().enumerate() {
             let overridden = verdict.overridden.as_ref().filter(|_| !s.passed);
             out.extend(suite_record(i, s, overridden, ctx)?);
         }
         Ok(out)
     }
+}
+
+// The Gspo range (runs graph, namespace + branch, parent predicate, inline
+// integer) is ordered by parent, independently of vocabulary insertion order.
+pub(super) fn index_quad(
+    namespace: uuid::Uuid,
+    branch: &str,
+    parent: u64,
+) -> sparkles_core::Result<Quad> {
+    if parent >= 1 << 59 {
+        return Err(sparkles_core::Error::invalid(
+            "gate parent exceeds the inline index range",
+        ));
+    }
+    Ok(Quad::new(
+        nn(&format!("urn:x-sparkles:checks:index:{namespace}:{branch}")),
+        nn(&format!("{}indexedParent", super::NS)),
+        Literal::new_typed_literal(parent.to_string(), nn(XSD_INTEGER)),
+        nn(RUNS_GRAPH),
+    ))
 }
 
 /// The quads of the run record of suite `s`, the `i`th of its merge.
@@ -762,8 +820,8 @@ fn suite_record(
     let text = |s: &str| Term::Literal(Literal::new_simple_literal(s));
     let mut out = Vec::new();
     let run = NamedNode::new_unchecked(format!(
-        "urn:x-sparkles:checks:run:{}:{}:{i}",
-        ctx.target.branch_id, ctx.target.seq
+        "urn:x-sparkles:checks:run:{}:{}:{}:{i}",
+        ctx.namespace, ctx.target.branch_id, ctx.target.seq
     ));
     let mut add = |p: NamedNode, o: Term| {
         out.push(Quad::new(run.clone(), p, o, g.clone()));
@@ -851,6 +909,7 @@ pub(super) fn record_bytes(s: &SuiteVerdict) -> usize {
         seq: u64::MAX,
     };
     let ctx = GateRecordContext {
+        namespace: uuid::Uuid::nil(),
         source: widest.clone(),
         target: widest,
         // the last millisecond of the year 9999, the widest timestamp of four digits
@@ -988,9 +1047,15 @@ pub fn runs(snap: &Snapshot) -> sparkles_core::Result<Vec<RunRecord>> {
     let triples = read_graph(snap, RUNS_GRAPH, None)
         .map_err(sparkles_core::Error::invalid)?
         .unwrap_or_default();
+    let Some(namespace) = snap.runs_namespace() else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("urn:x-sparkles:checks:run:{namespace}:");
     let mut by: BTreeMap<String, Vec<(String, Term)>> = BTreeMap::new();
     for t in triples {
-        if let oxrdf::NamedOrBlankNode::NamedNode(s) = t.subject {
+        if let oxrdf::NamedOrBlankNode::NamedNode(s) = t.subject
+            && s.as_str().starts_with(&prefix)
+        {
             by.entry(s.into_string())
                 .or_default()
                 .push((t.predicate.into_string(), t.object));
@@ -1093,7 +1158,7 @@ pub const MAX_RUN_MERGE_BYTES: usize = MAX_GATE_REPORT_BYTES + (16 << 20);
 const RUN_QUAD_BYTES: usize = 64;
 
 /// A page of the run records of one branch's gated merges, oldest first.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunsPage {
     pub runs: Vec<RunRecord>,
     /// the parent commit to pass as `after` for the next page, when there is one
@@ -1122,13 +1187,8 @@ impl Default for RunsBudget {
 /// The run records of the gated merges into the branch with id `branch_id` whose parent
 /// commit follows `after`, oldest first, in whole merges of at least `limit` records
 /// (at most [`MAX_RUNS_PAGE`]) when that many remain, within the default
-/// [`RunsBudget`]. A gated merge names its records
-/// `urn:x-sparkles:checks:run:{branch}:{parent}:{i}` with `i` below
-/// [`MAX_REQUIRED_SUITES`](sparkles_core::store::MAX_REQUIRED_SUITES), so the records of
-/// other branches, such as those a branch inherited from its upstream, and subjects that
-/// are not in that form are passed over without being read. Only the page's records are
-/// decoded. The scan reads the subjects of the whole runs graph, and it and the reads
-/// stop at `deadline` or when `cancel` is set.
+/// [`RunsBudget`]. Seek past the cursor in the branch's managed index and
+/// decode only this page. Legacy records lack a trusted namespace.
 pub fn runs_page(
     snap: &Snapshot,
     branch_id: &str,
@@ -1158,101 +1218,111 @@ pub fn runs_page_within(
     deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
 ) -> sparkles_core::Result<RunsPage> {
-    use sparkles_core::store::MAX_REQUIRED_SUITES;
     let stop = Stop { deadline, cancel };
+    stop.check()?;
+    let Some(namespace) = snap.runs_namespace() else {
+        return Ok(RunsPage::default());
+    };
+    indexed_page(
+        snap, branch_id, after, limit, budget, stop, namespace, RUNS_GRAPH,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn fixture_page(
+    snap: &Snapshot,
+    branch_id: &str,
+    after: Option<u64>,
+    limit: usize,
+    budget: RunsBudget,
+) -> sparkles_core::Result<RunsPage> {
+    indexed_page(
+        snap,
+        branch_id,
+        after,
+        limit,
+        budget,
+        Stop::default(),
+        uuid::Uuid::nil(),
+        "urn:fixture",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn indexed_page(
+    snap: &Snapshot,
+    branch_id: &str,
+    after: Option<u64>,
+    limit: usize,
+    budget: RunsBudget,
+    stop: Stop<'_>,
+    namespace: uuid::Uuid,
+    graph: &str,
+) -> sparkles_core::Result<RunsPage> {
+    use sparkles_core::{id::Id, store::MAX_REQUIRED_SUITES};
     let limit = limit.clamp(1, MAX_RUNS_PAGE);
-    let empty = RunsPage {
-        runs: Vec::new(),
-        next: None,
+    let first = after.map_or(0, |a| a.saturating_add(1));
+    if first >= 1 << 59 {
+        return Ok(RunsPage::default());
+    }
+    let Some(g) = sparkles_core::validation::graph_id(snap, graph) else {
+        return Ok(RunsPage::default());
     };
-    let Some(g) = sparkles_core::validation::graph_id(snap, RUNS_GRAPH) else {
-        return Ok(empty);
+    let Some(s) = snap.lookup_iri(&format!(
+        "urn:x-sparkles:checks:index:{namespace}:{branch_id}"
+    )) else {
+        return Ok(RunsPage::default());
     };
-    let prefix = format!("urn:x-sparkles:checks:run:{branch_id}:");
-    // the prefix, a parent of up to 20 digits, a colon and an index of up to 2 digits,
-    // with room for the stored key's tags
-    let longest = prefix.len() + 20 + 1 + 2 + SUBJECT_TAG_BYTES;
-    // The smallest (parent, index, subject id) of the branch's records: enough for
-    // `limit` records and the rest of the merge the last of them belongs to, since a
-    // merge has fewer than MAX_REQUIRED_SUITES records.
-    let keep = limit + MAX_REQUIRED_SUITES;
-    let mut found: std::collections::BTreeSet<(u64, u64, u64)> = Default::default();
-    let mut more = false;
-    let mut last = None;
-    snap.scan_checked(
+    let Some(p) = snap.lookup_iri(&format!("{}indexedParent", super::NS)) else {
+        return Ok(RunsPage::default());
+    };
+    let prefix = format!("urn:x-sparkles:checks:run:{namespace}:{branch_id}:");
+    let mut parents = Vec::new();
+    let key = |n| [g.0, s.0, p.0, Id::from_i64(n).unwrap().0];
+    snap.scan_between_checked(
         Perm::Gspo,
-        &[g.0],
+        key(first as i64),
+        key((1 << 59) - 1),
         || stop.check(),
         |c| {
-            let mut see = |k: Key| -> sparkles_core::Result<()> {
-                if last == Some(k[1]) {
-                    return Ok(());
-                }
-                last = Some(k[1]);
-                let id = Perm::Gspo.to_quad(&k)[0];
-                // a subject longer than the longest name a gate writes for this branch is
-                // refused before its decoding reserves it
-                let mut refused = false;
-                let term = snap.term_controlled(
-                    id,
-                    &mut |n| {
-                        if n > longest {
-                            refused = true;
-                            return Err(sparkles_core::Error::invalid(
-                                "a subject longer than a run record's name",
-                            ));
-                        }
-                        Ok(())
-                    },
-                    &mut || stop.check(),
-                );
-                let term = match term {
-                    Err(_) if refused => {
-                        refused_term();
-                        return Ok(());
-                    }
-                    t => t?,
-                };
-                let Some(Term::NamedNode(n)) = term else {
-                    return Ok(());
-                };
-                let Some((parent, i)) = n
-                    .as_str()
-                    .strip_prefix(&prefix)
-                    .and_then(|rest| rest.split_once(':'))
-                    .and_then(|(p, i)| Some((p.parse::<u64>().ok()?, i.parse::<u64>().ok()?)))
-                else {
-                    return Ok(());
-                };
-                // only the name a gate writes: `:05:0` or `:5:+0` is not one
-                if i >= MAX_REQUIRED_SUITES as u64
-                    || after.is_some_and(|a| parent <= a)
-                    || n.as_str() != format!("{prefix}{parent}:{i}")
-                {
-                    return Ok(());
-                }
-                found.insert((parent, i, k[1]));
-                if found.len() > keep {
-                    found.pop_last();
-                    more = true;
-                }
-                Ok(())
+            let mut see = |k: Key| {
+                parents.push(Id(k[3]).as_i64() as u64);
+                parents.len() <= limit
             };
             match c {
-                Chunk::Block(b, s, e) => {
-                    for i in s..e {
-                        if i % 256 == 0 {
-                            stop.check()?;
-                        }
-                        see(b.key(i))?;
-                    }
-                }
-                Chunk::Row(k) => see(k)?,
+                Chunk::Block(b, start, end) => Ok((start..end).all(|i| see(b.key(i)))),
+                Chunk::Row(k) => Ok(see(k)),
             }
-            Ok(true)
         },
     )?;
-    let found: Vec<(u64, u64, u64)> = found.into_iter().collect();
+    let mut found = Vec::new();
+    let mut more = false;
+    for parent in parents {
+        stop.check()?;
+        if found.len() >= limit {
+            more = true;
+            break;
+        }
+        for i in 0..MAX_REQUIRED_SUITES {
+            let Some(sid) = snap.lookup_iri(&format!("{prefix}{parent}:{i}")) else {
+                break;
+            };
+            let mut exists = false;
+            snap.scan_checked(
+                Perm::Gspo,
+                &[g.0, sid.0],
+                || stop.check(),
+                |_| {
+                    exists = true;
+                    Ok(false)
+                },
+            )?;
+            if !exists {
+                break;
+            }
+            found.push((parent, i, sid.0));
+        }
+    }
     let predicates = RunPredicates::of(snap);
     // whole merges: the page ends at a parent commit
     let mut end = found.len().min(limit);
@@ -1285,7 +1355,7 @@ pub fn runs_page_within(
             match decode_run(snap, g.0, sid, iri, &predicates, left, stop)? {
                 Some((r, n)) => {
                     merge_bytes += n;
-                    if r.target_branch == branch_id {
+                    if r.target_branch == branch_id && r.parent_commit == parent {
                         out.push(r);
                     }
                 }
@@ -1352,9 +1422,6 @@ impl RunPredicates {
 /// holds the value, the datatype and the language with a few bytes of tags, so the
 /// bound never refuses a term that a page would keep.
 const TERM_SCRATCH_SLACK: usize = 4096;
-
-/// The bytes of tags a stored IRI's key may hold beside the IRI.
-const SUBJECT_TAG_BYTES: usize = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -1486,6 +1553,7 @@ struct StoredPin {
     name: String,
     version: u64,
     digest: Option<String>,
+    lint: bool,
 }
 
 impl SuiteFacts {
@@ -1590,7 +1658,13 @@ impl<'a> Staleness<'a> {
                     name,
                     version,
                     digest,
+                })
+                | CheckKind::LintStored(super::Query::Stored {
+                    name,
+                    version,
+                    digest,
                 }) => Some(StoredPin {
+                    lint: matches!(c.kind, CheckKind::LintStored(_)),
                     check: c.iri.as_str().to_string(),
                     name: name.clone(),
                     version: *version,
@@ -1623,6 +1697,7 @@ impl<'a> Staleness<'a> {
                 &p.name,
                 p.version,
                 p.digest.as_ref(),
+                p.lint,
                 &mut || {
                     self.stop.check().map_err(|e| {
                         stopped = Some(e);

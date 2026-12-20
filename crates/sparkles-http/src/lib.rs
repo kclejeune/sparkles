@@ -52,6 +52,7 @@ mod graphql;
 mod hist;
 pub mod history;
 pub mod inline;
+mod merge_requests;
 pub use sparkles::jena_formats;
 mod gsp_csv;
 #[cfg(feature = "fmt")]
@@ -606,7 +607,9 @@ pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
     // outbound notifications: status and test sends (C21)
     let app = app.merge(sparkles_runtime::notify::http::routes());
     let app = app.merge(sparkles_runtime::watches::http::routes());
-    let app = app.merge(governance::routes());
+    let app = app
+        .merge(governance::routes())
+        .merge(merge_requests::routes());
     // assistant settings, ask history and usage (C18 §3.5, §5.5, §6.4)
     let app = app.merge(sparkles_runtime::assistant::routes());
     // backup repositories, per-dataset backups and backup policies

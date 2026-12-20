@@ -479,6 +479,9 @@ impl StageEncoder {
         };
         let g = match &q.graph_name {
             GraphName::DefaultGraph => Id::DEFAULT_GRAPH,
+            GraphName::NamedNode(n) if crate::managed::builtin(n.as_str()) => {
+                return Err(crate::managed::protected(n.as_str()));
+            }
             GraphName::NamedNode(n) => self.intern_key(&id::iri_key(n.as_str()))?,
             GraphName::BlankNode(b) => self.intern_scoped(&Term::BlankNode(b.clone()), labels)?,
         };
@@ -938,6 +941,9 @@ impl Store {
                 let step = (|| -> Result<()> {
                     if stage.rows.len().is_multiple_of(INTERRUPT_EVERY as usize) {
                         o.check()?;
+                    }
+                    if s.skip_dump_record(&q) {
+                        return Ok(());
                     }
                     // Allow for both forks, copied keys and the merge buffers.
                     // Count repeated terms too, before interning any of them.

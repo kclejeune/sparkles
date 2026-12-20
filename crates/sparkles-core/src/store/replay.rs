@@ -217,7 +217,11 @@ impl Store {
             }
             let info = src.commit(seq);
             let mut wo = o.write.clone();
-            wo.message = src.annotation(seq).and_then(|a| a.message);
+            // A replay is a new publication and carries no request authority.
+            wo.message = src
+                .annotation(seq)
+                .and_then(|a| a.message)
+                .filter(|m| !m.starts_with(super::merge_requests::ANNOTATION));
             wo.author = src.commit_author(seq).or(wo.author);
             wo.cancel = wo.cancel.or_else(|| o.cancel.clone());
             wo.deadline = wo.deadline.or(o.deadline);
@@ -384,7 +388,8 @@ impl Store {
                 .map_or(CommitKind::Transaction, |commit| commit.kind);
             txn.opts.message = source
                 .annotation(seq)
-                .and_then(|annotation| annotation.message);
+                .and_then(|annotation| annotation.message)
+                .filter(|m| !m.starts_with(super::merge_requests::ANNOTATION));
             txn.opts.author = source
                 .commit_author(seq)
                 .or_else(|| options.write.author.clone());

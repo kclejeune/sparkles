@@ -603,7 +603,18 @@ impl std::fmt::Display for ManagedError {
     }
 }
 
+/// The runs graph has a permanent owner, independent of configurable owners.
+pub fn builtin(iri: &str) -> bool {
+    iri == crate::guard::RUNS_GRAPH
+}
+
 pub(crate) fn protected(iri: &str) -> Error {
+    if builtin(iri) {
+        return ManagedError::error(
+            ManagedErrorKind::Protected,
+            format!("only gated merges may write <{iri}>"),
+        );
+    }
     ManagedError::error(
         ManagedErrorKind::Protected,
         format!(
@@ -859,6 +870,9 @@ impl ManagedWrite {
     /// A registry this build cannot enforce answers `true` for every graph, so that a
     /// writer refuses rather than treats a graph as ordinary.
     pub fn managed_by_any(&self, graph: &str) -> bool {
+        if builtin(graph) {
+            return true;
+        }
         match &*self.state {
             ManagedState::Installed(i) => i.graphs.owner_of(graph).is_some(),
             ManagedState::Unavailable { .. } => true,
@@ -1194,6 +1208,9 @@ pub(crate) fn check_graphs(graphs: &[String]) -> Result<()> {
     }
     let mut seen = std::collections::HashSet::new();
     for g in graphs {
+        if builtin(g) {
+            return Err(protected(g));
+        }
         if g.len() > MAX_IRI_BYTES {
             return Err(Error::invalid(format!(
                 "a managed graph IRI is longer than {MAX_IRI_BYTES} bytes"
