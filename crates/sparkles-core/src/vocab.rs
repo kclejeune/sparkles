@@ -2357,33 +2357,14 @@ impl Vocab {
     /// then only the settled allocation. The callback runs while the scratch is live.
     pub fn get_with_controlled_capacity<T, E: From<crate::error::Error>>(
         &self,
-        VocabRank(id): VocabRank,
+        rank: VocabRank,
         grow: impl FnMut(usize, usize) -> Result<(), E>,
         settled: impl FnMut(usize) -> Result<(), E>,
-        mut read: impl FnMut(&[u8]) -> Result<T, E>,
+        read: impl FnMut(&[u8]) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
-        if id >= self.len {
-            return Ok(None);
-        }
-        let mut result = None;
-        let mut scratch = ControlledScratch {
-            grow,
-            settled,
-            checkpoint: |_| Ok(()),
-        };
-        let mut key = Vec::new();
-        let _timer = ioacct::timer(Phase::VocabRead);
-        self.decode_block_dispatch::<true, _, E>(
-            id as usize / FC_BLOCK,
-            1 << (id as usize % FC_BLOCK),
-            &mut key,
-            &mut scratch,
-            &mut |_, _, k, _| {
-                result = Some(read(k)?);
-                Ok(false)
-            },
-        )?;
-        Ok(result)
+        // Both paths must route a global rank to its Format 6 partition
+        // before consulting block offsets.
+        self.get_with_controlled_capacity_checked(rank, grow, settled, |_| Ok(()), read)
     }
 
     /// Read a key while its owner accounts for old and new scratch during growth,

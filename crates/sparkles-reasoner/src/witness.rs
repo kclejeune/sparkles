@@ -338,7 +338,9 @@ fn witness_key(terms: &crate::terms::Terms, raw: u64, held: &mut Held) -> anyhow
             .snap
             .generation
             .dvocab
-            .with(|vocab| copy(vocab.get(id.payload()).unwrap_or_default())),
+            .with_unlocked_key(id.payload(), copy)
+            .transpose()
+            .map(Option::unwrap_or_default),
         Tag::Vocab => {
             let scratch = std::cell::RefCell::new(Held::new(&budget));
             let vocab = &terms.snap.generation.vocab;
@@ -1319,7 +1321,12 @@ impl Witnesses {
     /// The witnesses of `t` as a reader sees them ([`Ann::report`]); the count is the
     /// number of kept supports. A fact of the base tier that no rule derives has its own
     /// quad as its only witness.
-    pub(crate) fn report_of(&self, c: &Closure, t: &Triple) -> Option<Annotation> {
+    pub(crate) fn report_with_keys(
+        &self,
+        c: &Closure,
+        t: &Triple,
+        [s, p, o]: &[Vec<u8>; 3],
+    ) -> Option<Annotation> {
         if let Some(a) = self.ann(t) {
             // the count is that of the kept witnesses; the unknown support only marks
             // the annotation truncated
@@ -1327,16 +1334,41 @@ impl Witnesses {
             r.count = r.witnesses.len() as i64;
             return Some(r);
         }
-        if !c.graph.contains(t) || kind(c, t) != Kind::Base {
+        if kind(c, t) != Kind::Base {
             return None;
         }
-        let w = Witness::new(vec![Atom::Fact(fact_key(c, t, self.held.budget()).ok()?)]);
+        // Probe the immutable snapshot directly. The base's memoized
+        // contains path can grow a retained lookup table under the slot lock.
+        // As in fact_key, choose the smallest key across all input copies.
+        let base = c.graph.base()?;
+        let mut smallest = None;
+        for g in base.iter_graph_ids() {
+            if base
+                .snap
+                .contains(&[Id(t[0]), Id(t[1]), Id(t[2]), g])
+                .ok()?
+            {
+                let graph = if g == Id::DEFAULT_GRAPH {
+                    None
+                } else {
+                    Some(c.terms.key_of(g.0)?)
+                };
+                let key = FactKey::of_keys(s, p, o, graph.as_deref());
+                smallest = Some(smallest.map_or(key, |old: FactKey| old.min(key)));
+            }
+        }
+        let w = Witness::new(vec![Atom::Fact(smallest?)]);
         Some(Annotation {
             count: 1,
             lineage: Vec::new(),
             witnesses: vec![w],
             truncated: hidden(c, self.opaque, t),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_of(&self, c: &Closure, t: &Triple) -> Option<Annotation> {
+        self.report_with_keys(c, t, &t.map(|id| c.terms.key_of(id).unwrap_or_default()))
     }
 
     /// The facts whose kept witnesses name the input quad `k`.

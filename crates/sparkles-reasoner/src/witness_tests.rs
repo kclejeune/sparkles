@@ -1194,6 +1194,15 @@ fn retained_witness_bytes_match_the_allocator_through_growth_and_removal() {
 
 #[test]
 fn large_literal_fact_key_is_refused_before_copying_and_releases_scratch() {
+    large_literal_fact_key(false);
+}
+
+#[test]
+fn compressed_large_literal_fact_key_admits_reconstruction_before_allocating() {
+    large_literal_fact_key(true);
+}
+
+fn large_literal_fact_key(compact: bool) {
     use crate::alloc_probe::peak_and_largest_of;
     use sparkles_core::id::term_key;
     let v = Vocab::new();
@@ -1206,6 +1215,22 @@ fn large_literal_fact_key_is_refused_before_copying_and_releases_scratch() {
         .unwrap();
     txn.commit().unwrap();
     let c = full(&v, crate::RDFS_RULES, &[t].into_iter().collect());
+    let (c, t) = if compact {
+        let keys = t.map(|i| c.terms.key_of(i).unwrap());
+        drop(c);
+        v.store.compact().unwrap();
+        let snap = v.store.snapshot();
+        let ids = keys.map(|k| snap.lookup_key(&k).unwrap().0);
+        assert_eq!(Id(ids[2]).tag(), sparkles_core::id::Tag::Vocab);
+        let base = Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+        (
+            Closure::new(Graph::with_base(Arc::new(base)), Terms::new(snap)).unwrap(),
+            ids,
+        )
+    } else {
+        assert_eq!(Id(t[2]).tag(), sparkles_core::id::Tag::Delta);
+        (c, t)
+    };
     let tight = Budget::new(Some(8192));
     let other = Held::try_new_exact(&tight, 4096).unwrap();
     let (err, _, largest) = peak_and_largest_of(|| fact_key(&c, &t, &tight).unwrap_err());
@@ -1218,7 +1243,7 @@ fn large_literal_fact_key_is_refused_before_copying_and_releases_scratch() {
     drop(other);
     assert_eq!(tight.used(), 0);
 
-    let enough = Budget::new(Some(1 << 20));
+    let enough = Budget::new(Some(2 << 20));
     let key = fact_key(&c, &t, &enough).unwrap();
     assert_eq!(
         key,
@@ -1231,4 +1256,103 @@ fn large_literal_fact_key_is_refused_before_copying_and_releases_scratch() {
     );
     assert!(enough.peak() >= object.len());
     assert_eq!(enough.used(), 0);
+}
+
+#[test]
+fn reentrant_parent_and_full_retained_budget_do_not_hide_an_unindexed_assertion() {
+    use crate::{Cache, Extras, Incremental, Profile, ReasonOptions, materialize_incremental};
+    use oxrdf::{Literal, NamedNode, Quad};
+    use sparkles_budget::{MemoryDomain, ParentRefused, Scope};
+    use sparkles_core::store::Store;
+    use std::sync::atomic::AtomicUsize;
+
+    let store = Store::in_memory(Default::default());
+    let subject = NamedNode::new("urn:subject").unwrap();
+    let t = oxrdf::Triple::new(
+        subject.clone(),
+        NamedNode::new("urn:unused").unwrap(),
+        Literal::new_simple_literal("x".repeat(256 << 10)),
+    );
+    let mut txn = store.write();
+    let q = txn
+        .encode_quad(
+            &Quad::new(
+                subject,
+                t.predicate.clone(),
+                t.object.clone(),
+                oxrdf::GraphName::DefaultGraph,
+            ),
+            &mut Default::default(),
+        )
+        .unwrap();
+    txn.insert(q).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(q[2].tag(), sparkles_core::id::Tag::Delta);
+
+    let full = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cache = Arc::new_cyclic(|weak: &std::sync::Weak<Cache>| {
+        let weak = weak.clone();
+        let full = full.clone();
+        let calls = calls.clone();
+        let parent = MemoryDomain::new().parent(
+            move |requested| {
+                if full.load(Ordering::SeqCst) {
+                    let cache = weak.upgrade().unwrap();
+                    // Fail immediately on a regression instead of hanging the suite.
+                    assert!(!cache.is_locked(), "reservation under the cache mutex");
+                    assert!(cache.kept().is_some());
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    return Err(ParentRefused::Limit {
+                        limit: 0,
+                        requested,
+                        scope: Scope::Retained,
+                    });
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+        Cache::default().with_retained_parent(Some(parent))
+    });
+    materialize_incremental(
+        &store,
+        &Profile::Rules("[r: (?s <urn:p> ?o) -> (?s <urn:q> ?o)]".into()),
+        &Extras::default(),
+        Incremental {
+            since: None,
+            cache: Some(&cache),
+        },
+        &ReasonOptions {
+            witnesses: Some(8),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, commit) = cache.kept().unwrap();
+    full.store(true, Ordering::SeqCst);
+    let got = cache.witnesses(&t).expect("the asserted fact is present");
+    assert_eq!(got.commit, commit);
+    let key = FactKey::of_terms(
+        &t.subject.clone().into(),
+        &t.predicate.clone().into(),
+        &t.object,
+        None,
+    );
+    assert_eq!(
+        got.annotation.witnesses,
+        [Witness::new(vec![Atom::Fact(key)])]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // A metered copy of this same delta key still goes through admission.
+    // Its parent re-enters the cache and refuses the copy.
+    let terms = Terms::new(store.snapshot());
+    let budget = Budget::with_parent(None, cache.retained_parent());
+    let mut scratch = Held::new(&budget);
+    let err = witness_key(&terms, q[2].0, &mut scratch).unwrap_err();
+    assert!(BudgetFailure::from_anyhow(&err).is_some());
+    assert!(calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(budget.used(), 0);
+    assert_eq!(cache.witnesses(&t).unwrap(), got);
 }

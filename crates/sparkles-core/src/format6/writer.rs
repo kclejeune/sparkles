@@ -286,6 +286,7 @@ mod tests {
         .partition(&mut m, 16, 2)
         .unwrap();
         fs::write(dir.join("meta.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(m.directory.as_ref().unwrap().partitions.len() > 1);
         let vocab = Vocab::open(dir).unwrap();
         let ranks = (0..n).collect::<Vec<_>>();
         let mut decoded = Vec::new();
@@ -297,6 +298,17 @@ mod tests {
         for r in ranks {
             assert_eq!(vocab.find_id(&key(r)), Some(id(r)));
             assert_eq!(vocab.get(VocabRank(r)), Some(key(r)));
+            // The root stores partition fences. The controlled decoder
+            // must use the owning partition's offsets and local rank.
+            let decoded = vocab
+                .get_with_controlled_capacity::<_, crate::Error>(
+                    VocabRank(r),
+                    |_, _| Ok(()),
+                    |_| Ok(()),
+                    |bytes| Ok(bytes.to_vec()),
+                )
+                .unwrap();
+            assert_eq!(decoded, Some(key(r)));
             assert_eq!(vocab.rank(id(r)), Some(VocabRank(r)));
             assert_eq!(vocab.rank(Id(id(r).0 - 1)), None);
         }
