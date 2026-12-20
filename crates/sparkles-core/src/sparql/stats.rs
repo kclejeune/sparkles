@@ -32,6 +32,28 @@ use parking_lot::Mutex;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::sync::{Arc, Weak};
 
+/// Maximum quads per fixed subject or object across all graphs. Filtering and
+/// projection cannot increase it. A delta can, so only use unmodified bases.
+pub(super) fn max_degree(ctx: &super::ctx::Ctx, p: u64, component: usize) -> Option<u64> {
+    if !ctx.opt.node_sets || !ctx.snap.delta.is_empty() {
+        return None;
+    }
+    let links = ctx
+        .snap
+        .generation
+        .stats
+        .correlations
+        .get()?
+        .links
+        .as_ref()?;
+    let (_, out, inn) = links.degrees[links.degrees.binary_search_by_key(&p, |x| x.0).ok()?];
+    match component {
+        crate::index::S if out > 0 => Some(out),
+        crate::index::O if inn > 0 => Some(inn),
+        _ => None,
+    }
+}
+
 /// Rows a scan reads in the time of one index probe, for weighing a correction that
 /// probes the index against the scan it replaces. A probe measured at 30 to 60 rows of a
 /// run-counting scan; the lower end is taken because later queries at the same snapshot
@@ -142,7 +164,7 @@ pub struct CountCache {
     uid: u64,
     counts: Mutex<FxHashMap<CountKey, Arc<Counts>>>,
     sampled: Mutex<FxHashMap<String, super::sample::Sampled>>,
-    probed: Mutex<FxHashMap<String, Option<super::keyprobe::Measure>>>,
+    probed: Mutex<FxHashMap<super::keyprobe::ProbeKey, super::keyprobe::CachedCounts>>,
     /// non-owning cache of the named graphs each read rule of a graph view sees (see
     /// [`crate::access::GraphAccess::visible_named`]); entries live only while a caller
     /// holds the `Arc<Vec<Id>>`
@@ -227,13 +249,19 @@ impl CountCache {
         m.insert(k, s);
     }
 
-    /// What probing a pattern for the values of a small input measured, by both.
-    #[allow(clippy::option_option)]
-    pub(super) fn probed(&self, k: &str) -> Option<Option<super::keyprobe::Measure>> {
-        self.probed.lock().get(k).copied()
+    /// Counts aligned to the sampled keys, including fixed-subject stars.
+    pub(super) fn probed(
+        &self,
+        k: &super::keyprobe::ProbeKey,
+    ) -> Option<super::keyprobe::CachedCounts> {
+        self.probed.lock().get(k).cloned()
     }
 
-    pub(super) fn set_probed(&self, k: String, m: Option<super::keyprobe::Measure>) {
+    pub(super) fn set_probed(
+        &self,
+        k: super::keyprobe::ProbeKey,
+        m: super::keyprobe::CachedCounts,
+    ) {
         let mut p = self.probed.lock();
         if p.len() >= Self::ENTRIES {
             p.clear();

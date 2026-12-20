@@ -15,7 +15,7 @@
 //! be summed over the sets that hold it. They are counted after the permutations are
 //! written, in one pass over SPO and OPS together, both sorted on the node. The same cap
 //! and remainder apply to them. Past the candidate limit, a second pass counts the
-//! signatures with the most nodes by a sketch (see [`node_sets_seen`]). The limit
+//! signatures with the most nodes by a sketch (see [`node_sets_with_links`]). The limit
 //! falls from [`MAX_NODE_SETS_SEEN`] to [`MAX_NODE_SETS`] when the subject pass
 //! exhausts its byte allowance. It does not depend on the thread count.
 //!
@@ -39,7 +39,8 @@ use std::path::Path;
 
 /// The version of `correlations` this build writes and reads (see
 /// [`crate::formats::PLANNER_STATISTICS`]).
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+pub(crate) mod links;
 
 /// Node sets kept at most, those of the most nodes.
 pub const MAX_NODE_SETS: usize = MAX_CHARSETS;
@@ -182,12 +183,18 @@ pub struct Correlations {
     pub node_sets: super::Sets,
     /// the nodes whose node sets are not in `node_sets`
     pub node_rest: Rest,
+    /// Absent on v1 generations and after an incremental update of the sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<links::Links>,
 }
 
 impl Correlations {
     /// Bytes this holds beyond its own size.
     pub fn heap_bytes(&self) -> u64 {
-        self.subject_rest.heap_bytes() + self.node_rest.heap_bytes() + self.node_sets.heap_bytes()
+        self.subject_rest.heap_bytes()
+            + self.node_rest.heap_bytes()
+            + self.node_sets.heap_bytes()
+            + self.links.as_ref().map_or(0, links::Links::heap_bytes)
     }
 }
 
@@ -233,11 +240,11 @@ impl CorrelationSlot {
     pub fn refusal(&self) -> Option<String> {
         match self {
             CorrelationSlot::Refused(0) => Some(format!(
-                "stats.json: correlations have no version; Sparkles {} reads version {VERSION}",
+                "stats.json: correlations have no version; Sparkles {} reads versions 1 and {VERSION}",
                 crate::formats::SPARKLES_VERSION
             )),
             CorrelationSlot::Refused(v) => Some(format!(
-                "stats.json: correlations have version {v}; Sparkles {} reads version {VERSION}, \
+                "stats.json: correlations have version {v}; Sparkles {} reads versions 1 and {VERSION}, \
                  so the planner does without them until the next full compaction writes them again",
                 crate::formats::SPARKLES_VERSION
             )),
@@ -296,13 +303,15 @@ impl<'de> Visitor<'de> for SlotVisitor {
         while let Some(k) = m.next_key::<String>()? {
             if k == "version" {
                 let v: u32 = m.next_value()?;
-                if v != VERSION {
+                if !crate::formats::PLANNER_STATISTICS.reads(v) {
                     while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
                     return Ok(CorrelationSlot::Refused(v));
                 }
                 version = Some(v);
                 for (k, value) in early.drain(..) {
-                    set_member(&mut c, &k, value).map_err(de::Error::custom)?;
+                    if k != "links" || v == VERSION {
+                        set_member(&mut c, &k, value).map_err(de::Error::custom)?;
+                    }
                 }
                 continue;
             }
@@ -314,6 +323,7 @@ impl<'de> Visitor<'de> for SlotVisitor {
                 "subjectRest" => c.subject_rest = m.next_value()?,
                 "nodeSets" => c.node_sets = m.next_value()?,
                 "nodeRest" => c.node_rest = m.next_value()?,
+                "links" if version == Some(VERSION) => c.links = m.next_value()?,
                 // members added later within this version are additive
                 _ => {
                     m.next_value::<IgnoredAny>()?;
@@ -323,6 +333,9 @@ impl<'de> Visitor<'de> for SlotVisitor {
         match version {
             Some(v) => {
                 c.version = v;
+                if v == 1 {
+                    c.links = None;
+                }
                 Ok(CorrelationSlot::Present(Box::new(c)))
             }
             None => Ok(CorrelationSlot::Refused(0)),
@@ -335,6 +348,7 @@ fn set_member(c: &mut Correlations, k: &str, v: serde_json::Value) -> serde_json
         "subjectRest" => c.subject_rest = serde_json::from_value(v)?,
         "nodeSets" => c.node_sets = serde_json::from_value(v)?,
         "nodeRest" => c.node_rest = serde_json::from_value(v)?,
+        "links" => c.links = serde_json::from_value(v)?,
         _ => {}
     }
     Ok(())
@@ -475,6 +489,7 @@ impl Piece {
 /// signature, and a second pass counts exactly the `seen` signatures with the most nodes
 /// by the sketch, ties broken by a stable hash of the signature. Either way every kept
 /// signature holds all its nodes and the remainder all the others.
+#[cfg(test)]
 pub(crate) fn node_sets_seen(
     dir: &Path,
     rdf_type: Option<u64>,
@@ -482,10 +497,30 @@ pub(crate) fn node_sets_seen(
     seen: usize,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(Vec<CharSet>, Rest)> {
+    node_sets_with_links(dir, rdf_type, threads, seen, &[], interrupted)
+        .map(|(sets, rest, _)| (sets, rest))
+}
+
+pub(crate) fn node_sets_with_links(
+    dir: &Path,
+    rdf_type: Option<u64>,
+    threads: usize,
+    seen: usize,
+    predicates: &[super::PredicateStat],
+    interrupted: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<(Vec<CharSet>, Rest, links::Links)> {
     // Streaming compaction also reserves its binding parent allowance.
     // Keep a local ceiling even when the caller supplies no parent.
     let plan = memory::BuildPlan::new(&mut super::BuildOptions::default())?;
-    node_sets_budgeted(dir, rdf_type, threads, seen, plan.bytes, interrupted)
+    node_sets_budgeted(
+        dir,
+        rdf_type,
+        threads,
+        seen,
+        plan.bytes,
+        predicates,
+        interrupted,
+    )
 }
 
 pub(super) fn node_sets_budgeted(
@@ -494,8 +529,9 @@ pub(super) fn node_sets_budgeted(
     threads: usize,
     seen: usize,
     bytes: usize,
+    predicates: &[super::PredicateStat],
     interrupted: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<(Vec<CharSet>, Rest)> {
+) -> Result<(Vec<CharSet>, Rest, links::Links)> {
     let spo = Columns::open(dir, Perm::Spo, bytes / 10)?;
     let ops = Columns::open(dir, Perm::Ops, bytes / 10)?;
     let pool = memory::pool(bytes / 2);
@@ -534,7 +570,12 @@ pub(super) fn node_sets_budgeted(
         .reserve((width * Sketch::ROWS * size_of::<std::sync::atomic::AtomicU64>()) as u64)
         .map_err(memory::refused)?;
     let sketch = Sketch::new(width);
+    let _link_credit = pool
+        .reserve(links::scratch(rows / 2, predicates.len()))
+        .map_err(memory::refused)?;
+    let sample = links::Sample::new(&spo, rows / 2, predicates, interrupted)?;
     let first = count_pass(
+        Some(&sample),
         &spo,
         &ops,
         &ranges,
@@ -550,6 +591,7 @@ pub(super) fn node_sets_budgeted(
         Ok(done) => done,
         // more signatures than `seen`: count again, the best-ranked by the sketch
         Err(()) => match count_pass(
+            None,
             &spo,
             &ops,
             &ranges,
@@ -567,7 +609,9 @@ pub(super) fn node_sets_budgeted(
     };
     let mut rest = rest;
     let kept = keep_top(sets, MAX_NODE_SETS, &mut rest);
-    Ok((kept, rest.finish()))
+    interrupted()?;
+    let links = sample.finish(&kept);
+    Ok((kept, rest.finish(), links))
 }
 
 /// One pass of the node count over `ranges` on `threads` threads, admitting signatures by
@@ -577,6 +621,7 @@ pub(super) fn node_sets_budgeted(
 /// signatures it admits whatever the order of the nodes.
 #[allow(clippy::too_many_arguments)]
 fn count_pass(
+    sample: Option<&links::Sample>,
     spo: &Columns,
     ops: &Columns,
     ranges: &[(u64, Option<u64>)],
@@ -608,7 +653,17 @@ fn count_pass(
                         };
                         interrupted()?;
                         count_piece(
-                            spo, ops, lo, hi, rdf_type, &admitted, fill, &mut worst, &mut acc,
+                            spo,
+                            ops,
+                            lo,
+                            hi,
+                            rdf_type,
+                            &admitted,
+                            fill,
+                            &mut worst,
+                            &mut acc,
+                            sample,
+                            interrupted,
                         )?;
                     }
                 })
@@ -793,14 +848,22 @@ fn count_piece(
     fill: Option<&Sketch>,
     worst: &mut Option<Ranked>,
     acc: &mut Piece,
+    sample: Option<&links::Sample>,
+    interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
+    let mut visit = sample.map(|s| s.visit(lo));
     let inside = |x: u64| x >= lo && hi.is_none_or(|h| x < h);
     let mut s = Rows::new(spo, blocks_of(spo, lo, hi), &[0, 1, 2]);
     let mut o = Rows::new(ops, blocks_of(ops, lo, hi), &[0, 1]);
     let (mut sr, mut or) = ([0u64; 3], [0u64; 3]);
     // the next row of each in the piece's range, skipping those before it
-    let adv = |r: &mut Rows, k: &mut [u64; 3]| -> Result<bool> {
+    let mut steps = 0usize;
+    let mut adv = |r: &mut Rows, k: &mut [u64; 3]| -> Result<bool> {
         loop {
+            steps += 1;
+            if steps.is_multiple_of(4096) {
+                interrupted()?;
+            }
             if !r.next(k)? {
                 return Ok(false);
             }
@@ -830,6 +893,9 @@ fn count_piece(
         }
         tally.signature(&mut items, &mut counts);
         tally.clear();
+        if let Some(f) = &mut visit {
+            f(node, &items, &counts);
+        }
         if items.is_empty() {
             continue;
         }
@@ -1070,6 +1136,24 @@ pub fn check(s: &super::Stats, c: &Correlations) -> Option<String> {
         }
         None
     };
+    if let Some(links) = &c.links
+        && (links.degrees.windows(2).any(|w| w[0].0 >= w[1].0)
+            || links.degrees.iter().any(|&(p, a, b)| {
+                s.predicate(p)
+                    .is_none_or(|stat| a == 0 || b == 0 || a.max(b) > stat.count)
+            })
+            || links
+                .pairs
+                .iter()
+                .any(|&(_, a, b, n)| a.max(b) as usize >= c.node_sets.len() || n == 0)
+            || links.pairs.windows(2).any(|w| {
+                let key = |(p, a, b, _)| (p, a, b);
+                key(w[0]) >= key(w[1])
+            })
+            || links.pairs.iter().map(|x| u64::from(x.3)).sum::<u64>() > u64::from(links.sampled))
+    {
+        return Some("malformed characteristic pairs or predicate degrees".into());
+    }
     sets("subject", &s.charsets)
         .or_else(|| sets("node", &c.node_sets))
         .or_else(|| rest("subject", &c.subject_rest))

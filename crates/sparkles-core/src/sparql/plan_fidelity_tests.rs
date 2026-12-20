@@ -681,3 +681,81 @@ fn a_spilling_distinct_over_order_by_has_one_plan_in_every_mode() {
     assert_eq!(expected, plain);
     assert_eq!(rows(ExecutionMode::Streaming), expected);
 }
+
+#[test]
+fn identical_restricted_subqueries_share_their_domain() {
+    let store = store_with(&users(1600), StoreOptions::default());
+    let q = "SELECT * WHERE {
+        { SELECT ?u WHERE { ?u ex:group ex:g3 } }
+        { SELECT ?u WHERE { ?u ex:group ex:g3 } }
+    }";
+    let run = |domain_estimates| {
+        let options = QueryOptions {
+            optimizations: Some(Optimizations {
+                domain_estimates,
+                probed_keys: false,
+                characteristic_sets: false,
+                ..Optimizations::ALL
+            }),
+            no_cache: true,
+            ..opts()
+        };
+        let result = query(store.snapshot(), q, &options).unwrap();
+        let estimate = nodes(result.plan())
+            .into_iter()
+            .find(|n| n.operator.contains("Join"))
+            .unwrap()
+            .estimated_rows;
+        (result.len(), estimate)
+    };
+    let (rows, estimate) = run(true);
+    assert_eq!((rows, estimate), run(false));
+    assert!(
+        rows > 180 && (estimate - rows as f64 * 0.7).abs() < 1.0,
+        "{rows}, {estimate}"
+    );
+}
+
+#[test]
+fn degree_cap_is_directional_and_does_not_survive_a_join() {
+    use super::plan::{GraphFilter, Kind, Node, ScanSpec, domain};
+    use crate::index::Perm;
+    let store = store_with(
+        "@prefix ex: <http://ex.org/> .
+        ex:a ex:p ex:x,ex:y,ex:z . ex:b ex:p ex:x .",
+        StoreOptions::default(),
+    );
+    let ctx = super::ctx::Ctx::new(store.snapshot());
+    let p = ctx.snap.generation.stats.predicates[0].p;
+    let mut scan = Node::leaf(
+        Kind::Scan(ScanSpec {
+            perm: Perm::Pso,
+            prefix: vec![p],
+            cols: vec![(1, 0), (2, 1)],
+            eqs: vec![],
+            graph: GraphFilter::Default,
+            graph_col: 3,
+            dedup: false,
+            src: None,
+        }),
+        vec![0, 1],
+        4.0,
+        String::new(),
+    );
+    let input = Node::leaf(Kind::Empty, vec![0], 10.0, String::new());
+    let mut wild = input.clone();
+    wild.certain.clear();
+    scan.dist.insert(0, 1.0);
+    let out = domain(&ctx, &scan, 0);
+    let inn = domain(&ctx, &scan, 1);
+    assert_eq!(out.cap(10.0, 100.0), 30.0);
+    assert_eq!(inn.cap(10.0, 100.0), 20.0);
+    assert_eq!(out.merge(inn).cap(10.0, 100.0), 100.0);
+    let mut large = scan.clone();
+    large.est = 1000.0;
+    assert_eq!(
+        super::plan::join_est_with(&large, &input, &[0], &ctx).0,
+        30.0
+    );
+    assert!(super::plan::join_est_with(&large, &wild, &[0], &ctx).0 > 30.0);
+}

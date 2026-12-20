@@ -317,7 +317,7 @@ pub const PLANNER_STATISTICS: FileKind = FileKind {
     marker: "`version` of the member `correlations`; another version is not used and is rebuilt at the next full compaction",
     class: Class::Derived,
     writes: crate::builder::correlations::VERSION,
-    reads: &[1],
+    reads: &[1, 2],
 };
 
 /// Subject and node sets referenced by the planner summary. Although derived,

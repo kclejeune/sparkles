@@ -46,7 +46,7 @@ const PART_ROWS: usize = 8192;
 
 /// Build sides with fewer rows have one partition, built on one thread: their table fits
 /// in the caches anyway, and handing pieces to other threads costs more than it saves.
-const PART_MIN: usize = 1 << 16;
+const PART_MIN: usize = 4 * PROBE_PIECE;
 
 /// Probe rows per parallel piece of an eager join, and the pairs one call of the probe
 /// loop returns to it before the output is checked against the budget.

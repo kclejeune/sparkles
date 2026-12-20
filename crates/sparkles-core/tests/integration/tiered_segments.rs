@@ -208,6 +208,8 @@ fn switch_upload_receipt_evict_reopen_plan_write_and_fetch() {
         q,
         "SELECT ?s WHERE { ?s <urn:p> ?o . ?t <urn:p> ?o FILTER(?o=<urn:x>) }",
         "SELECT ?g WHERE { GRAPH ?g {} }",
+        "SELECT * WHERE { <urn:s> <urn:p> ?x . ?y <urn:p> ?x . ?y <urn:q> ?z }",
+        "SELECT * WHERE { { SELECT ?x WHERE { ?s <urn:p> ?x . ?s <urn:q> ?o } } ?t <urn:p> ?x }",
     ] {
         explain(snap.clone(), source, &Default::default()).unwrap();
     }

@@ -1,6 +1,6 @@
 # X15: Join algorithms and estimation
 
-> **Status:** implemented in part (Phase 1 estimation).
+> **Status:** implemented in part.
 >
 > **Roadmap:** [item 454](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -91,8 +91,73 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
-The first phase of *correlation-aware cardinality estimation* is built, and the other
-phases are not. [Item 454](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks the remaining work.
+The planner shares estimates across greedy search, dense dynamic programming and
+DPccp. The binary plan that competes with a leapfrog triejoin uses the same estimates.
+A bound trie level also limits the estimated branching at later levels by its degree.
+Factorized aggregation carries branch multiplicities through qualifying inner joins.
+Adaptive replanning, general factorized results and reachability indexing remain open. [Item 454](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks the remaining work.
+
+### Join estimation and execution in E12
+
+Full builds and full compactions write version 2 of the derived `correlations`
+member of `stats.json`. Readers also accept version 1 and generations without
+correlations. An unknown version drops only this member and records a diagnostic.
+Reader 17 keeps the subject and node sets in version 1 of `stats.bin`. The
+first eligible pair query indexes the mapped node records by ordinal. The
+generation retains four bytes per record, at most 128 KiB. Later plans read
+weights directly without walking the family or decoding owned sets.
+A partial compaction that changes the sets drops the optional `links` field because
+its set numbers and degree maxima may have changed. The next full compaction rebuilds it.
+
+The builder samples at most 32,768 equally spaced quads in SPO order. Workers
+identify the endpoint signatures during the node pass. After ranking the sets,
+the builder groups sampled links by predicate and the two retained set numbers.
+For a link with a spoke at each end, the planner corrects the two marginal
+estimates by the ratio of their joint mean fanout to the product of their means.
+It prepares up to 32 corrections per group and visits at most 65,536 pair entries.
+Links whose endpoints occur in discarded sets keep the ordinary estimate. An
+incoming `rdf:type` item requires evidence of dependence from a pair.
+The node pass also records the largest incoming and outgoing degrees for the first
+32,768 predicates in ID order. On an unchanged snapshot a join on a certainly
+bound key against a single pattern cannot exceed the other input's rows times
+that degree. Neither statistic determines which result rows to return.
+
+The extra build pass reads the SPO columns of sampled blocks. Its temporary
+vectors have a bounded reservation. The generation retains the pair counts
+and degrees, and planner summaries carry the fixed term and direction with
+the restricted predicate. When both sides have the same restriction the
+planner uses their own distinct counts. Dense DP reuses the input masks from
+preparation to visit only inputs that bind the split key. Scan masks and
+probe signatures no longer allocate temporary column lists per lookup.
+
+Key probes share two general reads and eight single-column reads inside
+unfiltered prefixes per group. They admit up to 512 block visits and 16,384
+inspected rows. Before reading a target, the planner checks all sampled keys
+against the remaining block budget using index metadata. A target that needs
+too many blocks leaves the budget intact. A group pins admitted columns for
+reuse. A single-graph base can use prefix counts with a pending delta, checking
+the graph of each relevant insert. Snapshot cache entries store up to 32
+counts and the change in the group's budget, including the admitted columns.
+A hit consumes the same budget as a miss. Graph filters with more than 256
+IDs skip probing to bound signature comparisons during join ordering.
+
+Large scans can contribute the first keys of evenly spaced blocks. Other samples read bounded prefixes, including projected
+scans and two-scan joins on the sampled variable. A probe of a fixed subject's
+objects keeps per-key counts to weight each subsequent spoke by earlier matches.
+The query reserves memory for the probe map, signatures, targets and count
+vectors until the join order is chosen. Execution can reuse that memory.
+Graph filters, equalities and merged-graph duplicate removal apply to the sample.
+An incomplete count of a target, an unsupported subplan or a snapshot with cold
+ranges leaves the fallback estimates in place. Probes run under `LocalOnly`.
+Point substitution keeps the scan when its permutation has cold ranges because
+the planner needs an exact binding to replace the variable.
+
+Short hash builds and probes stay sequential below 131,072 rows. Run-count
+joins avoid parallel partitioning for fewer than four overlapping blocks.
+The Intel checks for changed plans, planning costs and thread thresholds
+remain open. The measurements below refer to the earlier estimators.
+
+### Initial characteristic sets and key probes
 
 * **Subject sets with a remainder.** A bulk load or compaction keeps 32,768 subject
   characteristic sets instead of 10,000 and counts the subjects outside them as one
@@ -108,7 +173,7 @@ phases are not. [Item 454](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-
   also restricts such a variable by a constant object, a subquery or a VALUES table, a
   join over its outgoing items alone is estimated from the subject sets, which take the
   restriction to be independent, and other joins keep the estimate from distinct values.
-  This is the characteristic-pair idea reduced to the join node. Pairs keyed by both ends' sets are not built.
+  This first estimator used only the sets of the join node.
 * **Same sets at any thread count.** The node pass keeps the same sets at any thread
   count, so a load of data without blank nodes writes the same `stats.json` at any
   thread count. A load numbers blank nodes in the order its parser threads meet them, so
@@ -128,9 +193,9 @@ phases are not. [Item 454](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-
 * **Zero hits in a key sample.** A sample that finds no rows, without covering every
   distinct value of the small input, keeps a share of `1 / (k + 2)` of the `k` values
   probed instead of an empty join.
-* **Format.** The member `correlations` of `stats.json` has its own version, 1, the
-  derived kind `planner-statistics`. A member of another version is refused with a
-  recorded reason that `sparkles check` reports, and the planner estimates without it.
+* **Format.** The first implementation wrote version 1 of the derived
+  `planner-statistics` member. The checker reports the reason for refusing an unknown
+  version, and the planner estimates without it.
 * **Switches.** `set_remainders`, `node_sets` and `key_backoff` turn the parts off.
 
 The q-error of a plan node is `max(est, act) / min(est, act)`, both at least one row,
@@ -288,9 +353,7 @@ removes that effect. The cold cost of the first query stays, and item 708 looks 
 The [synthetic results](https://github.com/kclejeune/sparkles/blob/516bb77459c0c38b1a68622f283c4632fbea6b3c/docs/benchmarks/synthetic/RESULTS.md#execution-mode-of-quick-texts-in-fresh-servers)
 give the measurements.
 
-Sampling of sources above 1,024 rows and of subplans, degree caps and full
-characteristic pairs are deferred to items 698, 699 and 697. The
-measurements above leave the far-end restrictions of a link and the overestimates of
+These measurements left the far-end restrictions of a link and the overestimates of
 empty joins as the largest remaining errors, which samples of large sources would not
 change.
 

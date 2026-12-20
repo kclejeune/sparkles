@@ -1453,7 +1453,7 @@ pub struct Ctx {
     pub(super) stars: parking_lot::Mutex<FxHashMap<VarId, super::charsets::StarVar>>,
     /// the small input of a variable and the patterns probed with its values (see
     /// [`super::keyprobe`])
-    pub(super) probes: parking_lot::Mutex<FxHashMap<VarId, super::keyprobe::VarProbe>>,
+    pub(super) probes: parking_lot::Mutex<Option<FxHashMap<VarId, super::keyprobe::VarProbe>>>,
     // Keep callback bookkeeping after the ordinary execution fields. The registry
     // stays first so its user-owned callbacks keep their existing drop order.
     pub(crate) extension_failure: Option<super::extensions::Failure>,

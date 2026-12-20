@@ -305,21 +305,9 @@ fn refresh_join_metadata(ctx: &Ctx, node: &mut Node) {
             .collect::<Vec<_>>()
             .join(" ")
     );
-    let l_est = node.children[0].est.max(1.0);
-    let r_est = node.children[1].est.max(1.0);
-    let l_dist: f64 = shared
-        .iter()
-        .map(|k| node.children[0].d(*k).max(1.0))
-        .product();
-    let r_dist: f64 = shared
-        .iter()
-        .map(|k| node.children[1].d(*k).max(1.0))
-        .product();
-    let est = (l_est * r_est / l_dist.max(r_dist).max(1.0)).max(1.0);
-    let mut dist = node.children[0].dist.clone();
-    for (&v, &d) in &node.children[1].dist {
-        dist.entry(v).and_modify(|e| *e = e.min(d)).or_insert(d);
-    }
+    let (left, right) = (&node.children[0], &node.children[1]);
+    let (est, model) = super::plan::join_est_with(left, right, &shared, ctx);
+    let dist = super::plan::merge_dist(left, right, est, model);
     node.kind = Kind::Join { algo, keys: shared };
     node.vars = vars;
     node.certain = certain;
@@ -395,6 +383,8 @@ fn partition_dead_probes(
         }
         let probe_distinct = probe_distinct_keys(ctx, &p.scan, key, probe_rows);
         let probe_fanout = (probe_rows / probe_distinct.max(1.0)).max(1.0);
+        let probe_fanout = super::plan::degree(ctx, &p.scan, key)
+            .map_or(probe_fanout, |max| probe_fanout.min(max as f64));
         let matched_rows = driver_keys * probe_fanout;
         if probe_fanout > 1.25 && probe_rows <= matched_rows * 4.0 {
             dead[i] = true;

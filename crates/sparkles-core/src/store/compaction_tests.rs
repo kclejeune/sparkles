@@ -1226,6 +1226,21 @@ fn compare_partial_and_full(p: Store, f: Store, round: &str) -> (Store, Store) {
     assert_eq!(rf.mode, "full", "{round}: {rf:?}");
     assert_eq!(rp.quads, rf.quads, "{round}");
     assert!(p.snapshot().delta.is_empty());
+    let has_links = |s: &Store| {
+        s.snapshot()
+            .generation
+            .stats
+            .correlations
+            .get()
+            .is_some_and(|c| c.links.is_some())
+    };
+    assert!(
+        !has_links(&p),
+        "partial update retained stale links in {round}"
+    );
+    if rf.quads != 0 {
+        assert!(has_links(&f), "missing rebuilt links in {round}");
+    }
     assert_eq!(dump(&p), dump(&f), "{round}");
     assert_eq!(diff_answers(&p), diff_answers(&f), "{round}");
     assert_eq!(stats_terms(&p), stats_terms(&f), "{round}");

@@ -4857,6 +4857,7 @@ mod streaming_full {
                     .saturating_mul(per_worker_table_bytes)
                     .saturating_add(worker_sig_items.saturating_mul(16));
                 let want = sketch_bytes
+                    .saturating_add(correlations::links::scratch(rows, stats.predicates.len()))
                     .saturating_add(shared_sets_bytes)
                     .saturating_add(worker_sets_bytes)
                     .saturating_add(pieces.saturating_mul(per_piece_rest))
@@ -4871,11 +4872,12 @@ mod streaming_full {
                     Err(e) => return Err(e),
                 }
             }
-            let (sets, rest) = correlations::node_sets_seen(
+            let (sets, rest, links) = correlations::node_sets_with_links(
                 dir,
                 rdf_type,
                 node_sets_threads,
                 node_sets_seen,
+                &stats.predicates,
                 &|| interrupt(),
             )?;
             // Account for the exact physical capacities of returned vectors (including `keep_top`'s
@@ -4891,11 +4893,13 @@ mod streaming_full {
                         })
                         .sum::<u64>(),
                 )
-                .saturating_add(rest.heap_bytes());
+                .saturating_add(rest.heap_bytes())
+                .saturating_add(links.heap_bytes());
             drop(node_sets_guard);
             stats_guard.try_admit_binding_only(node_retained_bytes)?;
             c.node_sets = sets.into();
             c.node_rest = rest;
+            c.links = Some(links);
         }
 
         let patterns = match patterns {

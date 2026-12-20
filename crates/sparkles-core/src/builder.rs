@@ -1179,16 +1179,18 @@ impl Builder {
         if let Some(c) = stats.correlations.get_mut() {
             self.interrupted()?;
             self.report("counting node sets");
-            let (sets, rest) = correlations::node_sets_budgeted(
+            let (sets, rest, links) = correlations::node_sets_budgeted(
                 &self.dir,
                 rdf_type,
                 self.opts.threads,
                 node_sets_seen,
                 available,
+                &stats.predicates,
                 &|| self.interrupted(),
             )?;
             c.node_sets = sets.into();
             c.node_rest = rest;
+            c.links = Some(links);
             self.phase_done("node sets");
         }
         let reifiers = if rdf_reifies.is_some() {
