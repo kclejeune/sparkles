@@ -214,6 +214,44 @@ mod tests {
     }
 
     #[test]
+    fn grouped_update_releases_idle_main_and_branch_after_last_reader() {
+        for branch in [false, true] {
+            for iterate in [false, true] {
+                let (_dir, catalog, epoch) = deferred();
+                catalog.wake_registered("ds", epoch, |_| Ok(())).unwrap();
+                let ds = catalog.get("ds").unwrap();
+                let open = ds.state().open_id;
+                let target = if branch {
+                    ds.create_branch("dev", &Default::default()).unwrap();
+                    ds.branch("dev").unwrap()
+                } else {
+                    ds.clone()
+                };
+                assert!(target.store().groups_commits());
+                let id = target.store().branch_id();
+                let member = target.state().open_id;
+                target
+                    .update("INSERT DATA { <urn:s> <urn:p> <urn:o> }")
+                    .unwrap();
+                let iter = iterate.then(|| target.quads(None, None, None, None));
+                drop((target, ds));
+                let unload = || {
+                    if branch {
+                        catalog.get("ds").unwrap().unload_branch("dev", id, member)
+                    } else {
+                        catalog.unload_idle("ds", open, |_, _| {}).unwrap()
+                    }
+                };
+                if let Some(iter) = iter {
+                    assert!(!unload());
+                    drop(iter);
+                }
+                assert!(unload(), "branch={branch}, iterate={iterate}");
+            }
+        }
+    }
+
+    #[test]
     fn format6_quad_iterators_and_detached_snapshots_survive_catalog_moves() {
         for partial in [false, true] {
             let (_dir, catalog, epoch) = deferred();

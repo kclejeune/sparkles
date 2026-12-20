@@ -4479,7 +4479,16 @@ impl Store {
 
     fn has_reader_leases(&self, owns_views_worker: bool) -> bool {
         Arc::strong_count(&self.history_origin.readers) != 1
-            || Arc::strong_count(&self.current.load_full()) > 2
+            || self.try_lock_writer_mutex().is_none_or(|writer| {
+                // A completed group can retain its published head until the
+                // next writer. Only that identical Arc is an internal owner.
+                let head = self.current.load_full();
+                let staged = writer
+                    .staged
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, &head));
+                Arc::strong_count(&head) > 2 + usize::from(staged)
+            })
             || self.replay_fences.has_any()
             || self.commits.receiver_count() > usize::from(owns_views_worker)
             || self.history.as_ref().is_some_and(|history| {
