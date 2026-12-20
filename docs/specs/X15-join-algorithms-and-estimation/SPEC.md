@@ -102,9 +102,10 @@ Adaptive replanning, general factorized results and reachability indexing remain
 Full builds and full compactions write version 2 of the derived `correlations`
 member of `stats.json`. Readers also accept version 1 and generations without
 correlations. An unknown version drops only this member and records a diagnostic.
-Reader 17 keeps the subject and node sets in version 1 of `stats.bin`. Pair
-planning indexes borrowed rows in temporary query memory and reads the weights
-in place. It leaves the generation's decoded node-set cache empty.
+Reader 17 keeps the subject and node sets in version 1 of `stats.bin`. The
+first eligible pair query indexes the mapped node records by ordinal. The
+generation retains four bytes per record, at most 128 KiB. Later plans read
+weights directly without walking the family or decoding owned sets.
 A partial compaction that changes the sets drops the optional `links` field because
 its set numbers and degree maxima may have changed. The next full compaction rebuilds it.
 
@@ -129,15 +130,18 @@ planner uses their own distinct counts. Dense DP reuses the input masks from
 preparation to visit only inputs that bind the split key. Scan masks and
 probe signatures no longer allocate temporary column lists per lookup.
 
-Key probes share a limit of two logical block reads, 512 block visits and
-16,384 inspected rows per group. A group pins admitted columns for reuse.
-Interior blocks of an unfiltered predicate need just the key column. A
-single-graph base can use prefix counts with a pending delta, checking
+Key probes share two general reads and eight single-column reads inside
+unfiltered prefixes per group. They admit up to 512 block visits and 16,384
+inspected rows. Before reading a target, the planner checks all sampled keys
+against the remaining block budget using index metadata. A target that needs
+too many blocks leaves the budget intact. A group pins admitted columns for
+reuse. A single-graph base can use prefix counts with a pending delta, checking
 the graph of each relevant insert. Snapshot cache entries store up to 32
 counts and the change in the group's budget, including the admitted columns.
 A hit consumes the same budget as a miss. Graph filters with more than 256
-IDs skip probing to bound signature comparisons during join ordering. Large scans can contribute the first keys of
-evenly spaced blocks. Other samples read bounded prefixes, including projected
+IDs skip probing to bound signature comparisons during join ordering.
+
+Large scans can contribute the first keys of evenly spaced blocks. Other samples read bounded prefixes, including projected
 scans and two-scan joins on the sampled variable. A probe of a fixed subject's
 objects keeps per-key counts to weight each subsequent spoke by earlier matches.
 The query reserves memory for the probe map, signatures, targets and count

@@ -801,11 +801,8 @@ pub(super) fn register_pairs(ctx: &Ctx, leaves: &[Vec<Node>]) -> crate::Result<(
     // Bound preparation independently of the number of possible DP splits.
     let mut work = 65536usize;
     let mut rules = 32;
-    // Links address variable-width records by ordinal. Index borrowed rows
-    // once, only for a qualifying link. Dereferencing Sets would decode and
-    // retain the entire mapped family in the generation.
-    let mut rows = Vec::new();
-    let mut row_credit = None;
+    // Only the first eligible link needs to build the generation's index.
+    let mut indexed = None;
     for leaf in leaves {
         ctx.check()?;
         let Kind::Scan(scan) = &leaf[0].kind else {
@@ -841,22 +838,13 @@ pub(super) fn register_pairs(ctx: &Ctx, leaves: &[Vec<Node>]) -> crate::Result<(
         if lo == hi {
             continue;
         }
-        if row_credit.is_none() {
-            let n = c.node_sets.len();
-            row_credit = ctx.try_charge_optional(
-                (n as u64).saturating_mul(size_of::<crate::builder::binary::Row<'_>>() as u64),
-            );
-            if row_credit.is_none() {
+        if indexed.is_none() {
+            let Some(_credit) = ctx.try_charge_optional(c.node_sets.index_bytes()) else {
                 return ctx.check();
-            }
-            rows.reserve_exact(n);
-            for (i, row) in c.node_sets.rows().enumerate() {
-                if i.is_multiple_of(256) {
-                    ctx.check()?;
-                }
-                rows.push(row);
-            }
+            };
+            indexed = c.node_sets.indexed(|| ctx.check())?;
         }
+        let Some(rows) = &indexed else { return Ok(()) };
         for i in 0..reg[&s].preds.len() {
             if i == si {
                 continue;

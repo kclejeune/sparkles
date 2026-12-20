@@ -333,7 +333,7 @@ fn probe_plans_survive_cold_warm_and_evicted_blocks() {
     use std::fmt::Write;
     let store = Store::in_memory(StoreOptions::default());
     let mut ttl = String::new();
-    for i in 0..4 * BLOCK_ROWS {
+    for i in 0..9 * BLOCK_ROWS {
         writeln!(ttl, "<urn:s> <urn:p> {i} .").unwrap();
     }
     store
@@ -345,27 +345,37 @@ fn probe_plans_survive_cold_warm_and_evicted_blocks() {
         .unwrap();
     let snap = store.snapshot();
     let index = snap.perm(Perm::Pos);
-    assert_eq!(index.blocks.len(), 4);
+    assert_eq!(index.blocks.len(), 9);
     let plan = |values: &str| {
         let q = format!("SELECT * WHERE {{ VALUES ?o {{ {values} }} ?s <urn:p> ?o }}");
         let (_, info) = explain(snap.clone(), &q, &opts(Optimizations::ALL)).unwrap();
         (serde_json::to_value(&info).unwrap(), info.estimated_rows)
     };
     let three = format!("1 {} {}", BLOCK_ROWS + 1, 2 * BLOCK_ROWS + 1);
+    let wide = (0..9)
+        .map(|i| (i * BLOCK_ROWS + 1).to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
     let cold = plan(&three);
+    let declined = plan(&wide);
+    assert_eq!(cold.1, 3.0);
+    assert_ne!(declined.1, 9.0);
     assert_eq!(cold, plan(&three));
-    for b in 0..4 {
+    assert_eq!(declined, plan(&wide));
+    for b in 0..index.blocks.len() {
         snap.cache.get_cols(index, b, 0b1111).unwrap();
     }
     assert_eq!(cold, plan(&three));
-    for b in 0..4 {
+    assert_eq!(declined, plan(&wide));
+    for b in 0..index.blocks.len() {
         for c in 0..4 {
             snap.cache.evict_column(index, b, c);
         }
     }
     assert_eq!(cold, plan(&three));
+    assert_eq!(declined, plan(&wide));
     // A scan of an entire predicate omits the constant predicate column.
-    for b in 0..4 {
+    for b in 0..index.blocks.len() {
         snap.cache.get_cols(index, b, 0b1110).unwrap();
         if snap.cache.has_cols(index, b, 1) {
             snap.cache.evict_column(index, b, 0);

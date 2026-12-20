@@ -643,6 +643,7 @@ fn characteristic_pairs_condition_the_second_end_of_a_link() {
     let stats = &snap.generation.stats;
     let c = stats.correlations.get().unwrap();
     assert!(c.node_sets.mapped_undecoded());
+    assert!(c.node_sets.index_bytes() > 0);
     let links = c.links.as_ref().unwrap();
     assert_eq!(u64::from(links.sampled), stats.quads);
     assert_eq!(links.pairs.iter().map(|x| x.3).sum::<u32>(), links.sampled);
@@ -658,6 +659,7 @@ fn characteristic_pairs_condition_the_second_end_of_a_link() {
         assert!((estimate - 200.0).abs() < 0.1, "{q} estimated {estimate}");
     }
     assert!(c.node_sets.mapped_undecoded());
+    assert_eq!(c.node_sets.index_bytes(), 0);
     let mut bad = c.clone();
     let (p, a, b, _) = links.pairs[0];
     bad.links.as_mut().unwrap().pairs = vec![(p, a, b, 1), (p, a, b, 2)];

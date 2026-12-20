@@ -96,6 +96,8 @@ struct Family {
     file: Arc<Mapping>,
     index: usize,
     decoded: OnceLock<Vec<CharSet>>,
+    /// Ordinal to record offset in 16-byte units, shared by generation clones.
+    offsets: OnceLock<Box<[u32]>>,
 }
 
 #[derive(Clone, Copy)]
@@ -178,7 +180,72 @@ impl Row<'_> {
     }
 }
 
+/// Direct pair lookups borrow the same records as a sequential scan.
+pub(crate) enum Indexed<'a> {
+    Owned(&'a [CharSet]),
+    Mapped(&'a [u8], &'a [u32]),
+}
+
+impl<'a> Indexed<'a> {
+    pub(crate) fn get(&self, i: usize) -> Option<Row<'a>> {
+        match self {
+            Self::Owned(rows) => {
+                let c = rows.get(i)?;
+                Some(Row {
+                    subjects: c.subjects,
+                    data: Data::Owned(c),
+                })
+            }
+            Self::Mapped(bytes, offsets) => {
+                let start = (*offsets.get(i)? as usize).checked_mul(16)?;
+                take(&mut bytes.get(start..)?)
+            }
+        }
+    }
+}
+
 impl Sets {
+    /// Maximum temporary allocation before publishing the generation index.
+    pub(crate) fn index_bytes(&self) -> u64 {
+        self.mapped
+            .as_ref()
+            .filter(|m| m.offsets.get().is_none())
+            .map_or(0, |m| (m.file.counts[m.index] * size_of::<u32>()) as u64)
+    }
+
+    pub(crate) fn indexed(
+        &self,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Option<Indexed<'_>>> {
+        let Some(m) = &self.mapped else {
+            return Ok(Some(Indexed::Owned(&self.owned)));
+        };
+        if m.file.verify().is_err() {
+            return Ok(None);
+        }
+        let bytes = m.file.bytes(m.index);
+        let offsets = if let Some(offsets) = m.offsets.get() {
+            offsets
+        } else {
+            // Cancellation never publishes a partial index. Racing builders
+            // can finish independently, but only one array is retained.
+            let mut offsets = Vec::with_capacity(m.file.counts[m.index]);
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                if offsets.len().is_multiple_of(256) {
+                    check()?;
+                }
+                let Ok(offset) = u32::try_from((bytes.len() - rest.len()) / 16) else {
+                    return Ok(None);
+                };
+                offsets.push(offset);
+                take(&mut rest).ok_or_else(bad)?;
+            }
+            m.offsets.get_or_init(|| offsets.into_boxed_slice())
+        };
+        Ok(Some(Indexed::Mapped(bytes, offsets)))
+    }
+
     #[cfg(test)]
     pub(crate) fn mapped_undecoded(&self) -> bool {
         self.mapped
@@ -216,6 +283,7 @@ impl Sets {
         let mut bytes = 0;
         let rows = if let Some(m) = &self.mapped {
             bytes += (size_of::<Family>() + 16) as u64;
+            bytes += m.offsets.get().map_or(0, |v| size_of_val(&**v) as u64);
             if m.index == 0 {
                 bytes += (size_of::<Mapping>() + 16 + m.file.digest.capacity()) as u64;
             }
@@ -394,6 +462,7 @@ impl Stats {
                 file: file.clone(),
                 index,
                 decoded: OnceLock::new(),
+                offsets: OnceLock::new(),
             })),
         };
         self.charsets = family(0);
@@ -525,6 +594,45 @@ mod tests {
         assert!(new.heap_bytes() < 1024);
         assert_eq!(serde_json::to_vec(&new).unwrap(), legacy);
         assert!(family.decoded.get().is_none());
+    }
+
+    #[test]
+    fn mapped_row_index_is_cancellable_and_shared_without_decoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut stats = fixture(600);
+        let mut sets = stats.charsets.into_vec();
+        for row in sets.iter_mut().step_by(3) {
+            row.preds.truncate(1);
+            row.triples.truncate(1);
+        }
+        stats.charsets = sets.clone().into();
+        stats.write_files(tmp.path()).unwrap();
+        let rows = read(tmp.path()).unwrap().charsets;
+        let clone = rows.clone();
+        let initial = rows.heap_bytes();
+        let bytes = rows.index_bytes();
+        assert_eq!(bytes, 600 * 4);
+        let mut checks = 0;
+        let cancelled = rows.indexed(|| {
+            checks += 1;
+            if checks == 2 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+        assert_eq!(rows.heap_bytes(), initial);
+        let index = rows.indexed(|| Ok(())).unwrap().unwrap();
+        assert_eq!(rows.heap_bytes(), initial + bytes);
+        assert_eq!(clone.index_bytes(), 0);
+        let cached = clone.indexed(|| panic!("rebuilt index")).unwrap().unwrap();
+        for i in [599, 0, 256, 3, 5] {
+            assert_eq!(index.get(i).unwrap().decode(), sets[i]);
+            assert_eq!(cached.get(i).unwrap().decode(), sets[i]);
+        }
+        assert!(index.get(600).is_none());
+        assert!(rows.mapped_undecoded());
     }
 
     #[test]

@@ -40,9 +40,11 @@ use std::hash::{Hash, Hasher};
 const SOURCE_ROWS: f64 = 1024.0;
 /// Rows of the small input whose values are probed at most.
 const KEYS: usize = 32;
-/// Logical block reads per group, including hits. Keep each read pinned so a
-/// later key can reuse it even if the shared cache evicts the block.
+/// A group admits two general reads plus eight single-column searches
+/// within a sorted prefix. Cache residency never changes either limit.
 const DECODES: usize = 2;
+const INTERIORS: usize = 8;
+const READS: usize = DECODES + INTERIORS;
 
 /// What probing a pattern for the values of a small input measured.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -304,12 +306,12 @@ pub(super) fn prepare<'a>(ctx: &'a Ctx, leaves: &[Vec<Node>]) -> Result<Option<G
 #[derive(Default)]
 struct Budget {
     work: Work,
-    pins: [Option<Block>; DECODES],
+    pins: [Option<Block>; READS],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Work {
-    reads: [Option<(Perm, usize, ColMask)>; DECODES],
+    reads: [Option<(Perm, usize, ColMask)>; READS],
     decodes: usize,
     blocks: usize,
     rows: usize,
@@ -318,7 +320,7 @@ struct Work {
 impl Default for Work {
     fn default() -> Self {
         Self {
-            reads: [None; DECODES],
+            reads: [None; READS],
             decodes: DECODES,
             blocks: 512,
             rows: 4 * MAX_ROWS,
@@ -326,138 +328,178 @@ impl Default for Work {
     }
 }
 
+impl Work {
+    // New slots are never reassigned. Replaying a cached measurement
+    // preserves earlier pins despite adding logical reads without pins.
+    fn admit(&mut self, perm: Perm, b: usize, mask: ColMask, interior: bool) -> Option<usize> {
+        if let Some(slot) = self
+            .reads
+            .iter()
+            .position(|r| r.is_some_and(|(p, n, cols)| p == perm && b == n && cols & mask == mask))
+        {
+            return Some(slot);
+        }
+        let slot = if interior {
+            debug_assert_eq!(mask.count_ones(), 1);
+            DECODES + self.reads[DECODES..].iter().position(Option::is_none)?
+        } else {
+            self.decodes = self.decodes.checked_sub(1)?;
+            self.decodes
+        };
+        self.reads[slot] = Some((perm, b, mask));
+        Some(slot)
+    }
+}
+
 impl Budget {
-    fn read(&mut self, ctx: &Ctx, perm: Perm, b: usize, mask: ColMask) -> Result<Option<&Block>> {
-        let w = &mut self.work;
-        let slot =
-            if let Some(i) = w.reads.iter().position(|r| {
-                r.is_some_and(|(p, n, cols)| p == perm && b == n && cols & mask == mask)
-            }) {
-                i
-            } else {
-                if w.decodes == 0 {
-                    return Ok(None);
-                }
-                w.decodes -= 1;
-                let i = w.decodes;
-                w.reads[i] = Some((perm, b, mask));
-                i
-            };
+    fn read(&mut self, ctx: &Ctx, slot: usize) -> Result<&Block> {
         // A cached measurement can leave a logical read without a pin.
         // Load its entire admitted mask on first use.
         if self.pins[slot].is_none() {
-            let cols = w.reads[slot].unwrap().2;
-            self.pins[slot] = Some(ctx.snap.cache.get_cols(ctx.snap.perm(perm), b, cols)?);
+            let (perm, b, mask) = self.work.reads[slot].expect("admitted probe block");
+            self.pins[slot] = Some(ctx.snap.cache.get_cols(ctx.snap.perm(perm), b, mask)?);
         }
-        Ok(self.pins[slot].as_ref())
+        Ok(self.pins[slot].as_ref().unwrap())
     }
 }
 
 const MAX_ROWS: usize = 4096;
 
-/// Visit at most a bounded prefix with exactly the scan's equality, graph and
-/// projection rules. A count is usable only if this returns Some(true).
-fn prefix_rows(
-    ctx: &Ctx,
-    spec: &ScanSpec,
-    prefix: &[u64],
-    budget: &mut Budget,
-    mut visit: impl FnMut(Key) -> bool,
-) -> Result<Option<bool>> {
-    let (lo, hi) = (pad(prefix, 0), pad(prefix, u64::MAX));
-    let base = ctx.snap.perm(spec.perm);
-    let (b0, b1) = base.key_block_range(&lo, &hi);
-    if b1 - b0 > budget.work.blocks || budget.work.rows == 0 {
-        return Ok(None);
-    }
-    budget.work.blocks -= b1 - b0;
-    let pi = spec.perm.index();
-    let deleted = Delta::count_prefix(&ctx.snap.delta.del[pi], prefix);
-    let merge = deleted != 0 || Delta::count_prefix(&ctx.snap.delta.ins[pi], prefix) != 0;
-    if merge {
-        // The merge owns its block reads. Reserve even cached blocks in
-        // case of eviction and account for discarded rows before merging.
-        if b1 - b0 > budget.work.decodes || deleted >= budget.work.rows as u64 {
-            return Ok(None);
+/// The scan for a source prefix or a filtered target key. Targets must
+/// finish, so reserve all their blocks. Sources may stop after a few rows.
+struct PrefixScan {
+    lo: Key,
+    hi: Key,
+    blocks: std::ops::Range<usize>,
+    merge: bool,
+}
+
+impl PrefixScan {
+    fn plan(
+        ctx: &Ctx,
+        spec: &ScanSpec,
+        prefix: &[u64],
+        work: &mut Work,
+        target: bool,
+    ) -> Option<Self> {
+        let (lo, hi) = (pad(prefix, 0), pad(prefix, u64::MAX));
+        let (b0, b1) = ctx.snap.perm(spec.perm).key_block_range(&lo, &hi);
+        work.blocks = work.blocks.checked_sub(b1 - b0)?;
+        let pi = spec.perm.index();
+        let deleted = Delta::count_prefix(&ctx.snap.delta.del[pi], prefix);
+        let merge = deleted != 0 || Delta::count_prefix(&ctx.snap.delta.ins[pi], prefix) != 0;
+        let scan = Self {
+            lo,
+            hi,
+            blocks: b0..b1,
+            merge,
+        };
+        if deleted >= work.rows as u64 {
+            return None;
         }
-        budget.work.decodes -= b1 - b0;
-        budget.work.rows -= deleted as usize;
-    }
-    let mut last = None;
-    let mut complete = true;
-    let mut row = |key: Key, remaining: &mut usize| -> Result<bool> {
-        if *remaining == 0 {
-            complete = false;
-            return Ok(false);
-        }
-        *remaining -= 1;
-        if remaining.is_multiple_of(256) {
-            ctx.check()?;
-        }
-        if !super::exec::scan_row_accepts(spec, &key) {
-            return Ok(true);
-        }
-        if spec.dedup {
-            let mut projected = [0; 4];
-            for (i, &(c, _)) in spec.cols.iter().enumerate() {
-                projected[i] = key[c];
+        if merge {
+            // The merge owns its reads and cannot reuse our pins.
+            work.decodes = work.decodes.checked_sub(b1 - b0)?;
+            work.rows -= deleted as usize;
+        } else if target {
+            for b in scan.blocks.clone() {
+                scan.slot(ctx, spec, b, work)?;
             }
-            if last == Some(projected) {
+        }
+        Some(scan)
+    }
+
+    fn slot(&self, ctx: &Ctx, spec: &ScanSpec, b: usize, work: &mut Work) -> Option<(usize, bool)> {
+        let m = &ctx.snap.perm(spec.perm).blocks[b];
+        let whole = m.first >= self.lo && m.last <= self.hi;
+        let mut mask = super::exec::scan_mask(spec);
+        if !whole {
+            mask |= bound_cols(&self.lo, &self.hi);
+        }
+        Some((work.admit(spec.perm, b, mask, false)?, whole))
+    }
+
+    /// Visit at most a bounded prefix with exactly the scan's equality, graph and
+    /// projection rules. A count is usable only if this returns Some(true).
+    fn visit(
+        self,
+        ctx: &Ctx,
+        spec: &ScanSpec,
+        budget: &mut Budget,
+        mut visit: impl FnMut(Key) -> bool,
+    ) -> Result<Option<bool>> {
+        let (lo, hi) = (self.lo, self.hi);
+        let mut last = None;
+        let mut complete = true;
+        let mut row = |key: Key, remaining: &mut usize| -> Result<bool> {
+            if *remaining == 0 {
+                complete = false;
+                return Ok(false);
+            }
+            *remaining -= 1;
+            if remaining.is_multiple_of(256) {
+                ctx.check()?;
+            }
+            if !super::exec::scan_row_accepts(spec, &key) {
                 return Ok(true);
             }
-            last = Some(projected);
-        }
-        complete = visit(key);
-        Ok(complete)
-    };
-    if !merge {
-        let mask = super::exec::scan_mask(spec);
-        for b in b0..b1 {
-            ctx.check()?;
-            let m = &base.blocks[b];
-            let whole = m.first >= lo && m.last <= hi;
-            let need = if whole {
-                mask
-            } else {
-                mask | bound_cols(&lo, &hi)
-            };
-            let Some(block) = budget.read(ctx, spec.perm, b, need)?.cloned() else {
-                return Ok(None);
-            };
-            let (s, e) = if whole {
-                (0, m.rows as usize)
-            } else {
-                block.key_range(&lo, &hi)
-            };
-            for i in s..e {
-                if !row(block.key(i), &mut budget.work.rows)? {
-                    return Ok(Some(false));
+            if spec.dedup {
+                let mut projected = [0; 4];
+                for (i, &(c, _)) in spec.cols.iter().enumerate() {
+                    projected[i] = key[c];
                 }
+                if last == Some(projected) {
+                    return Ok(true);
+                }
+                last = Some(projected);
             }
-        }
-        return Ok(Some(true));
-    }
-    ctx.snap.scan_between_cols_checked(
-        spec.perm,
-        lo,
-        hi,
-        crate::index::ALL_COLS,
-        || ctx.check(),
-        |chunk| {
-            match chunk {
-                Chunk::Block(b, s, e) => {
-                    for i in s..e {
-                        if !row(b.key(i), &mut budget.work.rows)? {
-                            return Ok(false);
-                        }
+            complete = visit(key);
+            Ok(complete)
+        };
+        if !self.merge {
+            let base = ctx.snap.perm(spec.perm);
+            for b in self.blocks.clone() {
+                ctx.check()?;
+                let m = &base.blocks[b];
+                let Some((slot, whole)) = self.slot(ctx, spec, b, &mut budget.work) else {
+                    return Ok(None);
+                };
+                let block = budget.read(ctx, slot)?.clone();
+                let (s, e) = if whole {
+                    (0, m.rows as usize)
+                } else {
+                    block.key_range(&lo, &hi)
+                };
+                for i in s..e {
+                    if !row(block.key(i), &mut budget.work.rows)? {
+                        return Ok(Some(false));
                     }
                 }
-                Chunk::Row(key) => return row(key, &mut budget.work.rows),
             }
-            Ok(true)
-        },
-    )?;
-    Ok(Some(complete))
+            return Ok(Some(true));
+        }
+        ctx.snap.scan_between_cols_checked(
+            spec.perm,
+            lo,
+            hi,
+            crate::index::ALL_COLS,
+            || ctx.check(),
+            |chunk| {
+                match chunk {
+                    Chunk::Block(b, s, e) => {
+                        for i in s..e {
+                            if !row(b.key(i), &mut budget.work.rows)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    Chunk::Row(key) => return row(key, &mut budget.work.rows),
+                }
+                Ok(true)
+            },
+        )?;
+        Ok(Some(complete))
+    }
 }
 
 /// A projected scan or a two-input equijoin on the sampled variable. Simulate
@@ -607,7 +649,11 @@ fn source_values(
             read_all = false;
         } else {
             let limit = if sub.probe.is_some() { KEYS } else { MAX_ROWS };
-            let Some(all) = prefix_rows(ctx, spec, &spec.prefix, budget, |key| {
+            let Some(scan) = PrefixScan::plan(ctx, spec, &spec.prefix, &mut budget.work, false)
+            else {
+                return Ok(None);
+            };
+            let Some(all) = scan.visit(ctx, spec, budget, |key| {
                 vals.push(Id(key[kc]));
                 vals.len() < limit
             })?
@@ -859,73 +905,108 @@ fn count_keys(
         && (spec.graph == GraphFilter::All
             || base.rows == 0
             || (graphs.len() == 1 && graphs[0].1 == base.rows && spec.graph.accepts(graphs[0].0)));
-    let mut out = Vec::with_capacity(keys.len());
-    for (i, &key) in keys.iter().enumerate() {
+    // Preflight the entire target on a copy. Repeated keys, overlapping
+    // masks and slots already admitted by this group need no extra reads.
+    // No pin, cache or group counter changes if even the last key is too wide.
+    let mut work = budget.work;
+    let mut out = vec![0u64; keys.len()];
+    let mut scans = Vec::new();
+    let mut edges = Vec::new();
+    let distinct = || {
+        keys.iter()
+            .copied()
+            .enumerate()
+            .filter(|&(i, k)| i == 0 || keys[i - 1] != k)
+    };
+    for (i, key) in distinct() {
         ctx.check()?;
-        if i > 0 && keys[i - 1] == key {
-            out.push(out[i - 1]);
+        prefix[kc] = key.0;
+        if !unfiltered_base {
+            let Some(scan) = PrefixScan::plan(ctx, spec, &prefix, &mut work, true) else {
+                return Ok(None);
+            };
+            scans.push((i, scan));
             continue;
         }
-        *prefix.last_mut().unwrap() = key.0;
-        let mut count = 0u64;
-        if unfiltered_base {
-            let (lo, hi) = (pad(&prefix, 0), pad(&prefix, u64::MAX));
-            let (b0, b1) = base.key_block_range(&lo, &hi);
-            if b1 - b0 > budget.work.blocks {
+        let (lo, hi) = (pad(&prefix, 0), pad(&prefix, u64::MAX));
+        let (b0, b1) = base.key_block_range(&lo, &hi);
+        if b1 - b0 > work.blocks {
+            return Ok(None);
+        }
+        work.blocks -= b1 - b0;
+        for b in b0..b1 {
+            let m = &base.blocks[b];
+            if m.first >= lo && m.last <= hi {
+                out[i] += u64::from(m.rows);
+                continue;
+            }
+            let interior = m.first >= start && m.last <= end;
+            let mask = if interior {
+                1 << kc
+            } else {
+                bound_cols(&lo, &hi)
+            };
+            let Some(slot) = work.admit(spec.perm, b, mask, interior) else {
+                return Ok(None);
+            };
+            edges.push((i, slot, interior));
+        }
+        if spec.graph != GraphFilter::All && !snap.delta.ins[pi].is_empty() {
+            let inserts = Delta::count_prefix(&snap.delta.ins[pi], &prefix);
+            if inserts > work.rows as u64 {
                 return Ok(None);
             }
-            budget.work.blocks -= b1 - b0;
-            for b in b0..b1 {
-                let m = &base.blocks[b];
-                if m.first >= lo && m.last <= hi {
-                    count += u64::from(m.rows);
-                } else {
-                    let interior = m.first >= start && m.last <= end;
-                    let mask = if interior {
-                        1 << kc
-                    } else {
-                        bound_cols(&lo, &hi)
-                    };
-                    let Some(blk) = budget.read(ctx, spec.perm, b, mask)? else {
-                        return Ok(None);
-                    };
-                    let (s, e) = if interior {
-                        let col = &blk.cols[kc];
-                        (
-                            col.partition_point(|&v| v < key.0),
-                            col.partition_point(|&v| v <= key.0),
-                        )
-                    } else {
-                        blk.key_range(&lo, &hi)
-                    };
-                    count += (e - s) as u64;
-                }
-            }
-            // Every deletion was in the accepted base. Inserts can also
-            // name other graphs, even for a single-graph generation.
-            count = count.saturating_sub(Delta::count_prefix(&snap.delta.del[pi], &prefix));
-            if spec.graph == GraphFilter::All {
-                count += Delta::count_prefix(&snap.delta.ins[pi], &prefix);
-            } else if !snap.delta.ins[pi].is_empty() {
-                for k in Delta::range(&snap.delta.ins[pi], &prefix) {
-                    if budget.work.rows == 0 {
-                        return Ok(None);
-                    }
-                    budget.work.rows -= 1;
-                    if budget.work.rows.is_multiple_of(256) {
-                        ctx.check()?;
-                    }
-                    count += u64::from(spec.graph.accepts(k[spec.graph_col]));
-                }
-            }
-        } else if prefix_rows(ctx, spec, &prefix, budget, |_| {
-            count += 1;
+            work.rows -= inserts as usize;
+        }
+    }
+    budget.work = work;
+    for (i, scan) in scans {
+        if scan.visit(ctx, spec, budget, |_| {
+            out[i] += 1;
             true
         })? != Some(true)
         {
             return Ok(None);
         }
-        out.push(count);
+    }
+    for (i, slot, interior) in edges {
+        ctx.check()?;
+        let blk = budget.read(ctx, slot)?;
+        let key = keys[i].0;
+        let (s, e) = if interior {
+            let col = &blk.cols[kc];
+            (
+                col.partition_point(|&v| v < key),
+                col.partition_point(|&v| v <= key),
+            )
+        } else {
+            prefix[kc] = key;
+            blk.key_range(&pad(&prefix, 0), &pad(&prefix, u64::MAX))
+        };
+        out[i] += (e - s) as u64;
+    }
+    if unfiltered_base && !snap.delta.is_empty() {
+        // Deletions were in the accepted base. Inserts can name other
+        // graphs, even for a single-graph generation.
+        for (i, key) in distinct() {
+            prefix[kc] = key.0;
+            out[i] = out[i].saturating_sub(Delta::count_prefix(&snap.delta.del[pi], &prefix));
+            if spec.graph == GraphFilter::All {
+                out[i] += Delta::count_prefix(&snap.delta.ins[pi], &prefix);
+            } else if !snap.delta.ins[pi].is_empty() {
+                for (j, k) in Delta::range(&snap.delta.ins[pi], &prefix).enumerate() {
+                    if j.is_multiple_of(256) {
+                        ctx.check()?;
+                    }
+                    out[i] += u64::from(spec.graph.accepts(k[spec.graph_col]));
+                }
+            }
+        }
+    }
+    for i in 1..keys.len() {
+        if keys[i - 1] == keys[i] {
+            out[i] = out[i - 1];
+        }
     }
     Ok(Some(out))
 }
@@ -1155,6 +1236,110 @@ mod tests {
     }
 
     #[test]
+    fn wide_target_leaves_later_probes_and_large_source_samples_usable() {
+        use crate::index::BLOCK_ROWS;
+        use std::fmt::Write;
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::new();
+        for (p, blocks, stride) in [("source", 4, 1), ("wide", 9, 1), ("short", 1, BLOCK_ROWS)] {
+            for i in 0..blocks * BLOCK_ROWS {
+                writeln!(ttl, "<urn:s> <urn:{p}> {} .", i * stride).unwrap();
+            }
+        }
+        store
+            .load_base(&[Source::from_bytes(
+                ttl.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let ctx = Ctx::new(store.snapshot());
+        let base = ctx.snap.perm(Perm::Pos);
+        let scan = |p: &str, blocks: usize| {
+            let prefix = vec![ctx.snap.lookup_iri(&format!("urn:{p}")).unwrap().0];
+            let (lo, hi) = base.block_range(&prefix);
+            assert_eq!(hi - lo, blocks);
+            ScanSpec {
+                perm: Perm::Pos,
+                prefix,
+                cols: vec![(1, 0), (2, 1)],
+                eqs: vec![],
+                graph: GraphFilter::Default,
+                graph_col: 3,
+                dedup: false,
+                src: None,
+            }
+        };
+        let leaf = |spec, blocks| {
+            vec![Node::leaf(
+                Kind::Scan(spec),
+                vec![0, 1],
+                (blocks * BLOCK_ROWS) as f64,
+                String::new(),
+            )]
+        };
+        let keys: Vec<_> = (0..9)
+            .map(|i| Id::from_i64((i * BLOCK_ROWS) as i64).unwrap())
+            .collect();
+        let wide = scan("wide", 9);
+        let short = scan("short", 1);
+        let mut values = Table::new(vec![0]);
+        for &id in &keys {
+            values.push_row(&[id]);
+        }
+        let leaves = [
+            vec![Node::leaf(
+                Kind::Values(values),
+                vec![0],
+                keys.len() as f64,
+                String::new(),
+            )],
+            leaf(wide.clone(), 9),
+            leaf(short.clone(), 1),
+        ];
+        let mut budget = Budget::default();
+        let probe = probe_var(&ctx, &leaves, 0, &mut budget).unwrap().unwrap();
+        assert_eq!(probe.targets.len(), 1);
+        let (sigs, m) = &probe.targets[0];
+        assert_eq!(sigs, &[scan_sig(&short).unwrap()]);
+        assert_eq!(est(9.0, BLOCK_ROWS as f64, m), 9.0);
+        assert_eq!(budget.work.blocks, 512 - keys.len());
+        assert_eq!(budget.work.rows, 4 * MAX_ROWS - keys.len());
+        assert_eq!(budget.pins.iter().flatten().count(), 1);
+        // Seven interior slots remain. Eight new interior reads or three
+        // filtered reads must each decline without consuming any of them.
+        let before = budget.work;
+        assert!(
+            count_keys(&ctx, &wide, &keys[..8], &mut budget)
+                .unwrap()
+                .is_none()
+        );
+        let mut filtered = wide.clone();
+        filtered.graph = GraphFilter::Named;
+        assert!(
+            count_keys(&ctx, &filtered, &keys[..3], &mut budget)
+                .unwrap()
+                .is_none()
+        );
+        assert!(budget.work == before);
+        assert_eq!(budget.pins.iter().flatten().count(), 1);
+        let (start, end) = base.block_range(&wide.prefix);
+        assert!((start..end).all(|b| !ctx.snap.cache.has_cols(base, b, 1 << 1)));
+
+        // A metadata sample alone is insufficient. The four sampled keys
+        // must actually produce an estimate against four target blocks.
+        let leaves = [leaf(scan("source", 4), 4), leaf(wide, 9)];
+        let mut budget = Budget::default();
+        let probe = probe_var(&ctx, &leaves, 0, &mut budget).unwrap().unwrap();
+        let m = &probe.targets[0].1;
+        assert!(!m.complete);
+        assert_eq!(m.keys, 4);
+        let n = (4 * BLOCK_ROWS) as f64;
+        assert_eq!(est(n, m.rows, m), n);
+        assert_eq!(budget.pins.iter().flatten().count(), 4);
+    }
+
+    #[test]
     fn cached_counts_replay_budget_and_cannot_admit_an_extra_read() {
         let store = Store::in_memory(StoreOptions::default());
         let ttl = (0..100)
@@ -1186,7 +1371,8 @@ mod tests {
                 target_counts(&ctx, &spec, &keys, b).unwrap().unwrap(),
                 [1, 1]
             );
-            assert_eq!(b.work.decodes, 1);
+            assert_eq!(b.work.decodes, DECODES);
+            assert_eq!(b.work.reads.iter().flatten().count(), 1);
             assert_eq!(b.work.blocks, 510);
         }
         assert!(first.pins.iter().any(Option::is_some));
@@ -1197,9 +1383,9 @@ mod tests {
                 .unwrap(),
             [1, 1]
         );
-        assert_eq!(replay.work.decodes, 1);
+        assert_eq!(replay.work.reads, first.work.reads);
         let mut spent = Budget::default();
-        spent.work.decodes = 0;
+        spent.work.reads[DECODES..].fill(Some((Perm::Spo, 0, 1)));
         assert!(
             target_counts(&ctx, &spec, &keys, &mut spent)
                 .unwrap()
