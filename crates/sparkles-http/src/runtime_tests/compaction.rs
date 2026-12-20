@@ -412,3 +412,33 @@ fn a_rename_carries_the_scheduler_state_of_the_dataset_and_its_branches() {
     assert_eq!(states["docs@dev"].automatic_runs, 2);
     assert_eq!(states["wiki2"].automatic_runs, 3);
 }
+
+#[tokio::test]
+async fn status_and_scheduler_share_the_deletion_adjusted_threshold() {
+    let (_dir, st, app) = server(|st| {
+        st.compaction.policy.min_delta_quads = 2;
+        st.compaction.policy.delta_ratio = 0.6;
+    });
+    let ds = st.get("p").unwrap();
+    let (_, before) = send(&app, "GET", "/$/compaction/p", "").await;
+    assert_eq!(before["measures"]["threshold"], 8);
+    ds.dataset
+        .update(
+            r#"DELETE DATA {
+            <urn:seed0> <urn:p> "seed 0" .
+            <urn:seed1> <urn:p> "seed 1" .
+            <urn:seed2> <urn:p> "seed 2" .
+            <urn:seed3> <urn:p> "seed 3" .
+            <urn:seed4> <urn:p> "seed 4" .
+        }"#,
+        )
+        .unwrap();
+    let (_, after) = send(&app, "GET", "/$/compaction/p", "").await;
+    assert_eq!(after["measures"]["threshold"], 5);
+    assert_eq!(after["state"], "due");
+    tick(&st, Instant::now());
+    let task = wait(&st, &compactions(&st)[0].id).await;
+    assert_eq!(task.state, "done", "{task:?}");
+    assert_eq!(ds.dataset.len(), 5);
+    assert!(ds.store.snapshot().delta.is_empty());
+}

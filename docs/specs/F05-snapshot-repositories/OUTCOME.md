@@ -319,8 +319,11 @@ recoverable in S3. Sparkles writes immutable keys with a create condition. Wave 
 `crates/sparkles-backup/src/storage/recovery.rs` (`ProtectedVersions`,
 `Repository::protected_versions`, `Repository::shadowed_objects` and
 `Repository::restore_protected`), verified by `crates/sparkles-backup/tests/s3_controls.rs`.
-Item 1336 remains open for exposing CLI and HTTP operator commands to export, verify and
-restore an external `ProtectedVersions` inventory. Deployments should restrict writes to
+Item 1336 exposes [offline commands](../../USAGE.md#recover-protected-s3-versions)
+and [server-admin routes](../../API.md#protected-s3-versions). A check validates
+the pinned manifest and retained blob versions before comparing current keys.
+A restore never selects data through the current manifest. The server publishes
+a new dataset with a fresh identity. Offline recovery also accepts complete runs. Deployments should restrict writes to
 the repository prefix and enforce the create condition on its blob and manifest keys.
 
 ### Recovery of managed definitions

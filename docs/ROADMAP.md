@@ -25,7 +25,7 @@ in place of `ROADMAP.md`, while archived delivery-step sections live in the
 ## Delivery checks
 
 Pre-Wave D delivery checks are complete, and the Wave D core database and
-standards batches have landed while 34 remaining Wave D items stay open
+standards batches have landed while 33 remaining Wave D items stay open
 alongside the Wave E quiet Intel timing confirmations. Completed checks and
 landed waves are archived in the
 [changelog](../CHANGELOG.md#wave-d) and in the affected
@@ -55,14 +55,13 @@ test only the gaps.
 
 Core Wave D batches have landed, delivering C25 evidence closure, C27
 valid-time HTTP projections, C26 durable jobs scale and Git lease fencing, F05
-backup hardening and Object Lock recovery libraries, F23 stratified maintenance
+backup hardening and Object Lock recovery commands, F23 stratified maintenance
 and columnar derivation records, F13 live-query caps and snapshot containment,
 F21/F24 OWL read and classification budgets, X19 charged buffers and X14
 physical kernel sharing, F18 supported-inference protections and F22 maintained
-analyses over C26. Thirty-four items remain open across `D1`–`D4` and
+analyses over C26. Thirty-three items remain open across `D1`–`D4` and
 `D6`–`D11`, including valid-time UI, expiry integration and binding parity
-(`341`), adaptive compaction (`14`), Object Lock CLI and HTTP commands
-(`1336`), X14 mode removal and remaining executor gates (`453`, `1144`, `854`,
+(`341`), adaptive compaction measurements (`14`), X14 mode removal and remaining executor gates (`453`, `1144`, `854`,
 `1197`, `84`), C25 evidence read-contract `reviewedOnly` filtering (`18`), and
 quiet Intel timing confirmations.
 [Wave D workstreams](ROADMAP-DETAILS.md#wave-d-core-database-and-standards-completeness)

@@ -703,6 +703,23 @@ pub(super) fn backups(p: &mut Paths) {
         POST "/$/repositories/{repo}/test" => "testRepository", "Test a repository's connection"
             .ok("The report.", "TestReport");
 
+        GET "/$/repositories/{repo}/protected/{backup}" => "exportProtectedVersions", "Export protected S3 versions"
+            .doc("Save the inventory outside the repository while the current backup is trusted.")
+            .ok("The external Object Lock inventory.", "ProtectedVersions")
+            .errors(&[400, 422]);
+
+        POST "/$/repositories/{repo}/protected/{backup}/check" => "checkProtectedVersions", "Check an external Object Lock inventory"
+            .doc("Verify the pinned manifest and retention metadata and list keys hidden by other versions or delete markers. The JSON body is limited to 16 MiB and the server admin body limit.")
+            .json_req("ProtectedVersions")
+            .ok("Current keys that differ from the inventory.", "ProtectedVisibility")
+            .errors(&[400, 413, 415, 422]);
+
+        POST "/$/repositories/{repo}/protected/{backup}/restore" => "restoreProtectedVersions", "Recover a dataset from protected S3 versions"
+            .doc("Restore to a new dataset with a fresh identity and a full check. The JSON body is limited to 16 MiB and the server admin body limit.")
+            .json_req("ProtectedRestoreRequest")
+            .task()
+            .errors(&[400, 409, 413, 415, 422]);
+
         POST "/$/repositories/{repo}/verify" => "verifyRepository", "Verify every backup of a repository"
             .json_opt("VerifyRequest")
             .task()

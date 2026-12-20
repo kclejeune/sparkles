@@ -29,8 +29,8 @@ use sparkles::store::StoreOptions;
 use sparkles_backup::policy;
 use sparkles_backup::{
     BackupSummary, CheckLevel, Credentials, Ctl, GcOptions, Identity, ListFilter, OpenEnv,
-    ProgressFn, RepoConfig, RepoType, Repository, RestoreOptions, Source, VerifyLevel,
-    VerifyOptions, VerifyReport, VerifyStatus,
+    ProgressFn, ProtectedVersions, RepoConfig, RepoType, Repository, RestoreOptions, Source,
+    VerifyLevel, VerifyOptions, VerifyReport, VerifyStatus,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
@@ -398,6 +398,45 @@ pub enum RepoKeyCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum BackupCmd {
+    /// Export trusted Object Lock version IDs as JSON to stdout.
+    ExportProtected {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        name: String,
+        #[command(flatten)]
+        config: ConfigArg,
+        #[command(flatten)]
+        out: OutputArg,
+    },
+    /// Check an external Object Lock inventory. Exit 2 if any keys are shadowed.
+    #[command(alias = "verify-protected")]
+    CheckProtected {
+        #[arg(long)]
+        repo: String,
+        #[arg(long, value_name = "FILE")]
+        inventory: PathBuf,
+        #[command(flatten)]
+        config: ConfigArg,
+        #[command(flatten)]
+        out: OutputArg,
+    },
+    /// Recover protected versions into an absent or empty directory.
+    RestoreProtected {
+        #[arg(long)]
+        repo: String,
+        #[arg(long, value_name = "FILE")]
+        inventory: PathBuf,
+        #[arg(long, required_unless_present = "dry_run")]
+        to: Option<PathBuf>,
+        /// Check visibility without downloading payloads or publishing a restore.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        config: ConfigArg,
+        #[command(flatten)]
+        out: OutputArg,
+    },
     /// Back up a database directory that no server has open to a repository
     Create {
         #[command(flatten)]
@@ -1765,9 +1804,90 @@ fn repo_show(name: &str, c: &ConfigArg, out: &OutputArg) -> Result<()> {
 
 // -------------------------------------------------------------- sparkles backup ------
 
+fn read_inventory(path: &Path) -> Result<ProtectedVersions> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .with_context(|| format!("opening inventory {}", path.display()))?
+        .take(ProtectedVersions::MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > ProtectedVersions::MAX_BYTES {
+        bail!("Object Lock inventory exceeds 16 MiB");
+    }
+    serde_json::from_slice(&bytes).context("invalid Object Lock inventory")
+}
+
 /// Run `sparkles backup <cmd>`; `opts` opens restored databases to check them.
 pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
     match cmd {
+        BackupCmd::ExportProtected {
+            repo, name, config, ..
+        } => {
+            let cli = Cli::new()?;
+            let r = cli.open(&resolve(&repo, &config)?, false)?;
+            let inventory = cli.block_on(r.protected_versions(&name, &cli.ctl()))?;
+            let json = serde_json::to_string(&inventory)?;
+            if json.len() as u64 >= ProtectedVersions::MAX_BYTES {
+                bail!("Object Lock inventory exceeds 16 MiB");
+            }
+            println!("{json}");
+            Ok(())
+        }
+        BackupCmd::CheckProtected {
+            repo,
+            inventory,
+            config,
+            out,
+        }
+        | BackupCmd::RestoreProtected {
+            repo,
+            inventory,
+            config,
+            out,
+            dry_run: true,
+            ..
+        } => {
+            let pins = read_inventory(&inventory)?;
+            let cli = Cli::new()?;
+            let r = cli.open(&resolve(&repo, &config)?, false)?;
+            let keys = cli.block_on(pins.check_visibility(&r, &cli.ctl()))?;
+            if out.is_json() {
+                print_json(&json!({"shadowedObjects": keys}))?;
+            } else {
+                println!("{} shadowed objects in {}", keys.len(), pins.name);
+                for key in &keys {
+                    println!("{key}");
+                }
+            }
+            if !keys.is_empty() {
+                exit_with(WARNINGS);
+            }
+            Ok(())
+        }
+        BackupCmd::RestoreProtected {
+            repo,
+            inventory,
+            config,
+            out,
+            to,
+            ..
+        } => {
+            let pins = read_inventory(&inventory)?;
+            let args = RestoreArgs {
+                name: pins.name.clone(),
+                protected: Some(pins),
+                identity: Identity::Auto,
+                check: CheckLevel::Full,
+                opts,
+            };
+            restore_to(
+                &resolve(&repo, &config)?,
+                args,
+                &to.context("--to is required")?,
+                false,
+                &out,
+            )
+        }
         BackupCmd::Create {
             loc,
             data,
@@ -2043,6 +2163,7 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             };
             let cfg = resolve(&repo, &config)?;
             let a = RestoreArgs {
+                protected: None,
                 name,
                 identity,
                 check,
@@ -2218,6 +2339,7 @@ fn create(
 }
 
 struct RestoreArgs {
+    protected: Option<ProtectedVersions>,
     name: String,
     identity: Identity,
     check: CheckLevel,
@@ -2308,6 +2430,12 @@ fn restore_to(
             bail!("{} exists and is not a directory", to.display());
         }
         if !empty(&to) {
+            if a.protected.is_some() {
+                bail!(
+                    "protected restore requires an absent or empty directory: {}",
+                    to.display()
+                );
+            }
             if !replace {
                 bail!(
                     "{} is not empty: pass --replace to replace the database in it",
@@ -2331,10 +2459,7 @@ fn restore_to(
         .file_name()
         .ok_or_else(|| anyhow!("{} has no name", to.display()))?
         .to_string_lossy();
-    let tmp = parent.join(format!(".{file_name}.restore-{}", std::process::id()));
-    if tmp.exists() {
-        std::fs::remove_dir_all(&tmp)?;
-    }
+    let tmp = parent.join(format!(".{file_name}.restore-{}", Uuid::new_v4()));
     let cli = Cli::new()?;
     let r = cli.open_forbidden(cfg, false, std::slice::from_ref(&to))?;
     let o = RestoreOptions {
@@ -2345,8 +2470,18 @@ fn restore_to(
         store_opts: a.opts,
         ctl: cli.ctl(),
     };
-    let report = cli.block_on(r.restore(&a.name, &tmp, &o))?;
+    let report = match &a.protected {
+        Some(pins) => cli.block_on(r.restore_protected(pins, &tmp, &o))?,
+        None => cli.block_on(r.restore(&a.name, &tmp, &o))?,
+    };
     let published = (|| -> Result<()> {
+        o.ctl.check()?;
+        if a.protected.is_some() {
+            // A target populated during download must never be swapped out.
+            std::fs::rename(&tmp, &to)?;
+            sparkles::fsutil::sync_dir(parent)?;
+            return Ok(());
+        }
         if to.exists() && empty(&to) {
             std::fs::remove_dir(&to)?;
         }

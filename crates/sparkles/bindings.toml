@@ -1315,3 +1315,43 @@ node = "planned: F13 Phase 2 adds the Node.js API"
 python = "Dataset.live"
 jvm = "planned: F13 Phase 2 adds a LiveQuery with a listener"
 node = "planned: F13 Phase 2 adds an async iterator with an AbortSignal"
+
+["backup.repository.protected_versions"]
+python = "planned: export S3 Object Lock inventories"
+jvm = "planned: export S3 Object Lock inventories"
+node = "planned: export S3 Object Lock inventories"
+
+["backup.inventory.check_visibility"]
+python = "planned: check protected S3 versions"
+jvm = "planned: check protected S3 versions"
+node = "planned: check protected S3 versions"
+
+["backup.repository.restore_protected"]
+python = "planned: restore protected S3 versions"
+jvm = "planned: restore protected S3 versions"
+node = "planned: restore protected S3 versions"
+
+["dataset.auto_compact"]
+python = "planned: own a cancellable embedded compaction worker"
+jvm = "planned: own a cancellable embedded compaction worker"
+node = "planned: own a cancellable embedded compaction worker"
+
+["branches.merge_requests"]
+python = "planned: list branch merge requests"
+jvm = "planned: list branch merge requests"
+node = "planned: list branch merge requests"
+
+["branches.merge_request"]
+python = "planned: read a branch merge request"
+jvm = "planned: read a branch merge request"
+node = "planned: read a branch merge request"
+
+["branches.save_merge_request"]
+python = "planned: save a branch merge request revision or review"
+jvm = "planned: save a branch merge request revision or review"
+node = "planned: save a branch merge request revision or review"
+
+["branches.complete_merge_request"]
+python = "planned: publish the outcome of a branch merge request"
+jvm = "planned: publish the outcome of a branch merge request"
+node = "planned: publish the outcome of a branch merge request"

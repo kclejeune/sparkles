@@ -19,6 +19,7 @@
 //! only where the server's outbound policy allows. Tasks started here are admitted
 //! first (`BackupState::admit`: `503 too-many-tasks` beyond the queue).
 
+mod protected;
 mod runs;
 use super::registry::{RepoEntry, no_such_repository};
 use super::{BackupState, ClaimSpec, ops};
@@ -67,6 +68,18 @@ where
             get(get_repository)
                 .put(put_repository)
                 .delete(remove_repository),
+        )
+        .route(
+            "/$/repositories/{repo}/protected/{backup}",
+            get(protected::export),
+        )
+        .route(
+            "/$/repositories/{repo}/protected/{backup}/check",
+            post(protected::check),
+        )
+        .route(
+            "/$/repositories/{repo}/protected/{backup}/restore",
+            post(protected::restore),
         )
         .route("/$/repositories/{repo}/test", post(test_repository))
         .route("/$/repositories/{repo}/verify", post(verify_repository))
@@ -1213,10 +1226,28 @@ async fn restore_backup(
     writable_server(&st)?;
     let req: RestoreRequest = parse(&body)?;
     let (_, m) = find_backup(&st, &b, &p, &ds, &repo, &name).await?;
+    enqueue_restore(st, p, ds, repo, m, req, None).await
+}
+
+async fn enqueue_restore(
+    st: Arc<AppState>,
+    p: Principal,
+    ds: String,
+    repo: String,
+    m: Manifest,
+    req: RestoreRequest,
+    protected: Option<(sparkles_backup::ProtectedVersions, super::Admission)>,
+) -> Res {
+    let b = backups(&st)?;
+    let name = m.name.clone();
     if m.is_run() {
         return Err(BackupError::new(
             Code::InvalidRequest,
-            "restore a complete run offline with backup restore-server",
+            if protected.is_some() {
+                "restore a complete run offline with backup restore-protected"
+            } else {
+                "restore a complete run offline with backup restore-server"
+            },
         )
         .into());
     }
@@ -1305,7 +1336,10 @@ async fn restore_backup(
         st.limits.min_free_disk_bytes.unwrap_or(0),
         &format!("restoring {name}"),
     )?;
-    let admission = b.admit()?;
+    let (protected, admission) = match protected {
+        Some((inventory, admission)) => (Some(inventory), admission),
+        None => (None, b.admit()?),
+    };
     let id = st.next_task_id();
     let claim = b.claim(
         &id,
@@ -1338,6 +1372,7 @@ async fn restore_backup(
     let st2 = st.clone();
     let replace = req.replace;
     let args = ops::RestoreArgs {
+        protected,
         repo,
         backup: name.clone(),
         target: target.clone(),

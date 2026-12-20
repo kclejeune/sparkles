@@ -1112,6 +1112,34 @@ fn entries() -> Vec<(&'static str, Entry)> {
                 sparkles::backup::blocking(&any()).break_lock("l");
             }
         ),
+        op_if!(
+            "backup",
+            "exportProtectedVersions",
+            "backup.repository.protected_versions",
+            |_| {
+                drop(any::<sparkles::backup::Repository>().protected_versions("b", &any()));
+            }
+        ),
+        op_if!(
+            "backup",
+            "checkProtectedVersions",
+            "backup.inventory.check_visibility",
+            |_| {
+                drop(any::<sparkles::backup::ProtectedVersions>().check_visibility(&any(), &any()));
+            }
+        ),
+        op_if!(
+            "backup",
+            "restoreProtectedVersions",
+            "backup.repository.restore_protected",
+            |_| {
+                drop(any::<sparkles::backup::Repository>().restore_protected(
+                    &any(),
+                    std::path::Path::new("tmp"),
+                    &any(),
+                ));
+            }
+        ),
         op_if!("backup", "testRepository", "backup.repository.test", |_| {
             sparkles::backup::blocking(&any()).test();
         }),
@@ -1483,6 +1511,7 @@ const EXTRA_KEYS: &[&str] = &[
     "catalog.reserve",
     "catalog.repositories",
     "dataset.open",
+    "dataset.auto_compact",
     "dataset.memory",
     "dataset.dataset_id",
     "dataset.head_commit",
@@ -1520,6 +1549,7 @@ fn check_library_only_calls(ds: &Dataset, cat: &sparkles::Catalog) {
     cat.rename("d", "e");
     cat.reserve("d", sparkles::catalog::ReservationKind::Clone, "holder");
     Dataset::open("db");
+    ds.auto_compact(Default::default());
     Dataset::memory();
     ds.dataset_id();
     ds.head_commit();

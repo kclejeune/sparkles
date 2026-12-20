@@ -22,10 +22,73 @@ pub struct ProtectedVersions {
     /// SHA-256 of the exact stored bytes, including any encryption envelope.
     pub manifest_sha256: String,
     /// Blob ID to S3 version ID.
+    #[serde(deserialize_with = "unique_blobs")]
     pub blobs: BTreeMap<String, String>,
 }
 
+// serde's default map decoder silently takes the last of duplicate keys.
+fn unique_blobs<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
+    struct Blobs;
+    impl<'de> serde::de::Visitor<'de> for Blobs {
+        type Value = BTreeMap<String, String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of distinct blob IDs to S3 versions")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut blobs = BTreeMap::new();
+            while let Some((id, version)) = map.next_entry()? {
+                if blobs.insert(id, version).is_some() {
+                    return Err(serde::de::Error::custom("duplicate blob ID"));
+                }
+            }
+            Ok(blobs)
+        }
+    }
+    de.deserialize_map(Blobs)
+}
+
 impl ProtectedVersions {
+    /// Maximum size of a JSON inventory accepted by the operator interfaces.
+    pub const MAX_BYTES: u64 = 16 << 20;
+
+    /// Validate the repository, backup identity, digest and complete blob set
+    /// against the pinned manifest, even when the current manifest is unreadable.
+    pub async fn verify_manifest(&self, repo: &Repository, ctl: &Ctl) -> Result<Manifest> {
+        ctl.check()?;
+        self.check(repo)?;
+        self.read(repo, &repo.security().await?).await
+    }
+
+    /// Verify the pinned metadata, then compare the current version IDs. Only
+    /// a restore downloads and verifies the contents of every blob.
+    pub async fn check_visibility(&self, repo: &Repository, ctl: &Ctl) -> Result<Vec<String>> {
+        self.verify_manifest(repo, ctl).await?;
+        futures::stream::iter(self.blobs.iter().map(|(k, v)| (k.clone(), v.clone())))
+            .boxed()
+            .map(|(id, version)| async move {
+                ctl.check()?;
+                let mut opts = RetentionHead::options();
+                opts.version = Some(version.clone());
+                let object = repo.store.get_opts(&layout::blob_key(&id), opts).await?;
+                repo.protected_version(&object, Some(&version))?;
+                Ok::<_, BackupError>(())
+            })
+            .buffer_unordered(repo.config.concurrency())
+            .try_for_each(|()| async { Ok(()) })
+            .await?;
+        Ok(repo
+            .shadowed_objects(self, ctl)
+            .await?
+            .into_iter()
+            .map(|p| p.to_string())
+            .collect())
+    }
+
     fn check(&self, repo: &Repository) -> Result<()> {
         if self.format != 1 {
             return Err(BackupError::new(
@@ -33,7 +96,12 @@ impl ProtectedVersions {
                 "unknown Object Lock inventory format",
             ));
         }
-        let valid = |v: &str| !v.is_empty() && v != "null";
+        let valid = |v: &str| {
+            !v.trim().is_empty()
+                && v != "null"
+                && v.len() <= 1024
+                && !v.chars().any(char::is_control)
+        };
         if !repo.has_object_lock()
             || self.repository_id != repo.id()
             || !layout::valid_backup_name(&self.name)
@@ -95,14 +163,15 @@ impl Repository {
         }
         let security = self.security().await?;
         let (m, version, manifest_sha256) = self.protected_manifest(name, None, &security).await?;
-        let blobs = futures::stream::iter(blob_ids(&m))
+        let blobs = futures::stream::iter(blob_ids(&m).into_iter().map(str::to_owned))
+            .boxed()
             .map(|id| async move {
                 ctl.check()?;
                 let object = self
                     .store
-                    .get_opts(&layout::blob_key(id), RetentionHead::options())
+                    .get_opts(&layout::blob_key(&id), RetentionHead::options())
                     .await?;
-                Ok::<_, BackupError>((id.to_owned(), self.protected_version(&object, None)?))
+                Ok::<_, BackupError>((id, self.protected_version(&object, None)?))
             })
             .buffer_unordered(self.config.concurrency())
             .try_collect()
@@ -127,18 +196,22 @@ impl Repository {
         ctl: &Ctl,
     ) -> Result<Vec<Path>> {
         versions.check(self)?;
-        let keys = std::iter::once((layout::manifest_key(&versions.name), &versions.manifest))
-            .chain(
-                versions
-                    .blobs
-                    .iter()
-                    .map(|(id, version)| (layout::blob_key(id), version)),
-            );
+        let keys = std::iter::once((
+            layout::manifest_key(&versions.name),
+            versions.manifest.clone(),
+        ))
+        .chain(
+            versions
+                .blobs
+                .iter()
+                .map(|(id, version)| (layout::blob_key(id), version.clone())),
+        );
         futures::stream::iter(keys)
+            .boxed()
             .map(|(key, version)| async move {
                 ctl.check()?;
                 let shadowed = match self.store.head(&key).await {
-                    Ok(meta) => meta.version.as_ref() != Some(version),
+                    Ok(meta) => meta.version != Some(version),
                     Err(error) if crate::repo::is_not_found(&error) => true,
                     Err(error) => return Err(BackupError::from(error)),
                 };

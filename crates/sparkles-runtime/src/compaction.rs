@@ -15,7 +15,8 @@ use axum::{Json, Router};
 use parking_lot::Mutex;
 use serde_json::{Value as J, json};
 use sparkles::store::{
-    CompactOptions, CompactReport, CompactionPolicy, CompactionSettings, PartialMode, Trigger,
+    AutoCompactionOptions, CompactOptions, CompactReport, CompactionPolicy, CompactionSettings,
+    PartialMode, Trigger,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -26,10 +27,6 @@ type St = State<Arc<AppState>>;
 
 /// The task kind of compactions, automatic or not.
 pub const TASK: &str = "compact";
-
-/// The first wait after a failed automatic compaction; it doubles up to [`MAX_BACKOFF`].
-const FIRST_BACKOFF: Duration = Duration::from_secs(60);
-const MAX_BACKOFF: Duration = Duration::from_secs(3600);
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new().route(
@@ -76,7 +73,7 @@ impl Default for AutoCompact {
 
 /// A quarter of the cores, at least one.
 pub fn default_threads() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).max(1))
+    AutoCompactionOptions::default().threads
 }
 
 /// What the scheduler knows of one dataset.
@@ -319,12 +316,19 @@ pub fn spawn(st: Arc<AppState>) {
 pub fn start_compaction(st: &Arc<AppState>, ds: Arc<Dataset>, trigger: Option<Trigger>) -> Task {
     let auto = trigger.is_some();
     let ac = &st.compaction;
-    let opts = CompactOptions {
-        partial: Some(ac.policy_for(&ds).partial),
-        threads: auto.then_some(ac.threads.max(1)),
-        low_priority: auto,
-        io_bytes_per_sec: if auto { ac.io_bytes_per_sec } else { None },
-        ..Default::default()
+    let policy = ac.policy_for(&ds);
+    let opts = if auto {
+        AutoCompactionOptions {
+            policy,
+            threads: ac.threads,
+            io_bytes_per_sec: ac.io_bytes_per_sec,
+        }
+        .build_options()
+    } else {
+        CompactOptions {
+            partial: Some(policy.partial),
+            ..Default::default()
+        }
     };
     let name = ds.key();
     let id = st.next_task_id();
@@ -401,9 +405,7 @@ fn record(
         s.automatic_runs += 1;
         if outcome == "failed" {
             s.failures += 1;
-            let wait = FIRST_BACKOFF
-                .saturating_mul(1 << (s.failures - 1).min(6))
-                .min(MAX_BACKOFF);
+            let wait = AutoCompactionOptions::retry_delay(s.failures);
             s.backoff_until = Some(now + wait);
         }
     }

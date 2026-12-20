@@ -40,6 +40,24 @@ fn requests(put: &mut dyn FnMut(&str, J)) {
         "since": string().format("date-time") => "Include backups completed at or after this instant.",
         "allowPlaintextDestination": boolean().default_val(false) => "Required to copy encrypted backups into a plaintext repository.",
     }};
+    let digest = string().pattern("^[0-9a-f]{64}$");
+    let version = string().extra("minLength", 1).extra("maxLength", 1024);
+    put_closed! { put, "ProtectedVersions", "A trusted external S3 Object Lock inventory.", "backup-routes" => {
+        *"format": int().extra("const", 1),
+        *"repositoryId": string().format("uuid"),
+        *"name": string().pattern("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"),
+        *"backupId": string().format("uuid"),
+        *"manifest": version.clone(),
+        *"manifestSha256": digest.clone(),
+        *"blobs": map_of(version).extra("propertyNames", digest),
+    }};
+    put_closed! { put, "ProtectedVisibility", "Keys whose current version differs from the inventory.", "backup-routes" => {
+        *"shadowedObjects": strings(),
+    }};
+    put_closed! { put, "ProtectedRestoreRequest", "Recover one dataset under a new name.", "backup-routes" => {
+        *"inventory": sref("ProtectedVersions"),
+        *"target": string(),
+    }};
     put_obj! { put, "RestoreRequest", "Where and how to restore a backup.", "restore" => {
         "target": string() => "The dataset to create, or to replace. `{ds}` by default.",
         "replace": boolean().default_val(false) => "Replace the registered dataset `target` in place.",

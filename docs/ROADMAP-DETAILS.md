@@ -58,7 +58,7 @@ All Pre-Wave D delivery checks (Steps 1 through 4, including
 [Test the limits](#test-the-limits)) are complete, and the Wave D core database
 and standards batches have landed and are archived in the
 [changelog](../CHANGELOG.md#wave-d) and in the affected
-[specification outcomes](specs/README.md). Thirty-four items remain open across
+[specification outcomes](specs/README.md). Thirty-three items remain open across
 Wave D (`D1`–`D4`, `D6`–`D11`), and all twelve Wave E implementation
 workstreams (`E1`–`E12`) have landed with quiet Intel timing confirmations
 remaining before Wave F. Extension evaluations are recorded in the
@@ -193,20 +193,19 @@ layout ledger (1028) and the ORE outlier tail are deferred to Wave G. See
 
 ### Wave D. Core database and standards completeness
 
-Wave D closes the remaining shared contracts, adaptive compaction, Object Lock
-CLI recovery and the F11 §6.4 backup chunking and codec measurement gate,
+Wave D closes the remaining shared contracts, adaptive compaction measurements and the F11 §6.4 backup chunking and codec measurement gate,
 unified executor mode removal and Intel timing gates, external performance gates
 for the F23 reasoner maintenance core and derivation records, view write-screen
 verification, ontology scale and off-writer classification measurements, and C25
 evidence read-contract `reviewedOnly` and demand/witness follow-ups across 10
-remaining workstreams (34 items).
+remaining workstreams (33 items).
 
 | Workstream | Items and goal | Primary module ownership | Dependencies | Conflict group |
 |---|---|---|---|---|
 | **D1** | `341` — Complete C27 valid-time event-time UI controls, C26 expiry and F22 invalidation integration, and `evidence.project_validity` binding parity (converging with `F5`). | `crates/sparkles-core/src/evidence/`, `crates/sparkles-runtime/src/jobs/`, `ui/src/` | None | `CG-EVIDENCE` |
 | **D2** | `935` (v1 sanity check) — Run one quiet Intel idle-overhead check confirming writer tail latency under mixed reads and writes without jobs matches the pre-control-log baseline. | `crates/sparkles-core/src/control.rs`, `docs/benchmarks/` | None | `CG-INTEL-BENCH` |
-| **D3** | `14`, `848`, `409` — Complete adaptive compaction thresholds and embedded auto-compaction (`14`), cold-open `vocab.idx` v2 measurements at 10.5M and billion scale (`848`), and quiet Intel timing for C29 controlled preparation (`409`). | `crates/sparkles-core/src/store/`, `crates/sparkles-core/src/vocab/`, `crates/sparkles-core/src/access/`, `crates/sparkles-runtime/src/compaction.rs` | None *(serialize after `D10` on `vocab/`)* | `CG-CORE-STORE`, `CG-INTEL-BENCH` |
-| **D4** | `1336`, `1755` — Expose CLI and HTTP operator commands for exporting, checking and restoring external S3 Object Lock `ProtectedVersions` inventories over the delivered `sparkles-backup` library recovery API (`1336`), and run the F11 §6.4 / A11 10.5M-quad (1% and 10% new terms) upload-byte measurement gate to decide FastCDC default enablement and record comparative evidence for the reserved repository zstd codec (`1755`). | `crates/sparkles-backup/src/`, `crates/sparkles-runtime/src/backup/`, `crates/sparkles-server/src/cli/commands/backup/` | None | `CG-BACKUP` |
+| **D3** | `14`, `848`, `409` — Measure adaptive compaction thresholds (`14`), cold-open `vocab.idx` v2 measurements at 10.5M and billion scale (`848`), and quiet Intel timing for C29 controlled preparation (`409`). | `crates/sparkles-core/src/store/`, `crates/sparkles-core/src/vocab/`, `crates/sparkles-core/src/access/`, `crates/sparkles-runtime/src/compaction.rs` | None *(serialize after `D10` on `vocab/`)* | `CG-CORE-STORE`, `CG-INTEL-BENCH` |
+| **D4** | `1755` — Run the F11 §6.4 / A11 10.5M-quad (1% and 10% new terms) upload-byte measurement gate to decide FastCDC default enablement and record comparative evidence for the reserved repository zstd codec (`1755`). | `crates/sparkles-backup/src/`, `crates/sparkles-runtime/src/backup/`, `crates/sparkles-server/src/cli/commands/backup/` | None | `CG-BACKUP` |
 | **D6** | `456`, `837`, `836` — Complete quiet Intel and Nemo external performance and parity gates for the shared F23 maintenance core (`837`) and compact columnar derivation records (`836`, plus the non-recursive-strata counts experiment), keeping `456` open until `D11`, `E8` and `E10` close. | `crates/sparkles-reasoner/src/maintain.rs`, `crates/sparkles-reasoner/src/tier/`, `crates/sparkles-reasoner/src/incremental.rs`, `docs/benchmarks/` | None | `CG-REASONER-CORE`, `CG-INTEL-BENCH` |
 | **D7** | `226` — Run quiet Intel or qualified write-screen verification across view-free and view-attached commits for commit-path change-ring copy cost, persistent WAL variance and view-pass deltas. | `crates/sparkles-incremental/src/`, `docs/benchmarks/` | None | `CG-INCREMENTAL`, `CG-INTEL-BENCH` |
 | **D8** | `539`, `1497` — Run F21 A7 scale measurements on LUBM-1000 and large OBO ontologies (`539`) and measure before/after writer hold time for off-writer classification publication on SNOMED CT (`1497`). | `crates/sparkles-owl/src/classify/`, `crates/sparkles-owl/src/read/`, `docs/benchmarks/` | None | `CG-OWL-CLASSIFY`, `CG-INTEL-BENCH` |
@@ -353,7 +352,7 @@ when they have no logical dependency.
 flowchart TD
     subgraph WaveD["Wave D: Core Contracts, X14 Merge and Baselines"]
         D2["D2: C26 Idle Intel Check"]
-        D4["D4: F05 Object Lock CLI + FastCDC/zstd Gate"]
+        D4["D4: FastCDC/zstd Gate"]
         D6["D6: F23 Intel & Nemo Gates"]
         D7["D7: F13 Write-Screen Check"]
         D9["D9: Quiet-Host F05 A5, Write A/A & Early Stop"]
@@ -451,7 +450,7 @@ flowchart TD
 
 | Batch | Wave focus | Concurrent workstreams | Disjoint module boundaries |
 |---|---|---|---|
-| **Batch 1** | Wave D backup CLI, chunking gate & quiet-host checks (5 workstreams) | `D2`, `D4`, `D6`, `D7`, `D9` | `D4` Object Lock CLI and FastCDC/zstd gate run concurrently; `D2`, `D6`, `D7` and `D9` serialize quiet Intel and write-screen verifications on the benchmark host. |
+| **Batch 1** | Wave D backup chunking gate & quiet-host checks (5 workstreams) | `D2`, `D4`, `D6`, `D7`, `D9` | The `D4` FastCDC/zstd gate runs independently. `D2`, `D6`, `D7` and `D9` serialize quiet Intel and write-screen verifications on the benchmark host. |
 | **Batch 2** | Wave D core, X14 merge and scale checks (3 workstreams) | `D10`, `D8`, `D11` | `D10` SPARQL/vocab mode removal and Intel screens, `D8` ontology/SNOMED scale measurements, `D11` C25 `reviewedOnly`, witness accounting and demand Intel checks (benchmark-host runs serialize via `CG-INTEL-BENCH`). |
 | **Batch 3** | Wave D close and Wave E start (7 workstreams) | `D1`, `D3`, `E3`, `E5`, `E7`, `E8`, `E9` | `D1` C27 UI/expiry/parity, `D3` adaptive compaction and cold-open/C29 Intel checks, `E3` assist/MCP, `E5` catalog/resources, `E7` incremental/HTTP live, `E8` reasoner/SHACL incremental, `E9` OWL/ontology/HTTP ontology. Zero code overlap. |
 | **Batch 4** | Wave E core and early Wave F (5 workstreams) | `E1`, `E2`, `E6`, `F3`, `F4` | `E1` stats/store/commit, `E2` text/geometry/vector/geo/CLI, `E6` gate/HTTP governance, `F3` git sync/ROBOT CLI, `F4` workbench/browse UI and OWL Manchester/transform. Zero overlap. |
@@ -776,7 +775,7 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 | [C22](specs/C22-graph-rag-community-summaries.md#outcome) | 100, 260, 261, 264 *(Wave G)* | Global-question routing (`262`) has landed in Wave E. Person-checked and broader-corpus evaluations (`260`, `261`), schema property-order tests (`264`) and multi-audience report configurations (`100`) follow in Wave G. |
 | [F03](specs/F03-full-text-search/SPEC.md#outcome) | 1345 *(Wave G)* | Multi-field BM25F entity documents (`35`), CJK/Thai/Fuseki analyzers (`250`, `251`) and restricted-view scoring (`50`, `75`) have landed in Wave E. Online configuration write-latency measurement (`1345`) follows in Wave G. |
 | [F04](specs/F04-vector-search.md#outcome) | 1, 452 *(Cell 4)*; 464 *(Wave G)* | CLI `--quantization`, vector result caching, catch-up bounds and f16 recall checks (`34`, `82`) have landed in Wave E. Cell 4 ACL-aware 1M-vector benchmark qualification tracks with `1`/`452`, and deeper search extensions (`464`) follow in Wave G. |
-| [F05](specs/F05-snapshot-repositories/SPEC.md#outcome) | 401, 1336, 1755 *(v1)*; 65 *(Wave G)* | Expose CLI/HTTP operator commands for shadowed Object Lock `ProtectedVersions` recovery (`1336`, `D4`), run the F11 §6.4 / A11 10.5M-quad FastCDC default and reserved repository-zstd measurement gate (`1755`, `D4`), and carry paused view definitions into in-memory clones (`401`, `F2`). Later encryption workflows follow under 65 in Wave G. |
+| [F05](specs/F05-snapshot-repositories/SPEC.md#outcome) | 401, 1755 *(v1)*; 65 *(Wave G)* | Run the F11 §6.4 / A11 10.5M-quad FastCDC default and reserved repository-zstd measurement gate (`1755`, `D4`), and carry paused view definitions into in-memory clones (`401`, `F2`). Later encryption workflows follow under 65 in Wave G. |
 | [F06](specs/F06-snapshots-and-point-in-time.md#outcome) | 52 *(v1 core + Wave G tail)* | Complete pin rebasing, snapshot text-index restore from backup and concurrent indexed snapshot builds for v1 (`F2`). Per-quad periods, graph feeds, expired-state reconstruction and settings history follow in Wave G. |
 | [F07](specs/F07-path-search.md#outcome) | 276, 491–493, 1736 *(Wave G)* | Core path search is available for v1; confirmed codegen micro-cost checks (276) and pair-search/tie/fair-budget variants (491–493, 1736) follow in Wave G. |
 | [F09](specs/F09-branches-and-merges.md#outcome) | 45 | Complete relink from the remote CLI and remote/archive cloning (`F2`). Compare relink identities and clone contents with offline operations, including chosen commits, lineage, cancellation and corrupt-transfer refusal. |
@@ -847,7 +846,7 @@ when related work would otherwise repeat a comparison or implementation.
 | Locality and mapping | Wave G items 1731 and 1733 own locality extraction and semantic SSSOM certification. MIREOT and import refresh stay separate from locality. |
 | Derivation and witnesses | Items 18 (`D11`), 429 (`E7`), 558 (`D11`) and 836 (`D6`) share rule names, input identity and coverage tests for v1 alongside the delivered Ask `reviewedOnly` and `inferences = "supported"` protections; item 18 covers the remaining C25 evidence read-contract `reviewedOnly` integration. Wave G items 556, 557 and 1732 own stored derivation persistence, absence-atom negation witnesses and offline certification. |
 | Views and live queries | The delivered server-wide live-query cap applies to 423's transport (`E7`). Item 221 (`E7`) supplies the inferred input to 429's provenance (`E7`). Exercise each check independently. |
-| Release and backup | Items 58 and 59 (`F7`) own package and server artifacts verified against the enforced `manylinux_2_28` glibc floor and static musl symbol checks. Item 1336 (`D4`) owns CLI/HTTP operator commands for shadowed Object Lock recovery, item 1755 (`D4`) owns the F11 §6.4 / A11 10.5M-quad FastCDC default and reserved repository-zstd measurement gate, and Wave G item 65 owns later encryption and key workflows. |
+| Release and backup | Items 58 and 59 (`F7`) own package and server artifacts verified against the enforced `manylinux_2_28` glibc floor and static musl symbol checks. Item 1755 (`D4`) owns the F11 §6.4 / A11 10.5M-quad FastCDC default and reserved repository-zstd measurement gate, and Wave G item 65 owns later encryption and key workflows. |
 
 ## Tier 1: now
 
@@ -870,7 +869,6 @@ continues within its caller-visible evidence and measured-latency scope.
 | 59 | **Server binaries and published container images.** Linux glibc (`manylinux_2_28`) and static musl candidate pipelines pass packaging, symbol-version and installed persistence checks. Other platforms, provenance, releases and container publication remain. The HTTP client should start without a system CA store, and the candidate workflow should run on demand, on a schedule and for packaging changes, with tests that import its preflight script. The delivered X16 Phase 1 format cutoff established the release compatibility boundary ahead of publication. | [X12](specs/X12-release-engineering.md) | M | High |
 | 60 | **API stability policy (v1 core in `F6`, tail in Wave G).** Lock v1 HTTP, CLI and core library/binding compatibility checks and verbose version reporting in `F6`. Extended deprecation signaling and metrics/MCP compatibility harnesses follow in Wave G. | [X12](specs/X12-release-engineering.md) | S–M | High |
 | 1755 | **Backup chunking and codec measurement gate.** Opt-in FastCDC vocabulary chunking, raw/LZ4 repository storage and the `compaction_upload_gate` and `repository_codec_probe` harnesses are available, and the reserved zstd tag refuses cleanly. Run the F11 §6.4 / A11 10.5M-quad (1% and 10% new terms across compactions) upload-byte measurement to decide whether FastCDC meets the 30% upload-reduction gate for default enablement, and record comparative evidence for the reserved repository zstd codec. | [F05](specs/F05-snapshot-repositories/OUTCOME.md#roadmap-follow-ups-2026-10-12), [F11](specs/F11-encryption-at-rest.md#64-the-gate), [X01](specs/X01-compression-codecs.md#remaining-codec-decisions) | S | Low |
-| 1336 | **Object Lock version visibility CLI and external inventory.** Core `sparkles-backup` library recovery (`ProtectedVersions`, `protected_versions`, `shadowed_objects`, `restore_protected`) is available. Expose CLI and HTTP operator commands to export, verify and restore an external protected-version inventory when an unconditional write shadows protected S3 versions. | [F05](specs/F05-snapshot-repositories/OUTCOME.md#object-lock-version-visibility) | S | Medium |
 
 ## Tier 2: high-impact features and the scale foundation
 
@@ -888,7 +886,7 @@ continues within its caller-visible evidence and measured-latency scope.
 | 8 | **Graph-algorithm library.** Algorithms and graph lenses are available. The full Graphalytics harness, algorithm-name completion, richer background progress and the remaining binding and JVM surfaces for the existing algorithms remain. New algorithms belong to item 463. The C23 writer is item 36 and openCypher procedures are item 20. JVM statistics inside a transaction use a binding copy of the library's statistics code, while Node.js and Python statistics read only the head, so a library method that takes the snapshot should give the bindings one implementation. | [F14](specs/F14-graph-algorithms.md#outcome) | S–M | High |
 | 9 | **Materialization at scale (remaining durable derived storage).** F16 Phases 2–4 bounded implementation has landed in `E10`: opt-in `storage=layer` (`derived-<seq>.bin` v1 disposable cache), canonical `owl:sameAs` representatives across materialization and demand, incremental equality maintenance and immediate propagation for positive single-atom relabeling rules. Durable block-file derived storage, generation remapping, optional retained histories, query presentation modes and general concurrent scheduling remain open. | [F16](specs/F16-materialization-at-scale.md), [C08](specs/C08-inference-freshness.md#roadmap-follow-ups-2026-10-12) | L | High |
 | 456 | **Reasoning engine.** The [F23 plan](specs/F23-reasoner-core/PLAN.md) sets the order and acceptance for derivation records in 836, stratified maintenance in 837, relation planning and aggregates in 839, and maintained SHACL rules in 958. | [F23](specs/F23-reasoner-core/README.md) | XL | High |
-| 14 | **Adaptive compaction thresholds and embedded auto-compaction.** Per-block delta planning by rank, ordered IRI tail vocabulary extension and Node.js publication progress callbacks are available. Add adaptive compaction thresholds, automatic compaction in embedded use and quiet-host threshold measurements. | [C13](specs/C13-automatic-compaction.md#roadmap-follow-ups-2026-10-12), [P05](specs/P05-node-bindings.md#operation-progress) | S–M | Medium–high |
+| 14 | **Adaptive compaction measurements.** Measure the server and embedded thresholds on a quiet host across base sizes, deletion ratios and sustained writes. | [C13](specs/C13-automatic-compaction.md#roadmap-follow-ups-2026-10-12), [P05](specs/P05-node-bindings.md#operation-progress) | S–M | Medium–high |
 | 15 | **Ingestion of images and audio.** Qualify PNG and WAV first, with cited image descriptions or OCR regions and timestamped transcripts. Test unsupported inputs, bounded extraction failure and image-provider restrictions before extending coverage to the remaining C18 formats. | [C18](specs/C18-natural-language-questions-and-ingest/OUTCOME.md#roadmap-follow-ups-2026-10-12) | M | Medium–high |
 
 ### Parts of item 17
