@@ -173,6 +173,11 @@ impl Managed {
             control,
             opening: Some(opening),
         };
+        if st.residency.idle.is_some() {
+            supervise(st.clone(), "idle-unload", |st| {
+                st.sweep_idle(Instant::now())
+            })?;
+        }
         if !st.read_only {
             crate::compaction::spawn(st.clone());
             #[cfg(feature = "reasoning")]

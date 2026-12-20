@@ -18,6 +18,9 @@ pub use sparkles::reasoning::{
     AutoSetting, ReasoningRecord as ReasoningInfo, read_record as read_reasoning_file,
 };
 
+mod residency;
+pub use residency::{Lease as ResidencyLease, Residency};
+
 /// What [`AppState::lookup`] finds.
 pub enum Lookup {
     Open(Arc<Dataset>),
@@ -28,6 +31,8 @@ pub enum Lookup {
 /// Why a declared dataset does not serve (spec C01 §4.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unavailable {
+    /// Registered for demand opening.
+    Idle,
     /// still opening at startup; a retry can pass
     Opening,
     /// failed to open, or closed for recovery, with the reason
@@ -37,6 +42,7 @@ pub enum Unavailable {
 impl Unavailable {
     pub fn state(&self) -> &'static str {
         match self {
+            Unavailable::Idle => "idle",
             Unavailable::Opening => "opening",
             Unavailable::Failed(_) => "failed",
         }
@@ -488,6 +494,7 @@ impl BuiltinStops {
 pub struct AppState {
     pub data_dir: PathBuf,
     pub catalog: sparkles::Catalog,
+    pub residency: Residency,
     /// the stops of the built-in worker's runs (spec F24, item 589)
     pub builtin_stops: BuiltinStops,
     /// the disclosure guard of reports graphs (spec C22 §6), which only authenticated
@@ -1423,6 +1430,7 @@ impl AppState {
             projections: Default::default(),
             catalog,
             admission: Default::default(),
+            residency: Default::default(),
             routing: Mutex::new(BTreeMap::new()),
             leaving: Mutex::default(),
             leaving_changed: Condvar::new(),
@@ -1517,6 +1525,7 @@ impl AppState {
             projections: Default::default(),
             catalog,
             admission: Default::default(),
+            residency: Default::default(),
             routing: Mutex::new(BTreeMap::new()),
             leaving: Mutex::default(),
             leaving_changed: Condvar::new(),
@@ -1619,15 +1628,7 @@ impl AppState {
             return Ok(main.clone());
         }
         let id = main.store.branch_id_of(branch)?;
-        // a cached object of a branch deleted and made again under the same name is stale
-        if let Some(d) = main.branches.lock().get(branch)
-            && d.store.branch_id() == id
-        {
-            return Ok(d.clone());
-        }
-        let ds = self.branch_dataset_uncached(main, branch)?;
-        main.branches.lock().insert(branch.to_string(), ds.clone());
-        Ok(ds)
+        self.branch_dataset_by_id(main, branch, id)
     }
 
     /// Like [`branch_dataset`](Self::branch_dataset), refusing with `branch-changed`
@@ -1658,12 +1659,23 @@ impl AppState {
             return Ok(d.clone());
         }
         let dataset = main.dataset.branch_with_id(branch, expected_id)?;
+        let mut cache = main.branches.lock();
+        if main.store.branch_id_of(branch)? != expected_id {
+            return Err(sparkles::Error::Conflict(format!(
+                "branch {branch} changed during open"
+            )));
+        }
+        if let Some(ds) = cache.get(branch)
+            && ds.store.branch_id() == expected_id
+        {
+            return Ok(ds.clone());
+        }
         let mut ds = self.wrap_dataset(&main.name, main.kind, dataset, main.ephemeral);
         Arc::get_mut(&mut ds).expect("just made").branch = Some(BranchOf {
             name: RwLock::new(branch.to_string()),
             main: Arc::downgrade(main),
         });
-        main.branches.lock().insert(branch.to_string(), ds.clone());
+        cache.insert(branch.to_string(), ds.clone());
         Ok(ds)
     }
 
@@ -1677,22 +1689,6 @@ impl AppState {
             }
             m.insert(new.to_string(), d);
         }
-    }
-
-    /// A branch's dataset object: the library opens the state the branch's directory
-    /// configures, as for any dataset.
-    fn branch_dataset_uncached(
-        &self,
-        main: &Arc<Dataset>,
-        branch: &str,
-    ) -> sparkles::Result<Arc<Dataset>> {
-        let dataset = main.dataset.branch(branch)?;
-        let mut ds = self.wrap_dataset(&main.name, main.kind, dataset, main.ephemeral);
-        Arc::get_mut(&mut ds).expect("just made").branch = Some(BranchOf {
-            name: RwLock::new(branch.to_string()),
-            main: Arc::downgrade(main),
-        });
-        Ok(ds)
     }
 
     fn wrap_dataset(
@@ -1777,6 +1773,9 @@ impl AppState {
         if let Some(r) = self.catalog.refusal(name) {
             return Some(Unavailable::Failed(r));
         }
+        if self.catalog.idle_epoch(name).is_some() {
+            return Some(Unavailable::Idle);
+        }
         if self.catalog.is_expected(name) || self.held(name) {
             return Some(Unavailable::Opening);
         }
@@ -1848,6 +1847,15 @@ impl AppState {
                 .into_iter()
                 .map(|(n, r)| (n, DbType::Persistent, Unavailable::Failed(r))),
         );
+        if self.residency.enabled() {
+            for name in self.catalog.closed() {
+                if self.catalog.idle_epoch(&name).is_some()
+                    && !out.iter().any(|(n, _, _)| n == &name)
+                {
+                    out.push((name, DbType::Persistent, Unavailable::Idle));
+                }
+            }
+        }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
@@ -1896,7 +1904,7 @@ impl AppState {
         let info = self.catalog.info(name)?;
         let mut routing = self.routing.lock();
         if let Some(ds) = routing.get(name)
-            && ds.store.dataset_id() == dataset.dataset_id()
+            && ds.open_id == dataset.state().open_id
         {
             return Some(ds.clone());
         }

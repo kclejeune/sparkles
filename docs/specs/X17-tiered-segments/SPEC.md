@@ -1,6 +1,6 @@
 # X17: Tiered segments
 
-> **Status:** The storage library has an opt-in implementation. Server integration and lifecycle work remain open.
+> **Status:** The library tier and server lifecycle are opt-in. The production object backend and acceptance gates remain open.
 >
 > **Roadmap:** [item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -11,7 +11,7 @@ The design covers immutable generations uploaded to S3-compatible storage after 
 ## Problem and goal
 
 S3-compatible storage holds backups only, so a dataset must fit on local disk and
-cannot share a base generation with other servers. Every opened dataset and branch stays
+cannot share a base generation with other servers. By default, opened datasets and branches stay
 resident until the server stops.
 
 The goal is a cold tier for immutable generations that keeps the existing read path,
@@ -30,7 +30,7 @@ measured, for many-dataset and serverless deployments.
 
 **Tiered storage with object-store-backed cold generations.** Upload immutable generations to S3-compatible storage after compaction, fetch a cold generation as whole segments into a local disk cache and memory-map it from there, and keep WAL, delta and vocabulary local. There are no range reads and no second block cache beside memory mapping. S3 serves backups only, item 4 covers cold local reads and item 237 covers Parquet sources. Datasets larger than local disk and shared bases need it. It depends on items 4 and 61.
 
-**Scale-to-zero with lazy dataset open and idle unload.** Open datasets on first use, unload idle datasets and idle branch stores and reopen them lazily, and start cold from object storage for a serverless shape. Every opened branch stays resident until server stop today (F09 §10). P06 open question 2 measured lazy opening and found no justification at current scale, so this reopens that question for many-dataset and serverless deployments. It builds on C01's delivered startup states.
+**Scale-to-zero with lazy dataset open and idle unload.** Open datasets on first use, unload idle datasets and idle branch stores and reopen them lazily, and start cold from object storage for a serverless shape. P06 open question 2 measured lazy opening and found no justification at current scale, so this reopens that question for many-dataset and serverless deployments. It builds on C01's delivered startup states.
 
 ## Dependencies
 
@@ -94,6 +94,26 @@ before cleanup. An eviction unlinks the cache name. Existing mappings retain the
 inode until their last reader releases it, so disk usage can temporarily exceed
 the cache's limit on named files.
 
+The server keeps eager startup and disables idle unload by default. With
+`--lazy-open`, startup checks local metadata and leaves eligible registrations
+idle. The first authorized dataset request shares recovery with other callers.
+Each waiter can time out or disconnect independently. Publication checks the
+registration epoch or branch UUID and the live parent. A failed open remains
+registered and can retry after a short backoff. Cold startup still requires
+the local mutable state and metadata or a verified backup restore.
+
+With `--idle-unload`, the server releases idle branches before their parents.
+Requests hold leases through response streaming. Library handles, query cursors,
+history captures and active workers can veto close. Query contexts hold an
+extra shared reference so that a cursor over a previous head still pins its
+store. Readers of tiered snapshots retain the cache and mapped files.
+
+There is no durable transfer of deadlines to a separate scheduler. Startup
+opens owners of scheduled work and the idle sweep leaves them resident. This
+includes recurring jobs, C27 outbox deliveries and retries, expiring history
+pins and retention. Even an inactive configuration can keep a store resident.
+
 [Item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)
-still covers server backend configuration, transfer scheduling, lazy open and
-idle unload. The X07 timing gate and crash testing remain open.
+still covers the production S3 adapter, server backend configuration and transfer
+scheduling. Crash images for interrupted transfers and lifecycle changes, Intel
+query comparisons, the X07 cold-read gate and measurements at scale remain open.

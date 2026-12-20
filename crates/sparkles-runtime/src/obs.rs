@@ -2179,9 +2179,12 @@ pub fn render_prometheus(st: &AppState) -> String {
         &mut o,
         "sparkles_datasets",
         "gauge",
-        "Declared datasets by state: open, degraded, opening, or failed to open.",
+        "Declared datasets by state: open, idle, degraded, opening, or failed to open.",
     );
     let states = dataset_states(st);
+    if st.residency.enabled() {
+        let _ = writeln!(o, "sparkles_datasets{{state=\"idle\"}} {}", states.4);
+    }
     for (state, n) in [
         ("open", states.0),
         ("opening", states.1),
@@ -2998,7 +3001,7 @@ pub fn metrics_otel_snapshot(st: &AppState) -> OtelMetricsSnapshot {
         .map(|op| (op.as_str().to_string(), st.metrics.active(*op).into()))
         .collect();
     let (status, states) = (server_status(st), dataset_states(st));
-    let json = json!({
+    let mut json = json!({
         "formatVersion": 1,
         "version": env!("CARGO_PKG_VERSION"),
         "uptimeSeconds": st.started.elapsed().as_secs_f64(),
@@ -3021,6 +3024,9 @@ pub fn metrics_otel_snapshot(st: &AppState) -> OtelMetricsSnapshot {
         "datasets": datasets,
         "memoryReview": memory_review(st),
     });
+    if st.residency.enabled() {
+        json["datasetStates"]["idle"] = states.4.into();
+    }
     OtelMetricsSnapshot { json, dataset_gens }
 }
 
@@ -3187,16 +3193,20 @@ fn dataset_degraded(st: &AppState, name: &str) -> bool {
         .is_some_and(|d| !d.store().degraded_indexes().is_empty())
 }
 
-/// Counts of open, opening, failed and degraded datasets. Each dataset counts
+/// Counts of open, opening, failed, degraded and idle datasets. Each dataset counts
 /// once by the state a request sees: a dataset that startup still holds back is
 /// opening, even once the catalog has it.
-fn dataset_states(st: &AppState) -> (usize, usize, usize, usize) {
+fn dataset_states(st: &AppState) -> (usize, usize, usize, usize, usize) {
     let unavailable = st.unavailable_datasets();
     let opening = unavailable
         .iter()
         .filter(|(_, _, u)| matches!(u, crate::state::Unavailable::Opening))
         .count();
-    let failed = unavailable.len() - opening;
+    let idle = unavailable
+        .iter()
+        .filter(|(_, _, u)| matches!(u, crate::state::Unavailable::Idle))
+        .count();
+    let failed = unavailable.len() - opening - idle;
     let held = st.startup_pending.lock().clone();
     let (mut open, mut degraded) = (0, 0);
     for ds in st.catalog.list() {
@@ -3209,7 +3219,7 @@ fn dataset_states(st: &AppState) -> (usize, usize, usize, usize) {
             open += 1;
         }
     }
-    (open, opening, failed, degraded)
+    (open, opening, failed, degraded, idle)
 }
 
 /// The server's readiness status and whether it is ready (spec C01 §4.1). A server whose
@@ -3246,7 +3256,7 @@ fn unavailable_ready(
         "name": name,
         "type": kind,
         "state": u.state(),
-        "ready": false,
+        "ready": matches!(u, crate::state::Unavailable::Idle),
     });
     if let crate::state::Unavailable::Failed(r) = u {
         v["error"] = if p.has(crate::auth::ServerPerm::ServerAdmin) {
@@ -3374,7 +3384,10 @@ pub async fn ready_dataset(
                     .get(&name)
                     .copied()
                     .unwrap_or(DbType::Persistent);
-                (false, unavailable_ready(&st, &name, kind, &u, &p))
+                (
+                    server_ok && matches!(u, crate::state::Unavailable::Idle),
+                    unavailable_ready(&st, &name, kind, &u, &p),
+                )
             }
             _ => {
                 if let Some(fh) = st.replication.follower(&name) {

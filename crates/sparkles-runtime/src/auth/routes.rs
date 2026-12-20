@@ -1555,7 +1555,7 @@ fn is_replication_data_route(route: &str) -> bool {
 }
 
 /// Authenticate, then authorize against the route table (see the module docs).
-pub async fn middleware(State(st): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
+pub async fn middleware(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     #[cfg(feature = "auth")]
     if let Some(auth) = st.auth.clone() {
         let id = req
@@ -1628,13 +1628,59 @@ pub async fn middleware(State(st): State<Arc<AppState>>, mut req: Request, next:
             crate::http::add_request_id(&mut r, id);
             return r;
         }
-        req.extensions_mut().insert(p);
-        return next.run(req).await;
+        return authorized(&st, p, req, next).await;
     }
-    let local = Principal::local();
-    mark_stored_run(&st, &local, &mut req);
-    req.extensions_mut().insert(local);
-    next.run(req).await
+    authorized(&st, Principal::local(), req, next).await
+}
+
+// Only a request that passed the route, method, endpoint and branch checks
+// may cause recovery. Public probes and separately authenticated webhooks
+// never acquire a store here.
+async fn authorized(st: &Arc<AppState>, p: Principal, mut req: Request, next: Next) -> Response {
+    let mut lease = None;
+    if st.residency.enabled()
+        && st.phase() == crate::obs::Phase::Ready
+        && let Some(route) = req.extensions().get::<MatchedPath>().map(|m| m.as_str())
+        && route != "/$/ready/{ds}"
+        && matches!(
+            need(route, req.method(), req.uri(), req.headers()),
+            Some(
+                Need::Dataset(_)
+                    | Need::DatasetAndServer(_, _)
+                    | Need::Server(ServerPerm::ServerAdmin)
+            )
+        )
+        && let Some(name) = ds_of(route, req.uri())
+        && !(route == "/$/datasets/{ds}"
+            && req.method() == Method::DELETE
+            && st.catalog.refusal(&name).is_some())
+    {
+        let branch = req
+            .extensions()
+            .get::<crate::http::branches::SelectedBranch>()
+            .map(|b| b.0.as_str());
+        let admitted = st.admit_authorized(&name, branch, &p, req.uri()).await;
+        match admitted {
+            Err(error) => return error.into_response(),
+            Ok(held) => lease = held,
+        }
+        // Management must take exclusive ownership in the handler.
+        if matches!(
+            route,
+            "/$/datasets/{ds}/rename" | "/$/replication/{ds}/reseed"
+        ) || (route == "/$/datasets/{ds}" && req.method() == Method::DELETE)
+            || route.ends_with("/restore")
+        {
+            lease = None;
+        }
+    }
+    mark_stored_run(st, &p, &mut req);
+    req.extensions_mut().insert(p);
+    let response = next.run(req).await;
+    match lease {
+        Some(lease) => lease.hold(response),
+        None => response,
+    }
 }
 
 /// Mark a `POST /{ds}/queries/{name}` with the kind of the definition that `p` resolves
@@ -1676,7 +1722,7 @@ fn mark_stored_run(st: &AppState, p: &Principal, req: &mut Request) {
 }
 
 #[cfg(feature = "auth")]
-async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next) -> Response {
+async fn enforce(st: &Arc<AppState>, auth: &super::Auth, mut req: Request, next: Next) -> Response {
     use super::policy::{AUTH_ATTEMPTS, Failure, VerifyBudget, authority_backoff};
     use std::sync::atomic::Ordering;
     let Some(route) = req
@@ -2112,9 +2158,7 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
 
     // pass
     let report = report_of(&p, None);
-    mark_stored_run(st, &p, &mut req);
-    req.extensions_mut().insert(p);
-    let mut resp = next.run(req).await;
+    let mut resp = authorized(st, p, req, next).await;
     if route.starts_with("/$/") && !resp.headers().contains_key(header::CACHE_CONTROL) {
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

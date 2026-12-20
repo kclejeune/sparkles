@@ -589,7 +589,7 @@ pub fn dataset(st: &AppState, name: &str) -> ApiResult<Arc<Dataset>> {
 /// server administrators.
 pub fn unavailable_error(name: &str, u: &crate::state::Unavailable) -> ApiError {
     match u {
-        crate::state::Unavailable::Opening => err_code(
+        crate::state::Unavailable::Idle | crate::state::Unavailable::Opening => err_code(
             StatusCode::SERVICE_UNAVAILABLE,
             "dataset-opening",
             format!("dataset /{name} is opening; retry later"),

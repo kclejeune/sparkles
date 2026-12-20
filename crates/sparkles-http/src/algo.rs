@@ -149,6 +149,13 @@ pub async fn admit_run(State(st): St, req: Request, next: Next) -> Response {
     if request.write.is_some() && st.read_only {
         return err(StatusCode::FORBIDDEN, "server is read-only").into_response();
     }
+    let lease = match st
+        .admit_authorized(&name, super::branches::current().as_deref(), p, &parts.uri)
+        .await
+    {
+        Ok(lease) => lease,
+        Err(error) => return error.into_response(),
+    };
     let id = parts
         .headers
         .get(&sparkles_runtime::obs::X_REQUEST_ID)
@@ -183,7 +190,7 @@ pub async fn admit_run(State(st): St, req: Request, next: Next) -> Response {
             next.run(req).await
         }
     };
-    match &st.rate_limit {
+    let response = match &st.rate_limit {
         Some(rl) => {
             sparkles_runtime::ratelimit::limit_as(rl, class, Some(name), req, |req| async move {
                 let mut resp = admitted(req).await;
@@ -195,6 +202,10 @@ pub async fn admit_run(State(st): St, req: Request, next: Next) -> Response {
             .await
         }
         None => admitted(req).await,
+    };
+    match lease {
+        Some(lease) => lease.hold(response),
+        None => response,
     }
 }
 

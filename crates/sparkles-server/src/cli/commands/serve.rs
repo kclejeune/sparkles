@@ -886,6 +886,13 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub open_threads: Option<u32>,
+    /// Open eligible registered datasets on first authorized use
+    #[arg(long, help_heading = ADVANCED_CONCURRENCY, hide_short_help = true)]
+    pub lazy_open: bool,
+    /// Unload idle persistent datasets and branches after S seconds
+    #[arg(long, value_name = "S", value_parser = clap::value_parser!(u32).range(1..),
+          help_heading = ADVANCED_CONCURRENCY, hide_short_help = true)]
+    pub idle_unload: Option<u32>,
     /// Backup, restore, verify and GC tasks that run at once; more wait, queued
     #[cfg(feature = "backup")]
     #[arg(long, default_value_t = 2, help_heading = ADVANCED_CONCURRENCY, hide_short_help = true)]
@@ -1081,6 +1088,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         license_policy,
         require_all_datasets,
         open_threads,
+        lazy_open,
+        idle_unload,
         request_cpus,
         auth_config,
         #[cfg(feature = "backup")]
@@ -1246,6 +1255,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     #[cfg(feature = "mcp")]
     let builder = sparkles_assist::configure_builder(builder);
     let (mut st, pending) = builder.build_deferred()?;
+    st.residency.lazy = lazy_open;
+    st.residency.idle = idle_unload.map(|s| Duration::from_secs(s.into()));
     st.ready_ignore_failed = ready_ignore_failed;
     st.license_policy = license_policy;
     st.admission.profile = cli_memory_profile;
@@ -2401,6 +2412,8 @@ mod advanced_flag_tests {
         ("max-tasks", ADVANCED_CONCURRENCY),
         ("max-clones", ADVANCED_CONCURRENCY),
         ("open-threads", ADVANCED_CONCURRENCY),
+        ("lazy-open", ADVANCED_CONCURRENCY),
+        ("idle-unload", ADVANCED_CONCURRENCY),
         #[cfg(feature = "backup")]
         ("backup-max-tasks", ADVANCED_CONCURRENCY),
         ("reason-threads", ADVANCED_CONCURRENCY),
@@ -2502,6 +2515,9 @@ mod advanced_flag_tests {
                     "38",
                     "--open-threads",
                     "39",
+                    "--lazy-open",
+                    "--idle-unload",
+                    "120",
                     "--reason-threads",
                     "40",
                     "--reason-max-inferred",
@@ -2563,6 +2579,8 @@ mod advanced_flag_tests {
                 assert_eq!(s.max_tasks, 37);
                 assert_eq!(s.max_clones, 38);
                 assert_eq!(s.open_threads, Some(39));
+                assert!(s.lazy_open);
+                assert_eq!(s.idle_unload, Some(120));
                 assert_eq!(s.reason_threads, Some(40));
                 assert_eq!(s.reason_max_inferred, 41);
                 assert_eq!(s.auto_reason_max_delay, Some(42.0));

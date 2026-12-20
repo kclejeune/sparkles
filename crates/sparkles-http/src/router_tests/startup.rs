@@ -89,6 +89,48 @@ fn state_of(ready: &J, name: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn idle_readiness_does_not_open_a_dataset_but_a_branch_query_does() {
+    let dir = data_dir(&["ds", "other"], false);
+    {
+        let cat = sparkles::Catalog::open(dir.path(), Default::default()).unwrap();
+        let ds = cat.get("ds").unwrap();
+        ds.create_branch("dev", &Default::default()).unwrap();
+        ds.branch("dev")
+            .unwrap()
+            .update("INSERT DATA { <urn:dev> <urn:p> 2 }")
+            .unwrap();
+    }
+    let (mut st, pending) = AppState::deferred(
+        dir.path(),
+        StoreOptions::default(),
+        Duration::from_secs(30),
+        None,
+    )
+    .unwrap();
+    st.residency.lazy = true;
+    let st = Arc::new(st);
+    let opening = startup::spawn(
+        st.clone(),
+        pending,
+        options(None, 2),
+        |_, _| Ok(()),
+        |e| panic!("{e}"),
+    );
+    eventually("lazy registration", || opening.is_finished());
+    opening.stop_and_join();
+    let app = router(st.clone());
+    let ready = get_json(&app, "/$/ready").await;
+    assert_eq!(state_of(&ready, "ds"), "idle");
+    assert_eq!(get_uri(&app, "/$/ready/ds").await.status, StatusCode::OK);
+    assert!(st.get("ds").is_none());
+    let query = enc("ASK { <urn:dev> <urn:p> 2 }");
+    let result = get_json(&app, &format!("/ds@dev/sparql?query={query}")).await;
+    assert_eq!(result["boolean"], true, "{result}");
+    assert!(st.get("ds").unwrap().branches.lock().contains_key("dev"));
+    assert!(st.get("other").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_listener_answers_while_a_slow_dataset_opens_and_a_bad_one_degrades_the_server() {
     let dir = data_dir(&["fast", "slow"], true);
     let (st, pending) = deferred(dir.path(), false);

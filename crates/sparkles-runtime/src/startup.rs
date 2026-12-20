@@ -302,9 +302,15 @@ fn open_all(
                         if let Some(hook) = &options.before_open {
                             hook(&name);
                         }
+                        if st.residency.lazy && !options.require_all
+                            && !st.startup_pending.lock().contains_key(&name)
+                            && !st.background_owner(&name)
+                            && st.catalog.defer_registered(&name).unwrap_or(false) {
+                            continue;
+                        }
                         let t0 = Instant::now();
                         match st.catalog.open_registered_with(&name, |ds| {
-                            crate::governance::enforce_dataset(st, ds)
+                            st.prepare_open(ds)
                         }) {
                             Ok(()) => {
                                 // the routing object, with its views started, so that
