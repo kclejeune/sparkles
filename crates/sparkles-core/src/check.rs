@@ -18,7 +18,7 @@
 //! A server writing meanwhile can cause transient warnings (an in-flight transaction
 //! looks like a torn tail; the catalog or the full-text index lags the WAL), never errors.
 //! The catalog is read before the WAL for that reason. A compaction during the check
-//! switches `CURRENT`; that is reported, and the check should be run again.
+//! switches `CURRENT`, so the check retries against the new generation.
 //!
 //! `--quick` checks metadata only: block metadata instead of decoding every block, the
 //! first key of each vocabulary block instead of every key, and segment files' presence
@@ -363,8 +363,21 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
             root.display()
         )));
     }
+    // A switch can retire the directory between any two path opens. Discard
+    // that mixed report and start from the new CURRENT. Never downgrade errors
+    // on the final pass, even if another switch races it.
+    for attempt in 0..3 {
+        if let Some(mut report) = check_once(root, opts, attempt < 2) {
+            report.millis = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(report);
+        }
+    }
+    unreachable!()
+}
+
+fn check_once(root: &Path, opts: &CheckOptions, retry: bool) -> Option<CheckReport> {
     let mut c = Checker::new(root, !opts.quick);
-    c.layout();
+    let observed = c.layout();
     if let Some(gen_name) = c.current.clone() {
         let dir = root.join(&gen_name);
         c.index_files(&dir, &gen_name);
@@ -401,16 +414,26 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
     c.reasoning();
     c.branches();
     let mut configuration = Run::new("configuration-history");
-    if let Err(error) = configuration_history(root, false, &crate::task::Control::none()) {
-        configuration.add(Issue::error(error.to_string()));
+    // History upkeep retires generations without switching CURRENT. Retry
+    // the entire closure from fresh directory entries, including linked
+    // segments. Only a successful proof can clear a failed observation.
+    for attempt in 0..3 {
+        match configuration_history(root, false, &crate::task::Control::none()) {
+            Ok(()) => break,
+            Err(error) if attempt == 2 => configuration.add(Issue::error(error.to_string())),
+            Err(_) => continue,
+        }
     }
     c.checks.push(
         configuration.done("published configuration closure and accepted primary references"),
     );
     // a compaction while checking: the files read may belong to different generations
-    if let Some(before) = &c.current {
+    if let Some(before) = observed {
         let now = std::fs::read_to_string(root.join("CURRENT")).map(|s| s.trim().to_string());
         if now.as_deref().ok() != Some(before.as_str()) {
+            if retry {
+                return None;
+            }
             let i = Issue::warning(format!(
                 "CURRENT changed during the check (from {before}): a compaction or bulk load ran; check again"
             ))
@@ -436,7 +459,7 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
         .map(|x| x.status)
         .max()
         .unwrap_or(Status::Ok);
-    Ok(CheckReport {
+    Some(CheckReport {
         root: root.to_path_buf(),
         mode: if opts.quick { "quick" } else { "full" },
         status,
@@ -446,7 +469,7 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
         index_quads: c.meta.as_ref().map(|m| m.quads),
         errors: c.checks.iter().map(|x| x.errors).sum(),
         warnings: c.checks.iter().map(|x| x.warnings).sum(),
-        millis: t0.elapsed().as_secs_f64() * 1000.0,
+        millis: 0.0,
         checks: c.checks,
     })
 }
@@ -725,7 +748,10 @@ fn map(path: &Path) -> std::io::Result<Option<memmap2::Mmap>> {
 impl Checker<'_> {
     // ------------------------------------------------------------------ layout ------
 
-    fn layout(&mut self) {
+    fn layout(&mut self) -> Option<String> {
+        // Keep the observed pointer even if its directory has already
+        // disappeared by the time we inspect it.
+        let mut observed = None;
         let mut run = Run::new("layout");
         let root = self.root;
         match std::fs::read(root.join("CURRENT")) {
@@ -736,6 +762,7 @@ impl Checker<'_> {
             Err(e) => run.add(Issue::error(format!("CURRENT: {e}")).file("CURRENT")),
             Ok(b) => {
                 let name = String::from_utf8_lossy(&b).trim().to_string();
+                observed = Some(name.clone());
                 if !is_gen_name(&name) {
                     run.add(
                         Issue::error(format!("CURRENT names {name:?}, not a generation"))
@@ -880,6 +907,7 @@ impl Checker<'_> {
             (None, _) => "no usable generation".to_string(),
         };
         self.checks.push(run.done(summary));
+        observed
     }
 
     // -------------------------------------------------------------- generation ------

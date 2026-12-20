@@ -2430,3 +2430,91 @@ fn a_branch_load_stage_is_not_a_branch_to_activation_or_copy_validation() {
         "the scans leave the stage alone"
     );
 }
+
+#[test]
+fn check_reproves_history_after_retirement_without_a_current_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    drop(Store::open(root, StoreOptions::default()).unwrap());
+    crate::migrate::activate_configuration_history(root, false, &preparation()).unwrap();
+    let store = Store::open(
+        root,
+        StoreOptions {
+            history_max_generations: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let old = std::fs::read_to_string(root.join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    store
+        .set_retention(crate::history::Retention {
+            keep_commits: Some(100),
+            ..Default::default()
+        })
+        .unwrap();
+    update(&store, "before-retirement");
+    update(&store, "retiring");
+    store.compact().unwrap();
+    let current = std::fs::read_to_string(root.join("CURRENT")).unwrap();
+    assert_ne!(old, current.trim());
+    let retired = root.join(&old);
+    assert!(retired.join("commit.json").exists());
+    let path = retired.clone();
+    validation::INSPECTION_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |at| {
+            if at == old {
+                crate::history::retire_generation(path.parent().unwrap(), &path).unwrap();
+            }
+        }));
+    });
+    let report = crate::check::check(root, &Default::default()).unwrap();
+    validation::INSPECTION_HOOK.with(|hook| hook.borrow_mut().take());
+    assert!(!retired.exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("CURRENT")).unwrap(),
+        current
+    );
+    assert_eq!(report.errors, 0, "{}", report.to_text());
+    // A surviving directory without its identity must still fail every retry.
+    std::fs::rename(retired.with_extension("deleting"), &retired).unwrap();
+    std::fs::remove_file(retired.join("commit.json")).unwrap();
+    let report = crate::check::check(root, &Default::default()).unwrap();
+    assert!(
+        report.get("configuration-history").unwrap().errors > 0,
+        "{}",
+        report.to_text()
+    );
+}
+
+#[test]
+fn check_restarts_when_compaction_switches_the_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        Store::open(
+            dir.path(),
+            StoreOptions {
+                history_max_generations: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    update(&store, "switch");
+    let writer = store.clone();
+    let mut fired = false;
+    validation::INSPECTION_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |at| {
+            if at == "bound" && !fired {
+                fired = true;
+                writer.compact().unwrap();
+            }
+        }));
+    });
+    let report = crate::check::check(dir.path(), &Default::default()).unwrap();
+    validation::INSPECTION_HOOK.with(|hook| hook.borrow_mut().take());
+    assert_eq!(report.index_quads, Some(1));
+    assert_eq!(report.errors, 0, "{}", report.to_text());
+}
