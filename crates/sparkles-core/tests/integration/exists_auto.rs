@@ -1099,6 +1099,27 @@ fn knows_exists_and_knows_mixed_auto_route_and_semantics() {
             opt.operator.description
         );
 
+        // Eight pairs do not pay for either inner scan by themselves.
+        // The merge knows how many distinct friends its input expects.
+        let mut small = select_cursor(
+            s.snapshot(),
+            q,
+            &QueryOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+            &CursorOptions {
+                batch_rows: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        while small.next_batch().unwrap().is_some() {}
+        let opt = find_optional(small.plan()).unwrap();
+        let work = opt.operator.counters.as_ref().expect("EXISTS counters");
+        assert_eq!(work["existsPerRow"], 0, "{label}: {work:?}");
+        assert_eq!(work["existsProbed"], 56_250, "{label}: {work:?}");
+
         // Disabling merge_left_join, pair-condition testing, or EXISTS decorrelation
         // still streams under Auto, with the same answer.
         for (tag, opts) in [

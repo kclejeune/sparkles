@@ -71,7 +71,13 @@ fn a_node_and_its_description_have_the_same_depth() {
         // query that bounds the plan
         let stacks = probe::STACKS.with_borrow(Clone::clone);
         assert_eq!(stacks.last(), Some(&info.depth()), "{q}: {stacks:?}");
-        assert!(stacks[0] >= info.depth(), "{q}: {stacks:?}");
+        // Parsing also reserves its own stack before the algebra walk.
+        let bound = check_query(&parsed(&q)).unwrap();
+        assert!(bound >= info.depth());
+        assert!(
+            stacks[..stacks.len() - 1].contains(&bound),
+            "{q}: {stacks:?}"
+        );
     }
 }
 

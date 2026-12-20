@@ -256,8 +256,7 @@ of its arena or of its one-column set, or admitting a growth only after it alloc
 fails its fixtures. Its seven parity sweeps, one of them with rows that repeat across
 batches and spills, fit every budget they fitted before the move, with the answers they
 gave. Every fixture in `cursor_memory_audit.rs` has since moved under
-`Allowance::EXACT` (see below), while narrowed item 1192 (with item 1144) tracks
-the spooled merge writer's `create_charged` migration and criterion 4 timing.
+`Allowance::EXACT`. The spooled merge allocation audit uses it as well.
 
 Item 1193 brought the external sort and deep offset fixtures within the exact
 allowance. The sort charges the column and ID buffers used by vocabulary
@@ -344,8 +343,7 @@ and
 [forge-ab-55cfccef0-b6365e2e8-summary.md](../../benchmarks/synthetic/records/step4-baseline-b6365e2e8/forge-ab-55cfccef0-b6365e2e8-summary.md).
 In-memory sort and filter key decoding have since settled to `Allowance::EXACT`
 in `cursor_memory_audit.rs` (see below), while narrowed item 1187 tracks criterion
-4 instruction counts and Intel timing in both modes and item 453 tracks eager
-arithmetic `FILTER` heap parity.
+4 instruction counts and Intel timing for both response policies.
 
 Roadmap item 1183 shipped with the move of DISTINCT. A timing run on `forge` compared
 74f229b9, the build before the move, with 62f72e53 at 1.05M quads, with one Rayon thread
@@ -369,8 +367,7 @@ jobs of the GitHub workflow.
 Wave D5 (`ccf486be6`: `abe90e8db`, `e389a111c`, `31c6cf15c`, `5c8ba0a43`, `4b06923f9`,
 `f0accc029`, `ee08e9123`, `47003aca5`) closed item 1320 and brought every fixture in
 `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` under `Allowance::EXACT`,
-while leaving narrowed items 1144, 1185, 1187 and 1192 open in `D10` for the
-spooled merge writer and acceptance criterion 4 timing:
+with criterion 4 timing recorded separately from heap parity.
 
 - **Grouping and aggregates (item 1185 core).** `crates/sparkles-core/src/sparql/group/op.rs`,
   `crates/sparkles-core/src/sparql/group/acc.rs` and `crates/sparkles-core/src/sparql/cursor/group.rs`
@@ -381,8 +378,9 @@ spooled merge writer and acceptance criterion 4 timing:
   and `crates/sparkles-core/src/sparql/sortkey.rs` admit the decode bound and settle
   decoded `ORDER BY` and `FILTER` keys to their built sizes. Item 1187 remains open
   for criterion 4 instruction counts and Intel timing of `ORDER BY` and `FILTER`
-  queries in both modes, and item 453 tracks heap parity for the eager arithmetic
-  `FILTER` (`cursor_memory_audit.rs`, `eager_order_and_filter_fit_their_decoded_keys`).
+  queries in both modes. The arithmetic `FILTER` audit includes the overlap of
+  per-block columns with the final table, as well as the key runs and mask.
+  The columns retain their capacity charges until the copy finishes.
 - **Audited cursor operators and BIND reuse (item 1320; items 1144, 1192 cores).**
   Spill file credit stays held through the last reader while frame decompression
   and pending directories are admitted before growth (`crates/sparkles-core/src/spill.rs`,
@@ -393,11 +391,10 @@ spooled merge writer and acceptance criterion 4 timing:
   (closing item 1320). Every cursor heap-parity fixture in
   `crates/sparkles-core/tests/heap_audit/cursor_memory_audit.rs` passes
   `Allowance::EXACT` with per-operator excess allowances removed. The spooled
-  merge writer in `crates/sparkles-core/src/sparql/cursor/merge.rs` still calls
-  uncharged `create` instead of `create_charged`, so
-  `crates/sparkles-core/tests/heap_audit/cursor_alloc_audit.rs` retains
-  `SPOOLED_ALLOWED` under narrowed items 1144 and 1192, and item 1192 also tracks
-  criterion 4 instruction counts and Intel timing for the moved cursor operators.
+  merge writer uses `create_charged` for the run and file key and reserves
+  frame storage and slice headers until the writer finishes. The allocation
+  audit uses `Allowance::EXACT` for this run. Item 1187 and the cursor
+  timing gate cover the outstanding instruction counts and Intel timing.
 
 ## Provenance
 

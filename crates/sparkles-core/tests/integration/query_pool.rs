@@ -256,24 +256,36 @@ fn large_graph_store() -> Store {
 fn retained_eager_describe_is_charged_and_checks_both_memory_budgets() {
     let s = large_graph_store();
     let q = "DESCRIBE ?s WHERE { ?s <urn:p> ?o }";
-    // DESCRIBE preserves its cursor estimator: encoded bytes ×8, then ×4
-    // for decoded output, so 30 MB of lexical payload needs about 960 MB.
+    // Repeat the solutions so the WHERE table alone exceeds the retention
+    // slack. The graph still holds each described triple just once.
+    let repeated = format!(
+        "DESCRIBE ?s WHERE {{ ?s <urn:p> ?o VALUES ?n {{ {} }} }}",
+        "1 ".repeat(1024)
+    );
     let pool = QueryPool::new(1024 * MB);
+    let grant = std::sync::Arc::new(pool.empty_grant());
     let result = query(
         s.snapshot(),
-        q,
+        &repeated,
         &QueryOptions {
-            pool: Some(pool.clone()),
+            grant: Some(grant.clone()),
             ..Default::default()
         },
     )
     .unwrap();
     assert_eq!(result.len(), 300);
-    assert!(result.mem_peak_bytes >= 30_000_000);
-    // A graph result keeps its query's admitted high point on the pool until it is
-    // dropped (X14 stage 4).
-    assert!(pool.granted() >= result.mem_peak_bytes);
+    // Pool reservations round up to granules. Compare the actual live
+    // contribution with its peak while the result still owns its payload.
+    assert!(grant.used() >= 30_000_000);
+    assert!(
+        grant.used() + MB < grant.peak(),
+        "live {}, peak {}",
+        grant.used(),
+        grant.peak()
+    );
     drop(result);
+    assert_eq!(grant.used(), 0);
+    drop(grant);
     assert_eq!(pool.granted(), 0);
     for local in [false, true] {
         let short = QueryPool::new(if local { 1024 * MB } else { 16 * MB });

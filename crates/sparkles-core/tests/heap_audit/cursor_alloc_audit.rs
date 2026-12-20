@@ -215,7 +215,7 @@ fn a_spooled_merge_run_holds_no_more_heap_than_its_ledger_reports() {
                 }
                 let what = format!("spooled pairs={pairs} run={run} q={q}");
                 print(&what, &a);
-                found.extend(a.check(&what, &SPOOLED_ALLOWED));
+                found.extend(a.check(&what, &Allowance::EXACT));
             }
         }
     }
@@ -229,19 +229,6 @@ const SHORT: usize = 512;
 /// How far the in-memory merges may stand from their ledger. Every in-memory fixture
 /// measured within the shared audit's exact allowance.
 const ALLOWED: Allowance = Allowance::EXACT;
-
-/// How far a spooled merge run may stand from its ledger (items 1144 and 1192).
-/// While `Input::hold` writes the run, `SpillWriter` holds its pending frame outside
-/// the ledger (measured up to 49.7 KiB inside a pull). While `SpooledPair` reads it
-/// back, its retained formula charges an uncompressed encoded frame and decoder scratch
-/// across pulls (measured up to 124.6 KiB above the heap after a pull). Both are
-/// identical with `merge_pair_conditions` on and off, since a spooled run never decides
-/// pairs.
-const SPOOLED_ALLOWED: Allowance = Allowance {
-    under: 56 << 10,
-    over: 136 << 10,
-    ..Allowance::EXACT
-};
 
 /// The budget under which the run of 40,000 objects spools.
 const SPOOL_BUDGET: u64 = 2 << 20;

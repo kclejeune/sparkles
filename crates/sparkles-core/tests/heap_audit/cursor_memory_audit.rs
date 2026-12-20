@@ -383,8 +383,8 @@ fn every_cursor_operator_holds_its_ledger_and_no_more() {
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
-/// Check the eager row count and that the ledger peak stays within the
-/// budget. D10 item 453 tracks heap parity for the eager arithmetic FILTER.
+/// The peak includes parallel scan pieces while the result columns are assembled.
+/// Apply the same peak limits as the per-pull audit.
 #[test]
 fn eager_order_and_filter_fit_their_decoded_keys() {
     let _serial = heap::serial();
@@ -407,6 +407,15 @@ fn eager_order_and_filter_fit_their_decoded_keys() {
         let ((count, ledger), peak) = heap::peak(measure);
         assert_eq!(count, rows);
         assert!(ledger <= budget);
+        let delta = peak as i64 - ledger as i64;
+        assert!(
+            delta <= Allowance::EXACT.under,
+            "{name}: heap {peak}, ledger {ledger}"
+        );
+        assert!(
+            ledger as i64 - peak as i64 * 5 / 4 <= Allowance::EXACT.peak,
+            "{name}: heap {peak}, ledger {ledger}"
+        );
         if std::env::var_os("AUDIT_PRINT").is_some() {
             println!("EAGER {name} rows={count} peak={peak} ledger={ledger}");
         }

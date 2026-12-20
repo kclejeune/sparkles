@@ -1418,18 +1418,32 @@ times eager execution.
 
 ### Large basic graph patterns
 
-[ROADMAP](../ROADMAP.md) item 84. The planner joins the triple patterns of a basic graph
-pattern into a binary join tree with a join and a sort for each pattern, and the planner,
-the executor and the plan description all recurse through it. A query is refused when its
-plan would nest deeper than 4000 levels, as the
-[nesting limits](../API.md#nesting-limits) describe, so a basic graph pattern holds at
-most 1998 triple patterns.
+Item 84 separates the width of a flat basic graph pattern from its recursive
+[plan depth](../API.md#nesting-limits). Above 128 inputs the planner treats a
+connected component as one group. It orders the holders of each variable by
+estimated cardinality and input position, linking successive holders. An
+iterative traversal finds a spanning tree. Cutting the edge that minimises the
+larger side leaves two connected groups and a real join key. A quad pattern
+has at most eight neighbours, even when every pattern shares a hub. The edge
+list grows with the number of variable occurrences. Key probes now keep a
+leaf index beside each variable occurrence so that a probe visits only the
+holders of its key, in original input order. This increases probe scratch
+from one variable id to a variable id and an aligned array index per slot.
+The same optional budget, local-only guard and derived-layer exclusions apply.
 
-Item 84 made the plans at that limit cheap to plan, run and write, and made planning stop
-at the request's timeout or cancellation. Wave D10 (`018c979ae`) further added balanced
-join planning without the pair queue for wide pure subject stars, while general n-ary
-joins to lift the 4,000-level plan limit and non-star quadratic planning remain open
-under item 84. The ignored test `large_bgp_planning_time` in
+A wide query can index its variable names by id under an optional charge.
+The index borrows the existing spellings, covers names appended through other
+entry points and drops at the end of execution. Checked source preparation
+and queries without room for the index keep the linear lookup.
+
+The planner lowers the groups to existing X15 joins, places filters when their
+variables are available and combines wide lists of disconnected components in
+balanced rounds. This preserves the physical plan format, join algorithms and
+spill operators. The walk still counts nested terms and expanded paths
+conservatively, and checks the built plan against the 4000-level limit.
+
+The following measurements describe the earlier binary planner.
+The ignored test `large_bgp_planning_time` in
 `crates/sparkles/tests/nesting.rs` measures each shape of `plan_shapes` at the limit in a
 release build. The table gives its numbers on the development laptop before and after the
 change. A shape's name gives its number of triple patterns, and the plan JSON is what
@@ -1548,26 +1562,9 @@ as the best of five runs on one performance core. The one at 1.01 varied by 5% b
 runs of the base. A chain of 30 triple patterns ran 0.69 times the instructions of the
 base.
 
-Planning time still grows with the square of the triple patterns. A variable shared by
-many patterns costs the most. The index of pairs lists every plan that binds a variable,
-so a variable bound by k plans costs k squared over two candidate pairs at the start and k
-pairs at each of k steps, which is why a star of 1998 patterns plans in 0.7 s on a tiny
-dataset and in 2.6 to 2.8 s on a larger one, which gained the least. Pairing only the
-cheapest holders of such a variable would change plans, so item 84 leaves it to the n-ary
-join. Each join keeps a map of distinct-value estimates for all its variables, each
-estimate of a join walks the patterns below it for its star masks, and variable names are
-interned by a linear search. An n-ary join would let the limit count only the levels that
-nest. The planner would emit one join node for a basic graph pattern whose join tree is
-left-deep, holding its inputs in join order with the algorithm, the keys and the sort of
-each step, so the plan is one level with an input for each pattern. The eager executor
-would fold the inputs in a loop, a cursor would keep the binary operators of the steps in
-a list and pull through them without recursion, and the plan description would write the
-steps as the children of one node. The bushy trees that the greedy order makes for some
-shapes would stay binary. The depth walk would then count a basic graph pattern as two
-levels, and the limit could rise to what the text allows. That changes the planner, both
-executors and the plan format, so it stays on the roadmap. Growing the stack at the
-recursion points of the planner and the executor, or an iterative clone and drop of plan
-nodes, would also make the stack independent of the count of the walk.
+The earlier pair queue considered every pair of holders of a variable.
+The wide planner avoids that queue. Variable lookup, expression analysis and
+statistics can still add work beyond the traversal of the group.
 
 ### Bounded filtered ASK admission (2026-10-22)
 
@@ -1809,9 +1806,18 @@ extension only when none of its pairs passed, carrying that state across batches
 merge reports no count under a condition, holds the condition once for the operator,
 and charges its variable map, its candidate table and the pair and extension of a
 one-row batch before the test. A spooled run drops a consumed frame before it decodes
-the next; sealed-header reader bounds have since landed while switching the spooled
-merge writer in `crates/sparkles-core/src/sparql/cursor/merge.rs` from `create` to
-`create_charged` and tightening `SPOOLED_ALLOWED` remain open under narrowed item 1144.
+the next. The writer opens a charged run, reserves frame scratch before writing
+and releases it at seal. The last reader releases the run and file key.
+The allocation audit uses the same exact allowance as the other merges.
+
+For one certain correlation variable the merge supplies the smaller applicable
+distinct estimate. It can shorten the observed warm-up to one key after the
+first matching pair, subject to the ordinary eligibility, cost and memory
+checks. An uncertain or risky key keeps the observed warm-up. The eight-row
+test of the three `knows` conditions records 56,250 probes and zero per-row
+substitutions per query. This count does not measure the timing difference
+between the two response policies.
+
 Item 1137 closed variable-map sizing after planning a nested EXISTS interns more
 variables.
 

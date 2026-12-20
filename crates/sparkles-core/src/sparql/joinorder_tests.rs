@@ -486,3 +486,38 @@ fn wide_pure_star_has_bounded_depth_and_keeps_multiplicity() {
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0], rows[1]);
 }
+
+#[test]
+fn wide_shuffled_chains_stay_connected_and_preserve_bags() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:a> <urn:p> <urn:b> . <urn:b> <urn:p> <urn:a> . <urn:a> <urn:q> 1, 2 .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let mut text = String::from("SELECT ?v0 ?v4097 ?x WHERE { ?v0 <urn:q> ?x . ");
+    for k in 0..4097 {
+        let i = (k * 19) % 4097;
+        text.push_str(&format!("?v{i} <urn:p> ?v{} . ", i + 1));
+    }
+    text.push_str("FILTER(?v4097 = <urn:b> || ?x = 3) }");
+    let tree = plan(&snap, &text, Optimizations::ALL);
+    assert!(tree.depth() < 48, "depth {}", tree.depth());
+    let mut todo = vec![&tree];
+    while let Some(node) = todo.pop() {
+        assert!(!matches!(
+            node.kind,
+            super::plan::Kind::Join {
+                algo: super::plan::JoinAlgo::Cross,
+                ..
+            }
+        ));
+        todo.extend(&node.children);
+    }
+    let rows = answer(&snap, &text, Optimizations::ALL);
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0], rows[1]);
+}

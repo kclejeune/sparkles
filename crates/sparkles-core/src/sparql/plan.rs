@@ -5727,7 +5727,10 @@ impl<'a> Planner<'a> {
         // exactly one row binds that variable to a constant for the rest of the group, as
         // the filter-equality substitution above does. Its FILTERs then test the constant,
         // so they can narrow scans of the group's other patterns.
-        if self.ctx.opt.point_patterns && !self.ctx.calls_extensions {
+        if self.ctx.opt.point_patterns
+            && !self.ctx.calls_extensions
+            && triples.len() <= super::joinorder::WIDE
+        {
             let mut i = 0;
             while i < triples.len() {
                 let point =
@@ -6242,6 +6245,25 @@ impl<'a> Planner<'a> {
         }
         // cross products between components, smallest first
         parts.sort_by(|a, b| a.est.total_cmp(&b.est));
+        if parts.len() > super::joinorder::WIDE {
+            // Pair adjacent cost ranks in place. Disconnected components have
+            // no shared key, but can still join on a residual FILTER.
+            while parts.len() > 1 {
+                self.ctx.check()?;
+                let mut out = 0;
+                for i in (0..parts.len()).step_by(2) {
+                    let a = std::mem::replace(&mut parts[i], Node::unit());
+                    parts[out] = if i + 1 == parts.len() {
+                        a
+                    } else {
+                        let b = std::mem::replace(&mut parts[i + 1], Node::unit());
+                        self.join_components(a, b, filters)?
+                    };
+                    out += 1;
+                }
+                parts.truncate(out);
+            }
+        }
         let mut it = parts.into_iter();
         let mut acc = it.next().unwrap();
         for p in it {
@@ -8061,6 +8083,14 @@ fn left_join(l: Node, r: Node, expr: Option<Expr>, ctx: &Ctx) -> Node {
             && r.sorted.first() == Some(k)
             && l.certain.contains(k)
             && r.certain.contains(k));
+    if merge
+        && ctx.opt.decorrelate_exists
+        && let Some(e) = &expr
+        && e.has_exists()
+        && super::exprcache::observable(ctx, e).is_none()
+    {
+        super::exists::estimate_merge_keys(e, &l, &r);
+    }
     let (sorted, base) = if merge {
         (l.sorted.clone(), (l.est + r.est) * merge_row_cost())
     } else if ctx.opt.merge_left_join {

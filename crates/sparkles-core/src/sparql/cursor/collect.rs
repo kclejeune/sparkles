@@ -28,7 +28,37 @@ pub(crate) fn collect_plan<'ctx>(
     ctx: &'ctx Ctx,
     n: &Node,
 ) -> Result<(Materialized<'ctx>, PlanInfo)> {
-    collect_with_header(ctx, n, Header::Full)
+    let (rows, plan, _) = super::pull_planned(ctx, n, None, true)?;
+    Ok((rows, plan))
+}
+
+/// Consume a resumable source up to the requested prefix or to exhaustion.
+/// A whole result can adopt its first batch. A prefix must copy only the
+/// requested rows and check the output limit before growing its destination.
+pub(super) fn drain(
+    ctx: &std::sync::Arc<Ctx>,
+    vars: &[VarId],
+    limit: usize,
+    mut next: impl FnMut(usize) -> Result<Option<super::Buffer>>,
+) -> Result<super::Buffer> {
+    let mut out = if limit == usize::MAX {
+        match next(limit)? {
+            Some(batch) => batch,
+            None => return super::Buffer::new(ctx, vars, 0),
+        }
+    } else {
+        super::Buffer::new(ctx, vars, 0)?
+    };
+    while out.table.len < limit {
+        let Some(batch) = next(limit - out.table.len)? else {
+            break;
+        };
+        if limit != usize::MAX {
+            ctx.check_output(out.table.len + batch.table.len, out.table.width())?;
+        }
+        super::merge::append(ctx, &mut out, &batch.table, 0..batch.table.len)?;
+    }
+    Ok(out)
 }
 
 /// Who supplies the successful node's plan header. Failures always record

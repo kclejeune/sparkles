@@ -1724,8 +1724,6 @@ async fn deep_nesting_is_a_syntax_error() {
     }
 }
 
-/// A basic graph pattern counts two plan levels per triple pattern. At the plan limit the
-/// tools explain it on these small stacks, and one more triple pattern is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_explain_output_schema_names_the_truncation_flag() {
     let mut c = Client::start(fixture_server());
@@ -1739,9 +1737,9 @@ async fn the_explain_output_schema_names_the_truncation_flag() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_basic_graph_pattern_at_the_plan_limit() {
+async fn wide_plans_truncate_by_size_and_nested_plans_by_depth() {
     use sparkles::sparql::depth::MAX_PLAN_DEPTH;
-    // Planning the deepest plan takes about 10 s in a debug build on a quiet host, and
+    // Planning a large group can take several seconds in a debug build, and
     // a loaded host stretches that past the default 30 s timeout. The test checks the
     // plan's size and depth limits, not planning time, so those calls get a timeout and
     // a wait far past their run time. An estimated plan has the default timeout, since
@@ -1759,6 +1757,7 @@ async fn a_basic_graph_pattern_at_the_plan_limit() {
     let srv = server_with(
         &[("t", &[FIXTURE])],
         McpConfig {
+            max_bytes: 128 << 10,
             max_timeout: wait,
             default_timeout: wait,
             ..McpConfig::default()
@@ -1774,8 +1773,7 @@ async fn a_basic_graph_pattern_at_the_plan_limit() {
     let mut c = Client::start(srv);
     c.patience = wait;
     let bgp = |n: usize| format!("SELECT * WHERE {{ {}}}", "?s a ?o . ".repeat(n));
-    // the projection and the group are plan levels too
-    let n = (MAX_PLAN_DEPTH - 3) / 2;
+    let n = MAX_PLAN_DEPTH + 1;
     let secs = wait.as_secs();
     let s = c
         .structured(
@@ -1783,9 +1781,8 @@ async fn a_basic_graph_pattern_at_the_plan_limit() {
             json!({"query": bgp(n), "timeoutSeconds": secs}),
         )
         .await;
-    // a join and a scan for each triple pattern make a plan text of about 16 MB, which is
-    // cut at the size of a tool result
-    let max = McpConfig::default().max_bytes;
+    // Indentation follows the balanced depth. Limit the result by bytes.
+    let max = 128 << 10;
     let text = s["plan"].as_str().unwrap();
     let last = text.lines().last().unwrap();
     // (it stops at the first line end past the cap, and ends with the marker)
@@ -1807,7 +1804,9 @@ async fn a_basic_graph_pattern_at_the_plan_limit() {
     assert_eq!(s["plan"].as_str().unwrap().lines().count(), 40, "{s}");
     assert!(s.get("planTruncated").is_none(), "{s}");
     // the notes read plans of up to 256 levels, and a run's deeper plan is refused
-    let args = json!({"query": bgp(n), "notes": true, "profile": "run", "timeoutSeconds": secs});
+    let binds: String = (0..257).map(|i| format!("BIND({i} AS ?v{i}) ")).collect();
+    let deep = format!("SELECT * WHERE {{ {binds} }}");
+    let args = json!({"query": deep, "notes": true, "profile": "run", "timeoutSeconds": secs});
     let (t, e) = c.error("explain_query", args).await;
     assert!(t.contains("the plan nests deeper than 256 levels"), "{t}");
     assert_eq!(e, json!({"code": "bad-argument", "status": 400}));
@@ -1821,7 +1820,7 @@ async fn a_basic_graph_pattern_at_the_plan_limit() {
     let limit = format!("query plan nested deeper than {MAX_PLAN_DEPTH} levels");
     for tool in ["sparql_query", "explain_query"] {
         let (t, _) = c
-            .error(tool, json!({"query": bgp(n + 1), "timeoutSeconds": secs}))
+            .error(tool, json!({"query": "SELECT * { ?s ((<urn:p>{32}){32}){4} ?o }", "timeoutSeconds": secs}))
             .await;
         assert!(t.contains(&limit), "{tool}: {t}");
     }
@@ -1851,10 +1850,9 @@ async fn a_plan_too_deep_for_the_notes_is_refused_before_it_runs() {
         },
     );
     let mut c = Client::start(srv);
-    let patterns: String = (0..300)
-        .map(|i| format!("?s{i} ex:v ?v{i} . "))
-        .collect::<String>();
-    let query = format!("SELECT * WHERE {{ {patterns}}}");
+    // Keep the expensive cross product beneath a genuinely deep chain.
+    let binds: String = (0..257).map(|i| format!("BIND({i} AS ?a{i}) ")).collect();
+    let query = format!("SELECT * WHERE {{ ?s ex:v ?v . ?t ex:v ?w . ?u ex:v ?x . {binds} }}");
     // the run without notes, which has no limit on the plan's depth
     let s = c
         .structured(

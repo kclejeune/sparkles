@@ -27,9 +27,8 @@ use spargebra::{GraphUpdateOperation, Query, Update};
 /// with room for the levels a query form adds.
 pub const MAX_ALGEBRA_DEPTH: usize = 2 * spargebra::nesting::MAX_DEPTH + 64;
 
-/// The deepest plan the engine builds. The planner joins the triple patterns of a basic
-/// graph pattern one after the other and puts a sort before a join, so the walk counts
-/// two levels per triple pattern, and the unrolled steps of a path range. A text far
+/// The deepest recursive plan the engine builds. The walk counts join and
+/// sort levels, including the unrolled steps of a path range. A text far
 /// below the body limit could otherwise ask for more stack than [`STACK_MAX`]. The plan,
 /// its description and its JSON form are all recursive, and at this depth they fit the
 /// stack of any thread the server runs.
@@ -336,8 +335,7 @@ pub fn check_plan(depth: usize) -> Result<usize> {
     if let Some(limit) = probe::PLAN_LIMIT.get() {
         return if depth > limit {
             Err(Error::invalid(format!(
-                "query plan nested deeper than {MAX_PLAN_DEPTH} levels; a basic graph \
-                 pattern counts two levels per triple pattern"
+                "query plan nested deeper than {MAX_PLAN_DEPTH} levels"
             )))
         } else {
             Ok(depth)
@@ -373,8 +371,7 @@ fn limit(depth: usize) -> Result<usize> {
 fn plan_limit(depth: usize) -> Result<usize> {
     if depth > MAX_PLAN_DEPTH {
         return Err(Error::invalid(format!(
-            "query plan nested deeper than {MAX_PLAN_DEPTH} levels; a basic graph pattern \
-             counts two levels per triple pattern"
+            "query plan nested deeper than {MAX_PLAN_DEPTH} levels"
         )));
     }
     Ok(depth)
@@ -513,9 +510,19 @@ impl Walk {
                     .max()
                     .unwrap_or(if self.bgp { n } else { d });
                 if self.bgp {
-                    // a join, and the sort before it, per triple pattern; a blank node
-                    // is a variable to the planner
-                    terms.saturating_add(patterns.len().saturating_mul(2))
+                    // A plain wide BGP has at most eight tree neighbours per
+                    // quad pattern. A centroid edge cuts off at least (n-1)/8,
+                    // so eight splits suffice to halve the remaining size.
+                    // Allow a full small component and a second tree of products.
+                    // Nested triple terms can introduce sequential unpack steps.
+                    let count = patterns.len();
+                    let joins = if count > super::joinorder::WIDE && terms == n {
+                        let levels = (count - 1).ilog2() as usize + 1;
+                        count.min(2 * super::joinorder::WIDE + 9 * levels)
+                    } else {
+                        count
+                    };
+                    terms.saturating_add(joins.saturating_mul(2))
                 } else {
                     terms
                 }
@@ -766,6 +773,5 @@ mod tests {
             )),
             "{e}"
         );
-        assert!(e.contains("two levels per triple pattern"), "{e}");
     }
 }

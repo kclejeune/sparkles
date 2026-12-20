@@ -12348,11 +12348,9 @@ planner builds. The limits are fixed:
   elements can already be refused. The error reads `nested deeper than 1024 levels,
   counting each operator of an expression, step of a property path, element of a group
   and IRI after DESCRIBE as a level`.
-* A query or update plan nests at most 4000 levels. The planner joins the triple
-  patterns of a basic graph pattern one after another, so a basic graph pattern of a few
-  thousand triple patterns makes a deep plan without any nesting in the text. Each triple
-  pattern counts as two levels, a join and the sort before it, so a basic graph pattern
-  holds at most 1998 triple patterns. A property path counts its steps the same way. A
+* A query or update plan nests at most 4000 levels. The planner balances wide
+  basic graph patterns, so their width alone does not determine the depth.
+  Property paths still count the joins and sorts of their expanded steps. A
   range such as `<p>{n,m}` unrolls its first n steps into joins, and nested ranges
   multiply, so `((<p>{32}){32}){4}` makes 4096 steps and is refused. A VALUES block and
   each filter that the planner places between joins add levels as well. The groups of a
@@ -12361,8 +12359,7 @@ planner builds. The limits are fixed:
   or OPTIONAL count separately. The count is made on the parsed query before planning, and
   it errs on the high side, because the plan depends on the statistics. The plan that the
   planner builds is checked against the same limit before it runs. The error reads `query
-  plan nested deeper than 4000 levels; a basic graph pattern counts two levels per triple
-  pattern`.
+  plan nested deeper than 4000 levels`.
 * RDF read from a request body, an upload, a `LOAD` or the shapes of `/{ds}/shacl` nests
   at most 256 triple terms (`<<( … )>>` or `<< … >>`) in Turtle, TriG, N-Triples, N-Quads
   and N3. A JSON-LD document nests at most 256 arrays and objects, and an RDF/XML
@@ -12378,19 +12375,9 @@ planner builds. The limits are fixed:
 Real queries stay far below these limits. In the W3C SPARQL test suites, no query nests
 more than 5 brackets deep, and the deepest algebra count is 29.
 
-A basic graph pattern at the plan limit is a chain of about 2000 triple patterns, and
-planning time grows with the square of the number of triple patterns. A release build
-explains a plain chain of 1998 triple patterns in about 0.35 s. The other shapes
-measured take from 34 ms to 0.8 s. The slowest are an OPTIONAL after each of 799
-patterns, in about 0.5 s, and a star or a hub of 1998 patterns, in about 0.75 s over a
-dataset of four triples. The cost of a star depends on the data too. A star of 1998
-patterns on one frequent predicate takes about 2.7 s to explain over a dataset of 31,815
-triples. Running a query at the limit takes about 1 s on
-the small dataset. Planning and the description of the plan observe the request's
-timeout and cancellation, so every shape stops close to its timeout. The JSON plan of a
-query at the limit, as `/{ds}/explain` and the Sparkles result format write it, is up to
-about 33 MB, because each node lists the variables it binds. A request body of about 40
-KB can ask for that. The explanation of `/{ds}/sparql/explain` reads at most 257 levels,
+Planning and plan description observe the request's timeout and cancellation.
+A wide plan can still produce a large JSON document because each node lists the
+variables it binds. The explanation of `/{ds}/sparql/explain` reads at most 257 levels,
 the root and 256 below it. The engine writes plan format 2 only for plans of more than
 256 levels, so the only plans in format 2 that the explanation reads have exactly 257
 levels.

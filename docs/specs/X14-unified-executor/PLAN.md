@@ -12,6 +12,10 @@ answers, and the schedule below follows them.
 
 ## Where the code stands
 
+The audit below describes the starting point. The [merge](#the-merge) and
+[Outcome](SPEC.md#cursor-demand-and-result-ownership) describe the current
+execution and ownership rules.
+
 Stages 1 and 3 have shipped, apart from the storage items 479 and 484 that
 [X16](../X16-storage-consolidation/README.md) holds. Stage 4's accounting model and
 mode-neutral kernels have shipped as items 671 to 674, and its decoding twins as items
@@ -685,31 +689,18 @@ out the queries that read longer numbers under item 1065. The [spec's Outcome](S
 
 ### The merge
 
-The merge phase gets its number when items 825 to 829, 512, 243, 293 and 534 have landed
-and the remaining work of item 7 is done or decided. It is the design's single
-morsel-driven executor, and it is judgment-sensitive throughout.
+The [outcome](SPEC.md#cursor-demand-and-result-ownership) records the merged
+execution path. The public `ExecutionMode` describes how a consumer receives
+the result. The policy chooses immediate collection or a resumable reader.
+The planner has no response mode. Both consume the prepared cursor, and an
+already opened cursor refuses collection once it has emitted a row.
 
-The phase makes `collect()` the eager API. `QueryCursor::collect` keeps its contract, a
-cursor that has emitted rows cannot be collected, since earlier batches cannot be
-recovered. Collection is defined for the three forms of `QueryExecution`, a SELECT
-cursor into a `QueryResult`, an ASK cursor into its boolean through `finish_ask`, and a
-graph cursor into a graph result, and `execute_query` and `query_with_plan` become the
-collection of `query_cursor`, with `Dataset::query` and the bindings' eager methods on
-top. Every direct caller of `exec::execute` and `exec::execute_owned` moves to a
-collected cursor in this phase, `reasoning::seed_values`, `exists::build`,
-`plan::eval_exists`, the update path of `update.rs` and the algorithm service among them.
-Collection asks for unbounded demand, so a scan serves its whole range as one morsel, a
-join probes it in parallel pieces, and the operators keep the Rayon they have inside
-kernels. This is the parallelism eager execution has today, and exchange
-operators and partitioned hash builds across pipelines follow the merge as item 857. The phase then deletes `run_node`
-and the eager executor, the admission layer from `auto_streaming` to
-`fits_without_spill`, `retry_as_cursor` with the `eagerMemoryRetry`
-plan counter and the `sparkles_spill_eager_retries_total` metric, the mode branch of
-`query_execution_with_plan`, `Accounting::Collect`, the `streams` flag and its
-bounded-reads test, the `execution` parameter's effect on how a query runs, and the mode
-history of the in-place quick runner, which keeps its choice between the receiving worker
-and the blocking pool. The eager context's retention at its admitted high point becomes a
-lease on every table, as stage 4 anticipated.
+`cursor::pull_planned` takes whole or bounded demand. Whole demand can borrow
+the plan and keep parallel scan and join kernels. LIMIT, ASK and EXISTS can
+stop after a prefix. A spillable barrier can drain bounded input to exhaustion.
+The same batch drain serves a prefix and an opened cursor. Query preparation,
+the update path, reasoning and expression subplans use the same account and
+cursor kernels. Item 857 covers exchange across parallel pipelines.
 
 The gates are the whole set. The W3C suites pass with the default and with
 `execution=streaming`, which then differ only in the response's commit point. The

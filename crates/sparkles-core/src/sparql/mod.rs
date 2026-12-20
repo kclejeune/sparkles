@@ -2183,15 +2183,10 @@ pub fn query_with_plan(
     q: &str,
     opts: &QueryOptions,
 ) -> std::result::Result<QueryResult, Box<Failed>> {
-    let t0 = Instant::now();
-    let (parsed, unlisted) = parse_query_for(q, opts)?;
-    let opts: &QueryOptions = &unlisted;
-    let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let mut r = execute_query_with_plan(snap, &parsed, opts, parse_ms)?;
-    if r.kind == QueryKind::Select {
-        select_star_order(q, &mut r)?;
-    }
-    Ok(r)
+    let delivery = choose_execution(&Consumer::whole_result()).map_err(Error::from)?;
+    cursor::query_execution_with_plan(snap, q, opts, &CursorOptions::default(), delivery)?
+        .collect()
+        .map_err(Into::into)
 }
 
 /// [`query_with_plan`] for a query already parsed with [`ParsedQuery::parse`].
@@ -2206,14 +2201,19 @@ pub fn query_parsed_with_plan(
     opts: &QueryOptions,
     parse_ms: f64,
 ) -> std::result::Result<QueryResult, Box<Failed>> {
-    refuse_list_bindings(opts)?;
-    let mut r = depth::with_stack(parsed.depth(), || {
-        execute_parsed(snap, parsed.query(), opts, parse_ms)
-    })?;
-    if r.kind == QueryKind::Select {
-        select_star_order(q, &mut r)?;
-    }
-    Ok(r)
+    let delivery = choose_execution(&Consumer::whole_result()).map_err(Error::from)?;
+    cursor::query_execution_parsed_with_plan(
+        snap,
+        parsed,
+        q,
+        opts,
+        &CursorOptions::default(),
+        delivery,
+        Instant::now(),
+        parse_ms,
+    )?
+    .collect()
+    .map_err(Into::into)
 }
 
 /// `SELECT *`: spargebra projects variables in sorted order; Jena (and users) expect the
@@ -2382,7 +2382,22 @@ pub fn execute_query_with_plan(
     parse_ms: f64,
 ) -> std::result::Result<QueryResult, Box<Failed>> {
     let depth = depth::check_query(parsed)?;
-    depth::with_stack(depth, || execute_parsed(snap, parsed, opts, parse_ms))
+    let delivery = choose_execution(&Consumer::whole_result()).map_err(Error::from)?;
+    depth::with_stack(depth, || {
+        cursor::deliver(
+            snap,
+            parsed,
+            depth,
+            "",
+            opts,
+            &CursorOptions::default(),
+            delivery,
+            Instant::now(),
+            parse_ms,
+        )?
+        .collect()
+        .map_err(Into::into)
+    })
 }
 
 struct PreparedQuery {
@@ -2424,29 +2439,19 @@ fn prepare_query(
     snap: Arc<Snapshot>,
     parsed: &Query,
     opts: &QueryOptions,
-    cursor_started: Option<Instant>,
+    started: Option<Instant>,
 ) -> Result<PreparedQuery> {
-    prepare_query_input(snap, parsed, opts, cursor_started, None)
+    prepare_query_input(snap, parsed, opts, started, None)
 }
 
 fn prepare_query_input(
     snap: Arc<Snapshot>,
     parsed: &Query,
     opts: &QueryOptions,
-    cursor_started: Option<Instant>,
+    started: Option<Instant>,
     source: Option<crate::store::BoundReadSource>,
 ) -> Result<PreparedQuery> {
-    prepare_query_input_policy(
-        snap,
-        parsed,
-        opts,
-        cursor_started,
-        source,
-        None,
-        None,
-        None,
-        None,
-    )
+    prepare_query_input_policy(snap, parsed, opts, started, source, None, None, None, None)
 }
 
 struct ViewExecution {
@@ -2460,7 +2465,7 @@ fn prepare_query_input_policy(
     snap: Arc<Snapshot>,
     parsed: &Query,
     opts: &QueryOptions,
-    cursor_started: Option<Instant>,
+    started: Option<Instant>,
     source: Option<crate::store::BoundReadSource>,
     prepared_policy: Option<&Arc<crate::access::GraphAccess>>,
     parent: Option<sparkles_budget::ParentHandle>,
@@ -2484,11 +2489,7 @@ fn prepare_query_input_policy(
         default_override,
         inherited,
     )?;
-    // A resumable reader can hand off several independently owned batches.
-    // Immediate collection keeps its output credit in the inline account
-    // until it actually needs a shared ledger.
-    if let Some(started) = cursor_started {
-        ctx.enable_cursor_accounting()?;
+    if let Some(started) = started {
         ctx.deadline = opts.effective_deadline(started)?;
     }
     // a provider that rewrites the query (OWL 2 QL, spec F17 §7) plans the rewritten one
@@ -2532,10 +2533,8 @@ fn prepare_query_input_policy(
     if algosvc::calls_algorithm(pattern) {
         ctx.note_algorithm_call();
     }
-    let ctx = Arc::new(ctx);
-    if cursor_started.is_some() {
-        ctx.attach_owner();
-    }
+    // Every plan admits retained expression state to the same account.
+    let ctx = ctx.into_shared();
     crate::geo::validate_query(pattern, &mut |w| ctx.warn(w))?;
     // the keys are visited only when asking for their groups can do something
     #[cfg(not(test))]
@@ -2577,12 +2576,11 @@ fn prepare_query_input_policy(
     let planned = rdfs::apply(&ctx, input, &opts.initial_bindings);
     ioacct::mark("plan");
     let node = planner.plan(&planned, &ActiveGraph::Default, Vec::new())?;
+    ctx.release_variable_index();
     // the count of the parsed query bounds the plan, and this makes it true of the plan
     let plan_depth = depth::check_plan(node.depth())?;
     ioacct::mark("planned");
     exec::prefetch_scans(&ctx, &node);
-    // Retained charges release through the shared context.
-    ctx.attach_owner();
     ctx.check()?;
     let plan_payload = planner.take_root_payload();
     let rewrite_guard = rewritten.and_then(|r| r.memory_guard);
@@ -2595,20 +2593,6 @@ fn prepare_query_input_policy(
         kind,
         plan_depth,
         _rewrite_guard: rewrite_guard,
-    })
-}
-
-fn execute_parsed(
-    snap: Arc<Snapshot>,
-    parsed: &Query,
-    opts: &QueryOptions,
-    parse_ms: f64,
-) -> std::result::Result<QueryResult, Box<Failed>> {
-    let t1 = Instant::now();
-    let prepared = prepare_query(snap, parsed, opts, None)?;
-    let plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    depth::with_stack(prepared.plan_depth, || {
-        prepared.collect(parsed, opts, parse_ms, plan_ms)
     })
 }
 
@@ -2835,18 +2819,11 @@ fn execute_prepared_parts(
     }
     // The operators' state goes with the plan, so the pool keeps only what the result
     // holds. The plan's retained charges, such as an EXISTS memo or key set, are
-    // released before the shrink, which they would otherwise keep. A graph result
-    // keeps its query's admitted high point until it is dropped (X14 stage 4), so
-    // it is not shrunk to its graph credit.
+    // released before the shrink, which they would otherwise keep. Graph
+    // output owns its credit just as the columns of a SELECT do.
     drop(node);
     ctx.release_work();
-    if matches!(kind, QueryKind::Select | QueryKind::Ask)
-        && let Err(error) = ctx.shrink_retained(if result._table_credit.is_some() {
-            0
-        } else {
-            result.table.capacity_bytes()
-        })
-    {
+    if let Err(error) = ctx.shrink_retained(0) {
         return Err(Box::new(Failed {
             error,
             plan: Some(std::mem::take(&mut result.plan)),
