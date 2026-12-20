@@ -2074,7 +2074,11 @@ impl Catalog {
             revision,
             reasoning: reasoning.into(),
         };
-        if let Err(error) = rename::prepare(dir, from, to, id) {
+        if let Err(error) = self
+            .database_dir(from)
+            .and_then(|root| Store::pin_before_root_move(&root))
+            .and_then(|()| rename::prepare(dir, from, to, id))
+        {
             return Err(self.roll_back_rename(from, to, original, error, &mut observe));
         }
         let old = self.database_dir(from)?;

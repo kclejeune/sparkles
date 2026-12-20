@@ -4381,7 +4381,9 @@ fn valid_base_labels(generation: &Generation, q: &[Id; 4]) -> bool {
 }
 
 impl Snapshot {
-    pub(crate) fn reader_lease(&self) -> Option<Arc<()>> {
+    /// Keep an originating store resident for a streaming reader.
+    #[doc(hidden)]
+    pub fn reader_lease(&self) -> Option<Arc<()>> {
         self.history_origin
             .as_ref()?
             .upgrade()
@@ -4395,6 +4397,7 @@ impl Snapshot {
 fn background_files(root: &Path) -> Result<bool> {
     for name in [
         "jobs.json",
+        "asks.json",
         "replication.json",
         "git-sync.json",
         "compaction.json",
@@ -4427,6 +4430,13 @@ fn history_timers(root: &Path, id: uuid::Uuid) -> Result<bool> {
 }
 
 impl Store {
+    /// After exclusive close, detached snapshots may still need lazy
+    /// mappings. Reserve them before a catalog move can invalidate paths.
+    #[doc(hidden)]
+    pub fn pin_before_root_move(root: &Path) -> Result<()> {
+        crate::index::ranges::pin_before_unlink(root)
+    }
+
     /// Local identity and deadline discovery only. Never create a missing
     /// generation or contact a segment backend on the discovery path.
     #[doc(hidden)]
@@ -4461,6 +4471,7 @@ impl Store {
 
     fn has_reader_leases(&self, owns_views_worker: bool) -> bool {
         Arc::strong_count(&self.history_origin.readers) != 1
+            || Arc::strong_count(&self.current.load_full()) > 2
             || self.replay_fences.has_any()
             || self.commits.receiver_count() > usize::from(owns_views_worker)
             || self.history.as_ref().is_some_and(|history| {

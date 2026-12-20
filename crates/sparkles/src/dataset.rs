@@ -2976,6 +2976,7 @@ const QUAD_BATCH: usize = 4096;
 /// keys at a time and decodes each quad when it is returned. An error ends the
 /// iteration after it is returned.
 pub struct QuadIter {
+    _reader: Option<Arc<()>>,
     snap: Arc<Snapshot>,
     pub(crate) plan: Option<ScanPlan>,
     /// where the next batch starts; `None` once the scan is done
@@ -2996,6 +2997,7 @@ impl QuadIter {
             k
         };
         QuadIter {
+            _reader: snap.reader_lease(),
             next: plan.as_ref().map(|_| pad(0)),
             hi: pad(u64::MAX),
             snap,

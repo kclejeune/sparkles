@@ -214,6 +214,61 @@ mod tests {
     }
 
     #[test]
+    fn format6_quad_iterators_and_detached_snapshots_survive_catalog_moves() {
+        for partial in [false, true] {
+            let (_dir, catalog, epoch) = deferred();
+            catalog.wake_registered("ds", epoch, |_| Ok(())).unwrap();
+            let ds = catalog.get("ds").unwrap();
+            let open = ds.state().open_id;
+            ds.update("INSERT DATA { <urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> }")
+                .unwrap();
+            ds.store()
+                .compact_with(&crate::store::CompactOptions {
+                    format6: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut iter = ds.quads(None, None, None, None);
+            if partial {
+                iter.next().unwrap().unwrap();
+            }
+            let retained = iter.snapshot().clone();
+            ds.update("INSERT DATA { <urn:u> <urn:p> <urn:o> }")
+                .unwrap();
+            drop(ds);
+            assert!(!catalog.unload_idle("ds", open, |_, _| panic!()).unwrap());
+            let moved = catalog.rename("ds", "moved").unwrap();
+            assert_eq!(
+                iter.collect::<Result<Vec<_>>>().unwrap().len(),
+                if partial { 1 } else { 2 }
+            );
+            drop(moved);
+            catalog.delete("moved").unwrap();
+            assert_eq!(
+                retained
+                    .perm(crate::index::Perm::Pos)
+                    .decode_block(0)
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn ask_history_requires_residency() {
+        let (dir, catalog, epoch) = deferred();
+        catalog.wake_registered("ds", epoch, |_| Ok(())).unwrap();
+        let ds = catalog.get("ds").unwrap();
+        let open = ds.state().open_id;
+        let root = dir.path().join("databases/ds");
+        std::fs::write(root.join("asks.json"), b"{}").unwrap();
+        assert!(!Store::can_defer(&root, Some(ds.dataset_id())).unwrap());
+        drop(ds);
+        assert!(!catalog.unload_idle("ds", open, |_, _| panic!()).unwrap());
+    }
+
+    #[test]
     fn resident_branch_pins_parent_until_both_are_idle() {
         let (_dir, catalog, epoch) = deferred();
         catalog.wake_registered("ds", epoch, |_| Ok(())).unwrap();
