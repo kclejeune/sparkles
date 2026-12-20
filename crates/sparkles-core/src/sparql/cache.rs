@@ -1035,6 +1035,12 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
             true
         }
         Kind::TextSearch(t) => {
+            // FROM can resolve to the same active graph for principals with
+            // different scoring corpora. The active dataset alone cannot key it.
+            if ctx.graphs.as_ref().is_some_and(|a| !a.reads_everything()) || ctx.snap.mask.is_some()
+            {
+                return false;
+            }
             // An immutable unavailable view must never reuse a ready view's result,
             // even when its generation, commit and epoch otherwise match.
             #[cfg(feature = "text")]

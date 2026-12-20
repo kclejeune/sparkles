@@ -1655,3 +1655,60 @@ fn link_evidence_escaped_terms_keep_identity_and_exact_byte_acceptance() {
         }
     }
 }
+
+#[cfg(feature = "text")]
+#[tokio::test(flavor = "multi_thread")]
+async fn asserted_search_excludes_inferences_before_each_top_k() {
+    use sparkles::vector::embed::mock::MockProvider;
+    let server = server_with(&[], McpConfig::default());
+    let ds = server.state.attach("mem", DbType::Mem, None).unwrap();
+    let mut trig = format!(
+        r#"@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        <urn:public> {{ <urn:asserted> rdfs:label "Cobalt project" . }}
+        <{}> {{"#,
+        crate::http::INFERRED_GRAPH
+    );
+    for i in 0..65 {
+        trig.push_str(&format!(r#"<urn:derived{i}> rdfs:label "Cobalt" . "#));
+    }
+    trig.push('}');
+    load_trig(&ds, &trig);
+    ds.store.enable_text(Default::default()).unwrap();
+    let mock = MockProvider::start(8);
+    embed_labels(&server, &mock);
+    ds.set_reasoning(Some(sparkles::reasoning::ReasoningRecord {
+        profile: "rdfs".into(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let mut c = Client::start(server);
+    let asserted = c
+        .structured(
+            "search_semantic",
+            json!({"query":"Cobalt","reasoning":false}),
+        )
+        .await;
+    assert_eq!(asserted["hits"][0]["iri"], "<urn:asserted>", "{asserted}");
+    assert_eq!(asserted["hits"][0]["textRank"], 1, "{asserted}");
+    assert_eq!(asserted["hits"][0]["vectorRank"], 1, "{asserted}");
+    assert!(!asserted.to_string().contains("derived"));
+    let inferred = c
+        .structured(
+            "search_semantic",
+            json!({"query":"Cobalt","reasoning":true}),
+        )
+        .await;
+    assert!(inferred.to_string().contains("derived"), "{inferred}");
+    let recall = c
+        .text("recall", json!({"query":"Cobalt","reasoning":false}))
+        .await;
+    let linked = c
+        .structured(
+            "link_entities",
+            json!({"mentions":[{"text":"Cobalt"}],"reasoning":false}),
+        )
+        .await;
+    assert!(linked.to_string().contains("urn:asserted"), "{linked}");
+    assert!(!linked.to_string().contains("derived"), "{linked}");
+    assert!(recall.contains("urn:asserted"), "{recall}");
+}

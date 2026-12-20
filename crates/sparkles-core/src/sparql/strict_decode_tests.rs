@@ -588,6 +588,7 @@ fn hybrid_ranks_and_bound_text_propagate_memory_error() {
     table.push_row(&[s_id, score_id]);
 
     let ts = TextSpec {
+        entity: false,
         subject: PathEnd::Var(v_s),
         predicates: Vec::new(),
         query: String::new(),

@@ -652,7 +652,18 @@ fn text_languages_follow_lucene() {
     assert_eq!(langs["fr"], "french-light");
     assert_eq!(langs["de"], "german-light");
     assert_eq!(langs["ja"], "cjk-lucene");
-    assert_eq!(langs["da"], "danish");
+    assert_eq!(langs["da"], "danish-lucene");
+    for tag in [
+        "ar", "hy", "eu", "bg", "ca", "cs", "da", "fi", "gl", "el", "hi", "hu", "id", "ga", "lv",
+        "no", "fa", "ro", "tr", "th",
+    ] {
+        assert_eq!(
+            langs[tag],
+            sparkles::text::Analyzer::lucene_for_tag(tag)
+                .unwrap()
+                .name()
+        );
+    }
     assert!(langs.get("ta").is_none(), "{langs}");
     let p = write_cfg(
         "one.ttl",

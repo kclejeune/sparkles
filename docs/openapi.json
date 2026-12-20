@@ -8446,6 +8446,61 @@
           },
           "terms": {
             "type": "integer"
+          },
+          "vector": {
+            "description": "Live vector index counts for the current head. Historical statistics omit this member.",
+            "items": {
+              "properties": {
+                "bytes": {
+                  "type": "integer"
+                },
+                "deletes": {
+                  "type": "integer"
+                },
+                "dimension": {
+                  "type": "integer"
+                },
+                "indexed": {
+                  "type": "integer"
+                },
+                "inserts": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "nodes": {
+                  "type": "integer"
+                },
+                "pending": {
+                  "type": "integer"
+                },
+                "predicate": {
+                  "type": "string"
+                },
+                "rows": {
+                  "type": "integer"
+                },
+                "state": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "predicate",
+                "dimension",
+                "state",
+                "rows",
+                "nodes",
+                "inserts",
+                "deletes",
+                "indexed",
+                "pending",
+                "bytes"
+              ],
+              "type": "object"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -33802,6 +33857,59 @@
             ],
             "type": "string"
           },
+          "entities": {
+            "description": "Additional fields of each subject and graph for text:entity.",
+            "properties": {
+              "bm25f": {
+                "properties": {
+                  "b": {
+                    "type": "number"
+                  },
+                  "k1": {
+                    "type": "number"
+                  }
+                },
+                "type": "object"
+              },
+              "fields": {
+                "items": {
+                  "properties": {
+                    "analyzer": {
+                      "type": "string"
+                    },
+                    "b": {
+                      "type": "number"
+                    },
+                    "boost": {
+                      "type": "number"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "predicates": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "predicates"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "maxTextBytes": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "fields"
+            ],
+            "type": "object"
+          },
           "graphs": {
             "properties": {
               "exclude": {
@@ -35120,6 +35228,54 @@
           },
           "predicate": {
             "type": "string"
+          },
+          "quantization": {
+            "oneOf": [
+              {
+                "enum": [
+                  "f32",
+                  "f16",
+                  "sq8",
+                  "i8",
+                  "bq",
+                  "binary",
+                  "pq"
+                ],
+                "type": "string"
+              },
+              {
+                "properties": {
+                  "bits": {
+                    "type": "integer"
+                  },
+                  "mode": {
+                    "enum": [
+                      "f32",
+                      "f16",
+                      "sq8",
+                      "i8",
+                      "bq",
+                      "binary",
+                      "pq"
+                    ],
+                    "type": "string"
+                  },
+                  "rerankK": {
+                    "type": "integer"
+                  },
+                  "sq8Rescore": {
+                    "type": "boolean"
+                  },
+                  "subspaces": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "mode"
+                ],
+                "type": "object"
+              }
+            ]
           }
         },
         "required": [

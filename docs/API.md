@@ -8055,7 +8055,7 @@ SELECT ?s ?score ?label WHERE {
 * **Joins with few subjects.** When a call without a limit and without a rank output is
   joined with a side that binds its subject in every row to at most 4,096 distinct
   values, the search only looks for hits of those subjects. Scores do not change,
-  because BM25 statistics are taken over the whole index. EXPLAIN shows this as
+  because BM25 uses the caller's readable corpus before the join. EXPLAIN shows this as
   `searched the N subjects of the join's left side`. A call whose query string is a
   variable restricts each search to the subjects of its rows in the same way. The
   `text_subject_pushdown` optimization turns this off (see
@@ -8116,6 +8116,9 @@ SELECT ?s ?score ?label WHERE {
     them. Their tokenizer follows the grammar of Lucene's `StandardTokenizer` over
     Unicode 12.1, so an emoji, a flag or a run of Thai is a word, and prefixes, wildcards
     and fuzzy words are normalized as Lucene normalizes them, so `İS*` finds `İstanbul`.
+  * `thai-lucene` uses ICU dictionary boundaries, lowercases words, converts decimal
+    digits to ASCII and removes Lucene's Thai stop words. Boundaries may differ from
+    Java's Thai break iterator.
   * `ja-dict`, `ja-dict-normal`, `ja-dict-extended`, `zh-dict` and `ko-dict` segment
     Japanese, Chinese and Korean text into words with a dictionary instead of pairing
     characters. `ja-dict` runs Lucene's Kuromoji `JapaneseAnalyzer` in search mode,
@@ -8123,10 +8126,8 @@ SELECT ?s ?score ?label WHERE {
     `ja-dict-extended` runs Kuromoji in extended mode splitting unknown words into
     unigrams; all three share one compiled `ja-dict.sdict`. `ko-dict` produces the tokens
     of Lucene's Nori `KoreanAnalyzer`, and `zh-dict` supports Lucene's
-    `SmartChineseAnalyzer` (compiled via `sparkles_text::dict::compile` with
-    `Layout::SmartCn` from `coredict.mem` and `bigramdict.mem` or plain text; CLI
-    `sparkles index dict` fetch and install still default to legacy jieba word lists) as
-    well as legacy jieba word-frequency dictionaries. Optional UTF-8 sidecar user
+    `SmartChineseAnalyzer`. The CLI fetches Lucene's SmartCN dictionary and also
+    accepts local SmartCN files or legacy jieba word-frequency lists. Optional UTF-8 sidecar user
     dictionaries (`ja-dict.user.txt` in Kuromoji CSV format and `ko-dict.user.txt` in
     Nori format) are loaded automatically from the dictionary directory and included in
     the index configuration's recorded analysis fingerprint (`dictionaries`).
@@ -8266,6 +8267,34 @@ are
 `sparkles text-index --loc DB [--predicate IRI…] [--exclude-graph IRI…] [--language TAG…] [--rebuild | --status | --disable]`
 and `sparkles serve --text NAME[=config.json]`.
 
+### Multi-field text search
+
+The optional `entities` member of the text configuration groups string literals of
+each subject and graph into one BM25F document. Each field names its predicate IRIs
+and may set an analyzer, a positive boost and a length normalization factor `b`.
+The ordinary `text:query` index keeps one document per quad.
+
+```json
+{"entities":{"fields":[
+  {"name":"name","predicates":["http://www.w3.org/2000/01/rdf-schema#label"],"boost":2},
+  {"name":"body","predicates":["https://schema.org/description"]}
+]}}
+```
+
+```sparql
+PREFIX text: <http://jena.apache.org/text#>
+SELECT ?s ?score ?rank WHERE {
+  (?s ?score ?rank) text:entity ("name:quokka AND body:marsupial" 10)
+}
+```
+
+The score and rank slots and the hit limit are optional. Both fields must match
+in the same graph. Equal scores share a rank. The first search builds the entity
+index in memory, with a 32 MiB writer arena plus postings and stored field values.
+A live index replaces the documents of changed subjects. Reopen, bulk replacement
+and missed revisions rebuild it on demand. Restricted and historical reads build
+private indexes from the caller's visible snapshot.
+
 ## Vector similarity
 
 [Vector embeddings](specs/F04-vector-search.md) are ordinary literals of the datatype `<urn:x-sparkles:vector>`. The lexical
@@ -8349,6 +8378,12 @@ infinity, is malformed.
   every command, and the default is 4096 (4 GiB). Beyond it a search returns `507`.
 
 ### Vector indexes
+
+The `quantization` setting and `sparkles index vector create --quantization` accept
+`sq8` (the default, also spelled `i8`), `f32`, `f16`, `bq` and `pq`. HNSW rescoring
+uses the original vectors. The `vector` array of `GET /$/stats/{ds}` reports current
+index counts and memory bytes without provider credentials or failure messages.
+Historical statistics omit the array.
 
 A vector index packs one predicate's vectors of one dimension and builds an HNSW graph
 over them (Malkov and Yashunin, arXiv:1603.09320). A search through the graph scores a
@@ -9692,12 +9727,11 @@ first, the default) or `ne` (northing first), the order of the literal's coordin
 The transforms run in `proj4rs`, a pure-Rust port of proj4js, which covers transverse
 Mercator, Lambert conformal conic, Lambert azimuthal equal-area, Albers, stereographic,
 Mercator, Swiss oblique Mercator, Krovak and other projections, and datum shifts by
-`+towgs84`. Sparkles has no grid files, so a definition whose datum shift needs one is
-refused. That covers `+nadgrids` with a grid name and `+datum=NAD27`, which implies the
-NADCON and NTv2 grids. A registered CRS behaves like a
+`+towgs84`. The server loads operator-supplied NTv2 and NADCON grids from
+`serve --geo-grids DIR` before reading `--geo-crs`. It refuses definitions that
+require unavailable grids. A registered CRS behaves like a
 UTM zone. Its literals are indexed, transformed to and from the other CRSs, and measured
-in metres. Geographic definitions (`+proj=longlat`) are refused, because
-geographic CRSs on datums other than WGS 84 are not supported. A built-in CRS cannot be
+in metres. Geographic definitions use `+proj=longlat`. A built-in CRS cannot be
 redefined, and a file that the server cannot read stops it from starting. Changing the
 registered CRSs rebuilds a dataset's spatial index files when it opens.
 
@@ -12781,8 +12815,10 @@ responses leave out figures that count every graph:
 * `/$/tasks` leaves out the dataset's tasks.
 
 Commit numbers, entity tags and `Sparkles-Commit` headers are the same for every caller.
-They show that a commit happened, not what it changed. Full-text scores use the term
-statistics of the whole index.
+They show that a commit happened without identifying its changes. Full-text scores,
+ranks, fuzzy and phrase-prefix expansions and hit limits use only readable documents. A restricted
+search counts visible documents and field lengths, then intersects term postings with
+the visibility bitmap. EXPLAIN labels this `visible-corpus scoring`.
 
 #### Writes of a limited caller
 

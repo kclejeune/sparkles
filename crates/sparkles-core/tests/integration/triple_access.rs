@@ -1359,3 +1359,116 @@ fn masked_historical_text_preserves_warm_counts_and_text_views() {
     check_view(replacement, replacement_mask, &only_label);
     check_view(indexed, old_pin_mask, &both);
 }
+
+#[cfg(feature = "text")]
+#[test]
+fn hidden_graphs_and_protected_fields_cannot_change_scores_counts_or_fuzzy_expansion() {
+    use std::fmt::Write;
+    let s = Store::in_memory(Default::default());
+    ok(
+        &s,
+        r#"INSERT DATA { ex:a ex:name "quokka" . ex:b ex:name "quokka project" . ex:c ex:name "quokzz" }"#,
+        &Default::default(),
+    );
+    let mut config: sparkles_core::text::TextConfig =
+        serde_json::from_value(serde_json::json!({"entities": {"fields": [
+            {"name":"name","predicates":["http://ex/name"]},
+            {"name":"pay","predicates":["http://ex/salary"]}
+        ]}}))
+        .unwrap();
+    s.enable_text(config.clone()).unwrap();
+    let mut opts = writer(&[(salaries(), Graphs::none(), Graphs::none())], "staff");
+    Arc::make_mut(opts.graphs.as_mut().unwrap()).read =
+        Graphs::Only(GraphRule::new(["default"], &[]));
+    let queries = [
+        r#"SELECT ?s ?score { (?s ?score) text:query "quokka" }"#,
+        r#"SELECT ?s ?score { (?s ?score) text:query "quokka~2" }"#,
+        r#"SELECT ?s ?score ?rank { (?s ?score ?rank) text:entity "quokka" }"#,
+        r#"SELECT (COUNT(*) AS ?n) { ?s text:entity "pay:quokka" }"#,
+        r#"SELECT ?s ?score { (?s ?score) text:query '\"quokka pro\"*' }"#,
+        r#"SELECT (COUNT(*) AS ?n) { ?s text:query "quokka" }"#,
+    ];
+    let before = queries.map(|q| answer(&s, q, &opts));
+    assert!(before[1].iter().any(|r| r.contains("http://ex/c")));
+    assert!(before[4].iter().any(|r| r.contains("http://ex/b")));
+    let mut hidden =
+        String::from(r#"INSERT DATA { ex:a ex:salary "quokka quokka" . GRAPH ex:secret { "#);
+    for i in 0..75 {
+        writeln!(
+            hidden,
+            r#"ex:hidden{i} ex:name "quokka pro{i} quok{}{}" ."#,
+            (b'a' + (i / 26)) as char,
+            (b'a' + i % 26) as char
+        )
+        .unwrap();
+    }
+    hidden.push_str("} }");
+    ok(&s, &hidden, &Default::default());
+    for (q, expected) in queries.iter().zip(&before) {
+        let _ = answer(&s, q, &Default::default());
+        assert_eq!(&answer(&s, q, &opts), expected, "{q}");
+    }
+    config.max_hits = 3;
+    s.enable_text(config).unwrap();
+    for (q, expected) in queries.iter().zip(before) {
+        assert_eq!(answer(&s, q, &opts), expected, "visible maxHits: {q}");
+    }
+}
+
+#[cfg(feature = "text")]
+fn restricted_top_one(hidden_per_segment: &[usize], expression: &str) -> (String, u32) {
+    use std::fmt::Write;
+    let store = Store::in_memory(Default::default());
+    store.enable_text(Default::default()).unwrap();
+    let mut access = GraphAccess::all();
+    access.read = Graphs::Only(GraphRule::new(["default"], &[]));
+    let opts = QueryOptions {
+        graphs: Some(Arc::new(access)),
+        no_cache: true,
+        ..Default::default()
+    };
+    let q = format!(
+        r#"{SPARQL_PREFIXES}SELECT ?s ?score {{ (?s ?score) text:query ("{expression}" 1) }} LIMIT 1"#
+    );
+    let mut hit = None;
+    for (segment, &hidden) in hidden_per_segment.iter().enumerate() {
+        let mut data = format!(
+            r#"INSERT DATA {{ ex:s{segment} ex:name "alpha beta gamma" . GRAPH ex:secret {{ "#
+        );
+        for i in 0..hidden {
+            write!(data, r#"ex:h{segment}_{i} ex:name "alpha" . "#).unwrap();
+        }
+        data.push_str("} }");
+        ok(&store, &data, &Default::default());
+        // Resolve every revision so the next commit creates a new segment.
+        let result = query(store.snapshot(), &q, &opts).unwrap();
+        let rows = result.rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = rows.into_iter().next().unwrap();
+        let values = row.values();
+        let Some(oxrdf::Term::Literal(score)) = &values[1] else {
+            panic!("missing score")
+        };
+        hit = Some((
+            values[0].as_ref().unwrap().to_string(),
+            score.value().parse::<f32>().unwrap().to_bits(),
+        ));
+    }
+    hit.unwrap()
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn restricted_intersection_score_bits_ignore_hidden_posting_costs() {
+    let q = "alpha^33554432 AND beta AND gamma";
+    assert_eq!(restricted_top_one(&[0], q), restricted_top_one(&[16], q));
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn restricted_tie_winner_ignores_physical_segment_sizes() {
+    assert_eq!(
+        restricted_top_one(&[0, 16], "alpha"),
+        restricted_top_one(&[16, 0], "alpha")
+    );
+}

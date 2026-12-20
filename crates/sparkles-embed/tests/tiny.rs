@@ -328,3 +328,37 @@ fn refusals() {
         Err(Error::Unsupported(_))
     ));
 }
+
+#[test]
+fn controlled_query_stops_waiting_and_releases_queue_capacity() {
+    let tmp = tempfile::tempdir().unwrap();
+    tiny_bert(tmp.path());
+    let e = Embedder::new(
+        ModelSpec::new(tmp.path()),
+        Options {
+            max_queued: 1,
+            ..opts()
+        },
+    )
+    .unwrap();
+    let polls = std::cell::Cell::new(0);
+    let stopped = || {
+        polls.set(polls.get() + 1);
+        polls.get() > 1
+    };
+    assert!(matches!(
+        e.embed_controlled(&["fox"], Kind::Query, &stopped),
+        Err(Error::Stopped)
+    ));
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while e.status().queued_queries > 0 {
+        assert!(std::time::Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        e.embed_controlled(&["fox"], Kind::Query, &|| false)
+            .unwrap()
+            .len(),
+        1
+    );
+}

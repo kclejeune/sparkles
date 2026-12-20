@@ -20,9 +20,13 @@ use spargebra::term::{BlankNode, NamedNodePattern, TermPattern, TriplePattern};
 /// `text:query` (Jena's IRI, so existing queries run unchanged).
 pub const TEXT_QUERY: &str = "http://jena.apache.org/text#query";
 
-/// A decoded `text:query` call.
+/// Fielded search over one document per subject and graph.
+pub const TEXT_ENTITY: &str = "http://jena.apache.org/text#entity";
+
+/// A decoded full-text call.
 #[derive(Clone, Debug)]
 pub struct TextCall {
+    pub entity: bool,
     /// the subject slot: a variable or a constant (a constant restricts the search)
     pub subject: TermPattern,
     pub score: Option<TermPattern>,
@@ -51,10 +55,30 @@ fn bad(msg: impl Into<String>) -> Error {
 /// Take the `text:query` calls out of `patterns`; returns the calls and the remaining
 /// triple patterns.
 pub fn extract(patterns: &[TriplePattern]) -> Result<(Vec<TextCall>, Vec<TriplePattern>)> {
-    let (calls, rest) = take_calls(patterns, TEXT_QUERY, "text:query")?;
+    let (calls, rest) = take_calls_where(
+        patterns,
+        |p| matches!(p, TEXT_QUERY | TEXT_ENTITY),
+        |p| {
+            if p == TEXT_ENTITY {
+                "text:entity".into()
+            } else {
+                "text:query".into()
+            }
+        },
+    )?;
     let calls = calls
         .into_iter()
-        .map(|(s, o)| decode(s, o))
+        .map(|(iri, s, o)| {
+            let mut call = decode(s, o)?;
+            if iri.as_str() == TEXT_ENTITY {
+                if call.graph.is_some() || !call.predicates.is_empty() || call.lang.is_some() || call.highlight.is_some() {
+                    return Err(Error::invalid("text:entity expects (subject ?score ?rank) and a query with an optional limit"));
+                }
+                call.entity = true;
+                call.rank = call.literal.take();
+            }
+            Ok(call)
+        })
         .collect::<Result<_>>()?;
     Ok((calls, rest))
 }
@@ -299,6 +323,7 @@ pub fn decode(subjects: Vec<TermPattern>, args: Vec<TermPattern>) -> Result<Text
         }
     }
     Ok(TextCall {
+        entity: false,
         subject,
         score,
         literal,

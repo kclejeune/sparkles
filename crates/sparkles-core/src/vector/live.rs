@@ -1585,6 +1585,115 @@ mod tests {
             .unwrap();
     }
 
+    /// Manual scheduling comparison, run alone with --ignored --nocapture.
+    /// Use the same total worker count in each arm and alternate arm order.
+    #[test]
+    #[ignore = "requires an idle host for the concurrent catch-up comparison"]
+    fn sustained_catch_up_pool_comparison() {
+        use crate::sparql::query;
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        fn vector(i: usize) -> String {
+            let values: [f32; 32] =
+                std::array::from_fn(|d| ((i * 37 + d * 11 + i * d) as f32 * 0.013).sin());
+            crate::vector::canonical(&values)
+        }
+
+        fn insert(store: &Store, start: usize, n: usize) {
+            let mut data = String::new();
+            for i in start..start + n {
+                data.push_str(&format!(
+                    "<urn:d:{i}> <urn:emb> \"{}\"^^<urn:x-sparkles:vector> .\n",
+                    vector(i)
+                ));
+            }
+            store
+                .load(&[Source::from_bytes(
+                    data.into_bytes(),
+                    RdfFormat::NTriples,
+                    None,
+                )])
+                .unwrap();
+        }
+
+        for dedicated in [false, true, true, false, false, true] {
+            let store = Store::in_memory(StoreOptions::default());
+            store.pause_vector_catch_up(true);
+            store.sequential_vector_builds(true);
+            insert(&store, 0, 512);
+            store.compact().unwrap();
+            store
+                .create_vector_index(
+                    "emb",
+                    VectorIndexConfig {
+                        hnsw: Some(HnswConfig {
+                            m: 8,
+                            ef_construction: 32,
+                            ef_search: 32,
+                        }),
+                        exact_threshold: 0,
+                        ..VectorIndexConfig::new("urn:emb", 32)
+                    },
+                )
+                .unwrap();
+            assert_eq!(store.wait_vector_index("emb").unwrap().state, "ready");
+            let pool = |n| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .build()
+                    .unwrap()
+            };
+            let readers = pool(if dedicated { 4 } else { 6 });
+            let background = dedicated.then(|| pool(2));
+            let workers = background.as_ref().unwrap_or(&readers);
+            let barrier = Barrier::new(5);
+            let (mut times, writes) = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for client in 0..4 {
+                    let (barrier, store, readers) = (&barrier, &store, &readers);
+                    handles.push(scope.spawn(move || {
+                        let mut times = Vec::new();
+                        barrier.wait();
+                        for n in 0..256 {
+                            let v = vector(5000 + 256 * client + n);
+                            let q = format!(r#"SELECT ?s {{ ?s <urn:x-sparkles:vectorSearch> (<urn:emb> "{v}"^^<urn:x-sparkles:vector> 10) }}"#);
+                            let t = Instant::now();
+                            let count = readers.install(|| query(store.snapshot(), &q, &Default::default()).unwrap().rows().unwrap().len());
+                            times.push(t.elapsed().as_micros());
+                            assert_eq!(count, 10);
+                        }
+                        times
+                    }));
+                }
+                barrier.wait();
+                let t = Instant::now();
+                for batch in 0..32 {
+                    insert(&store, 512 + 64 * batch, 64);
+                    let snap = store.snapshot();
+                    let built = snap.generation.vectors.built("emb").unwrap();
+                    assert_eq!(workers.install(|| catch_up(&snap, &built, &|| false)), 64);
+                    assert_eq!(overlay_split(&snap, &built), ((batch as u64 + 1) * 64, 0));
+                }
+                let writes = t.elapsed();
+                (
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap())
+                        .collect::<Vec<_>>(),
+                    writes,
+                )
+            });
+            times.sort_unstable();
+            eprintln!(
+                "dedicated={dedicated} writes_us={} query_p50_us={} query_p95_us={}",
+                writes.as_micros(),
+                times[times.len() / 2],
+                times[times.len() * 95 / 100]
+            );
+        }
+    }
+
     #[test]
     fn review_r2_live_layers_fit_one_worker() {
         let store = Store::in_memory(StoreOptions::default());

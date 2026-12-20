@@ -49,14 +49,14 @@ This page consolidates the current technical and operational boundaries across a
 ## Search and AI
 
 - Entity search builds lazily in memory per branch without `at` or `inferences` support, splitting on spaces, punctuation, camel case, and digits.
-- Full-text search omits `ThaiAnalyzer`, recognizes a subset of Fuseki language tags, uses jieba for `zh-dict`, scores quads with BM25 rather than BM25F, and commits config builds per write.
-- The CLI lacks `--quantization`, HNSW catch-up can rescan rows, and `f16` recall is unmeasured for Euclidean or offset dot-product metrics.
+- Thai segmentation uses ICU and can differ from Java's dictionary. Restricted BM25F searches build a private in-memory index.
+- Large common offsets can erase differences in half precision. Affected builds may retain full precision and use more memory.
 - Unbounded multi-target paths and cycle-closing Yen spurs run one-sided, and weight ratios above 2²⁸ can hide ties.
 - Weighted betweenness requires finite positive weights, write-back lacks deadline and queue ordering, the UI lacks algorithm completion, Sparkles omits openCypher, and Graphalytics covers small BFS, WCC, and PageRank only.
-- `geo-epsg` covers part of EPSG, and the server CLI lacks `--geo-grids DIR`.
+- `geo-epsg` covers part of EPSG. Datum shift grids must be supplied by the operator.
 - GeoSPARQL does not support GML solids, 3D constructions, exact curves, intersection-splitting line unions, or [Jena-compatible geometry mode](COMPARISON.md#geosparql).
 - Homonymous entities can collide in Ask, context chips do not seed entity linking, and pinned saved answers require unrestricted access.
-- Fresh CLI runs rebuild schema context, embedded searches use provider timeouts, and ChatGPT plans cannot replace provider keys.
+- Fresh CLI runs rebuild schema context, background embeddings use provider timeouts, and ChatGPT plans cannot replace provider keys.
 - [Provider benchmarks](benchmarks/natural-language/RESULTS.md#ask-across-providers) omit local models, LC-QuAD 2.0, and Anthropic cache hit rates.
 - Denied admin MCP calls return tool errors without OAuth scope challenges.
 - Memory import skips Cursor SQLite and Copilot Chat, and Sparkles does not ship in-process memory APIs, shape templates, composite tools, framework adapters, or A2A skills.

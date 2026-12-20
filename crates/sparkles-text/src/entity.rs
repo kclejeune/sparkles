@@ -573,6 +573,8 @@ pub struct EntitySearchOptions {
     pub graph: GraphFilter,
     /// Restrict results to a single entity subject.
     pub subject: Option<String>,
+    /// Restrict the search to the bound subjects of a join before enforcing the hit cap.
+    pub subjects: Option<Vec<String>>,
     /// Top-`k` hit cap (`None` or a limit greater than `max_hits` enforces `max_hits`
     /// and returns [`EntityError::HitLimitExceeded`] on overflow).
     pub limit: Option<usize>,
@@ -1382,6 +1384,7 @@ mod index_impl {
     use crate::bm25f::{
         Bm25fCacheStats, Bm25fDisjunctionQuery, Bm25fStatsCache, Bm25fTermQuery, PruneError,
     };
+    use crate::entity_control;
     use crate::lucene::{MultiFieldQueryConfig, QueryField, parse_multi_field_with_cache};
     use rustc_hash::FxHashMap;
     use std::cmp::Ordering;
@@ -2874,6 +2877,23 @@ mod index_impl {
             self.pending_deletes
         }
 
+        /// Cheap upper bound for sizing the result heap without a marker scan.
+        pub fn document_upper_bound(&self) -> u64 {
+            self.reader.searcher().num_docs()
+        }
+
+        /// Search with a request callback. Zero bytes polls for cancellation.
+        /// Positive values reserve additional scratch bytes for the duration
+        /// of the call. The outer result preserves the caller's original error.
+        pub fn search_controlled<E>(
+            &self,
+            query: &str,
+            opts: &EntitySearchOptions,
+            control: impl FnMut(usize) -> std::result::Result<(), E>,
+        ) -> std::result::Result<Result<Vec<EntityHit>>, E> {
+            entity_control::run(control, || self.search(query, opts))
+        }
+
         /// Number of committed live documents currently visible to searchers (entity
         /// documents on format version 3; quad/literal documents on legacy v1/v2 indexes).
         pub fn num_entities(&self) -> Result<u64> {
@@ -2894,21 +2914,16 @@ mod index_impl {
         pub fn field_stats(&self, field_name: &str) -> Result<FieldStats> {
             let (_, field) = self.require_field(field_name)?;
             let searcher = self.reader.searcher();
-            let mut total_tokens = 0u64;
-            for seg in searcher.segment_readers() {
-                total_tokens += seg
-                    .inverted_index(field)
-                    .map_err(tantivy_err)?
-                    .total_num_tokens();
-            }
-            let entity_docs = match self.fields.doc_count_term() {
-                Some(t) => searcher.doc_freq(&t).map_err(tantivy_err)?,
-                None => searcher
-                    .segment_readers()
-                    .iter()
-                    .map(|s| u64::from(s.max_doc()))
-                    .sum(),
-            };
+            let total_tokens =
+                crate::bm25f::live_field_length(&searcher, field, Some(&self.bm25f_cache))
+                    .map_err(tantivy_err)?;
+            let (entity_docs, _) = crate::bm25f::collection_doc_counts(
+                &searcher,
+                &searcher,
+                self.fields.doc_count_term().as_ref(),
+                Some(&self.bm25f_cache),
+            )
+            .map_err(tantivy_err)?;
             let avg_field_length = if entity_docs == 0 {
                 0.0
             } else {
@@ -3481,6 +3496,14 @@ mod index_impl {
             if opts.limit == Some(0) {
                 return Ok(Vec::new());
             }
+            // A TermSetQuery builds an automaton bitset even for one graph
+            // and LIMIT 1. Reserve all such filters before either the pruning
+            // or exhaustive path constructs its first segment scorer.
+            for (_, filter) in &filter_clauses {
+                if filter.is::<TermSetQuery>() {
+                    entity_control::admit_bitset(&searcher).map_err(tantivy_err)?;
+                }
+            }
             let max_hits = opts.max_hits.unwrap_or(self.budgets.max_hits);
             if max_hits == 0 {
                 return Err(EntityError::InvalidConfig("max_hits must be > 0".into()));
@@ -3631,8 +3654,9 @@ mod index_impl {
                 &mut dyn FnMut(tantivy::DocId, tantivy::Score) -> Result<tantivy::Score>,
             ) -> std::result::Result<tantivy::Score, PruneError<EntityError>>,
         {
-            let has_explicit_filter =
-                opts.subject.is_some() || !matches!(opts.graph, GraphFilter::All);
+            let has_explicit_filter = opts.subject.is_some()
+                || opts.subjects.is_some()
+                || !matches!(opts.graph, GraphFilter::All);
             let doc_count_term = self.fields.doc_count_term();
             let explicit_filter_weight = if has_explicit_filter {
                 let mut clauses = filter_clauses;
@@ -3662,6 +3686,7 @@ mod index_impl {
             let mut threshold: tantivy::Score = f32::NEG_INFINITY;
 
             for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                entity_control::check().map_err(tantivy_err)?;
                 if seg.num_docs() == 0 {
                     continue;
                 }
@@ -3765,11 +3790,13 @@ mod index_impl {
                 .map_err(tantivy_err)?;
             let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::new();
             for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                entity_control::check().map_err(tantivy_err)?;
                 let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
                 let alive = seg.alive_bitset();
                 let (s_col, g_col) = self.open_segment_id_cols(seg)?;
                 let mut doc = scorer.doc();
                 while doc != TERMINATED {
+                    entity_control::poll().map_err(tantivy_err)?;
                     if alive.is_none_or(|a| a.is_alive(doc)) {
                         let score = scorer.score();
                         let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
@@ -3834,11 +3861,13 @@ mod index_impl {
                 .map_err(tantivy_err)?;
             let mut all: Vec<TopKEntry> = Vec::new();
             for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                entity_control::check().map_err(tantivy_err)?;
                 let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
                 let alive = seg.alive_bitset();
                 let (s_col, g_col) = self.open_segment_id_cols(seg)?;
                 let mut doc = scorer.doc();
                 while doc != TERMINATED {
+                    entity_control::poll().map_err(tantivy_err)?;
                     if alive.is_none_or(|a| a.is_alive(doc)) {
                         if all.len() >= max_hits {
                             return Err(EntityError::HitLimitExceeded { limit: max_hits });
@@ -3869,6 +3898,7 @@ mod index_impl {
         ) -> Result<Vec<EntityHit>> {
             let mut hits = Vec::with_capacity(selected.len());
             for entry in selected {
+                entity_control::poll().map_err(tantivy_err)?;
                 let fields = if include_fields {
                     Some(self.load_hit_fields(searcher, entry.addr, &entry.id)?)
                 } else {
@@ -3887,6 +3917,7 @@ mod index_impl {
             let mut prev_score: Option<f32> = None;
             let mut rank = 0usize;
             for (idx, hit) in hits.iter_mut().enumerate() {
+                entity_control::poll().map_err(tantivy_err)?;
                 if prev_score != Some(hit.score) {
                     rank = idx + 1;
                     prev_score = Some(hit.score);
@@ -3935,12 +3966,14 @@ mod index_impl {
             let mut g_buf = Vec::new();
 
             for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                entity_control::check().map_err(tantivy_err)?;
                 let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
                 let alive = seg.alive_bitset();
                 let (s_col, g_col) = self.open_segment_id_cols(seg)?;
 
                 let mut doc = scorer.doc();
                 while doc != TERMINATED {
+                    entity_control::poll().map_err(tantivy_err)?;
                     if alive.is_none_or(|a| a.is_alive(doc)) {
                         if let Some(lim) = effective_limit {
                             if emitted >= lim {
@@ -4066,8 +4099,11 @@ mod index_impl {
                 present_field: self.fields.present,
             };
             let cache = use_cache.then(|| Arc::clone(&self.bm25f_cache));
-            let parsed = parse_multi_field_with_cache(query, searcher, &mf_cfg, None, None, cache)
-                .map_err(EntityError::QueryParse)?;
+            let check = || entity_control::check().map_err(|e| e.to_string());
+            check().map_err(EntityError::QueryParse)?;
+            let parsed =
+                parse_multi_field_with_cache(query, searcher, &mf_cfg, None, Some(&check), cache)
+                    .map_err(EntityError::QueryParse)?;
             let filters = self.build_filter_clauses(opts)?;
             Ok((parsed.query, filters))
         }
@@ -4096,6 +4132,24 @@ mod index_impl {
                         .collect();
                     filters.push((Occur::Must, Box::new(TermSetQuery::new(terms))));
                 }
+            }
+            if let Some(subjects) = &opts.subjects {
+                let mut terms = Vec::with_capacity(subjects.len());
+                for subject in subjects {
+                    if self.format_version == ENTITY_FORMAT_VERSION {
+                        terms.push(Term::from_field_bytes(
+                            self.fields.subject,
+                            subject.as_bytes(),
+                        ));
+                    } else {
+                        terms.extend(
+                            encode_legacy_subject_keys(subject)
+                                .into_iter()
+                                .map(|key| Term::from_field_bytes(self.fields.subject, &key)),
+                        );
+                    }
+                }
+                filters.push((Occur::Must, Box::new(TermSetQuery::new(terms))));
             }
             match &opts.graph {
                 GraphFilter::All => {}
@@ -5195,6 +5249,118 @@ mod tests {
         assert_eq!(std::fs::read(&src_collide).unwrap(), b"collision-bytes");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(feature = "text")]
+    #[test]
+    fn cancelled_union_df_never_changes_the_next_search_score() {
+        fn build() -> EntityIndex {
+            let cfg = EntityConfig::new(vec![
+                EntityFieldConfig::new("title", ["ex:title"]),
+                EntityFieldConfig::new("summary", ["ex:summary"]),
+                EntityFieldConfig::new("body", ["ex:body"]),
+            ]);
+            let mut index = EntityIndex::in_ram(cfg).unwrap();
+            // "common" uses the full heap union. "skew" uses inclusion-exclusion,
+            // with two smaller posting lists outside the largest list.
+            let docs = (0..1600).map(|i| {
+                EntityDocument::new(EntityId::new(format!("ex:s{i}")))
+                    .with_field("title", if i < 1320 { "common skew" } else { "common" })
+                    .with_field(
+                        "summary",
+                        if (1320..1460).contains(&i) {
+                            "common skew"
+                        } else {
+                            "common"
+                        },
+                    )
+                    .with_field("body", if i >= 1460 { "common skew" } else { "common" })
+            });
+            index.index_entities_streaming(docs).unwrap();
+            index.commit().unwrap();
+            assert_eq!(index.segment_count(), 1);
+            index
+        }
+
+        let opts = EntitySearchOptions::new().with_limit(3);
+        let mut index = build();
+        let scores = |hits: Vec<EntityHit>| {
+            hits.into_iter()
+                .map(|h| (h.id, h.score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        for term in ["common", "skew"] {
+            let mut polls = 0;
+            let fresh = build();
+            let reference = fresh
+                .search_controlled(term, &opts, |_| {
+                    polls += 1;
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+                .unwrap();
+            let expected = scores(reference);
+            assert_eq!(expected.len(), 3);
+            assert!(fresh.bm25f_cache_stats().union_df_misses > 0);
+            for cancel_at in 1..=polls {
+                index.set_bm25f_cache(std::sync::Arc::new(crate::bm25f::Bm25fStatsCache::new()));
+                let mut step = 0;
+                let interrupted = index.search_controlled(term, &opts, |_| {
+                    step += 1;
+                    if step == cancel_at {
+                        Err("cancelled")
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(interrupted.unwrap_err(), "cancelled");
+                // Retain both cache levels across the cancellation and retry.
+                let actual = scores(index.search(term, &opts).unwrap());
+                assert_eq!(
+                    actual, expected,
+                    "{term} cancelled at poll {cancel_at}/{polls}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "text")]
+    #[test]
+    fn warm_entity_filter_reserves_one_bitset_per_term_set_before_scoring() {
+        let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["ex:title"])]);
+        let mut index = EntityIndex::in_ram(cfg).unwrap();
+        let docs = (0..1025).map(|i| {
+            EntityDocument::new(EntityId::in_graph(format!("ex:s{i}"), "ex:g"))
+                .with_field("title", "common")
+        });
+        index.index_entities_streaming(docs).unwrap();
+        index.commit().unwrap();
+        let mut opts = EntitySearchOptions::new().with_limit(1);
+        opts.graph = GraphFilter::Only(vec!["ex:g".into()]);
+        let bytes = 1025usize.div_ceil(64) * size_of::<u64>();
+        for sets in [1, 2] {
+            if sets == 2 {
+                opts.subjects = Some(vec!["ex:s0".into()]);
+            }
+            let warm = index.search("common", &opts).unwrap();
+            assert_eq!(warm.len(), 1);
+            let mut remaining = sets * bytes - 1;
+            let refused = index.search_controlled("common", &opts, |n| {
+                remaining = remaining.checked_sub(n).ok_or("memory")?;
+                Ok::<_, &str>(())
+            });
+            assert_eq!(refused.unwrap_err(), "memory");
+            let mut charged = 0;
+            let hits = index
+                .search_controlled("common", &opts, |n| {
+                    charged += n;
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(charged, sets * bytes);
+            assert_eq!(hits, warm);
+        }
     }
 
     /// R2-P3: Differential parity between exact-signature cached BM25F union DF +

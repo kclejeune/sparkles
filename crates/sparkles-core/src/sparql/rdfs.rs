@@ -1957,6 +1957,7 @@ fn is_builtin_pf(iri: &str) -> bool {
     super::arqpf::PfKind::of(iri).is_some()
         || iri == super::arqpf::RDFS_MEMBER
         || iri == super::textpf::TEXT_QUERY
+        || iri == super::textpf::TEXT_ENTITY
         || iri == crate::vector::VECTOR_SEARCH
         || iri == super::hybrid::HYBRID_SEARCH
         || iri == super::svcfn::CACHE_LS

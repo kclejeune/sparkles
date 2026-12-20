@@ -1651,6 +1651,24 @@ pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
         return Err(bad(format!("the dictionary's layout does not suit {name}")));
     }
     let path = path_of(name);
+    let installed_stamp = replace_file(name, &path, bytes)?;
+    retire_superseded_after_install(&path, &d.data.sha256, installed_stamp);
+    Ok(d.sha256)
+}
+
+/// Validate before atomically replacing the sidecar shared by all modes of a
+/// Japanese or Korean analyzer. An empty file clears the user vocabulary.
+pub fn install_user(name: &str, text: &str) -> Result<()> {
+    match name {
+        "ja-dict" => UserDictionary::parse_japanese(text)?,
+        "ko-dict" => UserDictionary::parse_korean(text)?,
+        _ => return Err(bad("user dictionaries require ja-dict or ko-dict")),
+    };
+    replace_file(name, &user_dict_path_of(name), text.as_bytes())?;
+    Ok(())
+}
+
+fn replace_file(name: &str, path: &Path, bytes: &[u8]) -> Result<Option<FileStamp>> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1667,15 +1685,14 @@ pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
     let mut tmp = builder.tempfile_in(parent)?;
     std::io::Write::write_all(&mut tmp, bytes)?;
     tmp.as_file().sync_all()?;
-    let persisted = tmp.persist(&path).map_err(|e| Error::from(e.error))?;
+    let persisted = tmp.persist(path).map_err(|e| Error::from(e.error))?;
     let installed_stamp = persisted
         .metadata()
         .and_then(|m| FileStamp::from_metadata(&m))
         .ok();
     drop(persisted);
     sync_dir(parent)?;
-    retire_superseded_after_install(&path, &d.data.sha256, installed_stamp);
-    Ok(d.sha256)
+    Ok(installed_stamp)
 }
 
 fn sync_dir(dir: &Path) -> std::io::Result<()> {

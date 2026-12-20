@@ -431,7 +431,7 @@ without `ORDER BY` has no order, and its rows are read in the order of its state
 
 A view or live query is refused at definition with `400 not-incremental` and the
 feature's name when it uses `NOW()`, `RAND()`, `UUID()`, `STRUUID()` or `BNODE()`
-outside a CONSTRUCT template's blank nodes, a remote `SERVICE`, `text:query`,
+outside a CONSTRUCT template's blank nodes, a remote `SERVICE`, `text:query`, `text:entity`,
 `spk:vectorSearch`, `spk:hybridSearch`, spatial property functions, `SERVICE
 path:search`, `SERVICE hist:changes`, functions or property functions registered per
 query (P03), or RDFS on read. The first five have no single value per snapshot. The

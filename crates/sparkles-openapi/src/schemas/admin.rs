@@ -353,6 +353,14 @@ fn algorithms(put: &mut dyn FnMut(&str, J)) {
 fn indexes(put: &mut dyn FnMut(&str, J)) {
     put_obj! { put, "TextConfig", "The full-text index's configuration.", "full-text-search" => {
         "predicates": one_of([const_val("all"), strings()]),
+        "entities": obj_schema! {
+            *"fields": array(obj_schema! {
+                *"name": string(), *"predicates": strings(), "analyzer": string(),
+                "boost": num(), "b": num(),
+            }),
+            "bm25f": obj_schema! { "k1": num(), "b": num() },
+            "maxTextBytes": int(),
+        } => "Additional fields of each subject and graph for text:entity.",
         "graphs": graph_scope(),
         "maxTextBytes": int(),
         "maxHits": int(),
@@ -420,6 +428,13 @@ fn indexes(put: &mut dyn FnMut(&str, J)) {
         "model": string(),
         "hnsw": one_of([const_val(false), obj_schema! { "m": int(), "efConstruction": int(), "efSearch": int() }]),
         "exactThreshold": int(),
+        "quantization": one_of([
+            string_enum(&["f32", "f16", "sq8", "i8", "bq", "binary", "pq"]),
+            obj_schema! {
+                *"mode": string_enum(&["f32", "f16", "sq8", "i8", "bq", "binary", "pq"]),
+                "rerankK": int(), "sq8Rescore": boolean(), "subspaces": int(), "bits": int(),
+            },
+        ]),
         "embedding": embedding_config.clone(),
     }};
     put_obj! { put, "VectorIndexStatus", "One vector index: its configuration and state.", "vector-indexes" => {

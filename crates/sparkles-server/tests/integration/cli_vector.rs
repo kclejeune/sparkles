@@ -59,6 +59,8 @@ fn vector_index_lifecycle() {
             "3",
             "--m",
             "8",
+            "--quantization",
+            "f16",
             "--ef-search",
             "40",
         ],
@@ -66,7 +68,8 @@ fn vector_index_lifecycle() {
     );
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("created") && err.contains("500 rows"), "{err}");
-    assert!(Path::new(&db).join("vector.json").exists());
+    let config = std::fs::read_to_string(Path::new(&db).join("vector.json")).unwrap();
+    assert!(config.contains("\"f16\""), "{config}");
     // a fresh process maps the index from its file
     let o = expect(&["vector", "status", "--loc", &db, "--name", "emb"], 0);
     let s: J = serde_json::from_slice(&o.stdout).unwrap();
@@ -188,6 +191,8 @@ fn vector_create_infers_the_dimension() {
                 name,
                 "--predicate",
                 predicate,
+                "--quantization",
+                "i8",
             ],
             code,
         )

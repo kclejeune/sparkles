@@ -33,11 +33,14 @@
 use crate::error::{Error, Result};
 
 #[cfg(feature = "text")]
+mod entities;
+#[cfg(feature = "text")]
 mod lazydir;
 #[cfg(feature = "text")]
 mod search;
 
 use serde::{Deserialize, Serialize};
+pub use sparkles_text::entity::{Bm25fParams, EntityConfig, EntityFieldConfig};
 #[cfg(feature = "text-cjk-dict")]
 use sparkles_text::filters;
 pub use sparkles_text::{Analyzer, HighlightOpts};
@@ -51,7 +54,9 @@ pub mod dict {
     use std::path::Path;
     use std::sync::Arc;
 
-    pub use sparkles_text::dict::{FORMAT_VERSION, Layout, dir, path_of, set_dir};
+    pub use sparkles_text::dict::{
+        FORMAT_VERSION, Layout, dir, install_user, path_of, set_dir, user_dict_path_of,
+    };
 
     /// A compiled dictionary in memory.
     pub struct Dictionary {
@@ -250,10 +255,43 @@ pub struct GraphScope {
     pub exclude: Vec<String>,
 }
 
+/// Validated BM25F entity settings. Validation excludes non-finite floats,
+/// so equality remains reflexive for index configuration comparisons.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "sparkles_text::entity::EntityConfig")]
+pub struct Entities(sparkles_text::entity::EntityConfig);
+
+impl Eq for Entities {}
+
+impl TryFrom<sparkles_text::entity::EntityConfig> for Entities {
+    type Error = String;
+
+    fn try_from(config: sparkles_text::entity::EntityConfig) -> std::result::Result<Self, String> {
+        config.validate().map_err(|e| e.to_string())?;
+        for field in &config.fields {
+            if field.predicates.is_empty()
+                || field
+                    .predicates
+                    .iter()
+                    .any(|iri| oxrdf::NamedNodeRef::new(iri).is_err())
+            {
+                return Err(format!(
+                    "entity field {} requires predicate IRIs",
+                    field.name
+                ));
+            }
+        }
+        Ok(Self(config))
+    }
+}
+
 /// Full-text configuration of a dataset (`text.json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextConfig {
+    /// Optional additional per-subject, per-graph index for `text:entity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entities: Option<Entities>,
     #[serde(default)]
     pub predicates: PredicateSet,
     #[serde(default)]
@@ -312,8 +350,14 @@ impl TextConfig {
             .languages
             .resolve()
             .into_iter()
-            .filter(|(_, a)| a.needs_dictionary())
-            .map(|(_, a)| a.name())
+            .map(|(_, a)| a)
+            .chain(
+                self.entities
+                    .iter()
+                    .flat_map(|e| e.0.fields.iter().filter_map(|f| f.analyzer)),
+            )
+            .filter(|a| a.needs_dictionary())
+            .map(|a| a.name())
             .collect();
         #[cfg(not(feature = "text-cjk-dict"))]
         if let Some(name) = names.first() {
@@ -518,6 +562,7 @@ fn default_max_hits() -> usize {
 impl Default for TextConfig {
     fn default() -> Self {
         TextConfig {
+            entities: None,
             predicates: PredicateSet::All,
             graphs: GraphScope::default(),
             max_text_bytes: default_max_text_bytes(),
@@ -953,7 +998,7 @@ pub use imp::{Staged, TextIndex};
 #[cfg(feature = "text")]
 pub(crate) use imp::{cleanup_staging, next_owner, seed_branch};
 #[cfg(feature = "text")]
-pub(crate) use search::{QueryOverlay, Reader};
+pub(crate) use search::{QueryOverlay, Reader, Visible};
 #[cfg(feature = "text")]
 pub use search::{search, search_in};
 
@@ -1181,6 +1226,7 @@ mod imp {
 
     /// What every view of one index generation shares.
     pub(crate) struct Shared {
+        pub(super) entities: super::entities::Cache,
         pub(crate) fields: Fields,
         pub(crate) config: TextConfig,
         /// ids of terms the searches of this index have looked up
@@ -1369,7 +1415,12 @@ mod imp {
                     _ => inner.documents(snap, &current, &self.touched),
                 };
                 match docs.and_then(|d| inner.apply_docs(self.seq, d)) {
-                    Ok(v) => Some(v),
+                    Ok(v) => {
+                        if current.config.entities.is_some() {
+                            current.entities.update(snap, &self.touched);
+                        }
+                        Some(v)
+                    }
                     Err(e) => {
                         inner.fail_locked(&mut inner.live.lock(), &e);
                         settled(self.prev.take())
@@ -1892,6 +1943,7 @@ mod imp {
             .map_err(text_err)?;
         Ok(Live {
             shared: Arc::new(Shared {
+                entities: Default::default(),
                 fields,
                 config: config.clone(),
                 ids: Default::default(),
@@ -1917,24 +1969,28 @@ mod imp {
     fn doc_key(keys: [&[u8]; 4]) -> [u8; 16] {
         let mut h = sha2::Sha256::new();
         for k in keys {
-            let mut buf = [0u8; 10];
-            let mut v = k.len() as u64;
-            let mut n = 0usize;
-            while v >= 0x80 {
-                buf[n] = (v as u8) | 0x80;
-                n += 1;
-                v >>= 7;
-            }
-            buf[n] = v as u8;
-            h.update(&buf[..=n]);
-            h.update(k);
+            hash_document_term(&mut h, k);
         }
         h.finalize()[..16].try_into().unwrap()
     }
 
+    pub(super) fn hash_document_term(h: &mut sha2::Sha256, k: &[u8]) {
+        let mut buf = [0u8; 10];
+        let mut v = k.len() as u64;
+        let mut n = 0usize;
+        while v >= 0x80 {
+            buf[n] = (v as u8) | 0x80;
+            n += 1;
+            v >>= 7;
+        }
+        buf[n] = v as u8;
+        h.update(&buf[..=n]);
+        h.update(k);
+    }
+
     /// The lexical form and language tag of a string literal key; `None` for any other
     /// term (IRIs, typed literals, blank nodes, triple terms).
-    fn string_literal(key: &[u8]) -> Option<(&str, Option<&str>)> {
+    pub(super) fn string_literal(key: &[u8]) -> Option<(&str, Option<&str>)> {
         let rest = key.strip_prefix(b"\"")?;
         let sep = rest.iter().rposition(|&b| b == 0xFF)?;
         let lex = std::str::from_utf8(&rest[..sep]).ok()?;
@@ -4050,6 +4106,7 @@ mod imp {
                     source: ViewSource::Ready(ReadyView {
                         slot: Slot::sealed(reader.searcher(), Default::default()),
                         index: Arc::new(Shared {
+                            entities: Default::default(),
                             fields,
                             config,
                             ids: Default::default(),
@@ -4307,7 +4364,11 @@ mod imp {
         ) -> Result<Arc<TextView>> {
             let shared = self.live.lock().shared.clone();
             let docs = self.documents(snap, &shared, touched)?;
-            self.apply_docs(snap.commit, docs)
+            let view = self.apply_docs(snap.commit, docs)?;
+            if shared.config.entities.is_some() {
+                shared.entities.update(snap, touched);
+            }
+            Ok(view)
         }
 
         /// The document changes of the quads `touched` in `snap`: the first half of
@@ -6607,6 +6668,7 @@ mod imp {
                     source: ViewSource::Ready(ReadyView {
                         slot: Slot::sealed(reader.searcher(), Default::default()),
                         index: Arc::new(Shared {
+                            entities: Default::default(),
                             fields: built.fields,
                             config: config.clone(),
                             ids: Default::default(),

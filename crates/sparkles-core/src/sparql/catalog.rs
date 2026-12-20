@@ -173,6 +173,7 @@ pub fn property_functions() -> Vec<String> {
     #[cfg_attr(not(feature = "geo"), allow(unused_mut))]
     let mut out = vec![
         super::textpf::TEXT_QUERY.to_string(),
+        super::textpf::TEXT_ENTITY.to_string(),
         crate::vector::VECTOR_SEARCH.to_string(),
         super::hybrid::HYBRID_SEARCH.to_string(),
         super::svcfn::CACHE_LS.to_string(),

@@ -179,6 +179,22 @@ pub fn parse_with_bitsets(
     overlay: Option<&Searcher>,
     check: Option<&dyn Fn() -> Res<()>>,
 ) -> Res<(Parsed, usize)> {
+    parse_visible(src, searcher, field, analyzer, overlay, check, None)
+}
+
+/// A fuzzy candidate must have a visible posting before it can take one
+/// of the bounded expansion slots. Segment ordinals continue into the overlay.
+pub type VisibleTerm<'a> = dyn Fn(usize, &Term) -> Res<bool> + 'a;
+
+pub fn parse_visible(
+    src: &str,
+    searcher: &Searcher,
+    field: Field,
+    analyzer: Option<super::Analyzer>,
+    overlay: Option<&Searcher>,
+    check: Option<&dyn Fn() -> Res<()>>,
+    visible: Option<&VisibleTerm<'_>>,
+) -> Res<(Parsed, usize)> {
     let toks = lex(src)?;
     let mut p = Parser {
         toks,
@@ -199,6 +215,7 @@ pub fn parse_with_bitsets(
     let zh_smartcn =
         analyzer == Some(super::Analyzer::ZhDict) && is_smartcn_tokenizer(&field_analyzer);
     let b = Builder {
+        visible,
         searcher,
         overlay,
         check,
@@ -876,6 +893,7 @@ impl Parser {
 // ----------------------------------------------------------------------- builder --
 
 struct Builder<'a> {
+    visible: Option<&'a VisibleTerm<'a>>,
     searcher: &'a Searcher,
     overlay: Option<&'a Searcher>,
     check: Option<&'a dyn Fn() -> Res<()>>,
@@ -954,9 +972,43 @@ impl Builder<'_> {
         let must = out.iter().any(|(o, _)| *o == Occur::Must);
         let should = out.iter().any(|(o, _)| *o == Occur::Should);
         let min = usize::from(!must && should);
-        Ok(Some(Box::new(BooleanQuery::with_minimum_required_clauses(
-            out, min,
-        ))))
+        Ok(Some(self.boolean(out, min)))
+    }
+
+    fn boolean(&self, mut clauses: Vec<(Occur, Box<dyn Query>)>, min: usize) -> Box<dyn Query> {
+        // Tantivy sorts intersections by physical posting cost and removes
+        // exhausted union scorers by swapping them. In a restricted search,
+        // fix the grouping of sums in query order. Swapping the two children
+        // of any node cannot change its f32 sum.
+        fn balanced(
+            clauses: &mut impl Iterator<Item = (Occur, Box<dyn Query>)>,
+            len: usize,
+            occur: Occur,
+        ) -> Box<dyn Query> {
+            if len == 1 {
+                return clauses.next().expect("counted clause").1;
+            }
+            Box::new(BooleanQuery::new(vec![
+                (occur, balanced(clauses, len / 2, occur)),
+                (occur, balanced(clauses, len - len / 2, occur)),
+            ]))
+        }
+        if self.visible.is_some() && clauses.len() > 2 {
+            for occur in [Occur::Must, Occur::Should] {
+                let n = clauses.iter().filter(|(o, _)| *o == occur).count();
+                if n > 2 {
+                    let (group, mut rest): (Vec<_>, Vec<_>) =
+                        clauses.into_iter().partition(|(o, _)| *o == occur);
+                    let query = balanced(&mut group.into_iter(), n, occur);
+                    if rest.is_empty() {
+                        return query;
+                    }
+                    rest.push((occur, query));
+                    clauses = rest;
+                }
+            }
+        }
+        Box::new(BooleanQuery::with_minimum_required_clauses(clauses, min))
     }
 
     fn build(&self, ast: &Ast) -> Res<Option<Box<dyn Query>>> {
@@ -977,11 +1029,14 @@ impl Builder<'_> {
                     0 => None,
                     1 => Some(self.term_query(&toks[0].1)),
                     // Lucene ORs the parts of a word the analyzer splits
-                    _ => Some(Box::new(BooleanQuery::new(
-                        toks.iter()
-                            .map(|(_, t)| (Occur::Should, self.term_query(t)))
-                            .collect(),
-                    ))),
+                    _ => Some(
+                        self.boolean(
+                            toks.iter()
+                                .map(|(_, t)| (Occur::Should, self.term_query(t)))
+                                .collect(),
+                            1,
+                        ),
+                    ),
                 }
             }
             Ast::Phrase { text, slop, prefix } => {
@@ -1012,6 +1067,7 @@ impl Builder<'_> {
                     (0, _) => None,
                     (1, false) => Some(self.term_query(&toks[0].1)),
                     (1, true) => Some(self.regex(&format!("{}.*", regex::escape(&toks[0].1)))?),
+                    (_, true) if self.visible.is_some() => Some(self.visible_phrase_prefix(terms)?),
                     (_, true) => Some(Box::new(PhrasePrefixQuery::new_with_offset(terms))),
                     (_, false) if *slop == 0 => Some(Box::new(PhraseQuery::new_with_offset(terms))),
                     (_, false) => Some(Box::new(super::sloppy::SloppyPhraseQuery::new(
@@ -1105,21 +1161,90 @@ impl Builder<'_> {
         Ok(Box::new(query))
     }
 
+    /// Tantivy's PhrasePrefixQuery builds BM25 from the entire searcher
+    /// and caps physical terms per segment. Expand a bounded, deterministic
+    /// set of readable terms and use PhraseQuery, which honors custom stats.
+    fn visible_phrase_prefix(&self, mut terms: Vec<(usize, Term)>) -> Res<Box<dyn Query>> {
+        let visible = self.visible.expect("restricted search");
+        let (position, prefix) = terms.pop().expect("multi-token phrase");
+        let bytes = prefix.serialized_value_bytes();
+        let mut words = std::collections::BTreeSet::new();
+        let segments = self
+            .searcher
+            .segment_readers()
+            .iter()
+            .chain(self.overlay.into_iter().flat_map(Searcher::segment_readers));
+        for (ordinal, segment) in segments.enumerate() {
+            let inv = segment
+                .inverted_index(self.field)
+                .map_err(|e| e.to_string())?;
+            let mut stream = inv
+                .terms()
+                .range()
+                .ge(bytes)
+                .into_stream()
+                .map_err(|e| e.to_string())?;
+            while stream.advance() {
+                let word = stream.key();
+                if !word.starts_with(bytes)
+                    || (words.len() == 50
+                        && words
+                            .last()
+                            .is_some_and(|last: &String| last.as_bytes() <= word))
+                {
+                    break;
+                }
+                if let Some(check) = self.check {
+                    check()?;
+                }
+                if let Ok(word) = std::str::from_utf8(word)
+                    && !words.contains(word)
+                    && visible(ordinal, &self.term(word))?
+                {
+                    words.insert(word.to_owned());
+                    if words.len() > 50 {
+                        words.pop_last();
+                    }
+                }
+            }
+        }
+        let clauses = words
+            .into_iter()
+            .map(|word| {
+                let mut phrase = terms.clone();
+                phrase.push((position, self.term(&word)));
+                (
+                    Occur::Should,
+                    Box::new(PhraseQuery::new_with_offset(phrase)) as Box<dyn Query>,
+                )
+            })
+            .collect();
+        Ok(self.boolean(clauses, 1))
+    }
+
     /// Lucene's `FuzzyQuery`: the terms of the index within the edit distance (with
     /// transpositions), at most [`FUZZY_EXPANSIONS`] of them, the most similar first.
     fn fuzzy(&self, w: &str, sim: f32) -> Res<Box<dyn Query>> {
-        let terms =
-            expand_fuzzy_terms(self.searcher, self.overlay, self.check, self.field, w, sim)?;
+        let terms = expand_fuzzy_terms(
+            self.searcher,
+            self.overlay,
+            self.check,
+            self.visible,
+            self.field,
+            w,
+            sim,
+        )?;
         self.mark_words(terms.iter().map(String::as_str));
         if terms.len() == 1 && sim == 0.0 {
             return Ok(self.term_query(&terms[0]));
         }
-        Ok(Box::new(BooleanQuery::new(
+        Ok(self.boolean(
             terms
                 .iter()
                 .map(|t| (Occur::Should, self.term_query(t)))
                 .collect(),
-        )))
+            1,
+        ))
     }
 }
 
@@ -1127,6 +1252,7 @@ fn expand_fuzzy_terms(
     searcher: &Searcher,
     overlay: Option<&Searcher>,
     check: Option<&dyn Fn() -> Res<()>>,
+    visible: Option<&VisibleTerm<'_>>,
     field: Field,
     w: &str,
     sim: f32,
@@ -1150,10 +1276,11 @@ fn expand_fuzzy_terms(
     }
     let dfa = automaton(edits).build_dfa(w);
     let mut scored: Vec<(f32, String)> = Vec::with_capacity(FUZZY_EXPANSIONS);
-    for seg in searcher
+    for (ordinal, seg) in searcher
         .segment_readers()
         .iter()
         .chain(overlay.into_iter().flat_map(Searcher::segment_readers))
+        .enumerate()
     {
         let inv = seg.inverted_index(field).map_err(|e| e.to_string())?;
         let mut s = inv
@@ -1187,6 +1314,11 @@ fn expand_fuzzy_terms(
                     .then_with(|| word.as_str().cmp(term))
             }) && at < FUZZY_EXPANSIONS
             {
+                if let Some(visible) = visible
+                    && !visible(ordinal, &Term::from_field_text(field, term))?
+                {
+                    continue;
+                }
                 if scored.len() == FUZZY_EXPANSIONS {
                     scored.pop();
                 }
@@ -1507,6 +1639,8 @@ impl MultiFieldBuilder<'_> {
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];
+                    crate::entity_control::admit_bitset(self.searcher)
+                        .map_err(|e| e.to_string())?;
                     let mut re = String::new();
                     let mut lit = String::new();
                     let flush = |lit: &mut String, re: &mut String| {
@@ -1545,6 +1679,7 @@ impl MultiFieldBuilder<'_> {
                         self.searcher,
                         self.overlay,
                         self.check,
+                        None,
                         f.field,
                         &norm,
                         *sim,
@@ -1578,6 +1713,8 @@ impl MultiFieldBuilder<'_> {
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];
+                    crate::entity_control::admit_bitset(self.searcher)
+                        .map_err(|e| e.to_string())?;
                     let norm = f.normalize(r);
                     let q = Box::new(
                         RegexQuery::from_pattern(&norm, f.field)
@@ -1602,6 +1739,8 @@ impl MultiFieldBuilder<'_> {
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];
+                    crate::entity_control::admit_bitset(self.searcher)
+                        .map_err(|e| e.to_string())?;
                     let bound = |b: &Option<String>, incl: bool| match b {
                         None => Bound::Unbounded,
                         Some(b) if incl => Bound::Included(f.normalize(b)),

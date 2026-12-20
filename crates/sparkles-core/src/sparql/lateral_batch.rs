@@ -148,6 +148,7 @@ fn has_property_functions(ctx: &Ctx, patterns: &[TriplePattern]) -> bool {
             iri,
             super::arqpf::RDFS_MEMBER
                 | super::textpf::TEXT_QUERY
+                | super::textpf::TEXT_ENTITY
                 | crate::vector::VECTOR_SEARCH
                 | super::hybrid::HYBRID_SEARCH
                 | super::svcfn::CACHE_LS
