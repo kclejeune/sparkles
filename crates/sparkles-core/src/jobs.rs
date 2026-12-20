@@ -42,21 +42,29 @@ pub const DELIVERY_PROFILE: u32 = 2;
 /// Dataset reader required before writing the new settings or control record kinds.
 pub const DELIVERY_READER: u32 = 12;
 
+/// Readers before 13 cannot preserve the pinned analysis run families during
+/// terminal collection, even after an administrator removes the definition.
+pub const ANALYSIS_READER: u32 = 13;
+pub const ANALYSIS_RECORD_PREFIX: &[u8] = b"jobs/analysis/";
+
 /// The first version of the outbox and recurring job records.
 pub const DELIVERY_RECORD_PREFIX: &[u8] = b"jobs/delivery/";
 pub const SCHEDULE_RECORD_PREFIX: &[u8] = b"jobs/schedule/";
 
-pub(crate) fn settings_need_delivery_reader(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()
-        .and_then(|value| value.get("profile").and_then(serde_json::Value::as_u64))
-        .is_some_and(|profile| profile >= u64::from(DELIVERY_PROFILE))
-}
-
-pub(crate) fn capture_reader(settings: Option<&[u8]>, state: &crate::control::ControlState) -> u32 {
-    if state.prefix(DELIVERY_RECORD_PREFIX).next().is_some()
-        || state.prefix(SCHEDULE_RECORD_PREFIX).next().is_some()
-        || settings.is_some_and(settings_need_delivery_reader)
+pub(crate) fn settings_reader(bytes: &[u8]) -> u32 {
+    // Admission also runs before the jobs owner validates the whole settings
+    // document. Recognize gated features independently of the other fields.
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return READER;
+    };
+    if value["definitions"]
+        .as_object()
+        .is_some_and(|defs| defs.values().any(|d| d["kind"] == KIND_ANALYSIS))
+    {
+        ANALYSIS_READER
+    } else if value["profile"]
+        .as_u64()
+        .is_some_and(|v| v >= u64::from(DELIVERY_PROFILE))
     {
         DELIVERY_READER
     } else {
@@ -64,8 +72,21 @@ pub(crate) fn capture_reader(settings: Option<&[u8]>, state: &crate::control::Co
     }
 }
 
-/// Phase 2 state is readable only when the dataset records the reader gate
-/// that was required before writing it.
+pub(crate) fn capture_reader(settings: Option<&[u8]>, state: &crate::control::ControlState) -> u32 {
+    let reader = if state.prefix(ANALYSIS_RECORD_PREFIX).next().is_some() {
+        ANALYSIS_READER
+    } else if state.prefix(DELIVERY_RECORD_PREFIX).next().is_some()
+        || state.prefix(SCHEDULE_RECORD_PREFIX).next().is_some()
+    {
+        DELIVERY_READER
+    } else {
+        READER
+    };
+    reader.max(settings.map_or(READER, settings_reader))
+}
+
+/// Both live stores and restored checkpoints must advertise the capabilities
+/// required by their retained records, independently of the current settings.
 pub(crate) fn check_control_reader(
     root: &std::path::Path,
     state: &crate::control::ControlState,
@@ -75,12 +96,13 @@ pub(crate) fn check_control_reader(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    if capture_reader(settings.as_deref(), state) == DELIVERY_READER
+    let required = capture_reader(settings.as_deref(), state);
+    if required > READER
         && !crate::commit::dataset_reader_requirements(root)?
-            .is_some_and(|readers| readers.minimum >= DELIVERY_READER)
+            .is_some_and(|readers| readers.minimum >= required)
     {
         return Err(Error::Corrupt(format!(
-            "the jobs settings or control records require minimumReader {DELIVERY_READER} in dataset.json"
+            "the jobs settings or control records require minimumReader {required} in dataset.json"
         )));
     }
     Ok(())
@@ -458,6 +480,17 @@ impl Definition {
 }
 
 impl Settings {
+    /// Raise the dataset reader before publishing these definitions.
+    pub fn required_reader(&self) -> u32 {
+        if self.definitions.values().any(|d| d.kind == KIND_ANALYSIS) {
+            ANALYSIS_READER
+        } else if self.profile >= DELIVERY_PROFILE {
+            DELIVERY_READER
+        } else {
+            READER
+        }
+    }
+
     /// Decode `bytes`, refusing a `format` or `profile` this build does not read before
     /// the rest is interpreted, and validating every definition.
     pub fn from_slice(bytes: &[u8]) -> Result<Settings> {
@@ -1188,6 +1221,34 @@ mod tests {
             PublicationCheckpoint::decode(dup_nested.as_bytes()),
             Err(Error::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn analysis_reader_survives_definition_removal_and_fences_delivery_readers() {
+        let mut settings = enabled();
+        settings.definitions.insert(
+            "watch".into(),
+            Definition::analysis("urn:owner".into(), vec!["urn:g".into()]),
+        );
+        let empty = crate::control::ControlState::default();
+        assert_eq!(settings.required_reader(), ANALYSIS_READER);
+        assert_eq!(
+            capture_reader(Some(&settings.canonical()), &empty),
+            ANALYSIS_READER
+        );
+        settings.definitions.remove("watch");
+        let retained = empty.with_entry(
+            b"jobs/analysis/manifest/id",
+            Some(std::sync::Arc::from([1u8])),
+        );
+        assert_eq!(
+            capture_reader(Some(&settings.canonical()), &retained),
+            ANALYSIS_READER
+        );
+        assert_eq!(capture_reader(None, &retained), ANALYSIS_READER);
+        let manifest = serde_json::json!({"format":2, "minimumReader":ANALYSIS_READER});
+        assert!(crate::commit::check_dataset_value_as(&manifest, DELIVERY_READER).is_err());
+        crate::commit::check_dataset_value_as(&manifest, ANALYSIS_READER).unwrap();
     }
 
     #[test]

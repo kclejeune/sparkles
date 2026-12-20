@@ -65,13 +65,16 @@ impl Plan {
     pub(super) fn parse(value: &serde_json::Value, def: &Definition) -> Result<Self> {
         let plan: Self = serde_json::from_value(value.clone())
             .map_err(|e| Error::invalid(format!("analysis plan: {e}")))?;
-        if def
-            .graphs
-            .iter()
-            .any(|g| g == crate::access::triples::INFERRED_GRAPH)
-            || plan
-                .valid_for_ms
-                .is_some_and(|n| !(1000..=i64::MAX as u64).contains(&n))
+        if def.graphs.iter().any(|g| {
+            matches!(
+                g.as_str(),
+                "urn:x-arq:UnionGraph"
+                    | "urn:x-arq:DefaultGraph"
+                    | crate::access::triples::INFERRED_GRAPH
+            )
+        }) || plan
+            .valid_for_ms
+            .is_some_and(|n| !(1000..=i64::MAX as u64).contains(&n))
             || plan
                 .destination
                 .as_ref()
@@ -231,6 +234,19 @@ pub(super) fn authorize(caller: &Caller) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn owns(
+    settings: &super::Settings,
+    name: &str,
+    principal: &str,
+    caller: &Caller,
+) -> bool {
+    authorize(caller).is_ok()
+        && principal == caller.principal.as_str()
+        && settings.definitions.get(name).is_some_and(|def| {
+            def.kind == KIND_ANALYSIS && def.submitters.iter().any(|p| p == principal)
+        })
+}
+
 fn target(name: &str) -> Vec<u8> {
     format!("jobs/analysis/target/{name}").into_bytes()
 }
@@ -248,7 +264,7 @@ fn read<T: serde::de::DeserializeOwned>(state: &ControlState, key: &[u8]) -> Res
     state.get(key).map(|v| ledger::decode(key, v)).transpose()
 }
 
-fn manifest(state: &ControlState, id: Uuid) -> Result<Manifest> {
+pub(super) fn manifest(state: &ControlState, id: Uuid) -> Result<Manifest> {
     let m: Manifest = read(state, &input(id))?.ok_or_else(unverified)?;
     if m.profile_version != VERSION || m.run != id {
         return Err(Error::Corrupt(
@@ -414,9 +430,11 @@ impl Jobs {
                 review,
                 temporal,
             } => {
-                use crate::evidence::{self, BranchPin, ReadContractRequest, StatePin};
+                use crate::evidence::{self, ReadContractRequest, StatePin};
                 let mut request = ReadContractRequest {
-                    pin: StatePin::at_commit(BranchPin::main(), m.commit),
+                    // Registry-only changes can leave the data commit fixed.
+                    // A historical pin would resurrect its old policy generation.
+                    pin: StatePin::head(),
                     bitemporal: *temporal,
                     control: control.clone(),
                     preparation_bytes: MEMORY,
@@ -427,7 +445,8 @@ impl Jobs {
                 request.policies.review_policy = review.clone();
                 let view =
                     evidence::representation::resolve(&self.ds, &self.ds, &request, selection)?;
-                if !view.metadata.completeness.is_complete()
+                if view.metadata.coordinates.commit != m.commit
+                    || !view.metadata.completeness.is_complete()
                     || !view.metadata.retained_evidence.authenticated
                 {
                     return Err(unverified());
@@ -543,12 +562,7 @@ impl Jobs {
             return Ok(None);
         }
         let settings = self.settings()?;
-        if settings
-            .settings
-            .definitions
-            .get(&m.definition)
-            .is_none_or(|d| d.kind != KIND_ANALYSIS || !d.submitters.contains(&m.principal))
-        {
+        if !owns(&settings.settings, &m.definition, &m.principal, caller) {
             return Ok(None);
         }
         let head = self.ds.head_commit().seq;
@@ -750,5 +764,25 @@ impl Jobs {
         );
         self.submit_at_revision(&request, &m.job_revision, caller)
             .map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_requires_physical_named_graphs() {
+        let plan = serde_json::json!({"executor": {"kind":"count"}});
+        for graph in [
+            "urn:x-arq:UnionGraph",
+            "urn:x-arq:DefaultGraph",
+            crate::access::triples::INFERRED_GRAPH,
+        ] {
+            let def = Definition::analysis("urn:owner".into(), vec!["urn:g".into(), graph.into()]);
+            assert!(Plan::parse(&plan, &def).is_err(), "{graph}");
+        }
+        let def = Definition::analysis("urn:owner".into(), vec!["urn:g".into()]);
+        Plan::parse(&plan, &def).unwrap();
     }
 }

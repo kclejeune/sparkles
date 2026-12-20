@@ -186,7 +186,17 @@ pub const DATASET: FileKind = FileKind {
     marker: "`format` 2, `minimumReader`, `writtenBy`, and `configurationRequirement` from reader 12",
     class: Class::Primary,
     writes: crate::commit::DATASET_READER,
-    reads: &[5, 6, 7, 8, 9, 10, 11, crate::jobs::DELIVERY_READER],
+    reads: &[
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        crate::jobs::DELIVERY_READER,
+        crate::jobs::ANALYSIS_READER,
+    ],
 };
 
 /// A generation's index: `gen-*/meta.json` and the permutation and vocabulary files.

@@ -2718,6 +2718,19 @@ fn representation_uses_protected_reviews_and_the_pinned_domain_graph() {
 #[cfg(feature = "shacl")]
 #[test]
 fn maintained_entity_assessment_requires_live_temporal_support() {
+    exercise_maintained_entity(None);
+}
+
+#[cfg(feature = "shacl")]
+#[test]
+fn maintained_entity_refresh_refuses_registry_only_policy_changes() {
+    for policy in ["people", "main"] {
+        exercise_maintained_entity(Some(policy));
+    }
+}
+
+#[cfg(feature = "shacl")]
+fn exercise_maintained_entity(policy_change: Option<&str>) {
     use crate::common::evidence::{
         affected, claim_batch, jan_validity, persistent_with_history, record_of, standard_settings,
         withdraw_one,
@@ -2835,6 +2848,50 @@ fn maintained_entity_assessment_requires_live_temporal_support() {
         resolution.supports[0].verdict,
         Some(TemporalVerdict::Definite)
     );
+    if let Some(policy) = policy_change {
+        let head = ds.store().head_commit().seq;
+        let mut changed = standard_settings(1);
+        if policy == "people" {
+            changed.matching_policies.get_mut(policy).unwrap().version = 2;
+        } else {
+            changed.policies.get_mut(policy).unwrap().version = 2;
+        }
+        evidence::configure(&ds, &changed, &Control::none()).unwrap();
+        assert_eq!(ds.store().head_commit().seq, head);
+        let refresh = jobs.reconcile_analysis("match", &owner).unwrap().unwrap();
+        let replacement = jobs.claim(&[], &owner).unwrap().unwrap();
+        assert_eq!(refresh.run, replacement.run);
+        assert!(
+            jobs.compute_analysis(&replacement, &owner, &Control::none())
+                .is_err()
+        );
+        let installed = jobs.analysis("match", &owner).unwrap().unwrap();
+        assert_eq!(installed.manifest.run, submitted.run);
+        assert_eq!(installed.freshness, Freshness::Stale);
+        return;
+    }
+    let february = claim_batch(
+        "february",
+        "third",
+        affected(),
+        Polarity::Positive,
+        "urn:third",
+        "third",
+        Some(crate::common::evidence::validity_range(
+            "2026-02-01T00:00:00Z",
+            "2026-03-01T00:00:00Z",
+        )),
+    );
+    let third = record_of(&propose_all(&ds, &february, &options).unwrap(), "claim");
+    review_at_head(
+        &ds,
+        "main",
+        1,
+        &[decision("feb", &third, Disposition::Accepted, None)],
+        &reviewer(),
+        all(),
+    )
+    .unwrap();
     withdraw_one(&ds, &target, &reviewer()).unwrap();
     // A mandatory occurrence cannot disappear, but the same explicit
     // alternatives still have one live, authenticated source.
@@ -2850,6 +2907,7 @@ fn maintained_entity_assessment_requires_live_temporal_support() {
     let mut alternative = selection.clone();
     alternative.any_of = std::mem::take(&mut alternative.claims);
     alternative.any_of.insert(second.0.as_str().to_owned());
+    alternative.any_of.insert(third.0.as_str().to_owned());
     let mut request = evidence::ReadContractRequest {
         bitemporal: *temporal,
         ..Default::default()
@@ -2862,6 +2920,19 @@ fn maintained_entity_assessment_requires_live_temporal_support() {
     assert_eq!(surviving.supports.len(), 1);
     assert_eq!(surviving.supports[0].claim, second.0.as_str());
     assert_ne!(surviving.input_digest, resolution.input_digest);
+    let mut hidden = request.clone();
+    hidden.grants.access =
+        masking("http://www.w3.org/1999/02/22-rdf-syntax-ns#type", CLAIMS).unwrap();
+    assert!(representation::resolve(&ds, &ds, &hidden, &alternative).is_err());
+    let mut uncovered = alternative.clone();
+    uncovered.any_of.remove(second.0.as_str());
+    assert!(representation::resolve(&ds, &ds, &request, &uncovered).is_err());
+    let mut missing = alternative.clone();
+    missing.any_of.insert("urn:missing".into());
+    assert!(representation::resolve(&ds, &ds, &request, &missing).is_err());
+    alternative.any_of.remove(third.0.as_str());
+    alternative.claims.insert(third.0.as_str().to_owned());
+    assert!(representation::resolve(&ds, &ds, &request, &alternative).is_err());
     assert_eq!(
         jobs.analysis("match", &owner).unwrap().unwrap().freshness,
         Freshness::Stale

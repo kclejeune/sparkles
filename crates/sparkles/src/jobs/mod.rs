@@ -249,8 +249,8 @@ impl Runtime {
 #[derive(Clone, Debug)]
 pub struct Caller {
     pub principal: NamedNode,
-    /// An administrator sees every run and may cancel any run. Others see the runs they
-    /// submitted or currently work on.
+    /// Administrators may inspect and cancel ordinary runs. Private analyses
+    /// additionally require the defining principal and unrestricted grants.
     pub admin: bool,
     /// The caller's write view, checked on every business quad of a publication.
     pub write: Option<Arc<crate::access::GraphAccess>>,
@@ -450,8 +450,8 @@ impl Jobs {
             // file and the registry are written in `enable_managed_at` (spec C26 §7).
             store.enable_control()?;
         }
-        if settings.profile == DELIVERY_PROFILE {
-            store.require_dataset_reader(sparkles_core::jobs::DELIVERY_READER)?;
+        if settings.required_reader() > READER {
+            store.require_dataset_reader(settings.required_reader())?;
         }
         let entry = OwnerEntry::for_settings(settings.profile, Vec::new(), &canonical);
         let graphs = store.enable_managed_at(OwnerKind::Jobs, entry, &canonical, revision)?;

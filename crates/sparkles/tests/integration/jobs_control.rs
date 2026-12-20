@@ -191,6 +191,78 @@ mod analysis {
     }
 
     #[test]
+    fn generic_inspection_requires_current_unrestricted_analysis_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        let c = claim(&jobs, "private");
+        let prepared = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        let operation = Uuid::new_v4();
+        jobs.publish_analysis(&c, operation, &prepared, &owner())
+            .unwrap();
+        let check = |who: &Caller, visible| {
+            assert_eq!(jobs.get(c.run, who).unwrap().is_some(), visible);
+            assert_eq!(jobs.payload(c.run, who).unwrap().is_some(), visible);
+            assert_eq!(jobs.analysis_status(c.run, who).unwrap().is_some(), visible);
+            assert_eq!(
+                jobs.list(&Default::default(), who).unwrap().len(),
+                usize::from(visible)
+            );
+        };
+        check(&owner(), true);
+        let other = Caller::admin(NamedNode::new_unchecked("urn:other"));
+        check(&other, false);
+        check(&Caller::user(owner().principal), false);
+        let mut restricted = owner();
+        restricted.read = crate::common::evidence::read_graphs_write_all(&[G]);
+        check(&restricted, false);
+        let mut settings = jobs.settings().unwrap().settings;
+        settings.definitions.insert(
+            "inventory".into(),
+            Definition::analysis("urn:other".into(), vec![G.into()]),
+        );
+        jobs.configure(&settings).unwrap();
+        assert!(
+            jobs.publish_analysis(&c, operation, &prepared, &owner())
+                .is_err()
+        );
+        check(&owner(), false);
+        check(&other, false);
+    }
+
+    #[test]
+    fn retry_cannot_transfer_an_analysis_plan_to_a_replacement_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        let id = jobs
+            .submit_analysis("inventory", &plan(), "first", &owner())
+            .unwrap()
+            .run;
+        let payload = jobs.payload(id, &owner()).unwrap().unwrap();
+        jobs.cancel(id, &owner()).unwrap();
+        let retry = jobs.retry(id, "compatible", &owner()).unwrap();
+        jobs.cancel(retry.run, &owner()).unwrap();
+        let mut settings = jobs.settings().unwrap().settings;
+        for def in [
+            Definition::analysis("urn:analyst".into(), vec!["urn:changed".into()]),
+            Definition::quads(vec![G.into()]),
+        ] {
+            settings.definitions.insert("inventory".into(), def);
+            jobs.configure(&settings).unwrap();
+            assert!(jobs.retry(id, "incompatible", &owner()).is_err());
+            let mut direct = Submission::new("inventory", payload.clone(), "direct");
+            direct.retry_of = Some(id);
+            assert!(jobs.submit(&direct, &owner()).is_err());
+            assert!(jobs.claim(&[], &owner()).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn negative_results_reconcile_and_replay_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let run = {
@@ -334,13 +406,12 @@ mod analysis {
         );
     }
 
-    #[test]
-    fn transition_delivery_is_atomic_and_unchanged_recomputation_is_silent() {
-        let dir = tempfile::tempdir().unwrap();
-        let ds = Dataset::open(dir.path()).unwrap();
-        configure(&ds);
-        let jobs = ds.jobs();
+    fn enable_transitions(jobs: &Jobs, graph: &str) {
         let mut settings = jobs.settings().unwrap().settings;
+        settings.definitions.insert(
+            "inventory".into(),
+            Definition::analysis("urn:analyst".into(), vec![graph.into()]),
+        );
         settings.profile = sparkles::jobs::DELIVERY_PROFILE;
         settings.destinations.insert(
             "sink".into(),
@@ -351,6 +422,67 @@ mod analysis {
             },
         );
         jobs.configure(&settings).unwrap();
+    }
+
+    #[test]
+    fn projection_count_transition_requires_access_to_supports() {
+        use crate::common::evidence::{
+            CLAIMS, OUTPUT, affected, all, claim_batch, decision, iri, persistent_with_history,
+            propose_all, read_graphs_write_all, record_of, review_at_head, standard_settings,
+        };
+        use sparkles::evidence::{Disposition, Polarity, ProposeOptions, ReviewOptions};
+        use sparkles::jobs::DeliveryReadAccess;
+        let (_dir, ds) = persistent_with_history(Some(&standard_settings(1)));
+        let input = claim_batch(
+            "source",
+            "first",
+            affected(),
+            Polarity::Positive,
+            "urn:author",
+            "content",
+            None,
+        );
+        let mut options = ProposeOptions::new(iri("urn:importer"));
+        options.proposal_graph = Some(iri(CLAIMS));
+        let target = record_of(&propose_all(&ds, &input, &options).unwrap(), "claim");
+        review_at_head(
+            &ds,
+            "main",
+            1,
+            &[decision("accept", &target, Disposition::Accepted, None)],
+            &ReviewOptions::new(iri("urn:principal:reviewer")),
+            all(),
+        )
+        .unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        enable_transitions(&jobs, OUTPUT);
+        let mut p = plan();
+        p.executor = Executor::Count { predicate: None };
+        p.destination = Some("sink".into());
+        jobs.submit_analysis("inventory", &p, "projection", &owner())
+            .unwrap();
+        let c = jobs.claim(&[], &owner()).unwrap().unwrap();
+        let candidate = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        jobs.publish_analysis(&c, Uuid::new_v4(), &candidate, &owner())
+            .unwrap();
+        let delivery = jobs.claim_delivery(&owner()).unwrap().unwrap();
+        let event = jobs.delivery_event(&delivery, &owner()).unwrap().unwrap();
+        let scoped = DeliveryReadAccess::Graphs(read_graphs_write_all(&[OUTPUT]).unwrap());
+        assert!(scoped.allows(&event.graphs));
+        assert!(!scoped.allows_event(&event));
+        assert!(DeliveryReadAccess::All.allows_event(&event));
+    }
+
+    #[test]
+    fn transition_delivery_is_atomic_and_unchanged_recomputation_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        enable_transitions(&jobs, G);
         let mut p = plan();
         p.destination = Some("sink".into());
         let publish = |key| {
@@ -374,6 +506,12 @@ mod analysis {
         business(&ds, 1);
         publish("changed");
         assert_eq!(jobs.deliveries(None, 100, &owner()).unwrap().len(), 2);
+        let delivery = jobs.claim_delivery(&owner()).unwrap().unwrap();
+        let event = jobs.delivery_event(&delivery, &owner()).unwrap().unwrap();
+        let scoped = sparkles::jobs::DeliveryReadAccess::Graphs(
+            crate::common::evidence::read_graphs_write_all(&[G]).unwrap(),
+        );
+        assert!(scoped.allows_event(&event));
     }
 
     #[test]

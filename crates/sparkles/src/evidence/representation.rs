@@ -344,7 +344,7 @@ pub fn resolve(
     let mut supports = Vec::new();
     if !ids.is_empty() {
         let (g, nonce) = reviews.ok_or_else(missing)?;
-        let rows = read.claim_states(&ids)?;
+        let rows = read.select_claim_states(&ids, |id| selection.any_of.contains(id.as_str()))?;
         let mut reads = Reads::from_prepared(read.preparation(), read.prepared_view());
         let mut covered = selection.any_of.is_empty();
         for entry in rows {
@@ -365,8 +365,13 @@ pub fn resolve(
                 g.as_str(),
                 Some(nonce),
             )?
-            .filter(|ts| read.admits_first_available(*ts))
             .ok_or_else(missing)?;
+            if !read.admits_first_available(decision_available_ms) {
+                if alternative {
+                    continue;
+                }
+                return Err(missing());
+            }
             covered |= alternative;
             supports.push(Support {
                 graph: occ.graph.into_string(),

@@ -85,7 +85,17 @@ pub fn caller(st: &AppState, name: &str, p: &Principal) -> Caller {
     Caller {
         principal: crate::evidence::principal_iri(p),
         admin: p.can(name, Level::Admin),
-        write: p.view(name, Endpoint::Update),
+        // An all-graphs reader may have no graph filter but lack update
+        // authority. Such a principal is not an unrestricted analysis owner.
+        write: if p.can_at(name, Endpoint::Update, Level::Write) {
+            p.view(name, Endpoint::Update)
+        } else {
+            use sparkles::access::{GraphAccess, Graphs};
+            Some(Arc::new(GraphAccess::graphs(
+                Graphs::none(),
+                Graphs::none(),
+            )))
+        },
         read: p.view(name, Endpoint::Query),
     }
 }
@@ -354,6 +364,13 @@ async fn list(
         limit: q.limit,
     };
     let page = blocking(move || Ok(ds.dataset.jobs().list_page(&filter, &c, q.cursor)?)).await?;
+    let _hold = authority_hold(&st);
+    if !st.access_current(&p) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "job inspection authority changed",
+        ));
+    }
     Ok(Json(json!(page)))
 }
 
@@ -371,10 +388,10 @@ async fn get_run(
             return Ok(None);
         };
         let mut response = json!(run);
-        if run.kind == sparkles::jobs::KIND_ANALYSIS
-            && p.can_at(&name, Endpoint::Query, Level::Read)
-            && let Some(status) = jobs.analysis_status(id, &c)?
-        {
+        if run.kind == sparkles::jobs::KIND_ANALYSIS {
+            let Some(status) = jobs.analysis_status(id, &c)? else {
+                return Ok(None);
+            };
             let _hold = authority_hold(&st);
             if !st.access_current(&p) {
                 return Ok(None);
@@ -954,10 +971,10 @@ pub fn delivery_outcome(
     }
     let can_write = |p: &Principal| delivery_write_access(p, name, &event.graphs);
     let authorized = durable_principal(st, event.sender.as_str())
-        .is_some_and(|p| can_write(&p) && delivery_read_access(&p, name).allows(&event.graphs))
+        .is_some_and(|p| can_write(&p) && delivery_read_access(&p, name).allows_event(event))
         && durable_principal(st, event.submitter.as_str()).is_some_and(|p| can_write(&p))
         && durable_principal(st, &event.destination.recipient)
-            .is_some_and(|p| delivery_read_access(&p, name).allows(&event.graphs));
+            .is_some_and(|p| delivery_read_access(&p, name).allows_event(event));
     if interrupted() {
         DeliveryOutcome::Release
     } else if authorized {
@@ -1236,6 +1253,91 @@ mod tests {
                     && p["in"] == "query"
                     && p["schema"]["type"] == "integer")
         );
+    }
+
+    #[tokio::test]
+    async fn analysis_get_and_list_hide_runs_after_access_changes() {
+        use crate::auth::{Access, Grants, Scheme};
+        use sparkles::jobs::Definition;
+
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap(),
+        );
+        let ds = st.create("d", crate::state::DbType::Persistent).unwrap();
+        let jobs = ds.dataset.jobs();
+        let principal = |name: &str, level| {
+            Principal::new(
+                Kind::User,
+                name,
+                Scheme::Basic,
+                Access::of(Grants {
+                    datasets: vec![("d".into(), level)],
+                    ..Default::default()
+                }),
+            )
+        };
+        let alice = principal("alice", Level::Admin);
+        let bob = principal("bob", Level::Admin);
+        let owner = caller(&st, "d", &alice);
+        let configure = |p: &Principal| {
+            let mut settings = Settings {
+                enabled: true,
+                ..Default::default()
+            };
+            settings.definitions.insert(
+                "count".into(),
+                Definition::analysis(
+                    crate::evidence::principal_iri(p).as_str().into(),
+                    vec!["urn:g".into()],
+                ),
+            );
+            jobs.configure(&settings).unwrap();
+        };
+        configure(&alice);
+        jobs.submit(
+            &Submission::new("count", json!({"executor":{"kind":"count"}}), "private"),
+            &owner,
+        )
+        .unwrap();
+        let c = jobs.claim(&[], &owner).unwrap().unwrap();
+        let candidate = jobs
+            .compute_analysis(&c, &owner, &sparkles::task::Control::none())
+            .unwrap();
+        jobs.publish_analysis(&c, Uuid::new_v4(), &candidate, &owner)
+            .unwrap();
+        let check = async |p: Principal, visible: bool| {
+            let response = get_run(
+                State(st.clone()),
+                Path(("d".into(), c.run.to_string())),
+                Extension(p.clone()),
+            )
+            .await;
+            if visible {
+                assert!(response.ok().unwrap().0["analysis"].is_object());
+            } else {
+                assert!(matches!(response, Err(e) if e.0 == StatusCode::NOT_FOUND));
+            }
+            let page = list(
+                State(st.clone()),
+                Path("d".into()),
+                Query(ListQuery::default()),
+                Extension(p),
+            )
+            .await
+            .ok()
+            .unwrap()
+            .0;
+            assert_eq!(page["runs"].as_array().unwrap().len(), usize::from(visible));
+            assert!(page.get("nextCursor").is_none());
+        };
+        check(alice.clone(), true).await;
+        check(bob.clone(), false).await;
+        check(alice.clone().hiding_graphs(&["urn:g".into()]), false).await;
+        check(principal("alice", Level::Read), false).await;
+        configure(&bob);
+        check(alice, false).await;
+        check(bob, false).await;
     }
 
     #[test]

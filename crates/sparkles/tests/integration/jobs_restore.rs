@@ -688,6 +688,19 @@ fn restored_analysis_needs_a_new_local_pin_before_it_can_be_current() {
         status.manifest.run
     };
     let origin = publish(&source, "origin");
+    let mut removed = settings.clone();
+    removed.definitions.remove("inventory");
+    jobs.configure(&removed).unwrap();
+    let check_reader = |ds: &Dataset| {
+        let versions = sparkles::commit::read_dataset_versions(ds.store().root().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            versions.minimum_reader,
+            sparkles_core::jobs::ANALYSIS_READER
+        );
+    };
+    check_reader(&source);
     let repo = cat.repositories().unwrap().open("local").unwrap();
     source
         .backups(&repo)
@@ -710,7 +723,9 @@ fn restored_analysis_needs_a_new_local_pin_before_it_can_be_current() {
             &Default::default(),
         )
         .unwrap();
+    check_reader(&target);
     target.jobs().recover().unwrap();
+    target.jobs().configure(&settings).unwrap();
     assert!(
         target
             .jobs()

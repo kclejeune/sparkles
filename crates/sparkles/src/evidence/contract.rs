@@ -330,6 +330,17 @@ impl PreparedReadContract {
         &mut self,
         claims: &[NamedNode],
     ) -> Result<Vec<Option<ContractClaimOccurrence>>> {
+        self.select_claim_states(claims, |_| false)
+    }
+
+    /// An A01 alternative may be omitted only after authenticating a visible
+    /// occurrence and proving that the requested time window excludes it.
+    /// Missing or inaccessible occurrences retain their explicit None slot.
+    pub(super) fn select_claim_states(
+        &mut self,
+        claims: &[NamedNode],
+        omit_excluded: impl Fn(&NamedNode) -> bool,
+    ) -> Result<Vec<Option<ContractClaimOccurrence>>> {
         drop(self.verify_authority()?);
         let Some(view) = &self.evidence_view else {
             return Err(ManagedError::error(
@@ -384,7 +395,9 @@ impl PreparedReadContract {
             )?;
             if let Some(ts) = first_available_ms {
                 if !self.admits_first_available(ts) {
-                    out.push(None);
+                    if !omit_excluded(&occ.claim) {
+                        out.push(None);
+                    }
                     continue;
                 }
             } else if require_proven_availability {
@@ -400,7 +413,12 @@ impl PreparedReadContract {
                     evaluate_validity(validity.as_ref(), &self.metadata.bitemporal.valid_time)?
                         .unwrap_or(TemporalVerdict::Unknown);
                 if !verdict.matches(self.metadata.bitemporal.verdict_policy) {
-                    out.push(None);
+                    if first_available_ms.is_none()
+                        || verdict != TemporalVerdict::Outside
+                        || !omit_excluded(&occ.claim)
+                    {
+                        out.push(None);
+                    }
                     continue;
                 }
                 if verdict == TemporalVerdict::Unknown {

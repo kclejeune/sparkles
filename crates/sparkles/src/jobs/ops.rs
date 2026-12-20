@@ -1343,10 +1343,30 @@ impl Jobs {
                 .replay(&mut l, found, st.digest, base.follows)
                 .map(Staged::Replayed);
         }
-        if let Some(id) = st.s.retry_of
-            && l.run_header(id)?.is_none()
-        {
-            return Err(not_found(id));
+        if let Some(id) = st.s.retry_of {
+            let old = l.run_header(id)?.ok_or_else(|| not_found(id))?;
+            // A retry's payload came from its predecessor. Bind both sides
+            // under the writer even for directly constructed submissions.
+            if old.kind == super::KIND_ANALYSIS || st.def.kind == super::KIND_ANALYSIS {
+                if !super::analysis::owns(
+                    &settings,
+                    &old.definition,
+                    old.principal.as_str(),
+                    st.caller,
+                ) || old.dataset_id != self.ds.dataset_id()
+                    || old.branch_id != self.ds.store().branch_id()
+                {
+                    return Err(not_found(id));
+                }
+                if old.definition != st.s.definition
+                    || old.kind != st.def.kind
+                    || old.revision != st.revision
+                    || old.payload_digest != digest_hex(st.payload.as_bytes())
+                    || !matches!(old.state, State::Failed | State::Cancelled)
+                {
+                    return Err(Error::Conflict("incompatible analysis retry".into()));
+                }
+            }
         }
         let state = self.stage_new_run(&mut t, &settings, &mut l, st)?;
         Ok(Staged::Ready(Box::new(t), state))
@@ -1841,7 +1861,10 @@ impl Jobs {
         // A caller that is not an administrator, the submitter or a worker of one of the
         // run's attempts learns nothing: an invisible run answers as an unknown one. The
         // worker of a superseded attempt still learns that its lease is lost.
-        if !Self::may_act_on(l, &run, caller)? {
+        if (run.kind == super::KIND_ANALYSIS
+            && !super::analysis::owns(settings, &run.definition, run.principal.as_str(), caller))
+            || !Self::may_act_on(l, &run, caller)?
+        {
             return Err(not_found(run.id));
         }
         if run.state != State::Leased {
@@ -2024,7 +2047,7 @@ impl Jobs {
             let mut l = Ledger::new(&state);
             if let Some(found) = l.publication(p.operation)? {
                 let _authority = authorize(None)?;
-                return Self::replay_publication(&mut l, &found, run_id, token, caller, &digest);
+                return self.replay_publication(&mut l, &found, run_id, token, caller, &digest);
             }
         }
         ds.store().failpoint("jobs-before-publish-writer");
@@ -2042,7 +2065,7 @@ impl Jobs {
         let mut l = Ledger::new(&base);
         if let Some(found) = l.publication(p.operation)? {
             let _authority = authorize(None)?;
-            return Self::replay_publication(&mut l, &found, run_id, token, caller, &digest);
+            return self.replay_publication(&mut l, &found, run_id, token, caller, &digest);
         }
         self.refuse_while_recovering(&mut l, "a publication")?;
         let (run, attempt, def) = self.check_lease(&mut l, &settings, run_id, token, caller)?;
@@ -2313,6 +2336,7 @@ impl Jobs {
     /// attempt that published, even when its lease has since ended. Anyone else gets
     /// `lease-lost`, so an operation id alone discloses nothing.
     fn replay_publication(
+        &self,
         l: &mut Ledger<'_>,
         found: &ledger::PublicationRecord,
         run_id: Uuid,
@@ -2320,6 +2344,13 @@ impl Jobs {
         caller: &Caller,
         digest: &str,
     ) -> Result<Published> {
+        let run = l.run_header(run_id)?;
+        if let Some(run) = &run
+            && run.kind == super::KIND_ANALYSIS
+            && !self.visible(run, None, caller, &mut None)?
+        {
+            return Err(not_found(run_id));
+        }
         let attempt = l.attempt(found.attempt)?;
         let owner = attempt.as_ref().is_some_and(|a| {
             found.run == run_id
@@ -2330,7 +2361,7 @@ impl Jobs {
         if !owner {
             // the run's own workers and submitter learn that the token is wrong, anyone
             // else that nothing is known
-            let visible = match l.run_header(run_id)? {
+            let visible = match run {
                 Some(run) => Self::may_act_on(l, &run, caller)?,
                 None => false,
             };
@@ -2346,7 +2377,7 @@ impl Jobs {
                 "the publication operation id was completed before with another result",
             ));
         }
-        let version = l.run(found.run)?.map_or(0, |r| r.version);
+        let version = run.map_or(0, |r| r.version);
         Ok(Published {
             run: found.run,
             publication: found.id,
@@ -2414,7 +2445,7 @@ impl Jobs {
         let _effects = self.runtime().effect_gate.read();
         let Begun {
             mut t,
-            settings: _,
+            settings,
             base,
         } = self.begin(Uuid::new_v4(), None, Some("jobs: cancel".into()))?;
         let mut l = Ledger::new(&base);
@@ -2425,7 +2456,7 @@ impl Jobs {
             Some(a) => l.attempt(a)?,
             None => None,
         };
-        if !visible(&run, attempt.as_ref(), caller)
+        if !self.visible(&run, attempt.as_ref(), caller, &mut Some(settings))?
             || !(caller.admin || run.principal == caller.principal)
         {
             return Err(not_found(run_id));
@@ -2507,7 +2538,8 @@ impl Jobs {
                 Error::Corrupt(format!("the payload of run {run_id} is not JSON: {e}"))
             })?
         };
-        self.submit_with_delivery_authority(
+        let revision = (view.kind == super::KIND_ANALYSIS).then_some(view.revision.as_str());
+        self.submit_checked(
             &Submission {
                 definition: view.definition,
                 payload,
@@ -2523,6 +2555,7 @@ impl Jobs {
             },
             caller,
             durable_submitter,
+            revision,
         )
     }
 
@@ -2538,7 +2571,7 @@ impl Jobs {
             Some(a) => l.attempt(a)?,
             None => None,
         };
-        if !visible(&run, attempt.as_ref(), caller) {
+        if !self.visible(&run, attempt.as_ref(), caller, &mut None)? {
             return Ok(None);
         }
         let publication = match run.publication {
@@ -2561,21 +2594,22 @@ impl Jobs {
             Some(a) => l.attempt(a)?,
             None => None,
         };
-        if !visible(&run, attempt.as_ref(), caller) {
+        if !self.visible(&run, attempt.as_ref(), caller, &mut None)? {
             return Ok(None);
         }
         l.run_input_checkpoint(run_id)
     }
 
-    /// The payload `run` was submitted with, for an administrator and for its submitter.
-    /// `None` when the run is unknown or the caller is neither.
+    /// An ordinary payload is visible to an administrator or its submitter.
+    /// An analysis plan requires the current unrestricted owner. Unknown and
+    /// invisible runs both return `None`.
     pub fn payload(&self, run_id: Uuid, caller: &Caller) -> Result<Option<serde_json::Value>> {
         let state = self.published()?;
         let mut l = Ledger::new(&state);
         let Some(run) = l.run(run_id)? else {
             return Ok(None);
         };
-        if !(caller.admin || run.principal == caller.principal) {
+        if !self.visible(&run, None, caller, &mut None)? {
             return Ok(None);
         }
         serde_json::from_str(&run.payload)
@@ -2607,6 +2641,7 @@ impl Jobs {
             next_cursor: None,
         };
         let mut previous = None;
+        let mut settings = None;
         let index = self.index(&state)?;
         for &(seq, id) in index
             .newest
@@ -2629,7 +2664,7 @@ impl Jobs {
                 .map(|a| l.attempt(a))
                 .transpose()?
                 .flatten();
-            if !visible(&header, attempt.as_ref(), caller) {
+            if !self.visible(&header, attempt.as_ref(), caller, &mut settings)? {
                 continue;
             }
             if page.runs.len() == limit {
@@ -2706,12 +2741,33 @@ impl Jobs {
                 Ok(l.run_header(hold.id)?.is_some_and(|r| !r.state.terminal()))
             })
     }
-}
 
-/// Whether the caller may see `run`: administrators see every run, others the runs
-/// they submitted or currently work on.
-fn visible(run: &Run, attempt: Option<&Attempt>, caller: &Caller) -> bool {
-    caller.admin
-        || run.principal == caller.principal
-        || attempt.is_some_and(|a| a.worker == caller.principal)
+    /// A page resolves its analysis settings once, and only if needed. Check
+    /// before pagination so a hidden run cannot affect the returned cursor.
+    fn visible(
+        &self,
+        run: &Run,
+        attempt: Option<&Attempt>,
+        caller: &Caller,
+        settings: &mut Option<Settings>,
+    ) -> Result<bool> {
+        if run.kind != super::KIND_ANALYSIS {
+            return Ok(caller.admin
+                || run.principal == caller.principal
+                || attempt.is_some_and(|a| a.worker == caller.principal));
+        }
+        if run.dataset_id != self.ds.dataset_id() || run.branch_id != self.ds.store().branch_id() {
+            return Ok(false);
+        }
+        let settings = match settings {
+            Some(s) => s,
+            None => settings.insert(self.settings()?.settings),
+        };
+        Ok(super::analysis::owns(
+            settings,
+            &run.definition,
+            run.principal.as_str(),
+            caller,
+        ))
+    }
 }
