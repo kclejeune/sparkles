@@ -622,7 +622,8 @@ impl super::Generation {
             d.verify(dir, false, || control.check(0))?;
         }
         let bytes = control.read_file(&dir.join("stats.json"))?;
-        let stats: Loaded<builder::Stats> = control.json(&bytes, "stats.json")?;
+        let mut stats: Loaded<builder::Stats> = control.json(&bytes, "stats.json")?;
+        stats.value.map_sets(dir, meta.directory.as_deref())?;
         control.drop_vec(bytes);
         if meta.directory.is_some() && stats.value.quads != meta.quads {
             return Err(Error::Corrupt(

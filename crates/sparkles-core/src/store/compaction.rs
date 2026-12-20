@@ -4894,7 +4894,7 @@ mod streaming_full {
                 .saturating_add(rest.heap_bytes());
             drop(node_sets_guard);
             stats_guard.try_admit_binding_only(node_retained_bytes)?;
-            c.node_sets = sets;
+            c.node_sets = sets.into();
             c.node_rest = rest;
         }
 
@@ -4977,14 +4977,10 @@ mod streaming_full {
             patterns: Some(patterns),
             reifiers: Some(reifiers),
         };
-        let mut stats_json_guard = AdmitGuard::new(&mem);
-        stats_json_guard
-            .try_admit_binding_only(stats_guard.bytes.saturating_mul(2).max(16 << 10))?;
-        let stats_json = serde_json::to_vec(&stats).unwrap();
-        write_synced(&dir.join("stats.json"), &stats_json)?;
-        drop(stats_json);
-        drop(stats_json_guard);
-        drop(stats);
+        let mut stats_buffer = AdmitGuard::new(&mem);
+        stats_buffer.try_admit_binding_only(crate::builder::binary::BUFFER as u64)?;
+        stats.write_files(dir)?;
+        drop(stats_buffer);
         drop(stats_guard);
         write_synced(
             &dir.join("meta.json"),

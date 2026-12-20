@@ -1221,6 +1221,10 @@ fn share_generation(
         d.verify(src, true, || check_control(opts))?;
         files.extend(d.files().into_iter().map(|(name, f)| (name, f.bytes)));
     } else {
+        cap.snap
+            .generation
+            .stats
+            .verify_set_source(src, || check_control(opts))?;
         for e in std::fs::read_dir(src)? {
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();

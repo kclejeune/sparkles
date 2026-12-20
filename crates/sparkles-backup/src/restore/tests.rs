@@ -65,6 +65,7 @@ fn blob_of(m: &Manifest, path: &str) -> String {
 async fn a_restore_reproduces_the_backed_up_database() {
     let (dir, repo, m) = setup_big().await;
     assert_eq!((m.commit.seq, m.commit.quads), (5, 3002));
+    assert!(m.files.iter().any(|f| f.path == "gen-0002/stats.bin"));
     // the vocabulary spans several pieces
     let vocab = m
         .files
@@ -1235,11 +1236,12 @@ async fn format6_repository_roundtrip() {
         .unwrap();
     assert_eq!(report.status, crate::VerifyStatus::Ok);
     let meta = std::fs::read(root.join(&m.generation).join("meta.json")).unwrap();
-    let mut incomplete = m.clone();
-    incomplete
-        .files
-        .retain(|f| !f.path.ends_with("/stats.json"));
-    assert!(crate::manifest::check_index(&incomplete, &m.generation, &meta).is_err());
+    for file in ["/stats.json", "/stats.bin"] {
+        let mut incomplete = m.clone();
+        incomplete.files.retain(|f| !f.path.ends_with(file));
+        assert_ne!(incomplete.files.len(), m.files.len());
+        assert!(crate::manifest::check_index(&incomplete, &m.generation, &meta).is_err());
+    }
     let future = br#"{"format_version":777}"#;
     assert_eq!(
         crate::manifest::check_index(&m, &m.generation, future)

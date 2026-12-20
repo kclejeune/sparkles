@@ -2573,6 +2573,9 @@ impl Store {
         )? {
             Some(names) => names,
             None => {
+                snap.generation
+                    .stats
+                    .verify_set_source(&gdir, &check_preparation)?;
                 let mut names = Vec::new();
                 for e in std::fs::read_dir(&gdir)? {
                     check_preparation()?;

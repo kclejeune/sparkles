@@ -1,0 +1,519 @@
+//! Immutable characteristic sets. The JSON summary names the file by length and SHA-256.
+//! Opening checks only its fixed header. The first consumer verifies the digest and both
+//! record streams once, before even a single set can contribute to an exact answer.
+use super::{CharSet, MAX_CHARSETS, Stats};
+use crate::error::{Error, Result};
+use memmap2::Mmap;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+const MAGIC: &[u8; 8] = b"SPKSETS\0";
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const BUFFER: usize = 64 << 10;
+const HEADER: usize = 40;
+
+fn bad() -> Error {
+    Error::Corrupt("stats.bin: invalid characteristic sets or checksum".into())
+}
+
+#[derive(Debug)]
+struct Mapping {
+    map: Mmap,
+    digest: String,
+    split: usize,
+    counts: [usize; 2],
+    valid: OnceLock<bool>,
+}
+
+impl Mapping {
+    fn bytes(&self, family: usize) -> &[u8] {
+        if family == 0 {
+            &self.map[HEADER..self.split]
+        } else {
+            &self.map[self.split..]
+        }
+    }
+
+    fn verify(&self) -> Result<()> {
+        let valid = self.valid.get_or_init(|| {
+            let valid = self.validate();
+            if !valid {
+                tracing::warn!("stats.bin failed validation, ignoring its characteristic sets");
+            }
+            valid
+        });
+        if !valid {
+            return Err(bad());
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> bool {
+        if crate::format6::key_hex(&Sha256::digest(&self.map[..])) != self.digest {
+            return false;
+        }
+        for family in 0..2 {
+            let mut bytes = self.bytes(family);
+            for _ in 0..self.counts[family] {
+                let Some(row) = take(&mut bytes) else {
+                    return false;
+                };
+                let mut prev = None;
+                if row.subjects == 0
+                    || row.pairs().any(|(p, t)| {
+                        let invalid = prev.is_some_and(|v| v >= p) || t < row.subjects;
+                        prev = Some(p);
+                        invalid
+                    })
+                {
+                    return false;
+                }
+            }
+            if !bytes.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The planner reads rows directly. The slice interface for callers that need owned
+/// CharSets materializes only the requested family, once across generation clones.
+#[derive(Clone, Debug, Default)]
+pub struct Sets {
+    owned: Vec<CharSet>,
+    mapped: Option<Arc<Family>>,
+}
+
+#[derive(Debug)]
+struct Family {
+    file: Arc<Mapping>,
+    index: usize,
+    decoded: OnceLock<Vec<CharSet>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Row<'a> {
+    pub subjects: u64,
+    data: Data<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Data<'a> {
+    Owned(&'a CharSet),
+    Mapped(&'a [u8]),
+}
+
+fn word(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes[..8].try_into().unwrap())
+}
+
+// A record is two little-endian u64s (holders, width), then width (item, count) pairs.
+fn take<'a>(bytes: &mut &'a [u8]) -> Option<Row<'a>> {
+    let (head, rest) = bytes.split_at_checked(16)?;
+    let width = usize::try_from(word(&head[8..])).ok()?;
+    let (data, next) = rest.split_at_checked(width.checked_mul(16)?)?;
+    *bytes = next;
+    Some(Row {
+        subjects: word(head),
+        data: Data::Mapped(data),
+    })
+}
+
+impl Row<'_> {
+    pub fn well_formed(self) -> bool {
+        match self.data {
+            Data::Owned(c) => c.preds.len() == c.triples.len(),
+            Data::Mapped(_) => true,
+        }
+    }
+    pub fn len(self) -> usize {
+        match self.data {
+            Data::Owned(c) => c.preds.len().min(c.triples.len()),
+            Data::Mapped(b) => b.len() / 16,
+        }
+    }
+    pub fn pair(self, i: usize) -> (u64, u64) {
+        match self.data {
+            Data::Owned(c) => (c.preds[i], c.triples[i]),
+            Data::Mapped(b) => (word(&b[16 * i..]), word(&b[16 * i + 8..])),
+        }
+    }
+    pub fn pairs(self) -> impl ExactSizeIterator<Item = (u64, u64)> {
+        (0..self.len()).map(move |i| self.pair(i))
+    }
+    pub fn contains(self, item: u64) -> bool {
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let i = lo + (hi - lo) / 2;
+            match self.pair(i).0.cmp(&item) {
+                std::cmp::Ordering::Less => lo = i + 1,
+                std::cmp::Ordering::Greater => hi = i,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+    fn decode(self) -> CharSet {
+        let (preds, triples) = self.pairs().unzip();
+        CharSet {
+            preds,
+            triples,
+            subjects: self.subjects,
+        }
+    }
+}
+
+impl Sets {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = Row<'_>> {
+        let mut bytes = self.mapped.as_ref().map_or(&[][..], |m| {
+            if m.file.verify().is_ok() {
+                m.file.bytes(m.index)
+            } else {
+                &[]
+            }
+        });
+        self.owned
+            .iter()
+            .map(|c| Row {
+                subjects: c.subjects,
+                data: Data::Owned(c),
+            })
+            .chain(std::iter::from_fn(move || take(&mut bytes)))
+    }
+    pub fn len(&self) -> usize {
+        self.mapped
+            .as_ref()
+            .map_or(self.owned.len(), |m| m.file.counts[m.index])
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        let mut bytes = 0;
+        let rows = if let Some(m) = &self.mapped {
+            bytes += (size_of::<Family>() + 16) as u64;
+            if m.index == 0 {
+                bytes += (size_of::<Mapping>() + 16 + m.file.digest.capacity()) as u64;
+            }
+            m.decoded.get()
+        } else {
+            Some(&self.owned)
+        };
+        bytes
+            + rows.map_or(0, |v| {
+                (v.capacity() * size_of::<CharSet>()) as u64
+                    + v.iter()
+                        .map(|s| (s.preds.capacity() + s.triples.capacity()) as u64 * 8)
+                        .sum::<u64>()
+            })
+    }
+    pub(crate) fn into_vec(self) -> Vec<CharSet> {
+        if self.mapped.is_some() {
+            let mut rows = Vec::with_capacity(self.len());
+            rows.extend(self.rows().map(Row::decode));
+            rows
+        } else {
+            self.owned
+        }
+    }
+    pub(crate) fn copy_bytes(&self) -> u64 {
+        self.mapped.as_ref().map_or(0, |m| {
+            (self.len() * size_of::<CharSet>() + m.file.bytes(m.index).len()) as u64
+        })
+    }
+}
+
+impl From<Vec<CharSet>> for Sets {
+    fn from(owned: Vec<CharSet>) -> Self {
+        Self {
+            owned,
+            mapped: None,
+        }
+    }
+}
+impl std::ops::Deref for Sets {
+    type Target = [CharSet];
+    fn deref(&self) -> &[CharSet] {
+        match &self.mapped {
+            None => &self.owned,
+            Some(m) => m
+                .decoded
+                .get_or_init(|| self.rows().map(Row::decode).collect()),
+        }
+    }
+}
+impl<'a> IntoIterator for &'a Sets {
+    type Item = &'a CharSet;
+    type IntoIter = std::slice::Iter<'a, CharSet>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl PartialEq for Sets {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Serialize for Sets {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let Some(m) = &self.mapped else {
+            return self.owned.serialize(s);
+        };
+        m.file.verify().map_err(serde::ser::Error::custom)?;
+        // Export a conventional JSON array without retaining a decoded family.
+        let mut seq = s.serialize_seq(Some(self.len()))?;
+        for row in self.rows() {
+            seq.serialize_element(&row.decode())?;
+        }
+        seq.end()
+    }
+}
+impl<'de> Deserialize<'de> for Sets {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Vec::deserialize(d).map(Self::from)
+    }
+}
+
+impl Stats {
+    pub(crate) fn verify_sets(&self) -> Result<()> {
+        if let Some(m) = &self.charsets.mapped {
+            m.file.verify()?;
+        }
+        Ok(())
+    }
+
+    /// Format 5 enumerates files by name. Recheck the path used for a live
+    /// backup or clone, since a valid mapping can outlive an unlinked file.
+    pub(crate) fn verify_set_source(
+        &self,
+        dir: &Path,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        if let Some(family) = &self.charsets.mapped {
+            let path = dir.join("stats.bin");
+            let md = fs::symlink_metadata(&path)?;
+            if !md.is_file()
+                || md.len() != family.file.map.len() as u64
+                || crate::format6::File::read(&path, check)?.sha256 != family.file.digest
+            {
+                return Err(bad());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn map_sets(
+        &mut self,
+        dir: &Path,
+        directory: Option<&crate::format6::Directory>,
+    ) -> Result<()> {
+        if let Some(d) = directory
+            && d.stats_binary.as_ref() != self.binary.as_ref()
+        {
+            return Err(bad());
+        }
+        let Some(desc) = self.binary.take() else {
+            return Ok(());
+        };
+        let path = dir.join("stats.bin");
+        let md = fs::symlink_metadata(&path)?;
+        if !md.is_file()
+            || md.len() != desc.bytes
+            || md.len() < HEADER as u64
+            || desc.sha256.len() != 64
+            || !desc.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(bad());
+        }
+        let f = File::open(path)?;
+        // SAFETY: as for the permutation mappings, the generation is immutable after
+        // publication. Retirement only unlinks it and the mapping pins its inode.
+        let map = unsafe { Mmap::map(&f)? };
+        if map.len() as u64 != desc.bytes || &map[..8] != MAGIC {
+            return Err(bad());
+        }
+        let u32_at = |i| u32::from_le_bytes(map[i..i + 4].try_into().unwrap());
+        crate::formats::CHARACTERISTIC_SETS.check("stats.bin", u32_at(8), None)?;
+        let counts = [u32_at(12) as usize, u32_at(16) as usize];
+        let split = usize::try_from(word(&map[24..])).map_err(|_| bad())?;
+        if u32_at(20) != 0
+            || word(&map[32..]) != self.quads
+            || !(HEADER..=map.len()).contains(&split)
+            || counts.iter().any(|n| *n > MAX_CHARSETS)
+            || split - HEADER < counts[0] * 16
+            || map.len() - split < counts[1] * 16
+            || !self.charsets.is_empty()
+            || self
+                .correlations
+                .get()
+                .is_some_and(|c| !c.node_sets.is_empty())
+            || self.correlations.is_absent() && counts[1] != 0
+        {
+            return Err(bad());
+        }
+        let file = Arc::new(Mapping {
+            map,
+            digest: desc.sha256,
+            split,
+            counts,
+            valid: OnceLock::new(),
+        });
+        let family = |index| Sets {
+            owned: Vec::new(),
+            mapped: Some(Arc::new(Family {
+                file: file.clone(),
+                index,
+                decoded: OnceLock::new(),
+            })),
+        };
+        self.charsets = family(0);
+        if let Some(c) = self.correlations.get_mut() {
+            c.node_sets = family(1);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_files(mut self, dir: &Path) -> Result<()> {
+        self.verify_sets()?;
+        let subjects = std::mem::take(&mut self.charsets);
+        let nodes = self
+            .correlations
+            .get_mut()
+            .map(|c| std::mem::take(&mut c.node_sets))
+            .unwrap_or_default();
+        if subjects.len() > MAX_CHARSETS
+            || nodes.len() > MAX_CHARSETS
+            || subjects
+                .rows()
+                .chain(nodes.rows())
+                .any(|r| !r.well_formed())
+        {
+            return Err(bad());
+        }
+        let split = HEADER as u64
+            + subjects
+                .rows()
+                .map(|s| 16 + s.len() as u64 * 16)
+                .sum::<u64>();
+        let mut out = BufWriter::with_capacity(BUFFER, File::create(dir.join("stats.bin"))?);
+        let mut hash = Sha256::new();
+        let mut bytes = 0;
+        let mut emit = |b: &[u8]| -> std::io::Result<()> {
+            hash.update(b);
+            bytes += b.len() as u64;
+            out.write_all(b)
+        };
+        emit(MAGIC)?;
+        emit(&VERSION.to_le_bytes())?;
+        emit(&(subjects.len() as u32).to_le_bytes())?;
+        emit(&(nodes.len() as u32).to_le_bytes())?;
+        emit(&0u32.to_le_bytes())?;
+        emit(&split.to_le_bytes())?;
+        emit(&self.quads.to_le_bytes())?;
+        for row in subjects.rows().chain(nodes.rows()) {
+            emit(&row.subjects.to_le_bytes())?;
+            emit(&(row.len() as u64).to_le_bytes())?;
+            for (item, n) in row.pairs() {
+                emit(&item.to_le_bytes())?;
+                emit(&n.to_le_bytes())?;
+            }
+        }
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        drop(out);
+        self.binary = Some(crate::format6::File {
+            bytes,
+            sha256: crate::format6::key_hex(&hash.finalize()),
+        });
+        let mut json = BufWriter::with_capacity(BUFFER, File::create(dir.join("stats.json"))?);
+        serde_json::to_writer(&mut json, &self).map_err(std::io::Error::from)?;
+        json.flush()?;
+        json.get_ref().sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builder::correlations::{CorrelationSlot, Correlations};
+
+    fn fixture(n: usize) -> Stats {
+        let sets: Vec<_> = (0..n)
+            .map(|i| CharSet {
+                preds: vec![1, i as u64 + 2],
+                subjects: 1,
+                triples: vec![2, 1],
+            })
+            .collect();
+        Stats {
+            quads: n as u64 * 3,
+            distinct_subjects: n as u64,
+            charsets: sets.clone().into(),
+            correlations: CorrelationSlot::Present(Box::new(Correlations {
+                version: super::super::correlations::VERSION,
+                node_sets: sets.into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+    fn read(dir: &Path) -> Result<Stats> {
+        let mut stats: Stats = serde_json::from_slice(&fs::read(dir.join("stats.json"))?).unwrap();
+        stats.map_sets(dir, None)?;
+        Ok(stats)
+    }
+
+    #[test]
+    fn legacy_and_mapped_sets_agree_without_decoding_unused_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let stats = fixture(MAX_CHARSETS);
+        let legacy = serde_json::to_vec(&stats).unwrap();
+        fs::write(dir.join("stats.json"), &legacy).unwrap();
+        let old = read(dir).unwrap();
+        stats.write_files(dir).unwrap();
+        assert!(fs::metadata(dir.join("stats.json")).unwrap().len() < 1024);
+        let new = read(dir).unwrap();
+        assert!(new.heap_bytes() < 1024);
+        let family = new.charsets.mapped.as_ref().unwrap();
+        assert!(family.file.valid.get().is_none());
+        assert_eq!(
+            new.charsets.rows().map(Row::decode).collect::<Vec<_>>(),
+            &*old.charsets
+        );
+        assert_eq!(family.file.valid.get(), Some(&true));
+        assert!(family.decoded.get().is_none());
+        assert!(new.heap_bytes() < 1024);
+        assert_eq!(serde_json::to_vec(&new).unwrap(), legacy);
+        assert!(family.decoded.get().is_none());
+    }
+
+    #[test]
+    fn refuses_future_versions_and_rejects_corruption_before_using_any_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fixture(2).write_files(dir).unwrap();
+        let path = dir.join("stats.bin");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[8] += 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(read(dir), Err(Error::Unsupported(_))));
+        bytes[8] -= 1;
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        let stats = read(dir).unwrap();
+        assert!(stats.verify_sets().is_err());
+        assert_eq!(stats.charsets.rows().count(), 0);
+        assert!(serde_json::to_vec(&stats).is_err());
+        drop(stats);
+        fs::write(&path, &bytes[..HEADER]).unwrap();
+        assert!(read(dir).is_err());
+    }
+}

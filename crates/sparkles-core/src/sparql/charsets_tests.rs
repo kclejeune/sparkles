@@ -317,7 +317,10 @@ fn gen_dir(root: &std::path::Path) -> std::path::PathBuf {
 /// Rewrite the statistics of the store at `root`, then open it again.
 fn with_stats(root: &std::path::Path, f: impl FnOnce(&mut serde_json::Value)) -> Store {
     let path = gen_dir(root).join("stats.json");
-    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut stats: crate::builder::Stats =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    stats.map_sets(path.parent().unwrap(), None).unwrap();
+    let mut v = serde_json::to_value(stats).unwrap();
     f(&mut v);
     std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
     Store::open(root, StoreOptions::default()).unwrap()

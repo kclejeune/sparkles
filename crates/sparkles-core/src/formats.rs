@@ -318,6 +318,16 @@ pub const PLANNER_STATISTICS: FileKind = FileKind {
     reads: &[1],
 };
 
+/// Subject and node sets referenced by the planner summary.
+pub const CHARACTERISTIC_SETS: FileKind = FileKind {
+    id: "characteristic-sets",
+    files: "gen-*/stats.bin",
+    marker: "little-endian u32 following SPKSETS\\0",
+    class: Class::Derived,
+    writes: crate::builder::binary::VERSION,
+    reads: &[1],
+};
+
 /// The terms added since a generation was built. Version 1, the pre-release file of the
 /// entries alone without a header, is refused with the dump-and-reload message.
 pub const DELTA_VOCAB: FileKind = FileKind {
@@ -835,6 +845,7 @@ pub const KINDS: &[&FileKind] = &[
     &PATTERNS,
     &REIFIERS,
     &PLANNER_STATISTICS,
+    &CHARACTERISTIC_SETS,
     &DELTA_VOCAB,
     &WAL,
     &CONTROL_LOG,

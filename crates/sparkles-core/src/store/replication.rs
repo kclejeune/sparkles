@@ -3560,6 +3560,8 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
         replica.adopt_generation(&stage).unwrap();
         assert_eq!(replica.snapshot().generation.meta.format_version, 6);
+        replica.snapshot().generation.stats.verify_sets().unwrap();
+        assert_eq!(replica.snapshot().generation.stats.charsets.len(), 1);
         assert_eq!(replica.snapshot().len(), 1);
         assert_eq!(
             commit::read_dataset_versions(&root)

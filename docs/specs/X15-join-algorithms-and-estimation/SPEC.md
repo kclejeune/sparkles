@@ -300,3 +300,26 @@ Eager joins and bounded counts compute composite probe keys on demand (`2d6c40e1
 Full builds and compaction share charged statistics collection, stream incremental hub
 updates under a hard cap and retain incremental statistics credit through serialization
 (`335cdef9b`, `db2a869e7`).
+
+### Mapped characteristic sets
+
+Both generation formats write the summary, predicate counts, classes, graphs and
+remainders to `stats.json`. Its optional `binary` member records the length and SHA-256
+of `stats.bin`. Without this member, the reader takes both set arrays from JSON.
+Format 6 also lists the file in `stats_binary` in the generation directory. The
+descriptors must agree. The index writer still defaults to Format 5.
+
+Version 1 starts with the seven ASCII bytes `SPKSETS` and a zero byte, then four
+little-endian 32-bit integers for the version, subject set count, node set count and
+a reserved zero. Two little-endian 64-bit integers give the offset of the node sets
+and the generation quad count. Each record starts with the holder count and item
+count followed by that many ordered pairs of item and triple count, all 64-bit
+little-endian integers. The subject records start at byte 40.
+
+Open checks the header and file length and refuses unknown versions. The first set
+access verifies the digest and record boundaries once for the shared mapping.
+The planner reads pairs in place. Invalid sets contribute no rows to estimates or
+exact answers. Offline checking and partial compaction require valid sets.
+Partial compaction reserves space for mutable arrays before decoding them. An
+explicit Rust slice access also materializes the requested family, while planning
+and cold-open accounting need no owned copy of the records.

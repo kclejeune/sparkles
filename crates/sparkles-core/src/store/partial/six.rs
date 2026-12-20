@@ -500,6 +500,7 @@ pub(in crate::store) fn compact(
         partitions: c.partitions(old, &g.vocab, extension.as_ref(), target)?,
         permutations: Default::default(),
         stats: old.stats.clone(),
+        stats_binary: None,
         patterns_file: None,
         reifiers_file: None,
     };
@@ -526,7 +527,8 @@ pub(in crate::store) fn compact(
     if stats.value.quads != quads || terms != v.len() {
         return Err(bad("partial build counts"));
     }
-    stats.write(&dir.join("stats.json"))?;
+    stats.write(dir)?;
+    d.stats_binary = Some(Descriptor::read(&dir.join("stats.bin"), &**interrupt)?);
     d.stats = Descriptor::read(&dir.join("stats.json"), &**interrupt)?;
     let patterns = if patterns {
         crate::patterns::rewrite(snap, dir, &|| interrupt())?
