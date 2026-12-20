@@ -271,6 +271,12 @@ fn property(
         other: Vec::new(),
     };
     let mut other = BTreeSet::new();
+    if let Some(components) = shapes.template_other.get(&ps) {
+        for component in components {
+            charge(128 + component.as_str().len() as u64)?;
+            other.insert(component.as_str().to_owned());
+        }
+    }
     for c in &shape.constraints {
         charge(
             128 + match c {
@@ -447,6 +453,33 @@ mod template_tests {
         assert!(
             matches!(err.downcast_ref::<Error>(), Some(Error::Timeout)),
             "{err:#}"
+        );
+    }
+
+    #[test]
+    fn template_reports_uncompiled_constraint_names() {
+        let graph = Shapes::read_graph(
+            r#"
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            <urn:S> sh:targetClass <urn:C> ; sh:property [ sh:path <urn:p> ;
+                sh:pattern "[" ; sh:sparql [ sh:select "not a query" ] ;
+                sh:node [ sh:path "not a path" ] ] .
+        "#,
+            oxrdfio::RdfFormat::Turtle,
+            None,
+        )
+        .unwrap();
+        let classes = graph_templates(
+            &graph,
+            Some("urn:C"),
+            Instant::now() + Duration::from_secs(5),
+            &|_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            classes[0].properties[0].other,
+            ["Node", "Pattern", "SPARQL"]
+                .map(|name| format!("http://www.w3.org/ns/shacl#{name}ConstraintComponent"))
         );
     }
 

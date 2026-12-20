@@ -249,3 +249,36 @@ fn template_examples_skip_optional_blanks_and_vary_temporal_values() {
         .run(&ds, &out["example"].to_string(), &Control::none())
         .unwrap();
 }
+
+#[cfg(all(test, feature = "shacl"))]
+#[test]
+fn template_graph_and_guard_report_the_same_other_components() {
+    use serde_json::json;
+    let ds = sparkles::Dataset::memory();
+    let shapes = r#"<urn:Shape> a sh:NodeShape ; sh:targetClass <urn:Event> ;
+        sh:property [ sh:path <urn:name> ; sh:minCount 1 ; sh:minLength 2 ;
+            sh:pattern "^a" ; sh:in ("apple" "apricot") ; sh:uniqueLang false ; <urn:flag> true ] .
+        <urn:custom> a sh:ConstraintComponent ; sh:parameter [ sh:path <urn:flag> ] ;
+            sh:validator [ sh:ask "ASK { FILTER ($flag) }" ] ."#;
+    ds.update(&format!("PREFIX sh: <http://www.w3.org/ns/shacl#> INSERT DATA {{ GRAPH <urn:shapes> {{ {shapes} }} }}")).unwrap();
+    let guard = serde_json::from_value(json!({
+        "format":2,"language":"shacl","mode":"reject","dataGraph":"union",
+        "shapes":{"inline":format!("@prefix sh: <http://www.w3.org/ns/shacl#> . {shapes}")}
+    }))
+    .unwrap();
+    ds.validation().guard().set_shacl(guard).unwrap();
+    let property = |args: Value| {
+        let mut result = Operation::Template
+            .run(&ds, &args.to_string(), &Control::none())
+            .unwrap();
+        let mut property = result["constraints"]["properties"][0].take();
+        // Only the configured guard enforces the constraints on write.
+        property.as_object_mut().unwrap().remove("enforcement");
+        property
+    };
+    let explicit = property(json!({"class":"urn:Event","shapesGraph":"urn:shapes"}));
+    assert_eq!(explicit, property(json!({"class":"urn:Event"})));
+    let other = explicit["other"].as_array().unwrap();
+    assert_eq!(other.len(), 4);
+    assert!(other.contains(&json!("urn:custom")));
+}

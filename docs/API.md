@@ -13747,6 +13747,8 @@ request uses the [Demo 2.1 fixture](../testsuite/memory/demo21-core.json).
 The tool checks simple predicate paths, counts, datatypes and node kinds and
 returns `assertion` with `dryRun: true`. It adds the class membership itself.
 The draft holds at most 500 facts. Complex paths appear in `otherPaths`.
+Each property's `other` list names additional constraint components by IRI.
+The template reports these components without running their validators.
 A template does not install a guard or certify full SHACL conformance.
 Add an `idempotencyKey`, preview through `assert_facts` and submit again with
 `dryRun: false` and the preview's `head` as `ifHead`. The usual write grants,
@@ -15104,7 +15106,8 @@ With `conversationFacts: "review"` for an agent in the memory settings, an
 instead, which is created when needed. The result names the branch and carries a
 `notice`, and `main` is unchanged. The agent is matched by the caller's user name or
 one of its roles. The queue creator and principals matching its recorded agent
-cannot merge or cherry-pick the queue into any branch. A principal subject
+cannot fork the queue or merge or cherry-pick it into another branch, even
+after the review policy is removed. A principal subject
 to either conversation or SPARQL review cannot publish changes into `main`,
 including changes staged on an ordinary scratch branch, or transfer a queue
 to another branch. A separate reviewer with the appropriate grants previews

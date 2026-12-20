@@ -6228,7 +6228,14 @@ async fn demo21_e4_template_review_and_visibility() {
             assert_eq!(tool_error(&err), "forbidden", "{err}");
             let err = http_json(&s, "POST", &format!("/$/merge/{DS}"), worker, Some(&args)).await;
             assert_eq!(err.status, StatusCode::FORBIDDEN, "{}", err.text());
-            let err = http_json(&s,"POST",&format!("/$/cherry-pick/{DS}?source={source}&target={target}&commit={commit}&dryRun={dry}"),worker,Some(&json!({}))).await;
+            let err = http_json(
+                &s,
+                "POST",
+                &format!("/$/cherry-pick/{DS}?source={source}&branch={target}&commit={commit}"),
+                worker,
+                Some(&json!({"dryRun":dry})),
+            )
+            .await;
             assert_eq!(err.status, StatusCode::FORBIDDEN, "{}", err.text());
             assert_eq!(branch_head(target), target_before);
         }
@@ -6255,6 +6262,51 @@ async fn demo21_e4_template_review_and_visibility() {
                     .is_none()
             );
         }
+    }
+    // A fork would otherwise lose the recorded owner. Refuse creation
+    // itself, both under the policy and after only the queue mark remains.
+    for removed in [false, true] {
+        if removed {
+            let reset = http_json(
+                &s,
+                "PUT",
+                &format!("/$/memory/{DS}"),
+                admin,
+                Some(&json!({"agents":{}})),
+            )
+            .await;
+            assert_eq!(reset.status, StatusCode::OK, "{}", reset.text());
+        }
+        let denied = mcp_call(
+            &s,
+            worker,
+            "create_branch",
+            json!({"name":"fork-mcp", "from":branch, "at":held["commit"]}),
+        )
+        .await;
+        assert_eq!(tool_error(&denied), "forbidden", "{denied}");
+        let denied = http_json(
+            &s,
+            "POST",
+            &format!("/$/branches/{DS}"),
+            worker,
+            Some(&json!({"name":"fork-http", "from":branch})),
+        )
+        .await;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+        for fork in ["fork-http", "fork-mcp"] {
+            assert!(s.state.get(DS).unwrap().store.branch_info(fork).is_err());
+        }
+        let denied = mcp_call(
+            &s,
+            worker,
+            "merge_branch",
+            json!({"source":branch,
+            "dryRun":false,"expect":{"source":held["commit"],"target":before}}),
+        )
+        .await;
+        assert_eq!(tool_error(&denied), "forbidden", "{denied}");
+        assert_eq!(head(&s, DS), before);
     }
     assert_eq!(head(&s, DS), before);
     let preview = mcp_ok(

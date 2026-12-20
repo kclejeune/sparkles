@@ -799,11 +799,29 @@ async fn create_inner(
     // Failure ownership transfers from the authorized handler to its worker.
     *pending_failure = None;
     let info = blocking(move || {
-        let result: ApiResult<_> = {
-            // names change only under the lock the scratch-branch expiry deletes under
+        let result: ApiResult<_> = (|| {
+            // Keep the source name and review mark stable through the fork.
             let _marks = sparkles_runtime::assist::SCRATCH_MARKS.lock();
+            if o.from != MAIN {
+                let source = ds.store.branch_info(&o.from)?;
+                sparkles_runtime::assist::check_review_transfer(
+                    &st,
+                    &ds,
+                    &p,
+                    &o.from,
+                    source.scratch.as_ref(),
+                    false,
+                )
+                .map_err(|(status, code, msg)| {
+                    err_code(
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN),
+                        code,
+                        msg,
+                    )
+                })?;
+            }
             ds.store.create_branch(&new, &o).map_err(Into::into)
-        };
+        })();
         match &result {
             Ok(info) => sparkles_runtime::audit::dataset(
                 "branch_created",

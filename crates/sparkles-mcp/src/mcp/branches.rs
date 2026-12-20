@@ -659,6 +659,26 @@ impl Tools<'_> {
         }
         // names and marks change only under the lock the expiry deletes under
         let _marks = crate::assist::SCRATCH_MARKS.lock();
+        // Forking exports the source history just like a merge. Check the
+        // live mark while the source name and ownership are stable.
+        if o.from != MAIN {
+            let source = ds.store.branch_info(&o.from).map_err(|e| {
+                actor.failed_branch("branch_created", Some(&ds.name), &name, e.code());
+                store_error(e, rid)
+            })?;
+            crate::assist::check_review_transfer(
+                &self.server.state,
+                &ds,
+                &p,
+                &o.from,
+                source.scratch.as_ref(),
+                false,
+            )
+            .map_err(|(status, code, msg)| {
+                actor.failed_branch("branch_created", Some(&ds.name), &name, code);
+                ToolError::new(code, status, msg)
+            })?;
+        }
         ds.store.create_branch(&name, &o).map_err(|e| {
             actor.failed_branch("branch_created", Some(&ds.name), &name, e.code());
             store_error(e, rid)

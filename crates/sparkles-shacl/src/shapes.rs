@@ -327,6 +327,8 @@ pub struct Shapes {
     pub(crate) tindex: FxHashMap<Term, Tid>,
     pub(crate) shapes: Vec<Shape>,
     pub(crate) by_node: FxHashMap<Term, ShapeId>,
+    /// Components reported by a draft projection without parsing their validators.
+    pub(crate) template_other: FxHashMap<ShapeId, Vec<NamedNode>>,
     /// blank nodes of this shapes graph are store blank nodes (read via
     /// [`Shapes::from_store`]) and may be matched against data nodes
     pub(crate) bnodes_in_store: bool,
@@ -924,6 +926,8 @@ const SHAPE_PARAMS: &[NamedNodeRef<'static>] = &[
 
 pub(crate) struct Parser<'g> {
     template: Option<&'g crate::constraints::Charge<'g>>,
+    /// Component IRI and required parameter predicates, without validator plans.
+    template_components: Vec<(NamedNode, Vec<NamedNode>)>,
     pub(crate) g: G<'g>,
     pub(crate) out: Shapes,
     pub(crate) gate: bool,
@@ -941,6 +945,7 @@ impl<'g> Parser<'g> {
         Parser {
             g: G { g: graph },
             template: None,
+            template_components: Vec::new(),
             out: Shapes::default(),
             gate: false,
             deadline: None,
@@ -1077,6 +1082,9 @@ impl<'g> Parser<'g> {
         let mut parser = Self::new(graph);
         parser.deadline = Some(deadline);
         parser.template = Some(charge);
+        if class.is_some() {
+            parser.read_template_components(charge)?;
+        }
         let mut seen = FxHashSet::default();
         for predicate in [sh::TARGET_CLASS, rdf::TYPE] {
             for t in graph.triples_for_predicate(predicate) {
@@ -1357,6 +1365,122 @@ impl<'g> Parser<'g> {
         }
     }
 
+    /// Identify declared property validators by their parameters only. Do
+    /// not expand the Cartesian product of values or compile their queries.
+    fn read_template_components(&mut self, charge: &crate::constraints::Charge<'_>) -> Result<()> {
+        let g = self.g;
+        let mut seen = FxHashSet::default();
+        for t in g.g.triples_for_predicate(sh::PARAMETER) {
+            self.check_deadline()?;
+            if !seen.insert(t.subject) {
+                continue;
+            }
+            let term = Term::from(t.subject.into_owned());
+            let Term::NamedNode(iri) = &term else {
+                continue;
+            };
+            if iri.as_str().starts_with(crate::vocab::SH_NS)
+                || !g.is_instance_with(&term, sh::CONSTRAINT_COMPONENT, || self.check_deadline())?
+                || ![sh::PROPERTY_VALIDATOR, sh::VALIDATOR].iter().any(|&p| {
+                    g.object(&term, p)
+                        .is_some_and(|v| g.has(&v, sh::ASK) || g.has(&v, sh::SELECT))
+                })
+            {
+                continue;
+            }
+            let mut required = Vec::new();
+            for parameter in g.values_until(&term, sh::PARAMETER, self.deadline) {
+                self.check_deadline()?;
+                let parameter = parameter?;
+                if !g.is_true_until(&parameter, sh::OPTIONAL, self.deadline)? {
+                    let Some(Term::NamedNode(path)) = g.object(&parameter, sh::PATH) else {
+                        bail!("parameter {parameter} of {term} has no IRI sh:path");
+                    };
+                    charge(64 + path.as_str().len() as u64)?;
+                    required.push(path);
+                }
+            }
+            self.template_components.push((iri.clone(), required));
+        }
+        Ok(())
+    }
+
+    /// Keep the same component IRIs as a compiled guard, without building
+    /// regular expressions, value lists, nested validators or executable plans.
+    fn template_other(
+        &self,
+        node: &Term,
+        charge: &crate::constraints::Charge<'_>,
+    ) -> Result<Vec<NamedNode>> {
+        let g = self.g;
+        let mut other = Vec::new();
+        let mut add = |component: NamedNodeRef<'_>| -> Result<()> {
+            charge(128 + component.as_str().len() as u64)?;
+            other.push(component.into_owned());
+            Ok(())
+        };
+        for (predicate, component) in [
+            (sh::MIN_EXCLUSIVE, sh::MIN_EXCLUSIVE_CC),
+            (sh::MIN_INCLUSIVE, sh::MIN_INCLUSIVE_CC),
+            (sh::MAX_EXCLUSIVE, sh::MAX_EXCLUSIVE_CC),
+            (sh::MAX_INCLUSIVE, sh::MAX_INCLUSIVE_CC),
+            (sh::MIN_LENGTH, sh::MIN_LENGTH_CC),
+            (sh::MAX_LENGTH, sh::MAX_LENGTH_CC),
+            (sh::PATTERN, sh::PATTERN_CC),
+            (sh::LANGUAGE_IN, sh::LANGUAGE_IN_CC),
+            (sh::EQUALS, sh::EQUALS_CC),
+            (sh::DISJOINT, sh::DISJOINT_CC),
+            (sh::LESS_THAN, sh::LESS_THAN_CC),
+            (sh::LESS_THAN_OR_EQUALS, sh::LESS_THAN_OR_EQUALS_CC),
+            (sh::NOT, sh::NOT_CC),
+            (sh::NODE, sh::NODE_CC),
+            (sh::AND, sh::AND_CC),
+            (sh::PROPERTY, sh::PROPERTY_CC),
+            (sh::OR, sh::OR_CC),
+            (sh::XONE, sh::XONE_CC),
+            (sh::HAS_VALUE, sh::HAS_VALUE_CC),
+            (sh::IN, sh::IN_CC),
+            (sh::MEMBER_SHAPE, sh::MEMBER_SHAPE_CC),
+            (sh::MIN_LIST_LENGTH, sh::MIN_LIST_LENGTH_CC),
+            (sh::MAX_LIST_LENGTH, sh::MAX_LIST_LENGTH_CC),
+            (sh::UNIQUE_MEMBERS, sh::UNIQUE_MEMBERS_CC),
+            (sh::EXPRESSION, sh::EXPRESSION_CC),
+            (sh::NODE_BY_EXPRESSION, sh::NODE_BY_EXPRESSION_CC),
+        ] {
+            if g.has(node, predicate) {
+                add(component)?;
+            }
+        }
+        if g.is_true_until(node, sh::CLOSED, self.deadline)? {
+            add(sh::CLOSED_CC)?;
+        }
+        if g.is_true_until(node, sh::UNIQUE_LANG, self.deadline)? {
+            add(sh::UNIQUE_LANG_CC)?;
+        }
+        if g.has(node, sh::QUALIFIED_VALUE_SHAPE) {
+            if g.has(node, sh::QUALIFIED_MIN_COUNT) {
+                add(sh::QUALIFIED_MIN_COUNT_CC)?;
+            }
+            if g.has(node, sh::QUALIFIED_MAX_COUNT) {
+                add(sh::QUALIFIED_MAX_COUNT_CC)?;
+            }
+        }
+        for value in g.values_until(node, sh::SPARQL, self.deadline) {
+            self.check_deadline()?;
+            if !g.is_true_until(&value?, sh::DEACTIVATED, self.deadline)? {
+                add(sh::SPARQL_CC)?;
+                break;
+            }
+        }
+        for (component, required) in &self.template_components {
+            self.check_deadline()?;
+            if required.iter().all(|p| g.has(node, p.as_ref())) {
+                add(component.as_ref())?;
+            }
+        }
+        Ok(other)
+    }
+
     fn constraints(&mut self, node: &Term, id: ShapeId) -> Result<Vec<Constraint>> {
         let mut cs = Vec::new();
         let g = G { g: self.g.g };
@@ -1394,7 +1518,16 @@ impl<'g> Parser<'g> {
             let t = t?;
             cs.push(Constraint::MaxCount(literal_u64(&t, "sh:maxCount")?));
         }
-        if self.template.is_some() {
+        if let Some(charge) = self.template {
+            if self.out.shapes[id].is_property_shape() {
+                let other = self.template_other(node, charge)?;
+                if !other.is_empty() {
+                    self.out.template_other.insert(id, other);
+                }
+                // Nested constraints on a property govern its values, not
+                // the focus node whose assertion is being drafted.
+                return Ok(cs);
+            }
             for t in g.values_until(node, sh::AND, self.deadline) {
                 cs.push(Constraint::And(self.shape_list(&t?)?));
             }
