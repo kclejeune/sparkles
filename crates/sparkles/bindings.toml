@@ -471,6 +471,11 @@ python = "Dataset.evidence.holds"
 jvm = "DatasetGraphSparkles.evidence().holds"
 node = "Dataset.evidence.holds"
 
+["evidence.project_validity"]
+python = "planned: validity projection on a prepared read view"
+jvm = "planned: validity projection on a prepared read view"
+node = "planned: validity projection on a prepared read view"
+
 ["evidence.propose"]
 python = "Dataset.evidence.propose"
 jvm = "DatasetGraphSparkles.evidence().propose"

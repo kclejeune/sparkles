@@ -117,7 +117,8 @@ fn spilled_groupings_match_eager_aggregates() {
         (
             "SELECT ?s ?t (COUNT(?v) AS ?n) { ?s <urn:p> ?v OPTIONAL { ?s <urn:t> ?t } } \
              GROUP BY ?s ?t",
-            2 << 20,
+            // The compact two-key count fits in 2 MiB without spilling.
+            1 << 20,
         ),
     ] {
         let expected = eager(&s, q);
@@ -409,7 +410,8 @@ fn group_concat_follows_an_ordered_subquery_in_every_mode() {
             checked += usize::from(values.len() > 1 && values[0] != values[values.len() - 1]);
         }
         assert!(checked > 1000, "{q}");
-        for (memory, spill) in [(64 << 20, None), (MEMORY, Some(spill.clone()))] {
+        // At 4 MiB only ORDER BY spills. Force the grouping to partition too.
+        for (memory, spill) in [(64 << 20, None), (2 << 20, Some(spill.clone()))] {
             let spills = spill.is_some();
             let (rows, plan) = run(&s, q, memory, spill).unwrap();
             assert_eq!(rows, expected, "{q} under {memory} bytes");

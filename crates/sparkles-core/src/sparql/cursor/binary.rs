@@ -209,7 +209,8 @@ impl Binary {
         };
         let probe_side = probe_side(node);
         let (probe, build) = (&node.children[probe_side], &node.children[1 - probe_side]);
-        let charge = ctx.retained_charge(node.vars.len() as u64 * 96 + 1024)?;
+        // State::Binary boxes the kernel separately from its column mappings.
+        let charge = ctx.retained_charge(size_of::<Self>() as u64 + node.vars.len() as u64 * 96)?;
         let columns = node
             .vars
             .iter()
@@ -631,7 +632,7 @@ impl Binary {
         };
         let child = &mut children[1 - self.probe_side];
         let spill = JoinSpill::start(ctx, self, key, build, pending, child, options, error)?;
-        self.spill = Some(Box::new(spill));
+        self.spill = Some(spill);
         Ok(())
     }
 
@@ -1032,7 +1033,7 @@ impl Binary {
             options,
             error,
         )?;
-        self.spill = Some(Box::new(spill));
+        self.spill = Some(spill);
         let mut count = 0u64;
         while let Some(out) = self.next(ctx, children, options, vars, cap)? {
             count += out.table.len as u64;
