@@ -58,7 +58,7 @@
     if (t === 'inbox') q.set('tab', 'inbox');
     else q.delete('tab');
     const qs = q.toString();
-    goto(`${resolve('/memory')}${qs ? `?${qs}` : ''}`, {
+    return goto(`${resolve('/memory')}${qs ? `?${qs}` : ''}`, {
       // a tab is a step that Back returns to (ROADMAP item 633)
       keepFocus: true,
       noScroll: true,
@@ -292,6 +292,14 @@
   const v = (t: Term | undefined) => (t && t.type !== 'triple' ? t.value : '');
   const n = (t: Term | undefined) => Number(v(t)) || 0;
   const when = (t: Term | undefined) => v(t).slice(0, 16).replace('T', ' ');
+  import { useCommands, useSearchField } from '$lib/launcher.svelte';
+  useSearchField('input[aria-label="Search memory"]', () =>
+    tab === 'inbox' ? showTab('overview') : undefined,
+  );
+  useCommands(() => [
+    { id: 'memory.inbox', label: 'Open review inbox', run: () => showTab('inbox') },
+    { id: 'memory.overview', label: 'Open memory overview', run: () => showTab('overview') },
+  ]);
 </script>
 
 <svelte:head><title>Memory{ds ? ` · ${ds}` : ''} | Sparkles</title></svelte:head>

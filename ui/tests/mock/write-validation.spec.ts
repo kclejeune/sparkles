@@ -128,3 +128,27 @@ test('branch changes hide the prior validation configuration until the selected 
   await panel.getByRole('button', { name: 'Configure validation', exact: true }).click();
   await expect(panel.getByRole('textbox', { name: 'Shapes', exact: true })).toHaveValue('');
 });
+
+test('a combined guard saves both sources in one request', async ({ page, request }) => {
+  const dbName = 'validation-both';
+  expect((await request.post('/$/datasets', { data: { dbName, dbType: 'mem' } })).ok()).toBe(true);
+  await page.goto('/ui/datasets/' + dbName);
+  const panel = writeValidationPanel(page);
+  await panel.getByRole('button', { name: 'Configure validation', exact: true }).click();
+  await panel.getByRole('textbox', { name: 'Shapes', exact: true }).fill(shapes);
+  await panel.getByRole('button', { name: 'Add ShEx guard' }).click();
+  const schema = '<urn:S> { <urn:name> . }';
+  await panel.getByRole('textbox', { name: 'Schema', exact: true }).fill(schema);
+  await panel.getByRole('textbox', { name: /Shape map/ }).fill('<urn:a>@<urn:S>');
+  const put = page.waitForRequest(
+    (r) => r.method() === 'PUT' && r.url().endsWith('/$/validation/' + dbName),
+  );
+  await panel.getByRole('button', { name: 'Save validation' }).click();
+  expect((await put).postDataJSON()).toMatchObject({
+    format: 4,
+    guards: [
+      { language: 'shacl', shapes: { inline: shapes } },
+      { language: 'shex', schema: { inline: schema } },
+    ],
+  });
+});

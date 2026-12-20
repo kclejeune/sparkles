@@ -314,6 +314,7 @@ class AskThreadState {
       ? {
           ...targetBody({ branch: o.retry.branch, at: turnRevision(o.retry) }),
           reasoning: o.retry.reasoning,
+          reasoningProfile: o.retry.reasoningProfile,
           maxRows: o.retry.maxRows,
         }
       : this.#sink
@@ -342,6 +343,7 @@ class AskThreadState {
       run,
       context,
       reasoning: extras.reasoning,
+      reasoningProfile: extras.reasoningProfile,
       maxRows: extras.maxRows,
       question,
       chip,
@@ -534,6 +536,7 @@ class AskThreadState {
           preview: { rows: 200, bytes: RESULT_BYTES },
           at: turnRevision(t),
           reasoning: t.reasoning,
+          reasoningProfile: t.reasoningProfile,
         });
       } catch (e) {
         // only a state the server no longer keeps falls back to the current one
@@ -542,6 +545,7 @@ class AskThreadState {
         if (commit == null || !gone) throw e;
         res = await api.query(ds, q, {
           reasoning: t.reasoning,
+          reasoningProfile: t.reasoningProfile,
           send: 200,
           preview: { rows: 200, bytes: RESULT_BYTES },
         });

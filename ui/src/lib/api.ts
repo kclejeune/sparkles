@@ -953,10 +953,22 @@ export const clearDescribeSetting = (ds: string) =>
 
 export const backup = (ds: string) => json<Task>(`/$/backup/${enc(ds)}`, { method: 'POST' });
 
-export const reason = (ds: string, profile: ReasonProfile, rules?: string) =>
+export type ReasonInputs = {
+  dataGraphs: string[];
+  ontologyGraphs: string[];
+  imports: 'none' | 'dataset' | 'fetch';
+  locationMapping?: unknown[];
+  invalid?: boolean;
+};
+export const reason = (ds: string, profile: ReasonProfile, rules?: string, inputs?: ReasonInputs) =>
   json<Task>(
     `/$/reason/${enc(ds)}`,
-    jsonBody(profile === 'rules' ? { profile, rules } : { profile }),
+    jsonBody({
+      profile,
+      rules: profile === 'rules' ? rules : undefined,
+      ...inputs,
+      invalid: undefined,
+    }),
   );
 
 /** Drop the dataset's cached query results (`POST /$/cache/clear/{ds}`, a Sparkles extension). */
@@ -1229,6 +1241,7 @@ export async function schema(
 // --- SPARQL -------------------------------------------------------------------
 
 export type QueryOptions = {
+  onQueryId?: (id: string) => void;
   preview?: Preview;
   /** Repeated SPARQL protocol dataset selectors, in request order. */
   defaultGraphUris?: readonly string[];
@@ -1375,6 +1388,9 @@ export async function queryWithReplay(
         headers: {
           'Content-Type': contentType,
           Accept: accept,
+          ...(opts.onQueryId && typeof globalThis.crypto?.randomUUID === 'function'
+            ? { 'X-Request-Id': crypto.randomUUID() }
+            : {}),
           ...(definition ? { 'Sparkles-Query-Digest': definition } : {}),
         },
         body: payload,
@@ -1392,6 +1408,8 @@ export async function queryWithReplay(
     opts.signal,
     opts.maxResponseBytes ?? opts.preview?.bytes,
   );
+  const queryId = res.headers.get('Sparkles-Query-Id');
+  if (queryId) opts.onQueryId?.(queryId);
   const body = (
     opts.preview
       ? await readPreview(res, {
@@ -2124,6 +2142,7 @@ export type ReasoningStatus = {
   run?: ReasoningRunInfo;
   vocabularies?: string[];
   geoDefaultGeometry?: boolean;
+  inputs?: ReasonInputs;
   inputGraphs?: string[];
   watchedGraphs?: string[];
   imports?: unknown[];
@@ -2168,8 +2187,8 @@ export const clearAutoReasoning = (ds: string) =>
   json<ReasoningStatus>(`/$/reason/${enc(ds)}/auto`, { method: 'DELETE' });
 
 /** Re-run the recorded profile (including custom rules). */
-export const rerunReasoning = (ds: string) =>
-  json<Task>(`/$/reason/${enc(ds)}`, jsonBody({ rerun: true }));
+export const rerunReasoning = (ds: string, refreshImports?: boolean) =>
+  json<Task>(`/$/reason/${enc(ds)}`, jsonBody({ rerun: true, refreshImports }));
 
 /** `GET /$/reason/{ds}/query`: the dataset's query-time reasoning setting and OWL 2 QL check. */
 export async function queryReasoningStatus(
@@ -2681,13 +2700,14 @@ export type Resolution = {
 
 /** The body of `POST /$/merge/{ds}`. */
 export type MergeRequest = {
+  gateOverride?: { checks: string[]; reason: string };
   source: string;
   target?: string;
   ff?: 'auto' | 'only';
   conflicts?: 'cell' | 'subject' | 'quad';
   onConflict?: 'fail' | 'ours' | 'theirs' | 'union';
   resolutions?: Resolution[];
-  expect?: { source?: number; target?: number };
+  expect?: { source?: number; target?: number; sourceId?: string; targetId?: string };
   inferences?: 'exclude' | 'include';
   message?: string;
   limit?: number;
@@ -3619,8 +3639,10 @@ export type CombinedWriteValidation = {
 export type WriteValidation = SingleWriteValidation | CombinedWriteValidation;
 
 /** Replace the guard configuration after validating it against the head. */
-export const setWriteValidation = (ds: string, config: ValidationConfig) =>
-  json<WriteValidation>(`/$/validation/${enc(ds)}`, { ...jsonBody(config), method: 'PUT' });
+export const setWriteValidation = (
+  ds: string,
+  config: ValidationConfig | CombinedWriteValidation['config'],
+) => json<WriteValidation>(`/$/validation/${enc(ds)}`, { ...jsonBody(config), method: 'PUT' });
 
 /** Disable write-time validation. */
 export const removeWriteValidation = (ds: string) =>
@@ -3955,6 +3977,8 @@ export type FacetsRequest = {
 export type FacetBin = { from: number; to: number; count: number };
 
 export type FacetAnswer = {
+  /** UI-only refinement of a short year histogram. */
+  months?: FacetBin[];
   property: string;
   kind?: FacetKind;
   bins?: FacetBin[];
@@ -3979,12 +4003,14 @@ export function graphFacets(
   target: string,
   req: FacetsRequest,
   signal?: AbortSignal,
-  opts: { reasoning?: boolean } = {},
+  opts: Pick<QueryOptions, 'reasoning' | 'reasoningProfile'> = {},
 ) {
   const at = target.indexOf('@');
   const p = new URLSearchParams();
   if (at >= 0) p.set('branch', target.slice(at + 1));
-  if (opts.reasoning === false) p.set('reasoning', 'false');
+  if (opts.reasoning != null) p.set('reasoning', String(opts.reasoning));
+  if (opts.reasoningProfile && (opts.reasoning === 'demand' || opts.reasoning === 'auto'))
+    p.set('reasoningProfile', opts.reasoningProfile);
   const q = p.size ? `?${p}` : '';
   const name = at < 0 ? target : target.slice(0, at);
   return json<FacetsAnswer>(`/$/graph/${enc(name)}/facets${q}`, { ...jsonBody(req), signal });

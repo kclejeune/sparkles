@@ -100,8 +100,17 @@
   import { getForm } from '$lib/forms-api';
   import ValidationSource from '$components/ValidationSource.svelte';
   import { type Badge, type GuardProbe, type VResult } from '$lib/validation-overlay';
+  import { keymap } from '$lib/keymap';
   import { load as loadPref, loadRaw, save as savePref } from '$lib/storage';
-  import { useHint, usePageSearch, useProvider, type LauncherItem } from '$lib/launcher.svelte';
+  import {
+    launcher,
+    useCommands,
+    useKeymap,
+    useHint,
+    usePageSearch,
+    useProvider,
+    type LauncherItem,
+  } from '$lib/launcher.svelte';
 
   type ENode = {
     id: string;
@@ -2320,6 +2329,65 @@
       ? `Find a resource in ${ds} by label or IRI${canAsk ? ', or ask a question' : ''}`
       : null,
   );
+  const graphActive = () => tab === 'graph';
+  useCommands(() => [
+    { id: 'explore.resource', label: 'Find a resource', run: () => launcher.show() },
+    { id: 'explore.text', label: 'Search full text', run: () => setTab('search') },
+    { id: 'explore.schema', label: 'Explore schema', run: () => setTab('schema') },
+  ]);
+  const whyEdge = () =>
+    document.activeElement?.closest<HTMLElement>('[data-why-edge]')?.dataset.whyEdge;
+  useKeymap([
+    {
+      id: 'explore.map',
+      label: 'Toggle graph map',
+      active: () => graphActive() && !!nodeCount && !pathsOpen && !diffView,
+      run: () => setCanvasMode(canvasMode === 'map' ? 'graph' : 'map'),
+    },
+    {
+      id: 'explore.filters',
+      label: 'Show or hide graph filters',
+      active: () => graphActive() && !!(nodeCount || filtersOpen),
+      run: toggleFilters,
+    },
+    {
+      id: 'explore.facets',
+      label: 'Show or hide facets',
+      active: () => graphActive() && !!(nodeCount || facetsOpen),
+      run: toggleFacets,
+    },
+    {
+      id: 'explore.paths',
+      label: 'Find paths',
+      active: () => !!ds && tab !== 'schema',
+      run: () => openPaths(),
+    },
+    {
+      id: 'explore.history',
+      label: 'Show or hide resource history',
+      active: () => graphActive() && selected?.term.type === 'uri' && sideTab === 'props',
+      run: () => {
+        if (stripOpen) closeStrip();
+        else stripOpen = true;
+      },
+    },
+    {
+      id: 'explore.graphHistory',
+      label: 'Show or hide graph history',
+      active: () => graphActive() && !!nodeCount,
+      run: () => (graphTimeOpen ? closeGraphTime() : openGraphTime()),
+    },
+    {
+      id: 'explore.why',
+      label: 'Explain inferred edge',
+      active: () => graphActive() && lenses.encoding.inferred.size > 0,
+      accepts: () => !!whyEdge(),
+      run: () => {
+        const id = whyEdge() ?? lenses.encoding.inferred.values().next().value;
+        if (id) openWhyEdge(id);
+      },
+    },
+  ]);
   // `/` focuses the text-search tab's own field there, and opens the top bar elsewhere
   usePageSearch(() => {
     if (tab !== 'search') return false;
@@ -2688,34 +2756,6 @@
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement;
       if (target?.closest?.('input, textarea, select, [contenteditable]')) return;
-      // Shift+M shows the drawn graph on a map and back; paths are drawn on the graph only,
-      // so the map waits until the path finder closes
-      if (e.key === 'M' && e.shiftKey) {
-        if (tab !== 'graph' || !nodeCount || pathsOpen || diffView) return;
-        e.preventDefault();
-        setCanvasMode(canvasMode === 'map' ? 'graph' : 'map');
-        return;
-      }
-      // Shift+G opens and closes the filters
-      if (e.key === 'G' && e.shiftKey) {
-        if (tab !== 'graph' || (!nodeCount && !filtersOpen)) return;
-        e.preventDefault();
-        toggleFilters();
-        return;
-      }
-      // Shift+F opens and closes the facet panel
-      if (e.key === 'F' && e.shiftKey) {
-        if (tab !== 'graph' || (!nodeCount && !facetsOpen)) return;
-        e.preventDefault();
-        toggleFacets();
-        return;
-      }
-      // Shift+P opens the path finder; with it open, the graph takes its keys too
-      if (e.key === 'P' && e.shiftKey && ds && tab !== 'schema') {
-        e.preventDefault();
-        openPaths();
-        return;
-      }
       if (pathsOpen && tab === 'graph' && !target?.closest?.('.paths')) {
         const count = pathOverlay ? new Set(pathOverlay.edges.flatMap((x) => x.paths)).size : 0;
         if (/^[1-9]$/.test(e.key) && Number(e.key) <= count) {
@@ -2736,25 +2776,6 @@
           return;
         }
       }
-      // W opens Why? for the focused inferred edge of the resource's properties (§2.5)
-      if ((e.key === 'w' || e.key === 'W') && !e.shiftKey && tab === 'graph') {
-        const el = target?.closest?.('[data-why-edge]') as HTMLElement | null;
-        if (el?.dataset.whyEdge && openWhyEdge(el.dataset.whyEdge)) e.preventDefault();
-        return;
-      }
-      if (e.key !== 'h' && e.key !== 'H') return;
-      if (tab !== 'graph') return;
-      if (e.shiftKey) {
-        if (!nodeCount) return;
-        e.preventDefault();
-        if (graphTimeOpen) closeGraphTime();
-        else openGraphTime();
-        return;
-      }
-      if (selected?.term.type !== 'uri' || sideTab !== 'props') return;
-      e.preventDefault();
-      if (stripOpen) closeStrip();
-      else stripOpen = true;
     };
     document.addEventListener('mousedown', onDoc);
     document.addEventListener('keydown', onKey);
@@ -2790,6 +2811,29 @@
         title="Full-text search (text:query)"><Icon name="filter" size={14} /> Text search</button
       >
     </div>
+    {#if ds && (branchNames.length || overviewBranch)}
+      <label class="row small"
+        >Branch
+        <select
+          value={overviewBranch ?? 'main'}
+          onchange={(event) => {
+            const params = new URLSearchParams(page.url.searchParams);
+            const name = event.currentTarget.value;
+            if (name === 'main') params.delete('branch');
+            else params.set('branch', name);
+            for (const key of ['at', 'from', 'against', 'to']) params.delete(key);
+            exAt = exFrom = exAgainst = '';
+            exCompare = false;
+            selection.clear();
+            void goto(resolve('/explore') + '?' + params);
+          }}
+        >
+          {#each new Set([overviewBranch ?? 'main', ...branchNames]) as name (name)}<option
+              value={name}>{name}</option
+            >{/each}
+        </select>
+      </label>
+    {/if}
   </header>
 
   {#if !ds}
@@ -2857,7 +2901,7 @@
                 class="btn sm"
                 aria-pressed={pathsOpen}
                 aria-label="Paths"
-                title="Find the paths between two entities (Shift+P)"
+                title="Find the paths between two entities ({keymap['explore.paths']})"
                 onclick={() => (pathsOpen ? closePaths() : openPaths())}
                 ><Icon name="route" size={13} /><span class="lbl">Paths</span></button
               >
@@ -2872,7 +2916,7 @@
                     disabled={pathsOpen}
                     title={pathsOpen
                       ? 'Close the path finder to show the graph on a map'
-                      : 'Show the drawn entities on a map, with arcs for their relations (Shift+M)'}
+                      : `Show the drawn entities on a map, with arcs for their relations (${keymap['explore.map']})`}
                     onclick={() => setCanvasMode('map')}><Icon name="map" size={13} /> Map</button
                   >
                 </div>
@@ -2906,7 +2950,9 @@
                   class="btn sm"
                   aria-pressed={facetsOpen}
                   aria-label="Facets"
-                  title="Histograms of the properties of the entities, which brush the graph (Shift+F)"
+                  title="Histograms of the properties of the entities, which brush the graph ({keymap[
+                    'explore.facets'
+                  ]})"
                   onclick={toggleFacets}
                   ><Icon name="filter" size={13} /><span class="lbl">Facets</span></button
                 >
@@ -2914,7 +2960,9 @@
                   class="btn sm"
                   aria-pressed={filtersOpen}
                   aria-label="Filters"
-                  title="Choose which edge types, classes and nodes are drawn (Shift+G)"
+                  title="Choose which edge types, classes and nodes are drawn ({keymap[
+                    'explore.filters'
+                  ]})"
                   onclick={toggleFilters}
                   ><Icon name="sliders" size={13} /><span class="lbl">Filters</span></button
                 >
@@ -2922,7 +2970,9 @@
                   class="btn sm"
                   aria-pressed={graphTimeOpen}
                   aria-label="Graph history"
-                  title="Move the whole graph through the commits (Shift+H)"
+                  title="Move the whole graph through the commits ({keymap[
+                    'explore.graphHistory'
+                  ]})"
                   onclick={() => (graphTimeOpen ? closeGraphTime() : openGraphTime())}
                   ><Icon name="clock" size={13} /><span class="lbl">History</span></button
                 >
@@ -3447,7 +3497,7 @@
                   {/if}
                   <button
                     class="btn sm"
-                    title="Find paths from this resource (Shift+P)"
+                    title="Find paths from this resource ({keymap['explore.paths']})"
                     onclick={() => openPaths({ from: n.id })}
                     ><Icon name="route" size={13} /> Paths from here</button
                   >

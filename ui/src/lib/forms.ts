@@ -108,7 +108,10 @@ export type FormField = {
 };
 
 /** The fields of a nested node: a pooled child, or the template of a new one. */
-export type NodeModel = Pick<FormModel, 'fields' | 'groups' | 'types' | 'graph' | 'other'>;
+export type NodeModel = Pick<
+  FormModel,
+  'alternatives' | 'fields' | 'groups' | 'types' | 'graph' | 'other'
+>;
 
 /** A stored blank-node child of the form, with the visible edges it hangs from. */
 export type NestedNode = NodeModel & {
@@ -122,6 +125,8 @@ export type NestedNode = NodeModel & {
 export type NestedTemplate = NodeModel & { node: string[] };
 
 export type FormModel = {
+  etag?: string;
+  alternatives?: import('./node-options').NodeChoice[];
   dataGraph?: string;
   formFormat: 1;
   focus: string | null;
@@ -688,6 +693,7 @@ function fieldChanges(
 
 /** A nested node the form shows: a stored child, or a new one from a template. */
 export type FormNode = {
+  alternatives?: import('./node-options').NodeChoice[];
   /** the blank label: stored, or `new…` for a new child */
   key: string;
   term: Term;
@@ -697,7 +703,7 @@ export type FormNode = {
 
 /** The nested nodes reachable from the root through the current values, breadth first. */
 export function reachable(
-  model: Pick<FormModel, 'fields'>,
+  model: Pick<FormModel, 'alternatives' | 'fields'>,
   current: Record<string, (Term | null)[]>,
   nodes: Record<string, FormNode>,
 ): { node: FormNode; parent: string | null; field: string }[] {

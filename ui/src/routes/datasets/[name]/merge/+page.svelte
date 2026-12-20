@@ -1,4 +1,10 @@
 <script lang="ts">
+  import { gateFailure, overrideRequest, type GateVerdict } from '$lib/merge-gate';
+  import BranchGate from '$components/BranchGate.svelte';
+  let showGate = $state(false);
+  let gate = $state<GateVerdict>(),
+    reason = $state('');
+  let override = $state<ReturnType<typeof overrideRequest>>();
   // The merge page (docs/specs/F09-branches-and-merges.md §2.9): the merge base and the
   // counts of merging `source` into `target`, the changes as signed N-Quads lines, and
   // the conflicts grouped by graph and subject with a choice per row or per group. The
@@ -223,6 +229,7 @@
           // conflicts without a choice keep the target's values in the list
           onConflict: onConflict !== 'fail' ? onConflict : open ? 'ours' : undefined,
           expect,
+          ...override,
           changes: changeLimit,
           entailments: includeReasoning,
           profile: includeReasoning ? analysisProfile || undefined : undefined,
@@ -235,7 +242,9 @@
     } catch (e) {
       if (!owns()) return;
       dry = null;
-      dryError = api.errorMessage(e);
+      gate = gateFailure(e);
+      override = undefined;
+      dryError = gate ? null : api.errorMessage(e);
       if (e instanceof api.ApiError && e.code === 'head-moved') {
         note = 'A branch changed while you were reviewing. Check the new changes and choices.';
         void load();
@@ -256,6 +265,9 @@
     void analysisProfile;
     untrack(() => {
       runs.claim('dry');
+      override = undefined;
+      gate = undefined;
+      reason = '';
       dry = null;
       dryError = null;
     });
@@ -299,6 +311,7 @@
         resolutions: resolutions.length ? resolutions : undefined,
         onConflict: onConflict !== 'fail' ? onConflict : undefined,
         expect,
+        ...override,
         message: message.trim() || undefined,
       });
       if (r.upToDate) {
@@ -315,7 +328,12 @@
       if (e instanceof api.ApiError && e.code === 'head-moved') {
         note = `${source} or ${target} changed while you were reviewing. Check the conflicts and changes again, then merge.`;
         void load();
-      } else if (e instanceof api.ApiError && e.status === 422) {
+      } else if (gateFailure(e)) {
+        gate = gateFailure(e);
+        override = undefined;
+        dry = null;
+        reason = '';
+      } else if (e instanceof api.ApiError && e.status === 422 && e.body?.validation) {
         refused = (e.body?.validation as api.GuardReport | undefined) ?? {};
         error = api.errorMessage(e);
       } else if (e instanceof api.ApiError && e.code === 'merge-conflict' && e.body) {
@@ -613,6 +631,13 @@
       </section>
     {/if}
 
+    <details class="panel" bind:open={showGate}>
+      <summary>Merge gate · {target}</summary>
+      {#key JSON.stringify([name, target, p.target.seq])}{#if showGate}<BranchGate
+            {name}
+            branch={target}
+          />{/if}{/key}
+    </details>
     {#if !p.upToDate}
       <section class="panel" aria-labelledby="changes-title">
         <div class="panel-head">
@@ -621,6 +646,46 @@
           {#if dryLoading}<span class="spinner"></span>{/if}
         </div>
         <div class="panel-body changes">
+          {#if gate}
+            <div class="refused" role="alert">
+              <strong>Merge gate refused this candidate.</strong>
+              {#each gate.suites as suite}
+                <p>
+                  {suite.suite} · {suite.error ||
+                    (suite.passed ? 'passed' : suite.blocked.join(', '))}
+                </p>
+              {/each}
+              {#if auth.can(name, 'admin') && overrideRequest(gate, 'check', source, target, expect)}
+                {#if override}
+                  <p>Override pending review · {override.gateOverride.reason}</p>
+                  <button
+                    class="btn sm"
+                    disabled={dryLoading || merging}
+                    onclick={() => {
+                      override = undefined;
+                      dry = null;
+                      void dryRun();
+                    }}>Remove override</button
+                  >
+                {:else}
+                  <label
+                    >Reason for overriding all listed blocking checks
+                    <input class="input" bind:value={reason} /></label
+                  >
+                  <button
+                    class="btn sm"
+                    disabled={!reason.trim() || dryLoading || merging || !!open}
+                    onclick={() => {
+                      if (!gate) return;
+                      override = overrideRequest(gate, reason, source, target, expect);
+                      dry = null;
+                      if (override) void dryRun();
+                    }}>Preview override</button
+                  >
+                {/if}
+              {:else}<p>Resolve the blocking checks before merging.</p>{/if}
+            </div>
+          {/if}
           {#if !canMerge}
             <p class="faint">
               You need write access to {target} to see what the merge changes.
@@ -675,7 +740,7 @@
                 accept {fmtInt(hidden)} unseen changes and {fmtInt(coverage.unseen)} unseen conflicts.</label
               >
             {/if}
-          {:else}
+          {:else if !gate || dryLoading}
             <p class="faint row"><span class="spinner"></span> Computing the changes…</p>
           {/if}
         </div>
@@ -712,7 +777,7 @@
             <a class="btn ghost" href={datasetHref(target)}>Cancel</a>
             <button class="btn primary" onclick={merge} disabled={!ready}>
               {#if merging}<span class="spinner"></span>{:else}<Icon name="merge" size={14} />{/if}
-              Merge into {target}
+              {override ? 'Override and merge' : 'Merge'} into {target}
             </button>
           </div>
           {#if !canMerge}

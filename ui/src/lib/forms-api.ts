@@ -57,6 +57,18 @@ export async function getForm(
     throw new Error(
       'The server did not confirm the selected graph and revision. Refresh the page.',
     );
+  const tag = response.headers.get('ETag');
+  if (tag) model.etag = tag;
+  for (const node of [model, ...(model.nestedNodes ?? []), ...(model.templates ?? [])]) {
+    for (const field of node.fields) {
+      if (node.graph?.startsWith('_:')) field.editable = false;
+      for (const v of field.values) {
+        if (v.graph?.startsWith('_:')) v.readOnly = true;
+        if (v.items && (v.readOnly || v.items.some((item) => item.graph?.startsWith('_:'))))
+          field.editable = false;
+      }
+    }
+  }
   return model;
 }
 

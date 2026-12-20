@@ -234,7 +234,11 @@ test('the entity picker offers instances of the field class only', async ({ page
   const list = page.getByRole('listbox', { name: 'Works for choices' });
   await expect(list.getByRole('option', { name: /Andes Cargo/ })).toBeVisible();
   await expect(list.getByRole('option', { name: /Rahman/ })).toHaveCount(0);
-  await list.getByRole('option', { name: /Andes Cargo/ }).click();
+  await expect(list.getByRole('option', { name: /Andes Cargo/ })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  await form.getByRole('combobox', { name: 'Works for' }).press('Enter');
   await expect(form.getByText(/^0 problems · 1 change/)).toBeVisible();
 });
 
@@ -374,4 +378,91 @@ test('a refused recheck cannot reuse an earlier reject-guard approval', async ({
   ).toBe(`/$/forms/${DS}/check`);
   expect(checks).toBe(3);
   expect(saves).toBe(0);
+});
+
+test('node choices validate in the browser and switch fields in a single conditional save', async ({
+  page,
+  request,
+}) => {
+  await update(
+    request,
+    'INSERT DATA { ex:choice a ex:Person ; rdfs:label "Choice"@en ; ex:worksFor ex:meridian ; ex:age 25 }',
+  );
+  let tag = '';
+  await page.route(
+    (url) => url.pathname === '/$/forms/' + DS,
+    async (route) => {
+      const response = await route.fetch();
+      tag = response.headers().etag;
+      const model = await response.json();
+      const options = ['Age', 'Email'].map((label) => {
+        const f = model.fields.find((field: { label: string }) => field.label === label);
+        return {
+          shape: 'urn:' + label,
+          label,
+          fields: [
+            {
+              id: f.id,
+              common: false,
+              widget: f.widget,
+              constraints: { ...f.constraints, minCount: 1 },
+            },
+          ],
+        };
+      });
+      await route.fulfill({
+        response,
+        json: { ...model, alternatives: [{ kind: 'xone', options }] },
+      });
+    },
+  );
+  const form = await openEdit(page, 'choice');
+  await expect(form.getByLabel('Age', { exact: true })).toHaveValue('25');
+  await form.getByRole('combobox', { name: /Choose exactly one/ }).selectOption({ label: 'Email' });
+  await expect(form.getByLabel('Age', { exact: true })).toHaveCount(0);
+  await form.getByLabel('Email', { exact: true }).fill('bad');
+  await expect(form.getByText(/must match/).first()).toBeVisible();
+  await form.getByLabel('Email', { exact: true }).fill('choice@example.org');
+  const preview = page.waitForRequest((r) => r.url().endsWith('/forms/' + DS + '/check'));
+  await form.getByRole('button', { name: 'Preview' }).click();
+  expect(tag).toBeTruthy();
+  expect((await preview).headers()['if-match']).toBe(tag);
+  const save = page.waitForRequest((r) => r.url().endsWith('/forms/' + DS + '/save'));
+  await form.getByRole('button', { name: 'Save', exact: true }).click();
+  const req = await save;
+  expect(req.headers()['if-match']).toBe(tag);
+  expect(req.postDataJSON().changes).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        field: '<' + W + 'age>',
+        remove: [expect.objectContaining({ value: '25' })],
+      }),
+      expect.objectContaining({
+        field: '<' + W + 'email>',
+        add: [expect.objectContaining({ value: 'choice@example.org' })],
+      }),
+    ]),
+  );
+  await expect(page.getByText(/Saved commit \d+ to main/)).toBeVisible();
+});
+
+test('blank-named graph values stay visible and read-only on an otherwise editable form', async ({
+  page,
+}) => {
+  await page.route(
+    (url) => url.pathname === '/$/forms/' + DS,
+    async (route) => {
+      const response = await route.fetch();
+      const model = await response.json();
+      const age = model.fields.find((field: { label: string }) => field.label === 'Age');
+      age.values[0].graph = '_:blank';
+      await route.fulfill({ response, json: model });
+    },
+  );
+  const form = await openEdit(page, 'amira');
+  await expect(form.locator('[data-field$="age>"] .ro-value')).toContainText(
+    'in a graph you cannot write to',
+  );
+  await expect(form.getByLabel('Age', { exact: true })).toHaveCount(0);
+  await expect(form.getByLabel('Email', { exact: true })).toBeEditable();
 });

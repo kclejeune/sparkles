@@ -72,7 +72,18 @@
     askApi
       .recall(
         target,
-        { seeds, hops: 0, maxTriples: 60, at: turnRevision(turn), reasoning: turn.reasoning },
+        {
+          seeds,
+          hops: 0,
+          maxTriples: 60,
+          at: turnRevision(turn),
+          reasoning:
+            typeof turn.reasoning === 'boolean'
+              ? turn.reasoning
+              : turn.reasoning === 'materialized'
+                ? true
+                : undefined,
+        },
         ctl.signal,
       )
       .then((r) => {

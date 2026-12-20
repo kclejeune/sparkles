@@ -615,7 +615,8 @@ cost does not grow with the dataset.
     Preview. Comments, literals and IRIs that contain the same name do not count.
 12. **Resolution of a finding.** A guard-based SHACL preview requests a complete
     report on the selected focus node in the candidate state. The panel matches the
-    focus, shape, component, path and value. Other findings may remain. Without a
+    focus, shape, component, path and value. A complete focused report can establish
+    that the selected finding disappeared even if unrelated violations block the write. Without a
     focused report the panel needs complete guard evidence to establish resolution.
     A truncated summary or incomplete incremental coverage leaves the result unknown.
     A guard report cannot establish resolution for a different shape source.

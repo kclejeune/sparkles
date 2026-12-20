@@ -117,6 +117,26 @@ describe('resolution', () => {
     head: 3,
     validation: { language: 'shacl', status: 'warned', strategy: 'full', results, truncated },
   });
+  it('resolves one focused result when a different constraint still rejects the candidate', () => {
+    const p = preview([], true);
+    p.validation!.status = 'rejected';
+    p.validation!.focused = {
+      nodes: [r().focus],
+      conforms: false,
+      results: [
+        {
+          focusNode: r().focus,
+          resultPath: null,
+          value: null,
+          sourceShape: uri(EX + 'Other'),
+          sourceConstraintComponent: uri(SH + 'MinCountConstraintComponent'),
+          severity: uri(SH + 'Violation'),
+          messages: ['Missing name'],
+        },
+      ],
+    };
+    expect(resolution(r(), p)).toBe('resolved');
+  });
   it('uses complete evidence for the selected focus even when the summary is truncated', () => {
     const p = preview([], true);
     const focused = { nodes: [r().focus], conforms: true, results: [] };

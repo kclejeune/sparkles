@@ -165,6 +165,7 @@ export type LensInput = {
   reasoning: boolean;
   /** Read the edges with reasoning too, for edges that do not come from a read of the data. */
   verify?: boolean;
+  readOptions?: ReadContext['readOptions'];
   /** A node's caption, for announcements. */
   label: (id: string) => string;
   /** A short form of an IRI, for categories. */
@@ -386,6 +387,8 @@ export class Lenses {
       const stateChanged =
         !prev ||
         prev.at !== input.at ||
+        prev.readOptions?.reasoning !== input.readOptions?.reasoning ||
+        prev.readOptions?.reasoningProfile !== input.readOptions?.reasoningProfile ||
         prev.ds !== input.ds ||
         prev.epoch !== input.epoch ||
         prev.compareAt !== input.compareAt ||
@@ -646,6 +649,7 @@ export class Lenses {
     return {
       ds: input.ds,
       at: input.at || undefined,
+      readOptions: input.readOptions,
       signal,
       select: this.select,
       limiter: this.#limiter,

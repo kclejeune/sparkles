@@ -16,12 +16,16 @@
     type Problem,
   } from '$lib/forms';
   import type { PrefixMap } from '$lib/rdf';
+  import NodeOptions from './NodeOptions.svelte';
+  import { optionFields, type Selection } from '$lib/node-options';
   import FormField from './FormField.svelte';
   import NodeFields from './NodeFields.svelte';
   import TermView from './TermView.svelte';
 
   let {
     node,
+    picks,
+    choose,
     path,
     nodes,
     entries = $bindable(),
@@ -36,6 +40,8 @@
     addchild,
   }: {
     node: FormNode;
+    picks: Selection;
+    choose: (key: string, index: number, option: number) => void;
     /** The keys of the node and its ancestors. */
     path: string[];
     nodes: Record<string, FormNode>;
@@ -61,6 +67,8 @@
   {:else if nodes[k]}
     <NodeFields
       node={nodes[k]}
+      {picks}
+      {choose}
       path={[...path, k]}
       {nodes}
       bind:entries
@@ -81,7 +89,8 @@
 
 <div class="node-fields">
   {#if node.isNew}<p class="faint small new">New</p>{/if}
-  {#each node.fields as f (f.id)}
+  <NodeOptions model={node} node={node.key} selection={picks} {choose} disabled={!editable} />
+  {#each optionFields(node, picks[node.key]) as f (f.id)}
     {@const key = fieldKey(node.key, f.id)}
     {#if entries[key]}
       <FormField

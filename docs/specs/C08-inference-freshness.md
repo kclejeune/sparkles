@@ -1132,7 +1132,10 @@ hierarchies. The server tests cover the input fields, the recorded status, stale
 from named graphs before and after a restart, re-runs, fetched imports under
 `--load-dir` with a refresh, and `/$/rdfs/{ds}` with persistence.
 
-**Phase 4 not built.** The UI has no input graph or RDFS-on-read settings. The Python
+The dataset panel selects data and ontology graphs, sets import mode, loads JSON
+location mappings and refreshes imports. It displays input and watched graphs,
+fetches and run details. The RDFS card sets a graph or uploaded schema, reports
+counts and warnings and turns the reader off. The Python
 bindings lacked them at first and have them now, as `inputs` on `reasoning.run` and the
 `reasoning.rdfs` setting. Inside `*`, `+` and `?`, an `rdf:type` link and a negated property set match
 stored triples only, and Graph Store reads and DESCRIBE's descriptions show stored
@@ -1187,19 +1190,9 @@ and in the items below. The design above and the earlier Outcome stay as they we
   findings and unsatisfiable classes, and, with [F13](F13-incremental-views-and-provenance.md)'s
   per-fact provenance (item 17), protections and `reviewedOnly` that keep the inferred
   triples a caller's visible facts support.
-- **Item 53: inference settings in the UI, the remaining RDFS-on-read surfaces and
-  import-policy controls.** The Phase 4 Outcome lists them as not built. Each is a short
-  piece of work on this spec's code.
-  1. *UI settings.* The reasoning panel's run form gains data-graph and ontology-graph
-     pickers filled from the dataset's graph list, the imports mode (`none`, `dataset`,
-     `fetch`), an upload for a location-mapping file and a **Refresh imports** action.
-     The status line shows `inputGraphs`, `watchedGraphs` and `fetchedImports` when the
-     status has them, and the last run's method, fallback reason and counts from `run`,
-     which today appear only in the task message. An **RDFS on read** card reads and
-     writes `/$/rdfs/{ds}`: off, a schema graph of the dataset, or an uploaded schema, with
-     the schema's counts and its warnings about blank-node terms. Locked C19 fields show
-     as read-only.
-  2. *RDFS-on-read surfaces.* Inside `*`, `+` and `?`, `rdf:type` links and negated
+- **Item 53 covers the remaining RDFS-on-read surfaces and import policy.**
+  The dataset panel exposes the fields accepted by the current server.
+  1. *RDFS-on-read surfaces.* Inside `*`, `+` and `?`, `rdf:type` links and negated
      property sets match stored triples only, because `rdfs.rs` rewrites a path's links
      only by their subproperties (`links`, `path_changes`). The fix gives the path
      evaluator a virtual link: for `rdf:type` it enumerates a node's `MatchRDFS` types
@@ -1214,7 +1207,7 @@ and in the items below. The design above and the earlier Outcome stay as they we
      resource is rewritten the same way, and `rdfs=false` on either request reads stored
      triples. The Jena fixtures of §11.5 gain these requests. Diagnostics keep their rule
      of including inferences by default only when the default graph is checked.
-  3. *Import-policy controls.* Jena's ontology document manager reads an
+  2. *Import-policy controls.* Jena's ontology document manager reads an
      `ont-policy.rdf`, can skip imports by IRI and caches models. The input options gain
      `skipImports: [IRI]`, which drops those imports and their graph names from the
      watched graphs, and `maxImports`, which replaces the fixed `MAX_IMPORTS` of 100 in

@@ -516,7 +516,14 @@ describes this phase.
 The model describes node-level `sh:or` and `sh:xone` choices whose branches have
 property fields. Each option retains its constraints and refers to the ordinary fields
 by ID. A single change can remove values from one option and add values to another.
-Browser selection and checks remain under item 612. Nested values through complex
+The browser checks the selected fields and the unconditional constraints together.
+Switching choices sends removals and additions in one change set. Values in graphs
+named by blank nodes remain visible and read-only. Both scoped and unscoped
+forms send the model ETag for checks and saves on the opened branch. An automatic
+redirect to a session branch uses field expectations because the main branch tag
+cannot identify the destination. A stale editor shows field conflicts on the same
+branch when it can confirm them and otherwise offers to reload.
+Nested values through complex
 paths and the remaining target and query producers belong to items 613 and 615. Strict
 physical reader admission uses the bounded-read preparation work of item 395, and the
 discovery allowance is not a total SHACL heap limit.

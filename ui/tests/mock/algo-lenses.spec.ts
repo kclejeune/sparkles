@@ -50,18 +50,20 @@ test('A3: PageRank over the drawn graph makes the hub the largest node', async (
   const opts = page.getByTestId('lens-options-size');
   await expect(opts.getByRole('combobox', { name: 'scope' })).toHaveValue('drawn');
   await expect(opts.getByRole('spinbutton', { name: 'damping' })).toHaveValue('0.85');
-  await expect.poll(async () => (await look(page, /^hub$/))?.size, { timeout: 15_000 }).toBe(4);
+  await expect.poll(async () => (await look(page, `${EX}hub`))?.size, { timeout: 15_000 }).toBe(4);
   for (const p of ['p1', 'p7', 'p13'])
-    expect((await look(page, new RegExp(`^${p}$`)))?.size ?? 0).toBeLessThan(4);
+    expect((await look(page, `${EX}${p}`))?.size ?? 0).toBeLessThan(4);
   // the run's summary and the announcement
   await expect(page.getByTestId('lens-status-size')).toContainText(/iteration/);
-  await expect(page.getByText(/Size by PageRank on \d+ nodes, top node hub/)).toBeAttached();
+  await expect(
+    page.getByText(/Size by PageRank on \d+ nodes, top node http:\/\/example\.org\/hub/),
+  ).toBeAttached();
   const legend = page.getByTestId('lens-legend');
   await expect(legend).toContainText('size is PageRank in the drawn graph, larger is higher');
   // a changed parameter runs again
   await opts.getByRole('spinbutton', { name: 'damping' }).fill('0.5');
   await opts.getByRole('spinbutton', { name: 'damping' }).press('Enter');
-  await expect.poll(async () => (await look(page, /^hub$/))?.size).toBe(4);
+  await expect.poll(async () => (await look(page, `${EX}hub`))?.size).toBe(4);
   // the list column shows the scores
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: 'List', exact: true }).click();
@@ -84,7 +86,7 @@ test('A4: Leiden colours three groups and keeps their colours with another seed'
   const colours = async () => {
     const out: Record<string, number | undefined> = {};
     for (const p of ['p1', 'p2', 'p6', 'p7', 'p11', 'p12'])
-      out[p] = (await look(page, new RegExp(`^${p}$`)))?.colour;
+      out[p] = (await look(page, `${EX}${p}`))?.colour;
     return out;
   };
   await expect.poll(async () => (await colours()).p1).toBeDefined();
@@ -122,7 +124,7 @@ test('projection scope runs in the background with progress and Cancel, then fro
   await expect(page.getByTestId('lens-status-size')).toContainText("server's kept run", {
     timeout: 15_000,
   });
-  await expect.poll(async () => (await look(page, /^p1$/))?.size).toBeDefined();
+  await expect.poll(async () => (await look(page, `${EX}p1`))?.size).toBeDefined();
   await expect(page.getByTestId('lens-legend')).toContainText('k-core in the projection');
 });
 

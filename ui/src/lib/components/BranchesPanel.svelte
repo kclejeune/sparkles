@@ -1,4 +1,6 @@
 <script lang="ts">
+  import BranchGate from './BranchGate.svelte';
+  let gateBranch = $state('');
   import { resolve } from '$app/paths';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
@@ -300,6 +302,19 @@
                   {#if b.broken}<span class="badge warn" title="Its files are damaged">broken</span
                     >{/if}
                 </div>
+                {#if b.protected}
+                  <button
+                    class="btn sm ghost"
+                    aria-expanded={gateBranch === b.name}
+                    onclick={() => (gateBranch = gateBranch === b.name ? '' : b.name)}
+                    >Merge gate</button
+                  >
+                  {#if gateBranch === b.name}{#key name}<BranchGate
+                        {name}
+                        branch={b.name}
+                        {canEdit}
+                      />{/key}{/if}
+                {/if}
                 {#if b.note}<div class="note faint">{b.note}</div>{/if}
               </td>
               <td class="num mono" title="Made {fmtCommitTime(b.modified)}">

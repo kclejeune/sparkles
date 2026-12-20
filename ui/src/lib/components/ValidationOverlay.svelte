@@ -564,22 +564,26 @@
   }
 
   // --- keys: V opens the selected node's results, Shift+V selects the next node with one
-  function onkeydown(e: KeyboardEvent) {
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-    if ((e.target as HTMLElement)?.closest?.('input, textarea, select, [contenteditable]')) return;
-    if (e.key === 'V' && e.shiftKey) {
-      if (!withResults.length) return;
-      e.preventDefault();
-      const i = withResults.findIndex((n) => n.id === selectedId);
-      const next = withResults[(i + 1) % withResults.length];
-      onselect?.(next.id);
-      return;
-    }
-    if (e.key === 'v' && !e.shiftKey && selectedId && byNode.has(selectedId)) {
-      e.preventDefault();
-      open(selectedId);
-    }
-  }
+  import { useKeymap } from '$lib/launcher.svelte';
+  useKeymap([
+    {
+      id: 'validation.next',
+      label: 'Select next node with validation results',
+      active: () => !!withResults.length,
+      run: () => {
+        const i = withResults.findIndex((n) => n.id === selectedId);
+        onselect?.(withResults[(i + 1) % withResults.length].id);
+      },
+    },
+    {
+      id: 'validation.open',
+      label: 'Open selected validation results',
+      active: () => !!selectedId && byNode.has(selectedId),
+      run: () => {
+        if (selectedId) open(selectedId);
+      },
+    },
+  ]);
 
   // --- words ----------------------------------------------------------------------
   const short = (iri: string) => displayIri(iri, prefixes);
@@ -603,7 +607,7 @@
   };
 </script>
 
-<svelte:window {onkeydown} onstorage={editorChanged} />
+<svelte:window onstorage={editorChanged} />
 
 {#if isLive}
   <section class="vo" aria-label="Validation overlay">

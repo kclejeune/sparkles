@@ -49,7 +49,8 @@ test.beforeAll(async ({ request }) => {
 });
 
 const edge = async (page: Page, re: RegExp) => (await drawn(page)).edges.find(([l]) => re.test(l));
-const node = async (page: Page, re: RegExp) => (await drawn(page)).nodes.find(([l]) => re.test(l));
+const node = async (page: Page, name: string) =>
+  (await drawn(page)).nodes.find(([l]) => l === EX + name);
 const open = (page: Page, ds: string, iri = `${EX}alice`) =>
   openExplore(page, ds, iri, { minNodes: 3 });
 
@@ -97,20 +98,22 @@ test('size and colour lenses with their legend, list columns and announcement', 
   await expect(menu(page).getByRole('combobox', { name: 'Size' })).toBeFocused();
   await menu(page).getByRole('combobox', { name: 'Size' }).selectOption('degree');
   await expect(
-    page.getByText(/Size by degree in the drawn graph on \d+ nodes, top node alice/),
+    page.getByText(
+      /Size by degree in the drawn graph on \d+ nodes, top node http:\/\/example\.org\/alice/,
+    ),
   ).toBeAttached();
   // alice is the focus and has every drawn edge, so she is the largest
-  await expect.poll(async () => (await node(page, /^alice$/))?.[2]?.size).toBe(4);
+  await expect.poll(async () => (await node(page, 'alice'))?.[2]?.size).toBe(4);
   await menu(page).getByRole('combobox', { name: 'Colour' }).selectOption('class');
   await expect(page.getByTestId('lens-status-colour')).toContainText(/categor/);
   // classes are the asserted ones: bob and carol are people, dave a robot
-  const bob = (await node(page, /^bob$/))?.[2]?.colour;
+  const bob = (await node(page, 'bob'))?.[2]?.colour;
   expect(bob).toBeDefined();
-  expect((await node(page, /^carol$/))?.[2]?.colour).toBe(bob);
-  expect((await node(page, /^dave$/))?.[2]?.colour).not.toBe(bob);
+  expect((await node(page, 'carol'))?.[2]?.colour).toBe(bob);
+  expect((await node(page, 'dave'))?.[2]?.colour).not.toBe(bob);
   const legend = page.getByTestId('lens-legend');
   await expect(legend).toContainText('size is degree in the drawn graph, larger is higher');
-  await expect(legend).toContainText(/colour 1 is ex:Person|colour 1 is Person/);
+  await expect(legend).toContainText(/colour 1 is (ex:|http:\/\/example\.org\/)?Person/);
   await page.keyboard.press('Escape');
   await expect(menu(page)).toHaveCount(0);
   // the list view has a column per active lens
@@ -139,11 +142,11 @@ test('a numeric property sizes nodes and those without a value count as "no valu
   await expect(prop.locator('option', { hasText: 'age' })).toHaveCount(1);
   await prop.selectOption(`${EX}age`);
   const legend = page.getByTestId('lens-legend');
-  await expect(legend).toContainText(/size is (ex:)?age, larger is higher/);
+  await expect(legend).toContainText(/size is (ex:|http:\/\/example\.org\/)?age, larger is higher/);
   await expect(legend).toContainText('no value');
   // bob has an age of 29 and dave has none
-  await expect.poll(async () => (await node(page, /^dave$/))?.[2]?.size).toBe(-1);
-  expect((await node(page, /^bob$/))?.[2]?.size).toBeGreaterThanOrEqual(0);
+  await expect.poll(async () => (await node(page, 'dave'))?.[2]?.size).toBe(-1);
+  expect((await node(page, 'bob'))?.[2]?.size).toBeGreaterThanOrEqual(0);
 });
 
 test('graph colours name the named graph and the default graph', async ({ page }) => {
@@ -190,7 +193,7 @@ test('A12: at 390 px the menu is a bottom sheet and the legend a strip, without 
   expect(Math.round(box!.width)).toBe(vw);
   expect(Math.round(box!.y + box!.height)).toBe(vh);
   await sheet.getByRole('combobox', { name: 'Size' }).selectOption('degree');
-  await expect.poll(async () => (await node(page, /^alice$/))?.[2]?.size).toBe(4);
+  await expect.poll(async () => (await node(page, 'alice'))?.[2]?.size).toBe(4);
   await expectNoSidewaysScroll(page, 'Explore with the lens sheet open');
   await ctx.close();
 });

@@ -553,6 +553,21 @@
   );
   const vectorLabel = (t: Term | undefined) =>
     t?.type === 'literal' ? abbreviateVector(t.value, 8, t.datatype) : '';
+  import { useCommands, useSearchField } from '$lib/launcher.svelte';
+  useSearchField('[data-similar-search]');
+  useCommands(() => [
+    {
+      id: 'similar.find',
+      label: 'Find similar entities',
+      run: () => document.querySelector<HTMLElement>('[data-similar-search]')?.focus(),
+    },
+    {
+      id: 'similar.run',
+      label: 'Run similarity search',
+      active: () => !!ds && !problem && !searching,
+      run: () => run(),
+    },
+  ]);
 </script>
 
 <svelte:head><title>Similar{ds ? ` · ${ds}` : ''} | Sparkles</title></svelte:head>
@@ -602,7 +617,9 @@
         {#if unavailable}
           <p class="muted">{unavailable}</p>
         {:else if kind !== 'vector'}
-          <label class="field">Search text<input class="input" bind:value={words} /></label>
+          <label class="field"
+            >Search text<input class="input" data-similar-search bind:value={words} /></label
+          >
           <p class="small faint">
             Live text index · {textError ||
               (textStatus === undefined
@@ -716,6 +733,7 @@
               Entity <span class="faint">(an IRI, a prefixed name, or a label to look up)</span>
               <input
                 class="input mono"
+                data-similar-search
                 bind:value={entityText}
                 oninput={suggest}
                 list="similar-entities"
@@ -746,6 +764,7 @@
               <textarea
                 class="textarea"
                 rows="4"
+                data-similar-search
                 bind:value={vectorText}
                 placeholder="[0.12, -0.03, 0.4, …]"
                 spellcheck="false"

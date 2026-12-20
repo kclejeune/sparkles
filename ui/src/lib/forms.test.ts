@@ -608,3 +608,50 @@ describe('nested children', () => {
     expect(s.nested).toBeUndefined();
   });
 });
+
+import {
+  initialOptions,
+  optionChecks,
+  optionFields as nodeFields,
+  type ChoiceModel,
+} from './node-options';
+it('projects a chosen subform, keeps common constraints and saves the switch in one change set', () => {
+  const old = lit('postal'),
+    email = lit('a@b');
+  const m: ChoiceModel = {
+    fields: [
+      field({ id: 'street', values: [{ graph: null, term: old }] }),
+      field({ id: 'email' }),
+      field({ id: 'name', constraints: { maxCount: 1 } }),
+    ],
+    alternatives: [
+      {
+        kind: 'xone',
+        options: ['street', 'email'].map((id) => ({
+          shape: id,
+          fields: [
+            { id, common: false, widget: 'text', constraints: { minCount: 1, metadata: {} } },
+            { id: 'name', common: true, widget: 'text', constraints: { minLength: 2 } },
+          ],
+        })),
+      },
+    ],
+  };
+  expect(initialOptions(m)).toEqual([0]);
+  expect(nodeFields(m, [1]).map((f) => f.id)).toEqual(['email', 'name']);
+  const now = { street: [], email: [email], name: [lit('a'), lit('b')] };
+  const { checks } = optionChecks(m, [1], null, now);
+  expect(checks.filter((f) => f.id === 'name').map((f) => checkField(f, now.name).length)).toEqual([
+    1, 2,
+  ]);
+  expect(optionChecks(m, [1], null, { ...now, street: [old], name: [] }).ambiguous).toEqual([
+    'email',
+  ]);
+  expect(changeSet(m as FormModel, { ...now, name: [] })).toEqual({
+    changes: [
+      { field: 'street', remove: [old], add: [] },
+      { field: 'email', remove: [], add: [email] },
+    ],
+    expect: { street: [old], email: [] },
+  });
+});

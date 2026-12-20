@@ -359,3 +359,34 @@ SELECT ?s WHERE {
     ).toThrow(/not an IRI/);
   });
 });
+
+import { monthQuery, refineMonths } from './facets';
+it('uses the same month ordinals for cross-year brushes, dimming, and SPARQL', () => {
+  const set = { class: 'urn:Event' };
+  const f: import('./api').FacetAnswer = {
+    kind: 'date',
+    property: 'urn:date',
+    bins: [{ from: 2025, to: 2027, count: 4 }],
+  };
+  refineMonths(f, new Map([[2026 * 12, 3]]));
+  expect(binLabel(f, 11)).toBe('2025-12');
+  expect(f.bins?.[12].count).toBe(3);
+  const brush = binsBrush(f, 11, 12)!;
+  expect(
+    inBrush(
+      [{ type: 'literal', datatype: 'http://www.w3.org/2001/XMLSchema#date', value: '2026-01-31' }],
+      brush,
+    ),
+  ).toBe(true);
+  expect(
+    inBrush(
+      [{ type: 'literal', datatype: 'http://www.w3.org/2001/XMLSchema#date', value: '2026-02-01' }],
+      brush,
+    ),
+  ).toBe(false);
+  expect(frameOf(f).edges).toEqual([2025, 2027]);
+  expect(facetsRequest(set, [frameOf(f)], [brush]).within).toMatchObject({
+    query: expect.stringContaining('MONTH(?f0)'),
+  });
+  expect(monthQuery(set, [brush], f.property)).not.toContain('FILTER EXISTS');
+});
