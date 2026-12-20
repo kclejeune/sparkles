@@ -40,6 +40,7 @@ import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 _spec = importlib.util.spec_from_file_location("changed_crates", os.path.join(HERE, "..", "changed-crates.py"))
 cc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cc)
@@ -181,64 +182,47 @@ RULES = [
 
 
 # The GitHub workflows that test a binding, each with the group of local checks that does
-# the same work and its push paths, copied verbatim and in order. A test checks each list
-# against its workflow. Only the files that a workflow alone reads, its own definition and
-# the release scripts it runs, select the group through this table. Crate, vendor and
-# binding sources keep the rules above, which run a binding's checks for its own files and
-# for BINDING_SURFACE, so an engine change does not run every binding in the gate. The
-# post-push report of scripts/gate/github-runs.py catches what that leaves to GitHub.
-# ci.yml runs the Rust tasks that changed-crates.py selects. server-artifacts.yml builds
-# the release server, which the nightly gate's server link check and gate.sh --link-only
-# cover rather than the batch selection. nix.yml runs only by hand. None of the three has
-# an entry.
+# the same work. Push path patterns are read directly from each workflow's `push.paths`
+# (`paths: &paths`) block so the gate selection and workflow files share a single source
+# of truth and cannot drift out of sync. Only the files that a workflow alone reads, its
+# own definition and the release scripts it runs, select the group through this table.
+# Crate, vendor and binding sources keep the rules above, which run a binding's checks for
+# its own files and for BINDING_SURFACE, so an engine change does not run every binding in
+# the gate. The post-push report of scripts/gate/github-runs.py catches what that leaves to
+# GitHub. ci.yml runs the Rust tasks that changed-crates.py selects. server-artifacts.yml
+# builds the release server, which the nightly gate's server link check and gate.sh
+# --link-only cover rather than the batch selection. nix.yml runs only by hand. None of
+# the three has an entry.
+def load_workflow_push_paths(workflow_rel, root=ROOT):
+    """Read the `paths: &paths` list under `push:` from WORKFLOW_REL."""
+    path = os.path.join(root, workflow_rel)
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    out, push, inside = [], False, False
+    for line in lines:
+        if line.startswith("  push:"):
+            push = True
+        elif push and "paths: &paths" in line:
+            inside = True
+        elif inside:
+            m = re.match(r"^\s*- ['\"]?([^'\"]+?)['\"]?\s*$", line)
+            if m:
+                out.append(m.group(1))
+            elif not re.match(r"^\s*#", line):
+                break
+    if not out:
+        raise RuntimeError(f"no push `paths: &paths` entries found in {workflow_rel}")
+    return out
+
+
+WORKFLOW_GROUPS = [
+    (".github/workflows/python-wheels.yml", "py"),
+    (".github/workflows/jvm-bindings.yml", "jvm"),
+    (".github/workflows/node-packages.yml", "node"),
+]
 WORKFLOWS = [
-    (".github/workflows/python-wheels.yml", "py", [
-        "crates/sparkles/**", "crates/sparkles-graph/**", "crates/sparkles-alloc/**", "crates/sparkles-budget/**",
-        "crates/sparkles-backup/**", "crates/sparkles-core/**", "crates/sparkles-evidence/**", "crates/sparkles-geometry/**",
-        "crates/sparkles-graphql/**", "crates/sparkles-incremental/**", "crates/sparkles-io/**",
-        "crates/sparkles-mapping/**", "crates/sparkles-ontology/**",
-        "crates/sparkles-py/**", "crates/sparkles-reasoner/**", "crates/sparkles-schema/**",
-        "crates/sparkles-shacl/**",
-        "crates/sparkles-shex/**", "crates/sparkles-text/**",
-        "!crates/sparkles*/tests/**", "crates/sparkles-py/tests/**",
-        "crates/sparkles-core/tests/patch/**", "testsuite/memory/demo21-core.json", "!crates/sparkles*/benches/**", "!crates/sparkles*/examples/**",
-        "vendor/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "scripts/install-mbx-container.sh",
-        "mise.toml", "scripts/py-sdist.py", "scripts/py-wheel-test.sh", ".github/workflows/python-wheels.yml",
-    ]),
-    (".github/workflows/jvm-bindings.yml", "jvm", [
-        "crates/sparkles/**", "crates/sparkles-graph/**", "crates/sparkles-alloc/**", "crates/sparkles-budget/**",
-        "crates/sparkles-backup/**", "crates/sparkles-core/**", "crates/sparkles-evidence/**", "crates/sparkles-ffi/**",
-        "crates/sparkles-fmt/**", "crates/sparkles-geometry/**", "crates/sparkles-graphql/**",
-        "crates/sparkles-incremental/**", "crates/sparkles-io/**", "crates/sparkles-mapping/**",
-        "crates/sparkles-ontology/**", "crates/sparkles-reasoner/**", "crates/sparkles-schema/**",
-        "crates/sparkles-shacl/**", "crates/sparkles-shex/**", "crates/sparkles-text/**",
-        "!crates/sparkles*/tests/**",
-        "!crates/sparkles*/benches/**", "!crates/sparkles*/examples/**", "crates/sparkles-ffi/examples/**",
-        "vendor/**", "jvm/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "scripts/jvm-native.sh",
-        "scripts/ci-linux-artifact.sh", "scripts/install-mbx-container.sh", "scripts/server-artifact.py",
-        "scripts/server-artifact-images.json",
-        ".github/workflows/jvm-bindings.yml",
-    ]),
-    (".github/workflows/node-packages.yml", "node", [
-        "crates/sparkles/**", "crates/sparkles-graph/**", "crates/sparkles-alloc/**", "crates/sparkles-budget/**",
-        "crates/sparkles-backup/**", "crates/sparkles-client/**", "crates/sparkles-core/**",
-        "crates/sparkles-evidence/**", "crates/sparkles-fmt/**", "crates/sparkles-geometry/**", "crates/sparkles-graphql/**",
-        "crates/sparkles-http/**",
-        "crates/sparkles-incremental/**", "crates/sparkles-io/**", "crates/sparkles-lsp/**", "crates/sparkles-mapping/**",
-        "crates/sparkles-assist/**", "crates/sparkles-mcp/**", "crates/sparkles-memory-import/**",
-        "crates/sparkles-modelstore/**", "crates/sparkles-node/**", "crates/sparkles-office/**",
-        "crates/sparkles-ontology/**", "crates/sparkles-openapi/**", "crates/sparkles-reasoner/**",
-        "crates/sparkles-runtime/**", "crates/sparkles-schema/**",
-        "crates/sparkles-server/**", "crates/sparkles-shacl/**",
-        "crates/sparkles-shex/**", "crates/sparkles-text/**",
-        "!crates/sparkles*/tests/**", "!crates/sparkles*/benches/**",
-        "!crates/sparkles*/examples/**", "vendor/**", "js/**",
-        "ui/scripts/ask-stub.mjs", "ui/scripts/seed-design.mjs", "ui/scripts/server-process.mjs",
-        "Cargo.toml", "Cargo.lock",
-        "rust-toolchain.toml", "scripts/node-native.sh", "scripts/install-mbx-container.sh",
-        "scripts/node-native.sh", "scripts/ci-node-musl.sh", "mise.toml",
-        ".github/workflows/node-packages.yml",
-    ]),
+    (wf, group, load_workflow_push_paths(wf))
+    for wf, group in WORKFLOW_GROUPS
 ]
 WORKFLOW_UNMAPPED = {"ci.yml", "server-artifacts.yml", "nix.yml", "codeql.yml"}
 

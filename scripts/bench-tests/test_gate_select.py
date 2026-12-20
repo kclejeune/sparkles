@@ -91,6 +91,12 @@ class Selection(unittest.TestCase):
         for wf, group, patterns in gs.WORKFLOWS:
             self.assertIn(group, gs.GROUPS)
             self.assertEqual(patterns, push_paths(Path(wf).name), wf)
+            self.assertTrue(patterns, wf)
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.yml"
+            bad.write_text("on:\n  push:\n    branches: [main]\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                gs.load_workflow_push_paths("bad.yml", root=tmp)
 
     def test_workflow_paths_follow_github_rules(self):
         py = next(p for wf, g, p in gs.WORKFLOWS if g == "py")
