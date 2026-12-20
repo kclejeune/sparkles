@@ -1420,9 +1420,11 @@ for roadmap item 985.
   whose terminology triples in the input graphs are those it was read from, which a walk
   of the delta between the two commits decides, bounded as the reuse of tables bounds it.
   A commit that changes such a triple reads the axioms again and runs the profile check,
-  which records the commit in `checkedAt` and logs the axioms outside OWL 2 QL. The walk
-  compares the two snapshots, so an edit that a later commit undoes before the next read
-  changes neither. A query that checks a kept TBox reads a copy of its entry and keeps
+  which records the commit in `checkedAt` and logs the axioms outside OWL 2 QL. When the
+  dataset is explicitly configured with `owl-ql`, that check runs on every published
+  commit so intermediate terminology edits still update `checkedAt` and the log; for
+  read-time checks without explicit dataset configuration, the walk compares the two
+  snapshots, so an edit that a later commit undoes before the next read changes neither. A query that checks a kept TBox reads a copy of its entry and keeps
   the entry meanwhile, and an entry is kept again under the lock with one entry per key,
   the later anchor winning, and the oldest dropped past 8.
 * **The rewriting.** PerfectRef replaces atoms by the atoms that imply them and unifies
@@ -1501,13 +1503,15 @@ for roadmap item 985.
    reads its values with the `inValueSpace` builtin, the test of the rewriting's filter.
    An explanation under `owl-ql` derives with the same program, and the session keeps the
    reservation of its copy of the rules in the session's budget.
-5. §7's check runs again on each commit that changes a terminology triple of the input
-   graphs, at the first query or status read that follows it, and records that commit.
+5. §7's check runs again whenever a commit changes a terminology triple of the input
+   graphs. For datasets explicitly configured with `owl-ql`, item 1740 (`0f2fe4f86`) runs
+   the check on each published commit, recording `checkedAt` and logging intermediate
+   terminology edits; without explicit dataset configuration, the check runs at the first
+   query or status read that follows and compares the two snapshots.
    `GET` and `PUT /$/reason/{ds}/query` list the axioms outside the profile, those the
    rewriting does not use, the triples about undeclared terms it reads and the
    terminology triples that map to no axiom, for the graphs the caller reads, and every
-   query's warnings count them. Item 1740 (`0f2fe4f86`) added commit-time terminology
-   checks for explicit `owl-ql`.
+   query's warnings count them.
 6. A reflexive property relates every individual to itself, and `owl:Thing` on the left
    makes every individual a member. Both read the individuals of the stored facts: the
    subjects and the objects other than literals of triples whose property is outside the

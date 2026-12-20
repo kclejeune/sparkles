@@ -10813,11 +10813,12 @@ curl -G localhost:3030/ds/sparql --data-urlencode 'query=ASK { ex:ann ex:teaches
   not read. The rewritten algebra reads a named input graph with a `GRAPH` name that
   starts with `urn:x-sparkles:reasoning-input:`, and the rewriting refuses a query that
   names a graph with that prefix. The axioms and their check are kept across commits that
-  change no terminology triple of the input graphs. A query or status read that finds
-  the terminology of the input graphs changed since the kept axioms were read checks the
-  axioms again, records its commit as `checkedAt` and logs the axioms outside the
-  profile. The comparison is between the two snapshots, so an edit that a later commit
-  undoes before the next read leaves `checkedAt` and the log as they were. EXPLAIN shows
+  change no terminology triple of the input graphs. When the dataset is explicitly
+  configured with `owl-ql`, each published commit that changes a terminology triple runs
+  the profile check at commit time, updating `checkedAt` and logging axioms outside the
+  profile even if a later commit reverts the edit. For read-time `owl-ql` checks without
+  that dataset configuration, a query or status read compares the two snapshots, so an
+  edit undone before the next read leaves `checkedAt` and the log unchanged. EXPLAIN shows
   a `Rewrite` node per basic graph pattern with its number of branches, and the
   rewritten algebra.
 * A materialization refuses `owl-ql`, so `auto` with it never reads a materialization and

@@ -117,7 +117,7 @@ Eligible edits can [reuse prior results](benchmarks/owl-dl.md#incremental-native
 
 | Capability | Scope | What to expect |
 |---|---|---|
-| [Shared evidence and review records](ai/graphrag-and-ingestion.md#evidence-profile) | Complete | Record proposals, resolve shared entities, maintain Phase 1–2 analyses, reconcile foreign holds on schedule and after origin deletion, and withdraw claim support. |
+| [Shared evidence and review records](ai/graphrag-and-ingestion.md#evidence-profile) | Complete | Record proposals, resolve shared entities, maintain Phase 1 and core Phase 2 analyses, reconcile foreign holds on schedule and after origin deletion, and withdraw claim support. |
 | [Shared entity representation](ai/graphrag-and-ingestion.md#shared-entity-representation) | Complete | Resolve A01 entities over live C25 protected records, C27 availability, C26 publication and F22 freshness while validating through shipped SHACL shapes. |
 | [Durable jobs and delivery](ai/graphrag-and-ingestion.md#durable-jobs) | Partial | Ready-time dispatch, submitter grant intersection, 30-day retention, maintained `analysis` publication and lease-fenced Git sync run on the control ledger. Bindings and the web UI lack job controls. |
 | [Valid-time queries and event history](ai/graphrag-and-ingestion.md#valid-time-profile) | Partial | Record claim validity and stream bounded projections via `POST /{ds}/temporal/select`. Event-time UI controls, expiry jobs and binding parity remain open. |

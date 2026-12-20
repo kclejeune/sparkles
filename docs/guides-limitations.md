@@ -64,7 +64,7 @@ This page consolidates the current technical and operational boundaries across a
 - Spreadsheet IRI suggestions require exact or folded labels, and `confirmTokens` skips extra sheets.
 - Maintained analyses run full recomputation over C26 `analysis` jobs, while Phase 3 incremental maintenance over F13, C27 expiry job fencing, configurable auto-refresh quotas, and redacted orphaned-UUID listings remain open ([read preparation limits](server/README.md#read-view-preparation-limits)).
 - Managed shared-entity resolution runs over live C25, C27, C26, and F22 records, while offline replay does not publish results. The valid-time profile lacks event-time UI controls, C26 expiry job integration, and binding parity.
-- Daily token caps can delay GraphRAG refreshes and mark deferred reports with ended evidence `stale`, per-audience configuration is absent, and auto-routing can send global questions to local Ask ([study](benchmarks/natural-language/RESULTS.md#global-answering)).
+- Daily token caps can delay GraphRAG refreshes and mark deferred reports with ended evidence `stale`. Per-audience configuration is absent, and auto-routing can send global questions to local Ask ([study](benchmarks/natural-language/RESULTS.md#global-answering)).
 - Operators register `quads`, `classify`, and `analysis` durable jobs alongside Git sync imports, while batch jobs, language bindings, MCP, and the UI lack job handles.
 
 ## Libraries, server and operations

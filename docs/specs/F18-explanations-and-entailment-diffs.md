@@ -615,7 +615,7 @@ do not render blocker text when the candidate is not part of the response.
 The generated client types include candidates, blockers, missing-fact hypotheses and ref
 read contexts, with a compile check that consumes the explanation fields.
 
-Phase 3 remains below item 18. No on-disk format changes are needed.
+Core Phase 3 shipped, and the C25 evidence read-contract follow-up remains under item 18. No on-disk format changes are needed.
 
 ### Reasoner witnesses, item 416
 
