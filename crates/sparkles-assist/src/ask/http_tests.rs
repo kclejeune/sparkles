@@ -990,6 +990,16 @@ async fn stored_asks_pin_their_selected_state_across_writes() {
     let (status, body) = ask_json(&app, json!({"question":"Future?", "at":"commit:99999"})).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["code"], "unknown-commit");
+    assert_eq!(body["usage"]["modelCalls"], 0);
+    let events = ask_sse(&app, json!({"question":"Future?", "at":"commit:99999"})).await;
+    assert_eq!(names(&events), ["error", "usage"]);
+    let usage = find(&events, "usage");
+    assert_eq!(usage["outcome"], "error");
+    assert_eq!(usage["askId"], usage["threadId"]);
+    assert!(usage["askId"].is_string());
+    assert_eq!(usage["inputTokens"], 0);
+    assert_eq!(usage["outputTokens"], 0);
+    assert_eq!(usage["steps"], json!([]));
     assert_eq!(m.requests().len(), before);
 }
 

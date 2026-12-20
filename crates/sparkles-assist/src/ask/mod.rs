@@ -145,6 +145,21 @@ const SUMMARY_MIN_LEFT: Duration = Duration::from_secs(5);
 /// `check`, `run`, `diagnosis`, `result`, `summary`, `usage` and `error`.
 pub type OnEvent<'a> = dyn FnMut(&str, &Value) + 'a;
 
+/// Global report selection can bypass entity grounding entirely. Keep the
+/// page in the question in that mode, including when global falls back.
+fn page_context(
+    question: String,
+    about: Option<&crate::assistant::AskAbout>,
+    mode: AskMode,
+    ground_about: bool,
+) -> (String, Option<String>) {
+    match about {
+        Some(page) if ground_about && mode != AskMode::Global => (question, Some(page.iri.clone())),
+        Some(page) => (page.render(&question), None),
+        None => (question, None),
+    }
+}
+
 /// A stored answer and the exact state from which its disclosure record is built.
 /// Policy-bound reads also open independent evidence views for live revalidation.
 /// Only certify those when the live binding stayed unchanged throughout the ask.
@@ -155,7 +170,8 @@ fn stored_ask(
     o: &mut AskOptions,
     on: &mut OnEvent,
 ) -> (Value, Option<Arc<sparkles::store::Snapshot>>) {
-    let deadline = o.deadline_at.unwrap_or_else(|| Instant::now() + o.deadline);
+    let started = Instant::now();
+    let deadline = o.deadline_at.unwrap_or_else(|| started + o.deadline);
     let who = principal.clone().on_branch(o.branch.as_deref());
     let options = sparkles::history::HistoryOptions {
         deadline: Some(deadline),
@@ -172,11 +188,7 @@ fn stored_ask(
         Err(e) => {
             let mut error = e.meta();
             error["message"] = e.message.into();
-            on("error", &error);
-            return (
-                json!({"outcome":"error", "error":error, "question":o.question, "dataset":o.dataset}),
-                None,
-            );
+            return (early_error(o, started, error, on), None);
         }
     };
     o.deadline_at = Some(deadline);
@@ -200,6 +212,23 @@ fn stored_ask(
         })
         .cloned();
     (out, read)
+}
+
+/// Failures before the pipeline has any steps still finish the event stream.
+fn early_error(o: &AskOptions, started: Instant, error: Value, on: &mut OnEvent) -> Value {
+    let mut usage = json!({
+        "outcome": "error", "inputTokens": 0, "outputTokens": 0,
+        "modelCalls": 0, "failedCalls": 0, "modelMs": 0,
+        "elapsedMs": started.elapsed().as_millis() as u64,
+        "steps": [], "escalations": [], "grounding": null, "draftPair": 0, "tryHarder": false,
+    });
+    if let Some(id) = &o.id {
+        usage["askId"] = id.clone().into();
+    }
+    on("error", &error);
+    on("usage", &usage);
+    json!({"outcome":"error", "error":error, "question":o.question, "dataset":o.dataset,
+           "usage":usage, "attempts":[], "notes":[]})
 }
 
 /// Run one question. The returned object holds `outcome` (`answered`, `empty`,
@@ -237,9 +266,7 @@ pub fn ask(
                     request_id: "ask",
                 }
                 .engine(error);
-                let failure = error.meta();
-                on("error", &failure);
-                return json!({"outcome":"error","error":failure,"dataset":o.dataset,"question":o.question});
+                return early_error(o, started, error.meta(), on);
             }
         },
     };
@@ -526,6 +553,7 @@ struct Linked {
 #[derive(Default)]
 struct UsageScope {
     named: bool,
+    discovery_failed: bool,
     inferred: String,
 }
 

@@ -35,7 +35,8 @@ For exact matches Ask follows up to three visible redirect or alias links, such 
 `wikiPageRedirects` and `aliasOf`, and keeps the original match alongside the target.
 A cycle, multiple targets or an incomplete lookup leaves the match unchanged.
 With `groundAbout` enabled, Ask also uses the page IRI in `about` as an exact
-match and looks up its classes and predicates. This option defaults to false.
+match and looks up its classes and predicates in local and auto mode. Explicit
+global mode keeps the page suffix. This option defaults to false.
 
 Stored questions use one snapshot across the pipeline. History checks the reader's
 current Query and Info grants against the graphs visible at that snapshot, even

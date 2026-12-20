@@ -5270,7 +5270,7 @@ export interface components {
             drafts?: number;
             /** @description Explore the data once after a draft without a query or with an empty result. Over the dataset's `repairs.explore`. */
             explore?: boolean;
-            /** @description Use about.iri directly as a linked entity with its classes and predicates. The default is false. */
+            /** @description In auto and local modes, link about.iri with its classes and predicates instead of appending it to the question. Global mode keeps the suffix. The default is false. */
             groundAbout?: boolean;
             /** @description A matching policy of the dataset's evidence settings. In local answers, it resolves the linked entities for the claims the summary reads. In global answers, it resolves the entity identities referenced by the selected community reports. */
             matchingPolicy?: string;

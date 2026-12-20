@@ -14319,7 +14319,9 @@ help, so the tool answers as it does for any caller, for example with `unknown-d
 `sparkles:read` sees them and steps up when it calls one. Deleting a protected
 branch or handing off another creator's scratch branch challenges for
 `sparkles:admin` when the principal has the required branch grants and the token
-lacks that scope. The tool checks the branch again before changing it.
+lacks that scope. The branch lookup uses an MCP request slot and has a 250 ms
+deadline. If no slot is available or the lookup times out, the server returns
+`503` before the tool runs. The tool checks the branch again before changing it.
 
 ### Errors
 
@@ -16160,8 +16162,8 @@ a term the caller cannot read.
 | `explore`, `shapeCheck`, `drafts`, `typeHints` | The repair turns of this ask, over the dataset's `repairs`. `drafts` is 1 to 5. |
 | `query` | A query to check, run and summarize without a draft, for a query that the caller edited. |
 | `thread` | The `threadId` of an earlier ask, for a follow-up in the same thread: 1 to 64 letters, digits, `_` or `-`. Without it the ask starts a thread under its own id. |
-| `about` | The resource the question is about, `{iri, kind?, label?}`, such as the class on the page it was asked from. The pipeline reads the question with ` (about <iri>)` after it, and the [history](#ask-history) keeps the question as written with `about` beside it. `iri` is an absolute IRI, `kind` holds at most 32 characters and `label` at most 200. |
-| `groundAbout` | With `true`, grounding also reads the page IRI's visible classes and predicate use as an exact linked entity. The default is `false`. |
+| `about` | The resource the question is about, `{iri, kind?, label?}`, such as the class on the page it was asked from. By default the pipeline appends ` (about <iri>)` to the question. The [history](#ask-history) keeps the question as written with `about` beside it. `iri` is an absolute IRI, `kind` holds at most 32 characters and `label` at most 200. |
+| `groundAbout` | In `auto` and `local` modes, `true` replaces the suffix with an exact page link, its visible classes and predicate use. Explicit `global` mode keeps the suffix. The default is `false`. |
 | `reviewPolicy` | A review policy of the dataset's evidence settings. In local answers, the summary reads and may cite claim occurrences about linked entities under that policy. In global answers, only community reports built under that policy are selected. Requires activated configuration history and read grants on the policy's graphs. |
 | `matchingPolicy` | A matching policy of the dataset's evidence settings. In local answers, it resolves linked entities for claims grounding. In global answers, it resolves the entity identities referenced by the selected community reports' findings and returns the map revision and mapped entities in `resolution` and per-report `identities`. |
 
@@ -17118,9 +17120,10 @@ the same protections in force. Otherwise it lists the entry with `answerWithheld
 and without the answer. A caller whose view is unrestricted sees it unless the branch is
 gone. The server resolves `at` or the current head once for grounding, checking and
 execution. A concurrent write does not change that snapshot. An entry records no
-footprint if a fresh report selection or a separate policy view cannot be verified
-against that snapshot, or if its view read more than 512 named graphs or 512 reports graphs. Only
-unrestricted callers see its answer in those cases. A global answer's text is also withheld while its reports graph is not
+footprint if the server cannot enumerate the graphs or resolve a graph term.
+The same rule applies if a fresh report selection or a separate policy view cannot
+be verified against that snapshot, or if the view read more than 512 named graphs
+or 512 reports graphs. Only unrestricted callers see the answer in those cases. A global answer's text is also withheld while its reports graph is not
 proven for the caller. An entry of a branch other than `main` lists that `branch`.
 
 A thread groups an ask and its follow-ups. The first ask of a thread names none, and its

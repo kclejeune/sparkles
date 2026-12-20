@@ -2249,10 +2249,14 @@ pipeline through the `ask` tool in `crates/sparkles-mcp/src/mcp/ask.rs`.
 ### Resource grounding, stored answers and cache accounting (items 263, 593, 717, 718 and 503)
 
 Ask follows unambiguous visible redirect and alias chains from exact links. It
-retains the source and uses the target for predicate lookup. The optional
-`groundAbout` request field seeds the page resource directly. It stays off by
-default pending evaluation. A request-local snapshot now covers tools with and
-without a selector and supplies the stored Query and Info footprints.
+retains the source and uses the target for predicate lookup. Failed named graph
+discovery leaves the original link in place. The optional `groundAbout` field
+seeds the page resource directly in auto and local modes. Explicit global mode
+keeps the question suffix. The field stays off by default pending evaluation.
+
+A request-local snapshot covers tools with and without a selector and supplies
+the stored Query and Info footprints. An incomplete graph inventory or a change
+of report during drafting prevents the server from certifying a footprint.
 
 The OpenAI preset enables prompt caching. The server accounts for inclusive
 OpenAI input and model-specific read prices, and logs cache usage by role at

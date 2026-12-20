@@ -99,11 +99,8 @@ pub fn run_ask_tool(
         about.check().map_err(ToolError::bad_argument)?;
     }
     let written = question.clone();
-    let prompt_question = match &a.about {
-        Some(_) if a.ground_about => question,
-        Some(about) => about.render(&question),
-        None => question,
-    };
+    let (prompt_question, about_iri) =
+        super::page_context(question, a.about.as_ref(), a.mode, a.ground_about);
     if a.context.len() > MAX_CONTEXT {
         return Err(ToolError::bad_argument(format!(
             "context holds at most {MAX_CONTEXT} earlier turns"
@@ -368,11 +365,7 @@ pub fn run_ask_tool(
     let model_routing = models.config.routing.clone().unwrap_or_default();
     let repairs = settings.repairs.or(asked_repairs);
     let mut opts = AskOptions {
-        about_iri: a
-            .about
-            .as_ref()
-            .filter(|_| a.ground_about)
-            .map(|a| a.iri.clone()),
+        about_iri,
         dataset: main_ds.name.clone(),
         question: prompt_question,
         id: Some(id.clone()),

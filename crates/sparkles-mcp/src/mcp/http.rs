@@ -273,13 +273,15 @@ fn admit_request(
         extensions.insert(slot);
         return None;
     }
-    Some(
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(json!({"jsonrpc": "2.0", "id": id, "error": overloaded()})),
-        )
-            .into_response(),
+    Some(overloaded_response(id))
+}
+
+fn overloaded_response(id: &Value) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(json!({"jsonrpc": "2.0", "id": id, "error": overloaded()})),
     )
+        .into_response()
 }
 
 fn is_json_content_type(headers: &axum::http::HeaderMap) -> bool {
@@ -522,7 +524,7 @@ impl Endpoint {
         // a token's scopes are checked for each message, before it is charged
         #[cfg(feature = "auth")]
         if p.oauth_scoped()
-            && let Some(r) = self.scope_challenge(&p, &message)
+            && let Some(r) = self.scope_challenge(&p, &message).await
         {
             return r;
         }
@@ -553,7 +555,7 @@ impl Endpoint {
     /// none. The bound of a scope does not depend on the branch, so the levels compared
     /// are those of any branch.
     #[cfg(feature = "auth")]
-    fn scope_challenge(&self, p: &Principal, message: &Value) -> Option<Response> {
+    async fn scope_challenge(&self, p: &Principal, message: &Value) -> Option<Response> {
         use crate::auth::{Level, ServerPerm, oauth};
         let auth = self.state.auth.as_ref()?;
         let (public, _) = crate::auth::protected_resource(&auth.policy(), true)?;
@@ -580,15 +582,33 @@ impl Endpoint {
             ));
         }
         if let (Some(name), Some(args)) = (tool, args)
-            && let Some(ds) =
-                super::branches::missing_admin_scope(&self.server, p, &full, name, args)
+            && let Some(check) =
+                super::branches::admin_scope_check(&self.server, p, &full, name, args)
         {
-            return Some(crate::auth::insufficient_scope(
-                p,
-                &public,
-                oauth::ADMIN,
-                &format!("{name} on {ds} needs the sparkles:admin scope"),
-            ));
+            // Scope checks precede normal admission. Bound both queued and
+            // running lookups, retaining the slot if the caller goes away.
+            let Some(slot) = self.limits.admit("tools/call") else {
+                return Some(overloaded_response(&message["id"]));
+            };
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            let lookup = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                check(deadline)
+            });
+            match tokio::time::timeout_at(deadline.into(), lookup).await {
+                Ok(Ok(Ok(Some(ds)))) => {
+                    return Some(crate::auth::insufficient_scope(
+                        p,
+                        &public,
+                        oauth::ADMIN,
+                        &format!("{name} on {ds} needs the sparkles:admin scope"),
+                    ));
+                }
+                Ok(Ok(Ok(None))) => {}
+                // Let the tool handle unknown branches as usual.
+                Ok(Ok(Err(e))) if e.code() == "no-such-branch" => {}
+                _ => return Some(overloaded_response(&message["id"])),
+            }
         }
         let need = if tool.is_some_and(|t| {
             super::branches::call_writes(t, args)

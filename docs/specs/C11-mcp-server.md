@@ -1762,7 +1762,9 @@ of each message in `mcp/http.rs`.
 **Admin scope challenges (item 270).** The message check inspects branch arguments
 before dispatch. It challenges for `sparkles:admin` on a protected deletion or a
 scratch handoff by a non-creator only when the principal has the branch grants.
-The tool still authorizes the mutation against live branch metadata.
+The lookup holds a request slot and runs on a blocking worker with a 250 ms
+deadline. It reads the scratch mark or protection flag without taking a branch
+writer lock. The tool still authorizes the mutation against live branch metadata.
 
 **Deviations.**
 

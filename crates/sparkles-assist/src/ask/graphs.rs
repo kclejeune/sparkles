@@ -39,6 +39,18 @@ pub(super) fn graph_term_query(graph: Option<&str>, classes: bool, limit: usize)
 }
 
 impl UsageScope {
+    fn from_probe(inferred: String, result: Option<Value>) -> Self {
+        let rows = result
+            .as_ref()
+            .filter(|v| v["truncated"].is_null())
+            .and_then(|v| v["rows"].as_array());
+        Self {
+            named: rows.is_some_and(|r| !r.is_empty()),
+            discovery_failed: rows.is_none(),
+            inferred,
+        }
+    }
+
     pub(super) fn schema_args(&self, limit: usize, question: Option<&str>) -> Value {
         let mut args = json!({"section":"summary","limit":limit});
         if self.named {
@@ -86,13 +98,13 @@ impl Asking<'_, '_> {
         } else {
             format!(" FILTER(?{{g}} != <{}>)", crate::http::INFERRED_GRAPH)
         };
-        let named = self
+        let result = self
             .bounded_query(format!(
                 "SELECT ?g WHERE {{ GRAPH ?g {{ ?s ?p ?o }}{} }} LIMIT 1",
                 inferred.replace("{g}", "g")
             ))
-            .is_ok_and(|v| v["rows"][0].is_array());
-        UsageScope { named, inferred }
+            .ok();
+        UsageScope::from_probe(inferred, result)
     }
 
     pub(super) fn graph_inventory(
@@ -351,4 +363,25 @@ pub(super) fn omits_graph(query: &spargebra::Query) -> bool {
             }
         })
         .is_ok()
+}
+
+#[test]
+fn failed_named_graph_probe_prevents_default_only_redirect() {
+    let lookup = |q: String| {
+        let rows = if q.contains("<urn:alias>") {
+            json!([["<urn:target>"]])
+        } else {
+            json!([])
+        };
+        Some(json!({"rows":rows}))
+    };
+    let known = UsageScope::from_probe(String::new(), Some(json!({"rows":[]})));
+    assert_eq!(
+        known.redirect("urn:alias", lookup).as_deref(),
+        Some("urn:target")
+    );
+    for probe in [None, Some(json!({"rows":[], "truncated":"maxBytes"}))] {
+        let unknown = UsageScope::from_probe(String::new(), probe);
+        assert!(unknown.redirect("urn:alias", lookup).is_none());
+    }
 }

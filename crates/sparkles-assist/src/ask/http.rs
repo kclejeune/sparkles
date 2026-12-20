@@ -145,14 +145,9 @@ async fn ask_route(
     if let Some(a) = &b.about {
         a.check().map_err(bad)?;
     }
-    // the person's words for the history, and with `about` the question the pipeline
-    // reads, as a question that named the resource would read
     let written = question.clone();
-    let question = match &b.about {
-        Some(_) if b.ground_about => question,
-        Some(a) => a.render(&question),
-        None => question,
-    };
+    let (question, about_iri) =
+        super::page_context(question, b.about.as_ref(), b.mode, b.ground_about);
     if b.context.len() > super::MAX_CONTEXT {
         return Err(bad(format!(
             "context holds at most {} earlier turns",
@@ -278,11 +273,7 @@ async fn ask_route(
     let model_routing = models.config.routing.clone().unwrap_or_default();
     let repairs = settings.repairs.or(asked);
     let mut o = AskOptions {
-        about_iri: b
-            .about
-            .as_ref()
-            .filter(|_| b.ground_about)
-            .map(|a| a.iri.clone()),
+        about_iri,
         dataset: ds.name.clone(),
         question,
         id: Some(id.clone()),

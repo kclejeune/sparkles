@@ -416,6 +416,18 @@ async fn protected_branch_and_non_creator_handoff_challenge_only_branch_admins()
     assert_ne!(created["isError"], true, "{created}");
     let ds = s.state.get("wiki").unwrap();
     ds.store.set_branch_protected("review", true).unwrap();
+    // A writer held on another thread must not delay the HTTP challenge.
+    // The watchdog releases it even if the current-thread runtime blocks.
+    let (ready, held) = tokio::sync::oneshot::channel();
+    let (release, done) = std::sync::mpsc::channel();
+    let owner = ds.clone();
+    let writer_thread = std::thread::spawn(move || {
+        let branch = owner.store.branch("review").unwrap();
+        let _txn = branch.write();
+        ready.send(()).unwrap();
+        done.recv_timeout(std::time::Duration::from_secs(4)).is_ok()
+    });
+    held.await.unwrap();
     let mut handoff = args.clone();
     handoff["to"] = json!(["user:reviewer"]);
     for (name, arguments) in [("delete_branch", args.clone()), ("handoff_branch", handoff)] {
@@ -428,6 +440,11 @@ async fn protected_branch_and_non_creator_handoff_challenge_only_branch_admins()
         .await;
         assert_eq!(challenged_scope(&r), "sparkles:admin");
     }
+    let _ = release.send(());
+    assert!(
+        writer_thread.join().unwrap(),
+        "preflight waited for the branch writer"
+    );
     let denied = tool(&s, &writer, "delete_branch", args.clone()).await;
     assert_eq!(tool_error(&denied), "forbidden");
     assert!(ds.store.branch_info("review").is_ok());

@@ -3,18 +3,26 @@ use super::{Asking, Linked, MAX_USAGE_ENTITIES, UsageScope, candidate_line, grou
 use serde_json::json;
 use std::collections::BTreeSet;
 
-impl Asking<'_, '_> {
+impl UsageScope {
     /// Follow only unambiguous, directional links. Leave namesakes, cycles,
     /// overlong chains and incomplete reads at their original linker verdict.
-    fn redirect(&self, scope: &UsageScope, iri: &str) -> Option<String> {
+    pub(super) fn redirect(
+        &self,
+        iri: &str,
+        query: impl Fn(String) -> Option<serde_json::Value>,
+    ) -> Option<String> {
+        // An unseen named graph could supply a conflicting target.
+        if self.discovery_failed {
+            return None;
+        }
         let mut current = iri.to_owned();
         let mut seen = BTreeSet::new();
         for _ in 0..=3 {
             if !grounding::safe_iri(&current) || !seen.insert(current.clone()) {
                 return None;
             }
-            let edges = scope.view(&format!("<{current}> ?p ?target"), "g");
-            let result = self.usage_query(format!(
+            let edges = self.view(&format!("<{current}> ?p ?target"), "g");
+            let result = query(format!(
                 r#"SELECT DISTINCT ?target WHERE {{ {edges}
                 FILTER(isIRI(?target) && REGEX(STR(?p), "[/#:](wikiPageRedirects?|redirects?(To)?|alias(Of)?|isAliasOf|canonical(Iri|Resource)?)$", "i"))
                 }} LIMIT 2"#
@@ -31,7 +39,9 @@ impl Asking<'_, '_> {
         }
         None
     }
+}
 
+impl Asking<'_, '_> {
     fn resource_types(&self, scope: &UsageScope, iri: &str) -> Vec<String> {
         let pattern = scope.view(&format!("<{iri}> a ?class"), "g");
         let Some(result) = self.usage_query(format!(
@@ -86,7 +96,7 @@ impl Asking<'_, '_> {
                 continue;
             };
             let iri = grounding::expanded(source, &linked.prefixes);
-            let Some(target) = self.redirect(scope, &iri) else {
+            let Some(target) = scope.redirect(&iri, |q| self.usage_query(q)) else {
                 continue;
             };
             let candidate =

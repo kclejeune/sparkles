@@ -2040,7 +2040,7 @@
             "type": "boolean"
           },
           "groundAbout": {
-            "description": "Use about.iri directly as a linked entity with its classes and predicates. The default is false.",
+            "description": "In auto and local modes, link about.iri with its classes and predicates instead of appending it to the question. Global mode keeps the suffix. The default is false.",
             "type": "boolean"
           },
           "matchingPolicy": {

@@ -2072,6 +2072,29 @@ async fn ask_global_preview_and_schema_only_override() {
         "preview must not ask for global scope classification"
     );
 
+    // Explicit global mode bypasses local grounding and retains the page suffix.
+    let before_page = f.mock.requests().len();
+    let page = server
+        .call(
+            "ask",
+            args_map(json!({
+                "dataset":"org", "question":"What are the main themes?", "mode":"global",
+                "groundAbout":true, "about":{"iri":"urn:page:org"}
+            })),
+            call_for(Principal::local()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_json_value();
+    assert_eq!(page["mode"], "global", "{page}");
+    assert!(
+        f.mock.requests()[before_page]
+            .body
+            .to_string()
+            .contains("(about <urn:page:org>)")
+    );
+
     // 3. `mode: "global"` with a schema-only `provider`/`model` override must NOT fall back
     //    to `cheap` for community report summarization.
     let cheap_before_global_override = f.mock.requests().len();
