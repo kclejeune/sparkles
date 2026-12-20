@@ -2063,9 +2063,9 @@ sparkles load --loc db people.csv --template link.rq --lookup
 # people.csv: the template read commit 12
 ```
 
-A lookup links to resources with IRIs. A blank node that the WHERE clause binds becomes a
-new blank node in the load. On a server, a lookup reads
-only the graphs the caller may read.
+A local load or upload gives a blank node bound by the WHERE clause a new identity.
+A [stored mapping run](API.md#stored-mappings) keeps the original identity for lookup
+results. A server lookup reads only graphs the caller may read.
 
 CSVW's standard mode, with `--csvw-mode standard`, adds a description of the table
 group, of each table and of each row, with its row number and source URL, around the

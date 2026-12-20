@@ -1,6 +1,19 @@
 //! Fuseki's operations and the endpoint names Sparkles serves them at. The assembler
 //! bodies of `POST /$/datasets` and the configuration converter share this table.
 
+/// The legacy endpoint properties of a service and their operations.
+pub const LEGACY: [(&str, &str); 9] = [
+    ("serviceQuery", "query"),
+    ("serviceUpdate", "update"),
+    ("serviceUpload", "upload"),
+    ("serviceShacl", "shacl"),
+    ("serviceReadWriteGraphStore", "gsp-rw"),
+    ("serviceReadGraphStore", "gsp-r"),
+    ("serviceReadWriteQuads", "gsp-rw"),
+    ("serviceReadQuads", "gsp-r"),
+    ("serviceUpdateQuads", "update"),
+];
+
 /// The names (`""` is the dataset URL itself) Sparkles serves a standard Fuseki
 /// operation at, or `None` for an operation Sparkles does not serve. The direct Graph
 /// Store operations are served at the dataset URL with `--gsp-direct-naming`.

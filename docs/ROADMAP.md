@@ -99,7 +99,8 @@ query screens including large predicates and short WatDiv `F`/`C` queries).
 
 Verify the packages and server images that deployments install across the eight
 remaining workstreams. Close language-binding and MCP parity,
-Graphalytics, SERVICE, Fuseki, history and mapping gaps,
+large Graphalytics runs, strict SERVICE streaming, Fuseki assembly, history and
+mapping gaps,
 Ontology and Thesaurus Workbench workflows, web UI views, jobs and gates,
 container memory headroom and v1 API compatibility checks. Publish candidate
 packages and images, restore multiple datasets with branches, pinned evidence,

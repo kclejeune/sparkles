@@ -22,7 +22,7 @@ use sparkles::Error;
 use sparkles::mapping::MappingKind;
 use sparkles::stored_mappings::{Change, Definition, LastRun, Stored};
 use sparkles_runtime::auth::Principal;
-use sparkles_runtime::state::Dataset;
+use sparkles_runtime::state::{AppState, Dataset, TaskHandle};
 use std::path::PathBuf;
 
 fn not_found(ds: &str, name: &str) -> ApiError {
@@ -476,7 +476,22 @@ pub(super) async fn run(
     }
     let grant = sparkles_runtime::server_memory::current_grant();
     let author = wopts.author.as_ref().map(|a| a.to_string());
-    blocking(move || {
+    // Previews and callers without whole-branch task visibility need the
+    // response on this connection. Task results are shared with branch readers.
+    let can_follow = dry.is_none()
+        && !restricted
+        && principal.as_ref().is_none_or(|p| {
+            p.can(&ds_name, sparkles_runtime::auth::Level::Read) && !p.restricted(&ds_name)
+        });
+    let branch = (ds.branch_name(), ds.store.branch_id());
+    let owner = ds.store.owner_dataset_id();
+    let state = st.0.clone();
+    let work = move |task: Option<&TaskHandle>| -> ApiResult {
+        if let Some(h) = task {
+            wopts.cancel = Some(h.cancel_flag());
+            h.progress(0.05, "converting mapping sources");
+        }
+        wopts.check()?;
         let lookup = match lookup {
             true => Some(super::tabular_lookup(&ds, lookup_grants)?),
             false => None,
@@ -535,8 +550,15 @@ pub(super) async fn run(
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(h) = task {
+            h.progress(0.6, "loading mapped quads");
+        }
+        wopts.check()?;
         let kind_commit = sparkles::commit::CommitKind::Load;
         let result = match &targets {
+            _ if cx.lookup.is_some() && kind == MappingKind::Template => {
+                load_lookup(&ds, &sources, &wopts, replace, graph.as_ref())
+            }
             None => ds.store.load_with(&sources, kind_commit, &wopts),
             Some(gs) => ds
                 .store
@@ -554,6 +576,16 @@ pub(super) async fn run(
         };
         drop(tmp);
         let commit = receipt.committed.then_some(receipt.commit.seq);
+        if let Some(h) = task {
+            h.set_cancellable(false);
+            h.progress(0.95, "recording mapping run");
+            h.set_detail(json!({
+                "mapping": stored_name, "version": version, "commit": commit,
+                "rows": rows, "quads": quads,
+                "count": if receipt.committed { receipt.commit.inserted } else { 0 },
+                "mode": if replace { "replace" } else { "add" },
+            }));
+        }
         ds.dataset.mappings().record_run(
             &stored_name,
             LastRun {
@@ -587,7 +619,271 @@ pub(super) async fn run(
                 restricted,
             )),
         )
-    })
-    .await
-    .map_err(|e| super::with_timeout(e, timeout))
+    };
+    let result = if can_follow {
+        run_or_task(
+            &state,
+            &ds_name,
+            owner,
+            branch,
+            work,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+    } else {
+        blocking(move || work(None)).await
+    };
+    result.map_err(|e| super::with_timeout(e, timeout))
+}
+
+/// The inputs here are exclusively the server's own N-Triples spools of a
+/// CONSTRUCT with a lookup. Never interpret a client RDF label as a store id.
+fn load_lookup(
+    ds: &Dataset,
+    sources: &[sparkles::io::Source],
+    options: &sparkles::guard::WriteOptions,
+    replace: bool,
+    graph: Option<&oxrdf::NamedNode>,
+) -> sparkles::Result<sparkles::commit::Receipt> {
+    ds.store.load_graph_with_blank_nodes(
+        sources,
+        options,
+        replace,
+        graph,
+        sparkles::tabular::template::lookup_id,
+    )
+}
+
+/// Disconnects cancel a queued or running operation until the client has
+/// received ownership of its task. Never resubmit a write on the timeout path.
+struct Pending<'a> {
+    state: &'a AppState,
+    id: Option<String>,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            self.state.cancel_task(id);
+        }
+    }
+}
+
+async fn run_or_task(
+    state: &std::sync::Arc<AppState>,
+    name: &str,
+    owner: uuid::Uuid,
+    branch: (String, uuid::Uuid),
+    work: impl FnOnce(Option<&TaskHandle>) -> ApiResult + Send + 'static,
+    wait: std::time::Duration,
+) -> ApiResult {
+    super::task_start_check(state, None, name)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let held = sparkles_runtime::ratelimit::hold();
+    let task = state.start_task_branches(
+        state.next_task_id(),
+        "mapping",
+        name,
+        owner,
+        vec![branch],
+        move |handle| {
+            let _held = held;
+            let result = work(Some(handle));
+            // The original HTTP error belongs to the requesting caller only.
+            // Task messages must not include uploaded data or connection errors.
+            let status = match &result {
+                Ok(_) => Ok("mapping run complete".to_owned()),
+                Err(_) if handle.is_cancelled() => Err(Error::Cancelled.into()),
+                Err(e) => Err(anyhow::anyhow!("mapping run failed (HTTP {})", e.0)),
+            };
+            let _ = tx.send(result);
+            status
+        },
+    );
+    if !task.active() {
+        return Err(err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "mapping task admission closed",
+        ));
+    }
+    let mut pending = Pending {
+        state,
+        id: Some(task.id.clone()),
+    };
+    let response = tokio::time::timeout(wait, rx).await;
+    pending.id = None;
+    match response {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) if task.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+            Err(Error::Cancelled.into())
+        }
+        Ok(Err(_)) => Err(err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "mapping worker stopped",
+        )),
+        Err(_) => {
+            // A task can leave the queue or reach another phase while the
+            // caller waits. Return its current state and progress.
+            let snapshot = state
+                .tasks
+                .lock()
+                .iter()
+                .find(|current| current.id == task.id)
+                .cloned()
+                .unwrap_or(task);
+            Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkles::commit::CommitKind;
+    use sparkles::guard::{PublishHook, WriteOptions};
+    use sparkles::io::Source;
+    use sparkles::store::{Store, StoreOptions};
+    use sparkles_runtime::state::DbType;
+
+    #[test]
+    fn failed_lookup_load_rolls_back_terms_blank_ids_and_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(
+            AppState::new(
+                dir.path(),
+                StoreOptions::default(),
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap(),
+        );
+        let ds = state.attach("ds", DbType::Persistent, None).unwrap();
+        let source = |nt: &str| {
+            Source::from_bytes(nt.as_bytes().to_vec(), oxrdfio::RdfFormat::NTriples, None)
+        };
+        ds.store
+            .load(&[source("<urn:before> <urn:p> <urn:o> .\n")])
+            .unwrap();
+        let before = ds.store.head_commit();
+        let predicate =
+            oxrdf::Term::NamedNode(oxrdf::NamedNode::new("urn:lookup-only-predicate").unwrap());
+        let next_id = || {
+            let mut txn = ds
+                .store
+                .try_write_with(CommitKind::Load, Default::default())
+                .unwrap();
+            assert!(
+                txn.lookup_key(&sparkles::id::term_key(&predicate))
+                    .is_none()
+            );
+            let id = txn.new_bnode();
+            txn.discard_terms().unwrap();
+            id
+        };
+        let next = next_id();
+        for replace in [false, true] {
+            let good = source("_:fresh <urn:lookup-only-predicate> <urn:new-object> .\n");
+            // A parse error in the second file comes after the first one's
+            // predicate and blank node have been encoded.
+            let bad = source("not N-Triples");
+            assert!(load_lookup(&ds, &[good, bad], &Default::default(), replace, None).is_err());
+            assert_eq!(ds.store.head_commit().seq, before.seq);
+            assert_eq!(ds.store.snapshot().len(), 1);
+            assert_eq!(ds.store.snapshot().lookup_term(&predicate), None);
+            assert_eq!(next_id(), next);
+
+            let cancel = WriteOptions {
+                before_publish: Some(PublishHook::new(|| Err(Error::Cancelled))),
+                ..Default::default()
+            };
+            let good = source("_:fresh <urn:lookup-only-predicate> <urn:new-object> .\n");
+            assert!(matches!(
+                load_lookup(&ds, &[good], &cancel, replace, None),
+                Err(Error::Cancelled)
+            ));
+            assert_eq!(ds.store.head_commit().seq, before.seq);
+            assert_eq!(ds.store.snapshot().len(), 1);
+            assert_eq!(next_id(), next);
+        }
+    }
+
+    #[test]
+    fn lookup_load_admits_memory_before_encoding_and_reports_preview_refusal() {
+        let store = Store::in_memory(StoreOptions {
+            max_memory_bytes: Some(1),
+            ..Default::default()
+        });
+        let sources = [Source::from_bytes(
+            b"_:fresh <urn:p> <urn:o> .\n".to_vec(),
+            oxrdfio::RdfFormat::NTriples,
+            None,
+        )];
+        for replace in [false, true] {
+            let result = store.load_graph_with_blank_nodes(
+                &sources,
+                &Default::default(),
+                replace,
+                None,
+                |_| panic!("encoded before admission"),
+            );
+            assert!(matches!(result, Err(Error::StorageFull(_))));
+            let preview = WriteOptions {
+                dry_run: Some(Default::default()),
+                ..Default::default()
+            };
+            let result =
+                store.load_graph_with_blank_nodes(&sources, &preview, replace, None, |_| None);
+            assert!(matches!(result, Err(Error::DryRun(p)) if p.storage.refused.is_some()));
+            assert_eq!(store.snapshot().len(), 0);
+        }
+    }
+
+    #[test]
+    fn lookup_bulk_add_preserves_old_rows_and_replace_removes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                bulk_threshold: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let source = |nt: &str| {
+            Source::from_bytes(nt.as_bytes().to_vec(), oxrdfio::RdfFormat::NTriples, None)
+        };
+        store
+            .load(&[source("<urn:old> <urn:p> <urn:o> .\n")])
+            .unwrap();
+        let sources = [source(&"<urn:new> <urn:p> <urn:o> .\n".repeat(5))];
+        let options = WriteOptions::default();
+        assert!(store.load_rebuilds(&sources, &options).unwrap());
+        for (replace, size) in [(false, 2), (true, 1)] {
+            let before = store.snapshot();
+            let preview = WriteOptions {
+                dry_run: Some(Default::default()),
+                ..Default::default()
+            };
+            let result =
+                store.load_graph_with_blank_nodes(&sources, &preview, replace, None, |_| None);
+            assert!(matches!(result, Err(Error::DryRun(_))));
+            assert_eq!(store.snapshot().commit, before.commit);
+            store
+                .load_graph_with_blank_nodes(&sources, &options, replace, None, |_| None)
+                .unwrap();
+            let after = store.snapshot();
+            assert_eq!(after.len(), size);
+            assert!(!std::sync::Arc::ptr_eq(
+                &before.generation,
+                &after.generation
+            ));
+        }
+        drop(store);
+        assert_eq!(
+            Store::open(dir.path(), Default::default())
+                .unwrap()
+                .snapshot()
+                .len(),
+            1
+        );
+    }
 }

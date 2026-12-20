@@ -1,7 +1,7 @@
 //! The functions of RML function maps and YARRRML `fn` entries (spec F19 §7.3): a fixed
 //! table of GREL and IDLab functions, under the IRIs and parameter predicates of their
 //! published FnO descriptions, and Sparkles' own `urn:x-sparkles:fn:` functions, which
-//! name SPARQL 1.1 string, hash and numeric functions by their keyword with the
+//! name SPARQL 1.1 functions by their keyword with the
 //! parameters `urn:x-sparkles:fn:arg1`, `arg2` and so on. Any other function fails when
 //! the mapping is read, with the suggestion to use a CONSTRUCT template, where every
 //! SPARQL function is available.
@@ -219,9 +219,9 @@ pub fn table() -> Vec<Function> {
         out.push(Function {
             iri: format!("{SPK}{k}"),
             required: match *k {
-                "SUBSTR" => 2,
+                "SUBSTR" | "REGEX" => 2,
                 "REPLACE" => 3,
-                "CONCAT" => 0,
+                "CONCAT" | "COALESCE" => 0,
                 "ROUND" | "ABS" | "CEIL" | "FLOOR" => 1,
                 _ => *n,
             },
@@ -235,6 +235,31 @@ pub fn table() -> Vec<Function> {
 
 /// The SPARQL functions of `urn:x-sparkles:fn:`, with their arity.
 const SPK_FUNCTIONS: &[(&str, usize, &str)] = &[
+    ("YEAR", 1, "SPARQL YEAR"),
+    ("MONTH", 1, "SPARQL MONTH"),
+    ("DAY", 1, "SPARQL DAY"),
+    ("HOURS", 1, "SPARQL HOURS"),
+    ("MINUTES", 1, "SPARQL MINUTES"),
+    ("SECONDS", 1, "SPARQL SECONDS"),
+    ("TZ", 1, "SPARQL TZ"),
+    ("TIMEZONE", 1, "SPARQL TIMEZONE"),
+    ("STR", 1, "SPARQL STR"),
+    ("LANG", 1, "SPARQL LANG"),
+    ("LANGMATCHES", 2, "SPARQL LANGMATCHES"),
+    ("DATATYPE", 1, "SPARQL DATATYPE"),
+    ("STRLANG", 2, "SPARQL STRLANG"),
+    ("STRDT", 2, "SPARQL STRDT"),
+    ("BOUND", 1, "SPARQL BOUND"),
+    ("ISIRI", 1, "SPARQL ISIRI"),
+    ("ISURI", 1, "SPARQL ISURI"),
+    ("ISBLANK", 1, "SPARQL ISBLANK"),
+    ("ISLITERAL", 1, "SPARQL ISLITERAL"),
+    ("ISNUMERIC", 1, "SPARQL ISNUMERIC"),
+    ("SAMETERM", 2, "SPARQL SAMETERM"),
+    ("REGEX", 3, "SPARQL REGEX"),
+    ("SHA384", 1, "SPARQL SHA384"),
+    ("COALESCE", 8, "SPARQL COALESCE"),
+    ("IF", 3, "SPARQL IF"),
     ("UCASE", 1, "SPARQL UCASE"),
     ("LCASE", 1, "SPARQL LCASE"),
     ("STRLEN", 1, "SPARQL STRLEN"),
@@ -316,6 +341,151 @@ fn num_cell(x: f64, integer_input: bool) -> Cell<'static> {
             dt: Dt::Double,
         }
     }
+}
+
+fn temporal(name: &str, s: &str) -> Result<Cell<'static>, String> {
+    use oxsdatatypes::{Date, DateTime, Decimal, Time};
+    let (year, month, day, hour, minute, second, zone, offset) =
+        if let Ok(d) = s.parse::<DateTime>() {
+            (
+                d.year(),
+                d.month(),
+                d.day(),
+                d.hour(),
+                d.minute(),
+                d.second(),
+                d.timezone(),
+                d.timezone_offset(),
+            )
+        } else if let Ok(d) = s.parse::<Date>() {
+            if matches!(name, "HOURS" | "MINUTES" | "SECONDS") {
+                return Err(format!("{name} needs a time or dateTime"));
+            }
+            (
+                d.year(),
+                d.month(),
+                d.day(),
+                0,
+                0,
+                Decimal::from(0),
+                d.timezone(),
+                d.timezone_offset(),
+            )
+        } else if let Ok(t) = s.parse::<Time>() {
+            if matches!(name, "YEAR" | "MONTH" | "DAY") {
+                return Err(format!("{name} needs a date or dateTime"));
+            }
+            (
+                0,
+                0,
+                0,
+                t.hour(),
+                t.minute(),
+                t.second(),
+                t.timezone(),
+                t.timezone_offset(),
+            )
+        } else {
+            return Err(format!(
+                "{name} needs an XSD date, time or dateTime, got {s:?}"
+            ));
+        };
+    Ok(match name {
+        "YEAR" => int(year),
+        "MONTH" => int(month.into()),
+        "DAY" => int(day.into()),
+        "HOURS" => int(hour.into()),
+        "MINUTES" => int(minute.into()),
+        "SECONDS" => Cell {
+            lex: Cow::Owned(second.to_string()),
+            dt: Dt::Decimal,
+        },
+        "TZ" => text(offset.map(|z| z.to_string()).unwrap_or_default()),
+        "TIMEZONE" => Cell {
+            lex: Cow::Owned(zone.ok_or("TIMEZONE needs a timezone")?.to_string()),
+            dt: Dt::Other(oxrdf::vocab::xsd::DAY_TIME_DURATION.into_owned()),
+        },
+        _ => unreachable!(),
+    })
+}
+
+/// These functions observe RDF term identity, including language, datatype
+/// and blank node status. The lexical-only FnO interface loses that information.
+pub(super) fn term_function(iri: &str) -> bool {
+    matches!(
+        iri.strip_prefix(SPK),
+        Some(
+            "STR"
+                | "DATATYPE"
+                | "LANG"
+                | "ISIRI"
+                | "ISURI"
+                | "ISBLANK"
+                | "ISLITERAL"
+                | "ISNUMERIC"
+                | "SAMETERM"
+                | "BOUND"
+        )
+    )
+}
+
+/// Only callers that explicitly need lexical values should flatten an RDF
+/// result. In particular, DATATYPE returns a named node to an enclosing call.
+pub(super) fn lexical(t: &oxrdf::Term) -> Cell<'_> {
+    use oxrdf::Term;
+    match t {
+        Term::Literal(l) => Cell {
+            lex: Cow::Borrowed(l.value()),
+            dt: Dt::of_literal(l),
+        },
+        Term::NamedNode(n) => Cell::str(n.as_str()),
+        Term::BlankNode(b) => Cell::str(b.as_str()),
+        #[allow(unreachable_patterns)]
+        _ => text(t.to_string()),
+    }
+}
+
+pub(super) fn call_terms(
+    iri: &str,
+    args: &[Option<oxrdf::Term>],
+) -> Result<Option<oxrdf::Term>, String> {
+    use oxrdf::{Literal, Term};
+    let name = iri.strip_prefix(SPK).ok_or("expected SPARQL function")?;
+    let first = args.first().and_then(Option::as_ref);
+    let boolean = |value: bool| Term::Literal(Literal::from(value));
+    if name == "BOUND" {
+        return Ok(Some(boolean(first.is_some())));
+    }
+    let Some(t) = first else {
+        return Ok(None);
+    };
+    let literal = || match t {
+        Term::Literal(l) => Ok(l),
+        _ => Err(format!("{name} requires a literal")),
+    };
+    Ok(Some(match name {
+        "STR" => Term::Literal(Literal::new_simple_literal(match t {
+            Term::NamedNode(n) => n.as_str(),
+            Term::Literal(l) => l.value(),
+            _ => return Err("STR requires an IRI or literal".into()),
+        })),
+        "LANG" => Term::Literal(Literal::new_simple_literal(
+            literal()?.language().unwrap_or_default(),
+        )),
+        "DATATYPE" => Term::NamedNode(literal()?.datatype().into_owned()),
+        "ISIRI" | "ISURI" => boolean(t.is_named_node()),
+        "ISBLANK" => boolean(t.is_blank_node()),
+        "ISLITERAL" => boolean(t.is_literal()),
+        "ISNUMERIC" => boolean(matches!(t, Term::Literal(l) if
+            sparkles_core::sparql::value::Value::from_literal(l).is_numeric() && sparkles_core::xsd::is_valid(l))),
+        "SAMETERM" => {
+            let Some(other) = args.get(1).and_then(Option::as_ref) else {
+                return Ok(None);
+            };
+            boolean(t == other)
+        }
+        _ => return Err(format!("unknown term function <{iri}>")),
+    }))
 }
 
 /// Call function `iri` with its arguments: for each parameter of the table, its values
@@ -498,11 +668,74 @@ pub fn call(iri: &str, args: &[Vec<String>]) -> Result<Vec<Cell<'static>>, Strin
         });
     }
     if let Some(name) = iri.strip_prefix(SPK) {
-        if name != "CONCAT" && a(0).is_none() {
+        if term_function(iri) {
+            let terms: Vec<_> = args
+                .iter()
+                .map(|values| {
+                    values
+                        .first()
+                        .map(|s| oxrdf::Literal::new_simple_literal(s.as_str()).into())
+                })
+                .collect();
+            return Ok(call_terms(iri, &terms)?
+                .into_iter()
+                .map(|term| {
+                    let cell = lexical(&term);
+                    Cell {
+                        lex: Cow::Owned(cell.lex.into_owned()),
+                        dt: cell.dt,
+                    }
+                })
+                .collect());
+        }
+        if !matches!(name, "CONCAT" | "COALESCE") && a(0).is_none() {
             return Ok(Vec::new());
         }
         let s0 = || need(0);
         return Ok(match name {
+            "YEAR" | "MONTH" | "DAY" | "HOURS" | "MINUTES" | "SECONDS" | "TIMEZONE" | "TZ" => {
+                vec![temporal(name, s0()?)?]
+            }
+            "SHA384" => vec![text(hexdigest::<sha2::Sha384>(s0()?))],
+            "LANGMATCHES" => vec![boolean(sparkles_core::sparql::expr::lang_matches(
+                s0()?,
+                need(1)?,
+            ))],
+            "STRLANG" | "STRDT" => {
+                let l = if name == "STRLANG" {
+                    oxrdf::Literal::new_language_tagged_literal(s0()?, need(1)?)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    oxrdf::Literal::new_typed_literal(
+                        s0()?,
+                        oxrdf::NamedNode::new(need(1)?).map_err(|e| e.to_string())?,
+                    )
+                };
+                vec![Cell {
+                    lex: Cow::Owned(l.value().to_owned()),
+                    dt: Dt::of_literal(&l),
+                }]
+            }
+            "REGEX" => {
+                let re = sparkles_core::sparql::expr::compile_regex(need(1)?, a(2).unwrap_or(""))
+                    .map_err(|_| "invalid REGEX pattern or flags")?;
+                vec![boolean(re.is_match(s0()?))]
+            }
+            "COALESCE" => args
+                .iter()
+                .find_map(|v| v.first())
+                .cloned()
+                .map(text)
+                .into_iter()
+                .collect(),
+            "IF" => {
+                let index = match s0()? {
+                    "true" | "1" => 1,
+                    "false" | "0" => 2,
+                    _ => return Err("IF needs a boolean condition".into()),
+                };
+                a(index).map(|s| text(s.to_owned())).into_iter().collect()
+            }
             "UCASE" => vec![text(s0()?.to_uppercase())],
             "LCASE" => vec![text(s0()?.to_lowercase())],
             "STRLEN" => vec![int(s0()?.chars().count() as i64)],
@@ -661,6 +894,51 @@ mod tests {
             .into_iter()
             .map(|c| c.lex.into_owned())
             .collect()
+    }
+
+    #[test]
+    fn temporal_and_term_functions() {
+        assert_eq!(SPK_FUNCTIONS.len(), 45);
+        assert_eq!(table().len(), 73);
+        let f = |k: &str| format!("{SPK}{k}");
+        let date = &["2024-02-29T13:04:05.75-05:30"][..];
+        for (k, v) in [
+            ("YEAR", "2024"),
+            ("MONTH", "2"),
+            ("DAY", "29"),
+            ("HOURS", "13"),
+            ("MINUTES", "4"),
+            ("SECONDS", "5.75"),
+            ("TZ", "-05:30"),
+            ("TIMEZONE", "-PT5H30M"),
+        ] {
+            assert!(lookup(&f(k)).is_some());
+            assert_eq!(one(&f(k), &[date]), [v]);
+        }
+        assert_eq!(one(&f("TZ"), &[&["2020-01-01"]]), [""]);
+        assert!(call(&f("TIMEZONE"), &[vec!["2020-01-01".into()]]).is_err());
+        assert_eq!(one(&f("REGEX"), &[&["ABC"], &["^ab"], &["i"]]), ["true"]);
+        assert_eq!(one(&f("LANGMATCHES"), &[&["en-US"], &["EN"]]), ["true"]);
+        assert_eq!(one(&f("BOUND"), &[&[]]), ["false"]);
+        assert!(call(&f("YEAR"), &[vec!["12:30:01".into()]]).is_err());
+        assert!(call(&f("MINUTES"), &[vec!["2024-03-21".into()]]).is_err());
+        let args = [
+            Some(oxrdf::Literal::from(5i64).into()),
+            Some(oxrdf::Literal::new_simple_literal("5").into()),
+        ];
+        assert_eq!(
+            call_terms(&f("ISNUMERIC"), &args).unwrap(),
+            Some(oxrdf::Literal::from(true).into())
+        );
+        assert_eq!(
+            call_terms(&f("SAMETERM"), &args).unwrap(),
+            Some(oxrdf::Literal::from(false).into())
+        );
+        assert_eq!(
+            call_terms(&f("DATATYPE"), &args).unwrap(),
+            Some(oxrdf::vocab::xsd::INTEGER.into_owned().into())
+        );
+        assert!(call(&f("STRLANG"), &[vec!["x".into()], vec!["bad tag".into()]]).is_err());
     }
 
     #[test]

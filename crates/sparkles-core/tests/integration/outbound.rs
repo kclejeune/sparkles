@@ -924,3 +924,49 @@ fn service_blank_nodes_are_the_endpoints_own() {
         "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>"
     );
 }
+
+/// Exercise the exact document reader used by imports=fetch. The peer sends
+/// a partial body, then stalls. A cancelled request must never return a
+/// publishable document, even if the peer subsequently completes the body.
+#[test]
+fn cancelled_import_discards_a_stalled_document() {
+    use sparkles_core::outbound::{DocumentFailure, RequestBudget, fetch_document_until};
+    use std::sync::{atomic::AtomicBool, mpsc};
+
+    let server = Server::start(|_| {
+        vec![
+            Step::Write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n#".to_vec(),
+            ),
+            Step::Sleep(Duration::from_secs(1)),
+            Step::Write(b"\n".to_vec()),
+        ]
+    });
+    let policy = OutboundPolicy {
+        request_timeout: Duration::from_secs(10),
+        timeout: Duration::from_secs(10),
+        ..private_ok()
+    };
+    let budget = RequestBudget::new(&policy);
+    let seen = budget.clone();
+    let (ready, partial) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let abort = Arc::new(move || {
+        let cancelled = flag.load(Ordering::Acquire);
+        if seen.bytes() == 1 {
+            let _ = ready.send(());
+        }
+        cancelled.then_some(true)
+    });
+    let url = server.url("/import.ttl");
+    let fetch = std::thread::spawn(move || {
+        fetch_document_until(&policy, &budget, &url, "text/turtle", None, Some(abort))
+    });
+    partial.recv_timeout(Duration::from_secs(5)).unwrap();
+    let start = Instant::now();
+    cancel.store(true, Ordering::Release);
+    let result = fetch.join().unwrap();
+    eprintln!("stalled import cancellation took {:?}", start.elapsed());
+    assert!(matches!(result, Err(DocumentFailure::Cancelled)));
+}

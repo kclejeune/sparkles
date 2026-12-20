@@ -1429,14 +1429,8 @@ impl Gen<'_> {
     ) -> Result<()> {
         match &t.value {
             CValue::Const(c) => {
-                let s = match c {
-                    Term::NamedNode(n) => n.as_str().to_string(),
-                    Term::BlankNode(b) => b.as_str().to_string(),
-                    Term::Literal(l) => l.value().to_string(),
-                    #[allow(unreachable_patterns)]
-                    _ => c.to_string(),
-                };
-                out.push((s, Nat::Str));
+                let cell = functions::lexical(c);
+                out.push((cell.lex.into_owned(), cell.dt));
             }
             CValue::Ref(i) => {
                 let mut cells = Vec::new();
@@ -1506,6 +1500,13 @@ impl Gen<'_> {
             }
             CValue::Fn(iri, args) => {
                 let n = args.iter().map(|(k, _)| k + 1).max().unwrap_or(0);
+                if Self::returns_term(iri) {
+                    if let Some(term) = self.function_term(t, iri, args, row, map)? {
+                        let cell = functions::lexical(&term);
+                        out.push((cell.lex.into_owned(), cell.dt));
+                    }
+                    return Ok(());
+                }
                 let mut vals: Vec<Vec<String>> = vec![Vec::new(); n];
                 for (k, a) in args {
                     let mut v = Vec::new();
@@ -1524,6 +1525,59 @@ impl Gen<'_> {
         Ok(())
     }
 
+    fn returns_term(iri: &str) -> bool {
+        functions::term_function(iri)
+            || matches!(iri.strip_prefix(functions::SPK), Some("IF" | "COALESCE"))
+    }
+
+    /// Evaluate the selected parameter's entire term map, including any
+    /// language or datatype map. Unselected IF arms must never be evaluated.
+    fn function_term(
+        &mut self,
+        t: &CTerm,
+        iri: &str,
+        args: &[(usize, CTerm)],
+        row: &dyn Row,
+        map: &str,
+    ) -> Result<Option<Term>> {
+        let n = args.iter().map(|(k, _)| k + 1).max().unwrap_or(0);
+        let mut first = |index| -> Result<Option<Term>> {
+            for (_, arg) in args.iter().filter(|(k, _)| *k == index) {
+                let mut terms = Vec::new();
+                self.terms(arg, row, map, &mut terms)?;
+                if let Some(v) = terms.into_iter().next() {
+                    return Ok(Some(v));
+                }
+            }
+            Ok(None)
+        };
+        match iri.strip_prefix(functions::SPK) {
+            Some("IF") => {
+                let Some(condition) = first(0)? else {
+                    return Ok(None);
+                };
+                match functions::lexical(&condition).lex.as_ref() {
+                    "true" | "1" => first(1),
+                    "false" | "0" => first(2),
+                    _ => Err(data_error(map, row, t, "IF needs a boolean condition")),
+                }
+            }
+            Some("COALESCE") => {
+                for k in 0..n {
+                    match first(k) {
+                        Ok(None) | Err(Error::Invalid(_)) => continue,
+                        other => return other,
+                    }
+                }
+                Ok(None)
+            }
+            _ => {
+                let terms = (0..n).map(first).collect::<Result<Vec<_>>>()?;
+                functions::call_terms(iri, &terms).map_err(|e| data_error(map, row, t, e))
+            }
+        }
+    }
+
     /// The terms a term map generates for a row.
     fn terms(&mut self, t: &CTerm, row: &dyn Row, map: &str, out: &mut Vec<Term>) -> Result<()> {
         if let CValue::Const(c) = &t.value {
@@ -1533,6 +1587,15 @@ impl Gen<'_> {
                 out.push(c.clone());
                 return Ok(());
             }
+        }
+        if let CValue::Fn(iri, args) = &t.value
+            && Self::returns_term(iri)
+            && t.tt == TermType::Literal
+            && t.dt.is_none()
+            && t.lang.is_none()
+        {
+            out.extend(self.function_term(t, iri, args, row, map)?);
+            return Ok(());
         }
         let mut vals = Vec::new();
         self.values(t, row, map, &mut vals)?;

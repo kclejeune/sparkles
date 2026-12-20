@@ -616,3 +616,86 @@ async fn r2rml_mappings_read_the_servers_connections() {
         1
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn queued_mapping_returns_a_cancellable_task_and_does_not_publish_on_cancel() {
+    use std::time::Duration;
+    let s = server();
+    let r = send(
+        &s.app,
+        req(
+            "PUT",
+            "/$/mappings/ds/people",
+            Some("application/yaml"),
+            ONE_TABLE,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    s.state.task_queue.set_max(1);
+    let (release, wait) = std::sync::mpsc::channel();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    s.state.start_task("hold", "ds", move |_| {
+        wait.recv_timeout(Duration::from_secs(30))?;
+        let _ = finished.send(());
+        Ok("released".into())
+    });
+    let parts = [("file", Some("people.csv"), PEOPLE)];
+    let r = send(&s.app, multipart("/ds/mappings/people/run", &parts)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let task = r.json();
+    assert_eq!(task["kind"], "mapping");
+    assert_eq!(task["state"], "queued");
+    let path = format!("/$/tasks/{}", task["id"].as_str().unwrap());
+    let r = send(&s.app, req("DELETE", &path, None, "")).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    assert_eq!(r.json()["state"], "cancelled");
+    release.send(()).unwrap();
+    done.await.unwrap();
+    let r = send(&s.app, req("GET", "/$/mappings/ds/people", None, "")).await;
+    assert!(r.json()["lastRun"].is_null());
+    assert_eq!(
+        select_rows(&s.app, "SELECT * { ?s <http://ex.org/name> ?o }").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn stored_template_keeps_lookup_nodes_and_scopes_fresh_nodes() {
+    let s = server();
+    let r = send(
+        &s.app,
+        req(
+            "POST",
+            "/ds/data",
+            Some("text/turtle"),
+            "[] <urn:code> \"A\" .",
+        ),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let template =
+        "CONSTRUCT { ?c <urn:related> [ <urn:value> ?id ] } WHERE { ?c <urn:code> ?code }";
+    let r = send(
+        &s.app,
+        req(
+            "PUT",
+            "/$/mappings/ds/link",
+            Some("application/sparql-query"),
+            template,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let parts = [
+        ("file", Some("a.csv"), "id,code\n1,A\n"),
+        ("file", Some("b.csv"), "id,code\n2,A\n"),
+    ];
+    for (params, expected) in [("&dryRun=true", 0), ("", 2), ("&mode=replace", 2)] {
+        let url = format!("/ds/mappings/link/run?lookup=true&graph=urn:links{params}");
+        let r = send(&s.app, multipart(&url, &parts)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let q = r#"SELECT DISTINCT ?fresh { ?country <urn:code> "A" . GRAPH <urn:links> { ?country <urn:related> ?fresh . ?fresh <urn:value> ?id } }"#;
+        assert_eq!(select_rows(&s.app, q).await, expected);
+    }
+}

@@ -52,7 +52,81 @@ impl JsonSource {
     }
 }
 
+/// Consume each event once. The DOM stores indices into an owned number
+/// table so the input buffer can be released before JSONPath evaluation.
+fn document(
+    bytes: &[u8],
+    opts: &RunOptions,
+    location: impl Fn() -> String,
+) -> Result<(J, Vec<Box<str>>)> {
+    use json_event_parser::{JsonEvent, SliceJsonParser};
+    enum Frame {
+        Array(Vec<J>),
+        Object(serde_json::Map<String, J>, Option<String>),
+    }
+    let invalid = |message: &str| Error::invalid(format!("{}: {message}", location()));
+    let mut parser = SliceJsonParser::new(bytes);
+    let mut numbers = Vec::new();
+    let mut stack = Vec::new();
+    let mut root = None;
+    for i in 0usize.. {
+        if i.is_multiple_of(1024)
+            && let Some(check) = &opts.check
+        {
+            check()?;
+        }
+        let event = parser.parse_next().map_err(|e| invalid(&e.to_string()))?;
+        let value = match event {
+            JsonEvent::StartArray | JsonEvent::StartObject => {
+                if stack.len() >= 128 {
+                    return Err(invalid("JSON recursion limit exceeded"));
+                }
+                stack.push(if matches!(event, JsonEvent::StartArray) {
+                    Frame::Array(Vec::new())
+                } else {
+                    Frame::Object(serde_json::Map::new(), None)
+                });
+                continue;
+            }
+            JsonEvent::ObjectKey(key) => {
+                let Some(Frame::Object(_, pending)) = stack.last_mut() else {
+                    return Err(invalid("unexpected object key"));
+                };
+                *pending = Some(key.into_owned());
+                continue;
+            }
+            JsonEvent::EndArray | JsonEvent::EndObject => match stack.pop() {
+                Some(Frame::Array(items)) => J::Array(items),
+                Some(Frame::Object(fields, _)) => J::Object(fields),
+                None => return Err(invalid("unexpected end of container")),
+            },
+            JsonEvent::String(s) => J::String(s.into_owned()),
+            JsonEvent::Boolean(b) => J::Bool(b),
+            JsonEvent::Null => J::Null,
+            JsonEvent::Number(token) => {
+                let index = numbers.len();
+                numbers.push(token.into_owned().into_boxed_str());
+                J::from(index)
+            }
+            JsonEvent::Eof => break,
+        };
+        match stack.last_mut() {
+            Some(Frame::Array(items)) => items.push(value),
+            Some(Frame::Object(fields, key)) => {
+                fields.insert(
+                    key.take().ok_or_else(|| invalid("missing object key"))?,
+                    value,
+                );
+            }
+            None if root.is_none() => root = Some(value),
+            None => return Err(invalid("multiple JSON values")),
+        }
+    }
+    Ok((root.ok_or_else(|| invalid("missing JSON value"))?, numbers))
+}
+
 struct JsonRow<'r> {
+    numbers: &'r [Box<str>],
     node: &'r J,
     refs: &'r [JPath],
     names: &'r [String],
@@ -61,7 +135,11 @@ struct JsonRow<'r> {
 
 /// The value of a JSON node: none for `null`. An array or an object is not a value
 /// (RML-Core): a reference selects the items of an array with `[*]`.
-fn push<'a>(v: &'a J, out: &mut Vec<Cell<'a>>) -> std::result::Result<(), ()> {
+fn push<'a>(
+    v: &'a J,
+    numbers: &'a [Box<str>],
+    out: &mut Vec<Cell<'a>>,
+) -> std::result::Result<(), ()> {
     match v {
         J::Null => {}
         J::Bool(b) => out.push(Cell {
@@ -69,12 +147,16 @@ fn push<'a>(v: &'a J, out: &mut Vec<Cell<'a>>) -> std::result::Result<(), ()> {
             dt: Dt::Boolean,
         }),
         J::Number(n) => {
-            // serde_json keeps an integer exactly and reads every other number as a
-            // double, whose printed form may differ from the source's (ROADMAP item 239)
-            let lex = n.to_string();
-            let dt = if n.is_f64() { Dt::Double } else { Dt::Integer };
+            let lex = numbers[n.as_u64().unwrap() as usize].as_ref();
+            let dt = if lex.contains(['e', 'E']) {
+                Dt::Double
+            } else if lex.contains('.') {
+                Dt::Decimal
+            } else {
+                Dt::Integer
+            };
             out.push(Cell {
-                lex: Cow::Owned(lex),
+                lex: Cow::Borrowed(lex),
                 dt,
             });
         }
@@ -86,8 +168,8 @@ fn push<'a>(v: &'a J, out: &mut Vec<Cell<'a>>) -> std::result::Result<(), ()> {
 
 impl Row for JsonRow<'_> {
     fn get<'a>(&'a self, r: usize, out: &mut Vec<Cell<'a>>) -> Result<()> {
-        for v in self.refs[r].select(self.node) {
-            if push(v, out).is_err() {
+        for v in self.refs[r].select_with_numbers(self.node, self.numbers) {
+            if push(v, self.numbers, out).is_err() {
                 return Err(Error::invalid(format!(
                     "{}: the reference {:?} selects a JSON {}, not a value; select the items of an array with [*]",
                     (self.pos)(),
@@ -112,10 +194,12 @@ impl RowSource for JsonSource {
         let mut n = 0u64;
         if self.lines {
             let mut r = std::io::BufReader::with_capacity(1 << 20, input);
-            let mut line = String::new();
             let mut ln = 0u64;
             loop {
-                line.clear();
+                if let Some(check) = &self.opts.check {
+                    check()?;
+                }
+                let mut line = String::new();
                 if r.read_line(&mut line).map_err(io)? == 0 {
                     break;
                 }
@@ -123,9 +207,11 @@ impl RowSource for JsonSource {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let doc: J = serde_json::from_str(&line)
-                    .map_err(|e| Error::invalid(format!("{}: line {ln}: {e}", self.name)))?;
-                for node in self.iterator.select(&doc) {
+                let (doc, numbers) = document(line.as_bytes(), &self.opts, || {
+                    format!("{}: line {ln}", self.name)
+                })?;
+                drop(line);
+                for node in self.iterator.select_with_numbers(&doc, &numbers) {
                     n += 1;
                     if n.is_multiple_of(65_536)
                         && let Some(c) = &self.opts.check
@@ -135,6 +221,7 @@ impl RowSource for JsonSource {
                     let k = n;
                     let pos = || format!("{}, line {ln}, iteration {k}", self.name);
                     f(&JsonRow {
+                        numbers: &numbers,
                         node,
                         refs: &self.refs,
                         names: &self.names,
@@ -147,7 +234,18 @@ impl RowSource for JsonSource {
         let limit = self.opts.max_json_bytes;
         let mut bytes = Vec::new();
         use std::io::Read;
-        input.take(limit + 1).read_to_end(&mut bytes).map_err(io)?;
+        let mut reader = input.take(limit.saturating_add(1));
+        let mut buffer = [0u8; 65536];
+        loop {
+            if let Some(check) = &self.opts.check {
+                check()?;
+            }
+            let read = reader.read(&mut buffer).map_err(io)?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+        }
         if bytes.len() as u64 > limit {
             return Err(Error::invalid(format!(
                 "{}: the JSON document is larger than {}; JSON Lines is read one line at a time, or raise --max-json-mb",
@@ -155,10 +253,9 @@ impl RowSource for JsonSource {
                 sparkles_core::error::human_bytes(limit)
             )));
         }
-        let doc: J = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::invalid(format!("{}: not JSON: {e}", self.name)))?;
+        let (doc, numbers) = document(&bytes, &self.opts, || format!("{}: not JSON", self.name))?;
         drop(bytes);
-        for node in self.iterator.select(&doc) {
+        for node in self.iterator.select_with_numbers(&doc, &numbers) {
             n += 1;
             if n.is_multiple_of(65_536)
                 && let Some(c) = &self.opts.check
@@ -168,6 +265,7 @@ impl RowSource for JsonSource {
             let k = n;
             let pos = || format!("{}, iteration {k}", self.name);
             f(&JsonRow {
+                numbers: &numbers,
                 node,
                 refs: &self.refs,
                 names: &self.names,
@@ -175,5 +273,39 @@ impl RowSource for JsonSource {
             })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn json_events_check_cancellation_within_one_document() {
+        let checked = AtomicBool::new(false);
+        let options = RunOptions {
+            check: Some(Arc::new(move || {
+                if checked.swap(true, Ordering::Relaxed) {
+                    return Err(Error::Cancelled);
+                }
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let input = format!("[{}0]", "0,".repeat(1024));
+        assert!(matches!(
+            document(input.as_bytes(), &options, String::new),
+            Err(Error::Cancelled)
+        ));
+        for invalid in ["[", "{} []", "", "{\"x\":}", "1."] {
+            assert!(
+                document(invalid.as_bytes(), &Default::default(), String::new).is_err(),
+                "{invalid}"
+            );
+        }
     }
 }

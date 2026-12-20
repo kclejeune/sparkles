@@ -7,6 +7,8 @@
 //! read and fail with a message.
 
 use serde_json::Value as J;
+use std::borrow::Cow;
+use std::cmp::Ordering;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Path {
@@ -41,6 +43,7 @@ enum Filter {
 enum Operand {
     Path(Path),
     Lit(J),
+    Number(Box<str>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,6 +74,12 @@ impl Path {
 
     /// The nodes the path selects from `root`, in document order.
     pub fn select<'a>(&self, root: &'a J) -> Vec<&'a J> {
+        self.select_with_numbers(root, &[])
+    }
+
+    /// Mapping sources store indexes into a lexical table in numeric nodes.
+    /// Resolve them only for comparisons, never for the emitted cells.
+    pub(super) fn select_with_numbers<'a>(&self, root: &'a J, numbers: &[Box<str>]) -> Vec<&'a J> {
         let mut cur = vec![root];
         for seg in &self.segs {
             let mut next = Vec::new();
@@ -78,7 +87,7 @@ impl Path {
                 Seg::Child(sels) => {
                     for n in &cur {
                         for s in sels {
-                            apply(s, n, &mut next);
+                            apply(s, n, &mut next, numbers);
                         }
                     }
                 }
@@ -88,7 +97,7 @@ impl Path {
                         descendants(n, &mut all);
                         for d in all {
                             for s in sels {
-                                apply(s, d, &mut next);
+                                apply(s, d, &mut next, numbers);
                             }
                         }
                     }
@@ -114,7 +123,7 @@ fn descendants<'a>(n: &'a J, out: &mut Vec<&'a J>) {
     }
 }
 
-fn apply<'a>(s: &Sel, n: &'a J, out: &mut Vec<&'a J>) {
+fn apply<'a>(s: &Sel, n: &'a J, out: &mut Vec<&'a J>, numbers: &[Box<str>]) {
     match s {
         Sel::Name(k) => {
             if let J::Object(o) = n
@@ -167,7 +176,7 @@ fn apply<'a>(s: &Sel, n: &'a J, out: &mut Vec<&'a J>) {
                 _ => Vec::new(),
             };
             for k in kids {
-                if test(f, k) {
+                if test(f, k, numbers) {
                     out.push(k);
                 }
             }
@@ -175,49 +184,125 @@ fn apply<'a>(s: &Sel, n: &'a J, out: &mut Vec<&'a J>) {
     }
 }
 
-fn test(f: &Filter, n: &J) -> bool {
+fn test(f: &Filter, n: &J, numbers: &[Box<str>]) -> bool {
     match f {
-        Filter::Or(a, b) => test(a, n) || test(b, n),
-        Filter::And(a, b) => test(a, n) && test(b, n),
-        Filter::Not(a) => !test(a, n),
-        Filter::Exists(p) => !p.select(n).is_empty(),
+        Filter::Or(a, b) => test(a, n, numbers) || test(b, n, numbers),
+        Filter::And(a, b) => test(a, n, numbers) && test(b, n, numbers),
+        Filter::Not(a) => !test(a, n, numbers),
+        Filter::Exists(p) => !p.select_with_numbers(n, numbers).is_empty(),
         Filter::Cmp(a, op, b) => {
-            let one = |o: &Operand| -> Option<J> {
-                match o {
-                    Operand::Lit(v) => Some(v.clone()),
-                    Operand::Path(p) => {
-                        let v = p.select(n);
-                        (v.len() == 1).then(|| v[0].clone())
-                    }
-                }
-            };
-            let (x, y) = (one(a), one(b));
+            use std::cmp::Ordering::*;
+            let selected = |o| one(o, n, numbers);
+            let order = compare(selected(a), selected(b));
             match op {
-                Op::Eq => eq(x.as_ref(), y.as_ref()),
-                Op::Ne => !eq(x.as_ref(), y.as_ref()),
-                Op::Lt => lt(x.as_ref(), y.as_ref()),
-                Op::Le => lt(x.as_ref(), y.as_ref()) || eq(x.as_ref(), y.as_ref()),
-                Op::Gt => lt(y.as_ref(), x.as_ref()),
-                Op::Ge => lt(y.as_ref(), x.as_ref()) || eq(x.as_ref(), y.as_ref()),
+                Op::Eq => order == Some(Equal),
+                Op::Ne => order != Some(Equal),
+                Op::Lt => order == Some(Less),
+                Op::Le => matches!(order, Some(Less | Equal)),
+                Op::Gt => order == Some(Greater),
+                Op::Ge => matches!(order, Some(Greater | Equal)),
             }
         }
     }
 }
 
-fn eq(a: Option<&J>, b: Option<&J>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(J::Number(x)), Some(J::Number(y))) => x.as_f64() == y.as_f64(),
-        (Some(x), Some(y)) => x == y,
-        _ => false,
+// Keep the original spelling on both sides of a comparison, including
+// numbers reached through nested arrays and objects.
+enum Node<'a> {
+    Number(Cow<'a, str>),
+    Value(&'a J, &'a [Box<str>]),
+}
+
+fn node<'a>(v: &'a J, numbers: &'a [Box<str>]) -> Node<'a> {
+    match v {
+        J::Number(n) if numbers.is_empty() => Node::Number(Cow::Owned(n.to_string())),
+        J::Number(n) => Node::Number(Cow::Borrowed(&numbers[n.as_u64().unwrap() as usize])),
+        _ => Node::Value(v, numbers),
     }
 }
 
-fn lt(a: Option<&J>, b: Option<&J>) -> bool {
-    match (a, b) {
-        (Some(J::Number(x)), Some(J::Number(y))) => x.as_f64() < y.as_f64(),
-        (Some(J::String(x)), Some(J::String(y))) => x < y,
-        _ => false,
+fn one<'a>(operand: &'a Operand, n: &'a J, numbers: &'a [Box<str>]) -> Option<Node<'a>> {
+    match operand {
+        Operand::Lit(v) => Some(node(v, &[])),
+        Operand::Number(v) => Some(Node::Number(Cow::Borrowed(v))),
+        Operand::Path(p) => match p.select_with_numbers(n, numbers).as_slice() {
+            [v] => Some(node(v, numbers)),
+            _ => None,
+        },
+    }
+}
+
+// Compare validated decimal tokens without expanding exponents or rounding
+// the significands. The decimal point is implicit after the first digit.
+fn numeric_order(a: &str, b: &str) -> Ordering {
+    fn parts(s: &str) -> (i8, i128, &str, &str) {
+        let (m, e) = s.split_once(['e', 'E']).unwrap_or((s, ""));
+        let unsigned = m.trim_start_matches('-');
+        let digits = unsigned.trim_start_matches(['0', '.']);
+        if digits.is_empty() {
+            return (0, 0, "", "");
+        }
+        let leading = &unsigned[..unsigned.len() - digits.len()];
+        let point = unsigned.find('.').unwrap_or(unsigned.len());
+        let shift = point as i128 - leading.len() as i128 + i128::from(leading.contains('.'));
+        (
+            if m.starts_with('-') { -1 } else { 1 },
+            shift,
+            digits.trim_end_matches(['0', '.']),
+            e,
+        )
+    }
+    // Subtract the exponents digit by digit, so even very long exponents
+    // with a small difference compare exactly. Once their difference
+    // saturates, no significand length can change its sign.
+    fn exponent_delta(a: &str, b: &str) -> i128 {
+        fn digits(s: &str, width: usize) -> impl Iterator<Item = i128> + '_ {
+            let sign = if s.starts_with('-') { -1 } else { 1 };
+            let s = s.trim_start_matches(['+', '-']);
+            std::iter::repeat_n(0, width - s.len())
+                .chain(s.bytes().map(move |c| sign * i128::from(c - b'0')))
+        }
+        let width = a.len().max(b.len());
+        digits(a, width)
+            .zip(digits(b, width))
+            .fold(0i128, |d, (x, y)| {
+                d.saturating_mul(10).saturating_add(x - y)
+            })
+    }
+    let (sa, pa, ma, ea) = parts(a);
+    let (sb, pb, mb, eb) = parts(b);
+    if sa != sb || sa == 0 {
+        return sa.cmp(&sb);
+    }
+    let order = exponent_delta(ea, eb)
+        .saturating_add(pa - pb)
+        .cmp(&0)
+        .then_with(|| {
+            ma.bytes()
+                .filter(|&c| c != b'.')
+                .cmp(mb.bytes().filter(|&c| c != b'.'))
+        });
+    if sa < 0 { order.reverse() } else { order }
+}
+
+fn compare(a: Option<Node<'_>>, b: Option<Node<'_>>) -> Option<Ordering> {
+    use Ordering::Equal;
+    let (x, xs, y, ys) = match (a, b) {
+        (None, None) => return Some(Equal),
+        (Some(Node::Number(u)), Some(Node::Number(v))) => return Some(numeric_order(&u, &v)),
+        (Some(Node::Value(x, xs)), Some(Node::Value(y, ys))) => (x, xs, y, ys),
+        _ => return None,
+    };
+    let equal = |u: &J, v: &J| compare(Some(node(u, xs)), Some(node(v, ys))) == Some(Equal);
+    match (x, y) {
+        (J::String(u), J::String(v)) => Some(u.cmp(v)),
+        (J::Array(u), J::Array(v)) => {
+            (u.len() == v.len() && u.iter().zip(v).all(|(a, b)| equal(a, b))).then_some(Equal)
+        }
+        (J::Object(u), J::Object(v)) => (u.len() == v.len()
+            && u.iter().all(|(k, a)| v.get(k).is_some_and(|b| equal(a, b))))
+        .then_some(Equal),
+        _ => (x == y).then_some(Equal),
     }
 }
 
@@ -522,7 +607,7 @@ impl P<'_> {
         let Some(op) = op else {
             return match a {
                 Operand::Path(p) => Ok(Filter::Exists(p)),
-                Operand::Lit(_) => Err(self.err("a literal is not a test")),
+                Operand::Lit(_) | Operand::Number(_) => Err(self.err("a literal is not a test")),
             };
         };
         self.i += if matches!(op, Op::Lt | Op::Gt) { 1 } else { 2 };
@@ -544,8 +629,8 @@ impl P<'_> {
                     self.i += 1;
                 }
                 let t = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("");
-                serde_json::from_str::<J>(t)
-                    .map(Operand::Lit)
+                serde_json::from_str::<&serde_json::value::RawValue>(t)
+                    .map(|_| Operand::Number(t.into()))
                     .map_err(|_| self.err("not a number"))
             }
             _ => {
@@ -577,6 +662,34 @@ mod tests {
             .into_iter()
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn numeric_comparisons_keep_all_significant_digits() {
+        for (a, b) in [
+            ("-2e400", "-1e400"),
+            ("-0.0001", "0"),
+            ("9007199254740992", "9007199254740993"),
+            ("1e400", "2e400"),
+            (
+                "1e999999999999999999999999999999999999999999",
+                "1e1000000000000000000000000000000000000000000",
+            ),
+        ] {
+            assert_eq!(numeric_order(a, b), Ordering::Less);
+            assert_eq!(numeric_order(b, a), Ordering::Greater);
+        }
+        for (a, b) in [
+            ("-0.00", "0e55"),
+            ("1.234", "1234e-3"),
+            ("-0.03", "-3.00E-2"),
+            (
+                "1e500000000000000000000000000000000000000002",
+                "100e500000000000000000000000000000000000000000",
+            ),
+        ] {
+            assert_eq!(numeric_order(a, b), Ordering::Equal);
+        }
     }
 
     #[test]
