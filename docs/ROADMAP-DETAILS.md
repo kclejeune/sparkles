@@ -114,7 +114,7 @@ kept-path costs in item 1754, the encoder and demand-closure costs in 1195 and
 layout-only query entries in 1754 and the F24 EL/Horn layout ledger in 1028
 remain intact for post-merge re-baseline in Wave G.
 
-After the delivery checks, Waves D through F deliver **180 active v1 items**
+After the delivery checks, Waves D through F deliver **179 active v1 items**
 organized into **31 conflict-free workstreams** (`D1`–`D4`, `D6`–`D11`,
 `E1`–`E12`, `F1`–`F9`) across **9 parallel execution batches**. Wave G holds
 **310 evidence-gated post-release items** and the deferred tail phases of
@@ -730,7 +730,8 @@ incremental execution exists.
 flowchart TD
     I17["17 · Incremental views"] --> A["340 · F22 Phase 3 incremental analyses"]
     W["Write-path competitive work"] --> L8["421 · Commit-time table views"]
-    L8 --> L9["422 · Commit-time graph views"]
+    L7["420 · Asynchronous graph views"] --> L9["422 · Commit-time graph views"]
+    L8 --> L9
     D["66 · Replicas and recovery"] --> S["66 · Synchronous replication and fenced failover"]
 ```
 
