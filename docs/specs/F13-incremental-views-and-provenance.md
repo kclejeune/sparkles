@@ -1995,6 +1995,13 @@ prove stable, and protections whose patterns use `MIN` or `MAX` were also refuse
 containment until item 1347 added build-time mask snapshot containment (see
 [Global caps, lazy streaming and snapshot containment](#global-caps-lazy-streaming-and-snapshot-containment)).
 
+### Reasoner witness memory
+
+The reasoner charges support and node capacity before growth, including spare
+slots and the old allocation during a move. Reverse indexes retain their
+physical bucket charge across deletions. The [F18 witness outcome](F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416)
+describes maintenance and rollback.
+
 ### Global caps, lazy streaming and snapshot containment
 
 Wave D7 (`b38dc82ea`: `329b2b1e3`, `ad519cf43`) closed items 224, 430, 507, 545, 1346,

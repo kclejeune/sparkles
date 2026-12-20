@@ -373,10 +373,6 @@ fn completeness_status_retains_both_fallbacks_and_partials() {
         FallbackKind::UnactivatedEvidenceProfile,
         "unactivated store",
     );
-    status.add_fallback(
-        FallbackKind::LegacyReviewedOnlyHideInferred,
-        "legacy reviewedOnly",
-    );
     status.add_partial(
         PartialReason::MembersTruncated,
         Some("cluster cap reached".into()),
@@ -385,9 +381,8 @@ fn completeness_status_retains_both_fallbacks_and_partials() {
     assert!(status.is_fallback());
     assert!(status.is_partial());
     assert!(status.has_fallback(FallbackKind::UnactivatedEvidenceProfile));
-    assert!(status.has_fallback(FallbackKind::LegacyReviewedOnlyHideInferred));
     assert!(status.has_partial(PartialReason::MembersTruncated));
-    assert_eq!(status.fallbacks.len(), 2);
+    assert_eq!(status.fallbacks.len(), 1);
     assert_eq!(status.partials.len(), 1);
 }
 

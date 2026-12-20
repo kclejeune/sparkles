@@ -111,10 +111,8 @@ pub struct PolicySelection {
     pub review_policy: Option<PolicyTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matching_policy: Option<PolicyTarget>,
-    /// Require reviewed-only visibility over inferred data (boundary with F18 / item 18).
-    /// Until F13/416 reasoner witness filtering is active on the read path, this
-    /// conservatively hides the materialized inferred graph and discloses
-    /// [`FallbackKind::LegacyReviewedOnlyHideInferred`].
+    /// Require a complete visible proof rooted in accepted claim projections.
+    /// A named review policy limits proof inputs to that policy's output.
     #[serde(default)]
     pub reviewed_only: bool,
 }
@@ -1016,19 +1014,6 @@ pub fn prepare_read_contract(
         .map_or(req.preparation_bytes, |g| g.min(req.preparation_bytes));
     let preparation = Preparation::new(req.control.clone(), effective_bytes)?;
 
-    // Apply conservative F18 §7.2 reviewedOnly hiding of materialized inferences when
-    // requested; its fallback notice is recorded after any unactivated-profile notice so
-    // notice ordering stays deterministic.
-    let effective_access = if req.policies.reviewed_only {
-        let mut access = (*req.grants.access).clone();
-        access.read = access
-            .read
-            .without_iri(crate::access::triples::INFERRED_GRAPH);
-        Arc::new(access)
-    } else {
-        Arc::clone(&req.grants.access)
-    };
-
     let mut completeness = CompletenessStatus::complete();
     let (evidence_view, prepared_view, coordinates, commit_time_ms, configuration, authenticated) =
         match main
@@ -1039,8 +1024,16 @@ pub fn prepare_read_contract(
                 let coords = PinnedCoordinates::from_bound_view(&view);
                 let commit_ts = view.commit().timestamp_ms;
                 let config = view.configuration();
-                let prepared_view =
-                    view.prepare_read_only_view(Arc::clone(&effective_access), &preparation)?;
+                let access = Arc::clone(&req.grants.access);
+                let prepared_view = if req.policies.reviewed_only {
+                    view.prepare_reviewed_view(
+                        access,
+                        req.policies.review_policy.as_ref().map(|p| p.name.as_str()),
+                        &preparation,
+                    )?
+                } else {
+                    view.prepare_read_only_view(access, &preparation)?
+                };
                 (
                     Some(view),
                     prepared_view,
@@ -1056,11 +1049,17 @@ pub fn prepare_read_contract(
                     && req.policies.review_policy.is_none()
                     && req.policies.matching_policy.is_none() =>
             {
-                let (prepared_view, resolved, serving_branch) = prepare_bounded_view(
+                // An unactivated store cannot authenticate an acceptance support.
+                let prepare = if req.policies.reviewed_only {
+                    crate::access::contract::prepare_reviewed_bounded_view
+                } else {
+                    prepare_bounded_view
+                };
+                let (prepared_view, resolved, serving_branch) = prepare(
                     main.store(),
                     logical.store(),
                     &req.pin.at,
-                    Arc::clone(&effective_access),
+                    Arc::clone(&req.grants.access),
                     &preparation,
                 )?;
                 let commit_ts = resolved.commit.timestamp_ms;
@@ -1081,13 +1080,6 @@ pub fn prepare_read_contract(
             }
             Err(e) => return Err(e),
         };
-
-    if req.policies.reviewed_only {
-        completeness.add_fallback(
-            FallbackKind::LegacyReviewedOnlyHideInferred,
-            "reviewedOnly hid materialized inferences conservatively without F13 witness filtering",
-        );
-    }
 
     let (recorded_settings, settings_reservation, review_policy, matching_policy) =
         if let Some(ev_view) = &evidence_view {

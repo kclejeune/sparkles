@@ -3278,13 +3278,12 @@ fn materialize_admitted(
             !matches!(profile, Profile::ShaclAf(_))
                 && !extras.geo_default_geometry
                 && opts.analysis.is_none()
-                && opts.witnesses.is_none()
                 && !opts.inferred_change
                 && controls
                     .parity
                     .as_ref()
                     .is_none_or(|p| p.mode == contract::ParityMode::Off),
-            "layer storage requires an RDF rule profile without synthetic defaults, witnesses, analysis or signed change capture"
+            "layer storage requires an RDF rule profile without synthetic defaults, analysis or signed change capture"
         );
     } else {
         anyhow::ensure!(
@@ -3303,6 +3302,7 @@ fn materialize_admitted(
         None
     };
     let independent = if let Some(budget) = &layer_budget
+        && opts.witnesses.is_none()
         && *profile == Profile::OwlRl
         && extras.is_empty()
         && opts.same_as_compression

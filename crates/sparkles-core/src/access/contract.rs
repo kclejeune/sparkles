@@ -411,15 +411,45 @@ pub fn prepare_bounded_view(
     policy: Arc<GraphAccess>,
     preparation: &Preparation,
 ) -> Result<(PreparedView, Resolved, Uuid)> {
-    preparation.check()?;
-    let out = main.prepare_physical_read_with_metadata(
+    prepare_physical(
+        main,
         logical,
         at,
         policy,
         preparation,
-        true,
         super::triples::controlled::Binding::ReadOnly,
-    )?;
+    )
+}
+
+/// Physical fallback with no authenticated projection graphs.
+pub fn prepare_reviewed_bounded_view(
+    main: &Store,
+    logical: &Store,
+    at: &At,
+    policy: Arc<GraphAccess>,
+    preparation: &Preparation,
+) -> Result<(PreparedView, Resolved, Uuid)> {
+    prepare_physical(
+        main,
+        logical,
+        at,
+        policy,
+        preparation,
+        super::triples::controlled::Binding::Reviewed,
+    )
+}
+
+fn prepare_physical(
+    main: &Store,
+    logical: &Store,
+    at: &At,
+    policy: Arc<GraphAccess>,
+    preparation: &Preparation,
+    binding: super::triples::controlled::Binding,
+) -> Result<(PreparedView, Resolved, Uuid)> {
+    preparation.check()?;
+    let out =
+        main.prepare_physical_read_with_metadata(logical, at, policy, preparation, true, binding)?;
     preparation.check()?;
     Ok(out)
 }
@@ -1029,9 +1059,6 @@ pub enum FallbackKind {
     /// The dataset has no activated configuration history and the caller explicitly
     /// permitted a bounded physical snapshot read without policy configuration binding.
     UnactivatedEvidenceProfile,
-    /// `reviewedOnly` hid the inferred graph conservatively because F13/416 reasoner
-    /// witness filtering is not yet active on the read path (spec F18 §7.2).
-    LegacyReviewedOnlyHideInferred,
 }
 
 /// One fallback notice disclosed on a contract response.

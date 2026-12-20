@@ -1,13 +1,12 @@
 # F18: Explanations and entailment diffs
 
-> **Status:** implemented in part (Phases 1 and 2, and Phase 3 in part).
+> **Status:** implemented (Phases 1–3).
 >
 > **Phases:** Derivation trees, bounded why-not explanations, entailment diffs between
 > retained states and branch heads, write and merge previews, minimal justifications,
-> `inferences = "supported"` triple protections and Ask `reviewedOnly` over derived
-> facts are available. The reasoner records witnesses with F13's provenance algebra when
-> a run asks for them. Phase 3's C25 evidence read-contract `reviewedOnly` integration
-> remains open under item 18.
+> `inferences = "supported"` triple protections and `reviewedOnly` filtering in Ask
+> and C25 evidence reads are available. The reasoner records bounded F13 witnesses
+> on request.
 >
 > **User docs:** [Explanations](../API.md#explanations),
 > [entailment diffs](../API.md#entailment-diffs),
@@ -558,8 +557,8 @@ verification. This Outcome records the existing online explanation and witness
 contracts that the proposed work can build on.
 
 Phase 1 extends the `why` mode of `POST /$/reason/{ds}/explain` shipped first with
-[U10 Phase 3](U10-canvas-lenses.md#phase-3-2026-10-24), and Phase 3 remains
-[ROADMAP](../ROADMAP.md) item 18.
+[U10 Phase 3](U10-canvas-lenses.md#phase-3-2026-10-24). Phase 3 adds supported visibility to triple
+protections, Ask and evidence reads.
 
 ### Demand table provenance
 
@@ -631,7 +630,7 @@ do not render blocker text when the candidate is not part of the response.
 The generated client types include candidates, blockers, missing-fact hypotheses and ref
 read contexts, with a compile check that consumes the explanation fields.
 
-Core Phase 3 shipped, and the C25 evidence read-contract follow-up remains under item 18. No on-disk format changes are needed.
+The proof records are held in memory. No on-disk format changes are needed.
 
 ### Reasoner witnesses, item 416
 
@@ -697,13 +696,13 @@ one witness per fact for the same rules, and `fixpoint/tests.rs` checks that it 
 input quads with the same keys and holds one of the reasoner's witnesses whenever those
 are exact.
 
-The witnesses are charged to the run's memory budget as they grow, and a run past its
-`max_memory` stops with a memory error. The charge counts the nodes and supports that
-are kept, the tables by their capacity and the search state of each pass. It does not
-count the spare capacity of growing lists or the old table while a table is moved, so
-the allocated heap can exceed the charge by up to about twice the size of the largest
-growing list or table. The rule plans are charged once they are built, as incremental
-updates charge theirs. Roadmap item 558 addresses both. Kept witnesses that a later run does not use,
+Item 558 charges the allocated capacity of node, support, reverse-index and
+work lists, including spare slots. Hash table charges follow physical buckets
+through deletions and in-place rehashes. Growth admits the destination while
+the source is still live. A refused allocation stops the run before the move.
+Rule plans and search buffers use the same budget. Retained supports take
+over the evaluation's charge, and rollback copies reserve their own storage.
+Kept witnesses that a later run does not use,
 because it keeps none or keeps another bound, are dropped before the kept closure is
 charged to that run.
 
@@ -801,12 +800,9 @@ route, and the tests compare the two on the same closures. U10 Phase 3 builds th
 before F17, as U10's open question 1 proposed.
 
 
-### Supported visibility and evidence review (Phase 3 in part, item 18)
+### Supported visibility and evidence review (Phase 3, item 18)
 
-Wave D11 (`0f2fe4f86`: `68ad4ef74`, `0232f2193`, `eb3e95c3d`, `31d318910`) delivered
-F18 Phase 3 in part (`inferences = "supported"` triple protections and Ask
-`reviewedOnly` over derived facts), while C25 evidence read-contract `reviewedOnly`
-support remains open under item 18:
+Ask, C25 and `inferences = "supported"` use the same proof provider.
 
 * **Supported-derivation filtering (`crates/sparkles-core/src/access/triples/support.rs`,
   `crates/sparkles-reasoner/src/maintain/support.rs`).** `ProofSlot` checks compact
@@ -824,13 +820,11 @@ support remains open under item 18:
   any SWRL rule triple is hidden from the caller, provenance-aware visibility drops
   flattened witnesses and conservatively hides all SWRL-derived facts, evaluating only
   compact derivation proofs that traverse no data-sourced SWRL rule.
-* **Remaining C25 evidence read-contract `reviewedOnly` (item 18).** Ask `reviewedOnly`
-  and `inferences = "supported"` triple protections use provenance-aware filtering, while
-  `crates/sparkles/src/evidence/contract.rs` still applies `LegacyReviewedOnlyHideInferred`
-  and hides all materialized inferences on the C25 evidence read contract. Replacing that
-  conservative fallback with provenance-aware `reviewedOnly` visibility remains open
-  under item 18 (`D11`).
-* **Remaining witness accounting (item 558).** Rule plan construction (`Plans::charged`)
-  and deletion-search sets and queues admit growth via `push_charged` and
-  `insert_set_charged`. Charging spare capacity of the node and support lists and both
-  tables during table moves remains open under item 558.
+* **Evidence reads.** The C25 contract first masks accepted projections whose
+  live supports the caller cannot see. It restricts proof inputs to the pinned
+  review policy's output or all visible acceptance outputs when no policy is
+  selected. A complete compact proof or an alternative witness suffices.
+  Truncation, missing proof registration and unauthenticated fallback reads
+  fail closed. Graph and layer storage share this check. A filtered layer
+  shares the compressed index and checks the mask on expanded spellings.
+  Neither the proofs nor the mask change the stored layer format.

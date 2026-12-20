@@ -104,8 +104,8 @@ Materialization supports an opt-in separate derived-fact layer alongside default
 graph storage, canonical `owl:sameAs` representatives across materialization and
 demand, and incremental equality maintenance. An explanation traces a derived
 fact to the assertions and rules that support it, backed by compact columnar
-derivation records, `inferences = "supported"` triple protections, Ask
-`reviewedOnly` filtering, F13-maintained query-time reasoning tables with `why`
+derivation records, `inferences = "supported"` triple protections,
+`reviewedOnly` filtering in Ask and evidence reads, F13-maintained query-time reasoning tables with `why`
 provenance and stratified maintenance over negative rule dependencies.
 The OWL RL profile runs [DL-safe SWRL rules](reasoning/README.md#dl-safe-swrl-rules)
 during materialization and on demand, and `DESCRIBE` derives facts under demand reasoning.

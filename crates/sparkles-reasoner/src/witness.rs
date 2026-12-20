@@ -57,14 +57,18 @@
 //! fact one instance per intermediate node and many minimal supports, one per path, so
 //! such facts are often truncated.
 
-use crate::budget::{Budget, BudgetFailure, Held, Meter, table_bytes, table_grown};
+use crate::budget::{Budget, BudgetFailure, Held};
 use crate::builtins::BuiltinKind;
 use crate::engine::{self, CHead, CRule, Eval, Limits, Mode, Slot};
 use crate::facts::Memo;
 use crate::graph::Triple;
 use crate::incremental::{Bound, Closure, Plans, bind_head, insert_set_charged, push_charged};
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use sparkles_budget::sizes::{
+    table_bytes_for, table_capacity, table_control_group_width, vec_grown,
+};
+
 use sparkles_core::id::Id;
 use sparkles_incremental::prov::{Ann, Annotation, Atom, FactKey, Why, Witness};
 use std::collections::VecDeque;
@@ -74,6 +78,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub use sparkles_incremental::prov::{DEFAULT_MAX_WITNESSES, MAX_WITNESSES_LIMIT};
+
+type Table<K, V> = hashbrown::HashMap<K, V, FxBuildHasher>;
 
 /// Rule instances read per fact before the fact is truncated.
 pub(crate) const MAX_INSTANCES: usize = 4096;
@@ -107,7 +113,7 @@ pub struct WitnessReport {
     pub evaluated: u64,
     /// whether the run built the witnesses from the closure rather than updating them
     pub built: bool,
-    /// the estimated heap of the witnesses and their index
+    /// allocated bytes of the witnesses and their index
     pub bytes: u64,
     pub millis: u64,
 }
@@ -135,16 +141,16 @@ fn tangled_lists(c: &Closure, first: u64, rest: u64, limits: &Limits) -> anyhow:
     let mut stop: Option<anyhow::Error> = None;
     let cancel = limits.cancel.as_deref();
     let mut see = |t: Triple| {
-        if let Err(e) = grow_set(&mut seen, &mut held) {
-            stop = Some(e.into());
-            return false;
-        }
         if seen.len().is_multiple_of(1 << 16) && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             stop = Some(anyhow::anyhow!("reasoning cancelled"));
             return false;
         }
-        if !seen.insert((t[0], t[1])) {
-            tangled = true;
+        match insert_set_charged(&mut seen, (t[0], t[1]), &mut held) {
+            Ok(inserted) => tangled = !inserted,
+            Err(e) => {
+                stop = Some(e.into());
+                return false;
+            }
         }
         !tangled
     };
@@ -162,23 +168,6 @@ fn tangled_lists(c: &Closure, first: u64, rest: u64, limits: &Limits) -> anyhow:
         return Err(e);
     }
     Ok(tangled)
-}
-
-/// Make room in `s` for one more entry, charging a table's growth to `held` first.
-fn grow_set<K: Eq + std::hash::Hash>(
-    s: &mut FxHashSet<K>,
-    held: &mut Held,
-) -> Result<(), BudgetFailure> {
-    let cap = s.capacity();
-    if s.len() < cap {
-        return Ok(());
-    }
-    let next = table_grown(cap, s.len(), 1);
-    let elem = size_of::<K>();
-    held.try_grow(table_bytes(next, elem))?;
-    s.reserve(next - s.len());
-    held.shrink(table_bytes(cap, elem));
-    Ok(())
 }
 
 /// Whether the base fact `t` may have supports that no instance shows: under an opaque
@@ -212,13 +201,7 @@ struct Node {
 
 impl Node {
     fn bytes(&self) -> usize {
-        size_of::<Node>()
-            + (self.w.capacity() - self.w.len()) * size_of::<Witness>()
-            + self
-                .w
-                .iter()
-                .map(|x| x.len() * size_of::<Atom>() + size_of::<Witness>())
-                .sum::<usize>()
+        size_of::<Node>() + witnesses_bytes(&self.w)
     }
 }
 
@@ -227,10 +210,10 @@ impl Node {
 pub struct Witnesses {
     max: usize,
     nodes: Vec<Node>,
-    index: FxHashMap<Triple, u32>,
+    index: Table<Triple, u32>,
     free: Vec<u32>,
     /// per input quad: the nodes whose kept witnesses may contain it (a superset)
-    rev: FxHashMap<FactKey, Vec<u32>>,
+    rev: Table<FactKey, Vec<u32>>,
     rev_entries: usize,
     /// the capacity of the lists of `rev`
     rev_cap: usize,
@@ -255,6 +238,7 @@ struct Cx<'a> {
     budget: &'a Arc<Budget>,
     /// per rule: its instances hold through a negation
     negated: Vec<bool>,
+    _flags: Held,
     /// the program derives facts whose instances a backward search cannot show: head
     /// actions, `makeTemp` and heads without a plan
     opaque: bool,
@@ -303,9 +287,36 @@ pub(crate) struct Prepared {
     held: Option<Held>,
 }
 
-/// The heap of one fact in the worklists of a pass, its queue entry, its entry in the set
-/// of queued facts and its count of changes.
-const WORK_BYTES: usize = 32;
+#[derive(Default)]
+struct Worklist {
+    queue: VecDeque<u32>,
+    queued: Table<u32, ()>,
+}
+
+impl Worklist {
+    fn enqueue(&mut self, i: u32, held: &mut Held) -> Result<(), BudgetFailure> {
+        if self.queued.contains_key(&i) {
+            return Ok(());
+        }
+        grow_map(&mut self.queued, held)?;
+        let cap = self.queue.capacity();
+        if self.queue.len() == cap {
+            let next = vec_grown(cap, cap, 1, size_of::<u32>());
+            held.try_grow(next * size_of::<u32>())?;
+            self.queue.reserve_exact(next - cap);
+            held.shrink(cap * size_of::<u32>());
+        }
+        self.queued.insert(i, ());
+        self.queue.push_back(i);
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<u32> {
+        let i = self.queue.pop_front()?;
+        self.queued.remove(&i);
+        Some(i)
+    }
+}
 
 fn cancelled(cx: &Cx<'_>) -> bool {
     cx.abort.load(Ordering::Relaxed) || cx.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -345,58 +356,152 @@ pub(crate) fn fact_key(c: &Closure, t: &Triple) -> FactKey {
         .unwrap_or_else(|| of(graphs[0]))
 }
 
-/// Add `x` to the antichain `a`, kept in the order of [`Witness`]: nothing when a member
-/// is a subset of `x`, and otherwise the members that contain `x` leave.
-fn insert_min(a: &mut Vec<Witness>, x: Witness) -> isize {
-    if a.iter().any(|y| y.len() <= x.len() && y.is_subset(&x)) {
-        return 0;
-    }
-    let mut delta = witness_bytes(&x) as isize;
-    a.retain(|y| {
-        let keep = !(x.len() < y.len() && x.is_subset(y));
-        if !keep {
-            delta -= witness_bytes(y) as isize;
-        }
-        keep
-    });
-    let at = a.binary_search(&x).unwrap_or_else(|i| i);
-    a.insert(at, x);
-    delta
+/// The extra live bytes and the peak above the starting footprint when
+/// several vectors each grow once, in order. Each new buffer overlaps its old one.
+#[derive(Default)]
+struct Pushes {
+    retained: usize,
+    peak: usize,
 }
 
-/// Make room in `m` for one more entry, charging a table's growth to `held` first.
+impl Pushes {
+    fn push<T>(&mut self, v: &Vec<T>) {
+        if v.len() == v.capacity() {
+            let old = v.capacity() * size_of::<T>();
+            let new =
+                vec_grown(v.capacity(), v.len(), 1, size_of::<T>()).saturating_mul(size_of::<T>());
+            self.peak = self.peak.max(self.retained.saturating_add(new));
+            self.retained = self.retained.saturating_add(new - old);
+        }
+    }
+
+    /// Admit the table and all subsequent pushes together, so a refusal
+    /// cannot leave a partially populated reverse index or idle new buckets.
+    /// Release the returned excess after the last push.
+    fn reserve<K: Eq + std::hash::Hash, V>(
+        self,
+        map: &mut Table<K, V>,
+        add: usize,
+        held: &mut Held,
+    ) -> Result<usize, BudgetFailure> {
+        let old = map.allocation_size();
+        let new = map_growth(map, add);
+        let growth = new.saturating_sub(old);
+        let peak = new.max(growth.saturating_add(self.peak));
+        held.try_grow(peak)?;
+        map.reserve(add);
+        debug_assert_eq!(map.allocation_size(), new.max(old));
+        Ok(peak - growth - self.retained)
+    }
+}
+
+/// The index and reverse index retain buckets after removals. Hashbrown
+/// reports fewer usable slots when there are tombstones, so only the
+/// allocation size identifies the table that must stay charged during growth.
+fn map_growth<K: Eq + std::hash::Hash, V>(map: &Table<K, V>, add: usize) -> usize {
+    let want = map.len().saturating_add(add);
+    if want <= map.capacity() {
+        return 0;
+    }
+    let old = map.allocation_size();
+    // All witness entries are at least four bytes and a multiple of four.
+    // Even the smallest allocation needs no padding before its control bytes.
+    let stride = size_of::<(K, V)>();
+    debug_assert!(stride.is_multiple_of(4) && stride >= 4);
+    let buckets = old.saturating_sub(table_control_group_width()) / (stride + 1);
+    let full = if buckets < 8 {
+        buckets.saturating_sub(1)
+    } else {
+        buckets / 8 * 7
+    };
+    debug_assert_eq!(old, table_bytes_for::<(K, V)>(full));
+    // hashbrown 0.16 rehashes in place up to half of physical capacity.
+    if want <= full / 2 {
+        0
+    } else {
+        table_bytes_for::<(K, V)>(table_capacity(want.max(full + 1)))
+    }
+}
+
 fn grow_map<K: Eq + std::hash::Hash, V>(
-    m: &mut FxHashMap<K, V>,
+    map: &mut Table<K, V>,
     held: &mut Held,
 ) -> Result<(), BudgetFailure> {
-    let cap = m.capacity();
-    if m.len() < cap {
-        return Ok(());
+    if map.len() == map.capacity() {
+        let excess = Pushes::default().reserve(map, 1, held)?;
+        held.shrink(excess);
     }
-    let next = table_grown(cap, m.len(), 1);
-    let elem = size_of::<(K, V)>();
-    held.try_grow(table_bytes(next, elem))?;
-    m.reserve(next - m.len());
-    held.shrink(table_bytes(cap, elem));
     Ok(())
 }
 
-/// The heap of one kept support.
-fn witness_bytes(x: &Witness) -> usize {
-    x.len() * size_of::<Atom>() + size_of::<Witness>()
+fn atom_bytes(x: &Witness) -> usize {
+    std::mem::size_of_val(x.atoms())
 }
 
-fn witnesses_bytes(a: &[Witness]) -> usize {
-    a.iter().map(witness_bytes).sum()
+fn witnesses_bytes(a: &Vec<Witness>) -> usize {
+    a.capacity() * size_of::<Witness>() + a.iter().map(atom_bytes).sum::<usize>()
 }
 
-/// Add a signed change to a byte count.
-fn plus(n: usize, delta: isize) -> usize {
-    n.saturating_add_signed(delta)
+/// The atoms of `x` already belong to `held`. Retiring supports frees only
+/// their boxed atoms. Their vector slots remain allocated through truncation.
+fn insert_min(a: &mut Vec<Witness>, x: Witness, held: &mut Held) -> Result<(), BudgetFailure> {
+    if a.iter().any(|y| y.len() <= x.len() && y.is_subset(&x)) {
+        let bytes = atom_bytes(&x);
+        drop(x);
+        held.shrink(bytes);
+        return Ok(());
+    }
+    let mut freed = 0;
+    a.retain(|y| {
+        let keep = !(x.len() < y.len() && x.is_subset(y));
+        if !keep {
+            freed += atom_bytes(y);
+        }
+        keep
+    });
+    held.shrink(freed);
+    let at = a.binary_search(&x).unwrap_or_else(|i| i);
+    push_charged(a, x, held)?;
+    a[at..].rotate_right(1);
+    Ok(())
+}
+
+fn truncate(a: &mut Vec<Witness>, len: usize, held: &mut Held) {
+    if a.len() > len {
+        let freed = a[len..].iter().map(atom_bytes).sum();
+        a.truncate(len);
+        held.shrink(freed);
+    }
+}
+
+/// Witness::union merges into a vector of the combined length. If atoms
+/// overlap, conversion to a boxed slice can also allocate the shorter result.
+fn union_charged(a: &Witness, b: &Witness, held: &mut Held) -> Result<Witness, BudgetFailure> {
+    let bytes = atom_bytes(a) + atom_bytes(b);
+    held.try_grow(bytes)?;
+    let mut common = 0;
+    let mut right = b.atoms().iter().peekable();
+    for atom in a.atoms() {
+        while right.next_if(|other| *other < atom).is_some() {}
+        if right.next_if(|other| *other == atom).is_some() {
+            common += 1;
+        }
+        if right.peek().is_none() {
+            break;
+        }
+    }
+    if common != 0 {
+        held.try_grow(bytes - common * size_of::<Atom>())?;
+    }
+    let union = a.union(b);
+    if common != 0 {
+        held.shrink(bytes);
+    }
+    Ok(union)
 }
 
 /// The minimal supports of an instance whose premises have the supports `ws`, and
-/// whether the working bound cut them.
+/// whether the working bound cut them. Only the result moves to the caller.
 fn product(
     ws: &[&[Witness]],
     cap: usize,
@@ -404,20 +509,15 @@ fn product(
     tmp: &mut Held,
 ) -> anyhow::Result<(Vec<Witness>, bool)> {
     let mut over = false;
-    // the working antichains are charged to `tmp` above what it held, which then holds
-    // the result's heap
-    let base = tmp.bytes();
-    let mut r: Vec<Witness> = vec![Witness::default()];
-    let mut rb = witnesses_bytes(&r);
+    let mut work = Held::try_new(tmp.budget(), size_of::<Witness>())?;
+    let mut r = vec![Witness::default()];
     for p in ws {
         if p.is_empty() {
-            tmp.set(base)?;
             return Ok((Vec::new(), over));
         }
-        let mut nb = 0usize;
-        // the working antichain stays within twice the bound, and each step forms at most
-        // `MAX_UNIONS` unions, so one instance's work is bounded whatever its premises keep
-        let mut next = Vec::with_capacity((r.len() * p.len()).min(2 * cap + 1));
+        let slots = (r.len() * p.len()).min(2 * cap + 1);
+        work.try_grow(slots * size_of::<Witness>())?;
+        let mut next = Vec::with_capacity(slots);
         let mut unions = 0usize;
         'step: for a in &r {
             for b in p.iter() {
@@ -429,30 +529,77 @@ fn product(
                 if unions.is_multiple_of(1024) && stop() {
                     anyhow::bail!("reasoning cancelled");
                 }
-                nb = plus(nb, insert_min(&mut next, a.union(b)));
+                let union = union_charged(a, b, &mut work)?;
+                insert_min(&mut next, union, &mut work)?;
                 if next.len() > 2 * cap {
-                    next.truncate(cap);
-                    nb = witnesses_bytes(&next);
+                    truncate(&mut next, cap, &mut work);
                     over = true;
                 }
-                tmp.try_set(base + rb + nb)?;
             }
         }
         if next.len() > cap {
-            next.truncate(cap);
-            nb = witnesses_bytes(&next);
+            truncate(&mut next, cap, &mut work);
             over = true;
         }
+        let freed = witnesses_bytes(&r);
         r = next;
-        rb = nb;
-        tmp.set(base + rb)?;
+        work.shrink(freed);
     }
+    debug_assert_eq!(work.bytes(), witnesses_bytes(&r));
+    tmp.absorb(work);
     Ok((r, over))
 }
 
-/// The heap of one instance body of `n` premises as [`Found`] keeps it.
-fn body_bytes(n: usize) -> usize {
-    n * size_of::<Triple>() + 2 * size_of::<usize>()
+impl Found {
+    fn bytes(&self) -> usize {
+        self.bodies.capacity() * size_of::<Box<[Triple]>>()
+            + self
+                .bodies
+                .iter()
+                .map(|b| std::mem::size_of_val(&**b))
+                .sum::<usize>()
+    }
+
+    /// The caller holds the scratch vector through conversion. If its
+    /// capacity exceeds its length, boxing can allocate a second buffer.
+    fn push(
+        &mut self,
+        body: Vec<Triple>,
+        scratch: &mut Held,
+        held: &mut Held,
+    ) -> Result<(), BudgetFailure> {
+        let bytes = body.len() * size_of::<Triple>();
+        if body.capacity() == body.len() {
+            held.absorb(scratch.split(bytes));
+        } else {
+            held.try_grow(bytes)?;
+        }
+        let body = body.into_boxed_slice();
+        scratch.shrink(scratch.bytes());
+        push_charged(&mut self.bodies, body, held)
+    }
+
+    fn into_nodes(
+        self,
+        held: &mut Held,
+        mut node: impl FnMut(&Triple) -> Result<u32, BudgetFailure>,
+    ) -> Result<Ins, BudgetFailure> {
+        held.try_grow(self.bodies.len() * size_of::<Box<[u32]>>())?;
+        let mut bodies = Vec::with_capacity(self.bodies.len());
+        for body in self.bodies {
+            held.try_grow(body.len() * size_of::<u32>())?;
+            let mut ids = Vec::with_capacity(body.len());
+            for t in &body {
+                ids.push(node(t)?);
+            }
+            bodies.push(ids.into_boxed_slice());
+        }
+        Ok(Ins {
+            bodies,
+            unknown: self.unknown,
+            capped: self.capped,
+        })
+    }
 }
 
 fn bind_atom(a: &engine::Atom, t: &Triple, b: &mut [u64]) -> bool {
@@ -493,6 +640,7 @@ impl<'a> Cx<'a> {
         abort: &'a AtomicBool,
         limits: &'a Limits,
     ) -> anyhow::Result<Cx<'a>> {
+        let flags = Held::try_new(&limits.budget, rules.len() * 2 * size_of::<bool>())?;
         let negated: Vec<bool> = rules
             .iter()
             .map(|r| {
@@ -541,6 +689,7 @@ impl<'a> Cx<'a> {
             cancel: limits.cancel.as_deref(),
             budget: &limits.budget,
             negated,
+            _flags: flags,
             opaque,
             lists,
             unsure_lists,
@@ -564,7 +713,8 @@ impl<'a> Cx<'a> {
         vals: &[u64],
         out: &mut Vec<Triple>,
         memo: &mut Memo,
-    ) -> bool {
+        scratch: &mut Held,
+    ) -> Result<bool, BudgetFailure> {
         let g = &self.c.graph;
         for bi in &rule.builtins {
             if !reads_list(bi.kind) {
@@ -580,7 +730,7 @@ impl<'a> Cx<'a> {
             while cur != self.nil {
                 seen += 1;
                 if seen > MAX_LIST {
-                    return false;
+                    return Ok(false);
                 }
                 let one = |memo: &mut Memo, p: u64| -> Option<u64> {
                     let mut v = g.objects(memo, cur, p, g.len());
@@ -589,29 +739,24 @@ impl<'a> Cx<'a> {
                     (v.len() == 1).then(|| v[0])
                 };
                 let (Some(f), Some(r)) = (one(memo, self.first), one(memo, self.rest)) else {
-                    return false;
+                    return Ok(false);
                 };
-                out.push([cur, self.first, f]);
-                out.push([cur, self.rest, r]);
+                push_charged(out, [cur, self.first, f], scratch)?;
+                push_charged(out, [cur, self.rest, r], scratch)?;
                 if r == l {
-                    return false;
+                    return Ok(false);
                 }
                 cur = r;
             }
         }
-        true
+        Ok(true)
     }
 
     /// The rule instances that derive `t`, with their premises: the facts their atoms
     /// match, the facts `listForAll` reads and the cells of the lists they read.
-    /// Each instance's body is charged through `charge` before it is kept, and the
+    /// Each instance's body is charged through `held` before it is kept, and the
     /// search stops at the first charge that does not fit.
-    fn instances(
-        &self,
-        t: Triple,
-        memo: &mut Memo,
-        charge: &mut dyn FnMut(isize) -> Result<(), BudgetFailure>,
-    ) -> anyhow::Result<Found> {
+    fn instances(&self, t: Triple, memo: &mut Memo, held: &mut Held) -> anyhow::Result<Found> {
         let g = &self.c.graph;
         let mut f = Found::default();
         // Start with the grounded merge instance, even if the enumeration
@@ -620,13 +765,12 @@ impl<'a> Cx<'a> {
             // Deduplication can shrink a wide rule to one premise. Admit the
             // original vector until its conversion to the retained box finishes.
             let n = schema.atoms.len();
-            let _scratch = Held::try_new(self.budget, n * size_of::<Triple>())?;
+            let mut scratch = Held::try_new(held.budget(), n * size_of::<Triple>())?;
             let mut body = Vec::with_capacity(n);
             body.extend(crate::tier::records::premises(schema, bindings));
             body.sort_unstable();
             body.dedup();
-            charge(body_bytes(body.len()) as isize)?;
-            f.bodies.push(body.into());
+            f.push(body, &mut scratch, held)?;
         }
         let recorded = !f.bodies.is_empty();
         let mut lmemo = Memo::default();
@@ -636,6 +780,9 @@ impl<'a> Cx<'a> {
                 continue;
             };
             let rule = &self.rules[ri];
+            let _bindings = (rule.nvars > crate::incremental::INLINE_HEAD_BINDINGS)
+                .then(|| Held::try_new(self.budget, rule.nvars * size_of::<u64>()))
+                .transpose()?;
             let Some(mut b) = bind_head(rule, hi, pre, t) else {
                 continue;
             };
@@ -656,22 +803,28 @@ impl<'a> Cx<'a> {
                         f.capped = true;
                         return false;
                     }
-                    let mut all: Vec<Triple> = body.iter().chain(implicit).copied().collect();
-                    if !self.list_cells(rule, vals, &mut all, &mut lmemo) {
-                        f.unknown = true;
-                        return true;
-                    }
-                    all.sort_unstable();
-                    all.dedup();
-                    if recorded && f.bodies[0].as_ref() == all.as_slice() {
-                        return true;
-                    }
-                    // charged before it is kept, list cells included
-                    if let Err(e) = charge(body_bytes(all.len()) as isize) {
+                    let mut collect = || -> Result<(), BudgetFailure> {
+                        let count = body.len() + implicit.len();
+                        let mut scratch =
+                            Held::try_new(held.budget(), count * size_of::<Triple>())?;
+                        let mut all = Vec::with_capacity(count);
+                        all.extend_from_slice(body);
+                        all.extend_from_slice(implicit);
+                        if !self.list_cells(rule, vals, &mut all, &mut lmemo, &mut scratch)? {
+                            f.unknown = true;
+                            return Ok(());
+                        }
+                        all.sort_unstable();
+                        all.dedup();
+                        if recorded && f.bodies[0].as_ref() == all.as_slice() {
+                            return Ok(());
+                        }
+                        f.push(all, &mut scratch, held)
+                    };
+                    if let Err(e) = collect() {
                         refused = Some(e);
                         return false;
                     }
-                    f.bodies.push(all.into());
                     true
                 };
                 let mut ev = Eval::new(
@@ -707,11 +860,10 @@ impl<'a> Cx<'a> {
         }
         // repeated instances (other bindings of the same body) add nothing, and their
         // charge is given back
-        let all: usize = f.bodies.iter().map(|b| body_bytes(b.len())).sum();
+        let all = f.bytes();
         f.bodies.sort_unstable();
         f.bodies.dedup();
-        let kept: usize = f.bodies.iter().map(|b| body_bytes(b.len())).sum();
-        charge(-((all - kept) as isize))?;
+        held.shrink(all - f.bytes());
         Ok(f)
     }
 
@@ -738,6 +890,7 @@ impl<'a> Cx<'a> {
                 let Some(steps) = &self.plans.forward[ri][d] else {
                     continue;
                 };
+                let _bindings = Held::try_new(self.budget, r.nvars * size_of::<u64>())?;
                 let mut b = vec![0u64; r.nvars];
                 if !bind_atom(a, t, &mut b) {
                     continue;
@@ -767,10 +920,12 @@ impl<'a> Cx<'a> {
                 visit(ev.visits)?;
                 let (heads, _held) = ev.take_out();
                 if out.capacity() - out.len() < heads.len() {
-                    let more = heads.len().max(out.capacity());
-                    held.try_grow(more * size_of::<Triple>())?;
+                    let cap = out.capacity();
+                    let next = vec_grown(cap, out.len(), heads.len(), size_of::<Triple>());
+                    held.try_grow(next * size_of::<Triple>())?;
                     visit(0)?;
-                    out.reserve_exact(more);
+                    out.reserve_exact(next - out.len());
+                    held.shrink(cap * size_of::<Triple>());
                 }
                 out.extend(heads);
             }
@@ -785,10 +940,10 @@ impl<'a> Cx<'a> {
 /// The instances and users a pass has read, by node.
 #[derive(Default)]
 struct Pass {
-    ins: FxHashMap<u32, Ins>,
-    /// the heap of `ins`, charged as it grows
+    ins: Table<u32, Ins>,
+    users: Table<u32, Vec<u32>>,
+    /// The incremental pass owns the charge for its tables.
     scratch: Option<Held>,
-    users: FxHashMap<u32, Vec<u32>>,
     /// the users of every node are known from `ins` (a full build)
     complete: bool,
     evaluated: u64,
@@ -801,9 +956,9 @@ impl Witnesses {
         Witnesses {
             max,
             nodes: Vec::new(),
-            index: FxHashMap::default(),
+            index: Table::default(),
             free: Vec::new(),
-            rev: FxHashMap::default(),
+            rev: Table::default(),
             rev_entries: 0,
             rev_cap: 0,
             node_bytes: 0,
@@ -826,7 +981,7 @@ impl Witnesses {
         Ok(())
     }
 
-    /// The estimated heap.
+    /// Allocated bytes in the witness tables and their owned buffers.
     pub fn heap_bytes(&self) -> usize {
         debug_assert_eq!(
             self.node_bytes,
@@ -848,19 +1003,33 @@ impl Witnesses {
         Ok(())
     }
 
-    /// Clone these witnesses while charging the copy's estimated heap to `budget` before
+    /// Clone these witnesses while charging the copy's heap to `budget` before
     /// allocation, so an aborted maintenance pass can restore prior witnesses without
     /// losing them or bypassing memory limits.
     pub(crate) fn try_clone_with_budget(
         &self,
         budget: &Arc<Budget>,
     ) -> Result<Witnesses, BudgetFailure> {
-        let mut held = Held::try_new(budget, self.heap_bytes_now())?;
+        // Vec::clone allocates only the live elements. Hashbrown clones
+        // the physical table, including any tombstones.
+        let bytes = self.nodes.len() * size_of::<Node>()
+            + self
+                .nodes
+                .iter()
+                .map(|n| {
+                    n.w.len() * size_of::<Witness>() + n.w.iter().map(atom_bytes).sum::<usize>()
+                })
+                .sum::<usize>()
+            + self.free.len() * size_of::<u32>()
+            + self.index.allocation_size()
+            + self.rev.allocation_size()
+            + self.rev_entries * size_of::<u32>();
+        let held = Held::try_new_exact(budget, bytes)?;
         let nodes = self.nodes.clone();
         let node_bytes = nodes.iter().map(Node::bytes).sum();
         let rev = self.rev.clone();
         let rev_cap = rev.values().map(Vec::capacity).sum();
-        let mut copy = Witnesses {
+        let copy = Witnesses {
             max: self.max,
             nodes,
             index: self.index.clone(),
@@ -870,12 +1039,10 @@ impl Witnesses {
             rev_cap,
             node_bytes,
             opaque: self.opaque,
-            held: Held::new(&Budget::unlimited()),
+            held,
             report: self.report.clone(),
         };
-        let actual = copy.heap_bytes_now();
-        held.set(actual)?;
-        copy.held = held;
+        debug_assert_eq!(bytes, copy.heap_bytes_now());
         Ok(copy)
     }
 
@@ -910,27 +1077,14 @@ impl Witnesses {
         }
     }
 
-    /// Charge the heap as it is now, even past the limit: the witnesses change one node
-    /// at a time, and the passes check the budget after each, so a run past its limit
-    /// stops there.
-    fn recharge(&mut self) -> Result<(), BudgetFailure> {
-        let n = self.heap_bytes_now();
-        self.held.set(n)
-    }
-
     /// [`heap_bytes`](Self::heap_bytes) without the check, in constant time.
     fn heap_bytes_now(&self) -> usize {
         self.node_bytes
             + (self.nodes.capacity() - self.nodes.len()) * size_of::<Node>()
             + self.free.capacity() * 4
-            + table_bytes(self.index.capacity(), size_of::<(Triple, u32)>())
-            + table_bytes(self.rev.capacity(), size_of::<(FactKey, Vec<u32>)>())
+            + self.index.allocation_size()
+            + self.rev.allocation_size()
             + self.rev_cap * 4
-    }
-
-    fn settle_charge(&mut self) -> Result<(), BudgetFailure> {
-        let n = self.heap_bytes();
-        self.held.try_set(n)
     }
 
     fn node(&self, t: &Triple) -> Option<u32> {
@@ -941,20 +1095,11 @@ impl Witnesses {
         if let Some(&i) = self.index.get(&t) {
             return Ok(i);
         }
-        grow_map(&mut self.index, &mut self.held)?;
-        if self.free.is_empty() && self.nodes.len() == self.nodes.capacity() {
-            let cap = self.nodes.capacity();
-            let next = cap
-                .checked_mul(2)
-                .map(|n| n.max(4))
-                .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
-            let bytes = next
-                .checked_mul(size_of::<Node>())
-                .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
-            self.held.try_grow(bytes)?;
-            self.nodes.reserve_exact(next - self.nodes.len());
-            self.held.shrink(cap * size_of::<Node>());
+        let mut pushes = Pushes::default();
+        if self.free.is_empty() {
+            pushes.push(&self.nodes);
         }
+        let excess = pushes.reserve(&mut self.index, 1, &mut self.held)?;
         let n = Node {
             t,
             key,
@@ -975,7 +1120,8 @@ impl Witnesses {
             }
         };
         self.index.insert(t, i);
-        self.recharge()?;
+        self.held.shrink(excess);
+        debug_assert_eq!(self.held.bytes(), self.heap_bytes_now());
         Ok(i)
     }
 
@@ -991,14 +1137,17 @@ impl Witnesses {
         self.node_bytes -= gone;
         let t = n.t;
         self.index.remove(&t);
-        self.recharge()
+        self.held.shrink(gone);
+        debug_assert_eq!(self.held.bytes(), self.heap_bytes_now());
+        Ok(())
     }
 
     /// Replace the kept supports of node `i`, indexing the quads they name.
-    fn set(
+    fn set_charged(
         &mut self,
         i: u32,
         w: Vec<Witness>,
+        payload: Held,
         local: bool,
         trunc: bool,
     ) -> Result<(), BudgetFailure> {
@@ -1024,29 +1173,38 @@ impl Witnesses {
         }
         added.sort_unstable();
         added.dedup();
-        let payload = witnesses_bytes(&w)
-            .checked_add((w.capacity() - w.len()) * size_of::<Witness>())
-            .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
-        self.held.try_grow(payload)?;
-        for key in added {
-            if !self.rev.contains_key(&key) {
-                grow_map(&mut self.rev, &mut self.held)?;
+        debug_assert_eq!(payload.bytes(), witnesses_bytes(&w));
+        let mut pushes = Pushes::default();
+        let mut missing = 0;
+        for key in &added {
+            if let Some(users) = self.rev.get(key) {
+                pushes.push(users);
+            } else {
+                missing += 1;
+                pushes.push(&Vec::<u32>::new());
             }
+        }
+        let excess = pushes.reserve(&mut self.rev, missing, &mut self.held)?;
+        for key in added {
             let users = self.rev.entry(key).or_default();
             let cap = users.capacity();
-            push_charged(users, i, &mut self.held)?;
+            users.push(i);
             self.rev_cap += users.capacity() - cap;
             self.rev_entries += 1;
         }
         let node = &mut self.nodes[i as usize];
+        self.held.shrink(excess);
         let before = node.bytes();
         let retired = std::mem::replace(&mut node.w, w);
         node.local = local;
         node.trunc = trunc;
         let after = node.bytes();
         self.node_bytes = self.node_bytes + after - before;
+        self.held.absorb(payload);
         drop(retired);
-        self.recharge()
+        self.held.shrink(before - size_of::<Node>());
+        debug_assert_eq!(self.held.bytes(), self.heap_bytes_now());
+        Ok(())
     }
 
     fn set_base_support(
@@ -1056,11 +1214,15 @@ impl Witnesses {
         local: bool,
         trunc: bool,
     ) -> Result<(), BudgetFailure> {
-        let _temporary = Held::try_new_exact(
-            self.held.budget(),
-            size_of::<Witness>() + 2 * size_of::<Atom>(),
-        )?;
-        self.set(i, vec![Witness::new(vec![Atom::Fact(key)])], local, trunc)
+        let held =
+            Held::try_new_exact(self.held.budget(), size_of::<Witness>() + size_of::<Atom>())?;
+        self.set_charged(
+            i,
+            vec![Witness::new(vec![Atom::Fact(key)])],
+            held,
+            local,
+            trunc,
+        )
     }
 
     pub(crate) fn asserted_key(&self, t: &Triple) -> Option<FactKey> {
@@ -1071,6 +1233,10 @@ impl Witnesses {
     /// Old reverse entries are harmless since the current supports decide.
     pub(crate) fn affected(&self, key: &FactKey) -> impl Iterator<Item = u32> + '_ {
         self.rev.get(key).into_iter().flatten().copied()
+    }
+
+    pub(crate) fn truncated(&self, t: &Triple) -> bool {
+        self.node(t).is_some_and(|i| self.nodes[i as usize].trunc)
     }
 
     pub(crate) fn supported(
@@ -1188,19 +1354,14 @@ impl Witnesses {
         let mut heads: Vec<Triple> = Vec::new();
         let mut stop: Option<anyhow::Error> = None;
         let mut push = |t: Triple, stop: &mut Option<anyhow::Error>| -> bool {
-            if heads.len() == heads.capacity() {
-                let more = heads.capacity().max(1024);
-                if let Err(e) = held.try_grow(more * size_of::<Triple>()) {
-                    *stop = Some(e.into());
-                    return false;
-                }
-                heads.reserve_exact(more);
-            }
             if heads.len().is_multiple_of(1 << 16) && cancelled(&cx) {
                 *stop = Some(anyhow::anyhow!("reasoning cancelled"));
                 return false;
             }
-            heads.push(t);
+            if let Err(e) = push_charged(&mut heads, t, &mut held) {
+                *stop = Some(e.into());
+                return false;
+            }
             true
         };
         for (t, _) in c.live() {
@@ -1213,6 +1374,7 @@ impl Witnesses {
         {
             let mut scan = |p: Option<u64>| base.for_each(None, p, None, |t| push(t, &mut stop));
             if plans.any_pred.is_empty() {
+                let _predicates = Held::try_new(cx.budget, plans.by_pred.len() * size_of::<u64>())?;
                 let mut ps: Vec<u64> = plans.by_pred.keys().copied().collect();
                 ps.sort_unstable();
                 for p in ps {
@@ -1228,53 +1390,28 @@ impl Witnesses {
         heads.sort_unstable();
         heads.dedup();
         // the instances are charged as each head's are found
-        let found: Vec<anyhow::Result<(Vec<Found>, usize)>> = heads
+        type Chunk = anyhow::Result<(Vec<Found>, Held)>;
+        let chunks = Held::try_new(cx.budget, heads.len().div_ceil(256) * size_of::<Chunk>())?;
+        let found: Vec<Chunk> = heads
             .par_chunks(256)
             .map(|ch| {
                 let mut memo = Memo::default();
-                let mut meter = Meter::new(cx.budget, true);
+                let mut owned = Held::try_new(cx.budget, ch.len() * size_of::<Found>())?;
                 let mut out = Vec::with_capacity(ch.len());
                 for &t in ch {
                     if cancelled(&cx) {
                         anyhow::bail!("reasoning cancelled");
                     }
-                    meter.add(size_of::<Found>())?;
-                    let f = cx.instances(t, &mut memo, &mut |n| {
-                        if n >= 0 {
-                            meter.add(n as usize)
-                        } else {
-                            meter.sub(n.unsigned_abs());
-                            Ok(())
-                        }
-                    })?;
-                    out.push(f);
+                    out.push(cx.instances(t, &mut memo, &mut owned)?);
                 }
-                Ok((out, meter.into_bytes()))
+                Ok((out, owned))
             })
             .collect();
-        let mut found_held = Held::new(&limits.budget);
-        let found: Vec<Vec<Found>> = {
-            let mut ok = Vec::with_capacity(found.len());
-            let mut err = None;
-            for f in found {
-                match f {
-                    Ok((f, n)) => {
-                        found_held.adopt(n);
-                        ok.push(f);
-                    }
-                    Err(e) => err = err.or(Some(e)),
-                }
-            }
-            if let Some(e) = err {
-                return Err(e);
-            }
-            ok
-        };
         let mut pass = Pass {
             complete: true,
             ..Pass::default()
         };
-        held.try_grow(heads.len() * 4)?;
+        let sh = Held::try_new(cx.budget, heads.len() * size_of::<u32>())?;
         let mut seeds = Vec::with_capacity(heads.len());
         for &t in &heads {
             let key = (kind(c, &t) == Kind::Base).then(|| fact_key(c, &t));
@@ -1282,50 +1419,29 @@ impl Witnesses {
             // the nodes charge themselves as they are added
             cx.budget.check()?;
         }
-        let mut bytes = 0usize;
-        for (ch, f) in heads.chunks(256).zip(found) {
-            for (t, f) in ch.iter().zip(f) {
-                // each fact's instances are given back as their node ids are charged
-                let fb = size_of::<Found>()
-                    + f.bodies.iter().map(|b| body_bytes(b.len())).sum::<usize>();
-                let ib: usize = f.bodies.iter().map(|b| b.len() * 8 + 32).sum();
-                held.try_grow(ib)?;
-                bytes += ib;
+        for (ch, chunk) in heads.chunks(256).zip(found) {
+            let (found, mut owned) = chunk?;
+            for (t, f) in ch.iter().zip(found) {
+                let fb = f.bytes();
                 let i = w.index[t];
-                let mut ins = Ins {
-                    bodies: Vec::with_capacity(f.bodies.len()),
-                    unknown: f.unknown,
-                    capped: f.capped,
-                };
-                for body in f.bodies {
-                    let ids: Box<[u32]> = body
-                        .iter()
-                        .map(|u| {
-                            Ok(match w.node(u) {
-                                Some(j) => j,
-                                None => {
-                                    let key = (kind(c, u) == Kind::Base).then(|| fact_key(c, u));
-                                    w.add_node(*u, key)?
-                                }
-                            })
-                        })
-                        .collect::<Result<_, BudgetFailure>>()?;
-                    ins.bodies.push(ids);
-                }
+                let ins = f.into_nodes(&mut held, |u| match w.node(u) {
+                    Some(j) => Ok(j),
+                    None => {
+                        let key = (kind(c, u) == Kind::Base).then(|| fact_key(c, u));
+                        w.add_node(*u, key)
+                    }
+                })?;
+                owned.shrink(fb);
                 grow_map(&mut pass.ins, &mut held)?;
                 pass.ins.insert(i, ins);
-                found_held.shrink(fb);
                 cx.budget.check()?;
             }
+            // The chunk's backing allocation survives until its iterator drops.
         }
-        held.try_set(
-            bytes
-                + heads.len() * 4
-                + heads.capacity() * size_of::<Triple>()
-                + table_bytes(pass.ins.capacity(), size_of::<(u32, Ins)>()),
-        )?;
-        drop(found_held);
+        drop(chunks);
+        let head_bytes = heads.capacity() * size_of::<Triple>();
         drop(heads);
+        held.shrink(head_bytes);
         // the base facts that are premises only have their own quad
         for i in 0..w.nodes.len() as u32 {
             if !pass.ins.contains_key(&i)
@@ -1337,11 +1453,13 @@ impl Witnesses {
             }
         }
         // users from the instances
-        let mut users: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut users: Table<u32, Vec<u32>> = Table::default();
         for (&h, ins) in &pass.ins {
             for b in &ins.bodies {
                 for &p in b.iter() {
-                    grow_map(&mut users, &mut held)?;
+                    if !users.contains_key(&p) {
+                        grow_map(&mut users, &mut held)?;
+                    }
                     push_charged(users.entry(p).or_default(), h, &mut held)?;
                 }
             }
@@ -1351,10 +1469,12 @@ impl Witnesses {
             v.dedup();
         }
         pass.users = users;
-        w.settle(&cx, seeds, &mut pass)?;
+        w.settle(&cx, seeds, sh, &mut pass)?;
+        let evaluated = pass.evaluated;
+        drop(pass);
         drop(held);
-        w.settle_charge()?;
-        w.finish_report(c, true, pass.evaluated, t0);
+        debug_assert_eq!(w.held.bytes(), w.heap_bytes());
+        w.finish_report(c, true, evaluated, t0);
         Ok(w)
     }
 
@@ -1511,8 +1631,9 @@ impl Witnesses {
             let Some(v) = self.rev.remove(k) else {
                 continue;
             };
-            self.rev_entries -= v.len().min(self.rev_entries);
-            self.rev_cap -= v.capacity().min(self.rev_cap);
+            self.rev_entries -= v.len();
+            self.rev_cap -= v.capacity();
+            let users = self.held.split(v.capacity() * size_of::<u32>());
             for i in v {
                 let n = &mut self.nodes[i as usize];
                 if !n.live {
@@ -1521,12 +1642,13 @@ impl Witnesses {
                 let (before, bytes) = (n.w.len(), n.bytes());
                 n.w.retain(|x| x.atoms().binary_search(&Atom::Fact(*k)).is_err());
                 if n.w.len() != before {
-                    self.node_bytes -= bytes - n.bytes();
-                    sh.try_grow(4)?;
-                    seeds.push(i);
+                    let freed = bytes - n.bytes();
+                    self.node_bytes -= freed;
+                    self.held.shrink(freed);
+                    push_charged(&mut seeds, i, &mut sh)?;
                 }
             }
-            self.recharge()?;
+            drop(users);
         }
         // the facts that left the closure
         for t in deleted.iter().chain(removed).chain(touched) {
@@ -1542,12 +1664,12 @@ impl Witnesses {
             if n.live {
                 n.trunc = false;
                 n.local = false;
-                sh.try_grow(4)?;
-                seeds.push(i);
+                push_charged(&mut seeds, i, &mut sh)?;
             }
         }
-        sh.try_grow(4 * prep.rekeyed.len())?;
-        seeds.extend(prep.rekeyed.iter().copied());
+        for &i in &prep.rekeyed {
+            push_charged(&mut seeds, i, &mut sh)?;
+        }
         for t in inserted {
             if !c.graph.contains(t) {
                 continue;
@@ -1556,14 +1678,12 @@ impl Witnesses {
             if kind(c, t) == Kind::Base {
                 self.nodes[i as usize].key = Some(fact_key(c, t));
             }
-            sh.try_grow(4)?;
-            seeds.push(i);
+            push_charged(&mut seeds, i, &mut sh)?;
             self.held.budget().check()?;
         }
         for t in added.iter().chain(touched) {
             if c.graph.contains(t) {
-                sh.try_grow(4)?;
-                seeds.push(self.add_node(*t, None)?);
+                push_charged(&mut seeds, self.add_node(*t, None)?, &mut sh)?;
                 self.held.budget().check()?;
             }
         }
@@ -1574,8 +1694,7 @@ impl Witnesses {
                 && self.nodes[i as usize].key.is_none()
             {
                 self.nodes[i as usize].key = Some(fact_key(c, t));
-                sh.try_grow(4)?;
-                seeds.push(i);
+                push_charged(&mut seeds, i, &mut sh)?;
             }
         }
         seeds.retain(|&i| self.nodes[i as usize].live);
@@ -1587,13 +1706,15 @@ impl Witnesses {
         let cx = Cx::new(c, rules, &plans, &abort, limits)?;
         self.opaque = cx.opaque;
         let mut pass = Pass::default();
-        self.settle(&cx, seeds, &mut pass)?;
+        self.settle(&cx, seeds, sh, &mut pass)?;
         if pass.rebuild {
             return Ok(false);
         }
+        let evaluated = pass.evaluated;
+        drop(pass);
         self.compact_rev()?;
-        self.settle_charge()?;
-        self.finish_report(c, false, pass.evaluated, t0);
+        debug_assert_eq!(self.held.bytes(), self.heap_bytes());
+        self.finish_report(c, false, evaluated, t0);
         Ok(true)
     }
 
@@ -1610,25 +1731,25 @@ impl Witnesses {
         }
         // the new index is charged as it is built, beside the old one
         let mut tmp = Held::new(self.held.budget());
-        let mut rev: FxHashMap<FactKey, Vec<u32>> = FxHashMap::default();
+        let mut rev: Table<FactKey, Vec<u32>> = Table::default();
         let (mut n, mut cap) = (0, 0);
         for (i, node) in self.nodes.iter().enumerate() {
             if !node.live {
                 continue;
             }
-            let mut ks: Vec<FactKey> = node
-                .w
-                .iter()
-                .flat_map(|x| x.atoms())
-                .filter_map(|a| match a {
-                    Atom::Fact(k) => Some(*k),
-                    Atom::Absent(_) => None,
-                })
-                .collect();
+            let mut scratch = Held::new(self.held.budget());
+            let mut ks = Vec::new();
+            for atom in node.w.iter().flat_map(|x| x.atoms()) {
+                if let Atom::Fact(k) = atom {
+                    push_charged(&mut ks, *k, &mut scratch)?;
+                }
+            }
             ks.sort_unstable();
             ks.dedup();
             for k in ks {
-                grow_map(&mut rev, &mut tmp)?;
+                if !rev.contains_key(&k) {
+                    grow_map(&mut rev, &mut tmp)?;
+                }
                 let e = rev.entry(k).or_default();
                 let c0 = e.capacity();
                 push_charged(e, i as u32, &mut tmp)?;
@@ -1636,11 +1757,13 @@ impl Witnesses {
                 n += 1;
             }
         }
+        let retired = self.rev.allocation_size() + self.rev_cap * size_of::<u32>();
         self.rev = rev;
         self.rev_entries = n;
         self.rev_cap = cap;
-        self.recharge()?;
-        tmp.set(0)?;
+        self.held.shrink(retired);
+        self.held.absorb(tmp);
+        debug_assert_eq!(self.held.bytes(), self.heap_bytes_now());
         Ok(())
     }
 
@@ -1673,54 +1796,32 @@ impl Witnesses {
         pass: &'p mut Pass,
         i: u32,
         queue: &mut Vec<u32>,
+        queued: &mut Held,
         memo: &mut Memo,
     ) -> anyhow::Result<&'p Ins> {
-        if let std::collections::hash_map::Entry::Vacant(_) = pass.ins.entry(i) {
+        if !pass.ins.contains_key(&i) {
             let t = self.nodes[i as usize].t;
             let held = pass.scratch.get_or_insert_with(|| Held::new(cx.budget));
             // the bodies are charged as they are found, and their nodes before they are kept
-            let mut found = 0usize;
-            let f = cx.instances(t, memo, &mut |n| {
-                if n >= 0 {
-                    found += n as usize;
-                    held.try_grow(n as usize)
-                } else {
-                    found -= n.unsigned_abs();
-                    held.shrink(n.unsigned_abs());
-                    Ok(())
+            let mut found = Held::new(cx.budget);
+            let f = cx.instances(t, memo, &mut found)?;
+            let ins = f.into_nodes(held, |u| {
+                if let Some(j) = self.node(u) {
+                    return Ok(j);
                 }
+                let base = kind(cx.c, u) == Kind::Base;
+                let key = base.then(|| fact_key(cx.c, u));
+                let j = self.add_node(*u, key)?;
+                if let Some(k) = key {
+                    let h = hidden(cx.c, cx.opaque, u);
+                    self.set_base_support(j, k, h, h)?;
+                }
+                if !base || cx.head_candidate(u) {
+                    push_charged(queue, j, queued)?;
+                }
+                Ok(j)
             })?;
-            held.try_grow(f.bodies.iter().map(|b| b.len() * 4 + 32).sum::<usize>() + 64)?;
-            let mut ins = Ins {
-                bodies: Vec::with_capacity(f.bodies.len()),
-                unknown: f.unknown,
-                capped: f.capped,
-            };
-            for body in f.bodies {
-                let ids: Box<[u32]> = body
-                    .iter()
-                    .map(|u| {
-                        Ok(match self.node(u) {
-                            Some(j) => j,
-                            None => {
-                                let base = kind(cx.c, u) == Kind::Base;
-                                let key = base.then(|| fact_key(cx.c, u));
-                                let j = self.add_node(*u, key)?;
-                                if let Some(k) = key {
-                                    let h = hidden(cx.c, cx.opaque, u);
-                                    self.set_base_support(j, k, h, h)?;
-                                }
-                                if !base || cx.head_candidate(u) {
-                                    queue.push(j);
-                                }
-                                j
-                            }
-                        })
-                    })
-                    .collect::<Result<_, BudgetFailure>>()?;
-                ins.bodies.push(ids);
-            }
-            held.shrink(found);
+            drop(found);
             grow_map(&mut pass.ins, held)?;
             pass.ins.insert(i, ins);
         }
@@ -1744,7 +1845,7 @@ impl Witnesses {
         // the cached list is charged to the pass before it is built
         pass.scratch
             .get_or_insert_with(|| Held::new(cx.budget))
-            .try_grow(heads.len() * 4 + size_of::<(u32, Vec<u32>)>() + 16)?;
+            .try_grow(heads.len() * size_of::<u32>())?;
         let mut out = Vec::with_capacity(heads.len());
         for h in heads {
             out.push(match self.node(&h) {
@@ -1763,33 +1864,27 @@ impl Witnesses {
 
     /// Evaluate the facts of `seeds`, and the users of every fact whose value changes,
     /// until no value changes.
-    fn settle(&mut self, cx: &Cx<'_>, seeds: Vec<u32>, pass: &mut Pass) -> anyhow::Result<()> {
+    fn settle(
+        &mut self,
+        cx: &Cx<'_>,
+        seeds: Vec<u32>,
+        seed_charge: Held,
+        pass: &mut Pass,
+    ) -> anyhow::Result<()> {
         let cap = pool_cap(self.max);
-        // the worklists are charged per fact queued or changed
         let mut wl = Held::new(cx.budget);
-        wl.try_grow(seeds.len() * WORK_BYTES)?;
-        let mut queue: VecDeque<u32> = VecDeque::with_capacity(seeds.len());
-        let mut queued: FxHashSet<u32> = FxHashSet::default();
+        let mut queue = Worklist::default();
         for i in seeds {
-            if queued.insert(i) {
-                queue.push_back(i);
-            }
+            queue.enqueue(i, &mut wl)?;
         }
-        wl.set(queue.len() * WORK_BYTES)?;
-        let mut changes: FxHashMap<u32, u32> = FxHashMap::default();
+        drop(seed_charge);
+        let mut changes = Table::<u32, u32>::default();
         let mut memo = Memo::default();
         let mut more: Vec<u32> = Vec::new();
         let mut gone: Vec<u32> = Vec::new();
         let mut frozen: FxHashSet<u32> = FxHashSet::default();
-        // the supports of the evaluation in progress
-        let mut tmp = Held::new(cx.budget);
         let mut ticks = 0u32;
-        while let Some(i) = queue.pop_front() {
-            // regression (fourth review of item 416): no evaluation leaves its supports
-            // charged here once they move into a node or are dropped
-            debug_assert_eq!(tmp.bytes(), 0);
-            queued.remove(&i);
-            wl.shrink(WORK_BYTES);
+        while let Some(i) = queue.pop() {
             ticks = ticks.wrapping_add(1);
             if ticks.is_multiple_of(256) && cancelled(cx) {
                 anyhow::bail!("reasoning cancelled");
@@ -1803,7 +1898,7 @@ impl Witnesses {
             if !cx.c.graph.contains(&t) {
                 // not a fact of the closure: the node goes after the pass, whose caches
                 // name it
-                gone.push(i);
+                push_charged(&mut gone, i, &mut wl)?;
                 continue;
             }
             let k = kind(cx.c, &t);
@@ -1814,58 +1909,59 @@ impl Witnesses {
             }
             pass.evaluated += 1;
             more.clear();
-            let ins = self.ins(cx, pass, i, &mut more, &mut memo)?;
+            let ins = self.ins(cx, pass, i, &mut more, &mut wl, &mut memo)?;
             // evaluate
             let n = &self.nodes[i as usize];
             let mut local = ins.unknown || ins.capped;
+            let mut tmp = Held::new(self.held.budget());
             let mut pool: Vec<Witness> = Vec::new();
             match k {
                 Kind::Base => {
                     let k = n.key.expect("the key was set above");
-                    pool.push(Witness::new(vec![Atom::Fact(k)]));
+                    tmp.try_grow(size_of::<Atom>())?;
+                    push_charged(&mut pool, Witness::new(vec![Atom::Fact(k)]), &mut tmp)?;
                     local |= hidden(cx.c, cx.opaque, &t);
                 }
                 Kind::Flagged => local = true,
                 Kind::Derived => local |= ins.bodies.is_empty() || cx.opaque,
             }
             let mut trunc = false;
+            let mut workspace = Held::new(cx.budget);
             let mut ws: Vec<&[Witness]> = Vec::new();
-            // the products and the pool are charged while they are built
-            let mut pool_bytes = witnesses_bytes(&pool);
-            tmp.try_set(pool_bytes)?;
             for body in &ins.bodies {
                 ws.clear();
                 for &p in body.iter() {
                     let pn = &self.nodes[p as usize];
                     trunc |= pn.trunc;
-                    ws.push(&pn.w);
+                    push_charged(&mut ws, pn.w.as_slice(), &mut workspace)?;
                 }
                 let (prod, over) = product(&ws, cap, &|| cancelled(cx), &mut tmp)?;
                 local |= over;
+                let slots = prod.capacity() * size_of::<Witness>();
                 for x in prod {
-                    pool_bytes = plus(pool_bytes, insert_min(&mut pool, x));
+                    insert_min(&mut pool, x, &mut tmp)?;
                 }
+                tmp.shrink(slots);
                 if pool.len() > cap {
-                    pool.truncate(cap);
-                    pool_bytes = witnesses_bytes(&pool);
+                    truncate(&mut pool, cap, &mut tmp);
                     local = true;
                 }
-                tmp.set(pool_bytes)?;
             }
             if pool.len() > self.max {
-                pool.truncate(self.max);
+                truncate(&mut pool, self.max, &mut tmp);
                 local = true;
             }
             // the empty support absorbs every other one: the fact follows from nothing,
             // and that is its only minimal support whatever its premises keep
             if pool.first().is_some_and(Witness::is_empty) {
-                pool.truncate(1);
+                truncate(&mut pool, 1, &mut tmp);
                 local = false;
                 trunc = false;
             }
             let trunc = trunc || local;
-            // the pool now either moves into the node, which charges it, or is dropped
-            tmp.set(0)?;
+            // Keep the pool charged until replacement or drop, including
+            // any unused vector slots after absorption and truncation.
+            debug_assert_eq!(tmp.bytes(), witnesses_bytes(&pool));
             let n = &self.nodes[i as usize];
             let same = n.w == pool && n.local == local && n.trunc == trunc;
             if cx.lists && !same && (t[1] == cx.first || t[1] == cx.rest) && !pass.complete {
@@ -1873,56 +1969,50 @@ impl Witnesses {
                 return Ok(());
             }
             for &j in &more {
-                if queued.insert(j) {
-                    wl.try_grow(WORK_BYTES)?;
-                    queue.push_back(j);
-                }
+                queue.enqueue(j, &mut wl)?;
             }
             if same {
                 continue;
             }
             let was = n.trunc;
             if !changes.contains_key(&i) {
-                wl.try_grow(WORK_BYTES)?;
+                grow_map(&mut changes, &mut wl)?;
             }
             let c = changes.entry(i).or_insert(0);
             *c += 1;
             if *c > MAX_CHANGES {
                 // frozen: the value stays, known to be incomplete
-                frozen.insert(i);
+                insert_set_charged(&mut frozen, i, &mut wl)?;
                 if !n.trunc {
-                    let w = n.w.clone();
-                    self.set(i, w, true, true)?;
+                    let node = &mut self.nodes[i as usize];
+                    node.local = true;
+                    node.trunc = true;
                 } else {
                     continue;
                 }
             } else {
-                self.set(i, pool, local, trunc)?;
+                self.set_charged(i, pool, tmp, local, trunc)?;
             }
             if was && !trunc {
                 // the truncation of the facts downstream may rest on this fact's, also
                 // through a cycle of truncated facts: it is reset for all of them and
                 // found again, so that it stays the least one
-                let mut stack = vec![i];
+                let mut scratch = Held::new(cx.budget);
+                let mut stack = Vec::new();
+                push_charged(&mut stack, i, &mut scratch)?;
                 while let Some(x) = stack.pop() {
                     for &u in self.users_of(cx, pass, x, &mut memo)? {
                         let un = &mut self.nodes[u as usize];
                         if un.live && un.trunc && !frozen.contains(&u) {
                             un.trunc = false;
-                            stack.push(u);
-                            if queued.insert(u) {
-                                wl.try_grow(WORK_BYTES)?;
-                                queue.push_back(u);
-                            }
+                            push_charged(&mut stack, u, &mut scratch)?;
+                            queue.enqueue(u, &mut wl)?;
                         }
                     }
                 }
             }
             for &u in self.users_of(cx, pass, i, &mut memo)? {
-                if queued.insert(u) {
-                    wl.try_grow(WORK_BYTES)?;
-                    queue.push_back(u);
-                }
+                queue.enqueue(u, &mut wl)?;
             }
         }
         for i in gone {

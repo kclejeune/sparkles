@@ -7,6 +7,7 @@ mod key;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Binding {
+    Reviewed,
     ReadOnly,
     ReadWrite,
 }
@@ -41,6 +42,14 @@ pub(crate) enum Input<'a> {
 
 impl Input<'_> {
     pub(crate) fn prepare(self, preparation: &Preparation) -> Result<PreparedView> {
+        self.prepare_with_policy(preparation, None)
+    }
+
+    pub(crate) fn prepare_with_policy(
+        self,
+        preparation: &Preparation,
+        review_policy: Option<&str>,
+    ) -> Result<PreparedView> {
         let binding = match &self {
             Self::Legacy { binding, .. }
             | Self::Selected(_, binding)
@@ -48,7 +57,7 @@ impl Input<'_> {
             Self::Session { .. } => Binding::ReadOnly,
             Self::Rebuild { .. } | Self::Transaction { .. } => Binding::ReadWrite,
         };
-        prepare_input(self, preparation, matches!(binding, Binding::ReadWrite))
+        prepare_input(self, preparation, binding, review_policy)
     }
 
     fn original(&self) -> &GraphAccess {
@@ -120,8 +129,11 @@ fn finish(
 fn prepare_input(
     input: Input<'_>,
     preparation: &Preparation,
-    bind_write: bool,
+    binding: Binding,
+    review_policy: Option<&str>,
 ) -> Result<PreparedView> {
+    let reviewed = matches!(binding, Binding::Reviewed);
+    let bind_write = matches!(binding, Binding::ReadWrite);
     // Strict Store-minted, BoundEvidenceView and WriteTxn preparations never publish
     // into any base snapshot deduplication table. Controlled raw-snapshot preparations
     // use only the dedicated non-owning controlled weak table, separate from legacy
@@ -156,11 +168,17 @@ fn prepare_input(
     // Only the top-level graph sets are copied and bound. The rest is
     // shared, including any still-undecided nested providers.
     GuardRetention::new(preparation, &mut held)?.shared(original)?;
-    let access = bind_policy(original, snap, preparation, bind_write, &mut held)?;
+    let mut access = bind_policy(original, snap, preparation, bind_write, &mut held)?;
+    if reviewed {
+        // Bind and charge the original grants before adding the support requirement.
+        let view = Arc::get_mut(&mut access).expect("freshly bound policy");
+        view.read = std::mem::replace(&mut view.read, Graphs::none()).supported();
+    }
     // Class membership can reveal a denied premise even for a graph-only
     // restriction. A restricted view recomputes from its own readable inputs.
     let asserted;
-    let snap = if snap.derived.is_some() && !access.reads_everything() {
+    let keep_layer = reviewed && access.read.allows_named_iri(INFERRED_GRAPH);
+    let snap = if snap.derived.is_some() && !access.reads_everything() && !keep_layer {
         asserted = snap.asserted();
         &asserted
     } else {
@@ -193,6 +211,25 @@ fn prepare_input(
         Some(cfg) => cfg.has_readable_policy_output(&access, preparation)?,
         None => false,
     };
+    // The projection mask below authenticates live decisions and checks all
+    // evidence dependencies. Readable proposals and ordinary assertions alone
+    // must never count as accepted leaves, even for unrestricted callers.
+    let mut outputs = Buffer::new(preparation)?;
+    if reviewed
+        && matches!(input, Input::Evidence { .. })
+        && let Some(cfg) = ev_cfg
+    {
+        for (name, policy) in &cfg.settings.policies {
+            preparation.check()?;
+            if review_policy.is_none_or(|selected| selected == name)
+                && preparation.allows_iri(&access.read, &policy.output)?
+                && let Some(id) = preparation.lookup_iri(snap, &policy.output)?
+            {
+                outputs.push(id)?;
+            }
+        }
+    }
+    let reviewed_outputs = reviewed.then_some(&outputs[..]);
     let generation = super::support::generation(&access, snap);
     if let Some(mask) = snap.mask.as_ref() {
         if rules.is_none() && !ev_policy_applicable && !access.read.requires_support() {
@@ -208,6 +245,7 @@ fn prepare_input(
             rules.map(Arc::as_ref),
             ev_fp,
             generation,
+            reviewed_outputs,
             preparation,
         )?;
         // A mask left by another policy could show triples this policy hides, so only
@@ -238,6 +276,7 @@ fn prepare_input(
         rules.map(Arc::as_ref),
         ev_fp,
         generation,
+        reviewed_outputs,
         preparation,
     )?;
     let text = crate::text::MaskTextIdentity::of(snap);
@@ -304,7 +343,14 @@ fn prepare_input(
             hidden.truncate(kept);
         }
     }
-    super::support::filter(&access, snap, preparation, &mut hidden, generation)?;
+    super::support::filter(
+        &access,
+        snap,
+        preparation,
+        &mut hidden,
+        generation,
+        reviewed_outputs,
+    )?;
     super::support::validate(&access, snap, generation)?;
     let (mut snapshot, derived) = apply_controlled(snap, hidden, &key, preparation)?;
     if matches!(&input, Input::Session { .. }) {
@@ -429,7 +475,7 @@ pub(super) fn prepare_stored_fact_snapshot(
         }
     }
     let generation = super::support::generation(access, snap);
-    super::support::filter(access, snap, preparation, &mut hid, generation)?;
+    super::support::filter(access, snap, preparation, &mut hid, generation, None)?;
     super::support::validate(access, snap, generation)?;
     apply_controlled(snap, hid, "", preparation)
 }
@@ -827,7 +873,7 @@ fn cache_key_with_evidence(
     evidence_fingerprint: Option<&str>,
     preparation: &Preparation,
 ) -> Result<(String, Reservation)> {
-    key::serialize_with_evidence(access, rules, evidence_fingerprint, None, preparation)
+    key::serialize_with_evidence(access, rules, evidence_fingerprint, None, None, preparation)
 }
 
 fn closure(
@@ -1624,6 +1670,22 @@ fn apply_controlled(
     // nodes on their paths. Each batch of key-set writes is admitted at an upper bound
     // before it runs and then keeps only the bytes it allocated, so the view is charged
     // for the nodes it owns and the cap holds at the peak of every batch.
+    // A layer row never belongs in the asserted delta. Keep its key in
+    // the complete mask for the shared layer's seeks and range counts.
+    let all_hidden = hidden;
+    let mut physical = Buffer::new(preparation)?;
+    let hidden = if let Some(layer) = snap.derived_layer() {
+        for key in all_hidden.iter() {
+            preparation.check()?;
+            if key[3] != layer.graph().0 {
+                physical.push(*key)?;
+            }
+        }
+        &physical
+    } else {
+        &all_hidden
+    };
+    let removed = (all_hidden.len() - hidden.len()) as u64;
     let mut inserted = Buffer::new(preparation)?;
     for key in hidden.iter() {
         inserted.push(snap.delta.ins[Perm::Spo.index()].contains(key))?;
@@ -1650,7 +1712,7 @@ fn apply_controlled(
         });
     let write = |delta: &mut Delta, copies: &mut [Reservation], parallel| {
         let write_one = |((perm, (ins, del)), owned)| {
-            write_permutation(perm, ins, del, &hidden, &inserted, preparation, owned)
+            write_permutation(perm, ins, del, hidden, &inserted, preparation, owned)
         };
         if parallel {
             use rayon::prelude::*;
@@ -1685,12 +1747,12 @@ fn apply_controlled(
     write_reifiers(
         &snap.generation,
         &mut delta.reifiers_ins,
-        &hidden,
+        hidden,
         &inserted,
         preparation,
         &mut reifiers_owned,
     )?;
-    forget_removed(&mut delta, &hidden, &inserted, preparation, &mut || {
+    forget_removed(&mut delta, hidden, &inserted, preparation, &mut || {
         preparation.check()
     })?;
     drop(inserted);
@@ -1704,23 +1766,28 @@ fn apply_controlled(
     text.push_str(key)?;
     let (key, charge) = text.finish()?;
     held.merge(charge);
-    let (hidden, charge) = hidden.into_parts();
+    let (hidden, charge) = all_hidden.into_parts();
     held.merge(charge);
     preparation.check()?;
+    let mask = Arc::new(Mask {
+        source: Some(crate::access::BoundSnapshot::of(snap)),
+        id: MASK_IDS.fetch_add(1, Ordering::Relaxed),
+        key,
+        hidden,
+        retained,
+        #[cfg(feature = "text")]
+        text_delta: Mask::text_delta(snap),
+        cache_link: std::sync::OnceLock::new(),
+        session_hold: None,
+    });
+    let derived = snap.derived_layer().and_then(|layer| {
+        (removed < layer.len()).then(|| Arc::new(layer.masked(mask.clone(), removed)))
+    });
     let snapshot = Arc::new(Snapshot {
         delta,
         counts: Default::default(),
-        mask: Some(Arc::new(Mask {
-            source: Some(crate::access::BoundSnapshot::of(snap)),
-            id: MASK_IDS.fetch_add(1, Ordering::Relaxed),
-            key,
-            hidden,
-            retained,
-            #[cfg(feature = "text")]
-            text_delta: Mask::text_delta(snap),
-            cache_link: std::sync::OnceLock::new(),
-            session_hold: None,
-        })),
+        derived,
+        mask: Some(mask),
         ..snap.clone()
     });
     Ok((snapshot, held))
