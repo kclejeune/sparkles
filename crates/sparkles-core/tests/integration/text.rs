@@ -2032,3 +2032,58 @@ fn a_streamed_text_search_holds_the_query_cap_across_batches() {
         );
     }
 }
+
+#[test]
+fn entity_fields_are_joined_only_within_one_subject_and_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = ready_open(dir.path(), Default::default()).unwrap();
+    insert(
+        &s,
+        r#"ex:a ex:name "quokka" ; ex:body "marsupial" .
+        ex:b ex:name "quokka marsupial" .
+        ex:c ex:name "quokka" .
+        GRAPH ex:g { ex:c ex:body "marsupial" . ex:d ex:name "quokka" ; ex:body "marsupial" }"#,
+    );
+    let config = serde_json::from_value(serde_json::json!({"entities": {"fields": [
+        {"name":"name","predicates":["http://example.org/name"], "boost":2.0},
+        {"name":"body","predicates":["http://example.org/body"]}
+    ]}}))
+    .unwrap();
+    s.enable_text(config).unwrap();
+    let q = r#"SELECT ?s ?score ?rank { (?s ?score ?rank) text:entity "name:quokka AND body:marsupial" } ORDER BY ?s"#;
+    let before = rows(&s, q);
+    assert_eq!(before.len(), 1);
+    assert!(
+        before[0].starts_with("a ") && before[0].ends_with(" 1"),
+        "{before:?}"
+    );
+    assert_eq!(
+        rows(
+            &s,
+            r#"SELECT ?g ?s { GRAPH ?g { ?s text:entity ("name:quokka AND body:marsupial" 1) } }"#
+        ),
+        ["g d"]
+    );
+    assert_eq!(
+        rows(&s, r#"SELECT ?s { ?s text:query "quokka AND marsupial" }"#),
+        ["b"]
+    );
+    let old = s.snapshot();
+    insert(&s, r#"ex:b ex:body "marsupial""#);
+    assert_eq!(rows(&s, q).len(), 2);
+    sparkles_core::sparql::update::update(
+        &s,
+        &format!(r#"{P}DELETE DATA {{ ex:a ex:body "marsupial" }}"#),
+        &Default::default(),
+    )
+    .unwrap();
+    let after = rows(&s, q);
+    assert_eq!(after.len(), 1);
+    assert!(after[0].starts_with("b "), "{after:?}");
+    assert_eq!(rows_at(old, q), before);
+    s.rebuild_text().unwrap();
+    assert_eq!(rows(&s, q), after);
+    drop(s);
+    let reopened = ready_open(dir.path(), Default::default()).unwrap();
+    assert_eq!(rows(&reopened, q), after);
+}

@@ -296,6 +296,11 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
             *"name": string(),
             *"quads": int(),
             "baseQuads": int(),
+            "vector": array(obj_schema! {
+                *"name": string(), *"predicate": string(), *"dimension": int(), *"state": string(),
+                *"rows": int(), *"nodes": int(), *"inserts": int(), *"deletes": int(),
+                *"indexed": int(), *"pending": int(), *"bytes": int(),
+            }) => "Live vector index counts for the current head. Historical statistics omit this member.",
             "deltaInserts": int(),
             "deltaDeletes": int(),
             "terms": int(),

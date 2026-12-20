@@ -88,6 +88,23 @@ pub trait LocalModel: Send + Sync {
         query: bool,
         dimension: Option<usize>,
     ) -> Result<Vec<Vec<f32>>, client::CallError>;
+
+    /// Foreground queries pass their shared cancellation and deadline check.
+    /// Implementations with a work queue should interrupt the wait as well.
+    fn embed_controlled(
+        &self,
+        inputs: &[String],
+        query: bool,
+        dimension: Option<usize>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Vec<Vec<f32>>, client::CallError> {
+        if stopped() {
+            return Err(client::CallError::Fatal(
+                "query stopped before embedding".into(),
+            ));
+        }
+        self.embed(inputs, query, dimension)
+    }
 }
 
 impl Default for Environment {

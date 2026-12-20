@@ -513,11 +513,11 @@ remaining pure-algorithmic languages of `jena-text`, without adding any new crat
   `TurkishLowerCaseFilter` with Java 17's 327 Unicode `Mn` ranges. Verified against Lucene 9.11.1
   (`fuseki-server.jar`) across 110 corpus/normalizer cases, 235 supplementary/BMP edge cases, and
   a 17,576-word stress suite exercising every `Among` suffix and stemmer rule with 0 mismatches.
-- *Remaining server and Thai work.* Because `crates/sparkles-server` is modified separately,
-  `sparkles index dict` CLI support for fetching and locally installing SmartCN dictionaries and
-  installing user dictionaries stays under item 250, and dictionary-based Thai segmentation
-  (`ThaiAnalyzer`) plus `sparkles config import fuseki` / `sparkles serve --fuseki-config`
-  mapping for the 19 new language tags stay under item 251.
+- `sparkles index dict` installs SmartCN from the pinned Lucene archive or local
+  resources. `install-user` validates a Kuromoji or Nori sidecar before replacing it.
+  Both Fuseki import paths map the language tags above and Thai. The Thai analyzer
+  uses ICU dictionary boundaries, which can differ from Java's, with Lucene's stop
+  words, lowercasing and decimal digit normalization.
 
 ### Roadmap follow-ups (2026-10-12)
 
@@ -528,15 +528,11 @@ sized at about one to two weeks.
   describes.
 * **CJK dictionary segmentation** is built in `sparkles-text`, including SmartChineseAnalyzer
   (`zh-dict`), Kuromoji normal and extended modes (`ja-dict-normal`, `ja-dict-extended`),
-  Kuromoji and Nori user dictionaries and UTF-16 surrogate-pair unknown-run cuts. Server CLI
-  wiring in `sparkles index dict` for fetching and locally installing SmartCN dictionaries and
-  installing user dictionaries remains under item 250.
-* **Analyzers for the other languages of jena-text** are built in `sparkles-text` for all 19
-  pure-algorithmic languages (Arabic, Armenian, Basque, Bulgarian, Catalan, Czech, Danish,
-  Finnish, Galician, Greek, Hindi, Hungarian, Indonesian, Irish, Latvian, Norwegian, Persian,
-  Romanian and Turkish). Thai dictionary segmentation (`ThaiAnalyzer`) and
-  `sparkles config import fuseki` / `sparkles serve --fuseki-config` mapping for those 19 tags
-  remain under item 251.
+  Kuromoji and Nori user dictionaries and UTF-16 surrogate-pair unknown-run cuts.
+  The CLI installs these dictionaries as described above.
+* **Language mapping** covers the 19 additional algorithmic analyzers and Thai in
+  `sparkles config import fuseki` and `sparkles serve --fuseki-config`.
+
 * **Online enable and reconfigure.** The configuration builder uses the bounded recovery
   journal and a separate `text.configure` directory. Writes continue during the scan
   and update the active index while the journal records changes for the new one.
@@ -581,24 +577,15 @@ sized at about one to two weeks.
   dataset identity, it clears the derived file reference. Restoring pinned
   indexes is tracked under item 52.
 
-**Multi-field entity documents** (item 35, Tier 4, [ROADMAP](../../ROADMAP.md)). Documents
-are per quad (`text.rs`: the key is a hash of the s, p, o and g keys), so a query cannot
-require words from two properties of one entity, and BM25 scores one literal at a time.
-jena-text's entity map and QLever's text records both group text by entity. An index
-configuration gains `entities`: a list of fields, each a name, its predicates and a
-boost, as in `{"fields": [{"name": "name", "predicates": ["rdfs:label"], "boost": 2},
-{"name": "body", "predicates": ["schema:description"]}]}`. Each (subject, graph) with a
-literal under a field's predicates gets one entity document with a field per name,
-next to the per-quad documents, so existing queries are unchanged. A new property
-function, `text:entity`, takes Lucene syntax with field names (`name:quokka AND
-body:marsupial`) and binds the subject, the score and the rank. Maintenance re-indexes
-an entity document when any of its quads changes: the commit path collects the touched
-subjects of configured predicates and rebuilds their documents from the snapshot, which
-costs a lookup per touched subject and field. Bulk maintenance and rebuilds read the
-fields' predicates in PSO order, so an entity's literals come together. Acceptance: with
-fields `name` and `body`, an entity whose label has `quokka` and description
-`marsupial` is found by `name:quokka AND body:marsupial`; an entity with both words in
-its label only is not.
+**Multi-field entity documents** (item 35). The optional `entities` configuration
+adds a BM25F document per subject and graph alongside the per-quad index.
+`(?s ?score ?rank) text:entity "name:quokka AND body:marsupial"` requires both
+fields on that subject in one graph. A first query builds the in-memory index in
+GSPO order. Ordinary commits replace touched documents by subject and graph.
+A missed revision, bulk replacement, rebuild or reopen makes the next query build
+a fresh index. The extra memory is charged to retained storage. Restricted and
+transactional searches instead charge a private index to the query and include
+only readable quads. This keeps hidden values out of field lengths and scores.
 
 #### Search depth workstream
 

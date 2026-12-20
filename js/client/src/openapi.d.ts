@@ -7120,6 +7120,20 @@ export interface components {
             /** @description `open` or `degraded` while an auxiliary index is unavailable. */
             state?: string;
             terms?: number;
+            /** @description Live vector index counts for the current head. Historical statistics omit this member. */
+            vector?: {
+                bytes: number;
+                deletes: number;
+                dimension: number;
+                indexed: number;
+                inserts: number;
+                name: string;
+                nodes: number;
+                pending: number;
+                predicate: string;
+                rows: number;
+                state: string;
+            }[];
         } & {
             [key: string]: unknown;
         };
@@ -14838,6 +14852,21 @@ export interface components {
             };
             /** @enum {string} */
             docstoreCompression?: "zstd" | "lz4" | "none";
+            /** @description Additional fields of each subject and graph for text:entity. */
+            entities?: {
+                bm25f?: {
+                    b?: number;
+                    k1?: number;
+                };
+                fields: {
+                    analyzer?: string;
+                    b?: number;
+                    boost?: number;
+                    name: string;
+                    predicates: string[];
+                }[];
+                maxTextBytes?: number;
+            };
             graphs?: {
                 exclude?: string[];
                 include?: "all" | string[];
@@ -15206,6 +15235,14 @@ export interface components {
             metric?: "cosine" | "dot" | "euclidean";
             model?: string;
             predicate: string;
+            quantization?: ("f32" | "f16" | "sq8" | "i8" | "bq" | "binary" | "pq") | {
+                bits?: number;
+                /** @enum {string} */
+                mode: "f32" | "f16" | "sq8" | "i8" | "bq" | "binary" | "pq";
+                rerankK?: number;
+                sq8Rescore?: boolean;
+                subspaces?: number;
+            };
         };
         /** @description The index as created, and the task that builds it. */
         VectorIndexCreated: {

@@ -106,3 +106,45 @@ fn text_dict_install_list_and_search() {
     assert!(out.contains("<http://example.org/a>"), "{out}");
     assert!(!out.contains("<http://example.org/b>"), "{out}");
 }
+
+#[test]
+fn smartcn_directory_and_atomic_user_dictionary_install() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let dir = path.to_str().unwrap();
+    std::fs::write(
+        path.join("coredict.txt"),
+        "始##始 100000\n末##末 100000\n研究 2000\n生命 1500\n",
+    )
+    .unwrap();
+    std::fs::write(path.join("bigramdict.txt"), "研究@生命 800\n").unwrap();
+    expect(
+        &["index", "dict", "install", "zh-dict", "--from", dir],
+        dir,
+        0,
+    );
+    let bytes = std::fs::read(path.join("zh-dict.sdict")).unwrap();
+    let d = sparkles::text::dict::Dictionary::from_bytes(&bytes).unwrap();
+    assert_eq!(d.layout(), sparkles::text::dict::Layout::SmartCn);
+    for (name, line) in [
+        ("ja-dict", "東京大学,東京 大学,トウキョウ ダイガク,名詞"),
+        ("ko-dict", "세종시 세종 시"),
+    ] {
+        let source = path.join("user.txt");
+        std::fs::write(&source, line).unwrap();
+        let args = [
+            "index",
+            "dict",
+            "install-user",
+            name,
+            "--from",
+            source.to_str().unwrap(),
+        ];
+        expect(&args, dir, 0);
+        let file = path.join(format!("{name}.user.txt"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), line);
+        std::fs::write(&source, [0xff]).unwrap();
+        expect(&args, dir, 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), line);
+    }
+}

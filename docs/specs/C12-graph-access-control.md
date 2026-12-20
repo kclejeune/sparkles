@@ -57,8 +57,6 @@ The guarantee is about answers, not timing or plan shapes. Out of scope:
 - the plan the planner picks. Estimates come from statistics over every graph, so a
   restricted principal could in principle learn something from the shape of a plan. The
   numbers themselves are removed from the plans such a principal sees (§7.3);
-- the ranking of full-text hits. BM25 scores use term statistics of the whole index
-  (§5.3);
 - the commit sequence. A restricted principal sees that commits happen, because commit
   numbers, entity tags and `Sparkles-Commit` headers are shared by every view (§5.6);
 - the configuration itself. An operator who grants a pattern such as `http://ex/*`
@@ -340,8 +338,7 @@ policy refuses loopback addresses unless the operator allows them.
 ### 5.3 Search
 
 - `text:query` and `/{ds}/text` (a `text:query` underneath) return hits of visible graphs
-  only, and fill `limit` from them. Scores use BM25 statistics of the whole index, as
-  F03 decided. This is accepted (§1.1).
+  only, and fill `limit` from them. BM25 counts only readable documents and terms.
 - `spk:vectorSearch` returns the top k of the visible graphs.
 - Spatial searches, spatial joins, nearest-neighbour search and `/{ds}/geo` read the
   visible graphs. Plans report no spatial candidate counts to a restricted principal,
@@ -761,9 +758,11 @@ The GraphQL endpoint of [C03](C03-graphql/README.md) came later still. It added 
 endpoint name, which a grant that lists `query` also covers, and its queries run with the
 caller's view like SPARQL queries.
 
-**Not built.** Graph restrictions on token scopes, validation of a view (§5.5), and a
-`/$/stats` answer for the visible graphs remain open questions 1–3. Full-text scores
-still use the statistics of the whole index.
+Full-text searches with partial grants count readable documents, intersect term
+postings with those documents for BM25 and check visibility before bounded fuzzy
+expansion. BM25F builds private entity documents from visible field values. A
+restricted text query bypasses shared plan results. Graph restrictions on token
+scopes, validation of a view and a per-view `/$/stats` answer remain separate work.
 
 ### Scope changes
 
@@ -774,8 +773,7 @@ still use the statistics of the whole index.
 ### Roadmap follow-ups (2026-10-12)
 
 **Restricted views: token scopes, validation, statistics and text scoring** (item 50,
-Tier 5, [ROADMAP](../ROADMAP.md)). *Not built* above leaves open questions 1 to 3 open
-and notes that full-text scores use the whole index's statistics.
+Tier 5, [ROADMAP](../ROADMAP.md)). Questions 1 to 3 remain open.
 
 * **Graph-limited token scopes (question 1).** A token's `Scope`
   (`crates/sparkles-runtime/src/auth/mod.rs`) maps datasets to a level and lists server
@@ -801,15 +799,10 @@ and notes that full-text scores use the whole index's statistics.
   graph filter ([C02](C02-schema-discovery.md)), under the same work limit. Totals
   that would reveal hidden graphs (the dataset's quad count, disk bytes, the term
   count) are left out of the answer rather than shown.
-* **Visibility-local text scoring.** A `text:query` under a view drops hidden hits, but
-  BM25 uses the document frequencies and average length of the whole index, so a
-  restricted caller's scores depend on hidden documents and could hint at them. With
-  the view's graphs as a filter, the search computes the term statistics over the
-  visible documents only: Tantivy's `Bm25Weight` is built from statistics the searcher
-  supplies, and a collector over the filter gathers document frequency and total field
-  length for the query's terms first. That costs a second pass over the matching
-  postings, so it applies only when a view hides some graph of the index, and the
-  plan reports it.
+* Restricted text scoring uses a visibility bitmap over document slots. It counts
+  live lengths and intersects postings with the bitmap before ranking hits. This
+  adds a scan and one bit per slot on restricted reads. EXPLAIN reports
+  `visible-corpus scoring`.
 
 Acceptance: a token scoped to `urn:tenant:a` reads only that graph although its owner
 reads all; `/{ds}/shacl` for a reader of one graph reports only that graph's results;

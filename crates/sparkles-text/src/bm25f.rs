@@ -345,6 +345,7 @@ pub struct Bm25fCacheStats {
 #[derive(Default, Debug)]
 struct Bm25fStatsCacheState {
     searcher_gen: SearcherGenKey,
+    live_lengths: FxHashMap<Field, u64>,
     collection_counts: FxHashMap<(u32, Vec<u8>), (u64, u64)>,
     searcher_union_df: FxHashMap<UnionDfKey, u64>,
     searcher_union_df_bytes: usize,
@@ -565,6 +566,7 @@ impl Bm25fStatsCache {
         }
         state.searcher_gen = current_gen.clone();
         state.collection_counts.clear();
+        state.live_lengths.clear();
         state.searcher_union_df.clear();
         state.searcher_union_df_bytes = 0;
 
@@ -822,7 +824,7 @@ fn bm25f_score(idf: f64, boost: f64, k1: f64, pseudo_tf: f64) -> Score {
 /// Uses O(1) per-segment shortcuts when a segment has no deletes or when every document in
 /// the segment carries `doc_count_term`, falling back to a `Basic` postings scan with
 /// `alive_bitset` only for mixed segments with outstanding deletes.
-fn collection_doc_counts(
+pub(crate) fn collection_doc_counts(
     searcher: &Searcher,
     stats: &dyn Bm25StatisticsProvider,
     doc_count_term: Option<&Term>,
@@ -887,6 +889,37 @@ fn collection_doc_counts(
     }
 
     Ok((live, physical))
+}
+
+/// Tantivy token totals include deleted versions of updated documents. Sum
+/// the same decoded norms used by scoring so a rebuild cannot change the
+/// average. Cache the scan once per field and live searcher generation.
+pub(crate) fn live_field_length(
+    searcher: &Searcher,
+    field: Field,
+    cache: Option<&Bm25fStatsCache>,
+) -> tantivy::Result<u64> {
+    let generation = cache.and_then(|_| searcher_live_gen(searcher));
+    if let (Some(cache), Some(key)) = (cache, generation.as_ref()) {
+        let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        Bm25fStatsCache::sync_generation(&mut state, key);
+        if let Some(&length) = state.live_lengths.get(&field) {
+            return Ok(length);
+        }
+    }
+    let mut total = 0u64;
+    for segment in searcher.segment_readers() {
+        let norms = segment.get_fieldnorms_reader(field)?;
+        for doc in segment.doc_ids_alive() {
+            total += u64::from(norms.fieldnorm(doc));
+        }
+    }
+    if let (Some(cache), Some(key)) = (cache, generation.as_ref()) {
+        let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        Bm25fStatsCache::sync_generation(&mut state, key);
+        state.live_lengths.insert(field, total);
+    }
+    Ok(total)
 }
 
 /// Counts live distinct documents containing at least one of `terms` within a single
@@ -1475,18 +1508,17 @@ impl Bm25fTermQuery {
             });
         }
 
-        let phys_f64 = physical_docs as f64;
         let mut prepared = Vec::with_capacity(self.fields.len());
 
         for spec in &self.fields {
             if spec.terms.is_empty() {
                 continue;
             }
-            let total_tokens = stats.total_num_tokens(spec.field)?;
+            let total_tokens = live_field_length(searcher, spec.field, self.cache.as_deref())?;
             let avgdl = if total_tokens == 0 {
                 1.0
             } else {
-                total_tokens as f64 / phys_f64
+                total_tokens as f64 / live_docs as f64
             };
             let mut active_terms = Vec::with_capacity(spec.terms.len());
             for term in &spec.terms {
@@ -3763,7 +3795,6 @@ impl Bm25fPhraseQuery {
             }));
         }
 
-        let phys_f64 = physical_docs as f64;
         let mut prepared = Vec::with_capacity(self.fields.len());
 
         for spec in &self.fields {
@@ -3785,11 +3816,11 @@ impl Bm25fPhraseQuery {
                 continue;
             }
 
-            let total_tokens = stats.total_num_tokens(spec.field)?;
+            let total_tokens = live_field_length(searcher, spec.field, self.cache.as_deref())?;
             let avgdl = if total_tokens == 0 {
                 1.0
             } else {
-                total_tokens as f64 / phys_f64
+                total_tokens as f64 / live_docs as f64
             };
             prepared.push(PreparedPhraseField {
                 field: spec.field,

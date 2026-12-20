@@ -30,6 +30,7 @@ pub mod testing;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -204,6 +205,7 @@ pub struct Status {
 }
 
 struct Job {
+    cancelled: Arc<AtomicBool>,
     texts: Vec<String>,
     /// indices of `texts`, longest first, so a micro-batch holds texts of similar length
     order: Vec<usize>,
@@ -392,13 +394,38 @@ impl Embedder {
     /// Embed `texts`, in order. Loads the weights first if they are not loaded. Fails
     /// with [`Error::Busy`] when more than `max_queued` texts of this kind would wait.
     pub fn embed(&self, texts: &[&str], kind: Kind) -> Result<Vec<Vec<f32>>> {
+        self.submit(texts, kind, None)
+    }
+
+    /// Stop waiting when the request ends. Remove an unstarted job under
+    /// the queue lock. A running kernel finishes its current micro-batch.
+    pub fn embed_controlled(
+        &self,
+        texts: &[&str],
+        kind: Kind,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.submit(texts, kind, Some(stopped))
+    }
+
+    fn submit(
+        &self,
+        texts: &[&str],
+        kind: Kind,
+        stopped: Option<&dyn Fn() -> bool>,
+    ) -> Result<Vec<Vec<f32>>> {
+        if stopped.is_some_and(|stop| stop()) {
+            return Err(Error::Stopped);
+        }
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        let cancelled = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel(1);
         let mut order: Vec<usize> = (0..texts.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(texts[i].len()));
         let job = Job {
+            cancelled: cancelled.clone(),
             texts: texts.iter().map(|t| t.to_string()).collect(),
             order,
             done: 0,
@@ -430,7 +457,33 @@ impl Embedder {
             }
             self.shared.cv.notify_all();
         }
-        rx.recv().map_err(|_| Error::Stopped)?
+        let Some(stop) = stopped else {
+            return rx.recv().map_err(|_| Error::Stopped)?;
+        };
+        while !stop() {
+            match rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(answer) => return answer,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Stopped),
+            }
+        }
+        cancelled.store(true, Ordering::Release);
+        let mut q = self.shared.q.lock();
+        let queue = match kind {
+            Kind::Query => &mut q.queries,
+            Kind::Document => &mut q.docs,
+        };
+        if let Some(i) = queue
+            .iter()
+            .position(|j| Arc::ptr_eq(&j.cancelled, &cancelled))
+        {
+            queue.remove(i);
+            match kind {
+                Kind::Query => q.queued_q -= texts.len(),
+                Kind::Document => q.queued_d -= texts.len(),
+            }
+        }
+        Err(Error::Stopped)
     }
 
     /// Drop the weights now; the next embedding loads them again.
@@ -523,6 +576,10 @@ fn dispatch(
             }
         };
 
+        if job.cancelled.load(Ordering::Acquire) {
+            finish(&shared, job, Err(Error::Stopped));
+            continue;
+        }
         if model.is_none() {
             shared.status.lock().state = State::Loading;
             match pool.install(|| Loaded::load(&cfg, settings.clone(), dtype)) {
@@ -556,6 +613,9 @@ fn dispatch(
         let mut failed = None;
         let end = (job.done + step).min(job.texts.len());
         while job.done < end {
+            if job.cancelled.load(Ordering::Acquire) {
+                break;
+            }
             let to = (job.done + opts.micro_batch).min(end);
             let idx = &job.order[job.done..to];
             let texts: Vec<&str> = idx.iter().map(|&i| job.texts[i].as_str()).collect();
@@ -576,7 +636,9 @@ fn dispatch(
             job.done = to;
         }
         *shared.last_used.lock() = Some(Instant::now());
-        if let Some(e) = failed {
+        if job.cancelled.load(Ordering::Acquire) {
+            finish(&shared, job, Err(Error::Stopped));
+        } else if let Some(e) = failed {
             {
                 let mut s = shared.status.lock();
                 s.failures += 1;

@@ -545,6 +545,7 @@ See [configuration reload](#configuration-reload) for mounted files.
 | `--geo NAME[=FILE]` | | Enable a spatial index during startup, optionally using a `geo.json` configuration file. |
 | `--geo-mb N` | `4096` | Memory for each dataset's spatial index (geometry column and trees). A build that would exceed it is refused, the status says `over-budget`, and queries run without the index. |
 | `--geo-op-vertices N` | `2000000` | Largest total of input vertices for one geometry operation (overlay, buffer, hull, relate). A larger operation is a type error. |
+| `--geo-grids DIR` | | Load NTv2 and NADCON datum shift grids before registering CRS definitions. |
 | `--geo-crs FILE` | | Register [projected CRSs](API.md#crss-from-proj4-definitions) with a JSON map of IRIs to proj4 definitions. This global flag also reads `SPARKLES_GEO_CRS`. Unreadable files stop the command. |
 
 The `--validate` file uses the `PUT /$/validation/{ds}` request format.
@@ -1344,19 +1345,26 @@ The `ja-dict`, `zh-dict` and `ko-dict` analyzers read dictionaries that
 `fetch` downloads a pinned source, checks its SHA-256, compiles it and installs it with
 its license. `ja-dict` uses IPADIC 2.7.0 with the entry
 for `令和` that Lucene adds, `ko-dict` uses mecab-ko-dic 2.0.3, the version that Lucene's
-Nori is built from, and `zh-dict` uses jieba's word list. `install` compiles a local
-source instead, a MeCab dictionary directory for `ja-dict` and `ko-dict` or a word list
-of `word frequency` lines for `zh-dict`. Both write `NAME.sdict`, `NAME.license.txt` and
+Nori is built from, and `zh-dict` uses Lucene 9.11.1 SmartCN. Local installation
+accepts a MeCab directory for Japanese and Korean. For Chinese, `--from` accepts
+a Lucene jar, a directory containing `coredict` and `bigramdict` in `.mem` or
+`.txt` format, or a legacy word-frequency file.
+`sparkles index dict install-user ja-dict --from words.csv` installs a UTF-8
+Kuromoji user dictionary. For Nori, the command takes `ko-dict` and a UTF-8
+word list. Base installs write `NAME.sdict`, the supplied license and
 `NAME.json` to `--dir`, to `--data DATA` as `DATA/text-dicts`, or to
 `$SPARKLES_TEXT_DICTS`. `serve` reads them from `--text-dicts`, `DATA/text-dicts` by
 default, and `index text` from `--text-dicts` or `$SPARKLES_TEXT_DICTS`. The
 `text-dict` spelling still accepts the same operations and flags. Other commands
 that open a dataset whose index uses a dictionary read `$SPARKLES_TEXT_DICTS`. The
-compiled dictionaries take 12 MiB for `zh-dict`, 18 MiB for `ja-dict` and 58 MiB for
-`ko-dict`, and a server keeps each one it uses in memory. A store whose installed
+server keeps each compiled dictionary it uses in memory. A store whose installed
 dictionary has changed rebuilds its text index with the new one when it opens.
 
 ### Build a vector index
+
+`--quantization` selects HNSW traversal precision. The default is `sq8`, also
+spelled `i8`. The other choices are `f32`, `f16`, `bq` and `pq`. An exact-only
+index with `--no-hnsw` takes no traversal setting.
 
 Create, inspect and populate named HNSW vector indexes locally or against a running server.
 

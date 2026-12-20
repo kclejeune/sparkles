@@ -573,6 +573,8 @@ pub struct EntitySearchOptions {
     pub graph: GraphFilter,
     /// Restrict results to a single entity subject.
     pub subject: Option<String>,
+    /// Restrict the search to the bound subjects of a join before enforcing the hit cap.
+    pub subjects: Option<Vec<String>>,
     /// Top-`k` hit cap (`None` or a limit greater than `max_hits` enforces `max_hits`
     /// and returns [`EntityError::HitLimitExceeded`] on overflow).
     pub limit: Option<usize>,
@@ -2894,21 +2896,16 @@ mod index_impl {
         pub fn field_stats(&self, field_name: &str) -> Result<FieldStats> {
             let (_, field) = self.require_field(field_name)?;
             let searcher = self.reader.searcher();
-            let mut total_tokens = 0u64;
-            for seg in searcher.segment_readers() {
-                total_tokens += seg
-                    .inverted_index(field)
-                    .map_err(tantivy_err)?
-                    .total_num_tokens();
-            }
-            let entity_docs = match self.fields.doc_count_term() {
-                Some(t) => searcher.doc_freq(&t).map_err(tantivy_err)?,
-                None => searcher
-                    .segment_readers()
-                    .iter()
-                    .map(|s| u64::from(s.max_doc()))
-                    .sum(),
-            };
+            let total_tokens =
+                crate::bm25f::live_field_length(&searcher, field, Some(&self.bm25f_cache))
+                    .map_err(tantivy_err)?;
+            let (entity_docs, _) = crate::bm25f::collection_doc_counts(
+                &searcher,
+                &searcher,
+                self.fields.doc_count_term().as_ref(),
+                Some(&self.bm25f_cache),
+            )
+            .map_err(tantivy_err)?;
             let avg_field_length = if entity_docs == 0 {
                 0.0
             } else {
@@ -3631,8 +3628,9 @@ mod index_impl {
                 &mut dyn FnMut(tantivy::DocId, tantivy::Score) -> Result<tantivy::Score>,
             ) -> std::result::Result<tantivy::Score, PruneError<EntityError>>,
         {
-            let has_explicit_filter =
-                opts.subject.is_some() || !matches!(opts.graph, GraphFilter::All);
+            let has_explicit_filter = opts.subject.is_some()
+                || opts.subjects.is_some()
+                || !matches!(opts.graph, GraphFilter::All);
             let doc_count_term = self.fields.doc_count_term();
             let explicit_filter_weight = if has_explicit_filter {
                 let mut clauses = filter_clauses;
@@ -4096,6 +4094,24 @@ mod index_impl {
                         .collect();
                     filters.push((Occur::Must, Box::new(TermSetQuery::new(terms))));
                 }
+            }
+            if let Some(subjects) = &opts.subjects {
+                let mut terms = Vec::with_capacity(subjects.len());
+                for subject in subjects {
+                    if self.format_version == ENTITY_FORMAT_VERSION {
+                        terms.push(Term::from_field_bytes(
+                            self.fields.subject,
+                            subject.as_bytes(),
+                        ));
+                    } else {
+                        terms.extend(
+                            encode_legacy_subject_keys(subject)
+                                .into_iter()
+                                .map(|key| Term::from_field_bytes(self.fields.subject, &key)),
+                        );
+                    }
+                }
+                filters.push((Occur::Must, Box::new(TermSetQuery::new(terms))));
             }
             match &opts.graph {
                 GraphFilter::All => {}

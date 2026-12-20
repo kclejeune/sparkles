@@ -47,7 +47,7 @@ impl DictDirArgs {
 enum TextDictCmd {
     /// Download a dictionary's pinned source, check its SHA-256, compile and install it
     Fetch {
-        /// ja-dict (IPADIC), zh-dict (jieba's word list) or ko-dict (mecab-ko-dic)
+        /// ja-dict (IPADIC), zh-dict (SmartChinese) or ko-dict (mecab-ko-dic)
         name: String,
         #[command(flatten)]
         dir: DictDirArgs,
@@ -55,8 +55,8 @@ enum TextDictCmd {
         outbound: OutboundArgs,
     },
     /// Compile and install a dictionary from a local source: a MeCab dictionary
-    /// directory for ja-dict (IPADIC's layout) and ko-dict (mecab-ko-dic's), or a word
-    /// list of `word frequency [tag]` lines for zh-dict
+    /// directory for ja-dict and ko-dict, or a SmartCN directory with coredict
+    /// and bigramdict (.mem or .txt), Lucene jar or legacy word list for zh-dict
     Install {
         name: String,
         /// The source directory or file
@@ -65,6 +65,15 @@ enum TextDictCmd {
         /// The source's license, copied beside the dictionary
         #[arg(long, value_name = "FILE")]
         license: Option<PathBuf>,
+        #[command(flatten)]
+        dir: DictDirArgs,
+    },
+    /// Install a UTF-8 Kuromoji or Nori user dictionary beside the base dictionary
+    InstallUser {
+        #[arg(value_parser = ["ja-dict", "ko-dict"])]
+        name: String,
+        #[arg(long, value_name = "FILE")]
+        from: PathBuf,
         #[command(flatten)]
         dir: DictDirArgs,
     },
@@ -83,11 +92,6 @@ struct Pinned {
     name: &'static str,
     url: &'static str,
     sha256: &'static str,
-    /// a gzipped tar archive of a MeCab dictionary, or a plain word list
-    archive: bool,
-    /// the license: a file of the archive, or a separate pinned file (URL, SHA-256)
-    license_member: Option<&'static str>,
-    license_url: Option<(&'static str, &'static str)>,
     license: &'static str,
     /// lexicon lines added to the source, as Lucene adds them to the dictionary it
     /// bundles
@@ -99,9 +103,6 @@ const PINNED: [Pinned; 3] = [
         name: "ja-dict",
         url: "https://deb.debian.org/debian/pool/main/m/mecab-ipadic/mecab-ipadic_2.7.0-20070801+main.orig.tar.gz",
         sha256: "b62f527d881c504576baed9c6ef6561554658b175ce6ae0096a60307e49e3523",
-        archive: true,
-        license_member: Some("COPYING"),
-        license_url: None,
         license: "IPADIC 2.7.0 (NAIST and ICOT terms, permissive with notice)",
         // Lucene's Kuromoji adds the era name of 2019
         extra: &["令和,1288,1288,5904,名詞,固有名詞,一般,*,*,*,令和,レイワ,レイワ"],
@@ -111,23 +112,14 @@ const PINNED: [Pinned; 3] = [
         // the version Lucene's Nori bundles
         url: "https://bitbucket.org/eunjeon/mecab-ko-dic/downloads/mecab-ko-dic-2.0.3-20170922.tar.gz",
         sha256: "c929f0f457ea58b97d0dc79f6504b1cd9e5c011817b17b3fc2031cc7ea2bcbb5",
-        archive: true,
-        license_member: Some("COPYING"),
-        license_url: None,
         license: "mecab-ko-dic 2.0.3 (Apache-2.0)",
         extra: &[],
     },
     Pinned {
         name: "zh-dict",
-        url: "https://raw.githubusercontent.com/fxsjy/jieba/67fa2e36e72f69d9134b8a1037b83fbb070b9775/jieba/dict.txt",
-        sha256: "7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8",
-        archive: false,
-        license_member: None,
-        license_url: Some((
-            "https://raw.githubusercontent.com/fxsjy/jieba/67fa2e36e72f69d9134b8a1037b83fbb070b9775/LICENSE",
-            "18ba0984839f85853b29fadaf992f7dba8fd0ca0fbeae34de2b8735222dc7a37",
-        )),
-        license: "jieba 0.42.1 word list (MIT)",
+        url: "https://repo.maven.apache.org/maven2/org/apache/lucene/lucene-analysis-smartcn/9.11.1/lucene-analysis-smartcn-9.11.1.jar",
+        sha256: "d574ad04cf5c0154a3f6d59b5ffcd1428304da5bf16f6f94dd48ebd1c6934f51",
+        license: "Apache Lucene SmartCN 9.11.1 (Apache-2.0)",
         extra: &[],
     },
 ];
@@ -155,30 +147,32 @@ pub fn run(args: TextDictArgs) -> Result<()> {
             eprintln!("downloading {}", p.url);
             let source = download(&policy, p.url, p.sha256)?;
             let work = tempfile::tempdir()?;
-            let (from, license) = if p.archive {
-                let license = extract(&source, work.path(), p.license_member)?;
+            let license = if name == "zh-dict" {
+                Some(extract_smartcn(std::io::Cursor::new(source), work.path())?)
+            } else {
+                let license = extract(&source, work.path(), Some("COPYING"))?;
                 if !p.extra.is_empty() {
                     std::fs::write(
                         work.path().join("sparkles-extra.csv"),
                         p.extra.join("\n") + "\n",
                     )?;
                 }
-                (work.path().to_path_buf(), license)
-            } else {
-                let f = work.path().join("source.txt");
-                std::fs::write(&f, &source)?;
-                let license = match p.license_url {
-                    Some((url, sha)) => Some(download(&policy, url, sha)?),
-                    None => None,
-                };
-                (f, license)
+                license
             };
             let meta = json!({
                 "source": p.url,
                 "sourceSha256": p.sha256,
                 "license": p.license,
             });
-            install(&name, &from, license.as_deref(), meta)
+            install(&name, work.path(), license.as_deref(), meta)
+        }
+        TextDictCmd::InstallUser { name, from, dir } => {
+            dir.apply();
+            let text = std::fs::read_to_string(&from)
+                .with_context(|| format!("cannot read {}", from.display()))?;
+            dict::install_user(&name, &text)?;
+            println!("installed {}", dict::user_dict_path_of(&name).display());
+            Ok(())
         }
         TextDictCmd::Install {
             name,
@@ -195,6 +189,11 @@ pub fn run(args: TextDictArgs) -> Result<()> {
                 None => None,
             };
             let meta = json!({ "source": from.display().to_string() });
+            if name == "zh-dict" && from.extension().is_some_and(|ext| ext == "jar") {
+                let work = tempfile::tempdir()?;
+                let notices = extract_smartcn(std::fs::File::open(&from)?, work.path())?;
+                return install(&name, work.path(), Some(&notices), meta);
+            }
             install(&name, &from, license.as_deref(), meta)
         }
         TextDictCmd::List { dir, json } => {
@@ -215,6 +214,7 @@ pub fn run(args: TextDictArgs) -> Result<()> {
                         "name": name,
                         "path": path.display().to_string(),
                         "words": d.words(),
+                        "fingerprint": d.fingerprint(),
                         "sha256": d.sha256,
                         "source": meta.get("source"),
                         "license": meta.get("license"),
@@ -261,7 +261,12 @@ fn install(
     mut meta: serde_json::Value,
 ) -> Result<()> {
     let t = std::time::Instant::now();
-    let bytes = dict::compile(from, layout_of(name)?)?;
+    let layout = if name == "zh-dict" && from.is_dir() {
+        dict::Layout::SmartCn
+    } else {
+        layout_of(name)?
+    };
+    let bytes = dict::compile(from, layout)?;
     let sha = dict::install(name, &bytes)?;
     let d = dict::load(name)?;
     let dir = dict::dir();
@@ -377,4 +382,27 @@ fn extract(archive: &[u8], to: &Path, license: Option<&str>) -> Result<Option<Ve
         at = data_at + size.div_ceil(512) * 512;
     }
     Ok(found_license)
+}
+
+/// Read only the two fixed dictionary entries and their notices. Local jars
+/// need the same bounds as downloads, including after decompression.
+fn extract_smartcn(source: impl Read + std::io::Seek, to: &Path) -> Result<Vec<u8>> {
+    let mut jar = zip::ZipArchive::new(source)?;
+    let mut member = |name: &str| -> Result<Vec<u8>> {
+        const LIMIT: u64 = 64 << 20;
+        let mut bytes = Vec::new();
+        jar.by_name(name)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT {
+            bail!("oversized SmartCN archive member {name}");
+        }
+        Ok(bytes)
+    };
+    for name in ["coredict.mem", "bigramdict.mem"] {
+        let path = format!("org/apache/lucene/analysis/cn/smart/hhmm/{name}");
+        std::fs::write(to.join(name), member(&path)?)?;
+    }
+    let mut license = member("META-INF/LICENSE.txt")?;
+    license.push(b'\n');
+    license.extend(member("META-INF/NOTICE.txt")?);
+    Ok(license)
 }

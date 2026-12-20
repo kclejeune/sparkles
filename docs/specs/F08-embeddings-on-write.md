@@ -544,6 +544,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+Query cancellation and deadlines reach remote embedding attempts, response reads
+and retry waits. The local batch queue removes abandoned requests. A caller can
+also leave an active batch while inference finishes for the other callers.
+
 **Delivered** on 2026-10-02, as Phase 1.
 
 * **Configuration.** `VectorIndexConfig` has an optional `embedding` object with the

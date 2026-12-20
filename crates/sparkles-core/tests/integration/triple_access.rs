@@ -1359,3 +1359,58 @@ fn masked_historical_text_preserves_warm_counts_and_text_views() {
     check_view(replacement, replacement_mask, &only_label);
     check_view(indexed, old_pin_mask, &both);
 }
+
+#[cfg(feature = "text")]
+#[test]
+fn hidden_graphs_and_protected_fields_cannot_change_scores_counts_or_fuzzy_expansion() {
+    use std::fmt::Write;
+    let s = Store::in_memory(Default::default());
+    ok(
+        &s,
+        r#"INSERT DATA { ex:a ex:name "quokka" . ex:b ex:name "quokka project" . ex:c ex:name "quokzz" }"#,
+        &Default::default(),
+    );
+    let mut config: sparkles_core::text::TextConfig =
+        serde_json::from_value(serde_json::json!({"entities": {"fields": [
+            {"name":"name","predicates":["http://ex/name"]},
+            {"name":"pay","predicates":["http://ex/salary"]}
+        ]}}))
+        .unwrap();
+    s.enable_text(config.clone()).unwrap();
+    let mut opts = writer(&[(salaries(), Graphs::none(), Graphs::none())], "staff");
+    Arc::make_mut(opts.graphs.as_mut().unwrap()).read =
+        Graphs::Only(GraphRule::new(["default"], &[]));
+    let queries = [
+        r#"SELECT ?s ?score { (?s ?score) text:query "quokka" }"#,
+        r#"SELECT ?s ?score { (?s ?score) text:query "quokka~2" }"#,
+        r#"SELECT ?s ?score ?rank { (?s ?score ?rank) text:entity "quokka" }"#,
+        r#"SELECT (COUNT(*) AS ?n) { ?s text:entity "pay:quokka" }"#,
+        r#"SELECT ?s ?score { (?s ?score) text:query '\"quokka pro\"*' }"#,
+        r#"SELECT (COUNT(*) AS ?n) { ?s text:query "quokka" }"#,
+    ];
+    let before = queries.map(|q| answer(&s, q, &opts));
+    assert!(before[1].iter().any(|r| r.contains("http://ex/c")));
+    assert!(before[4].iter().any(|r| r.contains("http://ex/b")));
+    let mut hidden =
+        String::from(r#"INSERT DATA { ex:a ex:salary "quokka quokka" . GRAPH ex:secret { "#);
+    for i in 0..75 {
+        writeln!(
+            hidden,
+            r#"ex:hidden{i} ex:name "quokka pro{i} quok{}{}" ."#,
+            (b'a' + (i / 26)) as char,
+            (b'a' + i % 26) as char
+        )
+        .unwrap();
+    }
+    hidden.push_str("} }");
+    ok(&s, &hidden, &Default::default());
+    for (q, expected) in queries.iter().zip(&before) {
+        let _ = answer(&s, q, &Default::default());
+        assert_eq!(&answer(&s, q, &opts), expected, "{q}");
+    }
+    config.max_hits = 3;
+    s.enable_text(config).unwrap();
+    for (q, expected) in queries.iter().zip(before) {
+        assert_eq!(answer(&s, q, &opts), expected, "visible maxHits: {q}");
+    }
+}

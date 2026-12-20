@@ -329,6 +329,7 @@ impl VectorSpec {
 /// of its group when its query string is a variable.
 #[derive(Clone, Debug)]
 pub struct TextSpec {
+    pub entity: bool,
     pub query: String,
     /// a variable query string that the rest of the group binds (child 0): one search
     /// per distinct value
@@ -3047,6 +3048,7 @@ impl<'a> Planner<'a> {
                 iri,
                 super::arqpf::RDFS_MEMBER
                     | super::textpf::TEXT_QUERY
+                    | super::textpf::TEXT_ENTITY
                     | crate::vector::VECTOR_SEARCH
                     | super::hybrid::HYBRID_SEARCH
                     | super::svcfn::CACHE_LS
@@ -3864,7 +3866,24 @@ impl<'a> Planner<'a> {
                 _ => String::new(),
             },
         );
+        let desc = if self
+            .ctx
+            .graphs
+            .as_ref()
+            .is_some_and(|a| !a.reads_everything())
+            || self.ctx.snap.mask.is_some()
+        {
+            format!("{desc} visible-corpus scoring")
+        } else {
+            desc
+        };
+        let desc = if c.entity {
+            format!("text:entity {desc}")
+        } else {
+            desc
+        };
         let spec = TextSpec {
+            entity: c.entity,
             query: c.query,
             query_var,
             predicates: c

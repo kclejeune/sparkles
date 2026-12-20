@@ -218,6 +218,13 @@ pub struct ServeArgs {
     /// Enable the spatial index (GeoSPARQL) for a dataset: NAME, or NAME=geo.json
     #[arg(long, help_heading = "Search, reasoning, and validation")]
     pub geo: Vec<String>,
+    /// Load NTv2 and NADCON datum shift grids before opening any dataset
+    #[arg(
+        long,
+        value_name = "DIR",
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub geo_grids: Option<PathBuf>,
     /// Set a dataset's write-time validation at startup from NAME=CONFIG.json (the
     /// body of PUT /$/validation/{ds}), or with NAME alone validate it with the
     /// configuration it has; the data is validated in full and the result logged
@@ -2455,6 +2462,8 @@ mod advanced_flag_tests {
                     "24",
                     "--reason-max-derived",
                     "25",
+                    "--geo-grids",
+                    "grids",
                     "--geo-op-vertices",
                     "26",
                     "--schema-max-entries",
@@ -2530,6 +2539,7 @@ mod advanced_flag_tests {
                 assert_eq!(s.max_live_queries_per_principal, 23);
                 assert_eq!(s.view_pass_timeout, 24.0);
                 assert_eq!(s.reason_max_derived, 25);
+                assert_eq!(s.geo_grids.as_deref(), Some(std::path::Path::new("grids")));
                 assert_eq!(s.geo_op_vertices, 26);
                 assert_eq!(s.schema_max_entries, 27);
                 assert_eq!(s.schema_statistics_above, state::StatisticsAbove(None));

@@ -192,8 +192,7 @@ The per-row nearest-neighbour join described below is implemented in `sparkles-c
 **The rest of Phase 3 and geometry limits** (item 24 historical scope from 2026-10-12;
 [ROADMAP](../../ROADMAP.md)). The bullets below record the original pre-delivery scope and
 acceptance criteria; current delivery status for `sparkles-geometry` and `sparkles-core`
-is recorded in [Item 24 core and geometry delivery](#item-24-core-and-geometry-delivery),
-leaving only server CLI `--geo-grids DIR` exposure open. The deliberate divergences in
+is recorded in [Item 24 core and geometry delivery](#item-24-core-and-geometry-delivery). The deliberate divergences in
 [COMPARISON.md](../../COMPARISON.md#geosparql) stay the default. Item 70 below would add an
 opt-in mode for Jena's answers, and it is not adopted.
 
@@ -307,9 +306,9 @@ choices passes, and the score with the mode is reported beside the default's.
 
 ### Item 24 core and geometry delivery
 
-The `sparkles-geometry` and `sparkles-core` parts of item 24 landed on branch
-`feat/geosparql-24`, leaving only the server CLI `--geo-grids DIR` flag exposure open
-pending the `sparkles-server` split.
+The server loads NTv2 and NADCON grids with `serve --geo-grids DIR`. It registers
+the directory before `--geo-crs` definitions so they can refer to installed grids.
+Registration errors stop startup.
 
 * **Curved GML segments.** `sparkles-geometry` reads `gml:Arc`, `gml:ArcString`, and
   `gml:Circle` (including inside `gml:Ring` and `gml:Polygon`) by densifying circular

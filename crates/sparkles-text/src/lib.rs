@@ -39,6 +39,8 @@ pub mod snowball;
 #[cfg(feature = "text")]
 pub mod standard;
 #[cfg(feature = "text")]
+mod thai;
+#[cfg(feature = "text")]
 #[rustfmt::skip]
 mod standard_tables;
 
@@ -192,6 +194,9 @@ pub enum Analyzer {
     /// words and Snowball Turkish stemmer
     #[serde(rename = "turkish-lucene")]
     TurkishLucene,
+    /// Dictionary-based Thai word segmentation with Lucene's stop words.
+    #[serde(rename = "thai-lucene")]
+    ThaiLucene,
     /// Lucene's `CJKAnalyzer`: the bigrams of `cjk` without its stop words
     #[serde(rename = "cjk-lucene")]
     CjkLucene,
@@ -259,7 +264,7 @@ impl Analyzer {
 
     /// The analyzers that no tag has by default: `cjk`, which the CJK tags have, and
     /// the analyzers that follow Lucene's.
-    pub const NAMED: [Analyzer; 36] = [
+    pub const NAMED: [Analyzer; 37] = [
         Analyzer::Cjk,
         Analyzer::Porter,
         Analyzer::EnglishLucene,
@@ -290,6 +295,7 @@ impl Analyzer {
         Analyzer::PersianLucene,
         Analyzer::RomanianLucene,
         Analyzer::TurkishLucene,
+        Analyzer::ThaiLucene,
         Analyzer::CjkLucene,
         Analyzer::JaDict,
         Analyzer::JaDictNormal,
@@ -342,6 +348,7 @@ impl Analyzer {
             "fa" => Analyzer::PersianLucene,
             "ro" => Analyzer::RomanianLucene,
             "tr" => Analyzer::TurkishLucene,
+            "th" => Analyzer::ThaiLucene,
             "ja" | "ko" | "zh" => Analyzer::CjkLucene,
             _ => return None,
         })
@@ -408,6 +415,7 @@ impl Analyzer {
             Analyzer::PersianLucene => "persian-lucene",
             Analyzer::RomanianLucene => "romanian-lucene",
             Analyzer::TurkishLucene => "turkish-lucene",
+            Analyzer::ThaiLucene => "thai-lucene",
             Analyzer::CjkLucene => "cjk-lucene",
             Analyzer::JaDict => "ja-dict",
             Analyzer::JaDictNormal => "ja-dict-normal",
@@ -557,6 +565,7 @@ pub fn language_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
         | Analyzer::NorwegianLucene
         | Analyzer::PersianLucene
         | Analyzer::RomanianLucene
+        | Analyzer::ThaiLucene
         | Analyzer::TurkishLucene => return lucene_analyzer(a),
         Analyzer::JaDict
         | Analyzer::JaDictNormal
@@ -710,6 +719,11 @@ fn lucene_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
             .filter_dynamic(stop_list(ls::ROMANIAN))
             .filter_dynamic(MapFilter(snowball::romanian))
             .build(),
+        Analyzer::ThaiLucene => TextAnalyzer::builder(thai::ThaiTokenizer)
+            .filter(MapFilter(f::lowercase))
+            .filter(MapFilter(ll::decimal_digits))
+            .filter(stop_list(ls::THAI))
+            .build(),
         Analyzer::TurkishLucene => std_builder()
             .filter_dynamic(MapFilter(ll::turkish_apostrophe))
             .filter_dynamic(MapFilter(ll::turkish_lowercase))
@@ -839,6 +853,10 @@ pub fn normalizer_for_zh_smartcn(
             .build(),
         Some(Analyzer::IrishLucene) => raw()
             .filter_dynamic(MapFilter(ll::irish_pipeline_normalize))
+            .build(),
+        Some(Analyzer::ThaiLucene) => raw()
+            .filter_dynamic(MapFilter(f::lowercase))
+            .filter_dynamic(MapFilter(ll::decimal_digits))
             .build(),
         Some(Analyzer::TurkishLucene) => raw()
             .filter_dynamic(MapFilter(ll::turkish_lowercase))

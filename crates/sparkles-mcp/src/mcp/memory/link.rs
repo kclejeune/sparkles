@@ -746,7 +746,7 @@ impl Tools<'_> {
             r.quads(&call, graphs),
             2 * LIST_DEPTH
         );
-        Ok(r.rows(&q, Vec::new())?
+        Ok(r.search_rows(&q, graphs)?
             .into_iter()
             .filter_map(|row| match row.as_slice() {
                 [Some(Term::NamedNode(s)), score, lit] => Some((
@@ -781,7 +781,7 @@ impl Tools<'_> {
             r.quads(&call, graphs),
             2 * LIST_DEPTH
         );
-        Ok(r.rows(&q, Vec::new())?
+        Ok(r.search_rows(&q, graphs)?
             .into_iter()
             .filter_map(|row| match row.as_slice() {
                 [Some(Term::NamedNode(s)), score] => Some((s.clone(), score_of(score.as_ref()))),

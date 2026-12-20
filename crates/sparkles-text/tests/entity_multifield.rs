@@ -2726,3 +2726,31 @@ fn create_and_open_support_non_utf8_unix_directory_names() {
         vec!["ex:raw2"]
     );
 }
+
+#[test]
+fn changed_field_lengths_and_join_filters_use_live_documents() {
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("name", ["urn:name"])]);
+    let mut idx = EntityIndex::in_ram_with_budget(cfg, test_budget()).unwrap();
+    let make = |id: &str, text: &str| {
+        let mut doc = EntityDocument::new(EntityId::in_graph(id, DEFAULT_GRAPH_IRI));
+        doc.add_value("name", text);
+        doc
+    };
+    idx.index_entities_streaming([make("a", "red fox"), make("b", "red fox")])
+        .unwrap();
+    idx.commit().unwrap();
+    let opts = EntitySearchOptions {
+        subjects: Some(vec!["a".into()]),
+        max_hits: Some(1),
+        ..Default::default()
+    };
+    let scores =
+        |idx: &EntityIndex| ["red", r#""red fox""#].map(|q| idx.search(q, &opts).unwrap()[0].score);
+    let before = scores(&idx);
+    for text in ["red fox jumps over the moon", "red fox"] {
+        idx.upsert_entity(make("b", text)).unwrap();
+        idx.commit().unwrap();
+    }
+    assert_eq!(scores(&idx), before);
+    assert_eq!(idx.field_stats("name").unwrap().total_tokens, 4);
+}

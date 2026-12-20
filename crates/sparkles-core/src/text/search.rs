@@ -8,6 +8,8 @@
 //! predicate and graph columns are read only for the property and graph outputs. The
 //! output is built column by column.
 
+mod visible;
+
 use super::imp::{Resolved, graph_name, key_hash, term_key, text_err};
 use super::{DEFAULT_GRAPH_IRI, unavailable};
 use crate::error::{Error, Result};
@@ -65,6 +67,7 @@ pub(crate) struct QueryOverlay {
 
 /// What a search needs once its call is checked against the view and its query parsed.
 struct Prepared<'a> {
+    visible: Option<visible::Visible>,
     sh: &'a std::sync::Arc<super::imp::Shared>,
     resolved: &'a Resolved,
     field: Field,
@@ -114,23 +117,25 @@ fn prepare<'a>(
     // a language with an analyzer searches its stemmed text; fuzzy terms expand against
     // the searcher's terms of that field
     let (field, analyzer) = sh.fields.text_for(spec.lang.as_deref());
-    let (parsed, parsed_bitsets) = match super::lucene::parse_with_bitsets(
-        &spec.query,
-        &resolved.searcher,
+    let visible = visible::Visible::build(ctx, resolved, &sh.ids, field, snap, false)?;
+    let Some((parsed, parsed_bitsets)) = parse(
+        ctx,
+        spec,
+        resolved,
         field,
         analyzer,
-        None,
-        None,
-    ) {
-        Ok(p) => p,
-        Err(_) if lenient => return Ok(None),
-        Err(e) => return Err(Error::invalid(format!("text:query: {e}"))),
+        visible.as_ref(),
+        lenient,
+    )?
+    else {
+        return Ok(None);
     };
     let Some((query, scope_bitsets)) = scoped(snap, spec, &sh.fields, parsed.query, subjects)
     else {
         return Ok(None);
     };
     Ok(Some(Prepared {
+        visible,
         sh,
         resolved,
         field,
@@ -140,6 +145,44 @@ fn prepare<'a>(
             .checked_add(scope_bitsets)
             .ok_or_else(|| text_err("scorer bitset count overflow"))?,
     }))
+}
+
+fn parse(
+    ctx: &Ctx,
+    spec: &TextSpec,
+    resolved: &Resolved,
+    field: Field,
+    analyzer: Option<super::Analyzer>,
+    visible: Option<&visible::Visible>,
+    lenient: bool,
+) -> Result<Option<(super::lucene::Parsed, usize)>> {
+    let check = || ctx.check().map_err(|e| e.to_string());
+    let has_term = |segment, term: &Term| {
+        let stats = visible::Stats {
+            ctx,
+            resolved,
+            visible: visible.expect("restricted query"),
+        };
+        stats
+            .frequency(segment, term, true)
+            .map(|n| n != 0)
+            .map_err(|e| e.to_string())
+    };
+    let parsed = super::lucene::parse_visible(
+        &spec.query,
+        &resolved.searcher,
+        field,
+        analyzer,
+        resolved.overlay.as_ref(),
+        Some(&check),
+        visible.map(|_| &has_term as &super::lucene::VisibleTerm<'_>),
+    );
+    ctx.check()?;
+    match parsed {
+        Ok(p) => Ok(Some(p)),
+        Err(_) if lenient => Ok(None),
+        Err(e) => Err(Error::invalid(format!("text:query: {e}"))),
+    }
 }
 
 fn adjustment_base(snap: &Snapshot) -> Option<&Snapshot> {
@@ -153,6 +196,7 @@ fn adjustment_base(snap: &Snapshot) -> Option<&Snapshot> {
 /// A transaction or historical query searches the committed corpus and its private
 /// overlay with one query and one set of BM25 statistics.
 struct Adjusted<'a> {
+    visible: Option<visible::Visible>,
     pinned: bool,
     dedup: bool,
     sh: &'a Arc<super::imp::Shared>,
@@ -226,35 +270,25 @@ fn prepare_adjusted<'a>(
     resolved.adjusted = true;
     resolved.uncertain = Arc::new(FxHashSet::default());
     let (field, analyzer) = sh.fields.text_for(spec.lang.as_deref());
-    let stopped = std::cell::RefCell::new(None);
-    let check = || {
-        ctx.check().map_err(|error| {
-            let message = error.to_string();
-            *stopped.borrow_mut() = Some(error);
-            message
-        })
-    };
-    let parsed = super::lucene::parse_with_bitsets(
-        &spec.query,
-        &resolved.searcher,
+    let visible = visible::Visible::build(ctx, &resolved, &sh.ids, field, base, pinned)?;
+    let Some((parsed, parsed_bitsets)) = parse(
+        ctx,
+        spec,
+        &resolved,
         field,
         analyzer,
-        resolved.overlay.as_ref(),
-        Some(&check),
-    );
-    if let Some(error) = stopped.into_inner() {
-        return Err(error);
-    }
-    let (parsed, parsed_bitsets) = match parsed {
-        Ok(p) => p,
-        Err(_) if lenient => return Ok(None),
-        Err(e) => return Err(Error::invalid(format!("text:query: {e}"))),
+        visible.as_ref(),
+        lenient,
+    )?
+    else {
+        return Ok(None);
     };
     let Some((query, scope_bitsets)) = scoped(&ctx.snap, spec, &sh.fields, parsed.query, subjects)
     else {
         return Ok(None);
     };
     Ok(Some(Adjusted {
+        visible,
         pinned,
         dedup: spec.dedup && spec.limit.is_some_and(|n| n <= sh.config.max_hits),
         sh,
@@ -474,7 +508,16 @@ impl Adjusted<'_> {
 
         let resolved = &self.resolved;
         let snap = &ctx.snap;
-        let stats = CommittedStats(&resolved.searcher);
+        let committed_stats = CommittedStats(&resolved.searcher);
+        let local = self.visible.as_ref().map(|visible| visible::Stats {
+            ctx,
+            resolved,
+            visible,
+        });
+        let stats: &dyn Bm25StatisticsProvider = match &local {
+            Some(s) => s,
+            None => &committed_stats,
+        };
 
         let max = self.sh.config.max_hits;
         let cap = top.unwrap_or(max);
@@ -559,12 +602,14 @@ impl Adjusted<'_> {
             .chain(resolved.overlay.as_ref().map(|overlay| (overlay, false)))
         {
             ctx.check()?;
-            let scoring = if resolved.adjusted {
-                EnableScoring::enabled_from_statistics_provider(&stats, searcher)
+            let scoring = if resolved.adjusted || local.is_some() {
+                EnableScoring::enabled_from_statistics_provider(stats, searcher)
             } else {
                 EnableScoring::enabled_from_searcher(searcher)
             };
-            let weight = self.query.weight(scoring).map_err(text_err)?;
+            let weight = self.query.weight(scoring);
+            ctx.check()?;
+            let weight = weight.map_err(text_err)?;
             for reader in searcher.segment_readers() {
                 ctx.check()?;
                 // Tantivy packs documents in 64-bit buckets, including deleted
@@ -584,7 +629,12 @@ impl Adjusted<'_> {
                         ctx.check()?;
                     }
                     visited += 1;
-                    if alive.is_none_or(|set| set.is_alive(doc)) {
+                    if alive.is_none_or(|set| set.is_alive(doc))
+                        && self
+                            .visible
+                            .as_ref()
+                            .is_none_or(|v| v.contains(segment as usize, doc))
+                    {
                         let score = scorer.score();
                         let address = DocAddress::new(segment, doc);
                         if !check_visibility && !self.dedup {
@@ -673,7 +723,7 @@ const HIT_BYTES: u64 = std::mem::size_of::<(Score, DocAddress)>() as u64;
 
 /// One global ranking across committed and private segments, with a resumable
 /// page decoder. No segment retains a separate vector of winners.
-pub(crate) struct Reader {
+pub(crate) struct LiteralReader {
     spec: TextSpec,
     vars: Vec<VarId>,
     /// The searcher that the hits' document addresses belong to.
@@ -689,6 +739,15 @@ pub(crate) struct Reader {
     st: RowState,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep the common per-quad reader inline in its cursor without an extra allocation"
+)]
+pub(crate) enum Reader {
+    Literal(LiteralReader),
+    Entity(super::entities::Reader),
+}
+
 impl Reader {
     pub(crate) fn open(
         ctx: &Ctx,
@@ -699,6 +758,46 @@ impl Reader {
         Self::open_in(ctx, spec, vars, None, false, charge)
     }
 
+    fn open_in(
+        ctx: &Ctx,
+        spec: &TextSpec,
+        vars: &[VarId],
+        subjects: Option<&[Id]>,
+        lenient: bool,
+        charge: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<Option<Self>> {
+        if spec.entity {
+            super::entities::Reader::open(ctx, spec, vars, subjects, lenient, charge)
+                .map(|r| r.map(Self::Entity))
+        } else {
+            LiteralReader::open_in(ctx, spec, vars, subjects, lenient, charge)
+                .map(|r| r.map(Self::Literal))
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        match self {
+            Self::Literal(r) => r.remaining(),
+            Self::Entity(r) => r.remaining(),
+        }
+    }
+
+    pub(crate) fn decode_bytes(&self) -> usize {
+        match self {
+            Self::Literal(r) => r.decode_bytes(),
+            Self::Entity(_) => 0,
+        }
+    }
+
+    pub(crate) fn next(&mut self, ctx: &Ctx, cap: usize, table: &mut Table) -> Result<bool> {
+        match self {
+            Self::Literal(r) => r.next(ctx, cap, table),
+            Self::Entity(r) => r.next(ctx, cap, table),
+        }
+    }
+}
+
+impl LiteralReader {
     fn open_in(
         ctx: &Ctx,
         spec: &TextSpec,
@@ -724,6 +823,7 @@ impl Reader {
                 return Ok(None);
             };
             Adjusted {
+                visible: p.visible,
                 pinned: false,
                 dedup: spec.dedup && spec.limit.is_some_and(|n| n <= p.sh.config.max_hits),
                 sh: p.sh,
@@ -850,7 +950,7 @@ impl Reader {
     }
 }
 
-impl Drop for Reader {
+impl Drop for LiteralReader {
     fn drop(&mut self) {
         // the hits skipped before a consumer stopped early
         self.st.finish();
@@ -1635,7 +1735,16 @@ mod tests {
         ) -> Result<Vec<(Score, DocAddress)>> {
             let resolved = &self.resolved;
             let snap = &ctx.snap;
-            let stats = CommittedStats(&resolved.searcher);
+            let committed_stats = CommittedStats(&resolved.searcher);
+            let local = self.visible.as_ref().map(|visible| visible::Stats {
+                ctx,
+                resolved,
+                visible,
+            });
+            let stats: &dyn Bm25StatisticsProvider = match &local {
+                Some(s) => s,
+                None => &committed_stats,
+            };
             let max = self.sh.config.max_hits;
             let cap = top.unwrap_or(max);
             let mut total = 0u64;
@@ -1647,7 +1756,7 @@ mod tests {
                 let weight = self
                     .query
                     .weight(EnableScoring::enabled_from_statistics_provider(
-                        &stats, searcher,
+                        stats, searcher,
                     ))
                     .map_err(text_err)?;
                 for reader in searcher.segment_readers() {
@@ -1656,7 +1765,12 @@ mod tests {
                     let mut all = Vec::new();
                     let mut doc = scorer.doc();
                     while doc != TERMINATED {
-                        if alive.is_none_or(|set| set.is_alive(doc)) {
+                        if alive.is_none_or(|set| set.is_alive(doc))
+                            && self
+                                .visible
+                                .as_ref()
+                                .is_none_or(|v| v.contains(segment as usize, doc))
+                        {
                             all.push((scorer.score(), DocAddress::new(segment, doc)));
                         }
                         doc = scorer.advance();
@@ -1725,6 +1839,7 @@ mod tests {
 
     fn text_spec(query: &str, limit: Option<usize>) -> TextSpec {
         TextSpec {
+            entity: false,
             subject: PathEnd::Var(0),
             query: query.to_owned(),
             query_var: None,

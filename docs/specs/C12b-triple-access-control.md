@@ -59,7 +59,6 @@ missing from answers and writes to it are refused (§9). Out of scope, as in C12
 - timing side channels;
 - the shapes of plans, whose estimates come from statistics of every triple (their
   numbers are removed, §8.3);
-- full-text scores, which use term statistics of the whole index;
 - the commit sequence;
 - the configuration itself.
 
@@ -264,7 +263,7 @@ Every read path reads the masked snapshot. The paths and what they show:
 | SPARQL queries: patterns, `GRAPH`, `FROM`, paths, `EXISTS`, `MINUS`, subqueries, aggregates, `DESCRIBE`, `CONSTRUCT`, `ASK` | The visible triples. `ASK` of a hidden triple answers like a missing one. |
 | `COUNT(*)` and grouped counts answered from the index or the statistics | Exact for the visible triples. The statistics shortcuts correct for the mask as for any delta, or fall back to scans when the correction costs more. |
 | Characteristic sets, sampled filters and other estimates | Taken from every triple. They choose plans and never answers, and plans lose their numbers (§8.3). |
-| `text:query`, `/{ds}/text`, `spk:hybridSearch` | Hits of visible triples. Limits are filled from them. Scores use the whole index. |
+| `text:query`, `/{ds}/text`, `spk:hybridSearch` | Only visible triples contribute to hits, scores and limits. |
 | `spk:vectorSearch`, spatial filters, spatial joins, nearest neighbours, `/{ds}/geo` | Visible triples, through the deletions the indexes already honour. |
 | Graph Store reads and the whole-dataset export | The visible triples. A graph whose every quad is hidden answers like a missing graph. |
 | `/{ds}/explain`, plans in results | Planned on the masked snapshot, redacted as in C12 §7.3. |
@@ -350,9 +349,6 @@ A view with protections in force has its plans redacted as in C12 §7.3.
   knows an IRI, for example as the object of a visible triple, sees that its triples are
   missing and that writes to it are refused, and so learns that it is protected.
 - **Timing and plan shapes**, as in C12.
-- **Full-text scores and the `maxHits` limit.** Scores use the statistics of the whole
-  index, and a search without a limit that matches more than `maxHits` documents fails
-  even when most of them are hidden.
 - **Vector dimensions.** A query vector whose dimension matches no visible vector gets the
   same dimension error as before, which names the dimensions of every vector of the
   predicate.
@@ -505,6 +501,11 @@ capabilities and remaining work are described by the spec status and Outcome.
   - hiding IRIs as well as triples.
 
 ## Outcome
+
+A text search applies the triple mask before expanding fuzzy and phrase-prefix
+terms, computing BM25 statistics and counting matches against `maxHits`. An
+entity query groups readable field values only, even when the subject also has
+protected values in the same graph.
 
 **Delivered on 2026-10-02**, with all three tiers in one phase.
 
