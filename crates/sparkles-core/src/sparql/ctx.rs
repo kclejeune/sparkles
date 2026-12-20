@@ -1429,6 +1429,9 @@ pub struct Ctx {
     /// One private text index per immutable query revision, including its mask.
     #[cfg(feature = "text")]
     pub(crate) text_overlay: std::sync::OnceLock<Box<crate::text::QueryOverlay>>,
+    /// Visibility is shared by text searches over the same authorized snapshot.
+    #[cfg(feature = "text")]
+    pub(crate) text_visibility: parking_lot::Mutex<Option<Arc<crate::text::Visible>>>,
     /// parsed geometries of this query
     pub geo: crate::geo::memo::GeoMemo,
     /// notes for the plan's reader, without duplicates (see [`Ctx::warn`])
@@ -2092,6 +2095,8 @@ impl Ctx {
                 .then(|| Box::new(crate::ioacct::IoSnapshot::now())),
             #[cfg(feature = "text")]
             text_overlay: Default::default(),
+            #[cfg(feature = "text")]
+            text_visibility: Default::default(),
             geo: Default::default(),
             warnings: Default::default(),
             algorithmic: AtomicBool::new(false),

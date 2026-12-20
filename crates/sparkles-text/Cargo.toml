@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 serde.workspace = true
+scoped-tls-hkt = { version = "0.1.5", optional = true }
 icu_segmenter = { version = "2.2", default-features = false, features = ["compiled_data"], optional = true }
 thiserror.workspace = true
 tantivy = { version = "0.26.2", default-features = false, features = ["mmap", "stemmer", "stopwords", "lz4-compression"], optional = true }
@@ -26,6 +27,7 @@ tempfile = { workspace = true, optional = true }
 default = []
 text = [
     "dep:tantivy",
+    "dep:scoped-tls-hkt",
     "dep:icu_segmenter",
     "dep:levenshtein_automata",
     "dep:tantivy-fst",

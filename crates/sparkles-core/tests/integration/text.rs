@@ -2087,3 +2087,75 @@ fn entity_fields_are_joined_only_within_one_subject_and_graph() {
     let reopened = ready_open(dir.path(), Default::default()).unwrap();
     assert_eq!(rows(&reopened, q), after);
 }
+
+fn entity_config(max_hits: usize) -> TextConfig {
+    let mut config: TextConfig =
+        serde_json::from_value(serde_json::json!({"entities": {"fields": [
+            {"name":"name","predicates":["http://example.org/name"]}
+        ]}}))
+        .unwrap();
+    config.max_hits = max_hits;
+    config
+}
+
+#[test]
+fn initial_entity_build_flushes_bloom_collisions_and_preserves_hit_budget() {
+    use std::fmt::Write;
+    let s = Store::in_memory(Default::default());
+    let mut data = String::new();
+    // More keys than Bloom bits plus the entire pending-delete allowance.
+    for i in 0..147_457 {
+        writeln!(data, r#"<urn:s{i}> <http://example.org/name> "quokka" ."#).unwrap();
+    }
+    s.load(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::NTriples,
+        None,
+    )])
+    .unwrap();
+    s.enable_text(entity_config(3)).unwrap();
+    let q = format!(r#"{P}SELECT ?s {{ ?s text:entity "quokka" }}"#);
+    let error = query(s.snapshot(), &q, &Default::default()).err().unwrap();
+    assert!(
+        matches!(error, sparkles_core::Error::BudgetExceeded(ref b)
+        if b.kind == sparkles_core::BudgetKind::Rows && b.limit == 3 && b.requested == 4),
+        "{error:?}"
+    );
+    for i in [0, 147_456] {
+        assert_eq!(
+            rows(
+                &s,
+                &format!(r#"SELECT ?score {{ (<urn:s{i}> ?score) text:entity "quokka" }}"#)
+            )
+            .len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn entity_prefix_obeys_request_memory_on_a_warm_index() {
+    let s = Store::in_memory(Default::default());
+    let words = (0..2048)
+        .map(|i| format!("pre{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    insert(&s, &format!(r#"ex:a ex:name "{words}""#));
+    s.enable_text(entity_config(100)).unwrap();
+    let q = r#"SELECT ?s { ?s text:entity ('"pre"*' 1) }"#;
+    assert_eq!(rows(&s, q), ["a"]);
+    let opts = QueryOptions {
+        max_memory_bytes: Some(256 * 1024),
+        no_cache: true,
+        ..Default::default()
+    };
+    let error = query(s.snapshot(), &format!("{P}{q}"), &opts)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, sparkles_core::Error::BudgetExceeded(ref b)
+        if b.kind == sparkles_core::BudgetKind::Memory),
+        "{error:?}"
+    );
+    assert_eq!(rows(&s, q), ["a"]);
+}

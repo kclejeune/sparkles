@@ -245,6 +245,9 @@ pub struct QueryOptions {
     /// Omit the materialized inference graph from a default union. Explicit
     /// GRAPH and FROM selections still follow the caller's graph permissions.
     pub exclude_inferred_from_union: bool,
+    /// Exclude materialized inferences from all graphs of an asserted-only
+    /// search before ranking. Absent inferred IRIs leave the view unchanged.
+    pub exclude_inferred_from_search: bool,
     /// How aggregates treat errors and values that are not strings for this request
     /// (`None`: the snapshot's, which is the store's setting). See [`AggregateErrors`].
     pub aggregate_errors: Option<AggregateErrors>,
@@ -1166,6 +1169,19 @@ fn make_ctx(
     make_ctx_input(snap, opts, dataset, base, None)
 }
 
+#[test]
+fn asserted_memory_search_keeps_unrestricted_access_without_inferences() {
+    let store = crate::store::Store::in_memory(Default::default());
+    let opts = QueryOptions {
+        exclude_inferred_from_search: true,
+        graphs: Some(Arc::new(crate::access::GraphAccess::all())),
+        ..Default::default()
+    };
+    let ctx = make_ctx(store.snapshot(), &opts, None, None).unwrap();
+    assert!(ctx.graphs.is_none());
+    assert!(ctx.use_cache);
+}
+
 fn make_ctx_input(
     snap: Arc<Snapshot>,
     opts: &QueryOptions,
@@ -1204,7 +1220,7 @@ fn make_ctx_input_policy(
     #[cfg(feature = "geo")]
     let op_vertices = snap.geo_op_vertices;
     let mut parent = parent;
-    let (mut ctx, graphs) = match (source, &opts.graphs) {
+    let (mut ctx, mut graphs) = match (source, &opts.graphs) {
         (Some(source), _) => make_source_ctx_policy(source, opts, prepared_policy)?,
         // The eager, prepared and cursor entry points all construct their
         // context here. Keep the prepared owner in Ctx through the last result.
@@ -1367,6 +1383,15 @@ fn make_ctx_input_policy(
         && ds.default.is_none()
         && (ds.union_default || ctx.snap.union_default_graph);
     ctx.dataset = ds;
+    if opts.exclude_inferred_from_search
+        && ctx
+            .lookup_existing_iri_checked(crate::INFERRED_GRAPH, true, true, false)?
+            .is_some()
+    {
+        let access = graphs.get_or_insert_with(|| Arc::new(crate::access::GraphAccess::all()));
+        let access = Arc::make_mut(access);
+        access.read = access.read.without_iri(crate::INFERRED_GRAPH);
+    }
     if ctx.read_source.is_some() {
         restrict_source_ctx(&mut ctx, graphs.as_ref())?;
     } else {

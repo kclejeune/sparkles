@@ -1384,6 +1384,7 @@ mod index_impl {
     use crate::bm25f::{
         Bm25fCacheStats, Bm25fDisjunctionQuery, Bm25fStatsCache, Bm25fTermQuery, PruneError,
     };
+    use crate::entity_control;
     use crate::lucene::{MultiFieldQueryConfig, QueryField, parse_multi_field_with_cache};
     use rustc_hash::FxHashMap;
     use std::cmp::Ordering;
@@ -2876,6 +2877,23 @@ mod index_impl {
             self.pending_deletes
         }
 
+        /// Cheap upper bound for sizing the result heap without a marker scan.
+        pub fn document_upper_bound(&self) -> u64 {
+            self.reader.searcher().num_docs()
+        }
+
+        /// Search with a request callback. Zero bytes polls for cancellation.
+        /// Positive values reserve additional scratch bytes for the duration
+        /// of the call. The outer result preserves the caller's original error.
+        pub fn search_controlled<E>(
+            &self,
+            query: &str,
+            opts: &EntitySearchOptions,
+            control: impl FnMut(usize) -> std::result::Result<(), E>,
+        ) -> std::result::Result<Result<Vec<EntityHit>>, E> {
+            entity_control::run(control, || self.search(query, opts))
+        }
+
         /// Number of committed live documents currently visible to searchers (entity
         /// documents on format version 3; quad/literal documents on legacy v1/v2 indexes).
         pub fn num_entities(&self) -> Result<u64> {
@@ -3660,6 +3678,7 @@ mod index_impl {
             let mut threshold: tantivy::Score = f32::NEG_INFINITY;
 
             for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                entity_control::check().map_err(tantivy_err)?;
                 if seg.num_docs() == 0 {
                     continue;
                 }
@@ -3763,11 +3782,13 @@ mod index_impl {
                 .map_err(tantivy_err)?;
             let mut heap: BinaryHeap<TopKEntry> = BinaryHeap::new();
             for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                entity_control::check().map_err(tantivy_err)?;
                 let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
                 let alive = seg.alive_bitset();
                 let (s_col, g_col) = self.open_segment_id_cols(seg)?;
                 let mut doc = scorer.doc();
                 while doc != TERMINATED {
+                    entity_control::poll().map_err(tantivy_err)?;
                     if alive.is_none_or(|a| a.is_alive(doc)) {
                         let score = scorer.score();
                         let addr = DocAddress::new(seg_ord as SegmentOrdinal, doc);
@@ -3832,11 +3853,13 @@ mod index_impl {
                 .map_err(tantivy_err)?;
             let mut all: Vec<TopKEntry> = Vec::new();
             for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                entity_control::check().map_err(tantivy_err)?;
                 let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
                 let alive = seg.alive_bitset();
                 let (s_col, g_col) = self.open_segment_id_cols(seg)?;
                 let mut doc = scorer.doc();
                 while doc != TERMINATED {
+                    entity_control::poll().map_err(tantivy_err)?;
                     if alive.is_none_or(|a| a.is_alive(doc)) {
                         if all.len() >= max_hits {
                             return Err(EntityError::HitLimitExceeded { limit: max_hits });
@@ -3867,6 +3890,7 @@ mod index_impl {
         ) -> Result<Vec<EntityHit>> {
             let mut hits = Vec::with_capacity(selected.len());
             for entry in selected {
+                entity_control::poll().map_err(tantivy_err)?;
                 let fields = if include_fields {
                     Some(self.load_hit_fields(searcher, entry.addr, &entry.id)?)
                 } else {
@@ -3885,6 +3909,7 @@ mod index_impl {
             let mut prev_score: Option<f32> = None;
             let mut rank = 0usize;
             for (idx, hit) in hits.iter_mut().enumerate() {
+                entity_control::poll().map_err(tantivy_err)?;
                 if prev_score != Some(hit.score) {
                     rank = idx + 1;
                     prev_score = Some(hit.score);
@@ -3933,12 +3958,14 @@ mod index_impl {
             let mut g_buf = Vec::new();
 
             for (seg_ord, seg) in searcher.segment_readers().iter().enumerate() {
+                entity_control::check().map_err(tantivy_err)?;
                 let mut scorer = weight.scorer(seg, 1.0).map_err(tantivy_err)?;
                 let alive = seg.alive_bitset();
                 let (s_col, g_col) = self.open_segment_id_cols(seg)?;
 
                 let mut doc = scorer.doc();
                 while doc != TERMINATED {
+                    entity_control::poll().map_err(tantivy_err)?;
                     if alive.is_none_or(|a| a.is_alive(doc)) {
                         if let Some(lim) = effective_limit {
                             if emitted >= lim {
@@ -4064,8 +4091,11 @@ mod index_impl {
                 present_field: self.fields.present,
             };
             let cache = use_cache.then(|| Arc::clone(&self.bm25f_cache));
-            let parsed = parse_multi_field_with_cache(query, searcher, &mf_cfg, None, None, cache)
-                .map_err(EntityError::QueryParse)?;
+            let check = || entity_control::check().map_err(|e| e.to_string());
+            check().map_err(EntityError::QueryParse)?;
+            let parsed =
+                parse_multi_field_with_cache(query, searcher, &mf_cfg, None, Some(&check), cache)
+                    .map_err(EntityError::QueryParse)?;
             let filters = self.build_filter_clauses(opts)?;
             Ok((parsed.query, filters))
         }

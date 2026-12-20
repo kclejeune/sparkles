@@ -208,13 +208,9 @@ impl Reader {
     /// top-k. Narrow the input dataset before either ranking starts.
     fn search_rows(&self, q: &str, graphs: &[NamedNode]) -> Result<Vec<Vec<Option<Term>>>, Error> {
         let mut opts = self.timed()?;
-        if !self.reasoning {
-            let access = opts
-                .graphs
-                .get_or_insert_with(|| Arc::new(sparkles::access::GraphAccess::all()));
-            let access = Arc::make_mut(access);
-            access.read = access.read.without_iri(crate::http::INFERRED_GRAPH);
-        }
+        // The engine can probe both ordinary and evidence-backed snapshots
+        // without opening the latter outside its authorized read source.
+        opts.exclude_inferred_from_search = !self.reasoning;
         if !graphs.is_empty() {
             for graph in graphs {
                 if graph.as_str() == DEFAULT_GRAPH {

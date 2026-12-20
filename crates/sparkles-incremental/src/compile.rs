@@ -217,6 +217,8 @@ pub(crate) fn computed_predicate(iri: &str) -> bool {
 fn search_function(iri: &str) -> Option<&'static str> {
     if iri == sparkles_core::sparql::textpf::TEXT_QUERY {
         Some("text:query")
+    } else if iri == sparkles_core::sparql::textpf::TEXT_ENTITY {
+        Some("text:entity")
     } else if iri == sparkles_core::vector::VECTOR_SEARCH {
         Some("spk:vectorSearch")
     } else if iri == sparkles_core::sparql::hybrid::HYBRID_SEARCH {
@@ -2236,4 +2238,18 @@ pub fn compile(q: &Query, whole: Option<&str>) -> Result<Compiled> {
             native: c.native_patterns.into_iter().collect(),
         },
     })
+}
+
+#[test]
+fn compile_refuses_entity_search_for_views_and_live_queries() {
+    for q in [
+        r#"SELECT ?s WHERE { ?s <http://jena.apache.org/text#entity> "fox" }"#,
+        r#"ASK { FILTER EXISTS { GRAPH ?g { (?s ?score) <http://jena.apache.org/text#entity> ("name:fox" 1) } } }"#,
+    ] {
+        let query = sparkles_core::sparql::parse_query(q, None, &[]).unwrap();
+        assert_eq!(refused(&query).as_deref(), Some("text:entity"));
+        assert!(
+            matches!(compile(&query, None), Err(Error::Component(e)) if e.code == "not-incremental")
+        );
+    }
 }

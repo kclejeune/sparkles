@@ -148,3 +148,62 @@ fn smartcn_directory_and_atomic_user_dictionary_install() {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), line);
     }
 }
+
+#[test]
+fn smartcn_sidecars_are_replaced_without_truncation_and_failure_keeps_old_dictionary() {
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let dir = path.to_str().unwrap();
+    let core = path.join("coredict.txt");
+    let source = path.join("LICENSE");
+    let license = path.join("zh-dict.license.txt");
+    let metadata = path.join("zh-dict.json");
+    let dictionary = path.join("zh-dict.sdict");
+    let args = [
+        "index",
+        "dict",
+        "install",
+        "zh-dict",
+        "--from",
+        dir,
+        "--license",
+        source.to_str().unwrap(),
+    ];
+    fs::write(
+        &core,
+        "始##始 100000\n末##末 100000\n研究 2000\n生命 1500\n",
+    )
+    .unwrap();
+    fs::write(path.join("bigramdict.txt"), "研究@生命 800\n").unwrap();
+    fs::write(&source, "first").unwrap();
+    expect(&args, dir, 0);
+    let old = fs::read(&metadata).unwrap();
+    fs::hard_link(&metadata, path.join("old.json")).unwrap();
+    fs::hard_link(&license, path.join("old.license")).unwrap();
+    fs::write(&source, "second").unwrap();
+    fs::write(
+        &core,
+        "始##始 100000\n末##末 100000\n研究 5000\n生命 1500\n",
+    )
+    .unwrap();
+    expect(&args, dir, 0);
+    assert_eq!(fs::read(path.join("old.json")).unwrap(), old);
+    assert_eq!(fs::read(path.join("old.license")).unwrap(), b"first");
+    assert_ne!(fs::read(&metadata).unwrap(), old);
+    let installed = fs::read(&dictionary).unwrap();
+    let d = sparkles::text::dict::Dictionary::from_bytes(&installed).unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+    assert_eq!(meta["sha256"], d.sha256);
+    fs::remove_file(&metadata).unwrap();
+    fs::create_dir(&metadata).unwrap();
+    fs::write(&source, "third").unwrap();
+    fs::write(
+        &core,
+        "始##始 100000\n末##末 100000\n研究 1000\n生命 1500\n",
+    )
+    .unwrap();
+    expect(&args, dir, 1);
+    assert_eq!(fs::read(dictionary).unwrap(), installed);
+    assert_eq!(fs::read(license).unwrap(), b"second");
+}

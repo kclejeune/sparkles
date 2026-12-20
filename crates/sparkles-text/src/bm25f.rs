@@ -856,6 +856,7 @@ pub(crate) fn collection_doc_counts(
     let mut live = 0u64;
     let mut physical = 0u64;
     for seg in searcher.segment_readers() {
+        crate::entity_control::check()?;
         let inv = seg.inverted_index(marker.field())?;
         let df = inv.doc_freq(marker)?;
         physical = physical.saturating_add(u64::from(df));
@@ -874,6 +875,7 @@ pub(crate) fn collection_doc_counts(
         if let Some(mut p) = inv.read_postings(marker, IndexRecordOption::Basic)? {
             let mut d = p.doc();
             while d != TERMINATED {
+                crate::entity_control::poll()?;
                 if alive.is_alive(d) {
                     live = live.saturating_add(1);
                 }
@@ -909,8 +911,10 @@ pub(crate) fn live_field_length(
     }
     let mut total = 0u64;
     for segment in searcher.segment_readers() {
+        crate::entity_control::check()?;
         let norms = segment.get_fieldnorms_reader(field)?;
         for doc in segment.doc_ids_alive() {
+            crate::entity_control::poll()?;
             total += u64::from(norms.fieldnorm(doc));
         }
     }
@@ -942,6 +946,7 @@ impl PostingsUnion {
         let mut size_hint = 0u32;
         let mut entries = Vec::with_capacity(postings.len());
         for (idx, p) in postings.iter().enumerate() {
+            crate::entity_control::poll().ok()?;
             let d = p.doc();
             if d != TERMINATED {
                 size_hint = size_hint.max(p.size_hint());
@@ -971,6 +976,10 @@ impl PostingsUnion {
         self.doc = min_doc;
         self.at_doc.push(first_idx);
         while let Some(&Reverse((d, _))) = self.heap.peek() {
+            if crate::entity_control::poll().is_err() {
+                self.doc = TERMINATED;
+                return;
+            }
             if d != min_doc {
                 break;
             }
@@ -1002,6 +1011,10 @@ impl PostingsUnion {
             return TERMINATED;
         }
         for &idx in &self.at_doc {
+            if crate::entity_control::poll().is_err() {
+                self.doc = TERMINATED;
+                return TERMINATED;
+            }
             let next = self.postings[idx].advance();
             if next != TERMINATED {
                 self.heap.push(Reverse((next, idx)));
@@ -1016,6 +1029,10 @@ impl PostingsUnion {
             return self.doc;
         }
         for &idx in &self.at_doc {
+            if crate::entity_control::poll().is_err() {
+                self.doc = TERMINATED;
+                return TERMINATED;
+            }
             let next = self.postings[idx].seek(target);
             if next != TERMINATED {
                 self.heap.push(Reverse((next, idx)));
@@ -1023,6 +1040,10 @@ impl PostingsUnion {
         }
         self.at_doc.clear();
         while let Some(&Reverse((d, _))) = self.heap.peek() {
+            if crate::entity_control::poll().is_err() {
+                self.doc = TERMINATED;
+                return TERMINATED;
+            }
             if d >= target {
                 break;
             }
@@ -1050,6 +1071,7 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
     let mut active: Vec<(u32, &Term)> = Vec::with_capacity(terms.len());
     if terms.len() <= 8 {
         for &term in terms {
+            crate::entity_control::poll()?;
             let mut dup = false;
             for (_, prev) in &active {
                 #[cfg(test)]
@@ -1073,6 +1095,7 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
         let mut seen: FxHashSet<(u32, &[u8])> =
             FxHashSet::with_capacity_and_hasher(terms.len(), Default::default());
         for &term in terms {
+            crate::entity_control::poll()?;
             #[cfg(test)]
             UNION_DF_DEDUP_COMPARISONS.with(|c| c.set(c.get() + 1));
             if !seen.insert((term.field().field_id(), term.serialized_value_bytes())) {
@@ -1103,6 +1126,7 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
         let mut count = 0u64;
         let mut d = p.doc();
         while d != TERMINATED {
+            crate::entity_control::poll()?;
             if alive.is_none_or(|a| a.is_alive(d)) {
                 count = count.saturating_add(1);
             }
@@ -1139,6 +1163,7 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
                 {
                     let mut d = small.doc();
                     while d != TERMINATED {
+                        crate::entity_control::poll()?;
                         small_union = small_union.saturating_add(1);
                         if big.doc() < d {
                             big.seek(d);
@@ -1163,6 +1188,7 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
                 if let Some(mut union) = PostingsUnion::new(postings) {
                     let mut d = union.doc();
                     while d != TERMINATED {
+                        crate::entity_control::poll()?;
                         small_union = small_union.saturating_add(1);
                         if big.doc() < d {
                             big.seek(d);
@@ -1192,6 +1218,7 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
                 let mut da = a.doc();
                 let mut db = b.doc();
                 while da != TERMINATED || db != TERMINATED {
+                    crate::entity_control::poll()?;
                     let cur = match da.cmp(&db) {
                         Ordering::Less => {
                             let c = da;
@@ -1220,6 +1247,7 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
                 let mut count = 0u64;
                 let mut d = p.doc();
                 while d != TERMINATED {
+                    crate::entity_control::poll()?;
                     if alive.is_none_or(|al| al.is_alive(d)) {
                         count = count.saturating_add(1);
                     }
@@ -1247,6 +1275,7 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
     let mut count = 0u64;
     let mut cur = union.doc();
     while cur != TERMINATED {
+        crate::entity_control::poll()?;
         if alive.is_none_or(|a| a.is_alive(cur)) {
             count = count.saturating_add(1);
         }
@@ -1281,6 +1310,7 @@ fn exact_live_union_doc_freq(
             cache.record_union_df_refusal();
             let mut total = 0u64;
             for seg in searcher.segment_readers() {
+                crate::entity_control::check()?;
                 cache.union_df_misses.fetch_add(1, AtomicOrdering::Relaxed);
                 total = total.saturating_add(segment_live_union_df(seg, terms)?);
             }
@@ -1300,6 +1330,7 @@ fn exact_live_union_doc_freq(
 
         let mut total = 0u64;
         for seg in searcher.segment_readers() {
+            crate::entity_control::check()?;
             let seg_key = segment_live_key(seg);
             // Check per-segment cache so unchanged segments avoid re-scanning after
             // incremental commits or deletes in other segments.
@@ -1361,6 +1392,7 @@ fn exact_live_union_doc_freq(
 
     let mut total = 0u64;
     for seg in searcher.segment_readers() {
+        crate::entity_control::check()?;
         total = total.saturating_add(segment_live_union_df(seg, terms)?);
     }
     Ok(total.min(live_total_docs))
@@ -1386,6 +1418,12 @@ fn expand_segment_prefix_terms(
             break;
         }
         if let Ok(word) = std::str::from_utf8(key) {
+            // Reserve before copying the term. Include growing term buffers,
+            // union-df deduplication, cursor storage and the merge heap.
+            crate::entity_control::admit(
+                key.len()
+                    .saturating_add(2 * size_of::<SegmentPostings>() + 256),
+            )?;
             out.push(Term::from_field_text(field, word));
             if let Some(max) = limit
                 && out.len() >= max
@@ -1624,10 +1662,11 @@ fn build_term_block_max(
     fieldnorms: &FieldNormReader,
     norm_lut: &[f64; 256],
     expected_blocks: usize,
-) -> TermBlockMax {
+) -> tantivy::Result<TermBlockMax> {
     let mut blocks = Vec::with_capacity(expected_blocks);
     let mut global_max_contrib = 0.0f64;
     loop {
+        crate::entity_control::check()?;
         let len = bsp.block_len();
         if len == 0 {
             break;
@@ -1657,11 +1696,11 @@ fn build_term_block_max(
         }
         bsp.advance();
     }
-    TermBlockMax {
+    Ok(TermBlockMax {
         blocks,
         global_max_contrib,
         _charge: None,
-    }
+    })
 }
 
 /// Admitted sequential block-max recorder holding a byte reservation in `Bm25fStatsCache`.
@@ -1766,7 +1805,7 @@ impl Bm25fFieldCursor {
                             &fieldnorms,
                             &pf.norm_lut,
                             expected_blocks,
-                        );
+                        )?;
                         cached_blocks = reservation.commit(bm_key, built);
                     }
                 } else if let Some(reservation) = cache_arc.try_reserve_block_max(needed_bytes) {
@@ -2042,6 +2081,7 @@ impl Bm25fTermWeight {
             let inv = reader.inverted_index(pf.field)?;
             let mut fieldnorms: Option<FieldNormReader> = None;
             for term in &pf.terms {
+                crate::entity_control::poll()?;
                 if let Some(p) = inv.read_postings(term, record_opt)? {
                     if p.doc() == TERMINATED {
                         continue;
@@ -2129,6 +2169,7 @@ impl Bm25fTermWeight {
         for pf in &self.fields {
             let mut fieldnorms: Option<FieldNormReader> = None;
             for term in &pf.terms {
+                crate::entity_control::poll()?;
                 let fn_reader = match &fieldnorms {
                     Some(r) => r.clone(),
                     None => {
@@ -2256,6 +2297,7 @@ impl Bm25fTermWeight {
         let mut scratch_contribs: Vec<(usize, f64)> = Vec::with_capacity(cursors.len());
 
         loop {
+            crate::entity_control::poll()?;
             if cursors.is_empty() {
                 break;
             }
@@ -2466,6 +2508,7 @@ impl Bm25fTermWeight {
             }
             let mut bidx = 0usize;
             while bidx < tbm.blocks.len() {
+                crate::entity_control::poll()?;
                 let entry = tbm.blocks[bidx];
                 let block_score = bm25f_score(idf, boost, k1, entry.max_contrib);
                 if block_score.total_cmp(&threshold) == Ordering::Less {
@@ -2502,6 +2545,7 @@ impl Bm25fTermWeight {
                     cursor.doc()
                 };
                 while doc != TERMINATED && doc <= entry.last_doc {
+                    crate::entity_control::poll()?;
                     if let Some(f) = filter.as_mut() {
                         let fd = if f.doc() < doc { f.seek(doc) } else { f.doc() };
                         if fd == TERMINATED {
@@ -2533,6 +2577,7 @@ impl Bm25fTermWeight {
         // decompression Block-Max WAND.
         let mut doc = cursor.doc();
         while doc != TERMINATED {
+            crate::entity_control::poll()?;
             let block_last = cursor.loaded_block_last_doc;
             if let Some(f) = filter.as_mut() {
                 let fd = if f.doc() < doc { f.seek(doc) } else { f.doc() };
@@ -2578,6 +2623,7 @@ impl Bm25fTermWeight {
             };
 
             while doc != TERMINATED && doc <= block_last {
+                crate::entity_control::poll()?;
                 if let Some(f) = filter.as_mut() {
                     let fd = if f.doc() < doc { f.seek(doc) } else { f.doc() };
                     if fd == TERMINATED {
@@ -2623,6 +2669,7 @@ fn for_each_scorer_ge<S: Scorer, E>(
 ) -> std::result::Result<Score, PruneError<E>> {
     let mut doc = scorer.doc();
     while doc != TERMINATED {
+        crate::entity_control::poll()?;
         if let Some(f) = filter.as_mut() {
             let fd = if f.doc() < doc { f.seek(doc) } else { f.doc() };
             if fd == TERMINATED {
@@ -3330,6 +3377,7 @@ impl Bm25fDisjunctionWeight {
         let mut scratch_scores: Vec<(usize, Score)> = Vec::with_capacity(clauses.len());
 
         loop {
+            crate::entity_control::poll()?;
             if clauses.is_empty() {
                 break;
             }
@@ -3875,6 +3923,7 @@ impl Bm25fPhraseQuery {
             // multi-token positional phrases.
             let mut prefix_df = 0u64;
             for seg in searcher.segment_readers() {
+                crate::entity_control::check()?;
                 let mut seg_terms: Vec<Term> = Vec::new();
                 for pf in &prepared {
                     if let Some((_, ref prefix_str)) = pf.prefix_slot {
@@ -3995,6 +4044,7 @@ impl PhraseFieldMatcher {
             let terms = expand_segment_prefix_terms(reader, pf.field, prefix_str, None)?;
             let mut ps = Vec::with_capacity(terms.len());
             for t in &terms {
+                crate::entity_control::poll()?;
                 if let Some(p) = inv.read_postings(t, freq_opt)?
                     && p.doc() != TERMINATED
                 {
@@ -4038,6 +4088,7 @@ impl PhraseFieldMatcher {
                 )?;
                 let mut ps = Vec::with_capacity(terms.len());
                 for t in &terms {
+                    crate::entity_control::poll()?;
                     if let Some(p) =
                         inv.read_postings(t, IndexRecordOption::WithFreqsAndPositions)?
                         && p.doc() != TERMINATED
@@ -4089,7 +4140,7 @@ impl PhraseFieldMatcher {
         };
         loop {
             'all: loop {
-                if target == TERMINATED {
+                if target == TERMINATED || crate::entity_control::poll().is_err() {
                     return TERMINATED;
                 }
                 for (_, p) in exact.iter_mut() {

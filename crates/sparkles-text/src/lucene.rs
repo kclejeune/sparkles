@@ -972,9 +972,43 @@ impl Builder<'_> {
         let must = out.iter().any(|(o, _)| *o == Occur::Must);
         let should = out.iter().any(|(o, _)| *o == Occur::Should);
         let min = usize::from(!must && should);
-        Ok(Some(Box::new(BooleanQuery::with_minimum_required_clauses(
-            out, min,
-        ))))
+        Ok(Some(self.boolean(out, min)))
+    }
+
+    fn boolean(&self, mut clauses: Vec<(Occur, Box<dyn Query>)>, min: usize) -> Box<dyn Query> {
+        // Tantivy sorts intersections by physical posting cost and removes
+        // exhausted union scorers by swapping them. In a restricted search,
+        // fix the grouping of sums in query order. Swapping the two children
+        // of any node cannot change its f32 sum.
+        fn balanced(
+            clauses: &mut impl Iterator<Item = (Occur, Box<dyn Query>)>,
+            len: usize,
+            occur: Occur,
+        ) -> Box<dyn Query> {
+            if len == 1 {
+                return clauses.next().expect("counted clause").1;
+            }
+            Box::new(BooleanQuery::new(vec![
+                (occur, balanced(clauses, len / 2, occur)),
+                (occur, balanced(clauses, len - len / 2, occur)),
+            ]))
+        }
+        if self.visible.is_some() && clauses.len() > 2 {
+            for occur in [Occur::Must, Occur::Should] {
+                let n = clauses.iter().filter(|(o, _)| *o == occur).count();
+                if n > 2 {
+                    let (group, mut rest): (Vec<_>, Vec<_>) =
+                        clauses.into_iter().partition(|(o, _)| *o == occur);
+                    let query = balanced(&mut group.into_iter(), n, occur);
+                    if rest.is_empty() {
+                        return query;
+                    }
+                    rest.push((occur, query));
+                    clauses = rest;
+                }
+            }
+        }
+        Box::new(BooleanQuery::with_minimum_required_clauses(clauses, min))
     }
 
     fn build(&self, ast: &Ast) -> Res<Option<Box<dyn Query>>> {
@@ -995,11 +1029,14 @@ impl Builder<'_> {
                     0 => None,
                     1 => Some(self.term_query(&toks[0].1)),
                     // Lucene ORs the parts of a word the analyzer splits
-                    _ => Some(Box::new(BooleanQuery::new(
-                        toks.iter()
-                            .map(|(_, t)| (Occur::Should, self.term_query(t)))
-                            .collect(),
-                    ))),
+                    _ => Some(
+                        self.boolean(
+                            toks.iter()
+                                .map(|(_, t)| (Occur::Should, self.term_query(t)))
+                                .collect(),
+                            1,
+                        ),
+                    ),
                 }
             }
             Ast::Phrase { text, slop, prefix } => {
@@ -1182,7 +1219,7 @@ impl Builder<'_> {
                 )
             })
             .collect();
-        Ok(Box::new(BooleanQuery::new(clauses)))
+        Ok(self.boolean(clauses, 1))
     }
 
     /// Lucene's `FuzzyQuery`: the terms of the index within the edit distance (with
@@ -1201,12 +1238,13 @@ impl Builder<'_> {
         if terms.len() == 1 && sim == 0.0 {
             return Ok(self.term_query(&terms[0]));
         }
-        Ok(Box::new(BooleanQuery::new(
+        Ok(self.boolean(
             terms
                 .iter()
                 .map(|t| (Occur::Should, self.term_query(t)))
                 .collect(),
-        )))
+            1,
+        ))
     }
 }
 
@@ -1366,6 +1404,19 @@ impl MultiFieldBuilder<'_> {
         if let Ok(r) = regex::Regex::new(&format!("^(?:{re})$")) {
             self.mark(field_name, |m| m.patterns.push(r));
         }
+    }
+
+    // An automaton or inverted range materializes one segment bitset.
+    // Only one segment is scored at a time.
+    fn admit_bitset(&self) -> Res<()> {
+        let words = self
+            .searcher
+            .segment_readers()
+            .iter()
+            .map(|s| (s.max_doc() as usize).div_ceil(64))
+            .max()
+            .unwrap_or(0);
+        crate::entity_control::admit(words * size_of::<u64>()).map_err(|e| e.to_string())
     }
 
     fn target_indices(&self) -> Vec<usize> {
@@ -1601,6 +1652,7 @@ impl MultiFieldBuilder<'_> {
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];
+                    self.admit_bitset()?;
                     let mut re = String::new();
                     let mut lit = String::new();
                     let flush = |lit: &mut String, re: &mut String| {
@@ -1673,6 +1725,7 @@ impl MultiFieldBuilder<'_> {
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];
+                    self.admit_bitset()?;
                     let norm = f.normalize(r);
                     let q = Box::new(
                         RegexQuery::from_pattern(&norm, f.field)
@@ -1697,6 +1750,7 @@ impl MultiFieldBuilder<'_> {
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];
+                    self.admit_bitset()?;
                     let bound = |b: &Option<String>, incl: bool| match b {
                         None => Bound::Unbounded,
                         Some(b) if incl => Bound::Included(f.normalize(b)),

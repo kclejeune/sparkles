@@ -90,15 +90,26 @@ impl Index {
         // when several predicates contribute to the same field.
         let mut current = None;
         let mut doc = None;
+        // Even unique keys can collide in the stream Bloom filter. Each
+        // write needs at most one delete. Commit at the cap, before accepting
+        // the next complete document. The index stays private until built.
+        let flush = |state: &mut Self, doc| -> Result<()> {
+            state
+                .index
+                .index_entities_streaming([doc])
+                .map_err(text_err)?;
+            if state.index.pending_deletes() == budget.max_pending_deletes {
+                ctx.check()?;
+                state.index.commit().map_err(text_err)?;
+            }
+            Ok(())
+        };
         snap.for_each_quad(|q| {
             ctx.check()?;
             let [s, _, _, g] = *q;
             if current != Some((s, g)) {
                 if let Some(previous) = doc.take() {
-                    state
-                        .index
-                        .index_entities_streaming([previous])
-                        .map_err(text_err)?;
+                    flush(&mut state, previous)?;
                 }
                 current = Some((s, g));
             }
@@ -113,10 +124,7 @@ impl Index {
             state.append(snap, q, &mut doc, private, admit)
         })?;
         if let Some(last) = doc {
-            state
-                .index
-                .index_entities_streaming([last])
-                .map_err(text_err)?;
+            flush(&mut state, last)?;
         }
         ctx.check()?;
         state.index.commit().map_err(text_err)?;
@@ -316,6 +324,11 @@ impl Reader {
             private = Index::build(ctx, &shared.config, true, &mut |n| private_charge.resize(n))?;
             &private
         };
+        // The caller's ids are borrowed. Reserve the additional encoded
+        // keys, Tantivy terms and filter sets before collecting them.
+        let graph_keys = spec.graph.set_ids().map_or(0, |ids| ids.len());
+        let keys = graph_keys.saturating_add(subjects.map_or(0, <[Id]>::len));
+        let scratch = ctx.charge((keys as u64).saturating_mul(256))?;
         let graph = match &spec.graph {
             GraphFilter::All => Scope::All,
             GraphFilter::Default => Scope::Only(vec![key(Id::DEFAULT_GRAPH)]),
@@ -335,24 +348,41 @@ impl Reader {
             ..Default::default()
         };
         ctx.check()?;
-        let upper = state.index.num_entities().map_err(text_err)?.min(
+        let upper = state.index.document_upper_bound().min(
             spec.limit
                 .unwrap_or(shared.config.max_hits)
                 .min(shared.config.max_hits) as u64,
         );
         charge(upper.saturating_mul(256))?;
-        let result = state.index.search(&spec.query, &opts);
+        let result = state.index.search_controlled(&spec.query, &opts, |extra| {
+            ctx.check()?;
+            if extra != 0 {
+                scratch.add(extra as u64)?;
+            }
+            Ok::<_, Error>(())
+        })?;
+        drop(slot);
+        drop(opts);
+        drop(scratch);
         ctx.check()?;
         let raw = match result {
             Ok(h) => h,
             Err(EntityError::QueryParse(_) | EntityError::UnknownField { .. }) if lenient => {
                 return Ok(None);
             }
+            Err(EntityError::HitLimitExceeded { limit }) => {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Rows,
+                    limit: limit as u64,
+                    requested: (limit as u64).saturating_add(1),
+                }));
+            }
             Err(e) => return Err(text_err(e)),
         };
         ctx.check_output_rows(raw.len())?;
         let mut hits = Vec::with_capacity(raw.len());
         for h in raw {
+            ctx.check()?;
             let subject = decode(&h.id.subject)?;
             hits.push(Hit {
                 subject,

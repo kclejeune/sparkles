@@ -267,22 +267,16 @@ fn install(
         layout_of(name)?
     };
     let bytes = dict::compile(from, layout)?;
-    let sha = dict::install(name, &bytes)?;
-    let d = dict::load(name)?;
-    let dir = dict::dir();
-    if let Some(l) = license {
-        std::fs::write(dir.join(format!("{name}.license.txt")), l)?;
-    }
+    let d = dict::Dictionary::from_bytes(&bytes)?;
+    let words = d.words();
+    let sha = d.sha256;
     meta["sha256"] = json!(sha);
-    meta["words"] = json!(d.words());
+    meta["words"] = json!(words);
     meta["formatVersion"] = json!(dict::FORMAT_VERSION);
-    std::fs::write(
-        dir.join(format!("{name}.json")),
-        serde_json::to_vec_pretty(&meta)?,
-    )?;
+    publish(name, &bytes, license, &serde_json::to_vec_pretty(&meta)?)?;
     eprintln!(
         "installed {name}: {} words, {:.1} MiB, sha256 {sha}, in {:.1} s ({})",
-        d.words(),
+        words,
         bytes.len() as f64 / (1 << 20) as f64,
         t.elapsed().as_secs_f64(),
         dict::path_of(name).display()
@@ -290,6 +284,82 @@ fn install(
     eprintln!(
         "a full-text index that uses {name} is built again with this dictionary when its store next opens"
     );
+    Ok(())
+}
+
+/// Serialize installers and stage complete sidecars on the destination
+/// filesystem. Publish the dictionary last. Keep the previous files until
+/// publication succeeds so a failed install can restore the prior set.
+fn publish(name: &str, bytes: &[u8], license: Option<&[u8]>, meta: &[u8]) -> Result<()> {
+    use std::fs::{self, File};
+    use std::io::Write;
+    let dir = dict::dir();
+    fs::create_dir_all(&dir)?;
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(format!(".{name}.install.lock")))?;
+    lock.lock()?;
+    let stage = tempfile::tempdir_in(&dir)?;
+    let sides = [
+        (format!("{name}.license.txt"), license),
+        (format!("{name}.json"), Some(meta)),
+    ];
+    for (file, contents) in &sides {
+        if let Some(data) = contents {
+            let mut pending = File::create_new(stage.path().join(file))?;
+            pending.write_all(data)?;
+            pending.sync_all()?;
+        }
+    }
+    let mut backups = Vec::new();
+    for path in sides
+        .iter()
+        .map(|(file, _)| dir.join(file))
+        .chain([dict::path_of(name)])
+    {
+        let backup = stage.path().join(format!("old-{}", backups.len()));
+        let prior = match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => {
+                fs::hard_link(&path, &backup)?;
+                Some(backup)
+            }
+            Ok(_) => bail!("{} is not a regular file", path.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        backups.push((path, prior));
+    }
+    let result = (|| -> Result<()> {
+        for ((file, contents), (path, prior)) in sides.iter().zip(&backups) {
+            if contents.is_some() {
+                fs::rename(stage.path().join(file), path)?;
+            } else if prior.is_some() {
+                fs::remove_file(path)?;
+            }
+        }
+        dict::install(name, bytes)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        for (path, prior) in backups.into_iter().rev() {
+            let restore = match prior {
+                Some(old) => fs::rename(old, &path),
+                None if path.try_exists()? => fs::remove_file(&path),
+                None => Ok(()),
+            };
+            if let Err(e) = restore {
+                let saved = stage.keep();
+                return Err(error.context(format!(
+                    "could not restore {}: {e}. Backups remain in {}",
+                    path.display(),
+                    saved.display()
+                )));
+            }
+        }
+        return Err(error);
+    }
     Ok(())
 }
 

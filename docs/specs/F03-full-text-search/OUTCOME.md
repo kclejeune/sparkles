@@ -586,6 +586,15 @@ A missed revision, bulk replacement, rebuild or reopen makes the next query buil
 a fresh index. The extra memory is charged to retained storage. Restricted and
 transactional searches instead charge a private index to the query and include
 only readable quads. This keeps hidden values out of field lengths and scores.
+The initial build commits complete documents when the pending delete queue fills.
+Queries reserve prefix terms and postings before expansion and check cancellation
+while collecting statistics and scoring hits. Exceeding `maxHits` returns the
+same rows budget error as a literal search.
+
+Restricted literal searches share the readable document bitmap within a query
+on one snapshot and graph policy. They sum Boolean scores in a fixed grouping
+of query terms and break ties by the document key from section 2. Changes to
+hidden postings and segment sizes cannot decide a tie at the result limit.
 
 #### Search depth workstream
 

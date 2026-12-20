@@ -3,7 +3,10 @@
 //! fuzzy expansion. Subject, language and property filters do not change IDF.
 use super::*;
 
-pub(super) struct Visible {
+pub(crate) struct Visible {
+    revision: std::sync::Weak<Snapshot>,
+    access: Option<std::sync::Weak<crate::access::GraphAccess>>,
+    field: Field,
     bits: Vec<Vec<u64>>,
     docs: u64,
     tokens: u64,
@@ -18,11 +21,42 @@ impl Visible {
         field: Field,
         base: &Snapshot,
         pinned: bool,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Option<Arc<Self>>> {
         let snap = &ctx.snap;
         let access = ctx.graphs.as_deref();
         if snap.mask.is_none() && access.is_none_or(|a| a.reads_everything()) {
             return Ok(None);
+        }
+        let mut cache = loop {
+            ctx.check()?;
+            if let Some(guard) = ctx
+                .text_visibility
+                .try_lock_for(std::time::Duration::from_millis(10))
+            {
+                break guard;
+            }
+        };
+        let revision = Arc::downgrade(snap);
+        let policy = ctx.graphs.as_ref().map(Arc::downgrade);
+        // A transient overlay built after a snapshot switch can have
+        // different document addresses on each search. Reuse only a pinned
+        // searcher or the overlay owned by this context.
+        let reusable = resolved.overlay.as_ref().is_none_or(|overlay| {
+            ctx.text_overlay
+                .get()
+                .and_then(|o| o.searcher.as_ref())
+                .is_some_and(|cached| std::ptr::eq(overlay.generation(), cached.generation()))
+        });
+        if reusable
+            && let Some(v) = cache.as_ref()
+            && v.revision.ptr_eq(&revision)
+            && match (&policy, &v.access) {
+                (Some(a), Some(b)) => a.ptr_eq(b),
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return Ok(Some(v.clone()));
         }
         let segments = resolved
             .searcher
@@ -92,12 +126,19 @@ impl Visible {
             }
             bits.push(words);
         }
-        Ok(Some(Self {
+        let visible = Arc::new(Self {
+            revision,
+            access: policy,
+            field,
             bits,
             docs,
             tokens,
             _lease: lease,
-        }))
+        });
+        if reusable {
+            *cache = Some(visible.clone());
+        }
+        Ok(Some(visible))
     }
 
     pub(super) fn contains(&self, segment: usize, doc: DocId) -> bool {
@@ -145,8 +186,31 @@ impl Stats<'_> {
 }
 
 impl Bm25StatisticsProvider for Stats<'_> {
-    fn total_num_tokens(&self, _: Field) -> tantivy::Result<u64> {
-        Ok(self.visible.tokens.max(1))
+    fn total_num_tokens(&self, field: Field) -> tantivy::Result<u64> {
+        if field == self.visible.field {
+            return Ok(self.visible.tokens.max(1));
+        }
+        // A language-specific field has its own norms but the same readable slots.
+        let mut total = 0;
+        for (ordinal, words) in self.visible.bits.iter().enumerate() {
+            let norms = self
+                .resolved
+                .segment(ordinal as u32)
+                .get_fieldnorms_reader(field)?;
+            for (i, &word) in words.iter().enumerate() {
+                if i.is_multiple_of(64) {
+                    self.ctx
+                        .check()
+                        .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
+                }
+                let mut live = word;
+                while live != 0 {
+                    total += u64::from(norms.fieldnorm(i as u32 * 64 + live.trailing_zeros()));
+                    live &= live - 1;
+                }
+            }
+        }
+        Ok(total.max(1))
     }
 
     fn total_num_docs(&self) -> tantivy::Result<u64> {

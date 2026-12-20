@@ -998,7 +998,7 @@ pub use imp::{Staged, TextIndex};
 #[cfg(feature = "text")]
 pub(crate) use imp::{cleanup_staging, next_owner, seed_branch};
 #[cfg(feature = "text")]
-pub(crate) use search::{QueryOverlay, Reader};
+pub(crate) use search::{QueryOverlay, Reader, Visible};
 #[cfg(feature = "text")]
 pub use search::{search, search_in};
 
@@ -1969,19 +1969,23 @@ mod imp {
     fn doc_key(keys: [&[u8]; 4]) -> [u8; 16] {
         let mut h = sha2::Sha256::new();
         for k in keys {
-            let mut buf = [0u8; 10];
-            let mut v = k.len() as u64;
-            let mut n = 0usize;
-            while v >= 0x80 {
-                buf[n] = (v as u8) | 0x80;
-                n += 1;
-                v >>= 7;
-            }
-            buf[n] = v as u8;
-            h.update(&buf[..=n]);
-            h.update(k);
+            hash_document_term(&mut h, k);
         }
         h.finalize()[..16].try_into().unwrap()
+    }
+
+    pub(super) fn hash_document_term(h: &mut sha2::Sha256, k: &[u8]) {
+        let mut buf = [0u8; 10];
+        let mut v = k.len() as u64;
+        let mut n = 0usize;
+        while v >= 0x80 {
+            buf[n] = (v as u8) | 0x80;
+            n += 1;
+            v >>= 7;
+        }
+        buf[n] = v as u8;
+        h.update(&buf[..=n]);
+        h.update(k);
     }
 
     /// The lexical form and language tag of a string literal key; `None` for any other

@@ -9,6 +9,7 @@
 //! output is built column by column.
 
 mod visible;
+pub(crate) use visible::Visible;
 
 use super::imp::{Resolved, graph_name, key_hash, term_key, text_err};
 use super::{DEFAULT_GRAPH_IRI, unavailable};
@@ -67,7 +68,7 @@ pub(crate) struct QueryOverlay {
 
 /// What a search needs once its call is checked against the view and its query parsed.
 struct Prepared<'a> {
-    visible: Option<visible::Visible>,
+    visible: Option<Arc<Visible>>,
     sh: &'a std::sync::Arc<super::imp::Shared>,
     resolved: &'a Resolved,
     field: Field,
@@ -124,7 +125,7 @@ fn prepare<'a>(
         resolved,
         field,
         analyzer,
-        visible.as_ref(),
+        visible.as_deref(),
         lenient,
     )?
     else {
@@ -196,7 +197,7 @@ fn adjustment_base(snap: &Snapshot) -> Option<&Snapshot> {
 /// A transaction or historical query searches the committed corpus and its private
 /// overlay with one query and one set of BM25 statistics.
 struct Adjusted<'a> {
-    visible: Option<visible::Visible>,
+    visible: Option<Arc<Visible>>,
     pinned: bool,
     dedup: bool,
     sh: &'a Arc<super::imp::Shared>,
@@ -277,7 +278,7 @@ fn prepare_adjusted<'a>(
         &resolved,
         field,
         analyzer,
-        visible.as_ref(),
+        visible.as_deref(),
         lenient,
     )?
     else {
@@ -326,27 +327,53 @@ impl Bm25StatisticsProvider for CommittedStats<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct RankedHit(Score, DocAddress);
+struct RankedHit<K>(Score, DocAddress, K);
 
-impl Ord for RankedHit {
+/// Reproduce the F03 document key without retaining or copying large literals.
+/// The ordinary collector uses a zero-sized key and keeps its address order.
+fn logical_key(ctx: &Ctx, quad: [Id; 4]) -> Result<[u8; 16]> {
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    for id in quad {
+        let mut add = |k: &[u8]| -> Result<()> {
+            super::imp::hash_document_term(&mut hash, k);
+            Ok(())
+        };
+        if id == Id::DEFAULT_GRAPH {
+            add(&[])?;
+        } else if id.tag() == crate::id::Tag::BNode {
+            add(&term_key(&ctx.snap, id).expect("blank node key"))?;
+        } else {
+            ctx.with_controlled_key(id, add)?
+                .ok_or_else(|| text_err("missing document term"))?;
+        }
+    }
+    Ok(hash.finalize()[..16].try_into().unwrap())
+}
+
+impl<K: Ord> Ord for RankedHit<K> {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.0.total_cmp(&self.0).then(self.1.cmp(&other.1))
+        other
+            .0
+            .total_cmp(&self.0)
+            .then(self.2.cmp(&other.2))
+            .then(self.1.cmp(&other.1))
     }
 }
 
-impl PartialOrd for RankedHit {
+impl<K: Ord> PartialOrd for RankedHit<K> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for RankedHit {
+impl<K: Ord> PartialEq for RankedHit<K> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
 
-impl Eq for RankedHit {}
+impl<K: Ord> Eq for RankedHit<K> {}
 
 fn adjusted_hit_bytes(count: usize, bytes: u64) -> Result<u64> {
     (count as u64).checked_mul(bytes).ok_or_else(|| {
@@ -365,30 +392,27 @@ thread_local! {
     static ADJUSTED_VISIBILITY_CHECKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-struct AdjustedTopK<'a> {
+struct AdjustedTopK<'a, K> {
     top: Option<usize>,
     cap: usize,
     max: usize,
     total: u64,
     refused: Option<Error>,
-    hits: BinaryHeap<RankedHit>,
+    hits: BinaryHeap<RankedHit<K>>,
     charge: &'a mut dyn FnMut(u64) -> Result<()>,
 }
 
-impl AdjustedTopK<'_> {
-    /// Returns `true` when `top` is bounded and `cap` visible hits are already
-    /// retained whose worst entry strictly beats `candidate` in `(score DESC,
-    /// DocAddress ASC)` order. Equal `(score, address)` or ties with a better
-    /// `DocAddress` are never rejected, and unlimited searches (`top.is_none()`)
-    /// never reject so overflow counting visits every eligible hit.
+impl<K: Ord + Copy> AdjustedTopK<'_, K> {
+    /// Only strictly worse bounded candidates can be rejected. Restricted
+    /// searches compare logical keys first, including at the heap cutoff.
     #[inline]
-    fn rejects(&self, candidate: RankedHit) -> bool {
+    fn rejects(&self, candidate: RankedHit<K>) -> bool {
         self.top.is_some()
             && self.hits.len() == self.cap
             && self.hits.peek().is_none_or(|worst| candidate > *worst)
     }
 
-    fn admit(&mut self, hit: RankedHit) -> Result<()> {
+    fn admit(&mut self, hit: RankedHit<K>) -> Result<()> {
         if self.top.is_none() {
             self.total = self
                 .total
@@ -416,7 +440,10 @@ impl AdjustedTopK<'_> {
             let overlapping = old
                 .checked_add(new)
                 .ok_or_else(|| text_err("hit capacity overflow"))?;
-            if let Err(error) = (self.charge)(adjusted_hit_bytes(overlapping, HIT_BYTES)?) {
+            if let Err(error) = (self.charge)(adjusted_hit_bytes(
+                overlapping,
+                size_of::<RankedHit<K>>() as u64,
+            )?) {
                 if self.top.is_some() {
                     return Err(error);
                 }
@@ -427,7 +454,10 @@ impl AdjustedTopK<'_> {
                 return Ok(());
             }
             self.hits.reserve_exact(new - old);
-            (self.charge)(adjusted_hit_bytes(self.hits.capacity(), HIT_BYTES)?)?;
+            (self.charge)(adjusted_hit_bytes(
+                self.hits.capacity(),
+                size_of::<RankedHit<K>>() as u64,
+            )?)?;
         }
         self.hits.push(hit);
         Ok(())
@@ -438,15 +468,15 @@ impl AdjustedTopK<'_> {
 /// their old score can never beat the new threshold. Keep the best address of
 /// each duplicate, even when it appears in another segment.
 #[derive(Default)]
-struct DistinctHits {
-    by_triple: std::collections::BTreeMap<[Id; 3], RankedHit>,
-    order: std::collections::BTreeSet<(RankedHit, [Id; 3])>,
+struct DistinctHits<K> {
+    by_triple: std::collections::BTreeMap<[Id; 3], RankedHit<K>>,
+    order: std::collections::BTreeSet<(RankedHit<K>, [Id; 3])>,
 }
 
-impl DistinctHits {
+impl<K: Ord + Copy> DistinctHits<K> {
     // During deduplication the heap is empty until the final transfer.
     // Only visible triples contribute to the cutoff, with the same tie order.
-    fn rejects(&self, collector: &AdjustedTopK<'_>, candidate: RankedHit) -> bool {
+    fn rejects(&self, collector: &AdjustedTopK<'_, K>, candidate: RankedHit<K>) -> bool {
         collector.rejects(candidate)
             || (collector.top.is_some()
                 && self.order.len() == collector.cap
@@ -459,8 +489,8 @@ impl DistinctHits {
     fn admit(
         &mut self,
         key: [Id; 3],
-        hit: RankedHit,
-        collector: &AdjustedTopK<'_>,
+        hit: RankedHit<K>,
+        collector: &AdjustedTopK<'_, K>,
         charge: &crate::sparql::ctx::Charge<'_>,
     ) -> Result<()> {
         if let Some(&old) = self.by_triple.get(&key) {
@@ -485,7 +515,7 @@ impl DistinctHits {
                 .len()
                 .checked_add(12)
                 .ok_or_else(|| text_err("hit count overflow"))?;
-            charge.resize(adjusted_hit_bytes(slots, 256)?)?;
+            charge.resize(adjusted_hit_bytes(slots, 256 + 4 * size_of::<K>() as u64)?)?;
         }
         self.order.insert((hit, key));
         self.by_triple.insert(key, hit);
@@ -503,6 +533,21 @@ impl Adjusted<'_> {
         base: &Snapshot,
         top: Option<usize>,
         charge: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<Vec<(Score, DocAddress)>> {
+        if self.visible.is_some() {
+            self.collect(ctx, base, top, charge, logical_key)
+        } else {
+            self.collect(ctx, base, top, charge, |_, _| Ok(()))
+        }
+    }
+
+    fn collect<K: Copy + Ord + Default>(
+        &self,
+        ctx: &Ctx,
+        base: &Snapshot,
+        top: Option<usize>,
+        charge: &mut dyn FnMut(u64) -> Result<()>,
+        tie: impl Fn(&Ctx, [Id; 4]) -> Result<K>,
     ) -> Result<Vec<(Score, DocAddress)>> {
         const CHECK_PAGE: usize = 128;
 
@@ -534,17 +579,14 @@ impl Adjusted<'_> {
         let distinct_charge = ctx.charge(0)?;
         let check_visibility =
             resolved.adjusted || snap.mask.is_some() || !resolved.uncertain.is_empty();
-        let page_len = if check_visibility || self.dedup {
-            CHECK_PAGE
-        } else {
-            0
-        };
+        let decode = check_visibility || self.dedup || local.is_some();
+        let page_len = if decode { CHECK_PAGE } else { 0 };
         let _page_charge = ctx.charge(adjusted_hit_bytes(page_len, HIT_BYTES)?)?;
         let mut page = Vec::with_capacity(page_len);
         let flush = |page: &mut Vec<(Score, DocAddress)>,
                      committed: bool,
-                     collector: &mut AdjustedTopK<'_>,
-                     distinct: &mut DistinctHits|
+                     collector: &mut AdjustedTopK<'_, K>,
+                     distinct: &mut DistinctHits<K>|
          -> Result<()> {
             ctx.check()?;
             #[cfg(test)]
@@ -564,7 +606,11 @@ impl Adjusted<'_> {
             )?;
             for (i, &(score, address)) in page.iter().enumerate() {
                 ctx.check()?;
-                let candidate = RankedHit(score, address);
+                let quad = [terms.s[i], terms.p[i], terms.o[i], terms.g[i]];
+                if quad.contains(&Id::UNDEF) {
+                    continue;
+                }
+                let candidate = RankedHit(score, address, tie(ctx, quad)?);
                 if distinct.rejects(collector, candidate) {
                     #[cfg(test)]
                     ADJUSTED_SCORE_GATED.with(|n| n.set(n.get() + 1));
@@ -572,9 +618,7 @@ impl Adjusted<'_> {
                 }
                 #[cfg(test)]
                 ADJUSTED_VISIBILITY_CHECKED.with(|n| n.set(n.get() + 1));
-                let quad = [terms.s[i], terms.p[i], terms.o[i], terms.g[i]];
-                if quad.contains(&Id::UNDEF)
-                    || (resolved.adjusted && committed && !self.pinned && !base.contains(&quad)?)
+                if (resolved.adjusted && committed && !self.pinned && !base.contains(&quad)?)
                     || (check_visibility && !snap.contains(&quad)?)
                     || snap
                         .mask
@@ -637,9 +681,11 @@ impl Adjusted<'_> {
                     {
                         let score = scorer.score();
                         let address = DocAddress::new(segment, doc);
-                        if !check_visibility && !self.dedup {
-                            collector.admit(RankedHit(score, address))?;
-                        } else if distinct.rejects(&collector, RankedHit(score, address)) {
+                        if !decode {
+                            collector.admit(RankedHit(score, address, K::default()))?;
+                        } else if distinct
+                            .rejects(&collector, RankedHit(score, address, K::default()))
+                        {
                             #[cfg(test)]
                             ADJUSTED_SCORE_GATED.with(|n| n.set(n.get() + 1));
                         } else {
@@ -690,14 +736,11 @@ impl Adjusted<'_> {
             return Err(error);
         }
         // Converting the retained heap to the reader's ordered list holds two buffers.
-        let buffers = hits
-            .capacity()
-            .checked_add(hits.len())
-            .ok_or_else(|| text_err("hit capacity overflow"))?;
-        charge(adjusted_hit_bytes(buffers, HIT_BYTES)?)?;
+        let heap_bytes = adjusted_hit_bytes(hits.capacity(), size_of::<RankedHit<K>>() as u64)?;
+        charge(heap_bytes.saturating_add(adjusted_hit_bytes(hits.len(), HIT_BYTES)?))?;
         let mut heap = hits;
         let mut hits = Vec::with_capacity(heap.len());
-        while let Some(RankedHit(score, address)) = heap.pop() {
+        while let Some(RankedHit(score, address, _)) = heap.pop() {
             if hits.len().is_multiple_of(1024) {
                 ctx.check()?;
             }
@@ -1807,7 +1850,14 @@ mod tests {
                                     continue;
                                 }
                             }
-                            let hit = RankedHit(score, address);
+                            let hit = RankedHit(
+                                score,
+                                address,
+                                self.visible
+                                    .as_ref()
+                                    .map(|_| logical_key(ctx, quad))
+                                    .transpose()?,
+                            );
                             if hits.len() == cap {
                                 if let Some(mut worst) = hits.peek_mut()
                                     && hit < *worst
@@ -2037,18 +2087,18 @@ mod tests {
             Ok(())
         };
         let spec = text_spec("quokka", Some(9));
-        let segments = prepare(&ctx, &spec, None, false)
-            .unwrap()
-            .unwrap()
-            .resolved
-            .searcher
-            .segment_readers()
-            .len();
+        let first = prepare(&ctx, &spec, None, false).unwrap().unwrap();
+        let second = prepare(&ctx, &spec, None, false).unwrap().unwrap();
+        assert!(Arc::ptr_eq(
+            first.visible.as_ref().unwrap(),
+            second.visible.as_ref().unwrap()
+        ));
+        let segments = first.resolved.searcher.segment_readers().len();
         let result = Reader::open(&ctx, &spec, &[0, 1, 2, 3], &mut track);
         assert!(
             matches!(result,Err(Error::BudgetExceeded(b)) if b.limit == 8 && b.requested == 508)
         );
-        assert!(peak <= 8 * HIT_BYTES);
+        assert!(peak <= 8 * size_of::<RankedHit<[u8; 16]>>() as u64);
         eprintln!("segments={segments} raw=512 visible=508 cap=8 peak_hit_bytes={peak}");
         let mut spec = spec;
         spec.dedup = true;
@@ -2074,7 +2124,9 @@ mod tests {
         assert!(ADJUSTED_SCORE_GATED.with(|n| n.get()) > 128);
         let decoded = ADJUSTED_DECODED.with(|n| n.get());
         eprintln!("deduplicated top-1 decoded {decoded} of 512 hits");
-        assert!(decoded < 256);
+        // Every tied candidate needs its logical key. Only the four
+        // strictly lower scores can be skipped before decoding.
+        assert!((504..=508).contains(&decoded));
     }
 
     #[test]
@@ -2089,23 +2141,23 @@ mod tests {
             hits: BinaryHeap::new(),
             charge: &mut charge,
         };
-        let a = RankedHit(5.0, DocAddress::new(0, 10));
-        let b = RankedHit(5.0, DocAddress::new(0, 20));
+        let a = RankedHit(5.0, DocAddress::new(0, 10), ());
+        let b = RankedHit(5.0, DocAddress::new(0, 20), ());
         assert!(!topk.rejects(a));
         topk.admit(a).unwrap();
         assert!(!topk.rejects(b));
         topk.admit(b).unwrap();
         // Heap is full with worst = (5.0, seg0:20).
         // Higher score: must NOT reject.
-        assert!(!topk.rejects(RankedHit(6.0, DocAddress::new(1, 99))));
+        assert!(!topk.rejects(RankedHit(6.0, DocAddress::new(1, 99), ())));
         // Equal score, smaller DocAddress: must NOT reject (preserves deterministic tie-breaking).
-        assert!(!topk.rejects(RankedHit(5.0, DocAddress::new(0, 15))));
+        assert!(!topk.rejects(RankedHit(5.0, DocAddress::new(0, 15), ())));
         // Exact equality (score and DocAddress): must NOT reject.
-        assert!(!topk.rejects(RankedHit(5.0, DocAddress::new(0, 20))));
+        assert!(!topk.rejects(RankedHit(5.0, DocAddress::new(0, 20), ())));
         // Equal score, larger DocAddress: strictly inferior -> reject.
-        assert!(topk.rejects(RankedHit(5.0, DocAddress::new(0, 21))));
+        assert!(topk.rejects(RankedHit(5.0, DocAddress::new(0, 21), ())));
         // Strictly lower score: reject.
-        assert!(topk.rejects(RankedHit(4.9999, DocAddress::new(0, 0))));
+        assert!(topk.rejects(RankedHit(4.9999, DocAddress::new(0, 0), ())));
 
         // Unlimited mode never rejects, even after `cap` hits are retained.
         let mut unlim_charge = |_: u64| Ok(());
@@ -2119,7 +2171,7 @@ mod tests {
             charge: &mut unlim_charge,
         };
         unlim.admit(a).unwrap();
-        assert!(!unlim.rejects(RankedHit(0.01, DocAddress::new(9, 999))));
+        assert!(!unlim.rejects(RankedHit(0.01, DocAddress::new(9, 999), ())));
     }
 
     #[test]

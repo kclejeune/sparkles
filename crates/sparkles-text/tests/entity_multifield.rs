@@ -2754,3 +2754,44 @@ fn changed_field_lengths_and_join_filters_use_live_documents() {
     assert_eq!(scores(&idx), before);
     assert_eq!(idx.field_stats("name").unwrap().total_tokens, 4);
 }
+
+#[test]
+fn quoted_prefix_obeys_memory_and_cancellation_through_statistics_and_scoring() {
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("name", ["urn:name"])]);
+    let mut idx = EntityIndex::in_ram_with_budget(cfg, test_budget()).unwrap();
+    let mut doc = EntityDocument::new(EntityId::new("urn:one"));
+    let words = (0..2048)
+        .map(|i| format!("pre{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    doc.add_value("name", &words);
+    idx.index_entities_streaming([doc]).unwrap();
+    idx.commit().unwrap();
+    let opts = EntitySearchOptions {
+        limit: Some(1),
+        ..Default::default()
+    };
+    let query = r#""pre"*"#;
+    let mut remaining = 8192usize;
+    let refused = idx.search_controlled(query, &opts, |bytes| {
+        remaining = remaining.checked_sub(bytes).ok_or("memory")?;
+        Ok::<(), &str>(())
+    });
+    assert_eq!(refused.unwrap_err(), "memory");
+    // The first expansion collects union DF, the second builds the scorer.
+    // Cancel in each pass after the terms have been collected.
+    for pass in 1..=2 {
+        let mut expanded = 0;
+        let interrupted = idx.search_controlled(query, &opts, |bytes| {
+            if bytes > 0 {
+                expanded += 1;
+            }
+            if bytes == 0 && expanded >= pass * 2048 {
+                return Err("cancelled");
+            }
+            Ok(())
+        });
+        assert_eq!(interrupted.unwrap_err(), "cancelled");
+    }
+    assert_eq!(subjects(&idx.search(query, &opts).unwrap()), ["urn:one"]);
+}
