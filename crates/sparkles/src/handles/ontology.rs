@@ -1768,7 +1768,8 @@ impl Ontologies {
                     }
                     Ok(())
                 }));
-                let receipt = crate::sparql::update::load_import(self.ds.store(), update, &load)?;
+                let receipt =
+                    crate::sparql::update::load_import(self.ds.store(), update, &load, None)?;
                 // Follow only our own independent commits. Reading the current
                 // head here could silently bless an intervening writer.
                 if pending.is_some() {

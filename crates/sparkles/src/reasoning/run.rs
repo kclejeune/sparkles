@@ -217,7 +217,7 @@ pub fn run_guarded_with_support(
                     None => authority,
                 });
             }
-            let (fetched, memory) = sparkles_reasoner::inputs::fetch_imports_with_names(
+            let (fetched, memory) = sparkles_reasoner::inputs::fetch_imports_classified(
                 store,
                 &req.inputs,
                 refresh,

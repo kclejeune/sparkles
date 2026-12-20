@@ -4422,6 +4422,15 @@ fn serve_imports(before_reply: impl Fn(usize) + Send + 'static, test: impl FnOnc
             }
             requests += 1;
             before_reply(requests);
+            if request.starts_with("GET /stall-") {
+                if request.starts_with("GET /stall-body.ttl ") {
+                    // Let codec detection finish and then stall the RDF reader.
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/turtle\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n<urn:s> <urn:p> <urn:o> .\n");
+                }
+                // Wait for the client to give up, bounded by the socket timeout.
+                let _ = std::io::Read::read(&mut stream, &mut [0]);
+                continue;
+            }
             let body = if request.starts_with("GET /bad.ttl ") {
                 "not turtle <"
             } else {
@@ -4597,6 +4606,104 @@ fn native_fetch_warns_only_for_document_failures() {
         assert_eq!(ds.snapshot().commit, start + 1);
     });
     assert_eq!(contacts, 2);
+}
+
+#[test]
+fn native_fetch_warns_on_one_document_timeout_and_continues() {
+    for stage in ["headers", "body"] {
+        let contacts = with_import_server(|url| {
+            let slow = format!("{url}/stall-{stage}.ttl");
+            let good = format!("{url}/valid.ttl");
+            let ds = dataset(&format!(
+                ":o a owl:Ontology ; owl:imports <{slow}>, <{good}> ."
+            ));
+            let start = ds.snapshot().commit;
+            let (_, mut opts) = live_fetch();
+            opts.outbound.timeout = std::time::Duration::from_millis(250);
+            opts.outbound.request_timeout = std::time::Duration::from_secs(20);
+            let answer = wire::call(
+                &ds,
+                "summary",
+                &serde_json::json!({"imports":"fetch"}),
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(answer["fetchedImports"], serde_json::json!([good]));
+            let warnings = answer["fetchWarnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].as_str().unwrap().contains(&slow));
+            assert_eq!(ds.snapshot().commit, start + 1);
+        });
+        assert_eq!(contacts, 2);
+    }
+}
+
+#[test]
+fn native_fetch_fails_on_aggregate_timeout_or_caller_deadline() {
+    use std::time::Duration;
+    for stage in ["headers", "body"] {
+        for caller in [false, true] {
+            let contacts = with_import_server(|url| {
+                let ds = dataset(&format!(
+                    ":o a owl:Ontology ; owl:imports <{url}/stall-{stage}.ttl> ."
+                ));
+                let start = ds.snapshot().commit;
+                let (req, mut opts) = live_fetch();
+                opts.outbound.timeout = Duration::from_secs(20);
+                let short = Duration::from_millis(250);
+                if caller {
+                    opts.timeout = Some(short);
+                } else {
+                    opts.outbound.request_timeout = short;
+                }
+                let error = ds
+                    .ontology()
+                    .open(&req, &opts)
+                    .err()
+                    .expect("the read must fail");
+                if caller {
+                    assert!(matches!(error, Error::Timeout), "{error:?}");
+                } else {
+                    assert!(error.to_string().contains("outbound requests"), "{error:?}");
+                }
+                assert_eq!(ds.snapshot().commit, start);
+            });
+            assert_eq!(contacts, 1);
+        }
+    }
+}
+
+#[test]
+fn native_fetch_preserves_cancellation_and_shared_byte_limits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for cancel in [false, true] {
+        let flag = Arc::new(AtomicBool::new(false));
+        let signal = flag.clone();
+        let contacts = serve_imports(
+            move |_| signal.store(cancel, Ordering::Release),
+            |url| {
+                let ds = dataset(&format!(":o a owl:Ontology ; owl:imports <{url}/a.ttl> ."));
+                let start = ds.snapshot().commit;
+                let (req, mut opts) = live_fetch();
+                opts.cancel = Some(flag);
+                if !cancel {
+                    opts.outbound.max_request_bytes = 1;
+                }
+                let error = ds
+                    .ontology()
+                    .open(&req, &opts)
+                    .err()
+                    .expect("the read must fail");
+                if cancel {
+                    assert!(matches!(error, Error::Cancelled), "{error:?}");
+                } else {
+                    assert!(matches!(error, Error::BudgetExceeded(_)), "{error:?}");
+                }
+                assert_eq!(ds.snapshot().commit, start);
+            },
+        );
+        assert_eq!(contacts, 1);
+    }
 }
 
 #[test]

@@ -1822,8 +1822,9 @@ fn fetchable(location: &str) -> bool {
 ///
 /// Each document is loaded by a SPARQL `LOAD` with `opts`, in its own commit, so the
 /// outbound policy, the file-load rules, the timeouts and the response ceiling of `opts`
-/// apply, and all the fetches share one request budget. A refused destination, a spent
-/// budget, a timeout or a cancellation fails the call; another failure is a warning.
+/// apply, and all the fetches share one request budget. A refused destination, spent
+/// budget, caller deadline, cancellation or write failure fails the call. A document
+/// that is missing, malformed or over its own time limit produces a warning.
 /// The returned report is owned by the application. Use [`fetch_imports_admitted`]
 /// when an engine operation holds the report while doing additional budgeted work.
 pub fn fetch_imports(
@@ -1870,8 +1871,8 @@ pub fn fetch_imports_admitted(
     refresh: &[String],
     opts: &sparkles_core::sparql::QueryOptions,
 ) -> anyhow::Result<(Fetched, FetchMemory)> {
-    fetch_imports_with_load(store, inputs, refresh.iter(), opts, |_, update, opts| {
-        sparkles_core::sparql::update::update(store, update, opts).map(|_| ())
+    fetch_imports_classified(store, inputs, refresh.iter(), opts, |_, update, opts| {
+        sparkles_core::sparql::update::load_import(store, update, opts, None).map(|_| ())
     })
 }
 
@@ -1900,15 +1901,10 @@ pub fn fetch_imports_with_names(
         &sparkles_core::sparql::QueryOptions,
     ) -> sparkles_core::Result<()>,
 ) -> anyhow::Result<(Fetched, FetchMemory)> {
-    use sparkles_core::store::SparqlLoadError;
+    // An opaque callback cannot distinguish a source I/O error from a failed
+    // publication. Only a caller with provenance may downgrade an error.
     fetch_imports_classified(store, inputs, refresh, opts, |iri, update, load| {
-        execute(iri, update, load).map_err(|e| match e {
-            sparkles_core::Error::Invalid(_)
-            | sparkles_core::Error::RdfParse(_)
-            | sparkles_core::Error::Unsupported(_)
-            | sparkles_core::Error::Service(_) => SparqlLoadError::Source(e),
-            _ => SparqlLoadError::Store(e),
-        })
+        execute(iri, update, load).map_err(sparkles_core::store::SparqlLoadError::Store)
     })
 }
 
@@ -1957,7 +1953,7 @@ pub fn fetch_imports_classified(
         .chain(opts.deadline)
         .min();
     opts.deadline = deadline;
-    let mut check = || -> anyhow::Result<()> {
+    let check_request = || -> anyhow::Result<()> {
         if opts
             .cancel
             .as_ref()
@@ -1973,6 +1969,7 @@ pub fn fetch_imports_classified(
         }
         Ok(())
     };
+    let mut check = check_request;
     let mut held = Held::new(&budget);
     let mut attempted: BTreeSet<String> = BTreeSet::new();
     // `Ok(true)`: a new attempt (whatever its outcome)
@@ -2024,6 +2021,19 @@ pub fn fetch_imports_classified(
                 Err(anyhow::Error::new(e).context(format!("fetching owl:imports <{iri}>")))
             }
             SparqlLoadError::Source(e) => {
+                // The HTTP body charges its elapsed time on drop. Check the
+                // shared budget here, after LOAD has released the reader.
+                check_request()?;
+                load_opts.write.check()?;
+                if load_opts
+                    .outbound_budget
+                    .as_ref()
+                    .is_some_and(|b| b.remaining_time().is_zero())
+                {
+                    return Err(
+                        anyhow::Error::new(e).context(format!("fetching owl:imports <{iri}>"))
+                    );
+                }
                 push_fetch_warning(
                     out,
                     &mut report,
