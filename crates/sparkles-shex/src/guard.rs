@@ -1876,7 +1876,7 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
     };
     // Keep settings changes and the validated head stable until the guard and its
     // baseline are installed.
-    let txn = store.write_as(CommitKind::Transaction);
+    let txn = store.guard_config_writer()?;
     let Some((cfg, hash)) = read_config_hashed(root)? else {
         return Ok(None);
     };
@@ -1994,12 +1994,12 @@ pub fn set_config(
     resolver: &dyn Resolver,
 ) -> Result<SetOutcome> {
     let root = store.root().map(Path::to_path_buf);
-    let txn = store.write_as(CommitKind::Transaction);
     let Some(cfg) = cfg.filter(|c| c.mode != GuardMode::Off) else {
+        let _txn = store.write_as(CommitKind::Transaction);
         generic::remove_guard_config(store, root.as_deref())?;
-        drop(txn);
         return Ok(SetOutcome::Removed);
     };
+    let txn = store.guard_config_writer()?;
     let view = Arc::new(txn.view());
     let (mut guard, summary) = prepare(cfg, root.as_deref(), &view, resolver, true)?;
     if guard.rejects_initial(&summary) {

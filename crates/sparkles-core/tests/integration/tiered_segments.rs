@@ -32,16 +32,20 @@ struct Backend {
 
 impl Backend {
     fn assert_writer_free(&self) {
-        if let Some(store) = self.writer_probe.lock().unwrap().upgrade() {
+        let store = self.writer_probe.lock().unwrap().upgrade();
+        if let Some(store) = store {
             let options = sparkles_core::guard::WriteOptions {
                 no_wait: true,
                 ..Default::default()
             };
-            drop(
-                store
-                    .try_write_with(sparkles_core::commit::CommitKind::Update, options)
-                    .expect("a backend call must not hold the writer"),
-            );
+            let probe = store.try_write_with(commit::CommitKind::Update, options);
+            if store.guard().is_some() {
+                // The outer writer is filling a range this probe also needs.
+                assert!(matches!(probe, Err(Error::WriterBusy)));
+                assert!(store.try_pin_published_writer().is_some());
+            } else {
+                drop(probe.expect("a backend call must not hold the writer"));
+            }
         }
     }
     fn new(root: &Path) -> Arc<Self> {
@@ -482,6 +486,90 @@ fn geo_recovery_rebuilds_from_resident_spo() {
     assert_eq!(backend.gets.load(SeqCst), 0);
 }
 
+struct AdmissionGuard;
+
+impl sparkles_core::guard::CommitGuard for AdmissionGuard {
+    fn check(
+        &self,
+        _: &sparkles_core::guard::Candidate<'_>,
+    ) -> Result<sparkles_core::guard::ValidationSummary> {
+        unreachable!("the test only opens transactions")
+    }
+
+    fn describe(&self) -> String {
+        "admission guard".into()
+    }
+}
+
+fn guarded_store(root: &Path) -> (Arc<Store>, Arc<Backend>) {
+    let db = root.join("db");
+    let backend = Backend::new(&db);
+    let tier = SegmentTier::open(&root.join("cache"), backend.clone(), 1 << 20).unwrap();
+    drop(seed(&db, &tier));
+    tier.evict().unwrap();
+    let store = Arc::new(Store::open(&db, opts(&tier)).unwrap());
+    store.set_guard(Some(Arc::new(AdmissionGuard)));
+    backend.gets.store(0, SeqCst);
+    (store, backend)
+}
+
+#[test]
+fn replica_guard_setup_can_pin_the_head_but_cannot_commit_data() {
+    use sparkles_core::replication::{PrimaryRef, Role};
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, backend) = guarded_store(tmp.path());
+    store
+        .set_role(Role::Replica {
+            primary: PrimaryRef {
+                url: "https://example.org".into(),
+                dataset: "db".into(),
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        store.pattern_writer(commit::CommitKind::Transaction, Default::default()),
+        Err(Error::ReadReplica { .. })
+    ));
+    assert_eq!(backend.gets.load(SeqCst), 0);
+    let txn = store.guard_config_writer().unwrap();
+    assert!(backend.gets.load(SeqCst) > 0);
+    assert!(matches!(txn.commit(), Err(Error::ReadReplica { .. })));
+}
+
+#[test]
+fn guarded_no_wait_refuses_a_busy_writer_before_fetching() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, backend) = guarded_store(tmp.path());
+    let _held = store.try_pin_published_writer().unwrap();
+    let opts = sparkles_core::guard::WriteOptions {
+        no_wait: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        store.try_write_with(commit::CommitKind::Update, opts),
+        Err(Error::WriterBusy)
+    ));
+    assert_eq!(backend.gets.load(SeqCst), 0);
+}
+
+#[test]
+fn guarded_no_wait_refuses_reentry_during_a_cold_fill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, backend) = guarded_store(tmp.path());
+    *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
+    let (done, result) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let admission = store.try_write_with(commit::CommitKind::Update, Default::default());
+        done.send(admission.map(drop)).unwrap();
+    });
+    result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a guarded backend probe must not wait on its own fill")
+        .unwrap();
+    worker.join().unwrap();
+    assert!(backend.gets.load(SeqCst) > 0);
+}
+
 #[test]
 fn pattern_writes_and_clear_pin_cold_ranges_before_the_writer() {
     let tmp = tempfile::tempdir().unwrap();
@@ -633,7 +721,10 @@ fn raw_writer_index_topk_morsels_do_not_fetch() {
     assert!(topk(&plan), "{plan:#?}");
     let result = query(view, q, &Default::default());
     assert_eq!(backend.gets.load(SeqCst), 0);
-    assert!(matches!(result, Err(e) if e.to_string().contains("local-only")));
+    let Err(err) = result else {
+        panic!("the raw writer has no local POS range");
+    };
+    assert!(err.to_string().contains("local-only"), "{err:?}");
 }
 
 #[test]

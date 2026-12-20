@@ -280,14 +280,19 @@ impl Slot {
     pub(crate) fn with_file<T>(
         &self,
         path: &Path,
+        no_wait: bool,
         use_file: impl FnOnce(&Path) -> Result<T>,
     ) -> Result<T> {
-        let guard = self.local.lock();
+        let guard = if no_wait {
+            self.local.try_lock().ok_or(Error::WriterBusy)?
+        } else {
+            self.local.lock()
+        };
         let Some(e) = self.evidence.get() else {
             return use_file(path);
         };
         drop(guard);
-        e.tier.with_file(&e.receipt, use_file)
+        e.tier.with_file(&e.receipt, no_wait, use_file)
     }
 }
 
@@ -381,7 +386,7 @@ impl PinnedRange {
     pub fn open(&self) -> Result<File> {
         self.0
             .tier
-            .with_file(&self.0.receipt, |path| Ok(File::open(path)?))
+            .with_file(&self.0.receipt, false, |path| Ok(File::open(path)?))
     }
 }
 
@@ -405,7 +410,7 @@ pub(crate) fn with_member<T>(
     let path = dir.canonicalize()?.join(name);
     if name.ends_with(".dat") && !name.starts_with("v-") {
         let (perm, r) = range(d, name).ok_or_else(|| bad("undeclared cold member"))?;
-        return Slot::open(&path, perm, r)?.with_file(&path, f);
+        return Slot::open(&path, perm, r)?.with_file(&path, false, f);
     }
     f(&path)
 }
@@ -598,7 +603,16 @@ impl super::Store {
         kind: commit::CommitKind,
         opts: crate::guard::WriteOptions,
     ) -> Result<super::WriteTxn<'_>> {
+        self.check_writable_role()?;
         self.try_write_inner(kind, opts, true)
+    }
+
+    /// Guard setup needs a stable, fully pinned head even before a guard
+    /// exists. Like write_as, allow loading settings on replicas. Any
+    /// attempt to commit data still checks the writable role.
+    #[doc(hidden)]
+    pub fn guard_config_writer(&self) -> Result<super::WriteTxn<'_>> {
+        self.try_write_inner(commit::CommitKind::Transaction, Default::default(), true)
     }
 
     /// Pin before admission, including before preconditions that read the
@@ -622,12 +636,22 @@ impl super::Store {
                 drop(writer);
             }
             opts.check()?;
+            if opts.no_wait {
+                // Refuse contention before any GET. Release both the family and
+                // writer permits before pinning, then recheck at admission.
+                let writer = self.raw_writer(opts)?;
+                if writer.poisoned {
+                    return Err(Error::Poisoned);
+                }
+                if let Some(group) = &self.group {
+                    group.check_idle()?;
+                }
+            }
             let snap = self.snapshot();
             let mut pins = Vec::new();
             for perm in Perm::ALL {
                 if perm != Perm::Spo {
-                    snap.perm(perm)
-                        .pin_for_update(&mut pins, &|| opts.check())?;
+                    snap.perm(perm).pin_for_update(&mut pins, opts)?;
                 }
             }
             let mut writer = acquire()?;

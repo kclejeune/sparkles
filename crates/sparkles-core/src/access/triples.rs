@@ -437,17 +437,19 @@ pub(crate) fn apply(snap: &Snapshot, hidden: Vec<Key>, key: String) -> Snapshot 
     let (from_ins, from_base): (Vec<Key>, Vec<Key>) =
         hidden.iter().partition(|k| snap.delta.ins[spo].contains(k));
     // the writes count the nodes they copy or create: what the mask alone owns
-    let dels: Vec<_> = Perm::ALL
-        .par_iter()
-        .map(|&p| {
-            let mut del = snap.delta.del[p.index()].clone();
-            let mut allocated = 0u64;
-            for k in &from_base {
-                del.insert_metered(p.to_key(&Perm::Spo.to_quad(k)), &mut allocated);
-            }
-            (del, allocated)
-        })
-        .collect();
+    let dels: Vec<_> = crate::store::tier::LocalOnly::parallel(|| {
+        Perm::ALL
+            .par_iter()
+            .map(|&p| {
+                let mut del = snap.delta.del[p.index()].clone();
+                let mut allocated = 0u64;
+                for k in &from_base {
+                    del.insert_metered(p.to_key(&Perm::Spo.to_quad(k)), &mut allocated);
+                }
+                (del, allocated)
+            })
+            .collect()
+    });
     let mut delta = snap.delta.clone();
     let mut retained = 0u64;
     for (i, (del, allocated)) in dels.into_iter().enumerate() {
@@ -457,7 +459,9 @@ pub(crate) fn apply(snap: &Snapshot, hidden: Vec<Key>, key: String) -> Snapshot 
     let from_ins: Vec<[Id; 4]> = from_ins.iter().map(|k| Perm::Spo.to_quad(k)).collect();
     if !from_ins.is_empty() {
         retained = retained
-            .saturating_add(delta.remove_inserted_all_metered(&from_ins))
+            .saturating_add(crate::store::tier::LocalOnly::parallel(|| {
+                delta.remove_inserted_all_metered(&from_ins)
+            }))
             .saturating_add(delta.predicate_bytes_bound());
         if !delta.reifiers_ins.is_empty() {
             let mut reifier_allocated = 0u64;

@@ -141,6 +141,7 @@ impl SegmentTier {
     pub(super) fn with_file<T>(
         &self,
         receipt: &Receipt,
+        no_wait: bool,
         use_file: impl FnOnce(&Path) -> Result<T>,
     ) -> Result<T> {
         let dat = &receipt.dat;
@@ -161,11 +162,14 @@ impl SegmentTier {
                 lock
             })
         };
-        // A local-only operation must not wait behind a network fill,
-        // which may itself be waiting for this writer.
-        let _fill = if LocalOnly::active() {
-            gate.try_lock()
-                .ok_or_else(|| Error::invalid("cold range fill in progress"))?
+        // A backend can probe writer admission from inside get(). Its
+        // no-wait pins must never queue behind the very fill it is serving.
+        let _fill = if no_wait {
+            gate.try_lock().ok_or(Error::WriterBusy)?
+        } else if LocalOnly::active() {
+            gate.try_lock().ok_or_else(|| {
+                Error::invalid("cold range fill in progress during local-only operation")
+            })?
         } else {
             gate.lock()
         };
@@ -271,7 +275,9 @@ mod tests {
                 scope.spawn(|| {
                     start.wait();
                     let map = cache
-                        .with_file(&proof, |p| format6::mappings::acquire(p, &proof.dat, false))
+                        .with_file(&proof, false, |p| {
+                            format6::mappings::acquire(p, &proof.dat, false)
+                        })
                         .unwrap();
                     mapped.wait();
                     evicted.wait();
@@ -283,7 +289,7 @@ mod tests {
             let calls = backend.1.load(SeqCst);
             let result = cache.evict();
             let entries = fs::read_dir(root.path()).unwrap().count();
-            let refill = cache.with_file(&proof, |p| Ok(fs::read(p)?));
+            let refill = cache.with_file(&proof, false, |p| Ok(fs::read(p)?));
             evicted.wait();
             result.unwrap();
             assert_eq!(calls, 1);
@@ -304,7 +310,12 @@ mod tests {
         assert!(open(128).is_err());
         assert!(orphan.exists());
         fs::remove_file(&orphan).unwrap();
-        assert!(open(1).unwrap().with_file(&proof, |_| Ok(())).is_err());
+        assert!(
+            open(1)
+                .unwrap()
+                .with_file(&proof, false, |_| Ok(()))
+                .is_err()
+        );
         assert_eq!(backend.1.load(SeqCst), 0);
         fs::write(&orphan, b"partial").unwrap();
         assert!(
@@ -322,12 +333,22 @@ mod tests {
         assert!(!orphan.exists());
         {
             let _local = LocalOnly::enter();
-            assert!(cache.with_file(&proof, |_| Ok(())).is_err());
+            assert!(cache.with_file(&proof, false, |_| Ok(())).is_err());
             assert_eq!(backend.1.load(SeqCst), 0);
         }
-        assert_eq!(cache.with_file(&proof, |p| Ok(fs::read(p)?)).unwrap(), DATA);
+        assert_eq!(
+            cache
+                .with_file(&proof, false, |p| Ok(fs::read(p)?))
+                .unwrap(),
+            DATA
+        );
         let _local = LocalOnly::enter();
-        assert_eq!(cache.with_file(&proof, |p| Ok(fs::read(p)?)).unwrap(), DATA);
+        assert_eq!(
+            cache
+                .with_file(&proof, false, |p| Ok(fs::read(p)?))
+                .unwrap(),
+            DATA
+        );
         assert_eq!(backend.1.load(SeqCst), 1);
     }
 }

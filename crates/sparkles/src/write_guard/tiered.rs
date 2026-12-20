@@ -40,6 +40,63 @@ impl SegmentBackend for Backend {
     }
 }
 
+fn config() -> ValidationConfig {
+    ValidationConfig {
+        format: 1,
+        language: None,
+        mode: GuardMode::Reject,
+        shapes: ShapesSource {
+            graphs: Some(vec!["urn:shapes".into()]),
+            ..Default::default()
+        },
+        data_graph: DataGraphSel::Named("default".into()),
+        include_inferences: false,
+        threshold: Severity::Violation,
+        baseline: Default::default(),
+        timeout_seconds: 60.0,
+        report_limit: 100,
+        updated: None,
+    }
+}
+
+#[test]
+fn install_guard_after_tier_eviction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = Arc::new(Backend::default());
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    let options = StoreOptions {
+        segment_tier: Some(tier.clone()),
+        cache_bytes: 0,
+        ..Default::default()
+    };
+    let store = Arc::new(Store::open(&tmp.path().join("db"), options).unwrap());
+    update(
+        &store,
+        "PREFIX sh: <http://www.w3.org/ns/shacl#> INSERT DATA {
+            <urn:s> <urn:p> <urn:o> .
+            GRAPH <urn:shapes> { <urn:shape> a sh:NodeShape ; sh:targetSubjectsOf <urn:p> }
+        }",
+        &Default::default(),
+    )
+    .unwrap();
+    store
+        .compact_with(&CompactOptions {
+            format6: true,
+            ..Default::default()
+        })
+        .unwrap();
+    tier.evict().unwrap();
+    *backend.store.lock() = Arc::downgrade(&store);
+    let SetOutcome::Installed(_, summary) = guard::set_config(&store, Some(config())).unwrap()
+    else {
+        panic!("the conforming dataset should accept the guard");
+    };
+    assert_eq!(summary.status, GuardStatus::Passed);
+    assert_eq!(summary.focus_nodes, Some(1));
+    assert!(backend.gets.load(SeqCst) > 0);
+    assert_eq!(backend.locked.load(SeqCst), 0);
+}
+
 #[test]
 fn guarded_data_changes_fetch_before_the_writer_and_validate_all_focus_nodes() {
     // Evicting cache names leaves live maps usable. Start each operation
@@ -68,22 +125,6 @@ fn guarded_change(op: &str) {
         &Default::default(),
     )
     .unwrap();
-    let cfg = ValidationConfig {
-        format: 1,
-        language: None,
-        mode: GuardMode::Reject,
-        shapes: ShapesSource {
-            graphs: Some(vec!["urn:shapes".into()]),
-            ..Default::default()
-        },
-        data_graph: DataGraphSel::Named("default".into()),
-        include_inferences: false,
-        threshold: Severity::Violation,
-        baseline: Default::default(),
-        timeout_seconds: 60.0,
-        report_limit: 100,
-        updated: None,
-    };
     let shape = "GRAPH <urn:shapes> { <urn:shape> a sh:NodeShape ; sh:targetSubjectsOf <urn:p> ; sh:property [ sh:path <urn:p> ; sh:minCount 1 ] }";
     let prefix = "PREFIX sh: <http://www.w3.org/ns/shacl#>";
     update(
@@ -102,7 +143,7 @@ fn guarded_change(op: &str) {
         .unwrap();
     }
     assert!(matches!(
-        guard::set_config(&store, Some(cfg)).unwrap(),
+        guard::set_config(&store, Some(config())).unwrap(),
         SetOutcome::Installed(..)
     ));
     store

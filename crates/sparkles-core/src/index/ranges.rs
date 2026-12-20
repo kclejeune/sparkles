@@ -83,7 +83,7 @@ pub(crate) fn pin_before_unlink(dir: &Path) -> Result<()> {
                 if m.slot.cold() {
                     Ok(None)
                 } else {
-                    reader.acquire(m.start).map(Some)
+                    reader.acquire(m.start, false).map(Some)
                 }
             })
             .collect::<Result<Vec<_>>>()?;
@@ -99,7 +99,7 @@ impl Ranges {
     fn member(&self, b: usize) -> &Member {
         &self.members[self.position(b)]
     }
-    fn acquire(&self, b: usize) -> Result<Arc<Mmap>> {
+    fn acquire(&self, b: usize, no_wait: bool) -> Result<Arc<Mmap>> {
         let i = self.position(b);
         if let Some(map) = self.retired.get().and_then(|maps| maps[i].as_ref()) {
             return Ok(map.clone());
@@ -111,7 +111,7 @@ impl Ranges {
         if let Some(map) = member.lock.lock().upgrade() {
             return Ok(map);
         }
-        let map = member.slot.with_file(&member.path, |path| {
+        let map = member.slot.with_file(&member.path, no_wait, |path| {
             crate::format6::mappings::acquire(path, &member.physical.descriptor.dat, true)
         })?;
         *member.lock.lock() = Arc::downgrade(&map);
@@ -123,12 +123,12 @@ impl PermIndex {
     pub(crate) fn pin_for_update(
         &self,
         pins: &mut Vec<Arc<Mmap>>,
-        check: &dyn Fn() -> Result<()>,
+        opts: &crate::guard::WriteOptions,
     ) -> Result<()> {
         if let Some(ranges) = &self.ranges {
             for member in &ranges.members {
-                check()?;
-                pins.push(ranges.acquire(member.start)?);
+                opts.check()?;
+                pins.push(ranges.acquire(member.start, opts.no_wait)?);
             }
         }
         Ok(())
@@ -308,7 +308,7 @@ impl PermIndex {
     }
     pub(super) fn mapping(&self, b: usize) -> Result<Arc<Mmap>> {
         if let Some(r) = &self.ranges {
-            return r.acquire(b);
+            return r.acquire(b, false);
         }
         self.data
             .clone()

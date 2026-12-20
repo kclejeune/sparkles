@@ -9115,6 +9115,7 @@ impl Store {
         kind: CommitKind,
         opts: crate::guard::WriteOptions,
     ) -> Result<WriteTxn<'_>> {
+        self.check_writable_role()?;
         self.try_write_inner(kind, opts, false)
     }
 
@@ -9124,7 +9125,6 @@ impl Store {
         opts: crate::guard::WriteOptions,
         pattern: bool,
     ) -> Result<WriteTxn<'_>> {
-        self.check_writable_role()?;
         self.check_branch_writable()?;
         let mut guard = self.admit_writer(&opts, pattern, || self.raw_writer(&opts))?;
         self.check_branch_writable()?;

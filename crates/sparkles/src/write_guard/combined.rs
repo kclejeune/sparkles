@@ -338,7 +338,7 @@ pub(super) fn validate_dir(dir: &std::path::Path, snap: &Arc<Snapshot>) -> Resul
 
 pub(super) fn install(store: &Store) -> Result<WriteGuard> {
     let root = store.root().expect("persistent validation installation");
-    let txn = store.write_as(CommitKind::Transaction);
+    let txn = store.guard_config_writer()?;
     let bytes = std::fs::read(root.join(CONFIG_FILE))?;
     let configs = parse_configs(serde_json::from_slice(&bytes).map_err(invalid)?)?;
     let (guard, _) = prepare(
@@ -360,7 +360,7 @@ pub(crate) fn set(
 ) -> Result<crate::handles::GuardOutcome> {
     use crate::handles::GuardOutcome;
     let store = dataset.store();
-    let txn = store.write_as(CommitKind::Transaction);
+    let txn = store.guard_config_writer()?;
     let (guard, summary) = prepare(configs, &Arc::new(txn.view()), resolver, true)?;
     if summary.status == GuardStatus::Rejected {
         return Ok(GuardOutcome::NotConforming(summary));

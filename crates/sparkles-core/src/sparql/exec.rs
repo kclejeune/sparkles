@@ -4974,7 +4974,7 @@ fn topk_tie_order(ctx: &Ctx, table: &mut Table, spec: &OrderedTopK) -> Result<()
             .saturating_add(sort_rows),
     )?;
     table.sorted.clear();
-    table.sort_by_vars(&spec.tie_order);
+    LocalOnly::parallel(|| table.sort_by_vars(&spec.tie_order));
     Ok(())
 }
 

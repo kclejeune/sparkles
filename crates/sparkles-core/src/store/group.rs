@@ -197,7 +197,18 @@ impl Coordinator {
 
     /// Check for a healthy idle queue without waiting for a fence.
     pub(super) fn try_idle(&self) -> bool {
-        self.state.try_lock().is_some_and(|state| state.idle())
+        self.check_idle().is_ok()
+    }
+
+    pub(super) fn check_idle(&self) -> Result<()> {
+        let state = self.state.try_lock().ok_or(Error::WriterBusy)?;
+        if state.failed {
+            return Err(Error::Poisoned);
+        }
+        if !state.idle() {
+            return Err(Error::WriterBusy);
+        }
+        Ok(())
     }
 
     /// Wait, without leading a fence, until no commit is in flight: no fence runs, and
