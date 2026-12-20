@@ -917,7 +917,7 @@ fn sparql_term(
         let mut probe = SparqlParser::new();
         for (idx, p) in prefixes.keys().enumerate() {
             probe = probe
-                .with_prefix(p, &format!("urn:p{idx}:"))
+                .with_prefix(p, format!("urn:p{idx}:"))
                 .map_err(|e| e.to_string())?;
         }
         // Reject multi-term or syntactically invalid input before real namespaces expand.
