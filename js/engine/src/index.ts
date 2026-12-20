@@ -856,7 +856,7 @@ export class Dataset extends Queryable implements QueryAdministration {
         call<Configuration>('graphql.draft', { name }, o, false),
     };
   }
-  compact(options: UpdateOptions = {}) {
+  compact(options: UpdateOptions & { maxMemoryBytes?: number } = {}) {
     return this.admin<void>('compact', {}, options, true);
   }
   async cloneToMemory(name = 'clone', options: QueryOptions & { graphs?: string[] } = {}) {

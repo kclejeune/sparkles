@@ -615,8 +615,7 @@ pub struct CompactOptions {
     /// streaming remapped path (for differential tests and measurements)
     #[doc(hidden)]
     pub force_reference_full: bool,
-    /// binding working-set memory ceiling in bytes for full-rebuild compaction admission
-    /// (partial compaction does not enforce this ceiling)
+    /// Binding working-set memory ceiling in bytes. Selects the admitted full builder.
     #[doc(hidden)]
     pub max_memory_bytes: Option<u64>,
 }
@@ -997,7 +996,7 @@ impl Store {
                 },
             }
         };
-        target.compact_inner(o, Some((self, source)))
+        target.compact_inner(o, Some((self, source)), None)
     }
 
     /// The dataset's own compaction settings (`compaction.json` of a persistent store).
@@ -1204,13 +1203,37 @@ impl Store {
     /// and says why in [`CompactReport::abandoned`]. Only one compaction of a store runs
     /// at a time ([`Error::Conflict`] otherwise).
     pub fn compact_with(&self, o: &CompactOptions) -> Result<CompactReport> {
-        self.compact_inner(o, None)
+        self.compact_inner(o, None, None)
+    }
+
+    /// Report progress at the unlocked build, index preparation and replay
+    /// boundaries. Only publication earns a completion event.
+    pub fn compact_controlled(
+        &self,
+        options: &CompactOptions,
+        ctl: &crate::task::Control,
+    ) -> Result<CompactReport> {
+        ctl.check()?;
+        let mut opts = options.clone();
+        opts.cancel = Some(ctl.cancel.flag());
+        ctl.progress.report(0.0, "compacting");
+        if ctl.progress.is_some() {
+            let progress = ctl.progress.clone();
+            opts.progress = Some(Arc::new(move |message| progress.report(0.1, message)));
+        }
+        ctl.check()?;
+        let report = self.compact_inner(&opts, None, Some(ctl))?;
+        if report.abandoned.is_none() {
+            ctl.progress.report(1.0, "compacted");
+        }
+        Ok(report)
     }
 
     fn compact_inner(
         &self,
         o: &CompactOptions,
         relink: Option<(&Store, RelinkSource)>,
+        control: Option<&crate::task::Control>,
     ) -> Result<CompactReport> {
         let t0 = Instant::now();
         self.check_branch_writable()?;
@@ -1245,6 +1268,7 @@ impl Store {
         let (snap0, base, base_configuration, next_bnode, name, dir, tmp) = {
             let mut w = self.lock_writer_writable(&crate::guard::WriteOptions {
                 cancel: o.cancel.clone(),
+                deadline: control.and_then(|ctl| ctl.deadline),
                 ..Default::default()
             })?;
             if w.poisoned {
@@ -1361,6 +1385,10 @@ impl Store {
         }?;
         let mut build = tb.elapsed();
         self.failpoint("compact-built");
+        if let Some(ctl) = control {
+            ctl.progress.report(0.75, "opening compacted indexes");
+            ctl.check()?;
+        }
         if relink.is_some()
             && let Some(p) = &o.progress
         {
@@ -1414,6 +1442,10 @@ impl Store {
             build += tv.elapsed();
         }
         self.failpoint("compact-indexed");
+        if let Some(ctl) = control {
+            ctl.progress.report(0.9, "replaying concurrent commits");
+            ctl.check()?;
+        }
         if cancelled() {
             return Err(Error::Cancelled);
         }
@@ -1504,6 +1536,7 @@ impl Store {
             let (batch, bytes, view) = {
                 let mut w = match self.lock_writer_writable(&crate::guard::WriteOptions {
                     cancel: o.cancel.clone(),
+                    deadline: control.and_then(|ctl| ctl.deadline),
                     ..Default::default()
                 }) {
                     Ok(w) => w,
@@ -1544,6 +1577,7 @@ impl Store {
             // the switch, under the writer lock
             let mut w = match self.lock_writer_writable(&crate::guard::WriteOptions {
                 cancel: o.cancel.clone(),
+                deadline: control.and_then(|ctl| ctl.deadline),
                 ..Default::default()
             }) {
                 Ok(w) => w,
@@ -1642,6 +1676,9 @@ impl Store {
         };
         if let Some(why) = superseded(record.writer) {
             return Ok(abandoned(why));
+        }
+        if let Some(ctl) = control {
+            ctl.check()?;
         }
         if let Some(root) = &self.root {
             if let Err(f) = self.switch_generation(record.writer, root, &name) {
@@ -1777,7 +1814,10 @@ impl Store {
         let codec = snap.generation.vocab_codec();
         let why = match mode {
             PartialMode::Off => "partial compaction is off".to_string(),
-            // a partial compaction copies the vocabulary as it is
+            // The streaming full path admits its allocations under both caps.
+            _ if o.max_memory_bytes.is_some() || self.private_memory.is_some() => {
+                "a memory limit requires an admitted full build".into()
+            }
             _ if build.vocab_codec != Some(codec) => format!(
                 "the vocabulary codec changes from {codec} to {}",
                 build.vocab_codec.expect("the build has a vocabulary codec")

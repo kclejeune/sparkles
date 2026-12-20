@@ -2416,18 +2416,20 @@ curl -X PUT 'localhost:3030/$/compaction/db' -H 'Content-Type: application/json'
 A database that no server holds is never compacted on its own. `sparkles compact --loc db
 --if-due` compacts it only when its policy says so, which suits a cron job.
 
-A compaction whose delta uses only terms the dataset already has rewrites only the index
-blocks that the delta touches and copies the others. Numbers, dates, booleans and blank
-nodes never add terms, and neither do links between existing resources. A delta that adds
-a term, such as a new IRI or string, rebuilds the whole index. The `partial` setting
-chooses: `auto` compacts partially when the delta adds no term and that is estimated to
-be quicker than a rebuild, `off` always rebuilds, and `always` compacts partially whenever
-the delta adds no term. `sparkles compact --partial off` rebuilds once, which also drops terms that no quad
-uses any more. The compaction's task message and `last` in its status say which it was.
+A partial compaction rewrites the index blocks the delta touches and copies the
+others. It can extend a nonempty vocabulary when every new term is an IRI that
+sorts after its last key. Existing term IDs then stay fixed. A new literal or a key
+between existing keys requires a full build. A binding memory limit also selects
+the full builder, which admits its working storage against the limit.
+
+The `partial` setting defaults to `auto`, which estimates whether a partial build
+will cost less. The value `always` requests a partial build whenever the layout and
+settings allow it. The value `off` requests a full rebuild, which also drops unused
+terms. The task message and the status field `last` report which build ran.
 
 ```sh
 sparkles compaction --loc db --set partial=off     # always rebuild this dataset's index
-sparkles compact --loc db --partial always         # one partial compaction, if no term was added
+sparkles compact --loc db --partial always         # request one partial compaction
 ```
 
 Each compaction makes the next incremental backup upload the whole new generation, and a

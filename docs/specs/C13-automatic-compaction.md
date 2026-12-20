@@ -739,6 +739,15 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The partial planner obtains insertion and deletion counts for each affected
+block from the ranks in the persistent delta trees. It skips gaps by seeking
+the next key above each block boundary. It needs no additional map on the
+writer path. An ordered tail of new IRIs extends the encoded vocabulary
+without decoding the prefix. It retains the numeric column values and FSST
+tables and translates changed quads in a private copy of the delta. This costs
+memory for the new keys and copied tree paths. A binding memory limit selects
+the admitted full builder. Interleaved keys still need a full remap.
+
 **Delivered.** Phase 1 landed on 2026-10-02 in five commits: the engine (`e757d9c`), the
 server, CLI and UI (`beed225`), the docs (`7aab6ea`), and the deletion of the replaced
 generation after the lock is released (`9de1492`).
@@ -885,9 +894,8 @@ entry. Compacting the 105,300 quads in memory took 72 ms, against 84 ms before. 
 8.9 s reported for 100,000 quads through the Python plugin did not reproduce, and every
 binding compacts them in 0.07 to 0.14 s.
 
-**Not built.** Delta quads located per block, a vocabulary that takes new terms without a
-full build, adaptive thresholds and compaction in embedded use without a server remain
-later work. A bulk commit still builds the spatial index's base under the writer lock,
+Per-block scan timing, incremental compaction for interleaved keys, adaptive
+thresholds and automatic compaction in embedded use remain open. A bulk commit still builds the spatial index's base under the writer lock,
 because it holds the lock for its whole rebuild anyway.
 
 A compaction carries a vector index's graph over to the new generation before the switch
@@ -905,8 +913,9 @@ the original design and not the code.
 
 ### Roadmap follow-ups (2026-10-12)
 
-[ROADMAP](../ROADMAP.md) item 14 takes up the work listed as not built above. None of it
-has a spec of its own yet. These are design sketches.
+[ROADMAP](../ROADMAP.md) item 14 tracks the remaining work. The following sketches
+describe the original proposals. The partial planner now uses the existing rank
+index and extends ordered IRI tails without spacing the IDs.
 
 * **Delta changes located per block.** Each of the delta's seven permutations gains a
   persistent map from base block number to the counts of inserted and deleted keys in that

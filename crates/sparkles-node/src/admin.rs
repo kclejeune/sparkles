@@ -658,7 +658,9 @@ impl NativeDataset {
                 } else {
                     run_admin(&shared.ds, &op, &a, &v, flag, &ctl)?
                 };
-                ctl.progress.report(1.0, "complete");
+                if op != "compact" {
+                    ctl.progress.report(1.0, "complete");
+                }
                 Ok(if op == "graphql.execute" {
                     result.to_string()
                 } else if matches!(op.as_str(), "history.prune" | "reasoning.clear") {
@@ -1657,7 +1659,13 @@ fn run_admin(
             })
         }
         "compact" => {
-            ds.compact_with(&Default::default(), ctl)?;
+            let opts = sparkles::store::CompactOptions {
+                max_memory_bytes: checked_unit(v, "maxMemoryBytes", (1 << 53) - 1)?,
+                ..Default::default()
+            };
+            if let Some(why) = ds.compact_with(&opts, ctl)?.abandoned {
+                return Err(EngineError::Conflict(why));
+            }
             Value::Null
         }
         "cloneTo" => {

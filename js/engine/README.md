@@ -112,6 +112,13 @@ Transactions ignore dataset defaults for `execution`, `allowMaterialization`,
 Use the transaction handle until the callback ends. Dataset writes and
 administrative calls that capture snapshots reject inside the callback.
 An escaped handle rejects further operations after the transaction ends.
+A manual transaction also prevents branch administration on its calling thread
+from waiting on the target or upstream writer it holds. Branch listings and
+deletions check the whole dataset family.
+
+`ds.compact({ onProgress, signal, maxMemoryBytes })` reports the latest available
+phase and delivers a final fraction of 1 after publication. A failed or cancelled
+compaction discards pending updates. A memory cap selects the full builder.
 
 `tx.addAll`, `tx.addBatch` and `tx.deleteAll` keep their place in the transaction
 queue while consuming input. A producer gets a `ConflictError` if it queues work

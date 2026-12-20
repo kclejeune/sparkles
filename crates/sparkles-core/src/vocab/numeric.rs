@@ -222,6 +222,26 @@ fn layout(positions: u64, count: u64, segments: u64) -> Option<(usize, usize, us
 }
 
 impl NumColumn {
+    /// An IRI tail changes only the vocabulary length in this column.
+    /// Always create a new file, as older generations may share the source.
+    pub(super) fn extend_iris(
+        &self,
+        dir: &Path,
+        len: u64,
+        interrupt: &crate::builder::InterruptFn,
+    ) -> Result<()> {
+        let bytes = self.bytes.as_slice();
+        let mut file = File::create(dir.join(FILE))?;
+        file.write_all(&bytes[..8])?;
+        file.write_all(&len.to_le_bytes())?;
+        for part in bytes[16..].chunks(1 << 20) {
+            interrupt()?;
+            file.write_all(part)?;
+        }
+        file.sync_all()?;
+        Ok(())
+    }
+
     pub(super) fn resident_bytes(&self) -> u64 {
         self.head.as_ref().map_or(0, |b| b.len() as u64)
             + self.hinted.len() as u64 * 8

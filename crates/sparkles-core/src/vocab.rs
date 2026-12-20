@@ -788,6 +788,93 @@ impl Vocab {
         Self::open_codec(dir, dir.join(fsst::FILE).exists())
     }
 
+    /// Extend a sorted vocabulary with IRIs that follow its last key.
+    /// Copy the encoded prefix without decoding it. A raw suffix is valid
+    /// under either codec and leaves both FSST symbol tables unchanged.
+    pub(crate) fn extend_iris(
+        &self,
+        dir: &Path,
+        keys: &[Vec<u8>],
+        interrupt: &crate::builder::InterruptFn,
+    ) -> Result<()> {
+        let mut data = BufWriter::new(WritebackFile::output(
+            dir,
+            File::create(dir.join("vocab.dat"))?,
+        ));
+        let mut offsets = BufWriter::new(WritebackFile::output(
+            dir,
+            File::create(dir.join("vocab.off"))?,
+        ));
+        let off = self.offsets.as_slice();
+        for (out, bytes) in [
+            (&mut data, self.data.as_slice()),
+            (&mut offsets, &off[..off.len() - 8]),
+        ] {
+            for part in bytes.chunks(1 << 20) {
+                interrupt()?;
+                out.write_all(part)?;
+            }
+        }
+        let mut sparse = Vec::new();
+        for b in (0..self.num_blocks()).step_by(IDX_BLOCKS) {
+            interrupt()?;
+            let first = self
+                .block_first_at::<false>(b)
+                .ok_or_else(|| crate::Error::Corrupt("bad vocabulary group".into()))?;
+            sparse.push((self.block_offset(b) as u64, first.to_vec()));
+        }
+        let mut pos = self.data.as_slice().len() as u64;
+        let last = self
+            .get(self.len - 1)
+            .ok_or_else(|| crate::Error::Corrupt("invalid final vocabulary key".into()))?;
+        let mut previous = last.as_slice();
+        let mut header = Vec::with_capacity(20);
+        for (i, key) in keys.iter().enumerate() {
+            interrupt()?;
+            let id = self.len + i as u64;
+            let first = id.is_multiple_of(FC_BLOCK as u64);
+            if first {
+                offsets.write_all(&pos.to_le_bytes())?;
+                if id.is_multiple_of((FC_BLOCK * IDX_BLOCKS) as u64) {
+                    sparse.push((pos, key.clone()));
+                }
+            }
+            header.clear();
+            // find_in_block uses the exact longest common prefix to skip
+            // siblings. A raw suffix must still preserve this invariant.
+            let shared = if first {
+                0
+            } else {
+                previous.iter().zip(key).take_while(|(a, b)| a == b).count()
+            };
+            previous = key;
+            let suffix = &key[shared..];
+            write_varint(&mut header, shared as u64);
+            let raw = (suffix.len() as u64) << usize::from(self.is_fsst() && !first);
+            write_varint(&mut header, raw);
+            data.write_all(&header)?;
+            for part in suffix.chunks(1 << 20) {
+                interrupt()?;
+                data.write_all(part)?;
+            }
+            pos += (header.len() + suffix.len()) as u64;
+        }
+        let len = self.len + keys.len() as u64;
+        offsets.write_all(&len.to_le_bytes())?;
+        for mut file in [data, offsets] {
+            file.flush()?;
+            file.get_ref().get_ref().sync_all()?;
+        }
+        write_sparse_index(dir, &sparse)?;
+        if let Some(tables) = self.fsst_tables() {
+            tables.write(dir)?;
+        }
+        if let Some(num) = &self.num {
+            num.extend_iris(dir, len, interrupt)?;
+        }
+        Ok(())
+    }
+
     /// Whether the suffixes are FSST-coded.
     pub fn is_fsst(&self) -> bool {
         self.fsst.is_some()

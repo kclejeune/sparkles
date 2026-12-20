@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   Bindings,
+  BudgetExceededError,
   Dataset,
   InvalidInputError,
   SparqlSyntaxError,
@@ -337,9 +338,28 @@ test('onProgress delivers final completion update and tolerates throwing or reje
     });
     assert(compactEvents.length >= 1, 'expected progress event on compact');
     assert.equal(compactEvents[compactEvents.length - 1].fraction, 1);
-    for (let i = 1; i < compactEvents.length; i++) {
-      assert(compactEvents[i].fraction >= compactEvents[i - 1].fraction);
-    }
+    assert.equal(compactEvents.filter((event) => event.fraction === 1).length, 1);
+    assert.ok(
+      compactEvents.every((event, i) => i === 0 || event.fraction >= compactEvents[i - 1].fraction),
+    );
+    const refused = [];
+    await assert.rejects(
+      ds.compact({
+        maxMemoryBytes: 1,
+        onProgress: (event) => refused.push(event.fraction),
+      }),
+      BudgetExceededError,
+    );
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      ds.compact({
+        signal: controller.signal,
+        onProgress: (event) => refused.push(event.fraction),
+      }),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(!refused.includes(1));
 
     // Clone to disk delivers final 1.0 before settling
     const cloneEvents = [];

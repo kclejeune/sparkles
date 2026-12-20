@@ -112,7 +112,7 @@ pub(crate) fn bridge_with_slot(
         .build_callback(move |_| {
             let mut st = read_slot.lock();
             st.scheduled = false;
-            if st.closed {
+            if st.closed || st.last_fraction == 1.0 {
                 return Ok(FnArgs::from((f64::NAN, String::new())));
             }
             match st.latest.take() {
@@ -133,7 +133,9 @@ pub(crate) fn bridge_with_slot(
         };
         st.last_fraction = f;
         st.latest = Some((f, message.to_owned()));
-        if !st.scheduled {
+        // Even a successful engine phase can be followed by a failed
+        // operation. Release 1.0 only from the JS success continuation.
+        if f < 1.0 && !st.scheduled {
             st.scheduled = true;
             drop(st);
             if tsfn.call((), ThreadsafeFunctionCallMode::NonBlocking) != napi::Status::Ok {

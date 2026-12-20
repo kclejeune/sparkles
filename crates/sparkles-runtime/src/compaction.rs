@@ -333,14 +333,9 @@ pub fn start_compaction(st: &Arc<AppState>, ds: Arc<Dataset>, trigger: Option<Tr
     st.start_task_opts(id, TASK, &name, None, true, move |h| {
         let prefix = if auto { "auto: " } else { "" };
         let ctl = h.control();
-        ctl.progress
-            .report(0.05, &format!("{prefix}rebuilding index"));
         let started = SystemTime::now();
         let t0 = Instant::now();
-        let r = ds.store.compact_with(&CompactOptions {
-            cancel: Some(ctl.cancel.flag()),
-            ..opts
-        });
+        let r = ds.store.compact_controlled(&opts, &ctl);
         record(&state, &ds.key(), trigger.as_ref(), started, t0.elapsed(), &r);
         let rep = r?;
         Ok(match &rep.abandoned {
