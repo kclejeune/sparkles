@@ -576,3 +576,118 @@ test('names a shape in the preview change set by its sh:name', async ({ page, re
   await expect(dialog.locator('.cs-group .subject').first()).toHaveText('Other');
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
 });
+
+test('a branch permission refresh preserves a dirty shape and its pending fields', async ({
+  page,
+  request,
+}) => {
+  const ds = await setup(request);
+  const branch = 'draft';
+  expect((await request.post('/$/branches/' + ds, { data: { name: branch } })).ok()).toBe(true);
+  let refreshed = false;
+  await page.route(/\/\$\/whoami(\?|$)/, (route) => {
+    const b = new URL(route.request().url()).searchParams.get('branch') ?? 'main';
+    return route.fulfill({
+      json: {
+        branch: b,
+        authEnabled: true,
+        principal: { kind: 'token', name: 'curator' },
+        method: 'bearer',
+        server: [],
+        datasets: { [ds]: b === branch ? 'write' : 'read' },
+        canMintTokens: refreshed,
+      },
+    });
+  });
+  await open(page, ds, branch);
+  await changeCount(page, '2');
+  const preview = page.getByRole('button', { name: 'Preview commit', exact: true });
+  await expect(preview).toBeEnabled();
+  const input = page.getByRole('textbox', { name: 'minCount value 1', exact: true });
+  await input.fill('3');
+  refreshed = true;
+  const reply = page.waitForResponse('**/$/whoami?branch=draft');
+  await page.evaluate(
+    async (path) => (await import(/* @vite-ignore */ path)).auth.load(),
+    '/ui/src/lib/auth.svelte.ts',
+  );
+  await (await reply).finished();
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  await expect(input).toHaveValue('3', { timeout: 3000 });
+  await page.getByRole('button', { name: 'Apply minCount', exact: true }).click();
+  await expect(preview).toBeEnabled();
+  await page.getByRole('button', { name: 'Undo draft', exact: true }).click();
+  await expect(input).toHaveValue('2');
+});
+
+test('switching callers clears the Shapes editor before replacement branch grants arrive', async ({
+  page,
+  request,
+}) => {
+  const ds = await setup(request);
+  const branch = 'draft';
+  expect((await request.post('/$/branches/' + ds, { data: { name: branch } })).ok()).toBe(true);
+  let caller = 'curator';
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(/\/\$\/whoami(\?|$)/, async (route) => {
+    const b = new URL(route.request().url()).searchParams.get('branch') ?? 'main';
+    const name = caller;
+    if (name === 'replacement' && b === branch) await held;
+    await route.fulfill({
+      json: {
+        branch: b,
+        authEnabled: true,
+        principal: { kind: 'token', name },
+        method: 'bearer',
+        server: [],
+        datasets: { [ds]: b === branch ? 'write' : 'read' },
+      },
+    });
+  });
+  await open(page, ds, branch);
+  await changeCount(page, '2');
+  await page.getByRole('button', { name: 'Preview commit', exact: true }).click();
+  await commit(page);
+  const undoCommit = page.getByRole('button', { name: 'Undo commit', exact: true });
+  await expect(undoCommit).toBeEnabled();
+
+  const create = page.getByRole('button', { name: 'New node shape', exact: true });
+  await create.click();
+  const iri = page.getByRole('textbox', { name: 'Shape IRI', exact: true });
+  await iri.fill('<urn:shape-editor:Private>');
+  await page.getByRole('button', { name: 'Create shape', exact: true }).click();
+  await page.getByRole('button', { name: 'View Turtle', exact: true }).click();
+  await expect(page.locator('.source pre')).toContainText('urn:shape-editor:Private');
+  await page.locator('.definition').getByRole('button', { name: 'New property shape' }).click();
+  await iri.fill('<urn:shape-editor:Pending>');
+  await expect(page.locator('dialog[open]')).toContainText('urn:shape-editor:Private');
+
+  caller = 'replacement';
+  const pending = page.waitForRequest('**/$/whoami?branch=draft');
+  try {
+    await page.evaluate(
+      async (path) => (await import(/* @vite-ignore */ path)).auth.load(),
+      '/ui/src/lib/auth.svelte.ts',
+    );
+    await pending;
+    // Check the DOM itself. An open modal makes the underlying editor inert.
+    await expect(
+      page.locator('.editor-actions, .definition, .source pre, dialog[open], .new-iri input'),
+    ).toHaveCount(0, { timeout: 3000 });
+  } finally {
+    release();
+  }
+  await expect(create).toBeEnabled();
+  await expect(undoCommit).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Undo draft', exact: true })).toBeDisabled();
+  await expect(page.locator('.source pre')).toHaveCount(0);
+  await expect(page.getByText('urn:shape-editor:Private', { exact: false })).toHaveCount(0);
+  await create.click();
+  await expect(iri).toHaveValue('');
+});

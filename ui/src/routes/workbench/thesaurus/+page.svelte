@@ -1,4 +1,11 @@
 <script lang="ts">
+  import {
+    PagedConceptTree,
+    conceptSearch,
+    incoming,
+    remoteMappings,
+    type Inverse,
+  } from '$lib/workbench/thesaurus';
   import ValidationQueue from '$components/ValidationQueue.svelte';
   import { findingText } from '$lib/validation-queue';
   import { iriForm } from '$lib/iri-form.svelte';
@@ -17,8 +24,10 @@
   import { onMount, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
+  import { localPolicy } from '$lib/workbench/catalog';
+  import Reservation from '$lib/workbench/Reservation.svelte';
   import { auth } from '$lib/auth.svelte';
-  import { graphRestricted } from '$lib/auth';
+  import { branchAccess } from '$lib/workbench/access.svelte';
   import { branchParam, MAIN, onBranch } from '$lib/branches';
   import { EditSession, startSessionBranch } from '$lib/edit-session.svelte';
   import { getForm, type FormSaveAnswer } from '$lib/forms-api';
@@ -27,7 +36,6 @@
   import { branchProvider } from '$lib/palette.svelte';
   import {
     iriName,
-    loadPolicy,
     mintIri,
     renameUpdate,
     usedQuery,
@@ -39,12 +47,9 @@
   import {
     aboveQuery,
     ancestorsQuery,
-    CHILD_CAP,
-    childrenQuery,
     COLLECTION,
     collectionsQuery,
     CONCEPT,
-    ConceptTree,
     createConceptEdit,
     createTypedEdit,
     deleteEdit,
@@ -64,11 +69,8 @@
     ORDERED,
     parseDetails,
     readHead,
-    rootsQuery,
     SCHEME,
     schemesQuery,
-    searchHits,
-    searchQuery,
     SESSION_PREFIX,
     SKOS_GRAPHS,
     skosShapes,
@@ -90,7 +92,7 @@
   import OntoTree, { TREE_DRAG } from '$components/OntoTree.svelte';
   import ShapeForm from '$components/ShapeForm.svelte';
   import SkosLabels from '$components/SkosLabels.svelte';
-  import SkosLinks from '$components/SkosLinks.svelte';
+  import SkosLinks from '$lib/workbench/SkosLinks.svelte';
   import EditorHistory from '$components/EditorHistory.svelte';
   import TreeCrumbs from '$components/TreeCrumbs.svelte';
 
@@ -111,6 +113,10 @@
   const q = $derived(page.url.searchParams);
   const name = $derived(q.get('ds') ?? app.current ?? '');
   const branch = $derived(branchParam(q.get('branch')));
+  const access = branchAccess(
+    () => name,
+    () => branch,
+  );
   const target = $derived(onBranch(name, branch));
   const graph = $derived(q.get('graph') || null);
   const sel: Selection = $derived({ graph, imports: false });
@@ -169,7 +175,7 @@
   let collections = $state<{ iri: string; ordered: boolean }[]>([]);
   let languages = $state<string[]>([]);
   let labels = $state<Map<string, Label[]>>(new Map());
-  let tree = $state(new ConceptTree());
+  let tree = $state(new PagedConceptTree());
   let treeTick = $state(0);
   let graphs = $state<string[]>([]);
   let branchList = $state<api.Branch[]>([]);
@@ -187,11 +193,15 @@
     schemeParam === '*' ? null : (schemeParam ?? (schemes.length ? schemes[0] : null)),
   );
 
+  let remoteLabels = $state(new Map<string, Label[]>());
   const nameOf = (iri: string) =>
     displayEntity(
       iri,
       prefixes,
-      labels.get(iri)?.map((l) => ({ '@value': l.value, '@language': l.lang })),
+      (labels.get(iri)?.length ? labels.get(iri) : remoteLabels.get(iri))?.map((l) => ({
+        '@value': l.value,
+        '@language': l.lang,
+      })),
       langs,
     );
   const subOf = (iri: string) =>
@@ -206,16 +216,16 @@
       generation = loadSeq;
     const want = [...new Set(iris)].filter((i) => again || !labels.has(i));
     if (!want.length) return;
-    const m = new Map(labels);
     for (let i = 0; i < want.length; i += 400) {
       const part = want.slice(i, i + 400);
       const got = labelMap(
         await api.select(scope, labelsQuery(part, selectedGraph), { nocache: true }),
       );
       if (generation !== loadSeq || scope !== target || selectedGraph !== graph) return;
+      const m = new Map(labels);
       for (const iri of part) m.set(iri, got.get(iri) ?? []);
+      labels = m;
     }
-    labels = m;
   }
 
   async function loadAll() {
@@ -239,7 +249,7 @@
       languages = lRows.flatMap((r) =>
         r.lang?.type === 'literal' && r.lang.value ? [r.lang.value] : [],
       );
-      await loadTree(my);
+      await loadTree(my, h.etag ? h.commit : null);
       if (my !== loadSeq) return;
       await readLabels([...schemes, ...collections.map((c) => c.iri)], true);
       head = h;
@@ -254,31 +264,50 @@
   }
 
   /** The roots of the scheme and the children of every node the tree has read. */
-  async function loadTree(my = loadSeq) {
-    const next = new ConceptTree();
-    const sc = schemeParam === '*' ? null : (schemeParam ?? schemes[0] ?? null);
-    next.setRoots(await select(rootsQuery(sc, graph)));
-    // the nodes read before and the ones an edit opened
-    const want = [...new Set([...tree.children.keys(), ...opened])];
-    for (let i = 0; i < want.length; i += 200) {
-      const part = want.slice(i, i + 200);
-      next.addChildren(part, await select(childrenQuery(part, graph)));
+  let treeRun = 0;
+  async function loadTree(
+    my = loadSeq,
+    commit: number | null | undefined = head?.etag ? head.commit : null,
+  ) {
+    const run = ++treeRun,
+      t = target,
+      g = graph,
+      sc = scheme;
+    const next = new PagedConceptTree();
+    const at = commit == null ? undefined : 'commit:' + commit;
+    await next.read(t, g, sc, null, at);
+    for (const parent of opened) {
+      if (my !== loadSeq || run !== treeRun) return;
+      await next.read(t, g, sc, parent, at);
     }
-    if (my !== loadSeq) return;
+    if (my !== loadSeq || run !== treeRun) return;
     tree = next;
     treeTick++;
     await readLabels([...next.roots, ...[...next.children.values()].flat()], true);
   }
-
-  async function loadChildren(parents: string[]) {
-    const want = parents.filter((p) => !tree.loaded(p));
-    if (!want.length) return;
-    for (let i = 0; i < want.length; i += 200) {
-      const part = want.slice(i, i + 200);
-      tree.addChildren(part, await select(childrenQuery(part, graph)));
+  async function moreConcepts(parent: string | null) {
+    const current = tree;
+    try {
+      const ids = await current.read(
+        target,
+        graph,
+        scheme,
+        parent,
+        head?.etag ? 'commit:' + head.commit : undefined,
+      );
+      if (current !== tree) return;
+      await readLabels(ids);
+      if (current === tree) treeTick++;
+    } catch (e) {
+      if (current === tree) toasts.error('Could not read concepts', e);
     }
-    treeTick++;
-    await readLabels(want.flatMap((p) => tree.children.get(p) ?? []));
+  }
+  async function loadChildren(parents: string[]) {
+    const current = tree;
+    for (const id of parents) {
+      if (current !== tree) return;
+      if (!current.loaded(id)) await moreConcepts(id);
+    }
   }
 
   let discoveryError = $state('');
@@ -316,7 +345,7 @@
       head = null;
       shown = 0;
       loadedTarget = null;
-      tree = new ConceptTree();
+      tree = new PagedConceptTree();
       labels = new Map();
       session.reset(`sparkles.skos.undo.${target}|${graph ?? ''}`);
       void loadAll();
@@ -329,8 +358,8 @@
     void schemeParam;
     untrack(() => {
       if (!loadedTarget) return;
-      tree = new ConceptTree();
-      void loadTree();
+      tree = new PagedConceptTree();
+      void loadTree().catch((e) => toasts.error('Could not read the scheme', e));
     });
   });
 
@@ -344,6 +373,14 @@
     }
     opened = s;
   }
+  const visibleRoots = $derived.by(() => {
+    void treeTick;
+    return [...tree.roots];
+  });
+  const moreRoots = $derived.by(() => {
+    void treeTick;
+    return !!tree.clipped(null);
+  });
   const kidsOf = (id: string) => (void treeTick, tree.children.get(id) ?? []);
   const moreOf = (id: string) => (void treeTick, !tree.loaded(id) && tree.count(id) > 0);
   const badgeOf = (id: string) => {
@@ -352,17 +389,20 @@
     const parts: string[] = [];
     if (scheme && tree.roots.includes(id) && !tree.top.has(id)) parts.push('not a top concept');
     if (ps > 1) parts.push(`${ps} broader`);
-    if (tree.capped.has(id)) parts.push(`first ${fmtInt(CHILD_CAP)}`);
+
     return parts.join(' · ') || null;
   };
 
   /** Open the paths from the roots to `iri`. */
   async function reveal(iri: string) {
     try {
+      const current = tree;
       const anc = (await select(ancestorsQuery(iri, graph))).flatMap((r) =>
         r.a?.type === 'uri' ? [r.a.value] : [],
       );
+      if (current !== tree) return;
       await loadChildren(anc);
+      if (current !== tree) return;
       opened = new Set([...opened, ...anc]);
       scrollToRow(iri);
     } catch {
@@ -375,41 +415,72 @@
   let searchLang = $state('');
   let hits = $state<SearchHit[]>([]);
   let searching = $state(false);
-  let searchTimer: ReturnType<typeof setTimeout> | undefined;
-  let searchSeq = 0;
-  $effect(() => {
-    const text = search.trim();
-    const l = searchLang;
-    const sc = scheme;
-    void target;
-    clearTimeout(searchTimer);
-    if (!text) {
-      hits = [];
-      return;
+  const at = $derived(q.get('at'));
+  const inferences = $derived(q.get('inferences') === 'true');
+  let notice = $state('');
+  let searchNext = $state<number | null>(null);
+  let searchController: AbortController;
+  async function find(offset = 0) {
+    const signal = searchController.signal;
+    searching = true;
+    try {
+      const page = await conceptSearch(target, search.trim(), {
+        graph,
+        scheme,
+        lang: searchLang,
+        at,
+        inferences,
+        offset,
+        signal,
+      });
+      if (signal.aborted) return;
+      if (!at) await readLabels(page.hits.map((h) => h.iri));
+      if (signal.aborted) return;
+      hits = offset ? [...hits, ...page.hits] : page.hits;
+      searchNext = page.next;
+      notice = page.notice;
+    } catch (e) {
+      if (!signal.aborted) toasts.error('The search failed.', e);
+    } finally {
+      if (!signal.aborted) searching = false;
     }
-    const my = ++searchSeq;
-    searchTimer = setTimeout(async () => {
-      searching = true;
-      try {
-        const rows = await select(searchQuery(text, { lang: l || null, scheme: sc, graph }));
-        const hs = searchHits(rows, text);
-        await readLabels(hs.map((h) => h.iri));
-        if (my === searchSeq) hits = hs;
-      } catch (e) {
-        if (my === searchSeq) toasts.push('error', 'The search failed.', api.errorMessage(e));
-      } finally {
-        if (my === searchSeq) searching = false;
-      }
-    }, 250);
+  }
+  $effect(() => {
+    void target;
+    void graph;
+    void scheme;
+    void searchLang;
+    void at;
+    void inferences;
+    hits = [];
+    notice = '';
+    searchNext = null;
+    searching = !!search.trim();
+    if (!search.trim()) return;
+    const ctl = new AbortController();
+    searchController = ctl;
+    const timer = setTimeout(() => void find(), 250);
+    return () => {
+      clearTimeout(timer);
+      ctl.abort();
+    };
   });
   function pickHit(h: SearchHit) {
     search = '';
+    if (at) {
+      void goto(routes.browse(name, { branch, graph, at, iri: h.iri }));
+      return;
+    }
     void nav({ iri: h.iri, tab: null, kind: null });
     void reveal(h.iri);
   }
 
   // --- the selection ------------------------------------------------------------------------
   let details = $state<Details | null>(null);
+  let localInverse = $state<Inverse[]>([]);
+  let remoteInverse = $state<Inverse[]>([]);
+  let sources = $state(new Map<string, string>());
+  let remoteError = $state(false);
   let detailsError = $state<string | null>(null);
   /** The shapes the notes form reads: the dataset's when they cover the resource, else SKOS. */
   let formShapes = $state<'skos' | undefined>('skos');
@@ -421,7 +492,10 @@
       return;
     }
     try {
-      const d = parseDetails(iri, await select(detailsQuery(iri, graph)));
+      const rows = await select(detailsQuery(iri, graph));
+      if (my !== detailSeq) return;
+      const d = parseDetails(iri, rows);
+      const inverse = incoming(rows, name);
       await readLabels(
         [iri, ...d.broader, ...d.narrower, ...d.related, ...d.topConceptOf, ...d.topConcepts]
           .map((l) => (typeof l === 'string' ? l : l.iri))
@@ -429,12 +503,14 @@
             d.inScheme,
             d.members,
             d.memberOf,
+            inverse.map((l) => l.iri),
             d.mappings.map((m) => m.target),
           ),
         // an edit may have changed any of them
         true,
       );
       if (my !== detailSeq) return;
+      localInverse = inverse;
       details = d;
       detailsError = null;
     } catch (e) {
@@ -493,14 +569,55 @@
   );
 
   // --- access and the session -----------------------------------------------------------
+  // Discover mappings only while their pane is open. Each readable dataset is
+  // queried under its own grants. A remote label never replaces a local one.
+  $effect(() => {
+    const d = details,
+      here = name,
+      subject = selected;
+    const others = app.datasets.map((x) => x.name).filter((ds) => ds !== here);
+    remoteLabels = new Map();
+    remoteInverse = [];
+    sources = new Map();
+    remoteError = false;
+    if (!d || !subject || d.iri !== subject || view !== 'relations') return;
+    const ctl = new AbortController();
+    void (async () => {
+      for (const ds of others) {
+        try {
+          const r = await remoteMappings(
+            ds,
+            subject,
+            d.mappings.map((m) => m.target),
+            ctl.signal,
+          );
+          if (ctl.signal.aborted) return;
+          remoteInverse = [...remoteInverse, ...r.links];
+          const m = new Map(remoteLabels),
+            src = new Map(sources);
+          for (const [id, lits] of r.labels)
+            if (!labels.get(id)?.length && !m.get(id)?.length) {
+              m.set(id, lits);
+              src.set(id, ds);
+            }
+          remoteLabels = m;
+          sources = src;
+        } catch {
+          if (ctl.signal.aborted) return;
+          remoteError = true;
+        }
+      }
+    })();
+    return () => ctl.abort();
+  });
   const currentBranch = $derived(branchList.find((b) => b.name === (branch ?? MAIN)));
-  const canWrite = $derived(auth.can(name, 'write'));
+  const canWrite = $derived(access.can('write'));
   const canAdmin = $derived(auth.can(name, 'admin'));
   const protectedBranch = $derived(!!currentBranch?.protected);
   /** The head could not be read, so edits could not carry `If-Match`. */
   const noHead = $derived(!!head && !head.etag);
   // until the head and its tag are read, no edit, undo or redo can name its commit
-  const readonly = $derived(!canWrite || protectedBranch || !head?.etag);
+  const readonly = $derived(!canWrite || protectedBranch || !head?.etag || !!at);
   let sessionError = $state<string | null>(null);
   async function startSession() {
     sessionError = null;
@@ -530,7 +647,7 @@
       () => loadedTarget === t,
     );
   });
-  onMount(() => session.keys(() => readonly));
+  onMount(() => session.keys(() => access.restricted || readonly));
 
   // the command palette (ROADMAP item 631): `/` searches the labels, and this page's commands
   let searchInput: HTMLInputElement | undefined = $state();
@@ -593,14 +710,14 @@
       id: 'thesaurus.undo',
       label: 'Undo',
       icon: 'stepBack',
-      active: () => !readonly && session.done.length > 0,
+      active: () => !readonly && !access.restricted && session.done.length > 0,
       run: () => void session.undoLast(),
     },
     {
       id: 'thesaurus.redo',
       label: 'Redo',
       icon: 'stepForward',
-      active: () => !readonly && session.undone.length > 0,
+      active: () => !readonly && !access.restricted && session.undone.length > 0,
       run: () => void session.redoLast(),
     },
   ]);
@@ -706,6 +823,19 @@
 
   // --- create, rename, delete --------------------------------------------------------------
   let createOpen = $state(false);
+  let reserved = $state('');
+  let policyReady = $state(false);
+  let createScope = $state('');
+  $effect(() => {
+    if (
+      createScope !== JSON.stringify([target, graph]) ||
+      !canWrite ||
+      protectedBranch ||
+      at ||
+      (noHead && !reserved)
+    )
+      createOpen = false;
+  });
   let createKind = $state<'concept' | 'scheme' | 'collection'>('concept');
   let createAt = $state<Place>(null);
   let createLabel = $state('');
@@ -714,7 +844,7 @@
   let createIriTouched = $state(false);
   let createOrdered = $state(false);
   let createProblem = $state<string | null>(null);
-  const policy = $derived(loadPolicy(name, scheme));
+  const policy = $derived(localPolicy(name, scheme));
   const taken = $derived(
     (void treeTick,
     new Set([
@@ -744,10 +874,15 @@
     createOrdered = false;
     createProblem = null;
     createIri = mintIri(policy, '', 'NamedIndividual', taken);
+    createScope = JSON.stringify([target, graph]);
+    reserved = '';
+    policyReady = false;
     createOpen = true;
   }
   async function submitCreate() {
-    const iri = createIri.trim();
+    if (!policyReady || !createOpen || readonly) return;
+    const scope = createScope;
+    const iri = reserved || createIri.trim();
     const label: Label = { value: createLabel.trim(), lang: normLang(createLang) };
     if (!label.value) return void (createProblem = 'Give the new resource a label.');
     if (!validIri(iri)) return void (createProblem = 'The IRI is not an absolute IRI.');
@@ -758,6 +893,8 @@
     } catch {
       /* the dry run still shows what the edit does */
     }
+    if (!createOpen || scope !== createScope || readonly || iri !== (reserved || createIri.trim()))
+      return;
     createOpen = false;
     const sparql =
       createKind === 'concept'
@@ -888,10 +1025,10 @@
   // Changing graph, serving branch or head discards both the draft and its check.
   const formKey = $derived(JSON.stringify([target, selected, graph, formShapes, view, head?.etag]));
   const formLock = $derived(
-    readonly
-      ? 'The page is read-only, so the form is too.'
-      : graphRestricted(auth.who, name, branch)
-        ? 'The page cannot confirm full graph access for form validation.'
+    access.restricted
+      ? 'The page cannot confirm full graph access for form validation.'
+      : readonly
+        ? 'The page is read-only, so the form is too.'
         : null,
   );
 
@@ -922,7 +1059,7 @@
       {branch}
       {currentBranch}
       {canWrite}
-      {readonly}
+      readonly={readonly || access.restricted}
       {session}
       onretryFollow={() => followRun++}
       onstartSession={startSession}
@@ -1043,6 +1180,17 @@
               {#each languages as l (l)}<option value={l}>{l}</option>{/each}
             </select>
           </div>
+          <label class="small"
+            ><input
+              type="checkbox"
+              checked={inferences}
+              onchange={(e) => nav({ inferences: e.currentTarget.checked ? 'true' : null })}
+            />Search inferences</label
+          >
+          {#if at}<small
+              >Search at {at}. Results open in Browse. The tree shows the branch head.</small
+            >{/if}
+          {#if notice}<small role="status">{notice}</small>{/if}
           {#if search.trim()}
             <div class="results" role="region" aria-label="Search results">
               {#if searching && !hits.length}<p class="faint pad">
@@ -1053,7 +1201,7 @@
                 {#each hits as h, i (`${h.iri}|${h.kind}|${h.label.value}|${i}`)}
                   <li>
                     <button class="hit" onclick={() => pickHit(h)}>
-                      <span class="name">{nameOf(h.iri)}</span>
+                      <span class="name">{at ? h.label.value : nameOf(h.iri)}</span>
                       <span class="faint small"
                         >{h.kind} “{h.label.value}”{h.label.lang ? `@${h.label.lang}` : ''}</span
                       >
@@ -1061,6 +1209,11 @@
                   </li>
                 {/each}
               </ul>
+              {#if searchNext != null}<button
+                  class="btn"
+                  disabled={searching}
+                  onclick={() => find(searchNext ?? 0)}>Show more matches</button
+                >{/if}
             </div>
           {:else}
             {#if tab === 'tree'}
@@ -1095,7 +1248,7 @@
                   >
                 {/if}
                 <span class="faint small">
-                  {fmtInt(tree.roots.length)}
+                  {fmtInt(visibleRoots.length)}
                   {scheme ? 'top concepts' : 'concepts without a broader one'}
                 </span>
               </div>
@@ -1127,9 +1280,11 @@
                 {#if tree.roots.length}
                   <OntoTree
                     label="Concepts"
-                    roots={tree.roots}
+                    roots={visibleRoots}
                     children={kidsOf}
                     more={moreOf}
+                    clipped={(parent) => (void treeTick, parent ? tree.clipped(parent) : null)}
+                    onmore={moreConcepts}
                     name={nameOf}
                     sub={subOf}
                     badge={badgeOf}
@@ -1147,6 +1302,9 @@
                   </p>
                 {/if}
               </div>
+              {#if moreRoots}
+                <button class="btn sm" onclick={() => moreConcepts(null)}>Show more roots</button>
+              {/if}
               {#if !readonly && tree.roots.length}
                 <p class="faint small pad">
                   Drag a concept onto another to move it there. Hold Ctrl or Alt to add a broader
@@ -1243,7 +1401,7 @@
         <section class="panel detail" aria-label="Details">
           {#if tab === 'tree' && list === 'concepts' && selected}
             <TreeCrumbs
-              roots={tree.roots}
+              roots={visibleRoots}
               children={kidsOf}
               target={selected}
               name={nameOf}
@@ -1401,11 +1559,34 @@
                         sub={(iri) => iriName(iri, prefixes)}
                         {readonly}
                         {picker}
-                        onopen={(iri) => nav({ iri, view: null })}
+                        extra={(iri) => sources.get(iri) ?? null}
+                        onopen={(iri) =>
+                          sources.has(iri)
+                            ? goto(routes.browse(sources.get(iri)!, { iri }))
+                            : nav({ iri, view: null })}
                         onadd={(iri, n) => void addLink(m, iri, n)}
                         onremove={(iri) => removeLink(m, iri)}
                       />
                     {/each}
+                    {#if remoteError}<p class="warn-text">
+                        Some datasets could not be checked for mappings.
+                      </p>{/if}
+                    {#if localInverse.length || remoteInverse.length}
+                      <section aria-label="Incoming mappings">
+                        <h3>Incoming mappings</h3>
+                        {#each [...localInverse, ...remoteInverse] as link, i (i)}
+                          <p>
+                            <a
+                              href={routes.browse(link.dataset, {
+                                iri: link.iri,
+                                ...(link.dataset === name ? { branch, graph } : {}),
+                              })}>{nameOf(link.iri)}</a
+                            >
+                            · {link.dataset} · {MAPPING_NAME[link.property]} → {title}
+                          </p>
+                        {/each}
+                      </section>
+                    {/if}
                     <SkosLinks
                       title="In scheme"
                       id="inScheme"
@@ -1549,22 +1730,43 @@
     {#if createKind === 'collection'}
       <label class="small"><input type="checkbox" bind:checked={createOrdered} /> Ordered</label>
     {/if}
-    <label class="f">
-      <span>IRI <span class="faint">(under {policy.namespace})</span></span>
-      <input
-        class="input mono"
-        value={createIri}
-        oninput={(e) => {
-          createIri = e.currentTarget.value;
-          createIriTouched = true;
+    {#if createOpen}
+      <Reservation
+        {target}
+        {graph}
+        label={createLabel}
+        bind:ready={policyReady}
+        bind:reserved
+        refresh={async () => {
+          await loadAll();
+          if (loadError || loading || !head?.etag)
+            throw new Error(loadError ?? 'The current graph revision could not be confirmed.');
         }}
       />
-    </label>
+    {/if}
+    {#if policyReady && !reserved}
+      <label class="f">
+        <span>IRI <span class="faint">(under {policy.namespace})</span></span>
+        <input
+          class="input mono"
+          value={createIri}
+          oninput={(e) => {
+            createIri = e.currentTarget.value;
+            createIriTouched = true;
+          }}
+        />
+      </label>
+    {/if}
     {#if createProblem}<p class="problem" role="alert">{createProblem}</p>{/if}
   </form>
   {#snippet actions()}
     <button class="btn" onclick={() => (createOpen = false)}>Cancel</button>
-    <button class="btn primary" type="submit" form="skos-create-form">Preview</button>
+    <button
+      class="btn primary"
+      disabled={!policyReady || loading || !head?.etag}
+      type="submit"
+      form="skos-create-form">Preview</button
+    >
   {/snippet}
 </Modal>
 

@@ -218,6 +218,18 @@ validation reuse Sparkles' own F09, F10, C15 and SHACL implementations.
 
 ## Outcome
 
+The [Review tab](../../visualization/ontology-workbench.md#ontology-review)
+connects the v1 tools of item 457. Document conversion displays canonical
+Manchester and functional syntax and previews adding the parsed axioms.
+Refactoring pins rename, merge, deprecate, delete and move requests to the
+dry run's graph and tag. Refused previews retain their validation report
+and proposed changes. Moves accept a named graph or the default graph.
+Semantic comparison lists effectual, ineffectual
+and unknown changes between commits of one branch. The diagram pages the
+relationships around one entity and reads observed counts at the diagram
+commit. Classification selects the native engine or an installed DL adapter.
+Arbitrary axiom goals request a checked support within the native fragment.
+
 Items 1655–1659 track governance extensions. Item 1630 covers broader co-editing broadcasts.
 Historical recomputations acquire a query pool grant under the stream deadline.
 The [review API](../../API.md#ontology-review-and-refactoring) supplies diagram data,
@@ -277,7 +289,9 @@ triple limit after the structure it replaces is collected. It retains at most 30
 explicit sample nodes, displays at most 100 sample results and previews 50 changed
 triples. The full graph remains the basis of every patch. A larger graph is refused
 rather than opened as an editable partial definition. The extra session memory grows
-with the retained draft states and graph size.
+with the retained draft states and graph size. Rechecking branch permissions
+for the same caller preserves the draft, pending field edits, selection and
+undo history.
 
 The [visualization guide](../../visualization/ontology-workbench.md#visual-shacl-shape-editor) describes
 the controls and bounds. Text transfer explicitly replaces the saved Turtle draft and
@@ -314,8 +328,10 @@ The mock backend answers the entity diff from its recorded states. Unit tests co
 page assembly and the lookups, the server test covers the entity filter, and Playwright
 covers the list, an opened commit, a revert, an empty history, a reader without the
 revert and the phone layout against the mock, and the same flow against a real server.
-A commit that changed only blank-node triples of a restriction or an annotated axiom is
-not found by the three lookups, and item 765 covers following those structures.
+The optional axiom comparison checks ten retained commits per page with
+entity-filtered diffs. It finds changes confined to a restriction or annotation's
+blank nodes even when the direct lookups have no rows. Unavailable comparisons
+are marked separately. The comparison stops when its source changes.
 
 ### Discussions
 
@@ -733,10 +749,11 @@ Item 749 reuses bounded lexical postings and counts at the displayed revision.
 Cold discovery collects named objects during the subject scan when they fit the
 scratch budget. Masked reads and oversized indexes retain the scan path.
 
-The Individuals filter searches names at the current branch head and reads each candidate's
-memberships at the displayed commit. It skips candidates absent from that revision, keeps
-valid matches and displays hard read failures. The search API accepts the displayed commit through `at`.
-Part 2 connects the Individuals filter to that selector.
+The Individuals filter pins the name search and the membership lookups to the
+displayed commit. Missing candidates leave other matches intact. The asserted
+class and property trees insert the selected path from the ancestor response
+without advancing any sibling cursor. A superseded reveal is cancelled. A missing
+selection leaves the other rows and revision pins intact.
 
 **Reads.** Opening the editor reads the summary and the first level of the tree on screen.
 The other trees read when their tab opens. Names come from the hierarchy answers and from
@@ -786,11 +803,15 @@ inverse.
 **Usage.** The usage tab lists every axiom that mentions the entity, grouped by axiom
 type, including the assertions about it.
 
-**Create, rename and delete.** **New** creates an entity of the tree's kind with its
-declaration and label, under the selected entity when there is one. Its IRI is minted by
-the IRI policy, which takes a namespace and builds the local name from the label, from a
-UUID or from a prefix and a zero-padded number. The policy is kept in the browser per
-dataset. The dialog refuses an IRI the graph already uses. Rename replaces an IRI in every
+**Create, rename and delete.** **New** declares an entity of the tree's kind
+under the selected entity when there is one. The editor adds a label when
+supplied. For a graph with a catalog policy, the server reserves the IRI on
+main before preview. This requires
+Query access to the entire dataset and Update access to the reservation graph
+on main. Only slug reservations require a label. If the revision refresh fails,
+retrying that read reuses the reservation. Cancelling the
+edit leaves the reservation in place. With no policy the editor suggests a
+label-based name or a UUID. The dialog refuses an IRI the graph already uses. Rename replaces an IRI in every
 triple of the graph through a SPARQL update that renames nothing when the new IRI is
 already in use. Delete removes the entity's declarations, its axioms and the assertions
 about it through `DELETE /$/ontology/{ds}/entity`.
@@ -836,12 +857,8 @@ The editor reuses neither the shape-driven forms of U02 nor their field editors.
 annotation and axiom editors are its own components, so editing an entity's terms
 through a form remains for later. Rename covers the one graph the page
 reads and does not reach IRIs inside triple terms. Real-time co-editing is covered
-below under [Real-time co-editing](#real-time-co-editing). The page decides whether the caller can write from its level on
-the dataset, so write grants on a branch alone leave the page read-only, roadmap item
-611. Roadmap item 1380 adds kept property and individual entailments to the trees of
-item 609, and item 610 adds an IRI
-policy kept on the server with
-the resource catalog of [C30](../C30-resource-catalog/README.md).
+below under [Real-time co-editing](#real-time-co-editing). The editor reads the selected branch's
+effective grants. The graph and triple restrictions also govern undo and revert.
 
 ### Manchester input
 
@@ -857,8 +874,8 @@ property and individual frames, property chains, characteristics and facts. Its
 renderer writes a label only where the label names one entity, and property tests check
 that its output reads back as the same value. `POST /$/ontology/{ds}/parse` and the
 bindings' `parse` read text with the caller's grants
-([API](../../API.md#ontology)). Whole Manchester documents with `Prefix:` and frame
-blocks are not read, and stay with F21's syntaxes phase.
+([API](../../API.md#ontology)). The document tool also reads whole Manchester documents with
+prefixes and frame blocks using the document's vocabulary.
 
 ### DL Query
 
@@ -928,8 +945,8 @@ of the chosen scheme starts at its top concepts, from `skos:hasTopConcept` and
 when they are not top concepts. Each level is read when it opens, from `skos:broader` and
 `skos:narrower` in both directions, with the number of narrower and broader concepts of
 each child, so the tree reads one level of a large thesaurus at a time. A concept with
-several broader concepts sits under each of them. A level shows its first 2,000 concepts
-and the roots their first 5,000.
+several broader concepts sits under each of them. Roots and children page independently in IRI order
+with 200 concepts per page.
 
 **Moves.** Dragging a concept onto another removes its link to the old broader concept and
 adds the new one, writing `skos:broader` and `skos:narrower` together. Holding Ctrl or Alt
@@ -954,8 +971,11 @@ or takes an IRI.
 and their members and `skos:memberList` are edited through the shape-driven form of
 [U02](../U02-shape-driven-forms/README.md) with its list editor. Notes and documentation
 are edited through the same form over the built-in SKOS shapes, grouped as notes and
-documentation. The search matches a substring of any label, SKOS-XL literal forms
-included, in all languages or one, and answers its first 100 matches.
+documentation. Ranked entity search pages matches and checks scheme
+membership for the candidates. The relations view lists incoming mappings
+and reads preferred labels across accessible datasets. Remote concept
+search includes the default graph and the readable named graphs that
+declare concepts, schemes or scheme membership.
 
 **Integrity shapes.** The built-in SKOS shapes, served by `GET /$/skos/shapes` and read by
 forms with `shapes=skos`, check S9, S13, S14, S27, S37 and S46 of the SKOS Reference with
@@ -981,10 +1001,8 @@ without a precondition. The notes and members forms scope the U02 model, check a
 selected graph. The form requires the same branch tag as the page, including the
 commit number. Edits to a named graph leave other copies of a value, nested
 nodes and list cells untouched. The forms remain read-only under partial graph
-or triple grants. `/$/whoami` reports these limits for a dataset's main branch only, so with
-authentication on, the forms are read-only on other branches for every caller but a local
-one or a server administrator, until roadmap item 611 answers a caller's access per
-branch.
+or triple grants. The editor reads
+the restrictions for the selected branch from `/$/whoami?branch=NAME`.
 Until the head and its tag are read, the page and its undo and redo are read-only.
 
 **Label edits.** A SKOS-XL label resource that another resource still refers to stays when
@@ -1005,11 +1023,8 @@ the tree, search, labels, links, moves, collections, notes, undo, stale edits an
 refresh against the mock backend, and edits on a session branch against a real server,
 which leave main and the unrelated triples unchanged.
 
-Roadmap item 638 covers paged trees and an indexed label search for large
-thesauri, 639 labels for mapping targets in other datasets and mappings stated by
-the other concept, 640 the editing of `skosxl:labelRelation`, 641 a write
-guard that keeps a dataset's shapes beside the SKOS shapes, and 642 forms that
-read and write one graph and name the commit a page shows.
+Item 640 covers editing `skosxl:labelRelation` and item 641 covers keeping
+dataset shapes alongside the SKOS guard.
 
 ### Ontology browser search
 
@@ -1068,9 +1083,13 @@ and the run.
 
 Retained commits use temporary indexes. Materialized types and labels obey graph and
 triple restrictions. ICU segments Chinese, Japanese and Thai labels. Item 657 retains
-the comparison of startup and persistence costs. The ontology
-editor's tree filter, the DL Query entity completion and the thesaurus editor's label
-search can move to this search under item 660.
+the comparison of startup and persistence costs. The ontology filter, DL Query completion,
+thesaurus label search and concept pickers use the ranked search endpoint.
+Historical Browse pages retain their selector through search and navigation.
+Requests for inferred matches report stale or unknown freshness. Only fresh
+materializations with unrestricted inputs supply hierarchy and membership
+paths. Annotation properties use asserted paths. A refused path leaves other
+matches visible.
 
 ### Command palette
 
@@ -1230,7 +1249,7 @@ own source. The Why drawer requests one verified support for a selected kept cla
 with its revision, slot, result ID, subject, relation, offset and target. A changed
 source or an isolated classification cannot silently switch to a live triple proof.
 
-Item 658 provides search at retained commits. Part 2 connects the Individuals filter.
+The Individuals filter reads names and memberships at the same commit.
 Other servers' term pages remain in item 461.
 
 ### Ontology summary head
@@ -1378,10 +1397,12 @@ pages in edit mode at 1440, 900 and 390 px in both themes show no sideways scrol
 first preview on GO took about 5 s on a debug build because the axioms route opens the
 whole ontology, and later previews took 0.16 to 0.4 s.
 
-**Remaining work.** SKOS-XL labels and collection members are edited in the thesaurus
-editor, and property assertions, keys and chains have no form of their own, 706.
-The first preview's wait on a large ontology is 707. Phone dialogs dock as bottom
-sheets after the design review of item 633.
+**Structured edits.** The page reuses the SKOS-XL label and collection forms
+and builds assertions, keys and chains from separate fields. Entering OWL edit
+mode starts a cancellable summary read for the writer's graph and import scope.
+This can populate the server cache while the user edits. Item 707 retains
+the timing check for large ontologies and uncached reads.
+On a single-column page the inferred hierarchy follows the other rail cards.
 
 ### Real-time co-editing
 

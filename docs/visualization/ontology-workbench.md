@@ -13,7 +13,7 @@ Sparkles separates read-focused term pages in **Browse** from tree-and-frame edi
 | Address | View |
 |---|---|
 | `/ui/browse?ds=NAME&iri=IRI` | Term page (`edit=1` inline edit; `view=graph` local graph) |
-| `/ui/workbench/ontology?ds=NAME` | Ontology editor (`kind=ObjectProperty\|DataProperty\|AnnotationProperty\|NamedIndividual`, `iri`, `view=usage`, `tab=dlquery\|header\|history`) |
+| `/ui/workbench/ontology?ds=NAME` | Ontology editor (`kind=ObjectProperty\|DataProperty\|AnnotationProperty\|NamedIndividual`, `iri`, `view=usage`, `tab=dlquery\|header\|history\|review`) |
 | `/ui/workbench/thesaurus?ds=NAME` | Thesaurus editor (`kind=collections`, `scheme`, `view=labels\|relations\|members\|notes`, `tab=history\|validation`) |
 | `/ui/workbench/shapes?ds=NAME` | Visual SHACL shape editor on the selected branch and shapes graph |
 
@@ -32,6 +32,26 @@ The **Unsatisfiability debugger** separates root conflicts from inheriting subcl
 
 ![Discussion thread on Professor beside the class hierarchy](../images/ontology-discussions.png)
 
+## Ontology review
+
+Open **Workbench → Ontology → Review** and select a tool. **Manchester
+document** converts a document with its own prefixes and previews adding
+its axioms without changing the graph header. **Refactor** previews rename,
+merge, deprecation, deletion or a move to a named graph. The preview and
+commit use the same graph, operation and revision tag.
+
+**Semantic diff** compares two retained commits on one branch. A change
+outside the classifier's coverage can have an unknown effect. **Classification**
+offers the native classifier and an [operator-installed DL adapter](../API.md#ontology-review-and-refactoring).
+**Justification** requests a checked support for a functional or JSON axiom.
+**Schema diagram** shows a selected entity, declared relationships and observed
+instance counts at the same revision. Selecting another node changes the focus.
+
+Editing follows the selected branch's grants. A vocabulary with an IRI policy
+requires **Reserve IRI** before preview. A reservation on main remains in force
+after cancellation. In the entity's **History**, expand **Compare axiom history**
+to check adjacent retained commits for changes inside blank-node structures.
+
 ## Ontology browser
 
 **Browse** shows definitions, synonyms, mappings, and hierarchy using kept classifications for classes, properties and direct individual types.
@@ -41,11 +61,22 @@ RDFS and OWL RL facts appear separately. Press `E` to edit on the current branch
 
 ![Browse edit preview showing six removed and six added triples](../images/browse-edit-preview.png)
 
+Browse searches the revision selected by `at`. In Workbench the same selector
+limits search to that revision and opens matches in Browse. The editor
+stays read-only and shows the branch head. **Include materialized
+inferences** reports stale or unknown freshness. Edit mode has separate fields
+for keys, property chains, individual assertions, SKOS-XL labels and collection
+members. Entering OWL edit mode starts a background read to warm the mapping.
+
 ## Thesaurus editor
 
 **Thesaurus** (`/ui/workbench/thesaurus`) edits SKOS concept schemes, concepts, collections, and SKOS-XL labels ([spec](../specs/U12-ontology-workbench/SPEC.md#thesaurus-editor)) on session branches. Trees expand `skos:broader`/`skos:narrower` lazily with polyhierarchy badges and multilingual search; drag-and-drop moves concepts (`Ctrl`/`Alt` adds broader) with cycle rejection. Tabs edit **Labels**, **Relations**, **Members**, and **Notes**; **Validation** runs or installs SKOS Reference SHACL shapes ([API: SKOS shapes](../API.md#skos-shapes)).
 
 ![Thesaurus drag-and-drop move preview for Bats under Flying animals](../images/thesaurus-move.png)
+
+**Show more roots** and **Show more** page the concept tree. Label and
+relation pickers use ranked entity search. **Relations** also lists incoming
+mappings and looks for preferred labels in other readable datasets.
 
 ## Visual SHACL shape editor
 

@@ -644,6 +644,9 @@ operations across the API, CLI and MCP where those operations are exposed. Items
 586 and 661 added classification over MCP and DL Query and Manchester parsing
 over MCP and CLI. Item 457 exposes strict Manchester document conversion, graph-scoped refactoring,
 classified revision diffs and diagram data through the [ontology API](../API.md#ontology-review-and-refactoring).
+The [Review tab](../visualization/ontology-workbench.md#ontology-review) previews
+document additions and submits the graph refactoring shown in its dry run
+under the same commit tag. It reads observed profiles at the diagram revision.
 Named hierarchy changes have entailment verdicts. Other changes can remain unknown. The [Wave G roadmap](../ROADMAP.md#wave-g-evidence-gated-breadth-and-distributed-operation)
 assigns locality extraction, semantic SSSOM certification and coverage-aware
 first-order or SMT export to items 1731, 1733 and 1734.

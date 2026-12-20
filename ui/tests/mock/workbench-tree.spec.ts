@@ -103,12 +103,19 @@ test('a long level draws the rows in view and the keyboard walks the tree', asyn
 
 test('a link to a class far down a long level scrolls the tree to its row', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 800 });
+  const offsets: number[] = [];
+  page.on('request', (req) => {
+    const url = new URL(req.url());
+    if (url.pathname.endsWith('/hierarchy')) offsets.push(Number(url.searchParams.get('offset')));
+  });
   await page.goto(url('W1045'));
   const row = tree(page).getByRole('treeitem', { selected: true });
   await expect(row).toBeVisible({ timeout: 30_000 });
   await expect(row).toBeInViewport();
   const scrolled = await page.locator('.trees .tree-scroll').evaluate((e) => e.scrollTop);
   expect(scrolled).toBeGreaterThan(10_000);
+  expect(offsets.length).toBeGreaterThan(0);
+  expect(offsets.every((n) => n === 0)).toBe(true);
 });
 
 test('the tree keeps its labels when a slow summary arrives after the first level', async ({
@@ -167,4 +174,45 @@ test('a click keeps the focus on the tree and the paging row is an item of it', 
   expect(active).toBeTruthy();
   await expect(page.locator(`[id="${active}"]`)).toHaveAttribute('role', 'treeitem');
   await expect(page.locator(`[id="${active}"]`)).toHaveAccessibleName(/Show more.*1,000 of 1,050/);
+});
+
+test('a deleted selection leaves the pinned tree usable', async ({ page }) => {
+  const missing = DEEP + 'Deleted';
+  const request = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname.endsWith('/hierarchy') &&
+      new URL(response.url()).searchParams.get('iri') === missing,
+  );
+  await page.route('**/$/ontology/deep/hierarchy?*', (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get('iri') !== missing) return route.continue();
+    return route.fulfill({ status: 404, body: 'The selected class was removed.' });
+  });
+  await page.goto(url('Deleted'));
+  expect(new URL((await request).url()).searchParams.get('at')).toMatch(/^commit:\d+$/);
+  await expect(page).toHaveURL((url) => url.searchParams.get('iri') === missing);
+  await expect(page.getByText('The selected class was removed.')).toHaveCount(0);
+  await tree(page).getByRole('button', { name: 'wide parent', exact: true }).click();
+  await expect(tree(page).getByRole('treeitem', { selected: true })).toHaveAccessibleName(
+    'wide parent',
+  );
+});
+
+test('a direct reveal beyond the first page keeps its disclosure control', async ({ page }) => {
+  await page.route('**/$/ontology/deep/hierarchy?*', async (route) => {
+    const u = new URL(route.request().url());
+    if (u.searchParams.get('iri') !== DEEP + 'W1045') return route.continue();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.node.children = 1;
+    json.total = 1;
+    json.children = [{ ...json.node, iri: DEEP + 'Nested', label: 'Nested row', children: 0 }];
+    await route.fulfill({ response, json });
+  });
+  await page.goto(url('W1045'));
+  const selected = tree(page).getByRole('treeitem', { selected: true });
+  await expect(selected).toBeVisible();
+  await expect(selected).toHaveAttribute('aria-expanded', 'false', { timeout: 3000 });
+  await selected.getByRole('button', { name: /Expand/ }).click();
+  await expect(tree(page).getByRole('button', { name: 'Nested row', exact: true })).toBeVisible();
 });

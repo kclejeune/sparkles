@@ -36,13 +36,18 @@
   import { InferredPins } from '$lib/inferred-read';
   import type { InferredKind } from '$lib/inferred-tree.svelte';
   import { app, toasts } from '$lib/app.svelte';
+  import { localPolicy } from '$lib/workbench/catalog';
+  import Reservation from '$lib/workbench/Reservation.svelte';
   import { auth } from '$lib/auth.svelte';
-  import { callerSessionKey, graphRestricted } from '$lib/auth';
+  import { branchAccess } from '$lib/workbench/access.svelte';
+  import { callerSessionKey } from '$lib/auth';
   import { branchParam, MAIN, onBranch } from '$lib/branches';
   import { EditSession, startSessionBranch } from '$lib/edit-session.svelte';
   import { fmtCount, fmtInt } from '$lib/format';
   import { fetchHierarchy, fetchIndividuals, type Name, type TreeKind } from '$lib/browse';
-  import { searchEntities } from '$lib/entity-search';
+  import { searchEntities, inferenceNotice } from '$lib/workbench/search';
+  import Review from '$lib/workbench/Review.svelte';
+  import { selectionPath, withSelection } from '$lib/workbench/path';
   import { IndividualTree, isGroup, groupIri } from '$lib/individual-tree.svelte';
   import { filteredTree, LEVEL_LIMIT, LevelTree, scrollToRow } from '$lib/level-tree.svelte';
   import { LabelBatch } from '$lib/label-batch';
@@ -63,7 +68,6 @@
     KIND_LABEL,
     KIND_SINGULAR,
     labelsOf,
-    loadPolicy,
     manchester,
     mintIri,
     ONTOLOGY_GRAPHS,
@@ -118,6 +122,7 @@
   import OntoPreview from '$components/OntoPreview.svelte';
   import OntoTree from '$components/OntoTree.svelte';
   import EditorHistory from '$components/EditorHistory.svelte';
+  import AxiomHistory from '$lib/workbench/AxiomHistory.svelte';
   import EntityHistory from '$components/EntityHistory.svelte';
   import Discussions from '$components/Discussions.svelte';
   import WatchButton from '$components/WatchButton.svelte';
@@ -137,10 +142,10 @@
   import { isDiscussionGraph } from '$lib/discussions';
   import TreeCrumbs from '$components/TreeCrumbs.svelte';
 
-  import { ONTOLOGY_TABS, routes, type OntologyTab } from '$lib/routes';
+  import { routes, type OntologyTab } from '$lib/routes';
   import { tabListKeyMove } from '$lib/tabstrip';
 
-  const TAB_LABEL: [OntologyTab, string][] = [
+  const TAB_LABEL: [Tab, string][] = [
     ['tree', 'Tree'],
     ['dlquery', 'DL Query'],
     ['header', 'Header'],
@@ -149,14 +154,19 @@
     ['bulk', 'Bulk edits'],
     ['patterns', 'Patterns'],
     ['imports', 'Imports'],
+    ['review', 'Review'],
   ];
 
-  type Tab = OntologyTab;
+  type Tab = OntologyTab | 'review';
 
   // --- the URL's state ---------------------------------------------------------------
   const q = $derived(page.url.searchParams);
   const name = $derived(q.get('ds') ?? app.current ?? '');
   const branch = $derived(branchParam(q.get('branch')));
+  const access = branchAccess(
+    () => name,
+    () => branch,
+  );
   const target = $derived(onBranch(name, branch));
   const graph = $derived(q.get('graph') || null);
   // `imports=0` excludes the imported axioms from every view (spec U12, import resolution)
@@ -164,9 +174,7 @@
   const sel: Selection = $derived({ graph, imports: withImports });
   // the page's one tab row: the tree, DL Query, the header and the history (ROADMAP item 633)
   const tab = $derived<Tab>(
-    (ONTOLOGY_TABS as readonly string[]).includes(q.get('tab') ?? '')
-      ? (q.get('tab') as Tab)
-      : 'tree',
+    TAB_LABEL.some(([id]) => id === q.get('tab')) ? (q.get('tab') as Tab) : 'tree',
   );
   /** The tree's entity kind, a control at the top of the tree rather than a second tab row. */
   const kind = $derived<EntityKind>(
@@ -557,6 +565,17 @@
 
   // --- trees ---------------------------------------------------------------------------
   let filter = $state('');
+  const searchInferences = $derived(q.get('inferences') === 'true');
+  let searchStatus = $state('');
+  const searchAt = $derived(q.get('at') || null);
+  $effect(() => {
+    void target;
+    void graph;
+    void searchInferences;
+    void searchAt;
+    void filter;
+    searchStatus = '';
+  });
   let opened = $state<Record<string, Set<string>>>({});
   const openSet = (key: string) => opened[key] ?? new Set<string>();
   function toggle(key: string, id: string) {
@@ -600,14 +619,18 @@
       k as EntityKind,
       new LevelTree(
         (q) =>
-          fetchHierarchy(target, sel, {
-            kind,
-            iri: q.iri,
-            ancestors: q.ancestors,
-            limit: q.ancestors ? 1 : LEVEL_LIMIT,
-            offset: q.offset,
-            lang: langs,
-          }),
+          fetchHierarchy(
+            target,
+            { ...sel, at: summary ? `commit:${summary.commit}` : null },
+            {
+              kind,
+              iri: q.iri,
+              ancestors: q.ancestors,
+              limit: q.ancestors ? 1 : LEVEL_LIMIT,
+              offset: q.offset,
+              lang: langs,
+            },
+          ),
         takeNames,
       ),
     ]),
@@ -703,6 +726,8 @@
     pending?: boolean;
     error?: string;
     absent?: boolean;
+    resultLabels?: Map<string, Lit[]>;
+    inferred?: boolean;
   } | null>(null);
   // the dataset, branch and graph the filtered tree was read in
   let filteredIn = '';
@@ -716,6 +741,9 @@
     const scopeImports = withImports;
     void importsRev;
     const individualCommit = k === 'NamedIndividual' ? (summary?.commit ?? null) : null;
+    const at = searchAt ?? (individualCommit == null ? null : 'commit:' + individualCommit);
+    const inferences = searchInferences;
+    const unrestricted = !access.restricted;
     const scope = `${scopeTarget}\u0000${scopeGraph ?? ''}\u0000${scopeImports}\u0000${importsRev}\u0000${langs.join(',')}\u0000${individualCommit ?? ''}`;
     if (scope !== filteredIn) {
       // another dataset, branch or graph must not keep showing the last scope's hits
@@ -733,27 +761,62 @@
         if (ctl.signal.aborted) return;
         const r = await searchEntities(scopeTarget, text, {
           kind: [kind],
+          at,
+          inferences,
           limit: 20,
           graph: scopeGraph,
           imports: scopeImports,
           signal: ctl.signal,
         });
+        if (ctl.signal.aborted) return;
+        searchStatus = inferences ? inferenceNotice(r) : '';
+        const materialized =
+          inferences &&
+          unrestricted &&
+          kind !== 'annotationProperty' &&
+          r.inferences?.included === true &&
+          r.inferences.stale === false;
+        let inferred = false;
+        let fallback = false;
+        async function expand<T>(read: (include: boolean) => Promise<T>) {
+          if (materialized) {
+            try {
+              const value = await read(true);
+              inferred = true;
+              return value;
+            } catch (e) {
+              if (ctl.signal.aborted || !(e instanceof api.ApiError) || e.status === 401) throw e;
+              fallback = true;
+            }
+          }
+          return read(false);
+        }
+        const resultLabels = searchAt || inferences ? new Map<string, Lit[]>() : undefined;
+        function collect(nodes: Name[]) {
+          if (!resultLabels) return takeNames(nodes);
+          for (const n of nodes)
+            if (n.label?.trim())
+              resultLabels.set(n.iri, [{ '@value': n.label, '@language': n.labelLang ?? '' }]);
+        }
         if (kind === 'individual') {
           const results = await Promise.allSettled(
             r.results.map((h) =>
-              fetchIndividuals(
-                scopeTarget,
-                { graph: scopeGraph, imports: scopeImports },
-                {
-                  iri: h.iri,
-                  at: `commit:${individualCommit}`,
-                  lang: langs,
-                },
-                ctl.signal,
+              expand((include) =>
+                fetchIndividuals(
+                  scopeTarget,
+                  { graph: scopeGraph, imports: scopeImports, inferences: include },
+                  {
+                    iri: h.iri,
+                    at: at ?? undefined,
+                    lang: langs,
+                  },
+                  ctl.signal,
+                ),
               ),
             ),
           );
           if (ctl.signal.aborted) return;
+          if (fallback) searchStatus += ' Some matches use asserted memberships.';
           const pages: Awaited<ReturnType<typeof fetchIndividuals>>[] = [];
           const errors: string[] = [];
           let absent = false;
@@ -762,14 +825,14 @@
               if (result.reason instanceof api.ApiError && result.reason.status === 404)
                 absent = true;
               else errors.push(api.errorMessage(result.reason));
-            } else if (result.value.commit !== individualCommit) {
+            } else if (result.value.commit !== (searchAt ? r.commit : individualCommit)) {
               errors.push('A matching entity was read from another revision.');
             } else pages.push(result.value);
           }
           const ids = new Set<string>();
           const edges: [string, string][] = [];
           for (const p of pages) {
-            takeNames([
+            collect([
               ...p.groups.flatMap((g) => (g.type ? [g.type] : [])),
               ...p.individuals.flatMap((i) => [i, ...i.types]),
             ]);
@@ -785,6 +848,8 @@
           filtered = {
             text,
             tree: buildTree(ids, edges),
+            resultLabels,
+            inferred,
             absent,
             ...(errors.length
               ? { error: `Some matching entities could not be read. ${errors[0]}` }
@@ -792,20 +857,46 @@
           };
           return;
         }
-        const answers = await Promise.all(
+        const paths = await Promise.allSettled(
           r.results.map((h) =>
-            fetchHierarchy(
-              scopeTarget,
-              { graph: scopeGraph, imports: scopeImports },
-              { kind, iri: h.iri, ancestors: true, limit: 1 },
-              ctl.signal,
+            expand((include) =>
+              fetchHierarchy(
+                scopeTarget,
+                {
+                  graph: scopeGraph,
+                  imports: scopeImports,
+                  at: at ?? (inferences ? 'commit:' + r.commit : null),
+                  inferences: include,
+                },
+                { kind, iri: h.iri, ancestors: true, limit: 1 },
+                ctl.signal,
+              ),
             ),
           ),
         );
         if (ctl.signal.aborted) return;
-        for (const a of answers)
-          takeNames([...(a.node ? [a.node] : []), ...(a.ancestors?.nodes ?? [])]);
-        filtered = { text, tree: filteredTree(answers) };
+        if (fallback) searchStatus += ' Some matches use asserted paths.';
+        const answers: Awaited<ReturnType<typeof fetchHierarchy>>[] = [];
+        const errors: string[] = [];
+        for (const path of paths) {
+          if (path.status === 'rejected') errors.push(api.errorMessage(path.reason));
+          else if ((at || inferences) && path.value.commit !== r.commit)
+            errors.push('A matching entity was read from another revision.');
+          else {
+            const a = path.value;
+            collect([...(a.node ? [a.node] : []), ...(a.ancestors?.nodes ?? [])]);
+            answers.push(a);
+          }
+        }
+        filtered = {
+          text,
+          tree: filteredTree(answers),
+          resultLabels,
+          inferred,
+          ...(errors.length
+            ? { error: 'Some matching entities could not be read. ' + errors[0] }
+            : {}),
+        };
       } catch (e) {
         if (!ctl.signal.aborted)
           filtered = { text, tree: filteredTree([]), error: api.errorMessage(e) };
@@ -817,35 +908,76 @@
     };
   });
 
-  // open the path to the selection: through the route's ancestors in a level tree
+  let path = $state.raw(new Map<string, string[]>());
+  function rowsOf(parent = '') {
+    return withSelection(level?.children(parent) ?? [], path.get(parent));
+  }
+  // Reveal the named path directly, independent of the sibling page cursor.
   $effect(() => {
-    const iri = selected;
-    const k = kindTab;
-    const lt = k === 'NamedIndividual' ? individualLevel : level;
-    if (!iri || !lt || !k) return;
-    if (k === 'NamedIndividual' && summary?.commit == null) return;
-    void summary?.commit;
-    // after the levels were read again, which this reads the path of
+    const iri = selected,
+      k = kindTab,
+      lt = level,
+      commit = summary?.commit;
+    const t = target,
+      scope = { ...sel, at: commit == null ? null : 'commit:' + commit },
+      lang = langs;
     void levelEpoch;
-    let active = true;
-    untrack(() => {
-      void lt
-        .reveal(iri)
-        .then((anc) => {
-          if (!active) return;
-          const cur = openSet(k);
-          if (!anc.every((a) => cur.has(a))) opened = { ...opened, [k]: new Set([...cur, ...anc]) };
-          scrollToRow(iri);
-        })
-        .catch((error) => {
-          // Removing a class can retire the selection before the new head arrives.
-          if (active && !(error instanceof api.ApiError && error.status === 404))
-            lt.error = api.errorMessage(error);
+    path = new Map();
+    if (!iri || !k || commit == null) return;
+    const ctl = new AbortController();
+    const signal = ctl.signal;
+    async function reveal() {
+      if (!iri || !k) return [];
+      if (k === 'NamedIndividual')
+        return individualLevel.reveal(iri, {
+          signal,
+          read: async (q, s) => {
+            try {
+              return await fetchIndividuals(t, scope, { ...q, lang }, s);
+            } catch (e) {
+              if (q.iri && e instanceof api.ApiError && e.status === 404) ctl.abort();
+              throw e;
+            }
+          },
         });
-    });
-    return () => {
-      active = false;
-    };
+      // A loaded root needs no ancestor lookup. A late response for that row
+      // would scroll back over subsequent keyboard navigation.
+      if (!lt || lt.roots().includes(iri)) return [];
+      const answer = await fetchHierarchy(
+        t,
+        scope,
+        { kind: LEVEL_KIND[k], iri, ancestors: true, limit: 1, lang },
+        signal,
+      );
+      if (signal.aborted || answer.commit !== commit || !answer.node) return [];
+      const nodes = [answer.node, ...(answer.ancestors?.nodes ?? [])];
+      takeNames(nodes);
+      // Keep disclosure controls for selected rows outside the sibling page.
+      const counts = { ...lt.counts };
+      for (const node of nodes) counts[node.iri] = node.children;
+      lt.counts = counts;
+      const shown = selectionPath(answer, iri);
+      path = shown;
+      const ancestors = [...shown.keys()].filter(Boolean);
+      await Promise.all(ancestors.map((id) => lt.load(id, { signal })));
+      return ancestors;
+    }
+    untrack(
+      () =>
+        void reveal()
+          .then((anc) => {
+            if (signal.aborted) return;
+            const cur = openSet(k);
+            if (!anc.every((a) => cur.has(a)))
+              opened = { ...opened, [k]: new Set([...cur, ...anc]) };
+            scrollToRow(iri);
+          })
+          .catch((error) => {
+            if (!signal.aborted && lt && !(error instanceof api.ApiError && error.status === 404))
+              lt.error = api.errorMessage(error);
+          }),
+    );
+    return () => ctl.abort();
   });
 
   // the lists that the pickers and completion read: the page reads them once an entity, the
@@ -1159,14 +1291,17 @@
     return out;
   });
   const names = () => completionNames;
-  /** Names of the kinds too long to list, found by the server's search as they are typed. */
+  /** Ranked completion also finds synonyms outside the local display vocabulary. */
   async function searchNames(word: string, signal: AbortSignal): Promise<NameOption[]> {
     const r = await searchEntities(target, word, {
+      at: searchAt,
+      inferences: searchInferences,
       limit: 20,
       graph,
       imports: withImports,
       signal,
     });
+    if (!signal.aborted) searchStatus = searchInferences ? inferenceNotice(r) : '';
     return r.results.map((h) => ({
       name: h.label ?? h.shortForm ?? iriName(h.iri, prefixes),
       iri: h.iri,
@@ -1282,9 +1417,9 @@
 
   // --- access and the session -------------------------------------------------------------
   const currentBranch = $derived(branchList.find((b) => b.name === (branch ?? MAIN)));
-  const canWrite = $derived(auth.can(name, 'write'));
+  const canWrite = $derived(access.can('write'));
   const protectedBranch = $derived(!!currentBranch?.protected);
-  const readonly = $derived(!canWrite || protectedBranch);
+  const readonly = $derived(!canWrite || protectedBranch || !!searchAt);
   /** The name a comment records as its creator. */
   const commenter = $derived(auth.who?.principal?.name ?? auth.who?.principal?.kind ?? 'anonymous');
   let sessionError = $state<string | null>(null);
@@ -1452,14 +1587,20 @@
     );
 
   // --- create, rename, delete --------------------------------------------------------------
-  let policy = $state<IriPolicy>(loadPolicy('', null));
+  let policy = $state<IriPolicy>(localPolicy('', null));
   $effect(() => {
     const iri = summary?.header.iri ?? null;
-    untrack(() => (policy = loadPolicy(name, iri)));
+    untrack(() => (policy = localPolicy(name, iri)));
   });
   const taken = $derived(new Set([...entities.values()].flat()));
 
   let createOpen = $state(false);
+  let reserved = $state('');
+  let policyReady = $state(false);
+  let createScope = $state('');
+  $effect(() => {
+    if (createScope !== JSON.stringify([target, graph]) || readonly) createOpen = false;
+  });
   let createKind = $state<EntityKind>('Class');
   let createParent = $state<string | null>(null);
   let createLabel = $state('');
@@ -1479,10 +1620,15 @@
     createIriTouched = false;
     createProblem = null;
     createIri = mintIri(policy, '', kind, taken);
+    createScope = JSON.stringify([target, graph]);
+    reserved = '';
+    policyReady = false;
     createOpen = true;
   }
   async function submitCreate() {
-    const iri = createIri.trim();
+    if (!policyReady || !createOpen || readonly) return;
+    const scope = createScope;
+    const iri = reserved || createIri.trim();
     if (!validIri(iri)) return void (createProblem = 'The IRI is not an absolute IRI.');
     if (!validLang(createLang.trim()))
       return void (createProblem = 'The language tag is not valid.');
@@ -1494,6 +1640,8 @@
     } catch {
       /* the dry run still shows what the edit does */
     }
+    if (!createOpen || scope !== createScope || readonly || iri !== (reserved || createIri.trim()))
+      return;
     const add: AxiomInput[] = [declaration(createKind, iri)];
     if (createLabel.trim())
       add.push(
@@ -1554,7 +1702,7 @@
   }
 
   let policyOpen = $state(false);
-  let policyDraft = $state<IriPolicy>(loadPolicy('', null));
+  let policyDraft = $state<IriPolicy>(localPolicy('', null));
   function savePolicyDraft() {
     if (!validIri(policyDraft.namespace)) return;
     policy = { ...policyDraft };
@@ -1661,7 +1809,7 @@
     );
   });
 
-  onMount(() => session.keys(() => readonly));
+  onMount(() => session.keys(() => access.restricted || readonly));
   onMount(() => () => individualLevel.drop());
 
   // the command palette (ROADMAP item 631): `/` filters the tree, and this page's commands
@@ -1776,14 +1924,14 @@
       id: 'ontology.undo',
       label: 'Undo',
       icon: 'stepBack',
-      active: () => !readonly && session.done.length > 0,
+      active: () => !readonly && !access.restricted && session.done.length > 0,
       run: () => void session.undoLast(),
     },
     {
       id: 'ontology.redo',
       label: 'Redo',
       icon: 'stepForward',
-      active: () => !readonly && session.undone.length > 0,
+      active: () => !readonly && !access.restricted && session.undone.length > 0,
       run: () => void session.redoLast(),
     },
     {
@@ -1859,7 +2007,7 @@
       {branch}
       {currentBranch}
       {canWrite}
-      {readonly}
+      readonly={readonly || access.restricted}
       {session}
       onretryFollow={() => followRun++}
       onstartSession={startSession}
@@ -1884,6 +2032,15 @@
           />
           Imported axioms
         </label>
+        <label class="form-row check"
+          ><input
+            type="checkbox"
+            checked={searchInferences}
+            onchange={(e) => nav({ inferences: e.currentTarget.checked ? 'true' : null })}
+          />Search inferences</label
+        >
+        {#if searchStatus}<small role="status">{searchStatus}</small>{/if}
+        {#if searchAt}<small>Searching {searchAt}. Editor frames show the branch head.</small>{/if}
       {/snippet}
     </WorkbenchContextBar>
   {/if}
@@ -1913,7 +2070,35 @@
         >
       {/each}
     </div>
-    {#if tab === 'header' && summary}
+    {#if tab === 'review' && summary}
+      {#key JSON.stringify([scopeKey(), selected])}
+        <Review
+          {target}
+          {sel}
+          {selected}
+          {etag}
+          commit={summary.commit}
+          readonly={readonly || summaryStale || loading}
+          restricted={access.restricted}
+          name={(i) => iriName(i, prefixes)}
+          add={(add) =>
+            edit(
+              { kind: 'axioms', add, remove: [] },
+              'Add Manchester document axioms',
+              undefined,
+              null,
+              { graph, imports: false },
+            )}
+          refresh={() => void loadAll()}
+          committed={(seq, label, iri) => {
+            session.record(seq, label);
+            discussed(seq);
+            if (iri) void nav({ iri });
+            toasts.push('success', label, seq == null ? 'No changes.' : 'Commit ' + seq);
+          }}
+        />
+      {/key}
+    {:else if tab === 'header' && summary}
       <section class="panel" aria-label="Ontology header">
         <div class="panel-head"><h2>Ontology header</h2></div>
         <div class="panel-body">
@@ -2192,10 +2377,6 @@
                   {#if inferredKind && inferredOn}<h2 class="col-title">Asserted</h2>{/if}
                   <div class="tree-scroll">
                     {#if (level || kindTab === 'NamedIndividual') && filtered}
-                      {#if kindTab === 'NamedIndividual'}<p class="faint small">
-                          Names are searched at the current branch head. Matching individuals stay
-                          at the displayed revision.
-                        </p>{/if}
                       {#if filtered.pending}
                         <p class="empty">Searching…</p>
                       {:else}
@@ -2208,35 +2389,53 @@
                         {#if filtered.tree.roots.length}
                           <OntoTree
                             bind:this={assertedTreeRef}
-                            label="{KIND_LABEL[kindTab]} (asserted)"
+                            label="{KIND_LABEL[kindTab]} ({filtered.inferred
+                              ? 'including inferences'
+                              : 'asserted'})"
                             roots={filtered.tree.roots}
                             children={(id) => filtered?.tree.children.get(id) ?? []}
-                            name={kindTab === 'NamedIndividual' ? individualName : treeName}
+                            name={filtered.resultLabels
+                              ? (id) =>
+                                  id === '@untyped'
+                                    ? 'Untyped'
+                                    : entityName(
+                                        groupIri(id) ?? id,
+                                        filtered!.resultLabels!,
+                                        prefixes,
+                                        langs,
+                                      )
+                              : kindTab === 'NamedIndividual'
+                                ? individualName
+                                : treeName}
                             sub={kindTab === 'NamedIndividual' ? individualSub : subOf}
                             open={filtered.tree.nodes}
                             {selected}
                             keep={filtered.tree.nodes}
                             onselect={(id) =>
-                              kindTab === 'NamedIndividual'
-                                ? individualSelect(id)
-                                : nav({ iri: id })}
+                              searchAt && !isGroup(id)
+                                ? goto(
+                                    routes.browse(name, { iri: id, graph, branch, at: searchAt }),
+                                  )
+                                : kindTab === 'NamedIndividual'
+                                  ? individualSelect(id)
+                                  : nav({ iri: id })}
                             ontoggle={() => {}}
                           />
                         {:else if !filtered.error}
                           <p class="empty">
                             {kindTab === 'NamedIndividual'
-                              ? 'No current search matches are present at the displayed revision.'
+                              ? 'No matching individuals at this revision.'
                               : `Nothing matches “${filtered.text}”.`}
                           </p>
                         {/if}
                       {/if}
                     {:else if level}
-                      {#if level.roots().length}
+                      {#if rowsOf().length}
                         <OntoTree
                           bind:this={assertedTreeRef}
                           label="{KIND_LABEL[kindTab]} (asserted)"
-                          roots={level.roots()}
-                          children={(id) => level?.children(id) ?? []}
+                          roots={rowsOf()}
+                          children={(id) => rowsOf(id)}
                           more={(id) => level?.more(id) ?? false}
                           clipped={(p) => level?.clippedOf(p) ?? null}
                           onmore={(p) => level?.loadMore(p)}
@@ -2432,13 +2631,9 @@
         <section class="panel detail" aria-label="Details">
           {#if kindTab && selected}
             <TreeCrumbs
-              roots={kindTab === 'NamedIndividual'
-                ? individualLevel.roots()
-                : (level?.roots() ?? [])}
+              roots={kindTab === 'NamedIndividual' ? individualLevel.roots() : rowsOf()}
               children={(id) =>
-                kindTab === 'NamedIndividual'
-                  ? individualLevel.children(id)
-                  : (level?.children(id) ?? [])}
+                kindTab === 'NamedIndividual' ? individualLevel.children(id) : rowsOf(id)}
               target={selected}
               name={kindTab === 'NamedIndividual' ? individualName : nameOf}
               onselect={(id) =>
@@ -2586,7 +2781,7 @@
                     {annotationProperties}
                     readonly={readonly || frameCommit !== summary?.commit}
                     {names}
-                    search={bigKinds.size ? searchNames : undefined}
+                    search={searchNames}
                     {parse}
                     onedit={editFrame}
                     onopen={(iri) => nav({ iri, view: null })}
@@ -2638,13 +2833,24 @@
                     oncommitted={discussed}
                   />{/key}
               {:else if view === 'history' && summary}
+                {#key JSON.stringify([target, graph, selected, summary.commit])}
+                  <AxiomHistory
+                    {target}
+                    {sel}
+                    iri={selected}
+                    commit={summary.commit}
+                    readonly={readonly || access.restricted}
+                    revert={(seq) =>
+                      session.edit({ kind: 'revert', commit: seq }, 'Revert commit ' + seq)}
+                  />
+                {/key}
                 <EntityHistory
                   {name}
                   {target}
                   {branch}
                   {sel}
                   iri={selected}
-                  readonly={readonly || graphRestricted(auth.who, name)}
+                  readonly={readonly || access.restricted}
                   refreshKey={summary.commit}
                   onrevert={(seq, label) => session.edit({ kind: 'revert', commit: seq }, label)}
                 />
@@ -2721,7 +2927,7 @@
       <label class="f grow">
         <span>Label</span>
         <!-- svelte-ignore a11y_autofocus -->
-        <input class="input" bind:value={createLabel} autofocus required />
+        <input class="input" bind:value={createLabel} autofocus required={!reserved} />
       </label>
       <label class="f">
         <span>Language</span>
@@ -2733,30 +2939,51 @@
         />
       </label>
     </div>
-    <label class="f">
-      <span
-        >IRI <span class="faint"
-          >({policy.mode === 'label'
-            ? 'from the label'
-            : policy.mode === 'uuid'
-              ? 'a UUID'
-              : 'the next number'} under {policy.namespace})</span
-        ></span
-      >
-      <input
-        class="input mono"
-        value={createIri}
-        oninput={(e) => {
-          createIri = e.currentTarget.value;
-          createIriTouched = true;
+    {#if createOpen}
+      <Reservation
+        {target}
+        {graph}
+        label={createLabel}
+        bind:ready={policyReady}
+        bind:reserved
+        refresh={async () => {
+          await loadAll();
+          if (loadError || loading || !etag)
+            throw new Error(
+              loadError
+                ? api.errorMessage(loadError)
+                : 'The current graph revision could not be confirmed.',
+            );
         }}
       />
-    </label>
+    {/if}
+    {#if policyReady && !reserved}
+      <label class="f">
+        <span
+          >IRI <span class="faint"
+            >({policy.mode === 'label' ? 'from the label' : 'a UUID'} under {policy.namespace})</span
+          ></span
+        >
+        <input
+          class="input mono"
+          value={createIri}
+          oninput={(e) => {
+            createIri = e.currentTarget.value;
+            createIriTouched = true;
+          }}
+        />
+      </label>
+    {/if}
     {#if createProblem}<p class="problem" role="alert">{createProblem}</p>{/if}
   </form>
   {#snippet actions()}
     <button class="btn" onclick={() => (createOpen = false)}>Cancel</button>
-    <button class="btn primary" type="submit" form="create-form">Preview</button>
+    <button
+      class="btn primary"
+      disabled={!policyReady || loading || !etag}
+      type="submit"
+      form="create-form">Preview</button
+    >
   {/snippet}
 </Modal>
 
@@ -2792,29 +3019,10 @@
         ><input type="radio" bind:group={policyDraft.mode} value="label" /> From the label, such as GraduateStudent</label
       >
       <label><input type="radio" bind:group={policyDraft.mode} value="uuid" /> A random UUID</label>
-      <label
-        ><input type="radio" bind:group={policyDraft.mode} value="sequence" /> A prefix and the next number</label
-      >
     </fieldset>
-    {#if policyDraft.mode === 'sequence'}
-      <div class="two">
-        <label class="f grow"
-          ><span>Prefix</span><input class="input mono" bind:value={policyDraft.prefix} /></label
-        >
-        <label class="f"
-          ><span>Digits</span><input
-            class="input"
-            type="number"
-            min="1"
-            max="12"
-            bind:value={policyDraft.digits}
-          /></label
-        >
-      </div>
-    {/if}
     <p class="faint">
-      The policy is kept in this browser for {name}. The editor checks every new IRI against the
-      graph.
+      These defaults apply only when the graph has no vocabulary policy. The server reserves catalog
+      IRIs on main.
     </p>
   </form>
   {#snippet actions()}
@@ -2930,7 +3138,7 @@
     <ManchesterEditor
       bind:value={dlText}
       {names}
-      search={bigKinds.size ? searchNames : undefined}
+      search={searchNames}
       label="Class expression"
       placeholder="Person and (teaches some Course)"
       multiline

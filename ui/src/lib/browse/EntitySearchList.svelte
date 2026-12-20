@@ -8,11 +8,14 @@
   import * as api from '$lib/api';
   import { usePageSearch } from '$lib/launcher.svelte';
   import { kindWord } from '$lib/browse';
-  import { searchEntities, type EntityHit, type EntitySearchKind } from '$lib/entity-search';
+  import { searchEntities, inferenceNotice } from '$lib/workbench/search';
+  import { type EntityHit, type EntitySearchKind } from '$lib/entity-search';
   import PageSearch from '$components/PageSearch.svelte';
 
   let {
     target,
+    at,
+    initialInferences,
     prefixes = WELL_KNOWN,
     graph,
     href,
@@ -21,6 +24,8 @@
   }: {
     prefixes?: PrefixMap;
     target: string;
+    at: string | null;
+    initialInferences: boolean;
     graph: string | null;
     href: (iri: string) => string;
     /** The kind chips to offer, after All. */
@@ -28,6 +33,12 @@
     placeholder?: string;
   } = $props();
 
+  let notice = $state('');
+  let inferences = $state(false);
+  $effect(() => {
+    inferences = initialInferences;
+  });
+  let ctl: AbortController | undefined;
   const PAGE = 20;
   let q = $state('');
   let kind = $state<EntitySearchKind | null>(null);
@@ -46,6 +57,8 @@
 
   async function search(offset = 0) {
     const text = q.trim();
+    ctl?.abort();
+    ctl = new AbortController();
     const mine = ++run;
     if (!text) {
       hits = [];
@@ -58,11 +71,15 @@
     try {
       const r = await searchEntities(target, text, {
         limit: PAGE,
+        at,
+        inferences,
+        signal: ctl.signal,
         offset,
         kind: kind ? [kind] : undefined,
         graph,
       });
       if (mine !== run) return;
+      notice = inferences ? inferenceNotice(r) : '';
       hits = offset ? [...hits, ...r.results] : r.results;
       next = r.next;
       asked = text;
@@ -80,10 +97,22 @@
     void kind;
     void target;
     void graph;
+    void at;
+    void inferences;
+    hits = [];
+    next = null;
+    asked = '';
+    error = null;
+    notice = '';
+    busy = false;
     void iriForm.languages;
     clearTimeout(timer);
     timer = setTimeout(() => void search(0), 180);
-    return () => clearTimeout(timer);
+    return () => {
+      ++run;
+      ctl?.abort();
+      clearTimeout(timer);
+    };
   });
 
   /** The matched text with its highlighted ranges. */
@@ -127,6 +156,8 @@
       >
     {/each}
   </div>
+  <label><input type="checkbox" bind:checked={inferences} /> Include materialized inferences</label>
+  {#if notice}<p role="status" class="muted">{notice}</p>{/if}
   {#if error}
     <p class="err">{error}</p>
   {:else if asked && !hits.length && !busy}
@@ -153,7 +184,7 @@
       {/each}
     </ul>
     {#if next !== null}
-      <button class="more-btn" type="button" disabled={busy} onclick={() => search(hits.length)}
+      <button class="more-btn" type="button" disabled={busy} onclick={() => search(next ?? 0)}
         >{busy ? 'Reading…' : 'Show more'}</button
       >
     {/if}

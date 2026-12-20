@@ -1196,12 +1196,26 @@ test('`/` focuses the landing page search and opens the palette on an entity pag
   await expect(page.getByRole('listbox')).toBeVisible();
 });
 
-test('a landing page at a past state has no search box', async ({ page }) => {
+test('a landing page searches the retained state and reports stale inferences', async ({
+  page,
+}) => {
+  await page.route('**/$/ontology/uni/search?*', async (route) => {
+    const url = new URL(route.request().url());
+    expect(url.searchParams.get('at')).toBe('1');
+    expect(url.searchParams.get('inferences')).toBe('true');
+    const response = await route.fetch();
+    await route.fulfill({
+      json: { ...(await response.json()), commit: 1, inferences: { included: true, stale: true } },
+    });
+  });
   await page.goto('/ui/browse?ds=uni&at=1');
   await expect(page.getByRole('heading', { level: 1, name: 'University ontology' })).toBeVisible({
     timeout: 30_000,
   });
-  await expect(page.locator('main').getByRole('searchbox')).toHaveCount(0);
+  await page.getByLabel('Include materialized inferences').check();
+  await page.locator('main').getByRole('searchbox').fill('Professor');
+  await expect(page.getByText(/Search includes stale/)).toBeVisible();
+  await expect(page.locator('.hits a').first()).toHaveAttribute('href', /at=1/);
 });
 
 test('the incoming count matches What links here', async ({ page }) => {

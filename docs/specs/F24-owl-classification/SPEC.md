@@ -80,6 +80,13 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+The [Workbench Review tab](../../visualization/ontology-workbench.md#ontology-review)
+selects native or external classification at the displayed commit. External
+runs return a taxonomy without publishing it. A functional or JSON axiom
+can request one checked native support. The semantic diff displays the
+classifier's verdict for each changed axiom and flags incomplete hierarchy
+comparisons. Verification with an installed DL reasoner remains under item 457.
+
 Wave D8 (`ffc36d281`: `ae022f2db`, `9bf121efe`, `f39eb7155`) closed items 1264, 1299,
 1309, 1496, 1498, 1598 and 1746 and delivered the off-writer publication path of item
 1497:

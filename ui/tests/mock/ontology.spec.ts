@@ -14,6 +14,13 @@ import {
   previewDialog as preview,
 } from '../helpers/workbench';
 
+// The mock server predates C30 policy discovery. These fixtures have no catalog.
+test.beforeEach(async ({ page }) => {
+  await page.route('**/$/ontology/*/iri-policy?*', (route) =>
+    route.fulfill({ json: { policies: [] } }),
+  );
+});
+
 test.describe.configure({ timeout: 90_000 });
 
 const UNI = 'http://example.org/uni#';
