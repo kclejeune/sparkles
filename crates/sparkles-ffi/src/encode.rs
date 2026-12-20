@@ -269,6 +269,7 @@ pub struct TermTable<K> {
     retained: usize,
     restart: bool,
     limit: usize,
+    stream_target: Option<u64>,
 }
 
 impl<K> TermTable<K> {
@@ -280,6 +281,7 @@ impl<K> TermTable<K> {
             retained: 0,
             restart: false,
             limit: limit.max(1),
+            stream_target: None,
         }
     }
 
@@ -287,6 +289,23 @@ impl<K> TermTable<K> {
         let mut table = Self::new(budget.limit);
         table.budget = Some(budget.clone());
         table
+    }
+
+    pub(crate) fn streaming(budget: &Arc<TermBudget>, max_memory_bytes: Option<u64>) -> Self {
+        let mut table = Self::shared(budget);
+        // Aim for at most an eighth each for the wire batch and the index. UniFFI
+        // can need four wire copies in total, and rehashing holds both arrays.
+        // A row is indivisible and all allocations still require actual credit.
+        table.stream_target = max_memory_bytes.map(|bytes| (bytes / 8).max(1));
+        table
+    }
+
+    fn index_full(&self) -> bool {
+        self.stream_target.is_some_and(|target| {
+            self.index_credit
+                .as_ref()
+                .is_some_and(|credit| credit.bytes() >= target)
+        })
     }
 
     fn release(&mut self) {
@@ -305,6 +324,7 @@ impl<K> TermTable<K> {
         let Some(budget) = &self.budget else { return };
         let extra = size - self.retained;
         if size < self.limit
+            && !self.index_full()
             && (extra == 0
                 || budget
                     .used
@@ -557,7 +577,13 @@ impl<'a, K: Hash + Eq> QueryWriter<'a, K> {
     }
 
     pub(crate) fn full(&self, limit: u32) -> bool {
-        self.rows.rows() >= limit || self.rows.bytes() >= MAX_BATCH_BYTES
+        let table = &self.rows.table;
+        self.rows.rows() >= limit
+            || self.rows.bytes() >= MAX_BATCH_BYTES
+            || table
+                .stream_target
+                .is_some_and(|target| self.rows.bytes() as u64 >= target)
+            || table.index_full()
     }
 
     pub(crate) fn admit(&mut self, budget: OutputBudget) -> sparkles::Result<()> {
