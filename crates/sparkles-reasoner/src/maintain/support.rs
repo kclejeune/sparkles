@@ -65,9 +65,25 @@ impl Supports for ProofSlot {
             }
             Ok(false)
         };
+        // SWRL clauses are compiled from asserted RDF. Their flattened
+        // witnesses contain only body facts, so they cannot distinguish a
+        // hidden rule (including a ground rule) anywhere in a derivation.
+        // When the program isn't wholly visible, use only compact proofs
+        // that never traverse a data-sourced rule.
+        let visible_program = (hidden.is_empty()
+            && base.iter_graph_ids().all(|g| inputs.contains(&g)))
+            || crate::swrl::visit_sources(
+                base,
+                &c.terms,
+                &budget,
+                &|| Ok(prep.check()?),
+                |fact, _, _, _| Ok(asserted(fact)?),
+            )
+            .map_err(|e| crate::query::session_compile_error(e, "SWRL support"))?;
+        let witnesses = k.witnesses.as_ref().filter(|_| visible_program);
         let mut denied = FxHashSet::default();
         let mut affected = FxHashSet::default();
-        if let Some(w) = &k.witnesses {
+        if let Some(w) = witnesses {
             // Start at hidden assertions. A second copy of a triple in a
             // visible input graph is an independent leaf of the union.
             let mut hide = |fact: Triple| -> Result<()> {
@@ -96,11 +112,7 @@ impl Supports for ProofSlot {
                 })?;
             }
         }
-        let witnessed = |t: &Triple| {
-            k.witnesses
-                .as_ref()
-                .is_some_and(|w| w.supported(t, &denied, &affected))
-        };
+        let witnessed = |t: &Triple| witnesses.is_some_and(|w| w.supported(t, &denied, &affected));
         let mut known = FxHashMap::default();
         let mut pending = Vec::new();
         visit(&mut |root| {
@@ -131,6 +143,7 @@ impl Supports for ProofSlot {
                     if c.graph.alive(row)
                         && !c.flagged(row)
                         && let Some((schema, values)) = c.graph.record(&fact)
+                        && (visible_program || !schema.name.starts_with(crate::swrl::RULE_PREFIX))
                     {
                         push_charged(&mut pending, (fact, true), &mut held).map_err(oom)?;
                         for premise in crate::tier::records::premises(schema, values) {

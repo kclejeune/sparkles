@@ -474,7 +474,8 @@ impl Graphs {
         Graphs::Only(rule)
     }
 
-    fn requires_support(&self) -> bool {
+    /// Materialized inferences require a visible proof in this read policy.
+    pub fn requires_support(&self) -> bool {
         matches!(self, Graphs::Only(r) if r.supported_inferences)
     }
 

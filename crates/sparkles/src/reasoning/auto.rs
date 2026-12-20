@@ -81,6 +81,12 @@ impl AutoReasoner {
         if let Some(why) = self.inner.mixing_hazard() {
             return derive(why);
         }
+        // Bounded proofs can be missing even for a fresh input union. A
+        // support mask proves soundness, never completeness. Derive from
+        // this caller's masked inputs even when stale reads are allowed.
+        if req.readable.as_ref().is_some_and(|a| a.requires_support()) {
+            return derive("the caller requires visible inference support".into());
+        }
         // a caller whose protections hide the inferences cannot read the graph (C12b)
         if let Some(readable) = &req.readable
             && !readable.allows_named_iri(crate::reasoning::INFERRED_GRAPH)

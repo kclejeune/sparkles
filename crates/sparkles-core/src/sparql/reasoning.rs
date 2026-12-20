@@ -217,6 +217,10 @@ impl SessionPolicy {
         self.access().read.default_graph()
     }
 
+    pub fn requires_support(&self) -> bool {
+        self.access().read.requires_support()
+    }
+
     pub fn hides_triples(&self) -> bool {
         self.access().hides_triples()
     }
@@ -1787,7 +1791,7 @@ fn seed_values(
 /// final resource is described, keeping just the final report on the result.
 pub(super) struct Description {
     active: parking_lot::Mutex<Option<DescriptionSession>>,
-    pub(super) completed: std::sync::OnceLock<Applied>,
+    pub(super) completed: std::sync::OnceLock<Arc<Applied>>,
 }
 
 impl Description {
@@ -1838,7 +1842,7 @@ impl Description {
         }
         result.report = report;
         result.millis += active.millis;
-        let _ = self.completed.set(result);
+        let _ = self.completed.set(Arc::new(result));
     }
 }
 

@@ -1095,12 +1095,19 @@ impl Dataset {
             return;
         };
         let explicit = setting.run_inputs().ok().flatten();
-        let millis = setting.budget.max_millis;
+        // The publisher holds the writer. Bound even a cold check on an
+        // unpooled dataset. Queries can retry a refused build independently.
+        const DEFAULT_CHECK_MILLIS: u64 = 1_000;
+        const DEFAULT_CHECK_BYTES: u64 = 64 << 20;
+        let timeout = std::time::Duration::from_millis(
+            setting.budget.max_millis.unwrap_or(DEFAULT_CHECK_MILLIS),
+        );
         let weak = Arc::downgrade(state);
         let check = move |snap: Arc<crate::store::Snapshot>| {
             let Some(state) = weak.upgrade() else { return };
             let commit = snap.commit;
             let run = || -> Result<()> {
+                let start = std::time::Instant::now();
                 let inputs = match &explicit {
                     Some(inputs) => inputs.clone(),
                     None => {
@@ -1117,21 +1124,18 @@ impl Dataset {
                             .unwrap_or_default()
                     }
                 };
-                let start = std::time::Instant::now();
                 let req = crate::sparql::reasoning::SessionRequest {
                     snap,
                     readable: None,
                     stop: Arc::new(move || {
-                        if millis
-                            .is_some_and(|m| start.elapsed() >= std::time::Duration::from_millis(m))
-                        {
+                        if start.elapsed() >= timeout {
                             Err(Error::Timeout)
                         } else {
                             Ok(())
                         }
                     }),
                     no_cache: false,
-                    max_memory: None,
+                    max_memory: state.pool.is_none().then_some(DEFAULT_CHECK_BYTES),
                     memory_parent: state.pool.as_ref().map(|pool| pool.work_parent()),
                 };
                 let reasoner = QueryReasoner::new(Profile::OwlQl, &Default::default(), inputs)

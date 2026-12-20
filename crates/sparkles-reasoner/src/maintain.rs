@@ -46,7 +46,21 @@ impl std::ops::Deref for ProofSlot {
     }
 }
 
+impl CacheSlot {
+    fn take_kept(&mut self) -> Option<Kept> {
+        self.registration = None;
+        self.kept.take()
+    }
+
+    fn install(&mut self, slot: &Arc<ProofSlot>, k: Kept) -> Option<Kept> {
+        let provider: Arc<dyn sparkles_core::access::triples::support::Supports> = slot.clone();
+        self.registration = sparkles_core::access::triples::support::register(&k.snap, &provider);
+        self.kept.replace(k)
+    }
+}
+
 struct CacheSlot {
+    registration: Option<sparkles_core::access::triples::support::Registration>,
     kept: Option<Kept>,
     /// the state of the last `shacl-af` run: a run of either kind replaces the other's
     shacl: Option<ShaclEntry>,
@@ -102,6 +116,7 @@ impl Cache {
     pub fn new(max_triples: usize) -> Cache {
         Cache {
             kept: Arc::new(ProofSlot(Mutex::new(CacheSlot {
+                registration: None,
                 kept: None,
                 shacl: None,
                 generation: 0,
@@ -173,7 +188,7 @@ impl Cache {
                 return;
             }
             slot.generation = slot.generation.wrapping_add(1);
-            (slot.kept.take(), slot.shacl.take())
+            (slot.take_kept(), slot.shacl.take())
         };
         drop(old);
     }
@@ -351,25 +366,25 @@ impl Cache {
                     (None, 0, Some(Taken::None))
                 } else {
                     slot.generation = slot.generation.wrapping_add(1);
-                    (slot.kept.take(), 0, Some(Taken::None))
+                    (slot.take_kept(), 0, Some(Taken::None))
                 }
             } else if kept.digest != want.digest {
                 if preserve_on_mismatch {
                     (None, 0, Some(Taken::RulesChanged))
                 } else {
                     slot.generation = slot.generation.wrapping_add(1);
-                    (slot.kept.take(), 0, Some(Taken::RulesChanged))
+                    (slot.take_kept(), 0, Some(Taken::RulesChanged))
                 }
             } else if kept.inputs != want.inputs {
                 if preserve_on_mismatch {
                     (None, 0, Some(Taken::InputsChanged))
                 } else {
                     slot.generation = slot.generation.wrapping_add(1);
-                    (slot.kept.take(), 0, Some(Taken::InputsChanged))
+                    (slot.take_kept(), 0, Some(Taken::InputsChanged))
                 }
             } else {
                 let generation = slot.generation;
-                (slot.kept.take(), generation, None)
+                (slot.take_kept(), generation, None)
             }
         };
         if let Some(outcome) = mismatch {
@@ -447,7 +462,7 @@ impl Cache {
         let displaced = {
             let mut slot = self.kept.lock();
             if slot.generation == expected_gen && slot.kept.is_none() {
-                slot.kept = Some(k);
+                slot.install(&self.kept, k);
                 None
             } else {
                 Some(k)
@@ -465,11 +480,8 @@ impl Cache {
         }
         let old = {
             let mut slot = self.kept.lock();
-            let provider: Arc<dyn sparkles_core::access::triples::support::Supports> =
-                self.kept.clone();
-            sparkles_core::access::triples::support::register(&k.snap, &provider);
             slot.generation = slot.generation.wrapping_add(1);
-            (slot.kept.replace(k), slot.shacl.take())
+            (slot.install(&self.kept, k), slot.shacl.take())
         };
         drop(old);
     }
@@ -694,7 +706,7 @@ pub(crate) fn keep_shacl(
     let old = {
         let mut slot = cache.kept.lock();
         slot.generation = slot.generation.wrapping_add(1);
-        (slot.kept.take(), slot.shacl.replace(entry))
+        (slot.take_kept(), slot.shacl.replace(entry))
     };
     drop(old);
     true

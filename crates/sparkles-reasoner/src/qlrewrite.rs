@@ -2139,26 +2139,24 @@ pub(crate) fn tbox_charged(
         .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
     let _held = t.build_held.take().expect("admitted TBox build");
     let t = Arc::new(t);
-    if replaced {
-        if t.outside_count > 0 {
-            tracing::warn!(
-                target: "sparkles_reasoner::owl_ql",
-                commit = snap.commit,
-                outside = t.outside_count,
-                "the ontology changed: {} axioms are outside OWL 2 QL and the rewriting \
-                 ignores them{}",
-                t.outside_count,
-                t.outside.first().map(|m| format!(", such as: {m}")).unwrap_or_default()
-            );
-        } else {
-            tracing::info!(
-                target: "sparkles_reasoner::owl_ql",
-                commit = snap.commit,
-                axioms = t.axioms,
-                "the ontology changed: its {} axioms are in OWL 2 QL",
-                t.axioms
-            );
-        }
+    if t.outside_count > 0 {
+        tracing::warn!(
+            target: "sparkles_reasoner::owl_ql",
+            commit = snap.commit,
+            outside = t.outside_count,
+            "{} axioms are outside OWL 2 QL and the rewriting \
+             ignores them{}",
+            t.outside_count,
+            t.outside.first().map(|m| format!(", such as: {m}")).unwrap_or_default()
+        );
+    } else if replaced {
+        tracing::info!(
+            target: "sparkles_reasoner::owl_ql",
+            commit = snap.commit,
+            axioms = t.axioms,
+            "the ontology changed: its {} axioms are in OWL 2 QL",
+            t.axioms
+        );
     }
     if cacheable {
         let _key = crate::budget::Held::try_new_exact(
@@ -5648,9 +5646,6 @@ pub(crate) fn rewrite_scoped(
         }
     }
 
-    if matches!(query, Query::Describe { .. }) {
-        return Ok(None);
-    }
     stop()?;
     let overflow = |_| sparkles_core::Error::invalid("OWL 2 QL algebra size overflow");
     let memory_error = |e| crate::query::memory_error(e, "the OWL 2 QL rewriting");
@@ -5785,8 +5780,17 @@ pub(crate) fn rewrite_scoped(
                 base_iri: base_iri.clone(),
             }
         }
-        // DESCRIBE uses the demand program
-        Query::Describe { .. } => return Ok(None),
+        // Rewrite resource selection just as for SELECT. The core still
+        // requests the actual traversal edges from the demand session.
+        Query::Describe {
+            dataset,
+            pattern,
+            base_iri,
+        } => Query::Describe {
+            dataset: dataset.clone(),
+            pattern: rewrite(pattern, Needed::everything(), &mut rw)?,
+            base_iri: base_iri.clone(),
+        },
     };
     let memory_guard = (rw.emitted_held.bytes() > 0)
         .then(|| Arc::new(rw.emitted_held) as Arc<dyn std::any::Any + Send + Sync>);

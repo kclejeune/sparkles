@@ -1442,3 +1442,46 @@ fn fallback_closes_the_named_schema_of_the_ql_fragment() {
         assert!(run(&s, &q, &ql(None)).boolean, "{pattern}");
     }
 }
+
+#[test]
+fn review_ql_describe_rewrites_targets_and_derives_traversal_edges() {
+    let s =
+        store("owl:Thing rdfs:subClassOf ex:A . ex:p rdfs:subPropertyOf ex:q . ex:x ex:p ex:y .");
+    let result = run(&s, "DESCRIBE ?x WHERE { ?x a ex:A }", &ql(None));
+    let triples = result.triples();
+    for pred in ["p", "q"] {
+        assert!(
+            triples
+                .iter()
+                .any(|t| t.predicate.as_str() == format!("{EX}{pred}")),
+            "{triples:?}"
+        );
+    }
+    assert!(result.reasoning().unwrap().report.tables > 0);
+}
+
+#[test]
+fn review_ql_describe_uses_reflexive_and_existential_targets() {
+    let s = store(&format!(
+        "{A8} ex:knows a owl:ObjectProperty, owl:ReflexiveProperty . ex:ann ex:name 'Ann' ."
+    ));
+    for query in [
+        "DESCRIBE ?x WHERE { ?x ex:knows ?x }",
+        "DESCRIBE ?x WHERE { ?x ex:teaches ?unknown }",
+    ] {
+        let result = run(&s, query, &ql(None));
+        assert!(
+            result
+                .triples()
+                .iter()
+                .any(|t| t.predicate.as_str() == "http://ex.org/name"),
+            "{query}"
+        );
+        assert!(
+            !result
+                .triples()
+                .iter()
+                .any(|t| t.predicate.as_str() == "http://ex.org/teaches")
+        );
+    }
+}

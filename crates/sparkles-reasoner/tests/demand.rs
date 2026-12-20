@@ -1859,3 +1859,37 @@ fn only_explain_estimates_a_demand() {
     let c = plan.children[0].counters.as_ref().unwrap();
     assert!(c.contains_key("estimatedDerived"), "{c:?}");
 }
+
+#[test]
+fn review_streamed_describe_reports_the_completed_traversal() {
+    use sparkles_core::sparql::{CursorOptions, QueryExecution, query_cursor};
+    let s = store("ex:a a ex:A . ex:A rdfs:subClassOf ex:B .");
+    let mut opts = demand(&reasoner(&Profile::RdfsSimple));
+    let query = "DESCRIBE ex:a";
+    for no_cache in [true, false] {
+        opts.no_cache = no_cache;
+        let eager = run(&s, query, &opts);
+        let QueryExecution::Graph(mut cursor) =
+            query_cursor(s.snapshot(), query, &opts, &CursorOptions::default()).unwrap()
+        else {
+            panic!("expected graph cursor")
+        };
+        while cursor.next_batch().unwrap().is_some() {}
+        let completed = cursor.reasoning().unwrap();
+        let expected = &eager.reasoning().unwrap().report;
+        assert!(expected.tables > 0);
+        assert_eq!(completed.report.tables, expected.tables);
+        assert!(
+            completed
+                .nodes
+                .iter()
+                .any(|n| n.description == "DESCRIBE outgoing")
+        );
+        // The second execution can read a warm table instead of deriving
+        // its rows again. Compare fresh work under identical cache conditions.
+        if no_cache {
+            assert!(expected.derived > 0);
+            assert_eq!(&completed.report, expected);
+        }
+    }
+}

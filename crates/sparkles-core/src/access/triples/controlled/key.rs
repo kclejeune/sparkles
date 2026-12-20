@@ -195,13 +195,14 @@ pub(super) fn serialize(
     rules: &TripleRules,
     preparation: &Preparation,
 ) -> Result<(String, Reservation)> {
-    serialize_with_evidence(access, Some(rules), None, preparation)
+    serialize_with_evidence(access, Some(rules), None, None, preparation)
 }
 
 pub(super) fn serialize_with_evidence(
     access: &GraphAccess,
     rules: Option<&TripleRules>,
     evidence_fingerprint: Option<&str>,
+    proof_generation: Option<u64>,
     preparation: &Preparation,
 ) -> Result<(String, Reservation)> {
     // Reserve before quoted's fixed stack scratch can be entered. All owned
@@ -250,6 +251,9 @@ pub(super) fn serialize_with_evidence(
     if let Some(fp) = evidence_fingerprint {
         key.raw("|ev:")?;
         key.raw(fp)?;
+    }
+    if let Some(id) = proof_generation {
+        let _ = write!(key.text, "|proof:{id}");
     }
     preparation.check()?;
     key.text.finish()

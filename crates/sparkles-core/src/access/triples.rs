@@ -341,18 +341,25 @@ pub(super) fn masked(
         key.push_str("|ev:");
         key.push_str(&cfg.fingerprint);
     }
+    let generation = support::generation(access, snap);
+    if let Some(id) = generation {
+        key.push_str(&format!("|proof:{id}"));
+    }
     if let Some(mask) = &snap.mask {
         if mask.key != key {
             return Err(Error::Unsupported(
                 "cannot check inference support on another policy's mask".into(),
             ));
         }
+        support::validate(access, snap, generation)?;
         return Ok(snap.clone());
     }
     let text = crate::text::MaskTextIdentity::of(snap);
     let slot = snap.counts.mask_slot(&key, text);
     let mut held = slot.lock();
     if let Some(m) = held.upgrade() {
+        drop(held);
+        support::validate(access, snap, generation)?;
         return Ok(m);
     }
     let compute = || -> Result<Vec<Key>> {
@@ -388,7 +395,8 @@ pub(super) fn masked(
             for key in hidden {
                 buffer.push(key)?;
             }
-            support::filter(access, snap, &prep, &mut buffer)?;
+            support::filter(access, snap, &prep, &mut buffer, generation)?;
+            support::validate(access, snap, generation)?;
             hidden = buffer.into_parts().0;
         }
         Ok(hidden)

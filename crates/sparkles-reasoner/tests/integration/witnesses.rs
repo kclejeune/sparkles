@@ -950,3 +950,198 @@ fn supported_visibility_checks_records_and_alternative_witnesses() {
         );
     }
 }
+
+fn check_hidden_swrl(witnesses: Option<usize>, ground: bool) {
+    use sparkles_core::access::{GraphAccess, Graphs};
+    use sparkles_core::io::{RdfFormat, Source};
+    let store = Store::in_memory(StoreOptions::default());
+    let body = if ground {
+        ""
+    } else {
+        "[ a swrl:ClassAtom ; swrl:classPredicate :A ; swrl:argument1 :a ]"
+    };
+    let data = format!(
+        r#"
+        @prefix : <http://ex.org/> .
+        @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :a a :A . :B rdfs:subClassOf :C . :A rdfs:subClassOf :Public .
+        :agent {{
+            :rule a swrl:Imp ; swrl:body ( {body} ) ;
+                swrl:head ( [ a swrl:ClassAtom ; swrl:classPredicate :B ; swrl:argument1 :a ] ) .
+        }}
+    "#
+    );
+    store
+        .load(&[Source::from_bytes(data.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+    let cache = Cache::default();
+    let opts = ReasonOptions {
+        witnesses,
+        inputs: Inputs {
+            data_graphs: vec![
+                GraphRef::Default,
+                GraphRef::Named(iri("agent").into_string()),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    materialize_incremental(
+        &store,
+        &Profile::OwlRl,
+        &Extras::default(),
+        Incremental {
+            since: None,
+            cache: Some(&cache),
+        },
+        &opts,
+    )
+    .unwrap();
+    let snap = store.snapshot();
+    let policy = |graphs: Graphs| {
+        GraphAccess::graphs(graphs.supported(), Graphs::none())
+            .masked(&snap)
+            .unwrap()
+    };
+    let restricted = policy(Graphs::All.without_iri(iri("agent").as_str()));
+    let visible = policy(Graphs::All);
+    let id = |name: &str| snap.lookup_iri(iri(name).as_str()).unwrap();
+    let graph = snap.lookup_iri(sparkles_reasoner::INFERRED_GRAPH).unwrap();
+    let seen = |s: &sparkles_core::store::Snapshot| {
+        ["B", "C", "Public"]
+            .map(|class| s.contains(&[id("a"), id(&ty()), id(class), graph]).unwrap())
+    };
+    assert_eq!(seen(&snap), [true, true, true]);
+    assert_eq!(seen(&visible), [true, true, true]);
+    assert_eq!(seen(&restricted), [false, false, true]);
+
+    // The Imp itself remains visible. Hiding just a list cell also
+    // prevents the rule from authorizing its own conclusions.
+    use sparkles_core::access::{Protection, Rule, TripleRules};
+    let protected = GraphAccess::with_triples(
+        Graphs::All,
+        Graphs::none(),
+        TripleRules {
+            rules: vec![Rule {
+                protection: std::sync::Arc::new(Protection {
+                    name: "rule-list".into(),
+                    predicates: Some(vec![format!("{RDF}first")]),
+                    classes: None,
+                    subclasses: false,
+                    graphs: Some(Graphs::All.supported()),
+                    pattern: None,
+                    prefixes: Default::default(),
+                    hide_inferences: false,
+                }),
+                read: Graphs::none(),
+                write: Graphs::All,
+            }],
+            caller: Default::default(),
+            limits: Default::default(),
+        },
+    );
+    assert_eq!(
+        seen(&protected.masked(&snap).unwrap()),
+        [false, false, true]
+    );
+}
+
+#[test]
+fn review_swrl_compact() {
+    check_hidden_swrl(None, false);
+}
+#[test]
+fn review_swrl_witnesses() {
+    check_hidden_swrl(Some(8), false);
+}
+#[test]
+fn review_swrl_ground_compact() {
+    check_hidden_swrl(None, true);
+}
+#[test]
+fn review_swrl_ground_witnesses() {
+    check_hidden_swrl(Some(8), true);
+}
+
+#[test]
+fn review_mask_follows_proof_replacement_at_the_same_commit() {
+    use sparkles_core::access::{GraphAccess, Graphs, Preparation};
+    use sparkles_core::task::Control;
+    let store = Store::in_memory(StoreOptions::default());
+    change(&store, None, &[t("a", "public", "b")], &[]);
+    change(&store, Some("agent"), &[t("a", "hidden", "b")], &[]);
+    let cache = Cache::default();
+    let replace = |predicate: &str| {
+        let profile = Profile::Rules(format!(
+            "@prefix ex: <http://ex.org/>. [r: (?x ex:{predicate} ?y) -> (?x ex:result ?y)]"
+        ));
+        let opts = ReasonOptions {
+            inputs: Inputs {
+                data_graphs: vec![
+                    GraphRef::Default,
+                    GraphRef::Named(iri("agent").into_string()),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        materialize_incremental(
+            &store,
+            &profile,
+            &Extras::default(),
+            Incremental {
+                since: None,
+                cache: Some(&cache),
+            },
+            &opts,
+        )
+        .unwrap();
+    };
+    replace("public");
+    let snap = store.snapshot();
+    let id = |name: &str| snap.lookup_iri(iri(name).as_str()).unwrap();
+    let q = [
+        id("a"),
+        id("result"),
+        id("b"),
+        snap.lookup_iri(sparkles_reasoner::INFERRED_GRAPH).unwrap(),
+    ];
+    let policy = GraphAccess::graphs(
+        Graphs::All.without_iri(iri("agent").as_str()).supported(),
+        Graphs::none(),
+    );
+    let prep = Preparation::new(Control::none(), 32 << 20).unwrap();
+    let masks = || {
+        (
+            policy.masked(&snap).unwrap(),
+            policy.masked_controlled_read_only(&snap, &prep).unwrap(),
+        )
+    };
+    let seen = |view: &sparkles_core::access::PreparedView| {
+        let mut found = false;
+        view.for_each_visible_quad(|row| {
+            found |= row == q;
+            Ok(())
+        })
+        .unwrap();
+        found
+    };
+    let (old, old_checked) = masks();
+    assert!(old.contains(&q).unwrap() && seen(&old_checked));
+    replace("hidden");
+    assert_eq!(snap.commit, store.snapshot().commit);
+    let (new, new_checked) = masks();
+    assert_eq!(
+        (new.contains(&q).unwrap(), seen(&new_checked)),
+        (false, false)
+    );
+    assert!(policy.masked(&old).is_err());
+    assert!(policy.masked_controlled_read_only(&old, &prep).is_err());
+    replace("public");
+    let (live, live_checked) = masks();
+    assert!(live.contains(&q).unwrap() && seen(&live_checked));
+    cache.clear();
+    let (cleared, cleared_checked) = masks();
+    assert!(!cleared.contains(&q).unwrap() && !seen(&cleared_checked));
+}

@@ -4813,3 +4813,44 @@ fn indexed_individuals_match_the_scan_and_observe_dataset_boundaries() {
     assert!(sorted_rows(&run_sparql(&s, scoped, &ql_opts(1024))).is_empty());
     assert_eq!(budget.used(), 0);
 }
+
+#[test]
+fn review_cold_ql_profile_check_warns_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing_subscriber::prelude::*;
+
+    struct Warnings(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let meta = event.metadata();
+            if meta.target() == "sparkles_reasoner::owl_ql" && *meta.level() == tracing::Level::WARN
+            {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    let store = test_store("ex:p a owl:TransitiveProperty .");
+    let _kept = KEPT_TEST_LOCK.lock();
+    let req = SessionRead {
+        snap: store.snapshot(),
+        readable: None,
+        stop: Arc::new(|| Ok(())),
+        max_memory: None,
+        memory_parent: None,
+        no_cache: false,
+    };
+    let count = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(Warnings(count.clone()));
+    tracing::subscriber::with_default(subscriber, || {
+        for _ in 0..2 {
+            let budget = crate::budget::Budget::new(None);
+            let t = tbox_charged(&req, &crate::Inputs::default(), &budget).unwrap();
+            assert_eq!(t.outside_count, 1);
+        }
+    });
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+}

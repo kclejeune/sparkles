@@ -21,16 +21,57 @@ pub trait Supports: Send + Sync {
 
 // A weak reference per active closure. A cache replacement must never extend
 // the lifetime of a snapshot, its budget or its rules.
-type Providers = FxHashMap<SnapshotContentKey, Weak<dyn Supports>>;
+type Providers = FxHashMap<SnapshotContentKey, (u64, Weak<dyn Supports>)>;
 static PROVIDERS: LazyLock<parking_lot::Mutex<Providers>> = LazyLock::new(Default::default);
 
-pub fn register(snapshot: &Snapshot, provider: &Arc<dyn Supports>) {
-    if let Some(key) = GuardSnapshot::new(snapshot).content_key() {
-        let weak = Arc::downgrade(provider);
+/// A publication owns its entry. Removing a displaced closure must not
+/// unregister its successor, even if both publish at the very same commit.
+pub struct Registration {
+    key: SnapshotContentKey,
+    id: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
         let mut providers = PROVIDERS.lock();
-        providers.retain(|_, old| old.strong_count() != 0 && !old.ptr_eq(&weak));
-        providers.insert(key, weak);
+        if providers
+            .get(&self.key)
+            .is_some_and(|(id, _)| *id == self.id)
+        {
+            providers.remove(&self.key);
+        }
     }
+}
+
+pub fn register(snapshot: &Snapshot, provider: &Arc<dyn Supports>) -> Option<Registration> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let key = GuardSnapshot::new(snapshot).content_key()?;
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    PROVIDERS.lock().insert(key, (id, Arc::downgrade(provider)));
+    Some(Registration { key, id })
+}
+
+/// A mask keeps the results identity of its source. Look up that identity
+/// only to validate re-entry, never to run a proof against a masked snapshot.
+pub(super) fn generation(access: &GraphAccess, snap: &Snapshot) -> Option<u64> {
+    if !access.read.requires_support() {
+        return None;
+    }
+    let key = SnapshotContentKey {
+        results_uid: snap.results.uid(),
+        generation_uid: snap.generation.uid,
+        commit: snap.commit,
+    };
+    Some(PROVIDERS.lock().get(&key).map_or(0, |(id, _)| *id))
+}
+
+pub(super) fn validate(access: &GraphAccess, snap: &Snapshot, expected: Option<u64>) -> Result<()> {
+    if expected != generation(access, snap) {
+        return Err(Error::Unsupported(
+            "inference support changed during mask preparation".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn filter(
@@ -38,6 +79,7 @@ pub(super) fn filter(
     snap: &Snapshot,
     prep: &Preparation,
     hidden: &mut Buffer<Key>,
+    expected: Option<u64>,
 ) -> Result<()> {
     if !access.read.requires_support() || !access.read.allows_named_iri(INFERRED_GRAPH) {
         return Ok(());
@@ -62,9 +104,17 @@ pub(super) fn filter(
             Ok(true)
         })
     };
-    let provider = GuardSnapshot::new(snap)
-        .content_key()
-        .and_then(|key| PROVIDERS.lock().get(&key)?.upgrade().map(|p| (key, p)));
+    // Bind the scan to the same publication as the mask key. In
+    // particular, a provider installed and removed while a no-provider
+    // mask is being built must never add visible facts to that mask.
+    let provider = GuardSnapshot::new(snap).content_key().and_then(|key| {
+        let providers = PROVIDERS.lock();
+        let (id, weak) = providers.get(&key)?;
+        if Some(*id) != expected {
+            return None;
+        }
+        weak.upgrade().map(|p| (key, p))
+    });
     if let Some((key, provider)) = provider {
         provider.with_proofs(key, access, hidden, prep, &mut scan)?;
     } else {

@@ -633,7 +633,7 @@ impl QueryResult {
             .ctx
             .description
             .as_ref()
-            .and_then(|d| d.completed.get())
+            .and_then(|d| d.completed.get().map(Arc::as_ref))
             .or(self.inner.ctx.reasoning.as_deref())
     }
 
@@ -2741,16 +2741,19 @@ fn execute_prepared_parts(
                 Ok(d) => d,
                 Err(e) => return Err(failed(e, Some(where_plan), Some(stage))),
             };
-            let where_plan =
-                if let Some(a) = ctx.description.as_ref().and_then(|d| d.completed.get()) {
-                    let mut plan = a.wrap(where_plan);
-                    if ctx.should_redact_plan() {
-                        plan.redact();
-                    }
-                    plan
-                } else {
-                    where_plan
-                };
+            let where_plan = if let Some(a) = ctx
+                .description
+                .as_ref()
+                .and_then(|d| d.completed.get().map(Arc::as_ref))
+            {
+                let mut plan = a.wrap(where_plan);
+                if ctx.should_redact_plan() {
+                    plan.redact();
+                }
+                plan
+            } else {
+                where_plan
+            };
             result.describe_truncated = d.truncated;
             let (triples, credit) = match d.into_output(&ctx) {
                 Ok(output) => output,

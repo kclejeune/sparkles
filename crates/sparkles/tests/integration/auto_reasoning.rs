@@ -1487,3 +1487,21 @@ fn owl_ql_checks_a_terminology_edit_even_when_undone_before_the_next_read() {
         .unwrap();
     assert_eq!(status()["checkedAt"], latest["checkedAt"]);
 }
+
+#[test]
+fn review_auto_derives_supported_answers_after_an_unrelated_commit() {
+    use sparkles::access::{GraphAccess, Graphs};
+    let (_dir, ds) = open();
+    materialize(&ds, Profile::Rdfs);
+    ds.update("INSERT DATA { GRAPH <urn:unrelated> { <urn:s> a <urn:T> } }")
+        .unwrap();
+    let mut opts = auto(&ds, None);
+    assert!(answers(&ds, &opts).2);
+    opts.graphs = Some(std::sync::Arc::new(GraphAccess::graphs(
+        Graphs::All.supported(),
+        Graphs::none(),
+    )));
+    let (rows, _, read) = answers(&ds, &opts);
+    assert_eq!(rows, ["<http://ex.org/x>", "<http://ex.org/z>"]);
+    assert!(!read);
+}

@@ -426,7 +426,13 @@ impl GraphCursor {
     }
     /// What query-time reasoning derived for the query (spec F17).
     pub fn reasoning(&self) -> Option<Arc<crate::sparql::reasoning::Applied>> {
-        self.where_cursor.reasoning()
+        self.where_cursor
+            .ctx
+            .description
+            .as_ref()
+            .and_then(|d| d.completed.get())
+            .cloned()
+            .or_else(|| self.where_cursor.reasoning())
     }
     pub(super) fn read_warning(&self) -> Option<crate::sparql::reasoning::ReadWarning> {
         self.where_cursor.ctx.read_warning
