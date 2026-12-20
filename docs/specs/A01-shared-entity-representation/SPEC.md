@@ -590,10 +590,12 @@ duplicate delivery, caps, cancellation and isolated public input. The original
 source and expected-answer fixtures remain unchanged. The separate Phase 1 query and
 SHACL suites retain their resource and nonassertion coverage.
 
-Roadmap item 396 retains Phase 3 integration with actual C25 managed review and
-protected records, C27 authenticated availability, C26 durable publication and F22
-freshness. Supplied declarations and availability remain simulated, and separately
-supplied public scopes do not implement real authorization. Scoped visibility and
-later mixed-access inference use their adopted access contracts. General domain
-mappings, health connectors and operational public-health workflows remain outside
-the delivered reference scope.
+Wave D12 (`ec06c4577`: `a2c8d6203`, `cb3660f89`) completed Phase 3 managed integration
+and closed roadmap item 396. `crates/sparkles/src/evidence/representation.rs` resolves
+A01 version 1 entities directly over protected C25 review records, C27 authenticated
+availability and temporal verdicts (`PreparedReadContract`), C26 durable publication and
+F22 freshness while validating through the store and shipped SHACL shapes and charging
+each input byte once (`crates/sparkles/tests/integration/evidence_identity.rs`,
+`crates/sparkles/tests/integration/shared_entity_replay.rs`). General domain mappings,
+health connectors, software-inventory corpus adjudication (item 407) and operational
+public-health workflows remain outside the delivered reference scope.

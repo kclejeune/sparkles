@@ -4,6 +4,98 @@
 
 ### Wave D
 
+- **F05 backup hardening, Object Lock recovery library, create-only probe and codec
+  decisions (items 442, 1335, 1737, 1755; item 1336 library core).** Landed in
+  `8def2b1d9` (`775ed4ee1`, `6dbaf2d5a`). Preserved failed `view.json` definitions
+  byte for byte bound by SHA-256 references so they restore paused without blocking
+  backups or clones while refusing symlinked view directories (item 442), captured
+  and restored dataset `index-settings.json` with unsupported-version refusal before
+  publication (item 1335), added the strict `If-None-Match: *` `probe_create_only`
+  and `check_replica_bootstrap` conformance probes, `RepoStore` per-operation metrics
+  and a backdating fault-injection store for lease/lock expiry tests (item 1737),
+  added `compaction_upload_gate` and `repository_codec_probe` harnesses and recorded
+  the decision keeping fixed 32 MiB chunking as the default (FastCDC opt-in) and
+  repository zstd reserved (item 1755), and delivered `ProtectedVersions`,
+  `protected_versions`, `shadowed_objects` and `restore_protected` in `sparkles-backup`
+  (item 1336 remains open for CLI/HTTP operator commands and external inventory workflows).
+- **X14 physical kernel sharing, strict vocabulary scratch, balanced pure-star
+  planning and MCP/binding query credit (items 1305, 1306; items 453, 84, 293, 855,
+  1195, 1754 cores).** Landed in `e1483a3dc` (`9cf3427f9`–`240f105f8`). Rendered
+  compact MCP pages directly from retained query ranges (item 1305) and unified
+  Python lookahead rows and native serialization frames, Node.js wire/stream buffers,
+  FFI graph dictionaries and borrowed Python/Jena graph exports onto their originating
+  query credit account (item 1306). Shared whole-input SPARQL kernels through cursor
+  demand, moved single-batch answers with cursor credit, added controlled shared-prefix
+  vocabulary scratch for strict string floors (`1088`), direct scaled-integer aggregate
+  fills (`1099`), anti-join MINUS counting with spill recovery (`1252`), ID-filter
+  distinct-pass skipping (`855`), dense-integer BIND direct indexing (`293`), open-offset
+  whole-row output boundary movement (`1195`) and balanced pure subject-star join
+  planning (`84`). Full X14 mode removal, spooled merge writer `create_charged`
+  (`1144`/`1192`), conditional merge/EXISTS warm-up (`854`/`1197`), non-star n-ary
+  planning (`84`) and quiet Intel timing screens (`7`, `453`, `534`, `293`, `1185`,
+  `1187`, `1192`, `1195`, `855`, `1754`) remain open in `D10`.
+- **A01 shared entity integration and F22 Phases 1–2 maintained analyses over C26
+  (items 396, 899; item 340 Phases 1–2).** Landed in `ec06c4577` (`a2c8d6203`,
+  `cb3660f89`, `95b9e01e6`). Completed A01 managed integration over live C25 protected
+  review records, C27 availability and temporal verdicts, C26 publication and F22
+  freshness while validating through shipped SHACL shapes and charging each input byte
+  once (item 396). Delivered F22 Phases 1–2 as the registered C26 `analysis` job kind
+  (`KIND_ANALYSIS`, item 899) gated by dataset reader 13 (`ANALYSIS_READER`), with
+  immutable run manifests, conservative read dependencies, invalidation, guarded
+  full-recompute publication, a background reconciler and privacy-preserving redacted
+  cancellation receipts for administrators lacking inspection rights. Item 340 moves
+  to Wave G for Phase 3 incremental maintenance over F13, configurable auto-refresh
+  debounce/backoff/quotas and redacted list entries for orphaned private analysis UUIDs.
+- **Compaction delta/vocab extension, `vocab.idx` v2 digest, live `sparkles check`
+  retry, branch transaction ownership and C29 snapshot-ID join (items 754, 849, 1178;
+  items 14, 848, 409 cores).** Landed in `bc2f6e0a9` (`2dc0277a1`–`a31c1117c`).
+  Enforced logical transaction caller ownership across Rust, Python, Node.js and raw
+  FFI branch administration including inherited fork ancestors and cycle rejection
+  (item 754), added forward and backward segmented base-lookup allocation admission
+  tests on compacted format 5 with block cache off (item 849), made `sparkles check`
+  retry configuration-history and link inspection up to three times across generation
+  switches and history retirement without downgrading persistent damage (item 1178),
+  added per-block rank delta planning, ordered IRI tail vocabulary extension and
+  Node.js publication progress callbacks (item 14; adaptive thresholds and embedded
+  auto-compaction remain open), added sparse index v2 (`SPKVIDX2`, `vocab-idx-digest`)
+  SHA-256 digest and group boundary checks at open (item 848; 10.5M and billion-scale
+  cold-open measurements remain open), and joined covered C29 disclosure rows by
+  snapshot ID under the preparation budget (item 409; quiet Intel confirmation remains
+  open).
+- **F21/F24 OWL read and classification budgets, durable jobs, soundness and
+  fail-closed validation (items 1164, 1207, 1264, 1299, 1309, 1476, 1496, 1498,
+  1598, 1746; items 539, 1497 cores).** Landed in `ffc36d281` (`ae022f2db`,
+  `9bf121efe`, `f39eb7155`). Added `--max-ontology-triples` (`507 ontology-size`) and
+  composed cancellation/deadline polling (item 539; LUBM-1000 and large OBO A7 scale
+  measurements remain open), fixed pre-allocation admission across kept/full contexts,
+  Horn automaton ε-closures and large enumerated data ranges (items 1264, 1299, 1598),
+  fixed Tier D universal-restriction union realization soundness on named successors
+  (item 1746), enforced unmapped-triples hygiene across classification, constructors,
+  ROBOT chains and retention estimates (item 1309), added `--classify-memory-mb`
+  (`classifyMemoryBytes`, item 1496), submitter grant rechecks at classification
+  publication (item 1498) and off-writer snapshot taxonomy encoding and digest
+  preparation (item 1497; SNOMED CT writer hold-time measurement remains open), enabled
+  `chk:UnsatisfiableClassesCheck` over the fail-closed OWL terminology reader
+  (item 1207), normalized repeated operands across functional, OWL/XML and RDF readers
+  (item 1476), and made SPARQL decoders, SHACL, ShEx and OWL RL diagnostics fail closed
+  on damaged undecodable IDs (item 1164).
+- **F18 Phase 3 supported derivations, demand `DESCRIBE` and OWL 2 QL follow-ups
+  (items 18, 193, 1740; items 558, 190 cores).** Landed in `0f2fe4f86` (`68ad4ef74`,
+  `0232f2193`, `eb3e95c3d`, `31d318910`). Wired provenance-aware `reviewedOnly` and
+  supported-derivation visibility over compact derivation records and F13 witnesses
+  with writer-ordered proof publication, rematerialization invalidation and conservative
+  fail-closed SWRL hiding when any SWRL rule triple is hidden (item 18), enabled
+  `DESCRIBE` under `reasoning=demand` and OWL 2 QL (item 193), completed OWL 2 QL
+  individual enumeration, charged fallback schema closure, terminology commit checks
+  and factored rewriting tests (item 1740), charged rule-plan construction and
+  deletion-search sets/queues (item 558; node/support spare capacity and dual-table
+  growth accounting remain open), and added `OnceLock` built-in demand program caching,
+  half-cache overlay guarding and direct `AutoReasoner` profile/extras checks (item 190;
+  quiet Intel LUBM 10u and `auto` dispatch confirmations remain open alongside item 1244).
+- **CI integration fixes and binding parity registration.** Landed in `1394137d8`
+  (`2e6c98e6a`). Fixed Clippy warnings, history/spill/audit regressions and registered
+  `selectTemporal` (`evidence.project_validity`) as planned binding parity in
+  `bindings.toml` (tracked under item 341).
 - **C25 evidence closure and C27 valid-time HTTP projection (items 81, 781, 809,
   1315, 1316; item 341 Phase 2 backend).** Landed in `881685dfe` (`a903c4ac7`,
   `f4182960e`, `a44cdf370`–`201feb352`). Qualified C17 handover adoption queries

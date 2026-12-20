@@ -80,6 +80,32 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+Wave D8 (`ffc36d281`: `ae022f2db`, `9bf121efe`, `f39eb7155`) closed items 1264, 1299,
+1309, 1496, 1498, 1598 and 1746 and delivered the off-writer publication path of item
+1497:
+
+* **Pre-allocation memory admission (items 1264, 1299, 1598).** Context table growth,
+  changed-premise normalization and interning, general index buffers, role closure,
+  profile-check lists, roots, Horn automaton ε-closures and cached labels, and large
+  enumerated data ranges now admit against the remaining budget before allocating and poll
+  deadlines; `Axioms::bytes` no longer double-counts disjointness headers and `Gauge::tell`
+  reports numeric budget refusals accurately.
+* **Union-universal realization soundness (item 1746).** Complete Tier D realization now
+  derives consequences shared across every disjunct of a universal restriction's union on
+  a named successor, verified by the seeded bounds comparison.
+* **Unmapped-triples hygiene (item 1309).** Coverage passes short-circuit once unmapped
+  triples leave every class incomplete while retaining the unread-assertion scan, public
+  `Unmapped` constructors enforce the 100-triple list cap and count invariant, ROBOT
+  chains report unmapped triples consistently across `check` steps and kept-classification
+  memory estimates include the unmapped list's vector and term lengths.
+* **Durable classification budget, submitter recheck and off-writer publication (items
+  1496, 1498, 1497).** `--classify-memory-mb` (`classifyMemoryBytes`) gives durable
+  `classify` jobs a dedicated administrator budget drawn from the shared query memory pool
+  (item 1496), publication rechecks submitter grants under the writer fence before
+  committing (item 1498) and taxonomy encoding and digest preparation run against a
+  snapshot off the writer lock with only freshness checked under the writer (item 1497;
+  SNOMED CT writer hold-time before/after measurements remain open under item 1497).
+
 Item 1706 completes bounded native classification on all five development inputs. The [model projection and universal propagation rules](#item-1706-model-projection-and-universal-propagation) cover the four Horn projections and the finite-union certificate.
 
 The [item 603 Phase 8 sweep](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set)

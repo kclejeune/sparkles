@@ -31,9 +31,9 @@ This page consolidates the current technical and operational boundaries across a
 - Datalog and materialization omit existential heads, standalone `?-` queries, generalized-fact proofs, and custom relations beside included OWL rules.
 - Derived facts write to `urn:x-sparkles:inferred`, and history-less compaction forces a rebuild.
 - The next query rechecks edited OWL 2 QL ontologies, and rewrites past `budget.maxUnion` fall back to demand.
-- [Auto reasoning](API.md#query-time-reasoning) skips cost comparison, while demand reasoning rejects `DESCRIBE`, lacks views, and invalidates its cache per commit under universal rules.
-- Inferred visibility ignores provenance, Query table cells lack **Why?**, `why_empty` omits unbound targets, and witnesses rebuild on reload and may truncate.
-- Only summary and check ontology reads fetch missing `owl:imports`, and reads lack a separate size budget and may delay cancellation on cold caches.
+- [Auto reasoning](API.md#query-time-reasoning) skips cost comparison, while demand reasoning lacks views and invalidates its cache per commit under universal rules.
+- Provenance-aware visibility conservatively hides SWRL-derived facts and skips flattened witnesses whenever any SWRL rule triple is hidden from the caller, Query table cells lack **Why?**, `why_empty` omits unbound targets, and witnesses rebuild on reload and may truncate.
+- Only summary and check ontology reads fetch missing `owl:imports`.
 - ROBOT commands omit `--server` and `--prevent-invalid-references true`, and ill-typed literal support is incomplete.
 - Rooted and counting runs can fall back to Horn, and Horn bounds cannot certify modules outside SROIQ(D) tableau limits.
 - Rooted edits and changes to keys, data properties, datatypes, anonymous individuals, or role ranges force full classification rebuilds.

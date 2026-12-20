@@ -42,9 +42,10 @@ help check syntax before execution. The [native JSON format](API.md#applicationx
 returns a graph in `triples` or a dataset in `quads` in both execution modes.
 
 For joins on several variables, [query execution](querying/README.md#planning-and-execution)
-can count matching tuples without storing every pair of rows.
-Query operators, grouping, sort-key decoding and spill files charge allocations
-before growth, and large sorts and deep offsets [spill sorted runs](querying/README.md#disk-spill)
+can count matching tuples without storing every pair of rows, and wide pure subject stars
+plan as balanced joins. Query operators, grouping, sort-key decoding, spill files, MCP
+compact pages and language-binding result buffers charge allocations to the originating
+query credit, and large sorts and deep offsets [spill sorted runs](querying/README.md#disk-spill)
 within the query’s memory budget.
 
 ## Storage and history
@@ -54,11 +55,15 @@ Pin a [named snapshot](storage/versioning.md#time-travel-and-snapshots)
 before compaction when an earlier answer must stay readable across rewrites.
 Include the text index when the query uses full-text search.
 
-[Branches](storage/versioning.md#branches-and-merges) isolate proposed changes.
+[Branches](storage/versioning.md#branches-and-merges) isolate proposed changes, enforce
+logical transaction ownership across bindings and retry live integrity checks across
+compaction switches and history retirement.
 Compare the graphs before merging, follow the [change feed](storage/versioning.md#diffs-change-feeds-and-history-queries)
 or [export to Git](storage/versioning.md#git-serialization-and-export).
 Account for retained data when setting [storage quotas](storage/README.md#dataset-storage-quotas).
-The [storage guide](storage/README.md#storage-and-indexes) covers loading and compaction.
+The [storage guide](storage/README.md#storage-and-indexes) covers loading, per-block
+partial compaction with ordered IRI tail extension, sparse vocabulary digest checks and
+Node.js compaction progress hooks.
 
 ## Search and graph analysis
 
@@ -80,18 +85,23 @@ such as which galleries are nearest to a point.
 When `Portrait` is a subclass of `Painting`, [RDFS inference](reasoning/README.md#reasoning)
 includes portraits in a query for paintings without duplicating asserted triples.
 An explanation traces a derived fact to the assertions and rules that support it,
-backed by compact columnar derivation records and stratified maintenance over
-negative rule dependencies.
+backed by compact columnar derivation records, provenance-aware visibility with
+`reviewedOnly` filtering and stratified maintenance over negative rule dependencies.
 The OWL RL profile runs [DL-safe SWRL rules](reasoning/README.md#dl-safe-swrl-rules)
-during materialization and on demand. Rules share equality and property chains
-with the rest of the profile. OWL 2 QL rewrites queries at evaluation time.
+during materialization and on demand, and `DESCRIBE` derives facts under demand reasoning.
+Rules share equality and property chains with the rest of the profile. OWL 2 QL rewrites
+queries at evaluation time with charged fallback schema closure.
 The server can [lock a dataset's query defaults](API.md#automatic-choice) while
 allowing individual queries to request asserted data alone.
 
 [Classify an ontology](reasoning/owl-classification.md#owl-2-ontologies) to find
-class relationships. The [report](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)
+class relationships under pre-allocation memory admission, configurable terminology triple
+budgets (`--max-ontology-triples`) and dedicated durable classification budgets
+(`--classify-memory-mb`) with off-writer publication and submitter rechecks. The
+[report](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)
 distinguishes coverage of accepted axioms from coverage of the whole input.
-Strict mode rejects incomplete results. The ontology API also reads the OWL
+Strict mode rejects incomplete results, and merge gates run `chk:UnsatisfiableClassesCheck`
+over the fail-closed terminology reader. The ontology API also reads the OWL
 form of [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models).
 
 Use [SHACL](reasoning/validation.md#shacl) or [ShEx](reasoning/validation.md#shex)
@@ -118,8 +128,9 @@ lets browsers and RDF clients request different representations of a resource.
 Answers can carry source citations tied to specific commits. The
 [memory example](ai/README.md#agent-memory) records a fact with a citation and
 recalls it without a model. [Evidence and reviews](ai/graphrag-and-ingestion.md#evidence-profile)
-manage commit-pinned claims, deleted-origin foreign holds and scheduled hold
-reconciliation. [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile)
+manage commit-pinned claims, shared entity resolution over live protected records,
+deleted-origin foreign holds and scheduled hold reconciliation.
+[Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile)
 record when a claim held, and [`POST /{ds}/temporal/select`](API.md#temporal-select)
 streams bounded validity projections at a pinned commit.
 
@@ -133,8 +144,9 @@ configured model to propose SPARQL. Review the query and sources in the
 text for search. [GraphRAG reports](ai/graphrag-and-ingestion.md#community-reports-graphrag)
 summarize communities and mark deferred reports stale when budgets pause a refresh
 over changed evidence. The [jobs guide](ai/graphrag-and-ingestion.md#durable-jobs)
-covers ready-time dispatch, submitter grant intersection and 30-day terminal retention
-for work that must survive a restart.
+covers ready-time dispatch, submitter grant intersection, 30-day terminal retention,
+durable `analysis` recomputation with privacy-preserving cancellation and work that must
+survive a restart.
 
 ## Visualization and editing
 
@@ -178,9 +190,10 @@ continue serving ordinary RDF reads and writes.
 An [asynchronous replica](operations/README.md#replication) follows one
 dataset’s `main` branch and can lag behind the primary. An operator must
 promote the replica during failover. [Incremental backups](operations/README.md#backups)
-cover individual datasets, multi-dataset runs, whole-server state, optional
-retained history, verified repository copies and optional encryption, while live
-data files require host storage encryption.
+cover individual datasets, multi-dataset runs, whole-server state, dataset index policy
+and failed view preservation, optional retained history, verified repository copies,
+create-only object-store conformance probes, S3 Object Lock version-recovery libraries
+and optional encryption, while live data files require host storage encryption.
 
 [Deployment options](operations/README.md#deployment) include NixOS, Docker
 and Helm. Local embeddings, OCR and backup encryption require runtime configuration.

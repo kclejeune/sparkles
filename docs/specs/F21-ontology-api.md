@@ -615,6 +615,23 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+Wave D8 (`ffc36d281`: `ae022f2db`, `9bf121efe`) closed items 1207 and 1476 and delivered
+the runtime controls of item 539:
+
+* **Read budget and composed cancellation (item 539).** `--max-ontology-triples` (default
+  5,000,000; `maxOntologyTriples` in `/$/server/limits`) enforces the F21 §4.5
+  triple-count read budget and returns `507` with code and budget `ontology-size` when
+  exceeded. Primary and composed cancellation and deadlines now poll across retained-state
+  resolution, cache access, cold generation decoding and replay. Scale measurements on
+  LUBM-1000 and large OBO ontologies against A7 remain open under item 539.
+* **Fail-closed terminology reader (item 1207).** Terminology reads fail closed on
+  structural predicates typed as annotation properties, orphan `owl:annotatedProperty
+  rdf:type` reifications and strict blank-node references, enabling
+  `chk:UnsatisfiableClassesCheck` through the C31 merge gate.
+* **Repeated operands across readers (item 1476).** Functional-style, OWL/XML and RDF
+  readers check written arity on class and data unions and intersections and reduce
+  repeated identical operands uniformly to that single operand.
+
 Item 973 infers each undeclared named class in an `owl:AllDisjointClasses` list
 during a lenient read, including `rdf:Statement` in an imported graph. An n-ary
 axiom that still cannot be mapped receives an `unmapped` warning in a full

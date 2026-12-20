@@ -7224,19 +7224,20 @@ it uses saved credentials and waits for the task unless `--no-wait` is set.
   digests
 * `CURRENT`, `dataset.json` and `prefixes.json`
 * the settings of the full-text, spatial and vector indexes (`text.json`, `geo.json`,
-  `vector.json`), `origin.json`, the write-time validation configuration
-  (`validation.json`, `validation-shapes.ttl` and the ShEx schema files), the stored
-  queries (`queries.json`) and the GraphQL configuration (`graphql.json`), when the
-  dataset has them
+  `vector.json`), dataset index policy overrides (`index-settings.json`), `origin.json`,
+  the write-time validation configuration (`validation.json`, `validation-shapes.ttl`
+  and the ShEx schema files), the stored queries (`queries.json`) and the GraphQL
+  configuration (`graphql.json`), when the dataset has them
 * `reasoning.json`, unless its inferences were made at a later commit than the captured
   one
 * the view definitions (`views/{name}/view.json`), read under the writer lock with the
   captured commit, so each backup holds the definitions that were current at that
   commit. Each entry names its kind and file version in `definition`, and the manifest
   then lists `definitions` in `requires`. Older releases refuse to restore or verify
-  such a backup, and keep its blobs during garbage collection. A definition that a
-  restore would refuse fails the backup with `400 invalid-request` before anything is
-  uploaded.
+  such a backup, and keep its blobs during garbage collection. A stored `view.json`
+  that fails validation is preserved byte for byte as a failed entry that restores
+  paused without blocking the backup, while unreadable or oversized files and symlinked
+  view directories are refused before upload.
 
 The full-text index is left out and rebuilt when the restored dataset opens
 (`derived.text.rebuildOnRestore`). View checkpoints are excluded. A restored view stays
@@ -15683,15 +15684,19 @@ defines the [ordering of these records](specs/C26-durable-jobs-and-delivery.md#7
 relative to the write-ahead log and commit publication.
 
 The settings are kept in `<db>/jobs.json` as format 1. Profiles 1 and 2 register the
-definitions, each with a kind, the graphs its publications may change, the principals
-that may submit and claim it, and its retry and lease policy. The `quads` kind's typed
-result is bounded insert and delete quads in the definition's graphs with an opaque source
-checkpoint. The built-in `classify` kind classifies the dataset's OWL ontology on the
-server's own worker, as [automatic classification](#automatic-classification) describes. The first configuration raises the dataset reader
+definitions, each with a kind, the graphs its publications may change (or the input graphs
+declared by an `analysis` definition), the principals that may submit and claim it, and
+its retry and lease policy. The `quads` kind's typed result is bounded insert and delete
+quads in the definition's graphs with an opaque source checkpoint. The built-in `classify`
+kind classifies the dataset's OWL ontology on the server's own worker, as
+[automatic classification](#automatic-classification) describes. The `analysis` kind
+publishes private full-recomputation F22 maintained analyses with unchanged-input and
+freshness checks under the writer. The first configuration raises the dataset reader
 to 9 durably, enables the control keyspace and upgrades the write-ahead log to version 3,
 so a release that does not know the ledger refuses to open the dataset. The settings
 status reports `control: true` once the keyspace is enabled. Profile 2 settings and
-recurring job records require dataset reader 12.
+recurring job records require dataset reader 12, and `analysis` job records require
+dataset reader 13.
 
 ```json
 {
@@ -15787,16 +15792,22 @@ remaining horizon ends the run too.
 
 `POST /$/jobs/{ds}/{id}/cancel` durably ends a run and fences its active attempt. Work
 already committed stays committed, and the reason records that an external request
-already sent may still take effect. `POST /$/jobs/{ds}/{id}/retry` creates a new run from
-a failed or cancelled one under a new key and links it to the old run, which stays as
-evidence. `GET /$/jobs/{ds}` and `GET /$/jobs/{ds}/{id}` inspect the runs the caller may
-see, every run for an administrator and the runs another caller submitted or works on,
-with `state` and `definition` filters. The list returns the newest runs first and
-accepts a `limit` of 1 to 1000, defaulting to 100. Pass `nextCursor` as `cursor` with
-the same filters to continue below the last returned submission. Each page checks
-current visibility. The final page omits `nextCursor`. An unknown run and an invisible run share
-the same `404`. The claim response returns the token once, and no inspection response
-carries a token or its verifier.
+already sent may still take effect. An administrator who lacks inspection rights for a
+private `analysis` run may still cancel it by UUID; the response then returns a redacted
+receipt containing only the run `id` and `state: "cancelled"` while leaving other
+required fields empty, zero or the nil UUID and omitting optional fields such as
+`analysis`, `attempt`, `checkpoint`, `publication` and `reason`. `POST /$/jobs/{ds}/{id}/retry`
+creates a new run from a failed or cancelled one under a new key and links it to the old
+run, which stays as evidence. `GET /$/jobs/{ds}` and `GET /$/jobs/{ds}/{id}` inspect the
+runs the caller may see, every non-private run for an administrator and the runs another
+caller submitted or works on, with `state` and `definition` filters. Only the defining
+administrator with unrestricted input access receives the `analysis` object on
+`GET /$/jobs/{ds}/{id}` or sees private `analysis` runs in `GET /$/jobs/{ds}` lists. The
+list returns the newest runs first and accepts a `limit` of 1 to 1000, defaulting to 100.
+Pass `nextCursor` as `cursor` with the same filters to continue below the last returned
+submission. Each page checks current visibility. The final page omits `nextCursor`. An
+unknown run and an invisible run share the same `404`. The claim response returns the
+token once, and no inspection response carries a token or its verifier.
 
 A restart installs a new boot epoch before the process admits any claim, renewal or
 publication. Attempts of an earlier epoch are interrupted, their runs return to their

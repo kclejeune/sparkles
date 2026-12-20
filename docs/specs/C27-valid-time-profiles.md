@@ -555,10 +555,10 @@ service calls, and streams NDJSON rows with `temporalVerdict`, `sourceRevision`,
 by `crates/sparkles-http/src/router_tests/temporal.rs` and OpenAPI parity tests).
 Shared bitemporal contract primitives (`ValidTimeSelection`, `VerdictPolicy`,
 `TemporalVerdict`, `BitemporalSelection`, and `evaluate_validity`) remain available in
-`sparkles::access::contract` and `sparkles::evidence::contract`. Event-time UI controls
-(**Recorded state** and **Valid time**, A11) and Phase 3 C26 expiry fencing with F22
-invalidation integration (A12 through A14) remain open under item 341. The existing U01
-slider continues to select recorded history.
+`sparkles::access::contract` and `sparkles::evidence::contract`. Event-time UI controls (**Recorded state** and **Valid time**, A11), Phase 3 C26 expiry
+fencing with F22 invalidation integration (A12 through A14) and `evidence.project_validity`
+binding parity across Python, JVM and Node.js remain open under item 341. The existing
+U01 slider continues to select recorded history.
 
 ### Scope changes
 

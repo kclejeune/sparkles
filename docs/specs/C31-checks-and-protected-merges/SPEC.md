@@ -193,13 +193,16 @@ query memory ceiling across preparation, FOCUS scan
 workspace and retained selector output. Diagnostics with materialized inference reading
 turned off exclude the inferred graph even when the store's SPARQL default is a union.
 
-A suite can name a `chk:UnsatisfiableClassesCheck`, which parses and counts in the suite's
-revision, but no build runs it. Its result is an error with the code `check-unavailable`,
-so a required one fails the suite. The OWL reader cannot yet read a terminology with the
-guarantee that no axiom is lost, and a check that dropped an axiom could pass on a
-terminology with an unsatisfiable class. [Item 1207](../../ROADMAP-DETAILS.md#tier-3-big-bets) makes the reader
-fail closed and enables the check, and [item 1163](../../ROADMAP-DETAILS.md#tier-3-big-bets) then adds an
-assertion-aware mode.
+A suite can name a `chk:UnsatisfiableClassesCheck`, which parses, counts in the suite's
+revision and runs through the gate's entry point over the fail-closed OWL terminology
+reader delivered in Wave D8 (`ffc36d281`, closing item 1207). The terminology reader
+refuses unmapped structural constructors (including structural predicates declared as
+annotation properties, orphan `owl:annotatedProperty rdf:type` reifications and strict
+blank-node references) and normalizes repeated operands uniformly. Wave D8 also closed
+item 1164 so SPARQL result decoders, SHACL node expressions and SPARQL constraints,
+ShEx node tests and OWL RL diagnostics fail closed on undecodable IDs.
+[Item 1163](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks an opt-in assertion-aware
+mode in Wave G.
 
 The storage format of the comments phase is chosen, and the ontology editor's
 discussions of item 618 use it, as the

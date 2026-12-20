@@ -225,6 +225,31 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+Wave D10 (`e1483a3dc`) closed items 1305 and 1306 and delivered the physical-kernel
+sharing, strict vocabulary scratch, pure-star balanced planning and binding-credit
+improvements ahead of full mode removal:
+
+* **MCP and binding query credit (items 1305, 1306).** Compact MCP pages render directly
+  from retained query ranges (`c80166fc6`), Python lookahead rows (`OwnedRow`) and native
+  serialization frames stay on the originating query account (`9cf3427f9`), Node.js wire
+  and stream buffers use the graph cursor account (`7b1be1140`), FFI graph dictionaries
+  and batch deliveries charge the originating query (`0d479f5c9`) and Python and Jena
+  graph exports borrow graph terms cleanly (`240f105f8`).
+* **Shared physical kernels and regression recovery core (`453`, `1754`, `293`, `855`,
+  `1195`, `84`).** Whole-input SPARQL kernels and retained tables drive through cursor
+  demand (`51550a8cb`), single-batch answers move with cursor credit (`e584399b0`),
+  strict string floors read shared prefixes through controlled vocabulary scratch
+  (`0b0e0a469` for `1088`), scaled integer aggregates fill directly (`a46d3fc75` for
+  `1099`), MINUS counts through the anti-join kernel while preserving spill recovery
+  (`f9c6607d9`, `240f105f8`), ID-decided `FILTER`s skip distinct decoding passes and
+  dense-integer `BIND` hits index directly (`4d5c50d81` for `855` and `293`), whole-row
+  encoder boundary movement encodes in the open output offset (`0bce4bc5d` for `1195`) and
+  wide pure subject stars plan as balanced joins without the pair queue (`018c979ae` for
+  `84`). Full mode removal, spooled merge writer `create_charged` (`1144`/`1192`),
+  conditional merge and EXISTS key-set warm-up (`854`/`1197`) and quiet Intel timing
+  confirmations (`7`, `453`, `534`, `293`, `1185`, `1187`, `1192`, `1195`, `855`, `1754`)
+  remain open in Wave D10.
+
 Stages 1 and 3 have shipped, apart from item 484 of stage 3, which X16 holds with item
 479 of stage 2. Stage 4's query-memory accounting, mode-neutral kernels, decoding twins
 and hierarchical budget have shipped. Stage 5's join-kernel library has shipped, and its

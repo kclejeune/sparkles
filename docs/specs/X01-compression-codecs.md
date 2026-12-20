@@ -625,13 +625,13 @@ Section 3's optional `zstd-decode-pure` remains unbuilt, so a build without the 
 feature cannot read zstd. Dropping a retained requirement needs maintainer approval
 and an Outcome entry.
 
-Item 61 retained the reserved repository zstd tag as a clean refusal. Current
-repository writes and copies use raw or LZ4. Adding zstd needs comparative evidence
-for transfer size, CPU and restore time under the F05 workload. Dropping the reserved
-option requires maintainer approval and an Outcome entry. The
+Item 61 retained the reserved repository zstd tag as a clean refusal, and item 1755
+(`8def2b1d9`) settled the repository decision for v1: raw and LZ4 remain the repository
+storage codecs, the reserved zstd tag stays a clean refusal on read, and
+`crates/sparkles-backup/tests/codec_probe.rs` preserves the comparative harness if a
+future workload reopens zstd evaluation. The
 [F05 Outcome](F05-snapshot-repositories/OUTCOME.md#roadmap-follow-ups-2026-10-12)
 records the repository decision.
 
 The accepted compression contract includes the adopted codecs' round-trip and
 feature-matrix tests and the [X11 settings](X11-index-compression-and-predicate-patterns.md#dataset-local-settings).
-The remaining repository decision belongs to item 1755.

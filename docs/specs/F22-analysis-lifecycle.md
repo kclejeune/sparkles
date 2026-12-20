@@ -1,14 +1,16 @@
 # F22: Maintained analyses and evidence dependencies
 
-> **Status:** specified.
+> **Status:** implemented in part (Phases 1–2 shipped).
 >
-> **Phases:** None shipped. Phase 1 defines analysis runs, results and dependency
-> tracking with bounded recomputation. Phase 2 adds automatic invalidation, replacement
-> and durable delivery. Phase 3 uses incremental maintenance where equivalence is proven.
+> **Phases:** Phase 1 (immutable run manifests, conservative read dependencies and bounded
+> recomputation) and Phase 2 (automatic invalidation, guarded full-recompute publication
+> over C26 `analysis` jobs and dataset reader 13) shipped in Wave D12 (`ec06c4577`).
+> Phase 3 incremental maintenance over F13 remains in Wave G under
+> [item 340](../ROADMAP-DETAILS.md#tier-1-now).
 >
-> **User docs:** none, because this capability is not built.
+> **User docs:** [API: Durable jobs](../API.md#durable-jobs).
 >
-> The [Outcome](#outcome) records implementation when it ships.
+> The [Outcome](#outcome) records what shipped and what remains.
 
 This design builds on [C25](C25-evidence-and-assessments.md),
 [C26](C26-durable-jobs-and-delivery.md), [C27](C27-valid-time-profiles.md),
@@ -399,10 +401,39 @@ implementation status. This spec's status and Outcome describe its delivery.
 
 ## Outcome
 
-This capability is specified and unimplemented. Existing query, reasoner, algorithm and
-GraphRAG operations retain their current behavior. The analysis records, guarded
-publication lifecycle and automatic dependency maintenance described here have not
-shipped.
+Wave D12 (`ec06c4577`: `a2c8d6203`, `cb3660f89`, `95b9e01e6`) delivered Phases 1 and 2
+and closed item 899 (`KIND_ANALYSIS` over C26):
+
+* **Registered `analysis` job kind (`crates/sparkles/src/jobs/analysis.rs`).** Registers
+  `KIND_ANALYSIS` (`"analysis"`) in C26 `jobs.json` with immutable run manifests,
+  conservative read-dependency footprints, invalidation on input or policy change, pinned
+  source-hold verification (`LOST_PIN` on expired pins) and guarded full-recomputation
+  publication under the dataset writer lock.
+* **Dataset reader 13 (`ANALYSIS_READER`).** Enabling `analysis` job records durably
+  raises `dataset.json` `minimumReader` to 13 (`crates/sparkles-core/src/formats.rs`),
+  ensuring older releases refuse datasets carrying analysis job state cleanly.
+* **Privacy and cancellation contract (`crates/sparkles/src/jobs/ops.rs`,
+  `crates/sparkles-runtime/src/jobs.rs`).** Private `analysis` runs and the `analysis`
+  response object on `GET /$/jobs/{ds}/{id}` are visible only to the defining
+  administrator with unrestricted input access. Any dataset administrator may still cancel
+  a private analysis run by UUID via `POST /$/jobs/{ds}/{id}/cancel`, receiving a redacted
+  receipt (`id` and `state: "cancelled"` with empty, zero or nil required fields and
+  optional fields omitted) that fences the active lease without disclosing private
+  metadata.
+* **Background reconciler (`crates/sparkles-runtime/src/jobs/analysis.rs`).** Reconciles
+  enabled `analysis` definitions independently of webhook delivery and cron ticks,
+  processing one generation per definition per pass under the defining administrator's
+  authority fence and bounded half-lease deadlines.
+
+### Remaining scope (item 340, Wave G)
+
+* **Phase 3 incremental analysis maintenance.** Maintain eligible analyses incrementally
+  over [F13](F13-incremental-views-and-provenance.md) graph views and per-fact provenance
+  once item 17 ships.
+* **Auto-refresh controls and orphaned-run listing.** Add configurable per-definition
+  auto-refresh debounce, backoff and concurrency or rate quotas for background
+  reconciliation, and expose redacted list entries for orphaned private analysis UUIDs so
+  administrators can discover and cancel stale runs without knowing the UUID out of band.
 
 ### Scope changes
 

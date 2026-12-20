@@ -510,6 +510,11 @@ with profile 2 for application destinations. Captures declare reader 12 when the
 contain these settings or records. The `configurationRequirement` field preserves
 the native or imported history requirement when another feature raises the dataset reader.
 
+Dataset reader 13 (`ANALYSIS_READER`) adds [F22 maintained analysis](../F22-analysis-lifecycle.md#outcome)
+records (`KIND_ANALYSIS`) over the C26 control keyspace (`ec06c4577`). Datasets enabling
+`analysis` definitions raise `minimumReader` to 13 durably so older releases refuse them
+cleanly.
+
 The writer drains earlier commits and encodes the control frame in the same WAL
 transaction as the quads. It seals and leads a fence for that commit alone while
 holding the writer lock. The fence makes the commit durable, then publishes the snapshot

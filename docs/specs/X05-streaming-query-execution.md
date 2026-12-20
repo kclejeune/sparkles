@@ -1426,7 +1426,10 @@ plan would nest deeper than 4000 levels, as the
 most 1998 triple patterns.
 
 Item 84 made the plans at that limit cheap to plan, run and write, and made planning stop
-at the request's timeout or cancellation. The ignored test `large_bgp_planning_time` in
+at the request's timeout or cancellation. Wave D10 (`018c979ae`) further added balanced
+join planning without the pair queue for wide pure subject stars, while general n-ary
+joins to lift the 4,000-level plan limit and non-star quadratic planning remain open
+under item 84. The ignored test `large_bgp_planning_time` in
 `crates/sparkles/tests/nesting.rs` measures each shape of `plan_shapes` at the limit in a
 release build. The table gives its numbers on the development laptop before and after the
 change. A shape's name gives its number of triple patterns, and the plan JSON is what
