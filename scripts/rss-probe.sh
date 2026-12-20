@@ -69,6 +69,16 @@ rss() { awk '/VmRSS/ {printf "%.0f", $2/1024}' "/proc/$PID/status"; }
 hwm() { awk '/VmHWM/ {printf "%.0f", $2/1024}' "/proc/$PID/status"; }
 q() { curl -sf --max-time 300 -o /dev/null -H 'Accept: text/tab-separated-values' --data-urlencode "query@$1" "localhost:$PORT/bench/sparql"; }
 
+# Keep the exact page breakdown alongside the rounded historical totals.
+record_resident_pages() {
+  local phase=$1 field value
+  while read -r field value; do
+    OUT["${phase}_${field}_kib"]=$value
+  done < <(awk '/^(VmRSS|RssAnon|RssFile|RssShmem):/ {sub(/:$/, "", $1); print $1, $2}' "/proc/$PID/status")
+}
+IDLE=${IDLE:-2}
+sleep "$IDLE"
+record_resident_pages start
 OUT[start_mib]=$(rss)
 for f in queries/*.rq; do
   case "$f" in queries/_*) continue ;; esac
@@ -76,14 +86,15 @@ for f in queries/*.rq; do
 done
 # RSS is read after IDLE seconds without requests: what a container limit sees between
 # bursts (the server returns free heap memory to the OS once it is idle)
-IDLE=${IDLE:-2}
 sleep "$IDLE"
+record_resident_pages after_queries
 OUT[after_queries_mib]=$(rss)
 for round in 1 2 3; do
   export -f q
   export PORT
   seq 160 | xargs -P 16 -I{} bash -c 'q queries/star-join.rq'
   sleep "$IDLE"
+  record_resident_pages "after_round$round"
   OUT[after_round${round}_mib]=$(rss)
 done
 OUT[peak_mib]=$(hwm)
