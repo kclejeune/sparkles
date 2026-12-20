@@ -514,7 +514,7 @@
   // Explore. Slider changes already own the matching state when syncUrl runs.
   $effect(() => {
     const params = page.url.searchParams;
-    if (params.get('tab') === 'schema' || params.get('tab') === 'search') return;
+    if (params.get('tab') === 'search') return;
     const at = params.get('at') ?? '';
     const from = params.get('from') ?? '';
     const against = params.get('against') ?? '';
@@ -1955,8 +1955,10 @@
         ? schemaTimeOpen
         : tab === 'graph' && (graphTimeOpen || (!!iri && stripOpen && sideTab === 'props')));
     if (timed) {
-      const inputs = temporalInputs(page.url.searchParams, resourceTarget);
-      for (const [key, value] of new URLSearchParams(inputs)) p.append(key, value);
+      if (exAt && !exCompare) {
+        const inputs = temporalInputs(page.url.searchParams, resourceTarget);
+        for (const [key, value] of new URLSearchParams(inputs)) p.append(key, value);
+      }
       if (exAt) p.set('at', exAt);
       if (exCompare && exFrom) p.set('from', exFrom);
       if (exCompare && exAgainst) p.set('against', exAgainst);

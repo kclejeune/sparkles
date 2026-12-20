@@ -2891,7 +2891,8 @@
     const name = ds;
     untrack(() => {
       const url = new URL(location.href);
-      if (!open || !temporalInputs(url.searchParams, target)) clearTemporalInputs(url.searchParams);
+      if (!open || !at || comparing || !temporalInputs(url.searchParams, target))
+        clearTemporalInputs(url.searchParams);
       for (const k of ['ds', 'at', 'from', 'against', 'branch']) url.searchParams.delete(k);
       if (name || open) {
         if (name) url.searchParams.set('ds', name);
