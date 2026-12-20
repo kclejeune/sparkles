@@ -321,7 +321,7 @@ graphs = ["{PUBLIC}"]
         }
     }
 
-    fn load(client: &Client, url: &str, id: &str, terms: &str) -> u64 {
+    fn load(root: &Path, client: &Client, url: &str, id: &str, terms: &str) -> u64 {
         let body = format!("<urn:{id}> <urn:p> <urn:o> .\n");
         let digest = hex(&Sha256::digest(body.as_bytes()));
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -357,6 +357,10 @@ graphs = ["{PUBLIC}"]
             .unwrap();
         assert_eq!(register.status(), 201, "{}", register.text().unwrap());
         if terms == "CC-BY-NC-4.0" {
+            let credentials = root.join(".source-credentials");
+            std::fs::create_dir_all(&credentials).unwrap();
+            let key = hex(&Sha256::digest(source.as_bytes()));
+            std::fs::write(credentials.join(format!("{key}.bearer")), "test-token").unwrap();
             let accepted = client
                 .post(format!("{url}/$/resources/{id}/acceptance"))
                 .basic_auth("operator", Some(PASSWORD))
@@ -447,7 +451,7 @@ graphs = ["{PUBLIC}"]
             }
         }
         let (server, url, client) = start(root, &db, &auth);
-        let load_commit = load(&client, &url, "restricted", "CC-BY-NC-4.0");
+        let load_commit = load(root, &client, &url, "restricted", "CC-BY-NC-4.0");
         drop(server);
         {
             let main = Store::open(&db, Default::default()).unwrap();
@@ -509,7 +513,7 @@ graphs = ["{PUBLIC}"]
         let db = fixture(root);
         let auth = auth(root, &["edit"]);
         let (server, url, client) = start(root, &db, &auth);
-        let _seq = load(&client, &url, "open-initial", "CC0-1.0");
+        let _seq = load(root, &client, &url, "open-initial", "CC0-1.0");
         let ok = read(&client, &url, "wiki", "operator", GRAPH, true);
         assert_eq!(ok.status(), 200, "{}", ok.text().unwrap());
         assert!(!ok.headers().contains_key("Sparkles-License-Warning"));
@@ -531,7 +535,7 @@ graphs = ["{PUBLIC}"]
 
         let (server, url, client) = start(root, &db, &auth);
         assert_blocked(&client, &url, "wiki");
-        let _settled = load(&client, &url, "open-reload", "CC0-1.0");
+        let _settled = load(root, &client, &url, "open-reload", "CC0-1.0");
         let settled = read(&client, &url, "wiki", "operator", GRAPH, true);
         assert_eq!(settled.status(), 200, "{}", settled.text().unwrap());
         assert!(!settled.headers().contains_key("Sparkles-License-Warning"));
@@ -556,7 +560,7 @@ graphs = ["{PUBLIC}"]
 
         let (server, url, client) = start(root, &db, &auth);
         assert_blocked(&client, &url, "wiki");
-        let _settled2 = load(&client, &url, "open-reload-2", "CC0-1.0");
+        let _settled2 = load(root, &client, &url, "open-reload-2", "CC0-1.0");
         let settled2 = read(&client, &url, "wiki", "operator", GRAPH, true);
         assert_eq!(settled2.status(), 200, "{}", settled2.text().unwrap());
         assert!(!settled2.headers().contains_key("Sparkles-License-Warning"));
@@ -570,8 +574,8 @@ graphs = ["{PUBLIC}"]
         let db = fixture(root);
         let auth = auth(root, &[]);
         let (server, url, client) = start(root, &db, &auth);
-        let _older = load(&client, &url, "open-first", "CC0-1.0");
-        let damaged = load(&client, &url, "restricted-second", "CC-BY-NC-4.0");
+        let _older = load(root, &client, &url, "open-first", "CC0-1.0");
+        let damaged = load(root, &client, &url, "restricted-second", "CC-BY-NC-4.0");
         drop(server);
 
         let sidecar = db.join("source-manifests").join(format!("{damaged}.json"));
@@ -580,7 +584,7 @@ graphs = ["{PUBLIC}"]
         let (server, url, client) = start(root, &db, &auth);
         assert_blocked(&client, &url, "wiki");
         // A newer verified permissive load settles GRAPH before the walk reaches the damaged sidecar.
-        let _newer = load(&client, &url, "open-third", "CC0-1.0");
+        let _newer = load(root, &client, &url, "open-third", "CC0-1.0");
         let settled = read(&client, &url, "wiki", "operator", GRAPH, true);
         assert_eq!(settled.status(), 200, "{}", settled.text().unwrap());
         assert!(!settled.headers().contains_key("Sparkles-License-Warning"));
@@ -598,7 +602,7 @@ graphs = ["{PUBLIC}"]
             main.create_branch("replay", &Default::default()).unwrap();
         }
         let (server, url, client) = start(root, &db, &auth);
-        let _load_commit = load(&client, &url, "restricted", "CC-BY-NC-4.0");
+        let _load_commit = load(root, &client, &url, "restricted", "CC-BY-NC-4.0");
         let replayed = client
             .post(format!("{url}/$/merge/wiki"))
             .basic_auth("operator", Some(PASSWORD))
