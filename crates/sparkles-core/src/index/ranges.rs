@@ -33,6 +33,7 @@ type Identity = (uuid::Uuid, u32, Perm);
 static SHARED: LazyLock<Mutex<HashMap<Identity, Weak<Physical>>>> = LazyLock::new(Default::default);
 
 struct Member {
+    slot: Arc<crate::store::tier::Slot>,
     start: usize,
     path: PathBuf,
     physical: Arc<Physical>,
@@ -50,7 +51,7 @@ impl Drop for Member {
 pub(super) struct Ranges {
     members: Vec<Member>,
     _metadata: crate::format6::mappings::Metadata,
-    retired: std::sync::OnceLock<Vec<Arc<Mmap>>>,
+    retired: std::sync::OnceLock<Vec<Option<Arc<Mmap>>>>,
 }
 
 // Collection may unlink a generation before an existing snapshot first visits
@@ -78,7 +79,13 @@ pub(crate) fn pin_before_unlink(dir: &Path) -> Result<()> {
         let maps = reader
             .members
             .iter()
-            .map(|m| reader.acquire(m.start))
+            .map(|m| {
+                if m.slot.cold() {
+                    Ok(None)
+                } else {
+                    reader.acquire(m.start).map(Some)
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
         let _ = reader.retired.set(maps);
     }
@@ -94,22 +101,41 @@ impl Ranges {
     }
     fn acquire(&self, b: usize) -> Result<Arc<Mmap>> {
         let i = self.position(b);
-        if let Some(maps) = self.retired.get() {
-            return Ok(maps[i].clone());
+        if let Some(map) = self.retired.get().and_then(|maps| maps[i].as_ref()) {
+            return Ok(map.clone());
         }
         let member = &self.members[i];
-        let mut weak = member.lock.lock();
+        if member.slot.cold() {
+            crate::store::tier::allow_remote()?;
+        }
+        // Avoid waiting for a concurrent fill if eviction raced the cold
+        // check above. Local-only readers may still wait on local mmap I/O.
+        let mut weak = if let Some(guard) = member.lock.try_lock() {
+            guard
+        } else {
+            if member.slot.cold() {
+                crate::store::tier::allow_remote()?;
+            }
+            member.lock.lock()
+        };
         if let Some(map) = weak.upgrade() {
             return Ok(map);
         }
-        let map =
-            crate::format6::mappings::acquire(&member.path, &member.physical.descriptor.dat, true)?;
+        let map = member.slot.with_file(&member.path, |path| {
+            crate::format6::mappings::acquire(path, &member.physical.descriptor.dat, true)
+        })?;
         *weak = Arc::downgrade(&map);
         Ok(map)
     }
 }
 
 impl PermIndex {
+    pub(crate) fn has_cold_ranges(&self) -> bool {
+        self.ranges
+            .as_ref()
+            .is_some_and(|r| r.members.iter().any(|m| m.slot.cold()))
+    }
+
     #[cfg(test)]
     pub(crate) fn shares_maps(&self, other: &Self) -> bool {
         self.segs.children[0].1.map.as_slice().as_ptr()
@@ -242,7 +268,9 @@ impl PermIndex {
                 table.insert(id, Arc::downgrade(&p));
                 p
             };
+            drop(table);
             members.push(Member {
+                slot: crate::store::tier::Slot::open(&stem.with_extension("dat"), perm, r)?,
                 start,
                 path: stem.with_extension("dat"),
                 physical,

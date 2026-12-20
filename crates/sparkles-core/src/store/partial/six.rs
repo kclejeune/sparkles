@@ -302,9 +302,16 @@ impl Candidate<'_> {
                 && remove.peek().is_none()
             {
                 let stem = r.owner.stem(perm.name());
-                for (ext, file) in [("dat", &r.dat), ("meta", &r.meta), ("seg", &r.seg)] {
-                    self.link(&stem, ext, file)?;
-                }
+                self.link(&stem, "meta", &r.meta)?;
+                self.link(&stem, "seg", &r.seg)?;
+                crate::store::tier::reuse(
+                    self.store,
+                    self.source,
+                    self.build.dir,
+                    perm,
+                    r,
+                    || self.link(&stem, "dat", &r.dat),
+                )?;
                 copied += u64::from(r.blocks);
                 out.push(r.clone());
             } else {

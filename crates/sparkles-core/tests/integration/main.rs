@@ -118,6 +118,7 @@ mod text;
 mod text_dict;
 #[cfg(feature = "text")]
 mod text_lang;
+mod tiered_segments;
 mod triple_access;
 mod union_planning;
 mod update_where_limit;

@@ -148,7 +148,7 @@ pub struct Origin {
     pub build: Uuid,
     pub slot: u32,
 }
-fn uuid<'de, D: de::Deserializer<'de>>(d: D) -> Result<Uuid, D::Error> {
+pub(crate) fn uuid<'de, D: de::Deserializer<'de>>(d: D) -> Result<Uuid, D::Error> {
     let s = String::deserialize(d)?;
     Uuid::parse_str(&s)
         .ok()
@@ -410,6 +410,10 @@ impl Directory {
             let entry = entry?;
             let os = entry.file_name();
             let Some(name) = os.to_str() else { continue };
+            if name.ends_with(".tier") {
+                crate::store::tier::verify_evidence(self, dir, name)?;
+                continue;
+            }
             let Some((kind, _)) = name.split_once('-') else {
                 continue;
             };
@@ -428,6 +432,22 @@ impl Directory {
             let md = match fs::symlink_metadata(&path) {
                 Ok(md) => md,
                 Err(e) if !full && derived && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && name.ends_with(".dat")
+                        && !name.starts_with("v-") =>
+                {
+                    crate::store::tier::verify_evidence(self, dir, &name)?;
+                    if full {
+                        crate::store::tier::with_member(self, dir, &name, |path| {
+                            if *f != File::read(path, &mut check)? {
+                                return Err(bad("cold member digest"));
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    continue;
+                }
                 Err(e) => return Err(bad(&format!("{name}: {e}"))),
             };
             if !md.is_file() {

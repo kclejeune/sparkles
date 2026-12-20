@@ -1241,14 +1241,21 @@ fn share_generation(
     report(opts, 0.0, "copying files");
     for (name, len) in &files {
         check_control(opts)?;
-        let m = share_file(
-            &src.join(name),
-            &gdir.join(name),
-            *len,
-            opts.mode,
-            &mut reflink,
-            Some((gdir, reserve.unwrap_or(0))),
-        )?;
+        let mut share = |path: &Path| {
+            share_file(
+                path,
+                &gdir.join(name),
+                *len,
+                opts.mode,
+                &mut reflink,
+                Some((gdir, reserve.unwrap_or(0))),
+            )
+        };
+        let m = if let Some(d) = &meta.directory {
+            super::tier::with_member(d, src, name, share)?
+        } else {
+            share(&src.join(name))?
+        };
         method = method.max(m);
         done += len;
         report(opts, 0.9 * done as f32 / total as f32, "copying files");

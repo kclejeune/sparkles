@@ -1672,7 +1672,7 @@ impl Store {
         // after `self.current.store` and before `CommitGuard::rekey`, `vectors_switched`,
         // and history collection so neither callbacks nor hold/table locks run under it.
         let switch_fence = if self.branching.ident.is_some() {
-            Some(self.branching.publish_fence.read_arc())
+            Some(self.branch_publish_fence())
         } else {
             None
         };
@@ -1790,6 +1790,15 @@ impl Store {
         }
         self.quota.invalidate();
         self.release_link_if_rebuilt();
+        // CURRENT and the local closure are durable. A tier failure cannot
+        // roll back the switch or turn a committed compaction into an error.
+        if o.format6
+            && self.tier_binding.is_some()
+            && relink.is_none()
+            && let Err(error) = self.tier_current()
+        {
+            tracing::warn!(%error, "segment transfer incomplete, retry with tier_current");
+        }
         Ok(CompactReport {
             generation: name,
             quads,
@@ -1908,7 +1917,14 @@ impl Store {
         if let Some(p) = &o.progress {
             p(RELINK_READING);
         }
-        if source.generation.meta.directory.is_some() {
+        if source
+            .generation
+            .perms
+            .iter()
+            .any(PermIndex::has_cold_ranges)
+        {
+            self.require_tier()?;
+        } else if source.generation.meta.directory.is_some() {
             self.require_format6()?;
         }
         let changes = main.toggles(

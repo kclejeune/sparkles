@@ -4380,7 +4380,13 @@ impl Store {
                     .directory
                     .is_some()
             {
-                commit::with_reader(&dataset, crate::format6::READER)?
+                // A configured upstream may evict after the link is installed.
+                let reader = if self.tier_binding.is_some() {
+                    super::tier::READER
+                } else {
+                    crate::format6::READER
+                };
+                commit::with_reader(&dataset, reader)?
             } else {
                 dataset
             };

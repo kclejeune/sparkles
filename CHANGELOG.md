@@ -3915,6 +3915,12 @@ Claims without validity keep their record and payload digests. `ClaimInput` has 
 
 ### Format
 
+The opt-in segment tier raises the dataset reader floor to 16 before
+evicting immutable Format 6 permutation data. Each cold range keeps a
+version 1 `tier-receipt` beside its local metadata. The private segment cache
+uses a version 1 `cache.json` marker bound to the backend UUID. SPO remains
+local. Backups and clones materialize the data without tier credentials.
+
 The index reader accepts Formats 5 and 6. Full builds still write Format 5 by
 default. The opt-in Format 6 writer partitions the vocabulary and permutation
 files and records their lengths and SHA-256 digests in the generation manifest.

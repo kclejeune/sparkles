@@ -29,6 +29,7 @@ mod gate_tests;
 mod history_flight_tests;
 #[doc(hidden)]
 pub mod source_manifests;
+pub mod tier;
 pub(crate) use changelog::HistoryPages;
 mod changes;
 mod clone;
@@ -2346,6 +2347,22 @@ impl Snapshot {
         base + Delta::count_prefix(&self.delta.ins[pi], prefix)
     }
 
+    pub(crate) fn has_cold_ranges(&self) -> bool {
+        self.generation.perms.iter().any(PermIndex::has_cold_ranges)
+    }
+
+    /// Never subtract deletes from a midpoint estimate. An underestimated
+    /// boundary block must not make the planner discard a nonempty interval.
+    pub(crate) fn planning_count_between(&self, perm: Perm, lo: Key, hi: Key) -> Result<u64> {
+        if self.perm(perm).has_cold_ranges() {
+            return Ok(self
+                .perm(perm)
+                .estimate_between(&lo, &hi)
+                .saturating_add(self.delta.ins[perm.index()].count_between(&lo, &hi) as u64));
+        }
+        self.count_between(perm, lo, hi)
+    }
+
     /// Exact number of quads with keys in `[lo, hi]` (at most two block decodes).
     pub fn count_between(&self, perm: Perm, lo: Key, hi: Key) -> Result<u64> {
         let base = self.perm(perm).count_between(&self.cache, &lo, &hi)?;
@@ -2817,6 +2834,8 @@ pub fn parse_bnode_label(label: &str) -> Option<Id> {
 
 #[derive(Clone, Debug)]
 pub struct StoreOptions {
+    /// Optional versioned cache and immutable backend for Format 6 ranges.
+    pub segment_tier: Option<Arc<tier::SegmentTier>>,
     /// Observes WAL replay during this open. Use a fresh handle for each opening.
     pub replay_progress: Option<Arc<ReplayProgress>>,
     pub cache_bytes: u64,
@@ -3060,6 +3079,7 @@ pub const MAX_PREFIX_IRI_BYTES: usize = 4096;
 impl Default for StoreOptions {
     fn default() -> Self {
         StoreOptions {
+            segment_tier: None,
             replay_progress: None,
             cache_bytes: 1 << 30,
             result_cache_bytes: 256 << 20,
@@ -3776,6 +3796,7 @@ type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub use lock::ProcessLock;
 
 pub struct Store {
+    tier_binding: Option<Arc<tier::Binding>>,
     root: Option<PathBuf>,
     opts: StoreOptions,
     group: Option<Arc<group::Coordinator>>,
@@ -4494,6 +4515,7 @@ impl Store {
             current.store(Arc::new(init));
         }
         let store = Store {
+            tier_binding: None,
             root: None,
             group: None,
             commit_stats: Default::default(),
@@ -4678,6 +4700,11 @@ impl Store {
         // migration renames, after which only file identity detects the stale lock.
         // Branch roots follow the same identity rule under their parent's exclusion.
         verify_database_lock(root, &lock)?;
+        let tier_binding = opts
+            .segment_tier
+            .as_ref()
+            .map(|t| tier::Binding::register(root, t))
+            .transpose()?;
         if let OpenMode::Existing(expected) = mode {
             check_existing_root(root, expected, ctx.is_some())?;
             if let Some(c) = ctx.as_mut() {
@@ -5271,6 +5298,7 @@ impl Store {
             current.store(Arc::new(init));
         }
         let store = Store {
+            tier_binding,
             root: Some(root.to_path_buf()),
             group: Some(Arc::new(group::Coordinator::default())),
             commit_stats: Default::default(),
@@ -8094,6 +8122,7 @@ impl Store {
 
     fn wrap_writer_guard<'a>(&'a self, guard: MutexGuard<'a, WriterState>) -> WriterLockGuard<'a> {
         WriterLockGuard {
+            _local: self.tier_binding.as_ref().map(|_| tier::LocalOnly::enter()),
             store: self,
             guard: Some(guard),
         }
@@ -8105,6 +8134,7 @@ impl Store {
 
     fn try_lock_writer_mutex(&self) -> Option<WriterLockGuard<'_>> {
         self.writer.try_lock().map(|guard| WriterLockGuard {
+            _local: self.tier_binding.as_ref().map(|_| tier::LocalOnly::enter()),
             store: self,
             guard: Some(guard),
         })
@@ -8117,6 +8147,7 @@ impl Store {
         self.writer
             .try_lock_for(timeout)
             .map(|guard| WriterLockGuard {
+                _local: self.tier_binding.as_ref().map(|_| tier::LocalOnly::enter()),
                 store: self,
                 guard: Some(guard),
             })
@@ -8256,7 +8287,11 @@ impl Store {
     }
 }
 
-pub(super) type BranchPublishFence = parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>;
+type PublishReadGuard = parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>;
+pub(super) struct BranchPublishFence {
+    _guard: PublishReadGuard,
+    _local: Option<tier::LocalOnly>,
+}
 
 /// Read guards held across a commit's durable write point and dropped immediately
 /// afterward (before `CommitGuard::committed` or waiting on an earlier publishing
@@ -8265,7 +8300,7 @@ pub(super) type BranchPublishFence = parking_lot::ArcRwLockReadGuard<parking_lot
 #[derive(Default)]
 struct PublishFences {
     liveness: Option<BranchPublishFence>,
-    _metadata: Option<BranchPublishFence>,
+    _metadata: Option<PublishReadGuard>,
 }
 
 /// Outcome of evaluating `Store::prefix_filter` outside store/branch locks on a single
@@ -8336,9 +8371,16 @@ impl Store {
         if self.branching.ident.is_none() {
             return Ok(None);
         }
-        let guard = self.branching.publish_fence.read_arc();
+        let guard = self.branch_publish_fence();
         self.check_branch_writable()?;
         Ok(Some(guard))
+    }
+
+    fn branch_publish_fence(&self) -> BranchPublishFence {
+        BranchPublishFence {
+            _guard: self.branching.publish_fence.read_arc(),
+            _local: self.tier_binding.as_ref().map(|_| tier::LocalOnly::enter()),
+        }
     }
 
     /// Evaluate `self.prefix_filter` for candidate prefix keys in `p` that are not
@@ -12043,6 +12085,7 @@ impl WriterCleanupContext {
         guard: MutexGuard<'a, WriterState>,
     ) -> OwnedWriterGuard<'a> {
         OwnedWriterGuard {
+            _local: tier::LocalOnly::enter(),
             mutex,
             cleanup: self,
             guard: Some(guard),
@@ -12053,6 +12096,7 @@ impl WriterCleanupContext {
 /// Detached/owned writer mutex guard whose `Drop` performs the same full post-unlock
 /// cleanup handoff as [`WriterLockGuard`].
 struct OwnedWriterGuard<'a> {
+    _local: tier::LocalOnly,
     mutex: &'a Mutex<WriterState>,
     cleanup: &'a WriterCleanupContext,
     guard: Option<MutexGuard<'a, WriterState>>,
@@ -12086,6 +12130,7 @@ impl Drop for OwnedWriterGuard<'_> {
 /// Writer mutex guard whose `Drop` performs the race-free post-unlock cleanup handoff
 /// for branch deletion, retirement, and abandoned compaction taps.
 struct WriterLockGuard<'a> {
+    _local: Option<tier::LocalOnly>,
     store: &'a Store,
     guard: Option<MutexGuard<'a, WriterState>>,
 }

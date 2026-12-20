@@ -2878,6 +2878,12 @@ fn graph_root(kind: QueryKind, mut where_plan: PlanInfo, stage: Instant) -> Plan
 /// EXPLAIN: source algebra (SSE) and the plan with the request's bindings applied,
 /// without executing it.
 pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(String, PlanInfo)> {
+    let _local = snap
+        .generation
+        .meta
+        .directory
+        .as_ref()
+        .map(|_| crate::store::tier::LocalOnly::enter());
     let (parsed, unlisted) = parse_query_for(q, opts)?;
     let opts: &QueryOptions = &unlisted;
     let depth = depth::check_query(&parsed)?;

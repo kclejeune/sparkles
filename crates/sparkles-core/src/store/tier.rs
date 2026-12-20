@@ -1,0 +1,577 @@
+//! Immutable, version-addressed Format 6 permutation data. A backend must
+//! provide conditional creation and retention of both objects and receipts.
+//! No list or delete operation is required or permitted.
+use crate::{
+    Error, Result, commit,
+    format6::{self, File as Descriptor, Origin, Range, bad},
+    formats,
+    index::Perm,
+};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, OnceLock, Weak},
+};
+use uuid::Uuid;
+
+mod cache;
+pub use cache::SegmentTier;
+
+pub const READER: u32 = 16;
+const LIMIT: u64 = 8192;
+
+/// An immutable namespace dedicated to one backend UUID. Implementations must
+/// enforce retention and bound network timeouts. A retry after an ambiguous
+/// create must resolve the existing version, never replace it.
+pub trait SegmentBackend: Send + Sync {
+    fn id(&self) -> Uuid;
+    /// Create only if absent and return the immutable version, including for
+    /// an existing key. The caller independently verifies its complete bytes.
+    fn create(&self, key: &str, bytes: u64, body: &mut dyn Read) -> Result<String>;
+    /// Open the exact version or fail. Never substitute the current version.
+    fn get(&self, key: &str, version: &str) -> Result<Box<dyn Read + Send>>;
+}
+
+#[derive(Deserialize)]
+struct Header {
+    format: u32,
+}
+
+fn decode<T: serde::de::DeserializeOwned>(kind: &formats::FileKind, bytes: &[u8]) -> Result<T> {
+    if bytes.len() as u64 > LIMIT {
+        return Err(bad("oversize tier record"));
+    }
+    let header: Header = serde_json::from_slice(bytes).map_err(|_| bad("tier record version"))?;
+    kind.check(kind.files, header.format, None)?;
+    serde_json::from_slice(bytes).map_err(|_| bad("invalid tier record"))
+}
+
+fn record(path: &Path) -> Result<Vec<u8>> {
+    let md = path.symlink_metadata()?;
+    if !md.is_file() || md.len() > LIMIT {
+        return Err(bad("tier record type or length"));
+    }
+    let mut buf = Vec::new();
+    File::open(path)?.take(LIMIT + 1).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+fn install(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().ok_or_else(|| bad("tier record parent"))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".tier-")
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    super::sync_dir(dir)
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    format: u32,
+    #[serde(deserialize_with = "format6::uuid")]
+    backend: Uuid,
+    owner: Origin,
+    permutation: String,
+    dat: Descriptor,
+    meta: Descriptor,
+    seg: Descriptor,
+    version: String,
+}
+
+impl Receipt {
+    fn new(backend: Uuid, perm: Perm, r: &Range, version: String) -> Result<Self> {
+        if perm == Perm::Spo || version.is_empty() || version.len() > 1024 {
+            return Err(bad("invalid tier permutation or version"));
+        }
+        Ok(Self {
+            format: formats::TIER_RECEIPT.writes,
+            backend,
+            owner: r.owner.clone(),
+            permutation: perm.name().into(),
+            dat: r.dat.clone(),
+            meta: r.meta.clone(),
+            seg: r.seg.clone(),
+            version,
+        })
+    }
+    fn key(&self) -> String {
+        format!(
+            "v1/receipts/{}/{}/{}/{}/{:08x}.json",
+            self.backend, self.owner.dataset, self.owner.build, self.permutation, self.owner.slot
+        )
+    }
+    fn parse(bytes: &[u8], backend: Uuid, perm: Perm, r: &Range) -> Result<Self> {
+        let found: Self = decode(&formats::TIER_RECEIPT, bytes)?;
+        if found != Self::new(backend, perm, r, found.version.clone())? {
+            return Err(bad("tier receipt disagrees with physical range"));
+        }
+        Ok(found)
+    }
+}
+
+fn object(dat: &Descriptor) -> String {
+    format!("v1/objects/{}", dat.sha256)
+}
+
+/// Stream at most one byte beyond the manifest length. A short read, trailing
+/// byte or wrong digest invalidates the entire transfer.
+fn transfer(input: &mut dyn Read, mut output: impl Write, dat: &Descriptor) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut remaining = dat.bytes;
+    let mut buf = [0; 16384];
+    while remaining != 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..n])?;
+        hash.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+        remaining -= n as u64;
+    }
+    if input.read(&mut buf[..1])? != 0 || format6::key_hex(&hash.finalize()) != dat.sha256 {
+        return Err(bad("tier object length or SHA-256"));
+    }
+    Ok(())
+}
+
+// All sealed, linked and controlled opens identify the base by canonical
+// directory. Only a live store may authorize its backend. Retired readers
+// keep the exact receipt and cache independently of this registration.
+pub(super) struct Binding {
+    root: PathBuf,
+    tier: Arc<SegmentTier>,
+}
+static ROOTS: LazyLock<Mutex<HashMap<PathBuf, Weak<Binding>>>> = LazyLock::new(Default::default);
+
+impl Binding {
+    pub(super) fn register(root: &Path, tier: &Arc<SegmentTier>) -> Result<Arc<Self>> {
+        let root = root.canonicalize()?;
+        let mut roots = ROOTS.lock();
+        roots.retain(|_, v| v.strong_count() != 0);
+        if let Some(old) = roots.get(&root).and_then(Weak::upgrade) {
+            if !Arc::ptr_eq(tier, &old.tier) {
+                return Err(bad("conflicting tier registration"));
+            }
+            return Ok(old);
+        }
+        let binding = Arc::new(Self {
+            root: root.clone(),
+            tier: tier.clone(),
+        });
+        roots.insert(root, Arc::downgrade(&binding));
+        Ok(binding)
+    }
+}
+
+fn floor(root: &Path) -> Result<()> {
+    if commit::read_dataset_versions(root)?.is_none_or(|v| v.minimum_reader < READER) {
+        return Err(bad("tier receipt requires dataset reader 16"));
+    }
+    Ok(())
+}
+
+fn check_metadata(path: &Path, r: &Range) -> Result<()> {
+    for (ext, descriptor) in [("meta", &r.meta), ("seg", &r.seg)] {
+        let file = path.with_extension(ext);
+        let md = file.symlink_metadata()?;
+        if !md.is_file()
+            || md.len() != descriptor.bytes
+            || Descriptor::read(&file, || Ok(()))? != *descriptor
+        {
+            return Err(bad("tier metadata digest"));
+        }
+    }
+    Ok(())
+}
+
+struct Evidence {
+    tier: Arc<SegmentTier>,
+    receipt: Receipt,
+}
+
+impl Evidence {
+    fn local(path: &Path, perm: Perm, r: &Range) -> Result<Self> {
+        let bytes = record(&path.with_extension("tier"))?;
+        // Refuse unknown versions even without backend credentials.
+        let _: Receipt = decode(&formats::TIER_RECEIPT, &bytes)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| bad("range parent"))?
+            .canonicalize()?;
+        let root = dir.parent().ok_or_else(|| bad("tier root"))?;
+        floor(root)?;
+        let family = if super::branching::read_branch_file(root)?.is_some() {
+            let family = root
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(|| bad("branch family"))?;
+            floor(family)?;
+            Some(family)
+        } else {
+            None
+        };
+        let b = {
+            let roots = ROOTS.lock();
+            roots
+                .get(root)
+                .and_then(Weak::upgrade)
+                .or_else(|| family.and_then(|f| roots.get(f)).and_then(Weak::upgrade))
+                .ok_or_else(|| Error::invalid("cold range requires a configured segment tier"))?
+        };
+        let receipt = Receipt::parse(&bytes, b.tier.id, perm, r)?;
+        check_metadata(path, r)?;
+        Ok(Self {
+            tier: b.tier.clone(),
+            receipt,
+        })
+    }
+}
+
+// Serialize only the local transition. Neither an upload nor a cache wait
+// holds this lock. A slot belongs to one logical generation's pathname.
+#[derive(Default)]
+pub(crate) struct Slot {
+    local: Mutex<()>,
+    evidence: OnceLock<Evidence>,
+}
+static SLOTS: LazyLock<Mutex<HashMap<PathBuf, Weak<Slot>>>> = LazyLock::new(Default::default);
+
+fn slot(path: &Path) -> Arc<Slot> {
+    let mut slots = SLOTS.lock();
+    if slots.len() >= slots.capacity() {
+        slots.retain(|_, v| v.strong_count() != 0);
+    }
+    let weak = slots.entry(path.to_owned()).or_default();
+    weak.upgrade().unwrap_or_else(|| {
+        let new = Arc::new(Slot::default());
+        *weak = Arc::downgrade(&new);
+        new
+    })
+}
+
+impl Slot {
+    pub(crate) fn open(path: &Path, perm: Perm, r: &Range) -> Result<Arc<Self>> {
+        let s = slot(path);
+        {
+            let _guard = s.local.lock();
+            if !path.try_exists()? {
+                let evidence = Evidence::local(path, perm, r)?;
+                if let Err(new) = s.evidence.set(evidence)
+                    && s.evidence
+                        .get()
+                        .is_none_or(|old| old.receipt != new.receipt)
+                {
+                    return Err(bad("conflicting remote range"));
+                }
+            }
+        }
+        Ok(s)
+    }
+    pub(crate) fn cold(&self) -> bool {
+        self.evidence.get().is_some()
+    }
+    pub(crate) fn with_file<T>(
+        &self,
+        path: &Path,
+        use_file: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let guard = self.local.lock();
+        let Some(e) = self.evidence.get() else {
+            return use_file(path);
+        };
+        drop(guard);
+        allow_remote()?;
+        e.tier.with_file(&e.receipt, use_file)
+    }
+}
+
+thread_local! {
+    static LOCAL_ONLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Scoped to a thread-affine writer guard or a synchronous planning call.
+pub(crate) struct LocalOnly;
+impl LocalOnly {
+    pub(crate) fn enter() -> Self {
+        LOCAL_ONLY.with(|n| n.set(n.get() + 1));
+        Self
+    }
+}
+impl Drop for LocalOnly {
+    fn drop(&mut self) {
+        LOCAL_ONLY.with(|n| n.set(n.get() - 1));
+    }
+}
+pub(crate) fn allow_remote() -> Result<()> {
+    if LOCAL_ONLY.with(|n| n.get() != 0) {
+        return Err(Error::invalid(
+            "cold range unavailable in local-only operation",
+        ));
+    }
+    Ok(())
+}
+
+fn range<'a>(d: &'a format6::Directory, name: &str) -> Option<(Perm, &'a Range)> {
+    let (stem, _) = name.rsplit_once('.')?;
+    let kind = stem.split_once('-')?.0;
+    let perm = Perm::ALL.into_iter().find(|p| p.name() == kind)?;
+    d.permutations
+        .get(perm)
+        .iter()
+        .find(|r| r.owner.stem(perm.name()) == stem)
+        .map(|r| (perm, r))
+}
+
+pub(crate) fn verify_evidence(d: &format6::Directory, dir: &Path, name: &str) -> Result<()> {
+    let (perm, r) = range(d, name).ok_or_else(|| bad("undeclared tier receipt"))?;
+    Evidence::local(&dir.join(name), perm, r)?;
+    Ok(())
+}
+
+/// Resolve a declared cold member for a checked copy or capture. A caller
+/// takes its own descriptor before the cache pin is released.
+pub(crate) fn with_member<T>(
+    d: &format6::Directory,
+    dir: &Path,
+    name: &str,
+    f: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let path = dir.canonicalize()?.join(name);
+    if name.ends_with(".dat") && !name.starts_with("v-") {
+        let (perm, r) = range(d, name).ok_or_else(|| bad("undeclared cold member"))?;
+        return Slot::open(&path, perm, r)?.with_file(&path, f);
+    }
+    f(&path)
+}
+
+/// A failed candidate leaves the source independently recoverable. Only
+/// local evidence and local metadata participate in this hand-off.
+pub(super) fn reuse(
+    store: &super::Store,
+    source: &Path,
+    dest: &Path,
+    perm: Perm,
+    r: &Range,
+    link: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let name = r.owner.stem(perm.name());
+    let path = source.canonicalize()?.join(&name).with_extension("dat");
+    let s = slot(&path);
+    let _guard = s.local.lock();
+    if path.try_exists()? {
+        return link();
+    }
+    let e = Evidence::local(&path, perm, r)?;
+    if store
+        .tier_binding
+        .as_ref()
+        .is_none_or(|b| b.tier.id != e.tier.id)
+    {
+        return Err(bad("incompatible candidate tier"));
+    }
+    let bytes = record(&path.with_extension("tier"))?;
+    if Receipt::parse(&bytes, e.tier.id, perm, r)? != e.receipt {
+        return Err(bad("changed tier receipt"));
+    }
+    store
+        .with_sidecar_write_fence(|_| {
+            store.require_tier()?;
+            install(&dest.join(name).with_extension("tier"), &bytes)?;
+            super::sync_dir(dest.parent().ok_or_else(|| bad("candidate parent"))?)
+        })?
+        .ok_or(Error::Cancelled)
+}
+
+/// Only this phase talks to the backend. Its inputs are immutable metadata
+/// and an already pinned file. It has no store, writer or publication guard.
+fn upload(
+    tier: &SegmentTier,
+    perm: Perm,
+    r: &Range,
+    file: &mut File,
+) -> Result<(Receipt, Vec<u8>)> {
+    allow_remote()?;
+    let key = object(&r.dat);
+    // Never poison an immutable content-addressed key with a damaged local copy.
+    transfer(file, std::io::sink(), &r.dat)?;
+    std::io::Seek::rewind(file)?;
+    let version = tier.backend.create(&key, r.dat.bytes, file)?;
+    let receipt = Receipt::new(tier.id, perm, r, version)?;
+    let mut body = tier.backend.get(&key, &receipt.version)?;
+    transfer(&mut body, std::io::sink(), &r.dat)?;
+    drop(body);
+    let bytes = serde_json::to_vec(&receipt).map_err(|_| bad("tier receipt encoding"))?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(bad("oversize tier receipt"));
+    }
+    let key = receipt.key();
+    let version = tier
+        .backend
+        .create(&key, bytes.len() as u64, &mut &bytes[..])?;
+    if version.is_empty() {
+        return Err(bad("missing receipt version"));
+    }
+    let mut proof = Vec::new();
+    tier.backend
+        .get(&key, &version)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut proof)?;
+    Receipt::parse(&proof, tier.id, perm, r)?;
+    if proof != bytes {
+        return Err(bad("remote receipt bytes"));
+    }
+    Ok((receipt, proof))
+}
+
+struct Target<'a> {
+    store: &'a super::Store,
+    binding: &'a Binding,
+    generation: &'a super::Generation,
+    dir: PathBuf,
+}
+
+impl Target<'_> {
+    fn check_current(&self) -> Result<()> {
+        self.store.check_branch_writable()?;
+        if self.store.snapshot().generation.uid != self.generation.uid
+            || fs::read_to_string(self.binding.root.join("CURRENT"))?.trim() != self.generation.name
+            || self.dir.join("BUILDING").try_exists()?
+        {
+            return Err(Error::Conflict("tier generation superseded".into()));
+        }
+        Ok(())
+    }
+
+    // Pin the switched inode and release all guards before the first PUT.
+    fn pin(&self, path: &Path, s: &Slot, perm: Perm, r: &Range) -> Result<Option<File>> {
+        let w = self.store.lock_writer_writable(&Default::default())?;
+        if w.poisoned {
+            return Err(Error::Poisoned);
+        }
+        self.check_current()?;
+        let _guard = s.local.lock();
+        if !path.try_exists()? {
+            Evidence::local(path, perm, r)?;
+            return Ok(None);
+        }
+        if !path.symlink_metadata()?.is_file() {
+            return Err(bad("tier source type"));
+        }
+        Ok(Some(File::open(path)?))
+    }
+
+    // All remote work has completed. Recheck the same generation and inode
+    // before publishing the already verified bytes or removing a local name.
+    fn publish(
+        &self,
+        path: &Path,
+        s: &Slot,
+        file: File,
+        receipt: Receipt,
+        proof: &[u8],
+    ) -> Result<bool> {
+        let w = self.store.lock_writer_writable(&Default::default())?;
+        if w.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let _fence = self.store.lock_branch_publish_fence()?;
+        self.check_current()?;
+        let _guard = s.local.lock();
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        if !path.symlink_metadata()?.is_file()
+            || same_file::Handle::from_file(file)? != same_file::Handle::from_path(path)?
+        {
+            return Err(bad("tier source replaced"));
+        }
+        self.store.require_tier()?;
+        let local = path.with_extension("tier");
+        if local.try_exists()? {
+            if record(&local)? != proof {
+                return Err(bad("conflicting tier evidence"));
+            }
+            File::open(&local)?.sync_all()?;
+            super::sync_dir(&self.dir)?;
+        } else {
+            install(&local, proof)?;
+        }
+        super::sync_dir(&self.binding.root)?;
+        fs::remove_file(path)?;
+        let _ = s.evidence.set(Evidence {
+            tier: self.binding.tier.clone(),
+            receipt,
+        });
+        super::sync_dir(&self.dir)?;
+        self.store.quota.invalidate();
+        Ok(true)
+    }
+}
+
+impl super::Store {
+    pub(super) fn require_tier(&self) -> Result<()> {
+        let family = self
+            .managed_root()
+            .ok_or_else(|| bad("missing tier family"))?;
+        commit::require_reader(&family, READER)?;
+        floor(&family)?;
+        if self.is_branch() {
+            let root = self.root().ok_or_else(|| bad("missing tier branch"))?;
+            commit::require_reader(root, READER)?;
+            floor(root)?;
+        }
+        Ok(())
+    }
+
+    /// Transfer the current, durably switched Format 6 base. Each range is
+    /// independently retryable. A failure leaves the affected data local.
+    pub fn tier_current(&self) -> Result<usize> {
+        allow_remote()?;
+        let Some(binding) = &self.tier_binding else {
+            return Err(Error::invalid("no segment tier configured"));
+        };
+        let snap = self.snapshot();
+        let generation = &snap.generation;
+        let Some(d) = generation.meta.directory.as_deref() else {
+            return Ok(0);
+        };
+        if generation.linked().is_some() {
+            return Ok(0);
+        }
+        let target = Target {
+            store: self,
+            binding,
+            generation,
+            dir: binding.root.join(&generation.name),
+        };
+        let mut count = 0;
+        for perm in Perm::ALL {
+            if perm == Perm::Spo {
+                continue;
+            }
+            for r in d.permutations.get(perm) {
+                let path = target
+                    .dir
+                    .join(r.owner.stem(perm.name()))
+                    .with_extension("dat");
+                let s = slot(&path);
+                let Some(mut file) = target.pin(&path, &s, perm, r)? else {
+                    continue;
+                };
+                check_metadata(&path, r)?;
+                let (receipt, proof) = upload(&binding.tier, perm, r, &mut file)?;
+                if target.publish(&path, &s, file, receipt, &proof)? {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+}

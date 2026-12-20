@@ -198,7 +198,28 @@ pub const DATASET: FileKind = FileKind {
         crate::jobs::ANALYSIS_READER,
         crate::store::source_manifests::READER,
         crate::format6::READER,
+        crate::store::tier::READER,
     ],
+};
+
+/// Physical proof of an immutable object version for one Format 6 range.
+pub const TIER_RECEIPT: FileKind = FileKind {
+    id: "tier-receipt",
+    files: "gen-*/*.tier",
+    marker: "`format`",
+    class: Class::Primary,
+    writes: 1,
+    reads: &[1],
+};
+
+/// The private cache must never be cleaned by a reader of an older layout.
+pub const SEGMENT_CACHE: FileKind = FileKind {
+    id: "segment-cache",
+    files: "cache.json",
+    marker: "`format`",
+    class: Class::Derived,
+    writes: 1,
+    reads: &[1],
 };
 
 /// A generation's index: `gen-*/meta.json` and the permutation and vocabulary files.
@@ -807,6 +828,8 @@ pub const KINDS: &[&FileKind] = &[
     &INDEX,
     &VOCAB_INDEX,
     &VOCAB_IDS,
+    &TIER_RECEIPT,
+    &SEGMENT_CACHE,
     &VOCAB_FSST,
     &NUMERIC_COLUMN,
     &PATTERNS,

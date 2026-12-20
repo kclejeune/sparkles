@@ -2578,7 +2578,11 @@ impl Store {
                 gen_files.push((name, f, len));
                 continue;
             }
-            let f = File::open(gdir.join(&name))?;
+            let f = if let Some(d) = &snap.generation.meta.directory {
+                super::tier::with_member(d, &gdir, &name, |path| Ok(File::open(path)?))?
+            } else {
+                File::open(gdir.join(&name))?
+            };
             let len = match name.as_str() {
                 "wal.log" => wal_len,
                 "delta.vocab" => 0,

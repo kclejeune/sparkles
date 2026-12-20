@@ -1,0 +1,385 @@
+//! X17 exercises the public store against an immutable, versioned namespace.
+use sparkles_core::{
+    Error, Result, commit,
+    id::Id,
+    index::Perm,
+    sparql::{explain, query, update::update},
+    store::{
+        CompactOptions, PartialMode, Store, StoreOptions,
+        tier::{SegmentBackend, SegmentTier},
+    },
+};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Cursor, Read},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+};
+use uuid::Uuid;
+
+struct Backend {
+    id: Uuid,
+    root: PathBuf,
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+    gets: AtomicUsize,
+    fault: AtomicUsize,
+}
+
+impl Backend {
+    fn new(root: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            id: Uuid::new_v4(),
+            root: root.into(),
+            objects: Mutex::default(),
+            gets: AtomicUsize::new(0),
+            fault: AtomicUsize::new(0),
+        })
+    }
+}
+impl SegmentBackend for Backend {
+    fn id(&self) -> Uuid {
+        self.id
+    }
+    fn create(&self, key: &str, len: u64, input: &mut dyn Read) -> Result<String> {
+        let dir = current(&self.root);
+        assert!(dir.join("commit.json").is_file());
+        assert!(!dir.join("BUILDING").exists());
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes)?;
+        assert_eq!(bytes.len() as u64, len);
+        if key.starts_with("v1/receipts/") {
+            if self.fault.load(SeqCst) == 1 {
+                return Err(Error::Cancelled);
+            }
+            let r: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_ne!(r["permutation"], "spo");
+            if self.fault.load(SeqCst) == 6 && r["permutation"] == "pos" {
+                return Err(Error::Cancelled);
+            }
+            assert!(self.objects.lock().unwrap().contains_key(&format!(
+                "v1/objects/{}",
+                r["dat"]["sha256"].as_str().unwrap()
+            )));
+        }
+        self.objects
+            .lock()
+            .unwrap()
+            .entry(key.into())
+            .or_insert(bytes);
+        Ok("immutable-1".into())
+    }
+    fn get(&self, key: &str, version: &str) -> Result<Box<dyn Read + Send>> {
+        assert_eq!(version, "immutable-1");
+        let mut data = self.objects.lock().unwrap()[key].clone();
+        if key.starts_with("v1/objects/") {
+            self.gets.fetch_add(1, SeqCst);
+            match self.fault.load(SeqCst) {
+                3 => data[0] ^= 1,
+                4 => {
+                    data.pop();
+                }
+                5 => data.push(0),
+                _ => (),
+            }
+        } else if self.fault.load(SeqCst) == 2 {
+            return Err(Error::Cancelled);
+        }
+        Ok(Box::new(Cursor::new(data)))
+    }
+}
+
+fn current(root: &Path) -> PathBuf {
+    root.join(fs::read_to_string(root.join("CURRENT")).unwrap().trim())
+}
+fn opts(tier: &Arc<SegmentTier>) -> StoreOptions {
+    StoreOptions {
+        segment_tier: Some(tier.clone()),
+        cache_bytes: 0,
+        result_cache_bytes: 0,
+        ..Default::default()
+    }
+}
+fn compact() -> CompactOptions {
+    CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    }
+}
+fn seed(root: &Path, tier: &Arc<SegmentTier>) -> Store {
+    let store = Store::open(root, opts(tier)).unwrap();
+    update(&store,"INSERT DATA { <urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:x> . GRAPH <urn:g> { <urn:s> <urn:q> <urn:x> } }",&Default::default()).unwrap();
+    assert_eq!(store.tier_current().unwrap(), 0);
+    assert_eq!(store.compact_with(&compact()).unwrap().mode, "full");
+    store
+}
+fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == ext))
+        .collect()
+}
+
+#[test]
+fn switch_upload_receipt_evict_reopen_plan_write_and_fetch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let cache = tmp.path().join("cache");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&cache, backend.clone(), 1 << 20).unwrap();
+    assert!(SegmentTier::open(&cache, backend.clone(), 1 << 20).is_err());
+    let store = seed(&root, &tier);
+    let dir = current(&root);
+    assert_eq!(files(&dir, "tier").len(), 6);
+    assert_eq!(
+        commit::read_dataset_versions(&root)
+            .unwrap()
+            .unwrap()
+            .minimum_reader,
+        16
+    );
+    for (name, _) in store
+        .snapshot()
+        .generation
+        .meta
+        .directory
+        .as_ref()
+        .unwrap()
+        .files()
+    {
+        let path = dir.join(&name);
+        if name.ends_with(".dat") && !name.starts_with("spo-") && !name.starts_with("v-") {
+            assert!(!path.exists());
+            let proof = fs::read(path.with_extension("tier")).unwrap();
+            assert!(
+                backend
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|v| v == &proof)
+            );
+        } else {
+            assert!(path.is_file(), "{name}");
+        }
+    }
+    assert!(dir.join("wal.log").is_file());
+    assert!(dir.join("delta.vocab").is_file());
+    drop(store);
+    backend.gets.store(0, SeqCst);
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    let snap = store.snapshot();
+    let id = |iri| snap.lookup_iri(iri).unwrap();
+    let quad = [id("urn:s"), id("urn:p"), id("urn:o"), Id::DEFAULT_GRAPH];
+    {
+        let mut tx = store.write();
+        assert!(tx.contains(&quad).unwrap());
+        assert!(!tx.insert(quad).unwrap());
+        assert!(snap.perm(Perm::Pos).decode_block(0).is_err());
+    }
+    let q = "SELECT ?s WHERE { ?s <urn:p> <urn:o> }";
+    for source in [
+        q,
+        "SELECT ?s WHERE { ?s <urn:p> ?o . ?t <urn:p> ?o FILTER(?o=<urn:x>) }",
+        "SELECT ?g WHERE { GRAPH ?g {} }",
+    ] {
+        explain(snap.clone(), source, &Default::default()).unwrap();
+    }
+    assert_eq!(backend.gets.load(SeqCst), 0);
+    let rows = query(snap, q, &Default::default()).unwrap();
+    assert_eq!(rows.rows().unwrap().len(), 1);
+    assert!(backend.gets.load(SeqCst) > 0);
+    assert!(!files(&cache, "dat").is_empty());
+    let dst = tmp.path().join("restore");
+    store
+        .backup_capture("cold")
+        .unwrap()
+        .write_to(&dst)
+        .unwrap();
+    assert_eq!(
+        Store::open(&dst, Default::default())
+            .unwrap()
+            .snapshot()
+            .len(),
+        3
+    );
+    let clone = tmp.path().join("clone");
+    store.clone_to(&clone, &Default::default()).unwrap();
+    assert_eq!(
+        Store::open(&clone, Default::default())
+            .unwrap()
+            .snapshot()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn interrupted_transfer_retries_without_losing_local_data() {
+    for fault in [1, 2, 3, 4, 5] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("db");
+        let backend = Backend::new(&root);
+        let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+        backend.fault.store(fault, SeqCst);
+        let store = seed(&root, &tier);
+        let dir = current(&root);
+        assert!(files(&dir, "tier").is_empty());
+        assert_eq!(files(&dir, "dat").len(), 8);
+        assert_eq!(
+            commit::read_dataset_versions(&root)
+                .unwrap()
+                .unwrap()
+                .minimum_reader,
+            15
+        );
+        drop(store);
+        backend.fault.store(0, SeqCst);
+        let store = Store::open(&root, opts(&tier)).unwrap();
+        assert_eq!(store.tier_current().unwrap(), 6);
+        assert_eq!(store.tier_current().unwrap(), 0);
+    }
+}
+
+#[test]
+fn partial_compaction_inherits_physical_evidence_and_old_reader_survives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    let store = seed(&root, &tier);
+    let old = store.snapshot();
+    let before = current(&root);
+    let evidence = files(&before, "tier")
+        .into_iter()
+        .map(|p| (p.file_name().unwrap().to_owned(), fs::read(p).unwrap()))
+        .collect::<Vec<_>>();
+    assert_eq!(evidence.len(), 6);
+    backend.gets.store(0, SeqCst);
+    let report = store.compact_with(&compact()).unwrap();
+    assert_eq!(report.mode, "partial");
+    let after = current(&root);
+    assert_ne!(before, after);
+    for (name, bytes) in evidence {
+        assert_eq!(fs::read(after.join(&name)).unwrap(), bytes);
+        assert!(!after.join(&name).with_extension("dat").exists());
+    }
+    assert_eq!(backend.gets.load(SeqCst), 0);
+    assert_eq!(old.perm(Perm::Pso).decode_block(0).unwrap().len(), 3);
+    drop(old);
+    drop(store);
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    assert_eq!(
+        store
+            .snapshot()
+            .perm(Perm::Pso)
+            .decode_block(0)
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn reject_unknown_and_misbound_evidence_and_corrupt_downloads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let cache = tmp.path().join("cache");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&cache, backend.clone(), 1 << 20).unwrap();
+    drop(seed(&root, &tier));
+    let evidence = files(&current(&root), "tier");
+    let good = fs::read(&evidence[0]).unwrap();
+    fs::write(&evidence[0], br#"{"format":42}"#).unwrap();
+    assert!(matches!(
+        Store::open(&root, opts(&tier)),
+        Err(Error::Unsupported(_))
+    ));
+    fs::copy(&evidence[1], &evidence[0]).unwrap();
+    assert!(Store::open(&root, opts(&tier)).is_err());
+    fs::write(&evidence[0], good).unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    for fault in [3, 4, 5] {
+        backend.fault.store(fault, SeqCst);
+        assert!(store.snapshot().perm(Perm::Pos).decode_block(0).is_err());
+        assert!(files(&cache, "dat").is_empty());
+        assert!(files(&cache, "tmp").is_empty());
+    }
+    backend.fault.store(0, SeqCst);
+    assert_eq!(
+        store
+            .snapshot()
+            .perm(Perm::Pos)
+            .decode_block(0)
+            .unwrap()
+            .len(),
+        3
+    );
+    drop(store);
+    drop(tier);
+    fs::write(cache.join("cache.json"), br#"{"format":99}"#).unwrap();
+    let orphan = cache.join(".tier-orphan.tmp");
+    fs::write(&orphan, b"partial").unwrap();
+    assert!(matches!(
+        SegmentTier::open(&cache, backend, 1 << 20),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(orphan.exists());
+}
+
+#[test]
+fn partially_transferred_branch_inherits_only_cold_receipts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    backend.fault.store(6, SeqCst);
+    let store = seed(&root, &tier);
+    let before = current(&root);
+    let proofs = files(&before, "tier");
+    assert_eq!(proofs.len(), 2);
+    store.create_branch("dev", &Default::default()).unwrap();
+    let dev = store.branch("dev").unwrap();
+    assert_eq!(
+        commit::read_dataset_versions(dev.root().unwrap())
+            .unwrap()
+            .unwrap()
+            .minimum_reader,
+        16
+    );
+    assert_eq!(dev.compact_with(&compact()).unwrap().mode, "partial");
+    let after = current(dev.root().unwrap());
+    assert_eq!(files(&after, "tier").len(), 2);
+    for proof in proofs {
+        assert_eq!(
+            fs::read(after.join(proof.file_name().unwrap())).unwrap(),
+            fs::read(&proof).unwrap()
+        );
+    }
+    backend.fault.store(0, SeqCst);
+    assert_eq!(dev.tier_current().unwrap(), 4);
+    assert_eq!(files(&before, "tier").len(), 2);
+    assert_eq!(files(&after, "tier").len(), 6);
+    update(
+        &dev,
+        "INSERT DATA { <urn:s> <urn:p> <urn:x> }",
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(dev.compact_with(&compact()).unwrap().mode, "partial");
+    assert_eq!(dev.snapshot().len(), 4);
+    assert_eq!(store.snapshot().len(), 3);
+    assert_eq!(
+        dev.snapshot()
+            .perm(Perm::Pos)
+            .decode_block(0)
+            .unwrap()
+            .len(),
+        4
+    );
+}

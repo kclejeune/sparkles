@@ -1,6 +1,6 @@
 # X17: Tiered segments
 
-> **Status:** specified.
+> **Status:** The storage library has an opt-in implementation. Server integration and lifecycle work remain open.
 >
 > **Roadmap:** [item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -64,4 +64,36 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
-Nothing is built. [Item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation) tracks the work.
+The Format 6 library path accepts a `SegmentTier` through
+`StoreOptions::segment_tier`. The caller supplies a private cache directory, a
+byte limit and a `SegmentBackend` that provides conditional creation, immutable
+object versions and retention. Format 5 remains the default writer. A successful
+Format 6 compaction attempts transfer after publishing the local generation and
+releasing its writer and publication guards. A failed transfer leaves the affected
+range local. `Store::tier_current` retries the durable head, including after a
+restart. Opening the store does not contact the backend.
+
+The backend stores a whole permutation data file under `v1/objects/<sha256>`.
+A read of that exact version must match the manifest length and SHA-256 before
+the writer creates the physical receipt under
+`v1/receipts/<backend>/<dataset>/<build>/<permutation>/<slot>.json`. The slot is
+eight lowercase hexadecimal digits. The version 1 JSON receipt contains
+`format`, `backend`, `owner`, `permutation`, `dat`, `meta`, `seg` and `version`.
+The owner and three file descriptors come from the physical range. The version
+identifies the data object. The store verifies the remote receipt and syncs its
+exact bytes beside the range under the same stem with the `.tier` suffix before
+unlinking the data file. The family and referencing dataset require reader 16.
+A partial build copies the receipt for each unchanged cold range into the new
+generation before publication. No remote deletion runs.
+
+SPO, block and segment directories, dictionaries, statistics and mutable data
+stay local. A cold read verifies the whole object in a staging file, syncs it,
+publishes it by rename and maps it through the existing mapping pool. The cache
+holds an exclusive directory lock and checks its version and backend identity
+before cleanup. An eviction unlinks the cache name. Existing mappings retain the
+inode until their last reader releases it, so disk usage can temporarily exceed
+the cache's limit on named files.
+
+[Item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)
+still covers server backend configuration, transfer scheduling, lazy open and
+idle unload. The X07 timing gate and crash testing remain open.
