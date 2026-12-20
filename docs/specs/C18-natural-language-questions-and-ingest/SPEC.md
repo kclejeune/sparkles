@@ -316,7 +316,7 @@ its models, or in an entry of its `models`.
 | `maxOutputTokens` | 2048 | The cap on one response. |
 | `temperature` | 0 | Drafts and extraction run deterministic by default. Models that reject the parameter, such as current Claude models, never get it. |
 | `structuredOutput` | `auto` | How the server constrains output to a JSON Schema (§3.6). |
-| `pricing` | none | Prices per million input and output tokens, used only for cost estimates (§5.4, §7.9) and the evaluation (§11). `cacheWritePerMTok`, `cacheWrite1hPerMTok` and `cacheReadPerMTok` price the prompt cache's classes and default to 1.25, 2 and 0.1 times the input price. |
+| `pricing` | none | Prices per million input and output tokens, used only for cost estimates (§5.4, §7.9) and the evaluation (§11). `cacheWritePerMTok`, `cacheWrite1hPerMTok` and `cacheReadPerMTok` price the prompt cache's classes and default to 1.25, 2 and 0.1 times the input price, with [model-specific read rates](../../API.md#model-providers). |
 
 The three kinds differ in the protocol and in a few members of their own.
 
@@ -1055,6 +1055,10 @@ characters and each list at 50 items. Rows are not kept, and the UI reruns the s
 query read-only at its commit to show them again, with no model call. A reader that
 knows only format 1 refuses format 2 cleanly, and format 2 reads format 1 records as
 threads of one question without an answer.
+
+The server resolves the requested state once and pins it across grounding,
+checks and execution. A fresh community report selection or a separate policy view must
+also agree with that snapshot before the server records a footprint.
 
 A stored answer was written from the asker's view of the data, so the server records
 which graphs it read, as a footprint of the guarded and named graphs and the branch.

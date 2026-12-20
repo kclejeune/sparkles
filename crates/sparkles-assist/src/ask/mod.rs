@@ -35,6 +35,7 @@ pub mod mcp_tool;
 pub mod profile;
 mod prompts;
 mod repair;
+mod resources;
 #[cfg(test)]
 mod routing_tests;
 mod schema;
@@ -144,6 +145,92 @@ const SUMMARY_MIN_LEFT: Duration = Duration::from_secs(5);
 /// `check`, `run`, `diagnosis`, `result`, `summary`, `usage` and `error`.
 pub type OnEvent<'a> = dyn FnMut(&str, &Value) + 'a;
 
+/// Global report selection can bypass entity grounding entirely. Keep the
+/// page in the question in that mode, including when global falls back.
+fn page_context(
+    question: String,
+    about: Option<&crate::assistant::AskAbout>,
+    mode: AskMode,
+    ground_about: bool,
+) -> (String, Option<String>) {
+    match about {
+        Some(page) if ground_about && mode != AskMode::Global => (question, Some(page.iri.clone())),
+        Some(page) => (page.render(&question), None),
+        None => (question, None),
+    }
+}
+
+/// A stored answer and the exact state from which its disclosure record is built.
+/// Policy-bound reads also open independent evidence views for live revalidation.
+/// Only certify those when the live binding stayed unchanged throughout the ask.
+fn stored_ask(
+    server: &McpServer,
+    models: &Models,
+    principal: &Principal,
+    o: &mut AskOptions,
+    on: &mut OnEvent,
+) -> (Value, Option<Arc<sparkles::store::Snapshot>>) {
+    let started = Instant::now();
+    let deadline = o.deadline_at.unwrap_or_else(|| started + o.deadline);
+    let who = principal.clone().on_branch(o.branch.as_deref());
+    let options = sparkles::history::HistoryOptions {
+        deadline: Some(deadline),
+        cancel: o.cancel.clone(),
+    };
+    let ctx = crate::mcp::errors::ErrorContext {
+        timeout_secs: o.deadline.as_secs_f64(),
+        max_timeout_secs: server.cfg().max_timeout.as_secs_f64(),
+        prefix_names: &[],
+        request_id: "ask",
+    };
+    let pinned = match server.pin_ask(&who, &o.dataset, o.at.as_ref(), &options, &ctx) {
+        Ok(pinned) => pinned,
+        Err(e) => {
+            let mut error = e.meta();
+            error["message"] = e.message.into();
+            return (early_error(o, started, error, on), None);
+        }
+    };
+    o.deadline_at = Some(deadline);
+    let out = ask(&pinned, models, principal, o, on);
+    let read = pinned
+        .ask_disclosure_snapshot()
+        .filter(|snap| {
+            if out["result"]["commit"]
+                .as_u64()
+                .is_some_and(|c| c != snap.commit)
+            {
+                return false;
+            }
+            if o.review_policy.is_none() && o.matching_policy.is_none() {
+                return true;
+            }
+            matches!(
+                crate::mcp::tools::selector(None, o.at.as_ref()),
+                Ok(None | Some(sparkles::history::At::Head))
+            ) && pinned.ask_head_unchanged()
+        })
+        .cloned();
+    (out, read)
+}
+
+/// Failures before the pipeline has any steps still finish the event stream.
+fn early_error(o: &AskOptions, started: Instant, error: Value, on: &mut OnEvent) -> Value {
+    let mut usage = json!({
+        "outcome": "error", "inputTokens": 0, "outputTokens": 0,
+        "modelCalls": 0, "failedCalls": 0, "modelMs": 0,
+        "elapsedMs": started.elapsed().as_millis() as u64,
+        "steps": [], "escalations": [], "grounding": null, "draftPair": 0, "tryHarder": false,
+    });
+    if let Some(id) = &o.id {
+        usage["askId"] = id.clone().into();
+    }
+    on("error", &error);
+    on("usage", &usage);
+    json!({"outcome":"error", "error":error, "question":o.question, "dataset":o.dataset,
+           "usage":usage, "attempts":[], "notes":[]})
+}
+
 /// Run one question. The returned object holds `outcome` (`answered`, `empty`,
 /// `clarify`, `unanswerable`, `checked`, `not-run`, `failed` or `error`), and the
 /// `result`, `summary`, `clarify`, `error`, `attempts`, `usage` and `notes` that apply.
@@ -179,9 +266,7 @@ pub fn ask(
                     request_id: "ask",
                 }
                 .engine(error);
-                let failure = error.meta();
-                on("error", &failure);
-                return json!({"outcome":"error","error":failure,"dataset":o.dataset,"question":o.question});
+                return early_error(o, started, error.meta(), on);
             }
         },
     };
@@ -468,6 +553,7 @@ struct Linked {
 #[derive(Default)]
 struct UsageScope {
     named: bool,
+    discovery_failed: bool,
     inferred: String,
 }
 
@@ -1137,7 +1223,7 @@ impl Asking<'_, '_> {
         let (predicates, predicate_head) =
             grounding::balanced_entries(&common, &schema, "predicates", max_predicates);
         // with type hints the linker reads the matched classes, so it runs after the schema
-        let linked = match linked {
+        let mut linked = match linked {
             Some(l) => l,
             None => {
                 let l = self.link_mentions(
@@ -1153,6 +1239,7 @@ impl Asking<'_, '_> {
                 l
             }
         };
+        self.ground_resources(&mut linked, &scope, &mut specific);
         let (stable_classes, rest_classes) = classes.split_at(class_head);
         let (stable_predicates, rest_predicates) = predicates.split_at(predicate_head);
         let shared_classes = shared.classes(stable_classes);
@@ -1281,7 +1368,19 @@ impl Asking<'_, '_> {
             .map(|i| grounding::expanded(i, &link_prefixes))
             .collect();
         let mut clarification_use = String::new();
-        if !small {
+        if small && self.o.about_iri.is_some() {
+            // Keep a small page-specific sample even when the rest of the
+            // predicate inventory is trimmed for the model's context window.
+            let page = &usage_entities[..usage_entities.len().min(1)];
+            let words = crate::mcp::relevance::words(&self.o.question);
+            let prefixes = schema_prefixes.as_object().expect("schema prefix map");
+            let sample = self.predicate_use(&scope, page, &[], &words, prefixes);
+            if !sample.is_empty() {
+                ctx.push_str("\nPage predicates (sample):\n");
+                ctx.push_str(&prompts::cut(&sample, 800));
+                ground_event["predicateUse"] = json!({"entities":page,"classes":[]});
+            }
+        } else if !small {
             let words = crate::mcp::relevance::words(&self.o.question);
             let answer = self.o.clarification.as_deref().and_then(|a| {
                 grounding::answered_iri(a, &link_prefixes)

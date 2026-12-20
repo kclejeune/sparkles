@@ -972,6 +972,21 @@ pub struct AnswerAccess {
     pub info_access: InfoAccess,
 }
 
+/// Enumerate once so that Query and Info capture the same graph inventory.
+struct DisclosureSource<'a> {
+    snap: &'a Arc<sparkles::store::Snapshot>,
+    graphs: sparkles::Result<Vec<sparkles::id::Id>>,
+}
+
+impl<'a> DisclosureSource<'a> {
+    fn new(snap: &'a Arc<sparkles::store::Snapshot>) -> Self {
+        Self {
+            snap,
+            graphs: snap.graph_ids(),
+        }
+    }
+}
+
 /// The Query and Info access record of an ask by `principal` over `snap`.
 pub fn ask_access(
     snap: Option<&Arc<sparkles::store::Snapshot>>,
@@ -985,8 +1000,9 @@ pub fn ask_access(
         Some(b) => format!("{dataset}@{b}"),
         None => dataset.to_string(),
     };
+    let source = snap.map(DisclosureSource::new);
     let mut access = answer_access_for(
-        snap,
+        source.as_ref(),
         principal
             .view(&view_name, crate::auth::Endpoint::Query)
             .as_ref(),
@@ -1003,7 +1019,7 @@ pub fn ask_access(
         crate::auth::Level::Read,
     ) {
         InfoAccess::Footprint(Box::new(answer_access_for(
-            snap,
+            source.as_ref(),
             principal
                 .view(&view_name, crate::auth::Endpoint::Info)
                 .as_ref(),
@@ -1033,14 +1049,21 @@ pub fn answer_access(
     principal: &str,
 ) -> AnswerAccess {
     answer_access_for(
-        snap, view, caller, dataset, branch, principal, "query", false,
+        snap.map(DisclosureSource::new).as_ref(),
+        view,
+        caller,
+        dataset,
+        branch,
+        principal,
+        "query",
+        false,
     )
 }
 
 /// [`answer_access`] for a named endpoint (`"query"` or `"info"`).
 #[allow(clippy::too_many_arguments)]
 fn answer_access_for(
-    snap: Option<&Arc<sparkles::store::Snapshot>>,
+    source: Option<&DisclosureSource<'_>>,
     view: Option<&Arc<sparkles::access::GraphAccess>>,
     caller: &sparkles::access::Caller,
     dataset: &str,
@@ -1051,7 +1074,13 @@ fn answer_access_for(
 ) -> AnswerAccess {
     use crate::graphrag::guard::{CaptureInput, capture, capture_guarded};
     use crate::graphrag::settings::is_guarded;
-    let Some(snap) = snap else {
+    // Missing state and a failed scan are both unknown. A successful empty
+    // scan, in contrast, can prove that only the default graph was visible.
+    let Some(DisclosureSource {
+        snap,
+        graphs: Ok(ids),
+    }) = source
+    else {
         return AnswerAccess {
             footprint: None,
             guarded: Vec::new(),
@@ -1064,9 +1093,12 @@ fn answer_access_for(
     let mut graphs = vec!["default".to_string()];
     let mut guarded = Vec::new();
     let mut describable = true;
-    let ids = snap.graph_ids().unwrap_or_default();
-    for g in ids {
-        let Some(t) = snap.term(g) else { continue };
+    for &g in ids {
+        let Some(t) = snap.term(g) else {
+            // Visibility cannot be established without the graph term.
+            describable = false;
+            break;
+        };
         let oxrdf::Term::NamedNode(n) = &t else {
             // a blank-node graph has no name a footprint can keep
             if bound.as_ref().is_none_or(|v| v.read.allows(Some(&t))) {
@@ -1123,6 +1155,39 @@ fn answer_access_for(
         guarded_footprint,
         branch: branch.map(str::to_string),
         info_access: InfoAccess::Unknown,
+    }
+}
+
+#[test]
+fn incomplete_graph_inventories_never_certify_query_or_info() {
+    let store = sparkles::store::Store::in_memory(Default::default());
+    let snap = store.snapshot();
+    let caller = Principal::local().caller();
+    for endpoint in ["query", "info"] {
+        let capture = |graphs| {
+            answer_access_for(
+                Some(&DisclosureSource {
+                    snap: &snap,
+                    graphs,
+                }),
+                None,
+                &caller,
+                "org",
+                Some("review"),
+                "local",
+                endpoint,
+                false,
+            )
+        };
+        assert!(capture(Ok(vec![])).footprint.is_some());
+        for failed in [
+            capture(Err(sparkles::Error::WriterBusy)),
+            capture(Ok(vec![sparkles::id::Id::UNDEF])),
+        ] {
+            assert!(failed.footprint.is_none(), "{endpoint}");
+            assert!(failed.guarded_footprint.is_none());
+            assert_eq!(failed.branch.as_deref(), Some("review"));
+        }
     }
 }
 

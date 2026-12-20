@@ -192,6 +192,11 @@ def main():
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument("--run", required=True)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument(
+        "--anthropic-cache-diagnostics",
+        action="store_true",
+        help="request cache comparisons against the last successful response per Anthropic model",
+    )
     ap.add_argument("--preflight-only", action="store_true")
     ap.add_argument(
         "--held",
@@ -231,6 +236,8 @@ def main():
         return ledger_command(run, args)
     mod = evaluator_module()
     api = px.APIS[run.get("provider", "anthropic")]
+    if args.anthropic_cache_diagnostics and api is not px.ANTHROPIC:
+        ap.error("--anthropic-cache-diagnostics requires the anthropic provider")
     started = time.monotonic()
     fake = None
     key = None
@@ -243,9 +250,12 @@ def main():
         ]
         fake = FakeAnthropic(qsets, api=api.name)
         upstream, key = fake.upstream(), FAKE_KEY
+        upstream.cache_diagnostics = args.anthropic_cache_diagnostics
     else:
         key = px.take_key(api)
-        upstream = px.HTTPUpstream(key, api=api)
+        upstream = px.HTTPUpstream(
+            key, api=api, cache_diagnostics=args.anthropic_cache_diagnostics
+        )
     # No provider key reaches a child.
     for other in px.APIS.values():
         os.environ.pop(other.key_env, None)
@@ -280,6 +290,7 @@ def main():
         "schema": 1,
         "provider": api.name,
         "dryRun": args.dry_run,
+        "anthropicCacheDiagnostics": args.anthropic_cache_diagnostics,
         "runFileSha256": digest(args.run),
         "binary": run["binary"],
         "binarySha256": run["binarySha256"],

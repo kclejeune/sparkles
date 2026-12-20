@@ -848,6 +848,13 @@ registry error and is not evidence of this feature's implementation.
 
 ## Outcome
 
+### Whole-graph questions in auto mode (item 262)
+
+The scoped draft includes examples of synthesis across communities and contrasts
+them with lists, rankings and counts a single query answers. Exact links and the
+report access check still take precedence. Mock drafts exercise the prompt and
+dispatch. A new accuracy measurement requires a paired evaluation.
+
 Item 1731 proposes optional locality-based retrieval slices alongside the
 existing online GraphRAG and memory paths.
 

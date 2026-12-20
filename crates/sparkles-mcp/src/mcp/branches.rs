@@ -342,6 +342,83 @@ struct HandoffArgs {
     keep: Option<bool>,
 }
 
+/// Preflight only. The tool still checks the live branch under the mutation lock.
+/// Look up branch metadata only after checking the full grants on that branch.
+#[cfg(feature = "auth")]
+pub(super) fn admin_scope_check(
+    server: &McpServer,
+    p: &Principal,
+    full: &Principal,
+    tool: &str,
+    args: &Value,
+) -> Option<impl FnOnce(Instant) -> sparkles::Result<Option<String>> + Send + 'static> {
+    let (dataset, name) = match tool {
+        "delete_branch" => {
+            let a: DeleteArgs = serde_json::from_value(args.clone()).ok()?;
+            (a.dataset, a.name)
+        }
+        "handoff_branch" => {
+            let a: HandoffArgs = serde_json::from_value(args.clone()).ok()?;
+            validate_handoff_recipients(&a.to).ok()?;
+            (a.dataset, a.name)
+        }
+        _ => return None,
+    };
+    let name = name.trim();
+    if !server.offers(tool) || name == MAIN || !sparkles::branch::valid_name(name) {
+        return None;
+    }
+    // A scoped caller may see a single dataset and omit its name.
+    let ds = server
+        .main_dataset(p, dataset.as_deref())
+        .or_else(|_| server.main_dataset(full, dataset.as_deref()))
+        .ok()?;
+    let q = on_branch(&ds.name, name);
+    if full.level(&q) != Some(Level::Admin)
+        || p.level(&q) == Some(Level::Admin)
+        || !full.can_at(&q, Endpoint::Branches, Level::Write)
+    {
+        return None;
+    }
+    let name = name.to_owned();
+    let deleting = tool == "delete_branch";
+    let restricted = full.restricted(&q);
+    let caller = full.id();
+    Some(move |deadline| {
+        let options = sparkles::guard::WriteOptions {
+            deadline: Some(deadline),
+            ..Default::default()
+        };
+        // A handoff only needs the scratch mark. Returning false for every
+        // entry inspects the table without opening stores or reading heads.
+        if !deleting || restricted {
+            let mut eligible = false;
+            ds.store
+                .branches_matching_until(&options, |branch, scratch| {
+                    if branch == name
+                        && let Some(mark) = scratch
+                    {
+                        eligible = if deleting {
+                            mark.allows_participant(&caller)
+                        } else {
+                            mark.creator != caller
+                        };
+                    }
+                    false
+                })?;
+            if !eligible {
+                return Ok(None);
+            }
+        }
+        // Only deletion needs the protection flag. Resolve the store under
+        // the deadline, then read its flag without taking the writer lock.
+        if deleting && !ds.store.branch_until(&name, &options)?.branch_protected() {
+            return Ok(None);
+        }
+        Ok(Some(ds.name.clone()))
+    })
+}
+
 /// When a branch last changed: its last own commit, or its creation when it has none.
 fn last_activity_ms(b: &BranchInfo) -> i64 {
     let own = match (&b.head, &b.from) {

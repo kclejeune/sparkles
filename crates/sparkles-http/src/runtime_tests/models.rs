@@ -2009,3 +2009,45 @@ fn dns_deadline_settles_not_sent_on_initial_hop_and_unknown_on_redirect_hop() {
         "redirect DNS expiry after sent hop must preserve ticket reservation as unknown"
     );
 }
+
+#[test]
+fn cached_openai_input_is_charged_once_across_model_roles() {
+    let mock = MockModel::start(|_, _| {
+        let mut body = mock::openai(r#"{"query":"ASK {}"}"#);
+        body["usage"] = json!({
+            "prompt_tokens":1000, "completion_tokens":10,
+            "prompt_tokens_details":{"cached_tokens":600, "cache_write_tokens":100}
+        });
+        (200, body)
+    });
+    let m = models(
+        json!({"p":{
+            "kind":"openai", "endpoint":mock.url(),
+            "headers":{"X-Sparkles-Upstream":"api.openai.com"},
+            "promptCaching":{"enabled":true},
+            "models":{"gpt-6.2-sol":{"pricing":{"inputPerMTok":2, "outputPerMTok":10}}}
+        }}),
+        &[],
+    );
+    for role in [Role::Draft, Role::Extract, Role::Community] {
+        let answer = m
+            .call(
+                Some(role),
+                &Pair::new("p", "gpt-6.2-sol"),
+                "system",
+                "user",
+                &draft_schema(),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+        let step = answer.record.json();
+        assert_eq!(step["inputTokens"], 300);
+        assert_eq!(step["cacheReadInputTokens"], 600);
+        assert_eq!(step["cacheWriteInputTokens"], 100);
+        assert_eq!(step["budgetTokens"], 495);
+        assert!((answer.record.estimated_cost.unwrap() - 1010.0 / 1e6).abs() < 1e-12);
+    }
+    let provider = &m.describe()["providers"][0];
+    assert_eq!(provider["promptCaching"], json!({"enabled":true}));
+    assert_eq!(provider["models"][0]["pricing"]["cacheReadPerMTok"], 0.1);
+}

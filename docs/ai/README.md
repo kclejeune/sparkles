@@ -31,6 +31,19 @@ Sparkles serves MCP over stdio (`sparkles mcp`), Streamable HTTP (`serve --mcp` 
 
 ### Model providers, grounding, and repair
 
+For exact matches Ask follows up to three visible redirect or alias links, such as
+`wikiPageRedirects` and `aliasOf`, and keeps the original match alongside the target.
+A cycle, multiple targets or an incomplete lookup leaves the match unchanged.
+With `groundAbout` enabled, Ask also uses the page IRI in `about` as an exact
+match and looks up its classes and predicates in local and auto mode. Explicit
+global mode keeps the page suffix. This option defaults to false.
+
+Stored questions use one snapshot across the pipeline. History checks the reader's
+current Query and Info grants against the graphs visible at that snapshot, even
+after a write or a request for an earlier commit. GraphRAG rechecks reports after drafting. If those reports or a separate policy
+view cannot be verified against the snapshot, the stored answer still requires
+unrestricted access.
+
 Sparkles configures Ollama, OpenAI-compatible, and Anthropic providers with named secrets and ordered role lists via `--model-config` and `/$/models` ([API.md](../API.md#model-providers)). Anthropic caches system, grounding, repair, and vocabulary prefixes by default, while OpenAI sends repairs as follow-up turns.
 
 Ask shares the same common schema across questions and lists question matches separately. On large schemas it reserves fewer slots for common terms. It gives lower priority to unlabelled Wikidata items and DUL classes when a labelled class has the same instance count. For predicates with at least 100 triples, Ask shows the two most frequent object kinds and every other kind that accounts for at least 2% of triples. It also keeps IRI, blank node and triple kinds as evidence for joins.
@@ -46,6 +59,15 @@ When the caller can read named graphs, Ask includes a bounded inventory in the s
 The Ask thread is embedded at `/ui/ask` and `Shift+A` ([spec](../specs/C18-natural-language-questions-and-ingest/SPEC.md#61-where-it-lives)). Pages attach active resources and queries as `about` chips, and turns show cited answers, SPARQL, result views, live progress, **Stop**, follow-ups, feedback, and grant-checked **History** ([API.md](../API.md#ask-history)).
 
 ### Ask stage diagnostics
+
+The OpenAI preset enables prompt caching. With
+`RUST_LOG=warn,sparkles::models::cache=debug`, each provider response with complete
+usage reports token counts and a cache hit flag without prompt text. Group by
+provider, model and role to compare Ask, extraction and community summaries.
+The fraction of responses with `cacheHit` measures request hits. Dividing total
+`cacheReadInputTokens` by total `promptTokens` measures the share of input reused.
+The paid evaluation proxy accepts `--anthropic-cache-diagnostics` to request a
+comparison with the previous successful message for the same model.
 
 `RUST_LOG=warn,sparkles::ask::profile=debug` emits bounded JSON stage timings (grounding, schema, linking, community recall, checking, execution, embeddings, vector search) without logging questions, IRIs, prompts, or errors ([ENVIRONMENT.md](../ENVIRONMENT.md#logging-and-opentelemetry)). See [provider accuracy and cost](../benchmarks/natural-language/RESULTS.md#ask-on-the-cheapest-models).
 

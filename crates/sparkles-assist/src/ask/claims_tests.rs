@@ -1270,6 +1270,8 @@ async fn global_answer_filters_by_review_policy_and_resolves_report_identities()
         json!({
             "question": "What are the main themes across the organisation?",
             "mode": "global",
+            "groundAbout": true,
+            "about": {"iri":"urn:page:org"},
             "reviewPolicy": "main",
             "matchingPolicy": "people",
         }),
@@ -1277,6 +1279,12 @@ async fn global_answer_filters_by_review_policy_and_resolves_report_identities()
     .await;
     assert_eq!(out["outcome"], "answered", "{out}");
     assert_eq!(out["mode"], "global", "{out}");
+    assert!(
+        m.requests()[before]
+            .body
+            .to_string()
+            .contains("(about <urn:page:org>)")
+    );
     assert_eq!(out["global"]["selected"], 1, "{out}");
     assert_eq!(out["global"]["reviewPolicy"]["name"], "main", "{out}");
     assert_eq!(out["global"]["reviewPolicy"]["version"], 1, "{out}");
@@ -1452,6 +1460,7 @@ async fn global_answer_filters_by_review_policy_and_resolves_report_identities()
     }
 
     // 3c) mode="auto" routes global questions with reviewPolicy and matchingPolicy to global.
+    let before_scope = m.requests().len();
     let auto_global = ask(
         &app,
         json!({
@@ -1464,6 +1473,12 @@ async fn global_answer_filters_by_review_policy_and_resolves_report_identities()
     .await;
     assert_eq!(auto_global["outcome"], "answered", "{auto_global}");
     assert_eq!(auto_global["mode"], "global", "{auto_global}");
+    let scoped = m.requests()[before_scope].body.to_string();
+    assert!(
+        scoped.contains("What themes run through the dataset?")
+            && scoped.contains("How many people are there?"),
+        "{scoped}"
+    );
     assert_eq!(auto_global["global"]["reviewPolicy"]["name"], "main");
     assert_eq!(auto_global["resolution"]["policy"], "people");
     assert_eq!(auto_global["reports"][0]["iri"], "urn:r:main");
@@ -2590,6 +2605,17 @@ async fn auto_ask_handles_draft_time_report_disappearance_and_replacement() {
     .await;
     assert_eq!(replaced_out["outcome"], "answered", "{replaced_out}");
     assert_eq!(replaced_out["mode"], "global", "{replaced_out}");
+    let history = crate::assistant::history_of(&st, &state_ds).unwrap();
+    let record = history
+        .iter()
+        .find(|r| r.id == replaced_out["usage"]["askId"])
+        .unwrap();
+    let access = record.access.as_ref().unwrap();
+    assert!(access.footprint.is_none() && access.guarded_footprint.is_none());
+    assert!(
+        matches!(&access.info_access, crate::assistant::InfoAccess::Footprint(info)
+        if info.footprint.is_none() && info.guarded_footprint.is_none())
+    );
     let all_reqs = m.requests();
     let map_req = all_reqs[before..]
         .iter()

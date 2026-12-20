@@ -58,6 +58,7 @@ export type ProviderPreset = {
   model: string;
   /** The options of that model's entry, the settings the Ask comparison measured. */
   modelOptions: JsonObject;
+  promptCaching?: JsonObject;
 };
 
 export const PROVIDER_PRESETS = presets as readonly ProviderPreset[];
@@ -282,6 +283,7 @@ export function modelFields(k: SettingsKind | null): FieldDef[] {
       group: providerGroup(name),
     };
     for (const d of fieldsOf(PROVIDER_SCHEMA, ['providers', name], ctx)) {
+      if (ctx.kind === 'openai' && d.path.endsWith('.promptCaching.enabled')) d.fallback = false;
       if (d.type === 'map') d.keyLabel = 'model';
       if (d.type === 'pairs') d.keyLabel = 'header';
       if (d.type === 'list') d.emptyText = 'No models allowed.';
@@ -403,6 +405,8 @@ export function newProviderPatch(
   if (secret) provider.apiKey = { secret };
   // an empty entry would vanish in the merge, so it states the default level
   const preset = PROVIDER_PRESETS.find((p) => p.name === input.preset);
+  if (preset?.promptCaching && preset.kind === input.kind && preset.endpoint === endpoint)
+    provider.promptCaching = { ...preset.promptCaching };
   const options = preset && preset.model === model ? preset.modelOptions : {};
   if (model) provider.models = { [model]: { structuredOutput: 'auto', ...options } };
   return { patch: { providers: { [name]: provider } } };

@@ -24,6 +24,11 @@ With evidence enabled, `mode: "claims"` ([spec](../specs/C25-evidence-and-assess
 
 Sparkles clusters a projection with Leiden and runs the `community` role to generate cited hierarchical summaries ([spec](../specs/C22-graph-rag-community-summaries.md), [USAGE.md](../USAGE.md#community-reports-graphrag), [API.md](../API.md#graphrag)). Reading reports requires grants covering the build footprint; policy-scoped reports require unrestricted read access.
 
+In `auto` mode the draft prompt asks for global scope for themes, gaps and
+relationships across communities. A count or ranking that one query can answer
+stays local even when it covers the whole dataset. An exact entity link selects
+local mode before the draft.
+
 Builds honor query, spill, daily, and per-build token budgets; `refresh.mode: auto` updates changed communities only. Under `reviewPolicy`, reports read the accepted projection, attach `prov:used` links to claims/decisions/child reports, refresh on evidence or policy changes, and mark deferred reports `stale` when a daily budget stops a run over ended claims or decisions ([spec](../specs/C25-evidence-and-assessments.md#reports-on-accepted-evidence)).
 
 ![Communities tab treemap sized by members and coloured by report status](../images/communities-map.png)

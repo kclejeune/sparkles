@@ -1305,12 +1305,27 @@ pub fn send_admitted_cancellable(
         // the usage settles the reservation whatever the content holds, and publishes its
         // incremental rounded budget delta to the provider cap immediately while `slot`
         // is still held (before any retry handoff or return).
-        let body_usage = serde_json::from_slice::<Value>(&posted.body)
-            .ok()
-            .map(|v| read_usage(p.kind, &v, ttl).0)
+        let (body_usage, complete) = serde_json::from_slice::<Value>(&posted.body)
+            .map(|v| read_usage(p.kind, &v, ttl))
             .unwrap_or_default();
         if let Some(tk) = ticket {
-            tk.settle(usage_of(p.kind, &posted.body, ttl));
+            tk.settle(complete.then_some(body_usage));
+        }
+        // One observation per provider response, including retries. Keep
+        // prompt content and routing keys out of the diagnostic stream.
+        if complete {
+            let written = body_usage
+                .cache_write_5m
+                .saturating_add(body_usage.cache_write_1h);
+            let total = body_usage
+                .input
+                .saturating_add(written)
+                .saturating_add(body_usage.cache_read);
+            tracing::debug!(target: "sparkles::models::cache",
+                provider = name, model = %req.model, role = req.role.map(Role::as_str).unwrap_or("probe"),
+                inputTokens = body_usage.input, cacheWriteInputTokens = written,
+                cacheReadInputTokens = body_usage.cache_read, promptTokens = total,
+                cacheHit = body_usage.cache_read > 0, "prompt cache usage");
         }
         if body_usage != Usage::default()
             && let Some(publish) = on_budget

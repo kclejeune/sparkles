@@ -739,6 +739,16 @@ impl Tools<'_> {
         deadline: Instant,
     ) -> Result<super::pins::ReadPin, ToolError> {
         let sel = selector(at_commit, at)?;
+        if let Some(pin) = &self.server.ask_read {
+            if !Arc::ptr_eq(&pin.dataset, ds) {
+                return Err(ToolError::new(
+                    "unknown-dataset",
+                    404,
+                    "the ask dataset changed",
+                ));
+            }
+            return Ok(pin.read.clone());
+        }
         let ho = HistoryOptions {
             cancel: Some(self.call.cancel.clone()),
             deadline: Some(deadline),
@@ -1654,7 +1664,8 @@ impl Tools<'_> {
                 }
                 let paging = if !ordered {
                     render::Paging::Unavailable("unstable-order")
-                } else if a.cursor_reserved
+                } else if self.server.ask_read.is_some()
+                    || a.cursor_reserved
                     || render.omit_commit
                     || render.omit_elapsed_ms
                     || full

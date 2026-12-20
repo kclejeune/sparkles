@@ -1293,7 +1293,7 @@ impl Models {
                                 "inputPerMTok": number(pr.input_per_m_tok),
                                 "outputPerMTok": number(pr.output_per_m_tok),
                             });
-                            if p.cache_ttl().is_some() {
+                            if p.cache_ttl().is_some() || p.kind == Kind::Openai {
                                 j["pricing"]["cacheWritePerMTok"] = number(pr.cache_write_5m());
                                 j["pricing"]["cacheWrite1hPerMTok"] = number(pr.cache_write_1h());
                                 j["pricing"]["cacheReadPerMTok"] = number(pr.cache_read());
@@ -1368,6 +1368,9 @@ impl Models {
                         Some(t) => json!({ "enabled": true, "ttl": t.as_str() }),
                         None => json!({ "enabled": false }),
                     };
+                }
+                if p.kind == Kind::Openai {
+                    j["promptCaching"] = json!({ "enabled": p.follows_up() });
                 }
                 if let Some(t) = p.budget.and_then(|b| b.tokens_per_day) {
                     let used = self.runtime.get(name).map_or(0, |rt| {
