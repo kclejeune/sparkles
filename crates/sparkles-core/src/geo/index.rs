@@ -618,6 +618,45 @@ fn over_budget(limit: u64, requested: u64) -> Error {
     })
 }
 
+// Startup may have only SPO locally. Filtering SPO by a single predicate
+// preserves the subject/object/graph order of the corresponding PSO prefix.
+fn predicate_rows(
+    snap: &Snapshot,
+    pred: u64,
+    ctl: &BuildCtl<'_>,
+    mut visit: impl FnMut(Key),
+) -> Result<()> {
+    let spo = snap.perm(Perm::Pso).has_cold_ranges();
+    let perm = snap.perm(if spo { Perm::Spo } else { Perm::Pso });
+    let prefix = [pred];
+    perm.for_each_range(&snap.cache, if spo { &[] } else { &prefix }, |b, s, e| {
+        if (ctl.cancel)() {
+            return Err(Error::Cancelled);
+        }
+        for i in s..e {
+            let mut key = b.key(i);
+            if spo {
+                if key[1] != pred {
+                    continue;
+                }
+                key.swap(0, 1);
+            }
+            visit(key);
+        }
+        Ok(())
+    })
+}
+
+fn predicate_count(snap: &Snapshot, pred: u64, ctl: &BuildCtl<'_>) -> Result<u64> {
+    let pso = snap.perm(Perm::Pso);
+    if !pso.has_cold_ranges() {
+        return pso.count(&snap.cache, &[pred]);
+    }
+    let mut count = 0;
+    predicate_rows(snap, pred, ctl, |_| count += 1)?;
+    Ok(count)
+}
+
 /// Build the base of `snap`'s generation: rows of the configured predicates in the
 /// generation's own index (not the delta), their literals parsed in parallel blocks
 /// (or taken from the previous generation's column, `reuse`), and the packed tree.
@@ -633,7 +672,6 @@ pub(crate) fn build_base(
     let t0 = std::time::Instant::now();
     set_progress(ctl.progress, 0.0);
     let mut base = GeoBase::empty(snap, cfg);
-    let perm = snap.perm(Perm::Pso);
     // the base vocabulary ids of the configured predicates
     let mut preds: Vec<(u64, u16)> = Vec::new();
     for (i, iri) in cfg.predicates.iter().enumerate() {
@@ -643,7 +681,7 @@ pub(crate) fn build_base(
     }
     let mut n = 0u64;
     for &(p, _) in &preds {
-        n += perm.count(&snap.cache, &[p])?;
+        n += predicate_count(snap, p, ctl)?;
     }
     // rows alone must fit (the parsed geometries are checked as they come)
     let row_bytes = std::mem::size_of::<Row>() as u64;
@@ -669,23 +707,16 @@ pub(crate) fn build_base(
     let mut rows: Vec<Row> = Vec::with_capacity(n as usize);
     for &(p, slot) in &preds {
         let si = usize::from(slot);
-        perm.for_each_range(&snap.cache, &[p], |b, s, e| {
-            if (ctl.cancel)() {
-                return Err(Error::Cancelled);
+        predicate_rows(snap, p, ctl, |k| {
+            if lookup.graph(Id(k[3]), snap, cfg) {
+                total_in_scope[si] += 1;
+                rows.push(Row {
+                    s: k[1],
+                    p: k[0],
+                    o: k[2],
+                    g: k[3],
+                });
             }
-            for i in s..e {
-                let k = b.key(i);
-                if lookup.graph(Id(k[3]), snap, cfg) {
-                    total_in_scope[si] += 1;
-                    rows.push(Row {
-                        s: k[1],
-                        p: k[0],
-                        o: k[2],
-                        g: k[3],
-                    });
-                }
-            }
-            Ok(())
         })?;
     }
     set_progress(ctl.progress, 0.1);
@@ -837,26 +868,17 @@ fn base_pairs(
         return Ok((Vec::new(), Vec::new()));
     };
     let (lat_p, long_p) = (lat.0, long.0);
-    let perm = snap.perm(Perm::Pso);
     // Coordinate rows, sorted ids and the numeric lookup table.
-    let coordinates = perm
-        .count(&snap.cache, &[lat_p])?
-        .saturating_add(perm.count(&snap.cache, &[long_p])?);
+    let coordinates =
+        predicate_count(snap, lat_p, ctl)?.saturating_add(predicate_count(snap, long_p, ctl)?);
     admit(coordinates.saturating_mul(112))?;
     // `[s, g, o]` of a predicate's quads in scope, sorted
     let read = |p: u64| -> Result<Vec<[u64; 3]>> {
         let mut v = Vec::new();
-        perm.for_each_range(&snap.cache, &[p], |b, s, e| {
-            if (ctl.cancel)() {
-                return Err(Error::Cancelled);
+        predicate_rows(snap, p, ctl, |k| {
+            if lookup.graph(Id(k[3]), snap, cfg) {
+                v.push([k[1], k[3], k[2]]);
             }
-            for i in s..e {
-                let k = b.key(i);
-                if lookup.graph(Id(k[3]), snap, cfg) {
-                    v.push([k[1], k[3], k[2]]);
-                }
-            }
-            Ok(())
         })?;
         v.sort_unstable();
         Ok(v)

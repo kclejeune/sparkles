@@ -457,3 +457,27 @@ fn identical_cold_members_check_and_clone_to_distinct_files() {
         }
     }
 }
+
+#[cfg(feature = "geo")]
+#[test]
+fn geo_recovery_rebuilds_from_resident_spo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    let mut options = opts(&tier);
+    options.geo_files = false;
+    let store = Store::open(&root, options.clone()).unwrap();
+    update(&store, r#"INSERT DATA { <urn:s> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(1 2)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> }"#, &Default::default()).unwrap();
+    store.compact_with(&compact()).unwrap();
+    assert_eq!(files(&current(&root), "tier").len(), 6);
+    store.enable_geo(Default::default()).unwrap();
+    drop(store);
+    tier.evict().unwrap();
+    backend.gets.store(0, SeqCst);
+    let store = Store::open(&root, options).unwrap();
+    let status = store.wait_geo().unwrap();
+    assert_eq!(status.state.as_str(), "ready");
+    assert_eq!(status.rows.base, 1);
+    assert_eq!(backend.gets.load(SeqCst), 0);
+}

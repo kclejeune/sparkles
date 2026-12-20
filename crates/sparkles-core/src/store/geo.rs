@@ -606,6 +606,9 @@ impl Store {
         let spawned = std::thread::Builder::new()
             .name("geo-build".into())
             .spawn(move || {
+                // Recovery, including derived-index fallback, must stay local
+                // even if tier publication races the first scan.
+                let _local = load.then(super::tier::LocalOnly::enter);
                 let superseded = || {
                     idx.retired.load(Ordering::SeqCst)
                         || idx.epoch() != epoch
