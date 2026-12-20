@@ -197,3 +197,22 @@ test('a deleted selection leaves the pinned tree usable', async ({ page }) => {
     'wide parent',
   );
 });
+
+test('a direct reveal beyond the first page keeps its disclosure control', async ({ page }) => {
+  await page.route('**/$/ontology/deep/hierarchy?*', async (route) => {
+    const u = new URL(route.request().url());
+    if (u.searchParams.get('iri') !== DEEP + 'W1045') return route.continue();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.node.children = 1;
+    json.total = 1;
+    json.children = [{ ...json.node, iri: DEEP + 'Nested', label: 'Nested row', children: 0 }];
+    await route.fulfill({ response, json });
+  });
+  await page.goto(url('W1045'));
+  const selected = tree(page).getByRole('treeitem', { selected: true });
+  await expect(selected).toBeVisible();
+  await expect(selected).toHaveAttribute('aria-expanded', 'false', { timeout: 3000 });
+  await selected.getByRole('button', { name: /Expand/ }).click();
+  await expect(tree(page).getByRole('button', { name: 'Nested row', exact: true })).toBeVisible();
+});

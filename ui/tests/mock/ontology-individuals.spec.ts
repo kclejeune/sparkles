@@ -283,11 +283,9 @@ test('historical inferred hits and their memberships share a scope and open the 
   await expect(row).toBeVisible();
   await expect(page.getByText(/stale materialized inferences/)).toBeVisible();
   expect(requests.length).toBe(2);
-  for (const request of requests)
-    expect(Object.fromEntries(request.searchParams)).toMatchObject({
-      at: 'commit:99',
-      inferences: 'true',
-    });
+  for (const request of requests) expect(request.searchParams.get('at')).toBe('commit:99');
+  expect(requests[0].searchParams.get('inferences')).toBe('true');
+  expect(requests[1].searchParams.has('inferences')).toBe(false);
   await row.click();
   await expect(page).toHaveURL(
     (url) =>

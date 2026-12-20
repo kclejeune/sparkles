@@ -827,7 +827,14 @@
   let policyReady = $state(false);
   let createScope = $state('');
   $effect(() => {
-    if (createScope !== JSON.stringify([target, graph]) || readonly) createOpen = false;
+    if (
+      createScope !== JSON.stringify([target, graph]) ||
+      !canWrite ||
+      protectedBranch ||
+      at ||
+      (noHead && !reserved)
+    )
+      createOpen = false;
   });
   let createKind = $state<'concept' | 'scheme' | 'collection'>('concept');
   let createAt = $state<Place>(null);
@@ -1730,7 +1737,11 @@
         label={createLabel}
         bind:ready={policyReady}
         bind:reserved
-        refresh={loadAll}
+        refresh={async () => {
+          await loadAll();
+          if (loadError || loading || !head?.etag)
+            throw new Error(loadError ?? 'The current graph revision could not be confirmed.');
+        }}
       />
     {/if}
     {#if policyReady && !reserved}

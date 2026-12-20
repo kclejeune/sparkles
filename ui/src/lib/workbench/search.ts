@@ -2,7 +2,8 @@ import { json } from '$lib/api';
 import type { EntitySearch, searchEntities as shellSearch } from '$lib/entity-search';
 import { iriForm } from '$lib/iri-form.svelte';
 
-type SearchOptions = NonNullable<Parameters<typeof shellSearch>[2]> & {
+type SearchOptions = Omit<NonNullable<Parameters<typeof shellSearch>[2]>, 'graph'> & {
+  graph?: string | null | string[];
   at?: string | null;
   inferences?: boolean;
 };
@@ -23,7 +24,9 @@ export async function searchEntities(target: string, q: string, options: SearchO
   const lang = options.lang ?? iriForm.languages;
   if (lang.length) p.set('lang', lang.join(','));
   if (options.kind?.length) p.set('kind', options.kind.join(','));
-  if (options.graph !== undefined) p.set('graph', options.graph ?? 'default');
+  if (Array.isArray(options.graph)) {
+    for (const graph of options.graph) p.append('graph', graph);
+  } else if (options.graph !== undefined) p.set('graph', options.graph ?? 'default');
   if (options.imports === false) p.set('imports', 'false');
   if (options.offset) p.set('offset', String(options.offset));
   if (options.at) p.set('at', options.at);

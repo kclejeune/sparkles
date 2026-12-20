@@ -576,3 +576,51 @@ test('names a shape in the preview change set by its sh:name', async ({ page, re
   await expect(dialog.locator('.cs-group .subject').first()).toHaveText('Other');
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
 });
+
+test('a branch permission refresh preserves a dirty shape and its pending fields', async ({
+  page,
+  request,
+}) => {
+  const ds = await setup(request);
+  const branch = 'draft';
+  expect((await request.post('/$/branches/' + ds, { data: { name: branch } })).ok()).toBe(true);
+  let refreshed = false;
+  await page.route(/\/\$\/whoami(\?|$)/, (route) => {
+    const b = new URL(route.request().url()).searchParams.get('branch') ?? 'main';
+    return route.fulfill({
+      json: {
+        branch: b,
+        authEnabled: true,
+        principal: { kind: 'token', name: 'curator' },
+        method: 'bearer',
+        server: [],
+        datasets: { [ds]: b === branch ? 'write' : 'read' },
+        canMintTokens: refreshed,
+      },
+    });
+  });
+  await open(page, ds, branch);
+  await changeCount(page, '2');
+  const preview = page.getByRole('button', { name: 'Preview commit', exact: true });
+  await expect(preview).toBeEnabled();
+  const input = page.getByRole('textbox', { name: 'minCount value 1', exact: true });
+  await input.fill('3');
+  refreshed = true;
+  const reply = page.waitForResponse('**/$/whoami?branch=draft');
+  await page.evaluate(
+    async (path) => (await import(/* @vite-ignore */ path)).auth.load(),
+    '/ui/src/lib/auth.svelte.ts',
+  );
+  await (await reply).finished();
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  await expect(input).toHaveValue('3', { timeout: 3000 });
+  await page.getByRole('button', { name: 'Apply minCount', exact: true }).click();
+  await expect(preview).toBeEnabled();
+  await page.getByRole('button', { name: 'Undo draft', exact: true }).click();
+  await expect(input).toHaveValue('2');
+});

@@ -1,5 +1,5 @@
 import * as api from '$lib/api';
-import { validIri, type AxiomItem, type Selection } from '$lib/ontology';
+import { isPreview, validIri, type AxiomItem, type Selection } from '$lib/ontology';
 import type { WritePreview } from '$lib/validation-overlay';
 
 export type Refactor = 'rename' | 'merge' | 'deprecate' | 'delete' | 'move';
@@ -16,7 +16,11 @@ export function refactorBody(
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
-    if (!axioms.length || !validIri(destination) || graph === destination)
+    if (
+      !axioms.length ||
+      (destination !== 'default' && !validIri(destination)) ||
+      scope.graph === destination
+    )
       throw new Error('Enter a different target graph and at least one axiom.');
     return { ...scope, refactor: { op, target: destination, axioms } };
   }
@@ -39,15 +43,28 @@ export const post = (data: unknown, signal?: AbortSignal) => ({
   body: JSON.stringify(data),
   signal,
 });
-export function refactor(plan: Plan, dry: boolean, signal?: AbortSignal) {
+export async function refactor(plan: Plan, dry: boolean, signal?: AbortSignal) {
   const opts = post(plan.body, signal);
-  return api.json<WritePreview | Record<string, unknown>>(
-    endpoint(plan.target) + '/axioms?' + (dry ? 'dryRun=true&changes=50' : 'receipt=true'),
-    {
-      ...opts,
-      headers: { ...opts.headers, 'If-Match': plan.etag },
-    },
-  );
+  try {
+    return await api.json<WritePreview | Record<string, unknown>>(
+      endpoint(plan.target) + '/axioms?' + (dry ? 'dryRun=true&changes=50' : 'receipt=true'),
+      {
+        ...opts,
+        headers: { ...opts.headers, 'If-Match': plan.etag },
+      },
+    );
+  } catch (e) {
+    if (
+      dry &&
+      e instanceof api.ApiError &&
+      [412, 422, 507].includes(e.status) &&
+      isPreview(e.body)
+    ) {
+      // A refused response can show the proposed diff but can never authorize apply.
+      return { ...e.body, wouldCommit: false };
+    }
+    throw e;
+  }
 }
 
 export type DocumentResult = { manchester: string; ofn: string; axioms: AxiomItem[] };

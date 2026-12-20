@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as api from '$lib/api';
 import { structuredAxiom } from '$lib/browse/structured';
-import { refactorBody } from './review';
+import { refactor, refactorBody } from './review';
 import { selectionPath, withSelection } from './path';
-import { incoming, PagedConceptTree } from './thesaurus';
+import { conceptSearch, incoming, PagedConceptTree } from './thesaurus';
 import { searchEntities, inferenceNotice } from './search';
 import { reserve } from './catalog';
 import type { Hierarchy } from '$lib/browse';
@@ -32,6 +32,65 @@ describe('ontology review', () => {
       axioms: ['a', 'b'],
     });
     expect(() => refactorBody('urn:g', 'move', '', 'urn:g', 'a')).toThrow();
+  });
+  it('moves axioms to the default graph only from a named source', () => {
+    expect(refactorBody('urn:g', 'move', '', 'default', 'a').refactor).toEqual({
+      op: 'move',
+      target: 'default',
+      axioms: ['a'],
+    });
+    expect(() => refactorBody(null, 'move', '', 'default', 'a')).toThrow();
+  });
+  it.each([412, 422, 507])(
+    'retains the %i dry-run report but propagates an apply error',
+    async (status) => {
+      const plan = {
+        target: 'd',
+        etag: '"rev"',
+        commit: 8,
+        body: refactorBody(null, 'delete', 'urn:A', '', ''),
+      };
+      const report = {
+        dryRun: true,
+        error: 'Rejected',
+        head: 9,
+        outcome: 'refused',
+        wouldCommit: false,
+        changes: { total: 1, quads: [] },
+        validation: { status: 'failed', blocking: 1 },
+      };
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockImplementation(() => Response.json(report, { status })),
+      );
+      await expect(refactor(plan, true)).resolves.toEqual(report);
+      await expect(refactor(plan, false)).rejects.toMatchObject({ status });
+    },
+  );
+  it('searches remote SKOS graphs and checks scheme membership in the same dataset', async () => {
+    const select = vi
+      .spyOn(api, 'select')
+      .mockResolvedValueOnce([{ g: { type: 'uri', value: 'urn:remote' } }])
+      .mockResolvedValueOnce([{ c: { type: 'uri', value: 'urn:hit' } }]);
+    const fetch = vi.fn().mockResolvedValue(
+      Response.json({
+        commit: 8,
+        results: [{ iri: 'urn:hit', match: { text: 'River' } }],
+        next: null,
+      }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    const result = await conceptSearch('other', 'river', {
+      graph: '*',
+      scheme: 'urn:scheme',
+      signal: new AbortController().signal,
+    });
+    expect(
+      new URL(fetch.mock.calls[0][0], 'http://localhost').searchParams.getAll('graph'),
+    ).toEqual(['default', 'urn:remote']);
+    expect(select.mock.calls[0][0]).toBe('other');
+    expect(select.mock.calls[1][1]).toContain('<urn:scheme>');
+    expect(result.hits[0]?.iri).toBe('urn:hit');
   });
   it('keeps a multi-parent path separate from page cursors', () => {
     const h = {

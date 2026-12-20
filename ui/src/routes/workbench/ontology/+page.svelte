@@ -727,6 +727,7 @@
     error?: string;
     absent?: boolean;
     resultLabels?: Map<string, Lit[]>;
+    inferred?: boolean;
   } | null>(null);
   // the dataset, branch and graph the filtered tree was read in
   let filteredIn = '';
@@ -742,6 +743,7 @@
     const individualCommit = k === 'NamedIndividual' ? (summary?.commit ?? null) : null;
     const at = searchAt ?? (individualCommit == null ? null : 'commit:' + individualCommit);
     const inferences = searchInferences;
+    const unrestricted = !access.restricted;
     const scope = `${scopeTarget}\u0000${scopeGraph ?? ''}\u0000${scopeImports}\u0000${importsRev}\u0000${langs.join(',')}\u0000${individualCommit ?? ''}`;
     if (scope !== filteredIn) {
       // another dataset, branch or graph must not keep showing the last scope's hits
@@ -768,6 +770,27 @@
         });
         if (ctl.signal.aborted) return;
         searchStatus = inferences ? inferenceNotice(r) : '';
+        const materialized =
+          inferences &&
+          unrestricted &&
+          kind !== 'annotationProperty' &&
+          r.inferences?.included === true &&
+          r.inferences.stale === false;
+        let inferred = false;
+        let fallback = false;
+        async function expand<T>(read: (include: boolean) => Promise<T>) {
+          if (materialized) {
+            try {
+              const value = await read(true);
+              inferred = true;
+              return value;
+            } catch (e) {
+              if (ctl.signal.aborted || !(e instanceof api.ApiError) || e.status === 401) throw e;
+              fallback = true;
+            }
+          }
+          return read(false);
+        }
         const resultLabels = searchAt || inferences ? new Map<string, Lit[]>() : undefined;
         function collect(nodes: Name[]) {
           if (!resultLabels) return takeNames(nodes);
@@ -778,19 +801,22 @@
         if (kind === 'individual') {
           const results = await Promise.allSettled(
             r.results.map((h) =>
-              fetchIndividuals(
-                scopeTarget,
-                { graph: scopeGraph, imports: scopeImports, inferences },
-                {
-                  iri: h.iri,
-                  at: at ?? undefined,
-                  lang: langs,
-                },
-                ctl.signal,
+              expand((include) =>
+                fetchIndividuals(
+                  scopeTarget,
+                  { graph: scopeGraph, imports: scopeImports, inferences: include },
+                  {
+                    iri: h.iri,
+                    at: at ?? undefined,
+                    lang: langs,
+                  },
+                  ctl.signal,
+                ),
               ),
             ),
           );
           if (ctl.signal.aborted) return;
+          if (fallback) searchStatus += ' Some matches use asserted memberships.';
           const pages: Awaited<ReturnType<typeof fetchIndividuals>>[] = [];
           const errors: string[] = [];
           let absent = false;
@@ -823,6 +849,7 @@
             text,
             tree: buildTree(ids, edges),
             resultLabels,
+            inferred,
             absent,
             ...(errors.length
               ? { error: `Some matching entities could not be read. ${errors[0]}` }
@@ -830,27 +857,46 @@
           };
           return;
         }
-        const answers = await Promise.all(
+        const paths = await Promise.allSettled(
           r.results.map((h) =>
-            fetchHierarchy(
-              scopeTarget,
-              {
-                graph: scopeGraph,
-                imports: scopeImports,
-                at: at ?? (inferences ? 'commit:' + r.commit : null),
-                inferences,
-              },
-              { kind, iri: h.iri, ancestors: true, limit: 1 },
-              ctl.signal,
+            expand((include) =>
+              fetchHierarchy(
+                scopeTarget,
+                {
+                  graph: scopeGraph,
+                  imports: scopeImports,
+                  at: at ?? (inferences ? 'commit:' + r.commit : null),
+                  inferences: include,
+                },
+                { kind, iri: h.iri, ancestors: true, limit: 1 },
+                ctl.signal,
+              ),
             ),
           ),
         );
         if (ctl.signal.aborted) return;
-        if ((at || inferences) && answers.some((a) => a.commit !== r.commit))
-          throw new Error('A matching entity was read from another revision.');
-        for (const a of answers)
-          collect([...(a.node ? [a.node] : []), ...(a.ancestors?.nodes ?? [])]);
-        filtered = { text, tree: filteredTree(answers), resultLabels };
+        if (fallback) searchStatus += ' Some matches use asserted paths.';
+        const answers: Awaited<ReturnType<typeof fetchHierarchy>>[] = [];
+        const errors: string[] = [];
+        for (const path of paths) {
+          if (path.status === 'rejected') errors.push(api.errorMessage(path.reason));
+          else if ((at || inferences) && path.value.commit !== r.commit)
+            errors.push('A matching entity was read from another revision.');
+          else {
+            const a = path.value;
+            collect([...(a.node ? [a.node] : []), ...(a.ancestors?.nodes ?? [])]);
+            answers.push(a);
+          }
+        }
+        filtered = {
+          text,
+          tree: filteredTree(answers),
+          resultLabels,
+          inferred,
+          ...(errors.length
+            ? { error: 'Some matching entities could not be read. ' + errors[0] }
+            : {}),
+        };
       } catch (e) {
         if (!ctl.signal.aborted)
           filtered = { text, tree: filteredTree([]), error: api.errorMessage(e) };
@@ -904,7 +950,12 @@
         signal,
       );
       if (signal.aborted || answer.commit !== commit || !answer.node) return [];
-      takeNames([answer.node, ...(answer.ancestors?.nodes ?? [])]);
+      const nodes = [answer.node, ...(answer.ancestors?.nodes ?? [])];
+      takeNames(nodes);
+      // Keep disclosure controls for selected rows outside the sibling page.
+      const counts = { ...lt.counts };
+      for (const node of nodes) counts[node.iri] = node.children;
+      lt.counts = counts;
       const shown = selectionPath(answer, iri);
       path = shown;
       const ancestors = [...shown.keys()].filter(Boolean);
@@ -2338,7 +2389,7 @@
                         {#if filtered.tree.roots.length}
                           <OntoTree
                             bind:this={assertedTreeRef}
-                            label="{KIND_LABEL[kindTab]} ({searchInferences
+                            label="{KIND_LABEL[kindTab]} ({filtered.inferred
                               ? 'including inferences'
                               : 'asserted'})"
                             roots={filtered.tree.roots}
@@ -2876,7 +2927,7 @@
       <label class="f grow">
         <span>Label</span>
         <!-- svelte-ignore a11y_autofocus -->
-        <input class="input" bind:value={createLabel} autofocus required />
+        <input class="input" bind:value={createLabel} autofocus required={!reserved} />
       </label>
       <label class="f">
         <span>Language</span>
@@ -2895,7 +2946,15 @@
         label={createLabel}
         bind:ready={policyReady}
         bind:reserved
-        refresh={loadAll}
+        refresh={async () => {
+          await loadAll();
+          if (loadError || loading || !etag)
+            throw new Error(
+              loadError
+                ? api.errorMessage(loadError)
+                : 'The current graph revision could not be confirmed.',
+            );
+        }}
       />
     {/if}
     {#if policyReady && !reserved}

@@ -50,7 +50,7 @@
         body: refactorBody(graph, op, source.trim(), replacement.trim(), text),
       };
       const result = await refactor(plan, true, ctl.signal);
-      if (!isPreview(result) || result.head !== plan.commit)
+      if (!isPreview(result) || (result.wouldCommit && result.head !== plan.commit))
         throw new Error('The preview did not confirm this revision. Refresh the ontology.');
       preview = { plan, result };
     } catch (e) {
@@ -113,7 +113,7 @@
         >Source IRI<input class="input mono" required bind:value={source} /></label
       >{/if}
     {#if op !== 'delete'}<label
-        >{op === 'move' ? 'Target graph IRI' : 'Replacement IRI'}<input
+        >{op === 'move' ? 'Target graph IRI or default' : 'Replacement IRI'}<input
           class="input mono"
           required
           bind:value={replacement}
@@ -145,6 +145,22 @@
       maxHeight={280}
       ds={target}
     />{/if}
+  {#if p.head !== preview.plan.commit}
+    <p class="warn-text">
+      The server is at commit {p.head}. Refresh before making another preview.
+    </p>
+    <button class="btn" onclick={refresh}>Refresh ontology</button>
+  {/if}
+  {#if p.validation}
+    <details>
+      <summary
+        >Write validation · {p.validation.status ?? 'checked'}{p.validation.blocking != null
+          ? ' · ' + p.validation.blocking + ' blocking'
+          : ''}</summary
+      >
+      <pre>{JSON.stringify(p.validation, null, 2)}</pre>
+    </details>
+  {/if}
   {#if p.error}<p role="alert">{p.error}</p>{/if}
   <div>
     <button class="btn" disabled={busy} onclick={() => (preview = undefined)}>Back to edit</button>
@@ -163,6 +179,12 @@
   <button class="btn" onclick={refresh}>Refresh ontology</button>{/if}
 
 <style>
+  pre {
+    max-height: 20rem;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
   fieldset,
   label {
     display: grid;

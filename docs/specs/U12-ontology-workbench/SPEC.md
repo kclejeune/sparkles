@@ -222,7 +222,9 @@ The [Review tab](../../visualization/ontology-workbench.md#ontology-review)
 connects the v1 tools of item 457. Document conversion displays canonical
 Manchester and functional syntax and previews adding the parsed axioms.
 Refactoring pins rename, merge, deprecate, delete and move requests to the
-dry run's graph and tag. Semantic comparison lists effectual, ineffectual
+dry run's graph and tag. Refused previews retain their validation report
+and proposed changes. Moves accept a named graph or the default graph.
+Semantic comparison lists effectual, ineffectual
 and unknown changes between commits of one branch. The diagram pages the
 relationships around one entity and reads observed counts at the diagram
 commit. Classification selects the native engine or an installed DL adapter.
@@ -287,7 +289,9 @@ triple limit after the structure it replaces is collected. It retains at most 30
 explicit sample nodes, displays at most 100 sample results and previews 50 changed
 triples. The full graph remains the basis of every patch. A larger graph is refused
 rather than opened as an editable partial definition. The extra session memory grows
-with the retained draft states and graph size.
+with the retained draft states and graph size. Rechecking branch permissions
+for the same caller preserves the draft, pending field edits, selection and
+undo history.
 
 The [visualization guide](../../visualization/ontology-workbench.md#visual-shacl-shape-editor) describes
 the controls and bounds. Text transfer explicitly replaces the saved Turtle draft and
@@ -799,9 +803,13 @@ inverse.
 **Usage.** The usage tab lists every axiom that mentions the entity, grouped by axiom
 type, including the assertions about it.
 
-**Create, rename and delete.** **New** creates an entity of the tree's kind with its
-declaration and label, under the selected entity when there is one. When the selected graph has a catalog
-policy, the server reserves the IRI on main before preview. Cancelling the
+**Create, rename and delete.** **New** declares an entity of the tree's kind
+under the selected entity when there is one. The editor adds a label when
+supplied. For a graph with a catalog policy, the server reserves the IRI on
+main before preview. This requires
+Query access to the entire dataset and Update access to the reservation graph
+on main. Only slug reservations require a label. If the revision refresh fails,
+retrying that read reuses the reservation. Cancelling the
 edit leaves the reservation in place. With no policy the editor suggests a
 label-based name or a UUID. The dialog refuses an IRI the graph already uses. Rename replaces an IRI in every
 triple of the graph through a SPARQL update that renames nothing when the new IRI is
@@ -965,7 +973,9 @@ and their members and `skos:memberList` are edited through the shape-driven form
 are edited through the same form over the built-in SKOS shapes, grouped as notes and
 documentation. Ranked entity search pages matches and checks scheme
 membership for the candidates. The relations view lists incoming mappings
-and reads preferred labels across accessible datasets.
+and reads preferred labels across accessible datasets. Remote concept
+search includes the default graph and the readable named graphs that
+declare concepts, schemes or scheme membership.
 
 **Integrity shapes.** The built-in SKOS shapes, served by `GET /$/skos/shapes` and read by
 forms with `shapes=skos`, check S9, S13, S14, S27, S37 and S46 of the SKOS Reference with
@@ -1076,7 +1086,10 @@ triple restrictions. ICU segments Chinese, Japanese and Thai labels. Item 657 re
 the comparison of startup and persistence costs. The ontology filter, DL Query completion,
 thesaurus label search and concept pickers use the ranked search endpoint.
 Historical Browse pages retain their selector through search and navigation.
-Requests for inferred matches report stale or unknown freshness.
+Requests for inferred matches report stale or unknown freshness. Only fresh
+materializations with unrestricted inputs supply hierarchy and membership
+paths. Annotation properties use asserted paths. A refused path leaves other
+matches visible.
 
 ### Command palette
 

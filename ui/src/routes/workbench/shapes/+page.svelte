@@ -6,6 +6,7 @@
   import { onMount, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app } from '$lib/app.svelte';
+  import { callerSessionKey } from '$lib/auth';
   import { auth } from '$lib/auth.svelte';
   import { branchAccess } from '$lib/workbench/access.svelte';
   import { branchParam, MAIN, onBranch } from '$lib/branches';
@@ -151,10 +152,16 @@
     if (name && name !== app.current) app.setDataset(name);
     if (name) void app.loadPrefixes(name);
   });
+  const caller = $derived(callerSessionKey(auth.who));
+  let sourceCaller: string | null = null;
   $effect(() => {
     const key = sourceKey;
+    const identity = caller;
     if (!access.ready) return;
     untrack(() => {
+      // A grant refresh can change writability without changing the draft.
+      if (source?.key === key && identity === sourceCaller) return;
+      sourceCaller = identity;
       source = null;
       stale = false;
       pending = new Set();

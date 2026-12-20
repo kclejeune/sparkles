@@ -71,8 +71,24 @@ export async function conceptSearch(
     offset?: number;
   },
 ) {
+  // The ontology route takes repeated concrete graph names. Omitting graph
+  // selects only the default graph, and '*' is a SPARQL helper sentinel.
+  let graph: string | null | string[] = o.graph;
+  if (graph === ANY_GRAPH) {
+    const query = `SELECT DISTINCT ?g WHERE { GRAPH ?g {
+      { ?c a <${SKOS}Concept> } UNION { ?s a <${SKOS}ConceptScheme> }
+      UNION { ?c <${SKOS}inScheme> ?s } UNION { ?c <${SKOS}topConceptOf> ?s }
+      UNION { ?s <${SKOS}hasTopConcept> ?c }
+    } } ORDER BY ?g`;
+    const rows = await api.select(target, query, {
+      signal: o.signal,
+      at: o.at ?? undefined,
+      nocache: true,
+    });
+    graph = ['default', ...rows.flatMap((r) => (r.g?.type === 'uri' ? [r.g.value] : []))];
+  }
   const page = await searchEntities(target, q, {
-    graph: o.graph === ANY_GRAPH ? undefined : o.graph,
+    graph,
     imports: false,
     kind: ['concept'],
     at: o.at,

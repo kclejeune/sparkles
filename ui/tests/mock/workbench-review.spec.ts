@@ -147,7 +147,17 @@ test('branch grants control editing and a sequence reservation always targets ma
         },
       });
     });
+    let reservations = 0;
+    let failRefresh = false;
+    await page.route('**/$/ontology/uni?*', (route) => {
+      if (!failRefresh) return route.continue();
+      failRefresh = false;
+      return route.fulfill({ status: 503, json: { error: 'Head temporarily unavailable' } });
+    });
     await page.route('**/$/resources/terms/mint/uni', (route) => {
+      reservations++;
+      if (reservations === 1) return route.fulfill({ status: 403, json: { error: 'Forbidden' } });
+      failRefresh = true;
       expect(route.request().postDataJSON()).toEqual({});
       return route.fulfill({ json: { iri: 'urn:ex:0001', receipt: {} } });
     });
@@ -158,11 +168,27 @@ test('branch grants control editing and a sequence reservation always targets ma
     await page.goto('/ui/workbench/ontology?ds=uni&branch=' + name);
     await create.click();
     const dialog = page.getByRole('dialog', { name: 'New class' });
-    await dialog.getByLabel('Label', { exact: true }).fill('New entity');
-    await expect(dialog.getByText('Preview')).toBeDisabled();
+    await expect(dialog.getByLabel('Label', { exact: true })).toHaveValue('');
+    await expect(dialog.getByText('Reserve IRI')).toBeEnabled();
+    const refreshed = page.waitForResponse('**/$/whoami?branch=' + name);
+    await page.evaluate(
+      async (path) => (await import(/* @vite-ignore */ path)).auth.load(),
+      '/ui/src/lib/auth.svelte.ts',
+    );
+    await (await refreshed).finished();
+    await expect(dialog).toBeVisible();
+    await dialog.getByText('Reserve IRI').click();
+    await expect(dialog.getByRole('alert')).toContainText(
+      'on main requires Query access to the entire dataset and Update access',
+    );
+    await expect(dialog.getByText('Preview', { exact: true })).toBeDisabled();
     await dialog.getByText('Reserve IRI').click();
     await expect(dialog.getByText('urn:ex:0001')).toBeVisible();
-    await expect(dialog.getByText('Preview')).toBeEnabled();
+    await expect(dialog.getByText('Retry graph refresh')).toBeVisible();
+    await expect(dialog.getByText('Preview', { exact: true })).toBeDisabled();
+    await dialog.getByText('Retry graph refresh').click();
+    await expect(dialog.getByText('Preview', { exact: true })).toBeEnabled();
+    expect(reservations).toBe(2);
   } finally {
     await request.delete('/$/branches/uni/' + name + '?force=true');
   }
@@ -197,4 +223,105 @@ test('history checks the axiom diff even when no changed triple names the entity
   await page.getByText('Compare axiom history including blank nodes').click();
   await page.getByText('Commit 1 · Changed a restriction').click();
   await expect(page.getByText(/ObjectSomeValuesFrom\(uni:member/)).toBeVisible();
+});
+
+for (const { kind, evidence, restricted, infer } of [
+  { kind: 'Class', evidence: { included: true, stale: false }, restricted: false, infer: true },
+  {
+    kind: 'AnnotationProperty',
+    evidence: { included: true, stale: false },
+    restricted: false,
+    infer: false,
+  },
+  { kind: 'DataProperty', evidence: { included: false }, restricted: false, infer: false },
+  {
+    kind: 'ObjectProperty',
+    evidence: { included: true, stale: false },
+    restricted: true,
+    infer: false,
+  },
+]) {
+  test(
+    'inferred filter retains valid ' + kind + ' hits when another path fails',
+    async ({ page }) => {
+      const ok = 'urn:match',
+        fail = 'urn:missing';
+      const calls: URL[] = [];
+      if (restricted)
+        await page.route('**/$/whoami', (route) =>
+          route.fulfill({
+            json: {
+              authEnabled: true,
+              principal: { kind: 'token', name: 'reader' },
+              method: 'bearer',
+              server: [],
+              datasets: { uni: 'read' },
+              restricted: { uni: { graphs: true } },
+            },
+          }),
+        );
+      await page.route('**/$/ontology/uni/search?*', (route) =>
+        route.fulfill({
+          json: {
+            commit: 17,
+            inferences: evidence,
+            results: [{ iri: fail }, { iri: ok }],
+          },
+        }),
+      );
+      await page.route('**/$/ontology/uni/hierarchy?*', (route) => {
+        const u = new URL(route.request().url());
+        if (![ok, fail].includes(u.searchParams.get('iri') ?? '')) return route.continue();
+        calls.push(u);
+        if (u.searchParams.get('iri') === fail || u.searchParams.has('inferences'))
+          return route.fulfill({ status: 422, json: { error: 'Unsupported path' } });
+        return route.fulfill({
+          json: {
+            commit: 17,
+            node: { iri: ok, label: 'Resolved match', children: 0, parents: 0 },
+            children: [],
+            total: 0,
+          },
+        });
+      });
+      await page.goto('/ui/workbench/ontology?ds=uni&kind=' + kind + '&inferences=true');
+      await page.getByRole('searchbox', { name: 'Filter', exact: true }).fill('match');
+      await expect(page.getByRole('button', { name: 'Resolved match', exact: true })).toBeVisible({
+        timeout: 4000,
+      });
+      expect(calls.some((u) => u.searchParams.has('inferences'))).toBe(infer);
+      expect(calls.every((u) => u.searchParams.get('at') === 'commit:17')).toBe(true);
+    },
+  );
+}
+
+test('refused previews retain their evidence and never allow apply', async ({ page }) => {
+  await page.route('**/$/ontology/uni/axioms?*', (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    return route.fulfill({
+      status: 422,
+      json: {
+        dryRun: true,
+        head: 77,
+        outcome: 'rejected',
+        wouldCommit: false,
+        error: 'Blocked by guard',
+        validation: {
+          status: 'rejected',
+          blocking: 1,
+          results: [{ message: 'Missing preferred label' }],
+        },
+        commit: { inserted: 2, deleted: 1 },
+      },
+    });
+  });
+  await page.goto('/ui/workbench/ontology?ds=uni&tab=review&iri=urn:A');
+  await page.getByLabel('Review tool').selectOption('Refactor');
+  await page.getByLabel('Replacement IRI').fill('urn:B');
+  await page.getByText('Preview refactoring').click();
+  await expect(page.getByText('Blocked by guard')).toBeVisible();
+  await expect(page.getByText(/rejected · \+2 −1/)).toBeVisible();
+  await page.getByText(/Write validation · rejected/).click();
+  await expect(page.getByText(/Missing preferred label/)).toBeVisible();
+  await expect(page.getByText('Apply refactoring')).toBeDisabled();
 });

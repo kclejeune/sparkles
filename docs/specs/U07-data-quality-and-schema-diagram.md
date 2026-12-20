@@ -1,10 +1,11 @@
 # U07: A data-quality timeline and a schema diagram
 
-> **Status:** implemented in part, Phase 4.
+> **Status:** Phase 4 and the read-only Workbench diagram are available.
 >
 > **Phases:** The validation overlay badges results on graph nodes and offers the
-> related triples and fix previews. Phases 1 to 3's per-commit quality timeline,
-> backfill, introducing-commit search and schema diagram remain planned.
+> related triples and fix previews. The [Workbench diagram](../visualization/ontology-workbench.md#ontology-review)
+> combines declared relationships with observed counts. The per-commit timeline,
+> backfill and introducing-commit search remain planned.
 >
 > **User docs:** [Validation overlay](../USAGE.md#the-validation-overlay) and
 > [features](../visualization/README.md#web-ui).
@@ -522,7 +523,9 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
-Phases 1 to 3 are not built, and [ROADMAP](../ROADMAP.md) item 31 covers them. Phase 4
+[Workbench Review](U12-ontology-workbench/SPEC.md#outcome) delivers a read-only
+diagram of declared relationships and observed instance counts at one commit.
+[Roadmap](../ROADMAP.md) item 31 retains per-commit history and backfill. Phase 4
 shipped on 2026-10-23 under item 106. Item 120 moved the overlay into U10's badge channel
 on the same day, and it still holds the read of the Phase 1 record.
 
@@ -654,6 +657,6 @@ the fix resolves the selected result.
 
 **Data-quality scores and numeric outlier detection.** The non-goal in §1 excluded data-quality metrics beyond SHACL and ShEx results, such as completeness scores. Scores per class or source and numeric outlier detection are now planned under [ROADMAP](../ROADMAP.md) item 463 in the Roadmap follow-ups of [F14](F14-graph-algorithms.md).
 
-**Ontology editing and an editable schema diagram.** The non-goal in §1 excluded an ontology editor and kept the diagram read-only. Ontology editing in the UI, including an editable schema diagram, is now planned under item 457 and [U12](U12-ontology-workbench/README.md).
+**Ontology editing and an editable schema diagram.** The non-goal in §1 excluded an ontology editor and kept the diagram read-only. [U12](U12-ontology-workbench/README.md) provides ontology editing and the read-only diagram. Editing directly on the diagram remains planned.
 
 
