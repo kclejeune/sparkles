@@ -647,6 +647,32 @@ fn a_values_hub_with_ten_thousand_branches_plans_on_a_small_stack() {
         let (_, plan) = sparkles::sparql::explain(ds.snapshot(), &q, &Default::default()).unwrap();
         assert!(plan.depth() <= bound, "{} > {bound}", plan.depth());
         assert!(plan.depth() < 96, "depth {}", plan.depth());
+
+        // A second row makes splitting the binding unsafe. The irreducible
+        // chain is refused before it can exhaust the small stack.
+        let q = format!("SELECT ?v0 {{ VALUES ({vars}) {{ ({row}) ({row}) }} {triples} }}");
+        refused(ds.query(&q), "multi-row hub", MAX_PLAN_DEPTH);
+    });
+}
+
+#[test]
+fn singleton_hub_restricts_every_branch_on_a_small_stack() {
+    on_small_stack(|| {
+        let ds = dataset();
+        ds.load_str("<urn:t> <urn:p> <urn:o> .", RdfFormat::Turtle)
+            .unwrap();
+        let vars: String = (0..257).map(|i| format!("?v{i} ")).collect();
+        let triples: String = (0..257)
+            .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+            .collect();
+        let row: String = (0..257)
+            .map(|i| if i % 2 == 0 { "<urn:s> " } else { "<urn:t> " })
+            .collect();
+        let q = format!(
+            "SELECT ?v0 {{ VALUES ({vars}) {{ ({row}) }} {triples}
+            FILTER(?v0 = ?v256 && ?v3 != ?v4 && ?v255 = <urn:t>) }}"
+        );
+        assert_eq!(ds.query(&q).unwrap().len(), 1);
     });
 }
 

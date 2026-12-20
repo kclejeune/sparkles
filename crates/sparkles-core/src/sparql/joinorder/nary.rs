@@ -1,8 +1,9 @@
 //! Plan a wide group without enumerating adjacent pairs. Consecutive holders
 //! of a variable form a chain. A quad has at most eight neighbours, so a
 //! balanced edge cut keeps both halves connected. Wider inputs (VALUES,
-//! subqueries and OPTIONAL) may require grouping branches at a vertex.
+//! subqueries and OPTIONAL) can require joining branches one by one.
 use super::{Expr, FxHashMap, Node, PlanCredit, Planner, Result, VarId};
+use crate::sparql::{depth, plan::Kind, table::Table};
 
 const NONE: usize = usize::MAX;
 
@@ -19,20 +20,20 @@ struct Group<'a> {
     parent: Vec<usize>,
     size: Vec<usize>,
     stack: Vec<usize>,
-    preorder: Vec<usize>,
 }
 
 pub(super) fn order(
     pl: &Planner,
-    items: &mut [Vec<Node>],
+    items: &mut Vec<Vec<Node>>,
     filters: &mut Vec<Expr>,
 ) -> Result<Node> {
+    split_singletons(pl, items)?;
     let n = items.len();
     let slots = items.iter().map(|paths| paths[0].vars.len()).sum::<usize>();
     let _credit = PlanCredit::new(pl, super::GROUP_PHASE, |layout| {
         layout.map::<VarId, usize>(slots)?;
         layout.slots::<Link>(slots.saturating_mul(2))?;
-        layout.slots::<usize>(n.saturating_mul(6))
+        layout.slots::<usize>(n.saturating_mul(5))
     })?;
     let mut order: Vec<_> = (0..n).collect();
     order.sort_unstable_by(|&a, &b| items[a][0].est.total_cmp(&items[b][0].est).then(a.cmp(&b)));
@@ -61,45 +62,109 @@ pub(super) fn order(
         parent: vec![0; n],
         size: vec![0; n],
         stack: Vec::with_capacity(n),
-        preorder: Vec::with_capacity(n),
     }
     .build(pl, &mut order, filters, None, 1)
 }
 
+/// A fully bound singleton is the natural join of overlapping projections
+/// of its one row. Share one column between neighbours so even a 10,000-key
+/// binding has a bounded-degree representation. Never factor a bag of rows
+/// this way: joining projections could mix tuples or multiply duplicates.
+fn split_singletons(pl: &Planner, items: &mut Vec<Vec<Node>>) -> Result<()> {
+    for i in 0..items.len() {
+        let [node] = items[i].as_slice() else {
+            continue;
+        };
+        let Kind::Values(table) = &node.kind else {
+            continue;
+        };
+        let width = table.vars.len();
+        if width <= super::WIDE || table.len != 1 || node.certain.len() != width {
+            continue;
+        }
+        let parts = (width - 1).div_ceil(3);
+        let credit = PlanCredit::new(pl, super::GROUP_PHASE, |layout| {
+            layout.slots::<Vec<Node>>(items.len() + parts - 1)?;
+            layout.slots::<Node>(parts)?;
+            for _ in 0..parts {
+                layout.slots::<VarId>(3 * 4)?;
+                layout.slots::<Vec<crate::id::Id>>(4)?;
+                layout.slots::<crate::id::Id>(4)?;
+                layout.map::<VarId, f64>(4)?;
+                layout.add(8)?;
+            }
+            Ok(())
+        })?;
+        items.reserve_exact(parts - 1);
+        let Kind::Values(table) = items[i].pop().unwrap().kind else {
+            unreachable!()
+        };
+        for start in (0..width - 1).step_by(3) {
+            pl.ctx.check()?;
+            let end = (start + 4).min(width);
+            let vars = table.vars[start..end].to_vec();
+            let part = Table {
+                vars: vars.clone(),
+                cols: table.cols[start..end].to_vec(),
+                len: 1,
+                sorted: Vec::new(),
+            };
+            let leaf = Node::leaf(Kind::Values(part), vars, 1.0, "1 row".into());
+            if start == 0 {
+                items[i].push(leaf);
+            } else {
+                items.push(vec![leaf]);
+            }
+        }
+        if let Some(held) = credit.prep {
+            pl.retain_planning(held);
+        }
+        pl.retain_plan_scratch(credit.plan)?;
+    }
+    Ok(())
+}
+
+enum Split {
+    Edge { cut: usize, key: VarId },
+    Hub,
+}
+
 impl Group<'_> {
-    /// Preorder keeps a subtree contiguous. A previous vertex cut can
-    /// leave a forest. Link its other roots to the first root for sizing
-    /// only. The actual join keys always come from the two child plans.
-    fn split(&mut self, pl: &Planner, order: &mut [usize]) -> Result<(usize, Option<VarId>)> {
+    fn parent_key(&self, i: usize) -> VarId {
+        let mut link = self.head[i];
+        while self.links[link].to != self.parent[i] {
+            link = self.links[link].next;
+        }
+        self.links[link].key
+    }
+
+    /// Both sides of every cut are connected. Preorder makes each child
+    /// subtree contiguous, with the complement connected through its parent.
+    fn split(&mut self, pl: &Planner, order: &mut [usize]) -> Result<Split> {
         let n = order.len();
         for &i in order.iter() {
             self.parent[i] = NONE;
             self.size[i] = 1;
         }
-        self.preorder.clear();
-        for &root in order.iter() {
-            if self.parent[root] != NONE {
-                continue;
+        let root = order[0];
+        self.parent[root] = root;
+        self.stack.push(root);
+        for (pos, slot) in order.iter_mut().enumerate() {
+            if pos.is_multiple_of(256) {
+                pl.ctx.check()?;
             }
-            self.parent[root] = order[0];
-            self.stack.push(root);
-            while let Some(i) = self.stack.pop() {
-                if self.preorder.len().is_multiple_of(256) {
-                    pl.ctx.check()?;
+            let i = self.stack.pop().expect("connected join group");
+            *slot = i;
+            let mut link = self.head[i];
+            while link != NONE {
+                let Link { to, next, .. } = self.links[link];
+                if self.parent[to] == NONE {
+                    self.parent[to] = i;
+                    self.stack.push(to);
                 }
-                self.preorder.push(i);
-                let mut link = self.head[i];
-                while link != NONE {
-                    let Link { to, next, .. } = self.links[link];
-                    if self.parent[to] == NONE {
-                        self.parent[to] = i;
-                        self.stack.push(to);
-                    }
-                    link = next;
-                }
+                link = next;
             }
         }
-        order.copy_from_slice(&self.preorder);
         let mut cut = 1;
         let mut best = n;
         for pos in (1..n).rev() {
@@ -112,30 +177,21 @@ impl Group<'_> {
                 cut = pos;
             }
         }
-        let (start, count) = if n - best >= super::min_partition(n) {
-            (cut, self.size[order[cut]])
+        if n - best >= super::min_partition(n) {
+            let i = order[cut];
+            let count = self.size[i];
+            order[cut..].rotate_left(count);
+            Ok(Split::Edge {
+                cut: n - count,
+                key: self.parent_key(i),
+            })
         } else {
-            // The deepest subtree holding more than half the group has
-            // the centroid at its root. No incident edge cuts off even
-            // (n-1)/8, so collect whole child subtrees until we have a
-            // quarter. Their joint size stays below half. Keep the hub
-            // exactly once, even when it contains duplicate bindings.
+            // Move the centroid first, followed by its child subtrees.
+            // The remainder, if any, is the branch through its parent.
             let hub = order.iter().rposition(|&i| self.size[i] > n / 2).unwrap();
-            let start = hub + 1;
-            let mut count = 0;
-            while count < n.div_ceil(4) {
-                count += self.size[order[start + count]];
-            }
-            (start, count)
-        };
-        let i = order[start];
-        let mut link = self.head[i];
-        while link != NONE && self.links[link].to != self.parent[i] {
-            link = self.links[link].next;
+            order.rotate_left(hub);
+            Ok(Split::Hub)
         }
-        let key = self.links.get(link).map(|l| l.key);
-        order[start..].rotate_left(count);
-        Ok((n - count, key))
     }
 
     fn build(
@@ -148,20 +204,46 @@ impl Group<'_> {
     ) -> Result<Node> {
         crate::sparql::depth::check_plan(depth)?;
         pl.ctx.check()?;
-        let node = if let [i] = order {
+        if let [i] = order {
             let paths = &mut self.items[*i];
             let pos = paths
                 .iter()
                 .position(|path| path.sorted.first().copied() == key)
                 .unwrap_or(0);
-            paths.swap_remove(pos)
-        } else {
-            let (cut, key) = self.split(pl, order)?;
+            return pl.place_filters(paths.swap_remove(pos), filters);
+        }
+        if let Split::Edge { cut, key } = self.split(pl, order)? {
             let (a, b) = order.split_at_mut(cut);
-            let left = self.build(pl, a, filters, key, depth + 1)?;
-            let right = self.build(pl, b, filters, key, depth + 1)?;
-            super::cheapest_step(left, right, pl)?
-        };
-        pl.place_filters(node, filters)
+            let left = self.build(pl, a, filters, Some(key), depth + 1)?;
+            let right = self.build(pl, b, filters, Some(key), depth + 1)?;
+            return pl.place_filters(super::cheapest_step(left, right, pl)?, filters);
+        }
+
+        // A cut between independent branches would require a Cartesian
+        // product. Keep the hub once and fold branches into it iteratively.
+        // Refuse an impossible spine before allocating its growing metadata.
+        let hub = order[0];
+        let end = self.size[hub];
+        let branches = order[1..end]
+            .iter()
+            .filter(|&&i| self.parent[i] == hub)
+            .count()
+            + usize::from(end < order.len());
+        depth::check_plan(depth + branches)?;
+        let mut acc = self.build(pl, &mut order[..1], filters, key, depth + 1)?;
+        let mut pos = 1;
+        while pos < order.len() {
+            let (next, edge) = if pos < end {
+                let child = order[pos];
+                (pos + self.size[child], self.parent_key(child))
+            } else {
+                (order.len(), self.parent_key(hub))
+            };
+            let branch = self.build(pl, &mut order[pos..next], filters, Some(edge), depth + 1)?;
+            acc = pl.place_filters(super::cheapest_step(acc, branch, pl)?, filters)?;
+            depth::check_plan(depth - 1 + acc.depth())?;
+            pos = next;
+        }
+        Ok(acc)
     }
 }

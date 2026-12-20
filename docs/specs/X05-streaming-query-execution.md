@@ -1426,9 +1426,20 @@ iterative traversal finds a spanning tree. Cutting the most balanced edge
 keeps both halves connected when each input is a quad pattern. A `VALUES`
 block, subquery or `OPTIONAL` can share thousands of variables with distinct
 neighbours. If no edge cuts off at least one eighth of the other inputs,
-the planner groups whole branches at the tree centroid and joins the hub
-once. Independent branches within a group combine by a balanced product.
-The depth check uses the same bound on the size of each split.
+the planner starts at the tree centroid and joins each connected branch
+to the accumulated result on a shared key. The hub appears once, so
+duplicate bindings keep their multiplicity. No Cartesian product is
+needed between branches. The planner builds this chain iteratively and
+checks its depth before and during construction. The stack allowance for
+mixed groups includes a possible join and sort per branch.
+
+A fully bound, single-row `VALUES` input wider than 128 columns splits
+into projections of up to four columns with one column in common between
+neighbours. Their natural join reconstructs the one binding. This uses
+extra plan storage for the overlapping columns and keeps the degree of
+each projection at most eight. Inputs with multiple rows or unbound
+values stay intact. If the resulting chain exceeds the plan depth limit,
+planning returns a depth error.
 
 Groups above 128 triples skip point-pattern substitution. A single-match
 triple stays in the join instead of rewriting the remaining patterns on

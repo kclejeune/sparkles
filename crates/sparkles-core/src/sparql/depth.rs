@@ -20,6 +20,7 @@ use spargebra::algebra::{
 };
 use spargebra::term::{GroundTerm, GroundTermPattern, TermPattern, TriplePattern};
 use spargebra::{GraphUpdateOperation, Query, Update};
+use std::cell::Cell;
 
 /// The deepest algebra the engine plans and evaluates. A level of the text may be more
 /// than one level of the algebra (a subquery is a projection, a slice and a group, a
@@ -59,14 +60,16 @@ const _: () = assert!(STACK_BASE + MAX_PLAN_DEPTH * STACK_PER_LEVEL <= STACK_MAX
 /// nests deeper than [`MAX_PLAN_DEPTH`]; else the depth of its plan, for [`with_stack`].
 pub fn check_query(q: &Query) -> Result<usize> {
     limit(Walk::new(MAX_ALGEBRA_DEPTH, false).query(q))?;
-    plan_limit(Walk::new(MAX_PLAN_DEPTH, true).query(q))
+    let walk = Walk::new(MAX_PLAN_DEPTH, true);
+    walk.plan_bound(walk.query(q))
 }
 
 /// Refuse an update whose algebra nests deeper than [`MAX_ALGEBRA_DEPTH`] or whose plans
 /// nest deeper than [`MAX_PLAN_DEPTH`]; else the depth of its plans, for [`with_stack`].
 pub fn check_update(u: &Update) -> Result<usize> {
     limit(Walk::new(MAX_ALGEBRA_DEPTH, false).update(u))?;
-    plan_limit(Walk::new(MAX_PLAN_DEPTH, true).update(u))
+    let walk = Walk::new(MAX_PLAN_DEPTH, true);
+    walk.plan_bound(walk.update(u))
 }
 
 /// [`check_query`] for a query the caller gives up when it is refused: a refused query is
@@ -432,11 +435,31 @@ pub fn update_depth(u: &Update, limit: usize) -> usize {
 struct Walk {
     limit: usize,
     bgp: bool,
+    mixed: Cell<bool>,
+    extra: Cell<usize>,
 }
 
 impl Walk {
     fn new(limit: usize, bgp: bool) -> Self {
-        Self { limit, bgp }
+        Self {
+            limit,
+            bgp,
+            mixed: Cell::new(false),
+            extra: Cell::new(0),
+        }
+    }
+
+    /// Flattening a join can turn a non-quad operand into a hub. Reserve
+    /// stack for a join and a sort per branch in that case. Only the
+    /// spanning tree reveals how many branches must be joined in sequence,
+    /// so the builder checks that spine against the limit as it grows.
+    fn plan_bound(&self, levels: usize) -> Result<usize> {
+        plan_limit(levels)?;
+        if self.mixed.get() {
+            Ok(levels.saturating_add(self.extra.get()).min(MAX_PLAN_DEPTH))
+        } else {
+            Ok(levels)
+        }
     }
 
     fn query(&self, q: &Query) -> usize {
@@ -510,10 +533,9 @@ impl Walk {
                     .max()
                     .unwrap_or(if self.bgp { n } else { d });
                 if self.bgp {
-                    // Flattening can introduce a hub with arbitrarily many
-                    // variables. Both edge and vertex cuts shrink the group
-                    // by at least min_partition. Allow a small component
-                    // and the tree of products between components as well.
+                    // For quads alone an edge always cuts off at least
+                    // min_partition. Allow a small component and the tree
+                    // of products between disconnected components as well.
                     // Nested triple terms can introduce sequential unpack steps.
                     let count = patterns.len();
                     let joins = if count > super::joinorder::WIDE && terms == n {
@@ -528,6 +550,11 @@ impl Walk {
                     } else {
                         count
                     };
+                    self.extra.set(
+                        self.extra
+                            .get()
+                            .saturating_add((count - joins).saturating_mul(2)),
+                    );
                     terms.saturating_add(joins.saturating_mul(2))
                 } else {
                     terms
@@ -551,6 +578,7 @@ impl Walk {
             GraphPattern::Join { left, right } | GraphPattern::Lateral { left, right }
                 if self.bgp =>
             {
+                self.mixed.set(true);
                 let l = self.pattern(left, n);
                 // A non-quad operand can contribute a whole subtree as
                 // one input. Allow both a join and a sort above it.

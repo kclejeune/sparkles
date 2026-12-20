@@ -78,10 +78,11 @@ The planner estimates joins from characteristic sets, sampled links between
 sets, predicate degrees and bounded local key probes. It uses rewrites (constant binding, BGP/`VALUES` pushdown into `UNION`, `LIMIT` pushdown into input-free `SERVICE`/text search, equality-linked `OPTIONAL`/`FILTER` joins, `EXISTS` key sets, block-prefix literal comparisons; [OPTIMIZATIONS.md](../internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations)).
 
 For a connected group of more than 128 inputs, the planner links neighbouring
-patterns that share a variable. It cuts the resulting tree into connected
-parts when possible. At a wide `VALUES`, subquery or `OPTIONAL` hub it can
-group independent branches to keep the plan shallow. Disconnected groups combine in
-balanced rounds when there are more than 128 of them. The
+patterns that share a variable and splits the tree along shared keys. When
+many branches meet at a `VALUES` block, subquery or `OPTIONAL`, the planner
+can join each branch to the hub in turn. A single fully bound `VALUES` row
+can split into overlapping groups of columns to keep the plan shallow.
+More than 128 disconnected groups combine in balanced rounds. The
 [plan depth limit](../API.md#nesting-limits) applies to the resulting tree.
 
 A single pull executor serves collected and streamed answers. Collection asks

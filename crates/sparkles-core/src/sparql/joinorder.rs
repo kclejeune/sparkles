@@ -54,8 +54,8 @@ const DP_MAX_ITEMS: usize = 48;
 /// quadratically many greedy candidates.
 pub(super) const WIDE: usize = 128;
 
-/// Minimum number of inputs removed by a wide split. The depth walk
-/// uses the same guarantee for edge cuts and groups of hub branches.
+/// Minimum number of inputs removed by a balanced edge cut. A tree of
+/// quad patterns always has such an edge, since its degree is at most eight.
 pub(super) fn min_partition(inputs: usize) -> usize {
     (inputs - 1).div_ceil(8)
 }
@@ -4880,11 +4880,7 @@ fn cheapest_step(left: Node, leaf: Node, pl: &Planner) -> Result<Node> {
     let members = plan::VarSet::new(&leaf.vars, left.vars.len());
     let shared_keys = left.vars.iter().filter(|v| members.contains(v)).copied();
     let key_count = shared_keys.clone().count();
-    if key_count == 0 {
-        // A vertex cut can put several independent branches together.
-        // Join each input exactly once, without inventing a shared key.
-        return join_admitted(left, leaf, pl);
-    }
+    debug_assert_ne!(key_count, 0, "the two inputs must be connected");
     let _step_credit = PlanCredit::new(pl, STAR_COLLAPSE_PHASE, |layout| {
         layout.slots::<VarId>(key_count)?;
         layout.slots::<Shared>(key_count)?;

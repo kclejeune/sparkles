@@ -506,7 +506,14 @@ fn wide_shuffled_chains_stay_connected_and_preserve_bags() {
     text.push_str("FILTER(?v4097 = <urn:b> || ?x = 3) }");
     let tree = plan(&snap, &text, Optimizations::ALL);
     assert!(tree.depth() < 48, "depth {}", tree.depth());
-    let mut todo = vec![&tree];
+    assert_connected(&tree);
+    let rows = answer(&snap, &text, Optimizations::ALL);
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0], rows[1]);
+}
+
+fn assert_connected(tree: &Node) {
+    let mut todo = vec![tree];
     while let Some(node) = todo.pop() {
         assert!(!matches!(
             node.kind,
@@ -517,9 +524,27 @@ fn wide_shuffled_chains_stay_connected_and_preserve_bags() {
         ));
         todo.extend(&node.children);
     }
-    let rows = answer(&snap, &text, Optimizations::ALL);
-    assert_eq!(rows.len(), 2);
-    assert_ne!(rows[0], rows[1]);
+}
+
+fn check_hub(snap: &Arc<Snapshot>, text: &str) {
+    let parsed = parse_query(text, None, &[]).unwrap();
+    let bound = depth::check_query(&parsed).unwrap();
+    depth::with_stack(bound, || {
+        let tree = plan(snap, text, Optimizations::ALL);
+        assert_connected(&tree);
+        assert!(tree.depth() <= bound, "{} > {bound}", tree.depth());
+    });
+    let opts = QueryOptions {
+        optimizations: Some(Optimizations::ALL),
+        no_cache: true,
+        max_rows_produced: Some(4096),
+        ..Default::default()
+    };
+    let result = query(snap.clone(), text, &opts).unwrap();
+    let expected = Some(oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+        "urn:s",
+    )));
+    assert_eq!(result.test_application_rows(), vec![vec![expected; 2]; 2]);
 }
 
 #[test]
@@ -527,7 +552,7 @@ fn wide_values_subquery_and_optional_hubs_preserve_duplicate_rows() {
     let store = Store::in_memory(StoreOptions::default());
     store
         .load(&[Source::from_bytes(
-            b"<urn:s> <urn:p> <urn:o> . <urn:s> <urn:q> 1 .".to_vec(),
+            b"<urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> . <urn:s> <urn:q> 1 .".to_vec(),
             RdfFormat::Turtle,
             None,
         )])
@@ -546,13 +571,38 @@ fn wide_values_subquery_and_optional_hubs_preserve_duplicate_rows() {
         format!("{{ {values} OPTIONAL {{ ?v0 <urn:q> ?extra }} }}"),
     ] {
         let text = format!("SELECT ?v0 ?v256 WHERE {{ {hub} {triples} }}");
-        let tree = plan(&snap, &text, Optimizations::ALL);
-        let parsed = parse_query(&text, None, &[]).unwrap();
-        assert!(tree.depth() <= depth::check_query(&parsed).unwrap());
-        assert!(tree.depth() < 64, "depth {}", tree.depth());
-        assert_eq!(
-            answer(&snap, &text, Optimizations::ALL),
-            ["<urn:s> <urn:s>"; 2]
+        check_hub(&snap, &text);
+    }
+}
+
+/// Each of the ten stars is smaller than the minimum balanced edge cut.
+/// Only the hub restricts their two subjects to a single compatible one.
+#[test]
+fn wide_hub_joins_each_thirteen_pattern_star_on_its_key() {
+    let store = Store::in_memory(StoreOptions::default());
+    let data: String = (0..13)
+        .map(|p| format!("<urn:s> <urn:p{p}> <urn:o> . <urn:t> <urn:p{p}> <urn:o> .\n"))
+        .collect();
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let vars: String = (0..10).map(|v| format!("?v{v} ")).collect();
+    let triples: String = (0..10)
+        .flat_map(|v| (0..13).map(move |p| format!("?v{v} <urn:p{p}> <urn:o> . ")))
+        .collect();
+    let row = "<urn:s> ".repeat(10);
+    let values = format!("VALUES ({vars}) {{ ({row}) ({row}) }}");
+    for hub in [
+        values.clone(),
+        format!("{{ SELECT * {{ {values} }} LIMIT 2 }}"),
+    ] {
+        check_hub(
+            &store.snapshot(),
+            &format!("SELECT ?v0 ?v9 {{ {hub} {triples} }}"),
         );
     }
 }
