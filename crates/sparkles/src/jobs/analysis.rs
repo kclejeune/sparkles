@@ -24,7 +24,10 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MEMORY: u64 = 64 << 20;
-const VERSION: u32 = 1;
+const DELIVERY_VERSION: u32 = 1;
+// Version 1 could only record a relative lifetime. A missing expiresMs
+// did not establish that the observation graph had no pending deadline.
+const MANIFEST_VERSION: u32 = 2;
 
 /// One clock for every observation and relative deadline of this pin.
 /// Queueing behind the writer cannot move the evaluation horizon.
@@ -213,15 +216,17 @@ impl Candidate {
     }
 
     pub(super) fn check_clock(&self) -> Result<()> {
-        if expired(&self.manifest, now_ms()) {
+        if needs_refresh(&self.manifest, now_ms()) {
             return Err(unverified());
         }
         Ok(())
     }
 }
 
-fn expired(m: &Manifest, now: i64) -> bool {
-    m.expires_ms.is_some_and(|deadline| now >= deadline)
+fn needs_refresh(m: &Manifest, now: i64) -> bool {
+    // Treat old pins as stale even if their relative lifetime has not elapsed.
+    // The automatic reconciler replaces them once, under the usual lease fence.
+    m.profile_version == 1 || m.expires_ms.is_some_and(|deadline| now >= deadline)
 }
 
 /// A lost retention hold cannot be retried against its old generation.
@@ -273,7 +278,7 @@ fn read<T: serde::de::DeserializeOwned>(state: &ControlState, key: &[u8]) -> Res
 
 pub(super) fn manifest(state: &ControlState, id: Uuid) -> Result<Manifest> {
     let m: Manifest = read(state, &input(id))?.ok_or_else(unverified)?;
-    if m.profile_version != VERSION || m.run != id {
+    if !matches!(m.profile_version, 1 | MANIFEST_VERSION) || m.run != id {
         return Err(Error::Corrupt(
             "unsupported or mismatched analysis manifest".into(),
         ));
@@ -349,7 +354,7 @@ impl Jobs {
             ));
         }
         let m = Manifest {
-            profile_version: VERSION,
+            profile_version: MANIFEST_VERSION,
             run: st.run,
             dataset: self.ds.dataset_id(),
             branch: store.branch_id(),
@@ -422,7 +427,7 @@ impl Jobs {
         let state = self.published()?;
         let m = manifest(&state, claim.run)?;
         if m.principal != caller.principal.as_str()
-            || expired(&m, now_ms())
+            || needs_refresh(&m, now_ms())
             || !self.same_origin(&m)
         {
             return Err(unverified());
@@ -616,7 +621,7 @@ impl Jobs {
                 .is_some_and(|r| m.submitted_seq <= r.checkpoint_seq)
         {
             Freshness::Unknown
-        } else if expired(&m, clock)
+        } else if needs_refresh(&m, clock)
             || m.registry_revision != settings.revision
             || settings.revisions.get(&m.definition) != Some(&m.job_revision)
             || manifest(&state, latest)?.revision != m.revision
@@ -690,7 +695,7 @@ impl Jobs {
             p.deliveries.push(DeliveryInput {
                 destination: destination.clone(),
                 event_type: "analysis-transition".into(),
-                schema_version: VERSION,
+                schema_version: DELIVERY_VERSION,
                 stream: Some(m.definition.clone()),
                 payload: serde_json::json!({"run": m.run, "previous":m.previous}),
             });
@@ -804,7 +809,7 @@ impl Jobs {
                 && run.reason.as_deref() != Some(LOST_PIN)
                 && status.head == m.commit
                 && settings.revision == m.registry_revision
-                && !expired(&m, clock))
+                && !needs_refresh(&m, clock))
         {
             return Ok(None);
         }

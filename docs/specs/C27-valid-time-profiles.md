@@ -557,13 +557,16 @@ The Query and Explore history panels pair the retained **Recorded state** slider
 with **Valid time**. A projection link records the resolved commit, both UUIDs,
 profile and candidate versions and digests, typed parameters, selector and verdict
 policy. The controls abort superseded reads and show uncertainty as text in a
-separate table. The temporal UI tests cover A11, including branch links and
-refusal of a mismatched response or incomplete stream.
+separate table. Schema history uses the same branch as the projection. Switching
+datasets or branches clears the linked inputs. Back and Forward restore them.
+The temporal UI tests cover A11, including refusal of a mismatched response or
+incomplete stream.
 
 Python, Node.js and JVM bindings use the same selector parser, prepared read
 view, metadata join and row encoding as HTTP. The embedded caller supplies
-the graph list. Each binding returns one bounded document and keeps the row
-reservations through construction of that document.
+the graph list. Catalog lookup observes cancellation and the request deadline.
+Each binding holds the row reservations through native conversion of the
+bounded result document.
 
 C26 uses the F22 analysis manifest as the durable timer. Submission finds the
 earliest future `vt:expiresAt` in the declared graphs and combines it with the
@@ -578,8 +581,10 @@ revision and leaves its predecessor stale until the replacement publishes.
 
 The jobs and entity integration tests cover A12 through A14 across reopening,
 duplicate delivery, authority refusal, cancellation, a superseding normalization
-and repeated evaluation of a pinned run. This reuses the version 1 manifest
-and C26 control records without changing their encoding.
+and repeated evaluation of a pinned run. Manifest profile 2 records that the
+writer checked observation deadlines. Version 1 manifests remain readable but
+cannot prove freshness. Eligible automatic runs refresh once under the same
+generation fence. The C26 record encoding and delivery schema are unchanged.
 
 ### Scope changes
 

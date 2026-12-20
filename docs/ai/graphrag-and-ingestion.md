@@ -91,6 +91,9 @@ A maintained analysis uses the earlier of its `validForMs` lifetime and the next
 boundary even while the worker is offline. Automatic refresh evaluates the
 retained evidence again and schedules the next future boundary. Expiry changes
 freshness without deleting an observation or shortening its validity interval.
+Earlier version 1 analysis manifests cannot prove that observation deadlines
+were checked. Automatic analyses refresh once after upgrade. Manual analyses
+remain stale until resubmitted.
 
 ## Shared entity representation
 

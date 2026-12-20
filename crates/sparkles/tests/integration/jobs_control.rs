@@ -682,6 +682,104 @@ mod analysis {
     }
 
     #[test]
+    fn legacy_manifest_without_a_deadline_refreshes_once_after_expiry() {
+        fn replace_manifest(ds: &Dataset, manifest: &sparkles::jobs::analysis::Manifest) {
+            use sparkles::store::ControlOwner;
+            let key = format!("jobs/analysis/manifest/{}", manifest.run);
+            let store = ds.store();
+            let cap = store.control_writer(ControlOwner::Jobs).unwrap();
+            let mut tx = store.write();
+            tx.set_control(cap).unwrap();
+            let mut record = vec![1];
+            serde_json::to_writer(&mut record, manifest).unwrap();
+            tx.control_put(key.as_bytes(), record.into()).unwrap();
+            tx.commit().unwrap();
+        }
+
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let dir = tempfile::tempdir().unwrap();
+        let (old, due) = {
+            let ds = Dataset::open(dir.path()).unwrap();
+            configure(&ds);
+            let due = SystemTime::now() + Duration::from_secs(3);
+            let deadline = due.duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+            ds.update(&format!(r#"INSERT DATA {{ GRAPH <urn:g> {{
+                <urn:obs> <urn:x-sparkles:valid-time:expiresAt> "{}"^^<http://www.w3.org/2001/XMLSchema#dateTime>
+            }} }}"#, sparkles::commit::rfc3339_ms(deadline))).unwrap();
+            let jobs = ds.jobs();
+            let c = claim(&jobs, "legacy");
+            let result = jobs
+                .compute_analysis(&c, &owner(), &Control::none())
+                .unwrap();
+            jobs.publish_analysis(&c, Uuid::new_v4(), &result, &owner())
+                .unwrap();
+
+            // Recreate the old ledger entry from a run evaluated before the
+            // observation expired. The v1 writer only consulted validForMs.
+            let mut old = jobs
+                .analysis("inventory", &owner())
+                .unwrap()
+                .unwrap()
+                .manifest;
+            assert_eq!(old.plan.valid_for_ms, None);
+            assert_eq!(old.expires_ms, Some(deadline));
+            old.profile_version = 1;
+            old.expires_ms = None;
+            replace_manifest(&ds, &old);
+            (old, due)
+        };
+        if let Ok(delay) = due.duration_since(SystemTime::now()) {
+            std::thread::sleep(delay);
+        }
+        let ds = Dataset::open(dir.path()).unwrap();
+        let jobs = ds.jobs();
+        let status = jobs.analysis("inventory", &owner()).unwrap().unwrap();
+        assert_eq!(status.manifest, old);
+        assert_eq!(status.freshness, Freshness::Stale);
+        let next = jobs
+            .reconcile_analysis("inventory", &owner())
+            .unwrap()
+            .unwrap();
+        assert!(
+            jobs.reconcile_analysis("inventory", &owner())
+                .unwrap()
+                .is_none()
+        );
+        let c = jobs.claim(&[], &owner()).unwrap().unwrap();
+        assert_eq!(next.run, c.run);
+        let result = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        jobs.publish_analysis(&c, Uuid::new_v4(), &result, &owner())
+            .unwrap();
+        let current = jobs.analysis("inventory", &owner()).unwrap().unwrap();
+        assert_eq!(current.freshness, Freshness::Current);
+        assert_eq!(current.manifest.profile_version, 2);
+        assert_eq!(current.manifest.previous, Some(old.run));
+        assert_eq!(current.manifest.expires_ms, None);
+        assert!(
+            jobs.reconcile_analysis("inventory", &owner())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            jobs.analysis_status(old.run, &owner())
+                .unwrap()
+                .unwrap()
+                .manifest,
+            old
+        );
+
+        let mut unknown = current.manifest;
+        unknown.profile_version = 3;
+        replace_manifest(&ds, &unknown);
+        assert!(matches!(
+            jobs.analysis("inventory", &owner()),
+            Err(sparkles::Error::Corrupt(_))
+        ));
+    }
+
+    #[test]
     fn observation_expiry_recovers_once_and_fences_a_cancelled_refresh() {
         let dir = tempfile::tempdir().unwrap();
         let (old, deadline, commit) = {

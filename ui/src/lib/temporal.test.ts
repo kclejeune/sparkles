@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'svelte/server';
 import ValidTime from './components/ValidTime.svelte';
 import {
+  clearTemporalInputs,
   projectValidity,
+  temporalInputs,
   temporalBody,
   temporalLink,
   temporalSelection,
@@ -46,6 +48,23 @@ describe('valid time', () => {
       verdictPolicy: { outsideOnly: { include_unknown: false } },
     });
     expect(request).not.toHaveProperty('validAt');
+  });
+  it('scopes the linked inputs to their dataset and branch independently of the slider', () => {
+    const params = new URLSearchParams(link.searchParams);
+    const inputs = temporalInputs(params, 'ds@work');
+    expect(inputs).toContain('validBetween=');
+    expect(temporalInputs(params, 'ds')).toBe('');
+    expect(temporalInputs(params, 'elsewhere@work')).toBe('');
+    params.set('at', 'commit:8');
+    expect(temporalInputs(params, 'ds@work')).toBe(inputs);
+    clearTemporalInputs(params);
+    expect(Object.fromEntries(params)).toEqual({
+      ds: 'ds',
+      branch: 'work',
+      at: 'commit:8',
+      iri: 'urn:c',
+    });
+    expect(temporalSelection(params)).toBeUndefined();
   });
   it('keeps instant and recorded selectors independent and refuses malformed links', () => {
     const instant = { ...selection, end: undefined, policy: 'all' as const };

@@ -1,7 +1,7 @@
 //! Embedded C27 projection. The local caller supplies the graph boundary
 //! explicitly because an embedded dataset has no HTTP settings registry.
 use super::*;
-use crate::access::{Preparation, contract::VerdictPolicy, prepare_bounded_view};
+use crate::access::{Preparation, Reservation, contract::VerdictPolicy, prepare_bounded_view};
 use crate::sparql::{CursorOptions, select_source_cursor};
 use crate::valid_time;
 
@@ -33,12 +33,13 @@ struct Request {
 /// Run a digest-pinned SELECT on one committed physical view. The cursor and
 /// the metadata join share admission. Unlike the HTTP stream the document
 /// bindings retain all returned rows, charged to the same bounded grant.
+/// Hold the returned reservation through conversion into the host representation.
 pub fn project_validity_bytes(
     main: &Dataset,
     branch: Option<&str>,
     bytes: &[u8],
     control: &Control,
-) -> Result<J> {
+) -> Result<(J, Reservation)> {
     control.check()?;
     check_raw_bytes(bytes, MAX_REVIEW_BYTES)?;
     main.store().check_transaction_caller(None)?;
@@ -86,8 +87,13 @@ pub fn project_validity_bytes(
         return Err(Error::Conflict("recorded identity is unavailable".into()));
     }
     let stored = main
-        .queries()
-        .get(&req.candidate.name, Some(req.candidate.version))
+        .state()
+        .queries
+        .get_until(
+            &req.candidate.name,
+            Some(req.candidate.version),
+            &mut || prep.check(),
+        )?
         .filter(|s| s.version.digest == req.candidate.digest)
         .ok_or_else(|| Error::NotFound("temporal candidate unavailable".into()))?;
     if !stored.definition.kind.is_query()
@@ -159,5 +165,5 @@ pub fn project_validity_bytes(
         "candidate":req.candidate,"candidateDigest":req.candidate.digest,"validTime":selection,
         "verdictPolicy":req.verdict_policy,"claimGraphs":req.claim_graphs});
     response["rows"] = J::Array(rows);
-    Ok(response)
+    Ok((response, held))
 }

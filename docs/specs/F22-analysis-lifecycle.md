@@ -433,6 +433,10 @@ The [C27 expiry integration](C27-valid-time-profiles.md#outcome) records the
 first pending observation deadline in the manifest. The reconciler checks the
 exact generation and deadline under the writer and revalidates the dataset
 opening and the defining principal at admission, claim and publication.
+Manifest profile 2 distinguishes an absent deadline after checking observations
+from an unchecked version 1 pin. Version 1 assessments become stale on upgrade.
+Automatic analyses refresh under a new pin, and manual analyses require a new
+submission. The reader rejects unknown manifest versions.
 
 ### Remaining scope
 

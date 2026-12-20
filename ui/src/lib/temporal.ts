@@ -1,5 +1,5 @@
 import * as api from './api';
-import { splitTarget, MAIN } from './branches';
+import { branchParam, onBranch, splitTarget, MAIN } from './branches';
 
 export const policies = {
   all: 'All verdicts',
@@ -91,6 +91,42 @@ export function temporalLink(
     if (value) p.set(key, value);
   }
   return url.pathname + '?' + p;
+}
+
+const temporalKeys = [
+  'datasetId',
+  'branchId',
+  'profile',
+  'profileDigest',
+  'candidate',
+  'candidateVersion',
+  'candidateDigest',
+  'parameters',
+  'verdictPolicy',
+  'validAt',
+  'validBetween',
+];
+
+// Use the URL's original scope before a shallow navigation rewrites ds and branch.
+// A slider move changes the recorded coordinate independently of these inputs.
+export function temporalInputs(p: URLSearchParams, target: string | null): string {
+  if (
+    !target ||
+    (!p.has('validAt') && !p.has('validBetween')) ||
+    onBranch(p.get('ds') ?? '', branchParam(p.get('branch'))) !== target
+  )
+    return '';
+  const inputs = new URLSearchParams();
+  for (const key of temporalKeys) {
+    for (const value of p.getAll(key)) inputs.append(key, value);
+  }
+  return inputs.toString();
+}
+
+export function clearTemporalInputs(p: URLSearchParams) {
+  if (p.has('validAt') || p.has('validBetween')) {
+    for (const key of temporalKeys) p.delete(key);
+  }
 }
 
 export function temporalSelection(p: URLSearchParams): Selection | undefined {

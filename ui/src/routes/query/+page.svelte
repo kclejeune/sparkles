@@ -78,6 +78,7 @@
   import Modal from '$components/Modal.svelte';
   import ResultTable from '$components/ResultTable.svelte';
   import ValidTime from '$components/ValidTime.svelte';
+  import { clearTemporalInputs, temporalInputs } from '$lib/temporal';
   import TimeSlider, { type TimeChange } from '$components/TimeSlider.svelte';
   import SparqlEditor from '$components/SparqlEditor.svelte';
   import PatternPane, { type CountAnswer } from '$components/PatternPane.svelte';
@@ -2890,6 +2891,7 @@
     const name = ds;
     untrack(() => {
       const url = new URL(location.href);
+      if (!open || !temporalInputs(url.searchParams, target)) clearTemporalInputs(url.searchParams);
       for (const k of ['ds', 'at', 'from', 'against', 'branch']) url.searchParams.delete(k);
       if (name || open) {
         if (name) url.searchParams.set('ds', name);

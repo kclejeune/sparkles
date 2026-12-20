@@ -6,6 +6,7 @@
     policies,
     projectValidity,
     temporalBody,
+    temporalInputs,
     temporalLink,
     temporalSelection,
     type Candidate,
@@ -14,31 +15,37 @@
   } from '$lib/temporal';
 
   let { target, at, url }: { target: string; at: string; url: URL } = $props();
-  let error = $state('');
-  const initial = untrack(() => {
+  // A reused page can receive another link through Back or Forward.
+  // Only a change to its projection inputs should reset the editable fields.
+  const inputs = $derived(temporalInputs(url.searchParams, target));
+  const linked = $derived.by(() => {
+    if (!inputs) return {};
     try {
-      return temporalSelection(url.searchParams);
+      return { selection: temporalSelection(untrack(() => url.searchParams)) };
     } catch (e) {
-      error = api.errorMessage(e);
-      return undefined;
+      return { error: api.errorMessage(e) };
     }
   });
-  let open = $state(!!initial || !!untrack(() => error));
-  let selection = $state.raw<Selection | undefined>(initial);
-  let start = $state(initial?.start ?? '');
-  let end = $state(initial?.end ?? '');
-  let interval = $state(initial?.end !== undefined);
-  let policy = $state<Policy>(initial?.policy ?? 'all');
-  let parameters = $state(JSON.stringify(initial?.parameters ?? {}));
-  let candidate = $state.raw<Candidate | undefined>(initial?.candidate);
-  let choices = $state.raw<Candidate[]>(initial ? [initial.candidate] : []);
-  let identity = $state.raw<{ datasetId: string; branchId: string } | undefined>(initial);
+  const initial = $derived(linked.selection);
+  let error = $derived(linked.error ?? '');
+  let open = $derived(!!initial || !!linked.error);
+  let selection = $derived<Selection | undefined>(initial);
+  let start = $derived(initial?.start ?? '');
+  let end = $derived(initial?.end ?? '');
+  let interval = $derived(initial?.end !== undefined);
+  let policy = $derived<Policy>(initial?.policy ?? 'all');
+  let parameters = $derived(JSON.stringify(initial?.parameters ?? {}));
+  let candidate = $derived<Candidate | undefined>(initial?.candidate);
+  let choices = $derived<Candidate[]>(initial ? [initial.candidate] : []);
+  let identity = $state.raw<{ datasetId: string; branchId: string }>();
   let result = $state.raw<Awaited<ReturnType<typeof projectValidity>>>();
   let loading = $state(false);
   let catalogError = $state('');
 
   $effect(() => {
+    identity = undefined;
     if (!open) return;
+    const pinned = initial;
     const { name, branch } = splitTarget(target);
     const ctl = new AbortController();
     const { signal } = ctl;
@@ -48,24 +55,19 @@
         if (signal.aborted) return;
         const id = list.branches.find((b) => b.name === branch)?.id;
         if (!id) throw new Error('Branch unavailable.');
-        if (initial && (list.datasetId !== initial.datasetId || id !== initial.branchId))
+        if (pinned && (list.datasetId !== pinned.datasetId || id !== pinned.branchId))
           throw new Error('The recorded dataset or branch is unavailable.');
         identity = { datasetId: list.datasetId, branchId: id };
         const candidates = queries
           .filter((q) => !q.kind || q.kind.toUpperCase() === 'SELECT')
           .map((q) => ({ name: q.name, version: q.version.version, digest: q.version.digest }));
-        choices = initial
-          ? [
-              initial.candidate,
-              ...candidates.filter(
-                (c) =>
-                  c.name !== initial.candidate.name ||
-                  c.digest !== initial.candidate.digest ||
-                  c.version !== initial.candidate.version,
-              ),
-            ]
+        const same = (a: Candidate, b: Candidate | undefined) =>
+          a.name === b?.name && a.version === b.version && a.digest === b.digest;
+        const previous = candidate;
+        choices = pinned
+          ? [pinned.candidate, ...candidates.filter((c) => !same(c, pinned.candidate))]
           : candidates;
-        candidate ??= choices[0];
+        candidate = choices.find((c) => same(c, previous)) ?? choices[0];
       })
       .catch((e) => {
         if (!signal.aborted) catalogError = api.errorMessage(e);

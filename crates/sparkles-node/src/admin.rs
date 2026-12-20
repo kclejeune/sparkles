@@ -699,12 +699,12 @@ impl NativeDataset {
                     ..sparkles::task::Control::with_cancel(flag.clone())
                 };
                 ctl.check()?;
-                let result = if let Some(operation) = memory {
-                    operation.run(&shared.ds, &args, &ctl)?
+                let (result, _credit) = if let Some(operation) = memory {
+                    (operation.run(&shared.ds, &args, &ctl)?, None)
                 } else if is_evidence {
                     run_evidence(&shared.ds, &op, &args, &ctl)?
                 } else {
-                    run_admin(&shared.ds, &op, &a, &v, flag, &ctl)?
+                    (run_admin(&shared.ds, &op, &a, &v, flag, &ctl)?, None)
                 };
                 if op != "compact" {
                     ctl.progress.report(1.0, "complete");
@@ -1874,8 +1874,8 @@ fn run_evidence(
     op: &str,
     args: &str,
     ctl: &sparkles::task::Control,
-) -> sparkles::Result<Value> {
-    Ok(match op {
+) -> sparkles::Result<(Value, Option<sparkles::access::Reservation>)> {
+    let result = match op {
         "evidence.settings" => sparkles::evidence::binding::settings(ds)?,
         "evidence.configure" => sparkles::evidence::binding::configure(ds, args.as_bytes(), ctl)?,
         "evidence.detach" => {
@@ -1903,12 +1903,17 @@ fn run_evidence(
             let req = env
                 .request
                 .ok_or_else(|| EngineError::invalid("request is required"))?;
-            let read = if op == "evidence.projectValidity" {
-                sparkles::evidence::binding::project_validity_bytes
-            } else {
-                sparkles::evidence::binding::resolve_bytes
-            };
-            read(ds, env.branch.as_deref(), req.get().as_bytes(), ctl)?
+            let bytes = req.get().as_bytes();
+            if op == "evidence.projectValidity" {
+                let (value, credit) = sparkles::evidence::binding::project_validity_bytes(
+                    ds,
+                    env.branch.as_deref(),
+                    bytes,
+                    ctl,
+                )?;
+                return Ok((value, Some(credit)));
+            }
+            sparkles::evidence::binding::resolve_bytes(ds, env.branch.as_deref(), bytes, ctl)?
         }
         "evidence.propose" => {
             let env: EvidenceWriteEnvelope<'_> = parse_evidence_json(args)?;
@@ -1988,5 +1993,6 @@ fn run_evidence(
                 "unknown or disabled administration operation {op}"
             )));
         }
-    })
+    };
+    Ok((result, None))
 }

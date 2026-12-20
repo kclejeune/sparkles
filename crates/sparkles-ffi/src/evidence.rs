@@ -78,12 +78,13 @@ impl FfiDataset {
         operation: Arc<FfiOperation>,
     ) -> FfiResult<Vec<u8>> {
         operation.control.check()?;
-        encode(&binding::project_validity_bytes(
+        let (value, _credit) = binding::project_validity_bytes(
             &self.inner.ds,
             branch.as_deref(),
             &request,
             &operation.control,
-        )?)
+        )?;
+        encode(&value)
     }
 
     pub fn evidence_propose(

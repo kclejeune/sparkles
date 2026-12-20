@@ -72,6 +72,7 @@
   import SimilarPanel from '$components/SimilarPanel.svelte';
   import TermView from '$components/TermView.svelte';
   import ValidTime from '$components/ValidTime.svelte';
+  import { temporalInputs } from '$lib/temporal';
   import TimeSlider from '$components/TimeSlider.svelte';
   import MemoryTab from '$components/MemoryTab.svelte';
   import OverviewView, { type OverviewCommunity } from '$components/OverviewView.svelte';
@@ -1954,6 +1955,8 @@
         ? schemaTimeOpen
         : tab === 'graph' && (graphTimeOpen || (!!iri && stripOpen && sideTab === 'props')));
     if (timed) {
+      const inputs = temporalInputs(page.url.searchParams, resourceTarget);
+      for (const [key, value] of new URLSearchParams(inputs)) p.append(key, value);
       if (exAt) p.set('at', exAt);
       if (exCompare && exFrom) p.set('from', exFrom);
       if (exCompare && exAgainst) p.set('against', exAgainst);
@@ -3862,25 +3865,25 @@
           </button>
         </div>
         {#if schemaTimeOpen && ds}
-          <TimeSlider
-            bind:this={schemaSlider}
-            {ds}
-            bind:at={exAt}
-            bind:from={exFrom}
-            bind:compare={exCompare}
-            memory={app.datasets.find((d) => d.name === ds)?.type === 'mem'}
-            busy={schemaLoading}
-            lastReadMs={schemaReadMs}
-            announcement={schemaAnnounce}
-            branches={branchNames}
-            bind:against={exAgainst}
-            label="Schema history"
-            canFollow={false}
-            onchange={() => syncUrl(null)}
-            onclose={closeSchemaTime}
-          />
-          {#key ds}
-            <ValidTime target={ds} at={exAt} url={page.url} />
+          {#key resourceTarget ?? ds}
+            <TimeSlider
+              bind:this={schemaSlider}
+              ds={resourceTarget ?? ds}
+              bind:at={exAt}
+              bind:from={exFrom}
+              bind:compare={exCompare}
+              memory={app.datasets.find((d) => d.name === ds)?.type === 'mem'}
+              busy={schemaLoading}
+              lastReadMs={schemaReadMs}
+              announcement={schemaAnnounce}
+              branches={branchNames}
+              bind:against={exAgainst}
+              label="Schema history"
+              canFollow={false}
+              onchange={() => syncUrl(null)}
+              onclose={closeSchemaTime}
+            />
+            <ValidTime target={resourceTarget ?? ds} at={exAt} url={page.url} />
           {/key}
         {/if}
         <div class="schema-body scroll">

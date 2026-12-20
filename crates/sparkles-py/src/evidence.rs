@@ -177,7 +177,7 @@ impl PyEvidence {
         let bytes = json_bytes(py, request, binding::MAX_REVIEW_BYTES)?;
         let ds = self.ds(py)?;
         crate::dataset::check_family_transactions(py, &ds)?;
-        let v = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
+        let (v, _credit) = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
             binding::project_validity_bytes(&ds, branch.as_deref(), &bytes, &ctl)
         })?;
         admin::to_py(py, &v)
