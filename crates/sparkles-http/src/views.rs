@@ -129,6 +129,7 @@ fn read_only(ds: &str, view: &str, p: &Principal) -> ApiError {
 fn authorize_branches<'a>(
     p: &'a Principal,
     ds: &'a str,
+    name: &'a str,
 ) -> impl Fn(&ViewDef) -> sparkles::Result<()> + 'a {
     use sparkles_runtime::auth::{Level, on_branch};
     move |def| {
@@ -141,6 +142,7 @@ fn authorize_branches<'a>(
         }) {
             Ok(())
         } else {
+            manage_refused(ds, name, p, "level");
             Err(sparkles::incr::error(
                 "view-access",
                 "view management requires admin on every selected branch",
@@ -189,7 +191,7 @@ pub(super) async fn put_view(
     }
     let mut def: ViewDef = serde_json::from_value(j)
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid view: {e}")))?;
-    authorize_branches(&p, &ds.name)(&def)?;
+    authorize_branches(&p, &ds.name, &name)(&def)?;
     let propagates = def.branches.iter().any(|b| b != sparkles::branch::MAIN);
     if def.principal.is_none()
         && !p.is_local()
@@ -212,7 +214,7 @@ pub(super) async fn put_view(
             &ds2.store,
             &n2,
             def,
-            authorize_branches(&p, &ds2.name),
+            authorize_branches(&p, &ds2.name, &n2),
         )?)
     })
     .await?;
@@ -270,7 +272,7 @@ pub(super) async fn delete_view(
             .dataset
             .inner_state()
             .views
-            .delete_authorized(&n2, authorize_branches(&admin, &ds2.name))?)
+            .delete_authorized(&n2, authorize_branches(&admin, &ds2.name, &n2))?)
     })
     .await?;
     tracing::info!(
@@ -299,7 +301,7 @@ pub(super) async fn rebuild(
     ds.dataset
         .inner_state()
         .views
-        .rebuild_authorized(&name, authorize_branches(&p, &ds.name))?;
+        .rebuild_authorized(&name, authorize_branches(&p, &ds.name, &name))?;
     tracing::info!(
         target: "sparkles::audit",
         event = "view_rebuilt",

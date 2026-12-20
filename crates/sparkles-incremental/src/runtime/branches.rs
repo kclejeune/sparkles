@@ -76,21 +76,31 @@ impl Runtime {
         self.propagate(None, None);
     }
 
-    pub(super) fn propagate(&self, renamed: Option<&Runtime>, rebuild: Option<&str>) {
+    pub(super) fn propagate(&self, renamed: Option<&Runtime>, rebuild: Option<(&str, &Arc<()>)>) {
         let _operation = Operation::enter();
         let mut deferred = DeferredDrops::default();
         let mut followers = self.followers.lock();
         if followers.is_empty() {
             return;
         }
-        let definitions: Vec<_> = self
-            .reg
-            .lock()
+        let reg = self.reg.lock();
+        // Rebuild released the registry before taking the followers lock.
+        // Only the authorized revision may resume its children.
+        if let Some((name, revision)) = rebuild
+            && !reg
+                .views
+                .get(name)
+                .is_some_and(|e| Arc::ptr_eq(&e.revision, revision))
+        {
+            return;
+        }
+        let definitions: Vec<_> = reg
             .views
             .iter()
             .filter(|(_, e)| e.failed.is_none() && !e.paused)
             .map(|(name, e)| (name.clone(), e.def.clone()))
             .collect();
+        drop(reg);
         followers.retain(|weak| {
             let Some(child) = weak.upgrade().filter(|c| !c.is_closed()) else {
                 return false;
@@ -109,7 +119,7 @@ impl Runtime {
                 } else {
                     ViewEntry::new(name, def.clone(), None)
                 };
-                if rebuild == Some(name.as_str()) {
+                if rebuild.is_some_and(|(target, _)| target == name) {
                     entry.resume();
                 }
                 reg.views.insert(name.clone(), entry);
@@ -162,4 +172,57 @@ fn main_rebuild_resumes_suspended_and_failed_branch_views() {
             ViewState::Current
         ));
     }
+}
+
+#[test]
+fn main_only_rebuild_cannot_resume_a_concurrent_dev_replacement() {
+    use std::sync::mpsc;
+    let main = Store::in_memory(Default::default());
+    let child = Store::in_memory(Default::default());
+    let parent = Runtime::open(None, main.dataset_id(), Default::default());
+    let branch = Runtime::open(None, child.dataset_id(), Default::default());
+    parent.set_host(Arc::new(OpenHost));
+    branch.set_host(Arc::new(OpenHost));
+    parent.follow_branch(&branch, "dev", None, None).unwrap();
+    let mut def = ViewDef::table("SELECT ?s WHERE { ?s ?p ?o }");
+    parent.put(&main, "v", def.clone()).unwrap();
+
+    // Pause after the registry has been unlocked, before propagation takes
+    // its snapshot. The replacement must finish propagating first.
+    let (authorized, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let timeout = Duration::from_secs(10);
+    *parent.before_rebuild_propagation_hook.lock() = Some(Arc::new(move || {
+        authorized.send(()).unwrap();
+        wait.lock().recv_timeout(timeout).unwrap();
+    }));
+    std::thread::scope(|scope| {
+        let rebuild = scope.spawn(|| {
+            parent.rebuild_authorized("v", |def| {
+                if def.branches == ["main"] {
+                    Ok(())
+                } else {
+                    Err(crate::error("view-access", "admin on main only"))
+                }
+            })
+        });
+        ready.recv_timeout(timeout).unwrap();
+        def.branches = vec!["dev".into()];
+        parent.put(&main, "v", def).unwrap();
+        branch.reg.lock().views.get_mut("v").unwrap().suspended = Some("over-budget".into());
+        resume.send(()).unwrap();
+        rebuild.join().unwrap().unwrap();
+    });
+    branch.round(&child);
+    assert!(matches!(
+        branch.get(&child, "v").unwrap().state,
+        ViewState::Suspended { reason } if reason == "over-budget"
+    ));
+    parent.rebuild("v").unwrap();
+    branch.round(&child);
+    assert!(matches!(
+        branch.get(&child, "v").unwrap().state,
+        ViewState::Current
+    ));
 }

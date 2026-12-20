@@ -793,6 +793,13 @@ graphs = ["http://ex/a/*"]
         serde_json::json!({"query":"SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }","branches":branches})
             .to_string()
     };
+    let buf = Buf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(buf.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
     for branches in [vec!["*"], vec!["dev"], vec!["main", "dev"]] {
         let r = call(
             &s.app,
@@ -806,6 +813,17 @@ graphs = ["http://ex/a/*"]
         )
         .await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    }
+    drop(guard);
+    let denied = audit_fields(&audit_records(&buf), "view_access");
+    assert_eq!(denied.len(), 3, "{denied:?}");
+    for record in denied {
+        assert_eq!(record["op"], "manage");
+        assert_eq!(record["decision"], "deny");
+        assert_eq!(record["reason"], "level");
+        assert_eq!(record["view"], "scoped");
+        assert_eq!(record["dataset"], "graphs");
+        assert!(record["principal"].as_str().unwrap().contains("mainadmin"));
     }
     let r = call(
         &s.app,

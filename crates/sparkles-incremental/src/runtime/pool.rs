@@ -59,7 +59,11 @@ impl ViewPool {
         let results: Vec<_> = cells.iter().map(|_| OnceLock::new()).collect();
         {
             let _dispatch = self.dispatch.lock();
+            // Every worker must enter its broadcast job before any inner
+            // work is available to steal.
+            let start = std::sync::Barrier::new(pool.current_num_threads());
             pool.broadcast(|_| {
+                start.wait();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(cell) = cells.get(i) else { break };

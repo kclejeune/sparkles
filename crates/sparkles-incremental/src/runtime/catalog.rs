@@ -192,8 +192,13 @@ impl Runtime {
             e.paused = false;
         }
         e.resume();
+        let revision = e.revision.clone();
         drop(reg);
-        self.propagate(None, Some(name));
+        #[cfg(test)]
+        if let Some(hook) = self.before_rebuild_propagation_hook.lock().take() {
+            hook();
+        }
+        self.propagate(None, Some((name, &revision)));
         self.kick();
         Ok(())
     }

@@ -339,6 +339,8 @@ pub struct Runtime {
     #[cfg(test)]
     after_info_hook: Mutex<Option<TestHook>>,
     #[cfg(test)]
+    before_rebuild_propagation_hook: Mutex<Option<TestHook>>,
+    #[cfg(test)]
     observer_wait_hook: Mutex<Option<WaitHook>>,
     #[cfg(test)]
     busy_locked_hook: Mutex<Option<TestHook>>,
@@ -416,6 +418,8 @@ impl Runtime {
             before_read_state_hook: Mutex::new(None),
             #[cfg(test)]
             after_info_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_rebuild_propagation_hook: Mutex::new(None),
             #[cfg(test)]
             busy_waits: AtomicUsize::new(0),
             #[cfg(test)]
