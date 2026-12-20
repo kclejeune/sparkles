@@ -16132,11 +16132,10 @@ mod tests {
         }
         let path = snap.generation.dir.as_ref().unwrap().join("wal.log");
         let seq = snap.commit + 1;
-        drop(snap);
         drop(store);
         let mut data = [0; WAL_REC];
         data[0] = WAL_INSERT;
-        for (bytes, id) in data[1..].chunks_exact_mut(8).zip(q) {
+        for (bytes, id) in data[1..].as_chunks_mut::<8>().0.iter_mut().zip(q) {
             bytes.copy_from_slice(&id.0.to_le_bytes());
         }
         let mut seal = [0; WAL_REC];
@@ -16147,6 +16146,32 @@ mod tests {
         bytes.extend(data);
         bytes.extend(seal);
         std::fs::write(&path, &bytes).unwrap();
+        let from = wal::WalPoint {
+            seq: snap.commit,
+            offset: WAL_REC as u64,
+        };
+        let to = wal::WalPoint {
+            seq,
+            offset: bytes.len() as u64,
+        };
+        for replay in [
+            wal::apply_forward::<crate::budgeted::Unlimited>,
+            wal::apply_backward,
+        ] {
+            let result = replay(
+                &path,
+                &snap.generation,
+                &snap.cache,
+                &mut Delta::default(),
+                from,
+                to,
+                &crate::budgeted::Unlimited,
+            );
+            assert!(
+                matches!(result, Err(Error::Corrupt(e)) if e.contains("unknown base vocabulary label"))
+            );
+        }
+        drop(snap);
         assert!(
             matches!(Store::open(dir.path(), Default::default()), Err(Error::Corrupt(e)) if e.contains("unknown base vocabulary label"))
         );

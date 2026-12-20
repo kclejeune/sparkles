@@ -1492,6 +1492,18 @@ pub(crate) fn record_quad(rec: &[u8]) -> [Id; 4] {
     })
 }
 
+/// History cursors and linked overlays consume already verified records
+/// without passing through startup replay. Apply the same label check.
+pub(super) fn checked_record_quad(generation: &Generation, rec: &[u8]) -> Result<[Id; 4]> {
+    let quad = record_quad(rec);
+    if !super::valid_base_labels(generation, &quad) {
+        return Err(Error::Corrupt(
+            "unknown base vocabulary label in replayed quad".into(),
+        ));
+    }
+    Ok(quad)
+}
+
 /// Only the immutable base can be probed out of order. Delta mutations
 /// always follow the original forward or reverse order of the records.
 pub(super) fn base_membership<T>(
@@ -1559,7 +1571,7 @@ pub(crate) fn apply_forward<C: Control>(
                 if !wal_is_quad(rec[0]) {
                     continue;
                 }
-                let q = record_quad(rec);
+                let q = checked_record_quad(generation, rec)?;
                 let held = if C::ACCOUNTS {
                     // Each changed quad can add one key to every permutation plus up to two
                     // keys to `reifiers_ins`. Check before mutation, while the validated
@@ -1731,7 +1743,7 @@ pub(crate) fn apply_backward<C: Control>(
                 if !wal_is_quad(r[0]) {
                     continue;
                 }
-                let q = record_quad(r);
+                let q = checked_record_quad(generation, r)?;
                 let held = if C::ACCOUNTS {
                     let held = super::history_limited::preparation_mutation_bytes(delta)
                         .saturating_add(held_buffers)
