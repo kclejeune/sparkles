@@ -106,11 +106,16 @@ impl Measurement {
     /// their own and subtracted, since they grow while the walk runs, and a separate
     /// walk would count their growth in between as dataset data or take too much off.
     fn walk_without_builds(&self, root: &Path) -> u64 {
+        self.walk_excluding(root, None)
+    }
+
+    fn walk_excluding(&self, root: &Path, exclude: Option<&Path>) -> u64 {
         let builds: FxHashSet<&Path> = self
             .stores
             .values()
             .filter_map(|p| p.building.as_deref())
             .chain(self.staging.iter().map(PathBuf::as_path))
+            .chain(exclude)
             .collect();
         if builds.is_empty() {
             return dir_size(root);
@@ -530,20 +535,20 @@ impl Quota {
             return None;
         };
         let measured = self.measured.lock();
-        let now = measured
-            .walk_without_builds(root)
+        // A replaced generation may share physical files with the new one
+        // or other branches. Measure the two closures independently so only
+        // the last name of an inode frees its bytes.
+        let before = measured
+            .walk_excluding(root, Some(new))
             .saturating_sub(measured.padding);
-        let old = old.map_or(0, |path| {
-            let padding = generation_store
-                .and_then(|store| measured.stores.get(&store))
-                .map_or(0, |p| p.generation);
-            dir_size(path).saturating_sub(padding)
-        });
-        Some((
-            limit,
-            now.saturating_sub(dir_size(new)),
-            now.saturating_sub(old),
-        ))
+        let old_padding = old
+            .and(generation_store)
+            .and_then(|store| measured.stores.get(&store))
+            .map_or(0, |p| p.generation);
+        let projected = measured
+            .walk_excluding(root, old)
+            .saturating_sub(measured.padding.saturating_sub(old_padding));
+        Some((limit, before, projected))
     }
 
     pub(crate) fn status(&self) -> QuotaStatus {
@@ -1183,4 +1188,27 @@ mod tests {
         let e = read_file(dir.path()).expect_err("refused");
         assert!(matches!(e, Error::Unsupported(_)), "{e:?}");
     }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn format6_projection_counts_reused_files_once() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path(), Default::default()).unwrap();
+    store.set_quota(Some(u64::MAX)).unwrap();
+    let old = root.path().join("old");
+    let new = root.path().join("new");
+    let kept = root.path().join("kept");
+    for dir in [&old, &new, &kept] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let baseline = dir_size(root.path());
+    std::fs::write(old.join("v.dat"), [0; 512]).unwrap();
+    std::fs::hard_link(old.join("v.dat"), kept.join("v.dat")).unwrap();
+    std::fs::write(old.join("spo.dat"), [0; 256]).unwrap();
+    std::fs::hard_link(old.join("spo.dat"), new.join("spo.dat")).unwrap();
+    std::fs::write(new.join("new.dat"), [0; 1024]).unwrap();
+    assert_eq!(dir_size(root.path()), baseline + 512 + 256 + 1024);
+    let (_, before, after) = store.quota.project_rebuild(None, Some(&old), &new).unwrap();
+    assert_eq!(after - before, 1024);
 }

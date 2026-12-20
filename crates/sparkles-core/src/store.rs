@@ -11724,23 +11724,41 @@ pub(crate) fn dir_size(p: &Path) -> u64 {
 }
 
 fn dir_size_skipping(p: &Path, skip: &impl Fn(&Path) -> bool) -> u64 {
-    let Ok(rd) = std::fs::read_dir(p) else {
-        return 0;
-    };
-    rd.flatten()
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => {
-                let path = e.path();
-                if skip(&path) {
-                    0
-                } else {
-                    dir_size_skipping(&path, skip)
+    // Count shared inodes once per walk. Each generation still reports its
+    // complete logical closure when walked on its own.
+    fn walk(
+        p: &Path,
+        skip: &impl Fn(&Path) -> bool,
+        seen: &mut std::collections::HashSet<(u64, u64)>,
+    ) -> u64 {
+        let Ok(rd) = std::fs::read_dir(p) else {
+            return 0;
+        };
+        rd.flatten()
+            .map(|e| match e.metadata() {
+                Ok(m) if m.is_dir() => {
+                    let path = e.path();
+                    if skip(&path) {
+                        0
+                    } else {
+                        walk(&path, skip, seen)
+                    }
                 }
-            }
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        })
-        .sum()
+                Ok(m) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if m.nlink() > 1 && !seen.insert((m.dev(), m.ino())) {
+                            return 0;
+                        }
+                    }
+                    m.len()
+                }
+                Err(_) => 0,
+            })
+            .sum()
+    }
+    walk(p, skip, &mut Default::default())
 }
 
 /// [`crate::fsutil::write_atomic`] with the store's error type.
