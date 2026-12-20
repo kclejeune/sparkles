@@ -1115,6 +1115,9 @@ pub struct Planner<'a> {
     /// True only while planning the substituted pattern of a per-row `EXISTS` evaluation.
     /// Scoped to this planner so nested queries run inside callbacks never inherit it.
     pub(super) in_substituted_exists: bool,
+    /// A finite slice (including ASK) can stop before the estimated number
+    /// of OPTIONAL matches arrives. Only observed keys pay for a build.
+    prefix_demand: bool,
     bnode_scope: u32,
     pub(super) view_patterns: Option<&'a super::viewsvc::ViewPatterns>,
     /// RDF 1.2 triple-term patterns created while translating triple patterns
@@ -1198,6 +1201,7 @@ impl<'a> Planner<'a> {
             scoped: FxHashSet::default(),
             property_inputs: FxHashSet::default(),
             in_substituted_exists: false,
+            prefix_demand: false,
             bnode_scope: 0,
             view_patterns: None,
             unpacks: Default::default(),
@@ -2600,7 +2604,11 @@ impl<'a> Planner<'a> {
                 start,
                 length,
             } => {
-                let mut child = self.plan(inner, g, Vec::new())?;
+                let previous = self.prefix_demand;
+                self.prefix_demand |= length.is_some();
+                let planned = self.plan(inner, g, Vec::new());
+                self.prefix_demand = previous;
+                let mut child = planned?;
                 super::demand::plan_slice(self.ctx, &mut child, *start, *length);
                 let n = slice(child, *start, *length, self.ctx)?;
                 self.apply_filters(n, filters)
@@ -7097,7 +7105,10 @@ impl<'a> Planner<'a> {
             }
             Ok(())
         })?;
-        let n = left_join(l, r, expr, self.ctx);
+        let predict = !self.prefix_demand
+            && !self.in_substituted_exists
+            && self.ctx.max_rows_produced == u64::MAX;
+        let n = left_join(l, r, expr, self.ctx, predict);
         if let Some(mut held) = scratch {
             // The compiled condition moves into the join with its existing credit.
             let mut kept = super::checked_layout::Layout::retained(held.preparation());
@@ -8045,7 +8056,7 @@ fn checked_graph_binding_join(
     Ok(winner.node)
 }
 
-fn left_join(l: Node, r: Node, expr: Option<Expr>, ctx: &Ctx) -> Node {
+fn left_join(l: Node, r: Node, expr: Option<Expr>, ctx: &Ctx, predict: bool) -> Node {
     let keys: Vec<VarId> = l
         .vars
         .iter()
@@ -8084,6 +8095,7 @@ fn left_join(l: Node, r: Node, expr: Option<Expr>, ctx: &Ctx) -> Node {
             && l.certain.contains(k)
             && r.certain.contains(k));
     if merge
+        && predict
         && ctx.opt.decorrelate_exists
         && let Some(e) = &expr
         && e.has_exists()

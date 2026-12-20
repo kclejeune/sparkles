@@ -1422,10 +1422,17 @@ Item 84 separates the width of a flat basic graph pattern from its recursive
 [plan depth](../API.md#nesting-limits). Above 128 inputs the planner treats a
 connected component as one group. It orders the holders of each variable by
 estimated cardinality and input position, linking successive holders. An
-iterative traversal finds a spanning tree. Cutting the edge that minimises the
-larger side leaves two connected groups and a real join key. A quad pattern
-has at most eight neighbours, even when every pattern shares a hub. The edge
-list grows with the number of variable occurrences. Key probes now keep a
+iterative traversal finds a spanning tree. Cutting the most balanced edge
+keeps both halves connected when each input is a quad pattern. A `VALUES`
+block, subquery or `OPTIONAL` can share thousands of variables with distinct
+neighbours. If no edge cuts off at least one eighth of the other inputs,
+the planner groups whole branches at the tree centroid and joins the hub
+once. Independent branches within a group combine by a balanced product.
+The depth check uses the same bound on the size of each split.
+
+Groups above 128 triples skip point-pattern substitution. A single-match
+triple stays in the join instead of rewriting the remaining patterns on
+every match. The edge list grows with the number of variable occurrences. Key probes now keep a
 leaf index beside each variable occurrence so that a probe visits only the
 holders of its key, in original input order. This increases probe scratch
 from one variable id to a variable id and an aligned array index per slot.
@@ -1433,8 +1440,9 @@ The same optional budget, local-only guard and derived-layer exclusions apply.
 
 A wide query can index its variable names by id under an optional charge.
 The index borrows the existing spellings, covers names appended through other
-entry points and drops at the end of execution. Checked source preparation
-and queries without room for the index keep the linear lookup.
+entry points and drops after planning. Each allocation can use at most one
+sixty-fourth of the remaining query memory. Checked source preparation and
+queries without room for the index keep the linear lookup.
 
 The planner lowers the groups to existing X15 joins, places filters when their
 variables are available and combines wide lists of disconnected components in
@@ -1813,7 +1821,8 @@ The allocation audit uses the same exact allowance as the other merges.
 For one certain correlation variable the merge supplies the smaller applicable
 distinct estimate. It can shorten the observed warm-up to one key after the
 first matching pair, subject to the ordinary eligibility, cost and memory
-checks. An uncertain or risky key keeps the observed warm-up. The eight-row
+checks. A finite `LIMIT`, `ASK`, a produced-row budget or an uncertain or
+risky key keeps the observed warm-up. The eight-row
 test of the three `knows` conditions records 56,250 probes and zero per-row
 substitutions per query. This count does not measure the timing difference
 between the two response policies.
@@ -1983,8 +1992,8 @@ observable conditions eager. On the candidate, automatic execution routed
 1.0621–1.0691, 95% CI 1.0627–1.0684) and `knows-fail` (0.9975, rounds 0.9931–1.0015)
 through the native streaming conditional merge (`OptionalJoin ... [merge on ?p]`,
 `materializes: false`) while keeping non-mergeable `class-exists` eager (0.9983 against
-forced eager). Item 854 records the two accepted default-route costs on `knows-exists` and
-`knows-mixed` for recovery before item 453 merges. All 360 answer checks
+forced eager). The combined Wave D and E quiet Intel sweep checks recovery
+of the two item 854 costs under item 1754. All 360 answer checks
 matched the checked sorted-TSV digests, as recorded in the
 [forge run record](../benchmarks/memory/records/conditional-merge-forge-2026-12-01/README.md).
 Unit tests in `cursor.rs` and `cursor/merge.rs` and integration tests in

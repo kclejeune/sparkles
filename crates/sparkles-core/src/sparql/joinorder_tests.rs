@@ -521,3 +521,38 @@ fn wide_shuffled_chains_stay_connected_and_preserve_bags() {
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0], rows[1]);
 }
+
+#[test]
+fn wide_values_subquery_and_optional_hubs_preserve_duplicate_rows() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:s> <urn:p> <urn:o> . <urn:s> <urn:q> 1 .".to_vec(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let n = 257;
+    let vars: String = (0..n).map(|i| format!("?v{i} ")).collect();
+    let triples: String = (0..n)
+        .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+        .collect();
+    let row = "<urn:s> ".repeat(n);
+    let values = format!("VALUES ({vars}) {{ ({row}) ({row}) }}");
+    for hub in [
+        values.clone(),
+        format!("{{ SELECT * {{ {values} }} LIMIT 2 }}"),
+        format!("{{ {values} OPTIONAL {{ ?v0 <urn:q> ?extra }} }}"),
+    ] {
+        let text = format!("SELECT ?v0 ?v256 WHERE {{ {hub} {triples} }}");
+        let tree = plan(&snap, &text, Optimizations::ALL);
+        let parsed = parse_query(&text, None, &[]).unwrap();
+        assert!(tree.depth() <= depth::check_query(&parsed).unwrap());
+        assert!(tree.depth() < 64, "depth {}", tree.depth());
+        assert_eq!(
+            answer(&snap, &text, Optimizations::ALL),
+            ["<urn:s> <urn:s>"; 2]
+        );
+    }
+}

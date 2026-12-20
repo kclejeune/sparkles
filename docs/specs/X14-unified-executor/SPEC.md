@@ -262,8 +262,10 @@ reservation and keep their output credit.
 The [wide planner](../X05-streaming-query-execution.md#large-basic-graph-patterns),
 [conditional merge](../X05-streaming-query-execution.md#the-cursors-conditional-merge-optional-2026-11-19)
 and [charged merge writer and arithmetic filter](../X19-charged-buffers/SPEC.md#outcome)
-are covered by the planning and heap audits. Quiet Intel confirmation of the
-merge and the earlier conditional OPTIONAL costs remains a performance gate.
+are covered by the planning and heap audits. The combined Wave D and E quiet
+Intel benchmark sweep must verify recovery of the conditional `OPTIONAL`
+slowdowns on `knows-exists` (1.0850×) and `knows-mixed` (1.0668×) under
+item 1754. The key-set counters alone cannot establish recovery.
 
 Stages 1 and 3 have shipped, apart from item 484 of stage 3, which X16 holds with item
 479 of stage 2. Stage 4's query-memory accounting, mode-neutral kernels, decoding twins
@@ -1381,8 +1383,9 @@ checked answers and under-`1.10` automatic-mode timing on `knows-exists` (1.0850
 conditions, and `merge_left_join = false` plans eager. See the
 [memory results](../../benchmarks/memory/RESULTS.md#automatic-exists) and
 [forge run record](../../benchmarks/memory/records/conditional-merge-forge-2026-12-01/README.md).
-Item 854 holds the two accepted default-route costs on `forge` (`cand-eager-vs-auto` on
-`92db6953` + `b9e603b6`, 10.5M quads, one Rayon thread), with the remaining timing comparison under item 1754.
+Item 854 recorded two default-route costs on `forge` with 10.5M quads and
+one Rayon thread. Item 1754 retains the recovery gate for the combined
+Wave D and E quiet Intel benchmark sweep.
 
 * `knows-exists` (`forge`, `cand-eager-vs-auto` on `b9e603b6`): `1.0850` (`104.25` to `113.11 ms`, 95% round CI `1.0840–1.0870`, all 6 rounds slower); recovery tracked in item 1754.
 * `knows-mixed` (`forge`, `cand-eager-vs-auto` on `b9e603b6`): `1.0668` (`545.16` to `581.56 ms`, 95% round CI `1.0627–1.0684`, all 6 rounds slower); recovery tracked in item 1754.

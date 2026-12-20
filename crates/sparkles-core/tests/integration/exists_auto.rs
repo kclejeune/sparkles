@@ -1001,6 +1001,37 @@ fn knows_exists_and_knows_mixed_auto_route_and_semantics() {
             ?p foaf:name ?n \
             OPTIONAL { ?p foaf:knows ?f FILTER EXISTS { ?f ex:authorOf ?d } } \
         }";
+    // An early consumer cannot amortize a build over the whole input.
+    // Start with a matched person so even LIMIT 1 reaches the expression.
+    let rows_query = knows_exists
+        .replace("(COUNT(*) AS ?c) (COUNT(?f) AS ?w)", "?p ?f")
+        .replace("?p foaf:name ?n", "?p foaf:knows ?n");
+    for (suffix, max_rows_produced) in
+        [(" LIMIT 1", None), ("", Some(512)), (" LIMIT 1", Some(512))]
+    {
+        let mut cursor = select_cursor(
+            s.snapshot(),
+            &format!("{rows_query}{suffix}"),
+            &QueryOptions {
+                max_rows_produced,
+                no_cache: true,
+                ..Default::default()
+            },
+            &CursorOptions {
+                batch_rows: 8,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cursor.next_batch().unwrap().is_some());
+        let opt = find_optional(cursor.plan()).unwrap();
+        assert!(opt.operator.description.contains("[merge on ?p]"));
+        let work = opt.operator.counters.as_ref().unwrap();
+        // A correlated batch can answer the expression without a per-row
+        // substitution. Neither path should spend the 8,334-row build.
+        assert!(cursor.stats().rows_produced <= 512, "{:?}", cursor.stats());
+        assert_eq!(work["existsProbed"], 0, "{work:?}");
+    }
     let knows_mixed = "PREFIX ex: <http://example.org/> \
         PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
         SELECT (COUNT(*) AS ?c) (COUNT(?f) AS ?w) WHERE { \

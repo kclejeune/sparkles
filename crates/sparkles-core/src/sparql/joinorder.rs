@@ -54,6 +54,12 @@ const DP_MAX_ITEMS: usize = 48;
 /// quadratically many greedy candidates.
 pub(super) const WIDE: usize = 128;
 
+/// Minimum number of inputs removed by a wide split. The depth walk
+/// uses the same guarantee for edge cuts and groups of hub branches.
+pub(super) fn min_partition(inputs: usize) -> usize {
+    (inputs - 1).div_ceil(8)
+}
+
 /// Maximum connected subgraphs enumerated in a single DPccp pass.
 const DPCCP_MAX_CSGS: usize = 1 << 13;
 
@@ -1146,7 +1152,7 @@ fn bits_of(mut m: u32) -> impl Iterator<Item = usize> + Clone {
 /// are priced as worst-case optimal [`Kind::MultiwayJoin`] operators against binary join
 /// trees via AGM/characteristic-set bounds. Groups of up to 16 inputs run dense bitmask
 /// DP, larger groups collapse subject stars and run DPccp up to [`DP_MAX_ITEMS`], and
-/// wider groups keep the greedy plan.
+/// groups above `WIDE` use balanced partitions instead of a pair queue.
 pub(super) fn order(pl: &Planner, items: Vec<Vec<Node>>, filters: &mut Vec<Expr>) -> Result<Node> {
     #[cfg(test)]
     if let Some(threshold) = physical::THRESHOLD.get()
@@ -4874,6 +4880,11 @@ fn cheapest_step(left: Node, leaf: Node, pl: &Planner) -> Result<Node> {
     let members = plan::VarSet::new(&leaf.vars, left.vars.len());
     let shared_keys = left.vars.iter().filter(|v| members.contains(v)).copied();
     let key_count = shared_keys.clone().count();
+    if key_count == 0 {
+        // A vertex cut can put several independent branches together.
+        // Join each input exactly once, without inventing a shared key.
+        return join_admitted(left, leaf, pl);
+    }
     let _step_credit = PlanCredit::new(pl, STAR_COLLAPSE_PHASE, |layout| {
         layout.slots::<VarId>(key_count)?;
         layout.slots::<Shared>(key_count)?;

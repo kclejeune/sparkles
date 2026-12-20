@@ -2358,13 +2358,9 @@ pub(super) fn deliver(
     let plan_ms = planning.elapsed().as_secs_f64() * 1000.0;
     let levels = levels.max(prepared.plan_depth);
     depth::with_stack(prepared.plan_depth, || {
-        // ASK already carries one-row demand in the plan. It never
-        // exports a batch, so use the same inline account as a LIMIT 1.
-        // A strict reader still validates all operators before the pull.
-        if collected
-            || (prepared.kind == QueryKind::Ask
-                && cursor.fallback == FallbackPolicy::AllowMaterialization)
-        {
+        // Streaming and automatic ASK go through finish_ask_with_plan,
+        // which pulls just one row even from an in-memory VALUES table.
+        if collected {
             let mut result = prepared.collect(parsed, options, parse_ms, plan_ms)?;
             if result.kind == QueryKind::Select && !query.is_empty() {
                 super::select_star_order(query, &mut result)?;
@@ -2374,11 +2370,7 @@ pub(super) fn deliver(
                 result: Some(result),
                 depth,
             });
-            return Ok(if collected {
-                QueryExecution::Eager(answer)
-            } else {
-                QueryExecution::Ask(answer)
-            });
+            return Ok(QueryExecution::Eager(answer));
         }
         let kind = prepared.kind;
         let (where_cursor, spec, kind) = from_prepared(

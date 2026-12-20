@@ -2179,6 +2179,30 @@ fn streaming_ask_stops_after_a_qualifying_solution() {
     );
 }
 
+#[test]
+fn ask_pulls_only_one_values_row_under_a_one_row_limit() {
+    use sparkles_core::sparql::{ExecutionMode, QueryExecution, query_execution};
+    let s = Store::in_memory(StoreOptions::default());
+    let opts = QueryOptions {
+        max_rows: Some(1),
+        ..Default::default()
+    };
+    for mode in [ExecutionMode::Streaming, ExecutionMode::Auto] {
+        let execution = query_execution(
+            s.snapshot(),
+            "ASK { VALUES ?x { 1 2 } }",
+            &opts,
+            &CursorOptions::default(),
+            mode,
+        )
+        .unwrap();
+        let QueryExecution::Ask(result) = execution else {
+            panic!("expected an ASK answer under {mode:?}");
+        };
+        assert!(result.value());
+    }
+}
+
 /// Automatic and eager execution pull every ASK through cursor operators as a
 /// streaming request does (item 827). Automatic execution answers from a cursor and
 /// reports its plan, and an ASK with initial bindings still stops at its first solution.

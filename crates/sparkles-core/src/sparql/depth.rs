@@ -510,15 +510,21 @@ impl Walk {
                     .max()
                     .unwrap_or(if self.bgp { n } else { d });
                 if self.bgp {
-                    // A plain wide BGP has at most eight tree neighbours per
-                    // quad pattern. A centroid edge cuts off at least (n-1)/8,
-                    // so eight splits suffice to halve the remaining size.
-                    // Allow a full small component and a second tree of products.
+                    // Flattening can introduce a hub with arbitrarily many
+                    // variables. Both edge and vertex cuts shrink the group
+                    // by at least min_partition. Allow a small component
+                    // and the tree of products between components as well.
                     // Nested triple terms can introduce sequential unpack steps.
                     let count = patterns.len();
                     let joins = if count > super::joinorder::WIDE && terms == n {
-                        let levels = (count - 1).ilog2() as usize + 1;
-                        count.min(2 * super::joinorder::WIDE + 9 * levels)
+                        let products = (count - 1).ilog2() as usize + 1;
+                        let mut remaining = count;
+                        let mut levels = 0;
+                        while remaining > 1 {
+                            remaining -= super::joinorder::min_partition(remaining);
+                            levels += 1;
+                        }
+                        count.min(2 * super::joinorder::WIDE + levels + products)
                     } else {
                         count
                     };
@@ -546,7 +552,9 @@ impl Walk {
                 if self.bgp =>
             {
                 let l = self.pattern(left, n);
-                self.pattern(right, l.max(n))
+                // A non-quad operand can contribute a whole subtree as
+                // one input. Allow both a join and a sort above it.
+                self.pattern(right, l.max(n).saturating_add(1))
             }
             GraphPattern::Join { left, right }
             | GraphPattern::Lateral { left, right }

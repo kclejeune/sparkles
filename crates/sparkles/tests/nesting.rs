@@ -629,6 +629,27 @@ fn wide_basic_graph_patterns_run_and_explain_on_a_small_stack() {
     });
 }
 
+/// Every triple shares its only variable with the VALUES input. Cutting
+/// single edges in this tree would recurse once for every triple.
+#[test]
+fn a_values_hub_with_ten_thousand_branches_plans_on_a_small_stack() {
+    on_small_stack(|| {
+        let ds = dataset();
+        let n = 10_001;
+        let vars: String = (0..n).map(|i| format!("?v{i} ")).collect();
+        let triples: String = (0..n)
+            .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+            .collect();
+        let row = "<urn:s> ".repeat(n);
+        let q = format!("SELECT ?v0 {{ VALUES ({vars}) {{ ({row}) }} {triples} }}");
+        let parsed = spargebra::SparqlParser::new().parse_query(&q).unwrap();
+        let bound = check_query(&parsed).unwrap();
+        let (_, plan) = sparkles::sparql::explain(ds.snapshot(), &q, &Default::default()).unwrap();
+        assert!(plan.depth() <= bound, "{} > {bound}", plan.depth());
+        assert!(plan.depth() < 96, "depth {}", plan.depth());
+    });
+}
+
 /// Four triples with a cycle and a second predicate, so that the planner cannot order a
 /// join by a constant and builds joins and sorts for variable joins.
 fn cyclic() -> Dataset {

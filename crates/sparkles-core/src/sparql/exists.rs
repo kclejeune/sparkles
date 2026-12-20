@@ -1271,12 +1271,15 @@ fn prepare(
             Ok(Some(b))
         }
         Err(e @ (Error::Timeout | Error::Cancelled | Error::Io(_) | Error::Corrupt(_))) => Err(e),
-        Err(Error::BudgetExceeded(_)) => {
+        Err(e) if super::ctx::is_memory_refusal(&e) => {
             decor.note("its key set does not fit in the memory budget");
             *st = State::Rejected;
             spec.plan_cache.release_plan();
             Ok(None)
         }
+        // A charged build may have spent a work or spill budget already.
+        // Falling back would hide the refusal and spend it a second time.
+        Err(e @ Error::BudgetExceeded(_)) => Err(e),
         Err(e) => {
             decor.note(&format!("building its key set failed ({e})"));
             *st = State::Rejected;
