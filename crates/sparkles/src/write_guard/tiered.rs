@@ -36,7 +36,13 @@ impl SegmentBackend for Backend {
                 self.locked.fetch_add(1, SeqCst);
             }
         }
-        Ok(Box::new(Cursor::new(self.data.lock()[key].clone())))
+        let bytes = self
+            .data
+            .lock()
+            .get(key)
+            .cloned()
+            .ok_or(crate::Error::Cancelled)?;
+        Ok(Box::new(Cursor::new(bytes)))
     }
 }
 
@@ -59,17 +65,15 @@ fn config() -> ValidationConfig {
     }
 }
 
-#[test]
-fn install_guard_after_tier_eviction() {
-    let tmp = tempfile::tempdir().unwrap();
+fn cold_store(root: &std::path::Path) -> (Arc<Store>, Arc<Backend>) {
     let backend = Arc::new(Backend::default());
-    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    let tier = SegmentTier::open(&root.join("cache"), backend.clone(), 1 << 20).unwrap();
     let options = StoreOptions {
         segment_tier: Some(tier.clone()),
         cache_bytes: 0,
         ..Default::default()
     };
-    let store = Arc::new(Store::open(&tmp.path().join("db"), options).unwrap());
+    let store = Arc::new(Store::open(&root.join("db"), options).unwrap());
     update(
         &store,
         "PREFIX sh: <http://www.w3.org/ns/shacl#> INSERT DATA {
@@ -87,6 +91,31 @@ fn install_guard_after_tier_eviction() {
         .unwrap();
     tier.evict().unwrap();
     *backend.store.lock() = Arc::downgrade(&store);
+    (store, backend)
+}
+
+#[cfg(feature = "shex")]
+#[test]
+fn inactive_shex_install_skips_cold_ranges() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, backend) = cold_store(tmp.path());
+    backend.data.lock().clear();
+    assert!(sparkles_shex::guard::install(&store).unwrap().is_none());
+    std::fs::write(
+        store.root().unwrap().join("validation.json"),
+        r#"{"format":3,"language":"shex","mode":"off","schema":{},"shapeMap":""}"#,
+    )
+    .unwrap();
+    store.set_guard_required(true);
+    assert!(sparkles_shex::guard::install(&store).unwrap().is_none());
+    assert!(!store.guard_required());
+    assert_eq!(backend.gets.load(SeqCst), 0);
+}
+
+#[test]
+fn install_guard_after_tier_eviction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, backend) = cold_store(tmp.path());
     let SetOutcome::Installed(_, summary) = guard::set_config(&store, Some(config())).unwrap()
     else {
         panic!("the conforming dataset should accept the guard");

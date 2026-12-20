@@ -40,7 +40,7 @@ impl Backend {
             };
             let probe = store.try_write_with(commit::CommitKind::Update, options);
             if store.guard().is_some() {
-                // The outer writer is filling a range this probe also needs.
+                // The outer read or writer is filling a range this probe also needs.
                 assert!(matches!(probe, Err(Error::WriterBusy)));
                 assert!(store.try_pin_published_writer().is_some());
             } else {
@@ -568,6 +568,25 @@ fn guarded_no_wait_refuses_reentry_during_a_cold_fill() {
         .unwrap();
     worker.join().unwrap();
     assert!(backend.gets.load(SeqCst) > 0);
+}
+
+#[test]
+fn guarded_no_wait_refuses_reentry_from_a_cold_pos_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, backend) = guarded_store(tmp.path());
+    *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
+    let (done, result) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        // The guarded probe tries cold SOP before reaching the busy POS gate.
+        let read = store.snapshot().perm(Perm::Pos).decode_block(0);
+        done.send(read.map(drop)).unwrap();
+    });
+    result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("a guarded backend probe must refuse re-entry promptly")
+        .unwrap();
+    worker.join().unwrap();
+    assert_eq!(backend.gets.load(SeqCst), 1, "only the outer POS fetch");
 }
 
 #[test]

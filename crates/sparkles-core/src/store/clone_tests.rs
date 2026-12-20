@@ -484,7 +484,8 @@ fn format6_roundtrip() {
     assert_eq!(dump(&store), expected);
     assert_eq!(objects(&store, "urn:x").len(), 2);
     let q = "SELECT * WHERE { ?x <urn:p> ?y . ?y <urn:p> ?z . ?x <urn:p> ?z }";
-    assert_eq!(store.query(q).unwrap().test_application_rows().len(), 1);
+    let result = crate::sparql::query(store.snapshot(), q, &QueryOptions::default()).unwrap();
+    assert_eq!(result.test_application_rows().len(), 1);
     assert!(store.add_numeric_column().is_err());
     assert_eq!(
         store.commit_next_bnode(snap.commit).unwrap(),
@@ -608,7 +609,8 @@ fn format6_numeric_fallback() {
     let opened = Store::open(&root, StoreOptions::default()).unwrap();
     assert!(opened.snapshot().generation.vocab.numeric().is_none());
     let q = "SELECT ?v WHERE { <urn:n> <urn:value> ?v FILTER(?v = 49) }";
-    assert_eq!(opened.query(q).unwrap().test_application_rows().len(), 1);
+    let result = crate::sparql::query(opened.snapshot(), q, &QueryOptions::default()).unwrap();
+    assert_eq!(result.test_application_rows().len(), 1);
     assert!(opened.backup_capture("bad").is_err());
     assert!(
         opened

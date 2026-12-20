@@ -186,6 +186,10 @@ impl SegmentTier {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
+        // The outer fill may be for another permutation with a different gate.
+        if no_wait && IN_BACKEND.get() {
+            return Err(Error::WriterBusy);
+        }
         {
             let mut cache = self.cache.lock();
             allow_remote()?;
@@ -197,6 +201,7 @@ impl SegmentTier {
                 .prefix(".tier-")
                 .suffix(".tmp")
                 .tempfile_in(&self.root)?;
+            let _call = BackendCall::enter();
             let mut remote = self.backend.get(&object(dat), &receipt.version)?;
             transfer(&mut remote, &mut tmp, dat)?;
             tmp.as_file().sync_all()?;

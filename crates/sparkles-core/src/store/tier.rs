@@ -298,6 +298,23 @@ impl Slot {
 
 thread_local! {
     static LOCAL_ONLY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IN_BACKEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A backend callback can probe admission while holding a connection or
+/// lock shared by different objects. Keep the marker through body reads.
+struct BackendCall(bool);
+
+impl BackendCall {
+    fn enter() -> Self {
+        Self(IN_BACKEND.replace(true))
+    }
+}
+
+impl Drop for BackendCall {
+    fn drop(&mut self) {
+        IN_BACKEND.set(self.0);
+    }
 }
 
 /// Scoped to a thread-affine writer guard or a synchronous planning call.
@@ -478,6 +495,7 @@ fn upload(
     // Never poison an immutable content-addressed key with a damaged local copy.
     transfer(file, std::io::sink(), &r.dat)?;
     std::io::Seek::rewind(file)?;
+    let _call = BackendCall::enter();
     let version = tier.backend.create(&key, r.dat.bytes, file)?;
     let receipt = Receipt::new(tier.id, perm, r, version)?;
     let mut body = tier.backend.get(&key, &receipt.version)?;
@@ -605,6 +623,13 @@ impl super::Store {
     ) -> Result<super::WriteTxn<'_>> {
         self.check_writable_role()?;
         self.try_write_inner(kind, opts, true)
+    }
+
+    /// Serialize guard settings checks without pinning data, even when
+    /// a previous guard is still installed. Release before pinning the head.
+    #[doc(hidden)]
+    pub fn guard_settings_lock(&self) -> Result<impl Sized + '_> {
+        self.lock_writer(&Default::default())
     }
 
     /// Guard setup needs a stable, fully pinned head even before a guard
