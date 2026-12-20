@@ -1655,10 +1655,15 @@ async fn authorized(st: &Arc<AppState>, p: Principal, mut req: Request, next: Ne
             && req.method() == Method::DELETE
             && st.catalog.refusal(&name).is_some())
     {
-        let branch = req
-            .extensions()
-            .get::<crate::http::branches::SelectedBranch>()
-            .map(|b| b.0.as_str());
+        // Forms resolve the query, body and session branch together. Only
+        // their handler can authorize the resulting target for Update.
+        let branch = match route {
+            "/$/forms/{ds}/check" | "/$/forms/{ds}/save" => None,
+            _ => req
+                .extensions()
+                .get::<crate::http::branches::SelectedBranch>()
+                .map(|b| b.0.as_str()),
+        };
         let admitted = st.admit_authorized(&name, branch, &p, req.uri()).await;
         match admitted {
             Err(error) => return error.into_response(),

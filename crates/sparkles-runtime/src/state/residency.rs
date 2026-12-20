@@ -519,6 +519,54 @@ mod tests {
         assert!(st.catalog.refusal("ds").is_none());
     }
 
+    #[cfg(feature = "auth")]
+    #[tokio::test]
+    async fn denied_form_targets_never_start_branch_recovery() {
+        use crate::auth::{Endpoint, Level};
+        use crate::http::branches::{SelectedBranch, check};
+        let dir = seed();
+        let mut st = state(dir.path(), Default::default());
+        let path = dir.path().join("auth.toml");
+        std::fs::write(
+            &path,
+            r#"version = 1
+[[anonymous.grants]]
+dataset = "ds"
+level = "read"
+branches = ["main"]
+"#,
+        )
+        .unwrap();
+        st.auth = crate::auth::load(Some(&path), dir.path(), "127.0.0.1", false).unwrap();
+        let st = start(st);
+        let handler = axum::routing::post(
+            |axum::Extension(p): axum::Extension<Principal>| async move {
+                check(&p, "ds", "dev", Level::Write, Some(Endpoint::Update))
+            },
+        );
+        let app = Router::new()
+            .route("/$/forms/{ds}/check", handler.clone())
+            .route("/$/forms/{ds}/save", handler)
+            .layer(axum::middleware::from_fn_with_state(
+                st.clone(),
+                crate::auth::middleware,
+            ));
+        for action in ["check", "save"] {
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/$/forms/ds/{action}?branch=dev"))
+                .header("host", "localhost")
+                .extension(SelectedBranch("dev".into()))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let main = st.get("ds").unwrap();
+            assert!(main.store.branch_set().unwrap().open_stores().is_empty());
+            assert!(main.branches.lock().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn failed_demand_has_bounded_backoff_and_never_creates_a_replacement() {
         let dir = seed();
