@@ -415,6 +415,12 @@ fn remove_sorted(list: &mut Vec<u32>, v: u32) {
     }
 }
 
+// The graph vector and its lookup map each own one boxed string.
+fn graph_name_bytes(name: &str) -> usize {
+    const ALLOCATION_OVERHEAD: usize = 16;
+    2 * (name.len() + ALLOCATION_OVERHEAD)
+}
+
 /// The graph id of a stored graph, memoized per build or update.
 struct Graphs<'a> {
     memory: &'a mut Memory,
@@ -424,18 +430,34 @@ struct Graphs<'a> {
 }
 
 impl Index {
-    fn graph(&mut self, g: &mut Graphs<'_>, id: Id) -> Option<u32> {
+    fn graph(&mut self, g: &mut Graphs<'_>, id: Id) -> Result<Option<u32>> {
         if let Some(&n) = g.memo.get(&id) {
-            return Some(n);
+            return Ok(Some(n));
         }
+        let base = g.memory.bytes();
         let name = if id == Id::DEFAULT_GRAPH {
             String::new()
         } else {
-            iri_of(g.snap, id)?
+            let term = crate::reasoning::memory::term(g.snap, id, g.memory, &mut || (g.check)())?;
+            let Some(Term::NamedNode(node)) = term else {
+                g.memory.shrink_to(base);
+                return Ok(None);
+            };
+            node.into_string()
         };
         let n = match self.graph_ids.get(name.as_str()) {
-            Some(&n) => n,
+            Some(&n) => {
+                g.memory.shrink_to(base);
+                n
+            }
             None => {
+                // Exchange the decoder's scratch credit for the two owned
+                // names and their slots before cloning the graph IRI.
+                let slots =
+                    std::mem::size_of::<Box<str>>() + std::mem::size_of::<(Box<str>, u32)>();
+                let retained = base.saturating_add((slots + graph_name_bytes(&name)) as u64);
+                g.memory.cover(retained)?;
+                g.memory.shrink_to(retained);
                 let n = self.graphs.len() as u32;
                 self.graphs.push(name.clone().into());
                 self.graph_ids.insert(name.into(), n);
@@ -443,7 +465,7 @@ impl Index {
             }
         };
         g.memo.insert(id, n);
-        Some(n)
+        Ok(Some(n))
     }
 
     fn lang(&mut self, tag: &str) -> u16 {
@@ -766,7 +788,7 @@ impl Index {
             quads.clear();
             push_quads(Perm::Spo, c, &mut quads);
             for q in &quads {
-                let Some(gr) = self.graph(g, q[3]) else {
+                let Some(gr) = self.graph(g, q[3])? else {
                     continue;
                 };
                 let Some(l) = literal(g, q[2], true)? else {
@@ -834,7 +856,7 @@ impl Index {
             entity: e,
             add,
         } = update;
-        let Some(graph) = self.graph(g, q[3]) else {
+        let Some(graph) = self.graph(g, q[3])? else {
             return Ok(());
         };
         match w {
@@ -912,7 +934,7 @@ impl Index {
         let Some(&n) = self.node_ids.get(key.as_str()) else {
             return Ok(());
         };
-        let (Some(l), Some(graph)) = (literal(g, q[2], add)?, self.graph(g, q[3])) else {
+        let (Some(l), Some(graph)) = (literal(g, q[2], add)?, self.graph(g, q[3])?) else {
             return Ok(());
         };
         let lang = self.lang(&l.lang);
@@ -1019,7 +1041,7 @@ impl Index {
                             e
                         }
                     };
-                    let Some(graph) = ix.graph(&mut g, q[3]) else {
+                    let Some(graph) = ix.graph(&mut g, q[3])? else {
                         continue;
                     };
                     let ts = &mut ix.entities[e as usize].types;
@@ -1294,7 +1316,14 @@ impl Index {
         // a heap allocation's bookkeeping, and a B-tree entry's share of its node
         const ALLOC: usize = 16;
         const BTREE: usize = 8;
-        let mut b = 0usize;
+        let mut b = self.graphs.capacity() * std::mem::size_of::<Box<str>>()
+            + self.graph_ids.capacity() * std::mem::size_of::<(Box<str>, u32)>();
+        // Each graph name is owned by both the reverse table and the map.
+        b += self
+            .graphs
+            .iter()
+            .map(|name| graph_name_bytes(name))
+            .sum::<usize>();
         b += self.values.capacity() * std::mem::size_of::<Value>();
         b += self
             .values

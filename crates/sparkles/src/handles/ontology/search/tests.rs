@@ -884,3 +884,47 @@ fn shared_xl_forms_refuse_fanout_before_materializing_every_copy() {
     ));
     assert_eq!(ds.ontology().search_stats().commit, None);
 }
+
+#[test]
+fn named_graph_search_admits_both_owned_names_on_build_and_update() {
+    let name = format!("urn:{}", "g".repeat(16 << 10));
+    let data = format!("GRAPH <{name}> {{ :a a owl:Class }}");
+    let ds = dataset(&data);
+    let small = QueryOptions {
+        max_memory_bytes: Some(24 << 10),
+        ..Default::default()
+    };
+    assert!(matches!(
+        ds.ontology().warm_search(&small),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(ds.ontology().search_stats().commit, None);
+    ds.ontology().warm_search(&Default::default()).unwrap();
+    assert!(ds.ontology().search_stats().bytes >= 2 * name.len());
+
+    let ds = dataset(":a a owl:Class .");
+    ds.ontology().warm_search(&small).unwrap();
+    update(&ds, &format!("INSERT DATA {{ {data} }}"));
+    assert!(matches!(
+        ds.ontology().warm_search(&small),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(ds.ontology().search_stats().commit, None);
+    assert_eq!(ds.ontology().search_stats().updates, 0);
+}
+
+#[test]
+fn incremental_search_covers_the_retained_posting_tables() {
+    let ds = dataset(":a a owl:Class .");
+    ds.ontology().warm_search(&Default::default()).unwrap();
+    let words = (0..300)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    update(&ds, &format!("INSERT DATA {{ :a rdfs:label '{words}' }}"));
+    ds.ontology().warm_search(&Default::default()).unwrap();
+    assert_eq!(ds.ontology().search_stats().updates, 1);
+    let slot = ds.state().entity_search.index.read();
+    let index = slot.as_ref().unwrap();
+    assert!(index.retained.as_ref().unwrap().bytes() >= index.bytes() as u64);
+}

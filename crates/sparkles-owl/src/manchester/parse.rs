@@ -116,6 +116,13 @@ impl<'v, 'c> Parser<'v, 'c> {
         self
     }
 
+    /// Document expressions share an admission budget. Bound diagnostics too,
+    /// before a short ambiguous name can expand into a list of long aliases.
+    pub(super) fn with_document_control(mut self, ctrl: &'c mut dyn Control) -> Self {
+        self.max_error_bytes = Some(BOUNDED_DIAGNOSTIC_MAX_BYTES);
+        self.with_control(ctrl)
+    }
+
     pub fn with_budget(mut self, max_bytes: usize) -> Self {
         self.budget = Some(ByteBudget::new(max_bytes));
         self.max_error_bytes = Some(BOUNDED_DIAGNOSTIC_MAX_BYTES);

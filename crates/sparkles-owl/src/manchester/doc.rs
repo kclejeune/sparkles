@@ -2375,7 +2375,7 @@ impl<'a> DocParser<'a> {
             Tok::Str { .. } | Tok::Number(_) => {
                 self.bump();
                 let lit = Parser::from_tokens(vec![(tok, span)], self.text.len(), &self.vocab)
-                    .with_control(&mut self.control)
+                    .with_document_control(&mut self.control)
                     .whole(Parser::literal)
                     .map_err(|e| self.err_at(e.span, e.message))?;
                 Ok(AnnotationValue::Literal(lit))
@@ -2468,7 +2468,7 @@ impl<'a> DocParser<'a> {
             return Err(self.err_here("expected class expression"));
         }
         Parser::from_tokens(toks, self.text.len(), &self.vocab)
-            .with_control(&mut self.control)
+            .with_document_control(&mut self.control)
             .whole(Parser::description)
             .map_err(|e| self.err_at(e.span, e.message))
     }
@@ -2480,7 +2480,7 @@ impl<'a> DocParser<'a> {
             return Err(self.err_here("expected data range"));
         }
         Parser::from_tokens(toks, self.text.len(), &self.vocab)
-            .with_control(&mut self.control)
+            .with_document_control(&mut self.control)
             .whole(Parser::data_range)
             .map_err(|e| self.err_at(e.span, e.message))
     }
@@ -2492,7 +2492,7 @@ impl<'a> DocParser<'a> {
             return Err(self.err_here("expected object property expression"));
         }
         Parser::from_tokens(toks, self.text.len(), &self.vocab)
-            .with_control(&mut self.control)
+            .with_document_control(&mut self.control)
             .whole(Parser::ope)
             .map_err(|e| self.err_at(e.span, e.message))
     }
@@ -2736,7 +2736,7 @@ impl<'a> DocParser<'a> {
                                 self.text.len(),
                                 &self.vocab,
                             )
-                            .with_control(&mut self.control)
+                            .with_document_control(&mut self.control)
                             .whole(Parser::ope)
                             .map_err(|e| self.err_at(e.span, e.message))?;
                             chain.push(ope);
@@ -2750,7 +2750,7 @@ impl<'a> DocParser<'a> {
                         ));
                     }
                     let ope = Parser::from_tokens(part, self.text.len(), &self.vocab)
-                        .with_control(&mut self.control)
+                        .with_document_control(&mut self.control)
                         .whole(Parser::ope)
                         .map_err(|e| self.err_at(e.span, e.message))?;
                     chain.push(ope);
@@ -2968,7 +2968,7 @@ impl<'a> DocParser<'a> {
                                 toks.push(prop_tok);
                             }
                             let ope = Parser::from_tokens(toks, self.text.len(), &self.vocab)
-                                .with_control(&mut self.control)
+                                .with_document_control(&mut self.control)
                                 .whole(Parser::ope)
                                 .map_err(|e| self.err_at(e.span, e.message))?;
                             ops.insert(ope);
@@ -2987,7 +2987,7 @@ impl<'a> DocParser<'a> {
                                     self.text.len(),
                                     &self.vocab,
                                 )
-                                .with_control(&mut self.control)
+                                .with_document_control(&mut self.control)
                                 .whole(Parser::data_property)
                                 .map_err(|e| self.err_at(e.span, e.message))?;
                                 dps.insert(dp);
@@ -2997,7 +2997,7 @@ impl<'a> DocParser<'a> {
                                     self.text.len(),
                                     &self.vocab,
                                 )
-                                .with_control(&mut self.control)
+                                .with_document_control(&mut self.control)
                                 .whole(Parser::ope)
                                 .map_err(|e| self.err_at(e.span, e.message))?;
                                 ops.insert(ope);
@@ -3067,7 +3067,7 @@ impl<'a> DocParser<'a> {
                         let (tok, span) = self.bump().expect("peeked");
                         let lit =
                             Parser::from_tokens(vec![(tok, span)], self.text.len(), &self.vocab)
-                                .with_control(&mut self.control)
+                                .with_document_control(&mut self.control)
                                 .whole(Parser::literal)
                                 .map_err(|e| self.err_at(e.span, e.message))?;
                         if neg {
@@ -3204,7 +3204,7 @@ impl<'a> DocParser<'a> {
             let mut dps = Vec::new();
             for toks in raw_items {
                 let dp = Parser::from_tokens(toks, self.text.len(), &self.vocab)
-                    .with_control(&mut self.control)
+                    .with_document_control(&mut self.control)
                     .whole(Parser::data_property)
                     .map_err(|e| self.err_at(e.span, e.message))?;
                 dps.push(dp);
@@ -3218,7 +3218,7 @@ impl<'a> DocParser<'a> {
             let mut ops = Vec::new();
             for toks in raw_items {
                 let ope = Parser::from_tokens(toks, self.text.len(), &self.vocab)
-                    .with_control(&mut self.control)
+                    .with_document_control(&mut self.control)
                     .whole(Parser::ope)
                     .map_err(|e| self.err_at(e.span, e.message))?;
                 ops.push(ope);
@@ -3337,4 +3337,18 @@ fn document_resolution_checks_short_local_names_and_redeclared_prefixes() {
             .message
             .contains("budget")
     );
+}
+
+#[test]
+fn ambiguous_document_names_bound_long_prefix_aliases() {
+    let alias = "long".repeat(4096);
+    let text = format!(
+        "Prefix: {alias}a: <https://a.test/> Prefix: {alias}b: <https://b.test/> \
+         Class: <https://a.test/Shared> Class: <https://b.test/Shared> \
+         Class: <urn:Other> SubClassOf: Shared"
+    );
+    let error = parse_document_bounded(&text, 1 << 20).unwrap_err();
+    assert!(error.message.contains("names 2 entities"), "{error}");
+    assert!(error.message.len() <= 512);
+    assert!(!error.message.contains(&alias));
 }

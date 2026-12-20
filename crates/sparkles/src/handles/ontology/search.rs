@@ -321,6 +321,12 @@ impl SearchSlot {
                         memory.shrink_to(ix.bytes() as u64);
                     }
                 }
+                // Posting lists and table capacity can grow by more than
+                // the per-fact charge. Never publish an uncovered update.
+                if memory.cover(ix.bytes() as u64).is_err() {
+                    *w = None;
+                    return None;
+                }
                 ix.retained = Some(memory);
                 self.updates.fetch_add(1, Ordering::Relaxed);
                 Some(d.snapshot.clone())

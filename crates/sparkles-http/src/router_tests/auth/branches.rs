@@ -549,13 +549,6 @@ branches = ["dev*"]
             String::from_utf8_lossy(&r.body)
         );
         assert_eq!(r.json()["branch"], branch);
-        assert_eq!(
-            r.json()["restricted"]["br"]["graphs"]
-                .as_bool()
-                .unwrap_or(false),
-            branch == "dev2"
-        );
-        assert!(!r.text().contains("urn:allowed"));
     }
 }
 
@@ -1543,6 +1536,13 @@ graphs = ["urn:allowed"]
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         assert_eq!(r.json()["datasets"]["br"], level);
         assert_eq!(r.json()["branch"], branch);
+        assert_eq!(
+            r.json()["restricted"]["br"]["graphs"]
+                .as_bool()
+                .unwrap_or(false),
+            branch == "dev2"
+        );
+        assert!(!r.text().contains("urn:allowed"));
         assert!(!r.text().contains("dev*"));
     }
     let r = get_as(&s.app, "/$/whoami?branch=*", Some(&b("editor"))).await;
