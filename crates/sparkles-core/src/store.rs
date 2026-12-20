@@ -4372,6 +4372,14 @@ fn check_existing_root(
     Ok(())
 }
 
+// A spaced label can lie strictly between two valid ids. Only the
+// generation's rank mapping establishes membership.
+fn valid_base_labels(generation: &Generation, q: &[Id; 4]) -> bool {
+    generation.meta.directory.is_none()
+        || q.iter()
+            .all(|&id| id.tag() != Tag::Vocab || generation.vocab.rank(id).is_some())
+}
+
 impl Snapshot {
     pub(crate) fn reader_lease(&self) -> Option<Arc<()>> {
         self.history_origin
@@ -13069,6 +13077,13 @@ impl WriteTxn<'_> {
         self.in_base(q)
     }
 
+    fn check_base_labels(&self, q: &[Id; 4]) -> Result<()> {
+        if !valid_base_labels(&self.base.generation, q) {
+            return Err(Error::invalid("unknown base vocabulary label"));
+        }
+        Ok(())
+    }
+
     /// Physical-base membership for an effective change, or `None` for a no-op.
     /// Every delta is relative to the physical index: inserts are absent from it,
     /// and deletions are present in it, including replayed and linked overlays.
@@ -13095,6 +13110,7 @@ impl WriteTxn<'_> {
 
     /// Insert a quad; returns true if it was not present.
     pub fn insert(&mut self, q: [Id; 4]) -> Result<bool> {
+        self.check_base_labels(&q)?;
         if q.iter().any(|id| {
             matches!(id.tag(), Tag::Local | Tag::Undef)
                 || id.tag() == Tag::BNode && id.payload() & Id::LOCAL_BNODE_BIT != 0
@@ -13145,6 +13161,7 @@ impl WriteTxn<'_> {
 
     /// Delete a quad; returns true if it was present.
     pub fn delete(&mut self, q: [Id; 4]) -> Result<bool> {
+        self.check_base_labels(&q)?;
         self.check_graph(q[3])?;
         if let Some(r) = self.requested.as_mut() {
             r.push(q);
@@ -13504,6 +13521,13 @@ impl WriteTxn<'_> {
         if runs.has_invalid_term() {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
         }
+        if self.base.generation.meta.directory.is_some() {
+            let check = || self.opts.check();
+            let poll = RunPoll::new(&check);
+            for key in runs.iter_keys_checked(&poll)? {
+                self.check_base_labels(&Perm::Gspo.to_quad(&key?))?;
+            }
+        }
         self.replace_sorted_graph(graph, runs, false)
     }
 
@@ -13822,6 +13846,11 @@ impl WriteTxn<'_> {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
         }
         self.opts.check()?;
+        if self.base.generation.meta.directory.is_some() {
+            for q in &quads {
+                self.check_base_labels(q)?;
+            }
+        }
         self.replace_sorted_graph(graph, SortedQuadRuns::from_graph(graph, quads), true)?;
         Ok(())
     }
@@ -13853,6 +13882,11 @@ impl WriteTxn<'_> {
                 || id.tag() == Tag::BNode && id.payload() & Id::LOCAL_BNODE_BIT != 0
         }) {
             return Err(Error::invalid("cannot store query-local or unbound terms"));
+        }
+        if self.base.generation.meta.directory.is_some() {
+            for q in &quads {
+                self.check_base_labels(q)?;
+            }
         }
         if self.bulk.is_empty() {
             self.bulk = quads;
@@ -15804,6 +15838,17 @@ pub(crate) fn replay_wal(
                         )));
                     }
                 };
+                // The immutable base predates this sealed transaction. Missing
+                // labels cannot be caused by a torn delta vocabulary append.
+                if pending
+                    .iter()
+                    .any(|(_, q)| !valid_base_labels(from.generation, q))
+                {
+                    return Err(Error::Corrupt(format!(
+                        "{}: commit {seq} names an unknown base vocabulary label",
+                        from.path.display()
+                    )));
+                }
                 // A complete sealed malformed binding is corruption, even in the
                 // last transaction. It must not become a convenient torn tail.
                 let configuration_digest =
@@ -16031,6 +16076,59 @@ mod tests {
                 assert_eq!(store.snapshot().len(), 1, "{case}");
             }
         }
+    }
+
+    #[test]
+    fn format6_rejects_interior_label_gaps_at_ingress_and_sealed_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), Default::default()).unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:a> <urn:b> <urn:c> }",
+            &Default::default(),
+        )
+        .unwrap();
+        store
+            .compact_with(&CompactOptions {
+                format6: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let snap = store.snapshot();
+        let a = snap.lookup_iri("urn:a").unwrap();
+        let b = snap.lookup_iri("urn:b").unwrap();
+        let gap = Id(a.0 + 1);
+        assert!(gap.0 < b.0 && snap.generation.vocab.rank(gap).is_none());
+        let q = [gap, b, a, Id::DEFAULT_GRAPH];
+        {
+            let mut tx = store.write();
+            assert!(tx.insert(q).is_err());
+            assert!(tx.delete(q).is_err());
+            assert!(tx.insert_bulk(vec![q]).is_err());
+            assert!(tx.replace_graph_bulk(Id::DEFAULT_GRAPH, vec![q]).is_err());
+            assert!(!tx.is_dirty());
+        }
+        let path = snap.generation.dir.as_ref().unwrap().join("wal.log");
+        let seq = snap.commit + 1;
+        drop(snap);
+        drop(store);
+        let mut data = [0; WAL_REC];
+        data[0] = WAL_INSERT;
+        for (bytes, id) in data[1..].chunks_exact_mut(8).zip(q) {
+            bytes.copy_from_slice(&id.0.to_le_bytes());
+        }
+        let mut seal = [0; WAL_REC];
+        seal[0] = WAL_COMMIT;
+        commit::seal_wal_commit(&mut seal, seq, 1, CommitKind::Update, 0, &data);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(WAL_REC);
+        bytes.extend(data);
+        bytes.extend(seal);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(
+            matches!(Store::open(dir.path(), Default::default()), Err(Error::Corrupt(e)) if e.contains("unknown base vocabulary label"))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[test]
