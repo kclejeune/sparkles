@@ -4558,9 +4558,16 @@ class or property parent or equivalence, an unsatisfiable class or a direct name
 type. Private single-worker trials replay the producer's rules and expansion under
 the same request controls. Each successful deletion keeps a sufficient support.
 The final trial must still prove the clause and the pin must still select the result.
-The check accepts at most 256 logical axioms and 1 MiB of estimated axiom storage.
-General OWL expressions, all minimal justifications and laconic explanations remain
-part of the broader justification work under item 457.
+The check limits estimated axiom storage to 1 MiB. A block deletion pass precedes
+the singleton trials. A separate classify request accepts a JSON or functional
+axiom without a page pin. It checks direct premises, named hierarchy consequences
+and supported counterexamples with the native classifier. A missing proof yields
+no verdict. Enumerating all minimal supports and laconic explanations remains
+outside this operation.
+
+The [external bridge](../../API.md#ontology-review-and-refactoring) exports a
+flattened ontology to an operator-installed sandbox. Only a successful, consistent
+version 1 taxonomy response can reach the revision-checked provenance writer.
 
 ### Diagonal role atoms in Tier D
 

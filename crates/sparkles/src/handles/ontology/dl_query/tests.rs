@@ -1064,3 +1064,47 @@ fn admitted_vocabulary_holds_credit_and_overlaps_dl_query() {
     drop(answer);
     assert_eq!(grant.used(), 0);
 }
+
+#[test]
+fn rl_keeps_the_base_but_rolls_back_each_query_definition() {
+    let ds = dataset("SubClassOf(:A :B) SubClassOf(:C :D)");
+    let query = |name| {
+        query_with(
+            &ds,
+            name,
+            DlReasoning::Rl,
+            &["superclasses"],
+            &Default::default(),
+        )
+        .unwrap()
+    };
+    let first = query("A");
+    let mapping = &first.opened.ontology;
+    let id = || {
+        mapping
+            .rl
+            .lock()
+            .as_ref()
+            .unwrap()
+            .dataset
+            .store()
+            .dataset_id()
+    };
+    let base = id();
+    let second = query("C");
+    assert_eq!(id(), base);
+    assert!(Arc::ptr_eq(mapping, &second.opened.ontology));
+    assert!(!second.superclasses.as_ref().unwrap().contains(&c("B")));
+    assert!(second.superclasses.as_ref().unwrap().contains(&c("D")));
+    assert!(
+        mapping
+            .rl
+            .lock()
+            .as_ref()
+            .unwrap()
+            .dataset
+            .snapshot()
+            .lookup_iri(QUERY_CLASS)
+            .is_none()
+    );
+}

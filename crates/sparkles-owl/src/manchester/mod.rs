@@ -44,7 +44,7 @@ mod lex;
 mod parse;
 mod render;
 
-pub use doc::{document, parse_document, write_document};
+pub use doc::{document, parse_document, parse_document_bounded, write_document};
 pub use render::{RenderBudgetExceeded, Renderer, quote_name};
 
 use crate::model::*;

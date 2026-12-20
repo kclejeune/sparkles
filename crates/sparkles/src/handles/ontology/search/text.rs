@@ -80,7 +80,32 @@ pub(crate) fn normalize_mapped(s: &str) -> (String, Vec<Range<usize>>) {
 
 /// The words of a normalized string.
 pub(crate) fn words(n: &str) -> impl Iterator<Item = &str> {
-    n.split(' ').filter(|w| !w.is_empty())
+    n.split(' ').filter(|w| !w.is_empty()).flat_map(|word| {
+        // Keep the common path allocation-free. ICU uses compiled word
+        // dictionaries for scripts written without spaces.
+        let mut breaks = (!word.is_ascii()
+            && word.chars().any(|c| {
+                matches!(c as u32,
+            0x0e00..=0x109f | 0x1780..=0x17ff | 0x3040..=0x30ff | 0x3400..=0x9fff
+            | 0xf900..=0xfaff | 0x20000..=0x323af)
+            }))
+        .then(|| {
+            icu_segmenter::WordSegmenter::new_dictionary(Default::default()).segment_str(word)
+        });
+        let mut start = 0;
+        std::iter::from_fn(move || {
+            if start == word.len() {
+                return None;
+            }
+            let end = breaks
+                .as_mut()
+                .and_then(|b| b.find(|&i| i > start))
+                .unwrap_or(word.len());
+            let part = &word[start..end];
+            start = end;
+            Some(part)
+        })
+    })
 }
 
 /// The words a local name adds besides its normalized words: its camel-case parts and

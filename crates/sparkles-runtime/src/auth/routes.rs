@@ -95,6 +95,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/ontology/{ds}/parse", &["POST"]),
     ("/$/ontology/{ds}/dl-query", &["POST"]),
     ("/$/ontology/{ds}/diff", &["GET"]),
+    ("/$/ontology/{ds}/iri-policy", &["GET"]),
     ("/$/ontology/{ds}/search", &["GET"]),
     ("/$/ontology/{ds}/hierarchy", &["GET"]),
     ("/$/ontology/{ds}/individuals", &["GET"]),
@@ -725,6 +726,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/ontology/{ds}/parse"
         | "/$/ontology/{ds}/dl-query"
         | "/$/ontology/{ds}/diff"
+        | "/$/ontology/{ds}/iri-policy"
         | "/$/ontology/{ds}/search"
         | "/$/ontology/{ds}/hierarchy"
         | "/$/ontology/{ds}/individuals"
@@ -985,6 +987,7 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         | "/$/ontology/{ds}/parse"
         | "/$/ontology/{ds}/dl-query"
         | "/$/ontology/{ds}/entities"
+        | "/$/ontology/{ds}/iri-policy"
         | "/$/ontology/{ds}/search"
         | "/$/ontology/{ds}/hierarchy"
         | "/$/ontology/{ds}/individuals"

@@ -22,6 +22,8 @@ mod reason;
 mod reduce;
 mod relax;
 mod terms;
+mod workbench;
+pub use workbench::{entailment_probes, hierarchy_entails, replace_iri};
 
 pub use materialize::{MaterializeOptions, materialize};
 #[cfg(test)]

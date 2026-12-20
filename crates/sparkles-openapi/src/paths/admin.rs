@@ -26,7 +26,8 @@ pub(super) fn server(p: &mut Paths) {
             "Authentication",
             "The caller and its permissions",
         )
-        .doc("Answers `401` only for invalid credentials.")
+        .param("branch")
+        .doc("Grants and restrictions apply to the selected branch, defaulting to main. Branch selection does not disclose branch existence.")
         .see("whoami")
         .ok("The caller.", "Whoami"),
     );

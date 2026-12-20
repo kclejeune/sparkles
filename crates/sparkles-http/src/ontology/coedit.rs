@@ -863,7 +863,25 @@ impl CoeditStream {
             opts.cancel = Some(cancel);
             opts.deadline = Some(deadline);
             opts.timeout = None;
-            opts.grant = None;
+            // The subscription outlives the HTTP request. Admit each historical
+            // comparison independently and hold its credit through delta rendering.
+            opts.grant = if let Some(pool) = st.catalog.pool() {
+                let want = sparkles_runtime::server_memory::initial_grant(&st, pool);
+                let wait = st
+                    .admission
+                    .wait
+                    .min(deadline.checked_duration_since(Instant::now())?);
+                let grant = pool
+                    .admit_blocking(want, wait, || {
+                        cancel_post.load(Ordering::Relaxed)
+                            || Instant::now() >= deadline
+                            || st.phase() == sparkles_runtime::obs::Phase::Draining
+                    })
+                    .ok()?;
+                Some(Arc::new(grant))
+            } else {
+                None
+            };
             let d = ds
                 .dataset
                 .ontology()

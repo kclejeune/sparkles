@@ -1934,6 +1934,19 @@ fn line_col(text: &str, byte: usize) -> (usize, usize) {
 
 /// Read a Manchester OWL Syntax (`.omn`) document into a [`Document`].
 pub fn parse_document(text: &str) -> Result<Document, ParseError> {
+    parse_document_bounded(text, usize::MAX)
+}
+
+/// Bound the document including each prefix expansion before constructing
+/// frames. A short prefix can name a long namespace many times.
+pub fn parse_document_bounded(text: &str, max_bytes: usize) -> Result<Document, ParseError> {
+    if text.len() > max_bytes {
+        return Err(ParseError {
+            line: 1,
+            column: 1,
+            message: "Manchester document exceeds its byte budget".into(),
+        });
+    }
     let cleaned = strip_comments(text);
     let toks = lex::tokens(&cleaned).map_err(|e| {
         let (line, column) = line_col(text, e.span.start);
@@ -1950,7 +1963,7 @@ pub fn parse_document(text: &str) -> Result<Document, ParseError> {
         vocab: Vocabulary::new(std::iter::empty::<(String, String)>()),
         declared_prefixes: Vec::new(),
     };
-    p.parse()
+    p.parse(max_bytes)
 }
 
 struct DocParser<'a> {
@@ -2011,7 +2024,7 @@ impl<'a> DocParser<'a> {
             .is_some_and(|w| ALL_FRAME_HEADERS.contains(&w) || SECTION_KEYWORDS.contains(&w))
     }
 
-    fn parse(&mut self) -> Result<Document, ParseError> {
+    fn parse(&mut self, max_bytes: usize) -> Result<Document, ParseError> {
         let mut prefixes: Vec<(String, String)> = Vec::new();
         // 1. Read leading Prefix: declarations.
         while self.peek_word() == Some("Prefix:") {
@@ -2039,23 +2052,48 @@ impl<'a> DocParser<'a> {
                 self.declared_prefixes.push((pname.to_string(), ns));
             }
         }
+        if max_bytes != usize::MAX {
+            let namespaces: BTreeMap<_, _> = prefixes
+                .iter()
+                .map(|(p, ns)| (p.as_str(), ns.len()))
+                .collect();
+            let mut remaining = max_bytes - self.text.len();
+            for (tok, span) in &self.toks[self.pos..] {
+                let name = match tok {
+                    Tok::Name(Name::Word(w))
+                    | Tok::Str {
+                        datatype: Some((Name::Word(w), _)),
+                        ..
+                    } => w,
+                    _ => continue,
+                };
+                if let Some((p, _)) = name.split_once(':')
+                    && let Some(n) = namespaces.get(p)
+                {
+                    remaining = remaining.checked_sub(*n).ok_or_else(|| {
+                        self.err_at(
+                            *span,
+                            "expanded Manchester document exceeds its byte budget",
+                        )
+                    })?;
+                }
+            }
+        }
         self.vocab = Vocabulary::new(prefixes);
 
         // 2. Parse Ontology: header (if present).
         let mut header = Header::default();
         if self.peek_word() == Some("Ontology:") {
             self.bump();
-            if let Some(Tok::Name(Name::Iri(_))) = self.peek() {
-                let (Tok::Name(Name::Iri(iri)), span) = self.bump().expect("peeked") else {
-                    unreachable!()
-                };
-                header.iri = Some(parse_iri(&iri).map_err(|e| self.err_at(span, e.0))?);
-                if let Some(Tok::Name(Name::Iri(_))) = self.peek() {
-                    let (Tok::Name(Name::Iri(ver)), vspan) = self.bump().expect("peeked") else {
-                        unreachable!()
-                    };
-                    header.version_iri =
-                        Some(parse_iri(&ver).map_err(|e| self.err_at(vspan, e.0))?);
+            let is_iri = |p: &Self| {
+                matches!(p.peek(), Some(Tok::Name(Name::Iri(_))))
+                    || p.peek_word()
+                        .is_some_and(|w| w.contains(':') && !p.is_section_or_frame(p.pos))
+            };
+            if is_iri(self) {
+                header.iri = Some(self.read_iri()?);
+                if is_iri(self) {
+                    header.version_iri = Some(self.read_iri()?);
                 }
             }
             loop {
@@ -3073,4 +3111,30 @@ impl<'a> DocParser<'a> {
         });
         Ok(())
     }
+}
+
+#[test]
+fn prefixed_header_round_trip_and_expansion_budget() {
+    let text =
+        "Prefix: ex: <https://example.com/>\nOntology: ex:o ex:v\nImport: ex:i\nClass: ex:C\n";
+    let doc = parse_document_bounded(text, 1024).unwrap();
+    assert_eq!(
+        doc.header.iri.as_ref().unwrap().as_str(),
+        "https://example.com/o"
+    );
+    assert_eq!(
+        doc.header.version_iri.as_ref().unwrap().as_str(),
+        "https://example.com/v"
+    );
+    let (out, _) = document(
+        &OfnRenderer::new(doc.prefixes),
+        &doc.header,
+        &doc.axioms,
+        WriteOptions { strict: true },
+    )
+    .unwrap();
+    let round = parse_document(&out).unwrap();
+    assert_eq!(round.header, doc.header);
+    assert_eq!(round.axioms, doc.axioms);
+    assert!(parse_document_bounded(text, text.len() + 30).is_err());
 }

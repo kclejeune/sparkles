@@ -642,8 +642,9 @@ functional and Manchester expression or frame syntax, and term and hierarchy
 operations across the API, CLI and MCP where those operations are exposed. Items
 565 and 578 delivered inferred reads and entity reports on MCP and CLI. Items
 586 and 661 added classification over MCP and DL Query and Manchester parsing
-over MCP and CLI. Full Manchester documents,
-broad refactoring and semantic diffs remain open. The [Wave G roadmap](../ROADMAP.md#wave-g-evidence-gated-breadth-and-distributed-operation)
+over MCP and CLI. Item 457 exposes strict Manchester document conversion, graph-scoped refactoring,
+classified revision diffs and diagram data through the [ontology API](../API.md#ontology-review-and-refactoring).
+Named hierarchy changes have entailment verdicts. Other changes can remain unknown. The [Wave G roadmap](../ROADMAP.md#wave-g-evidence-gated-breadth-and-distributed-operation)
 assigns locality extraction, semantic SSSOM certification and coverage-aware
 first-order or SMT export to items 1731, 1733 and 1734.
 
@@ -1233,7 +1234,7 @@ These phases belong to [ROADMAP](../ROADMAP.md) item 457, the ontology workbench
 
 **The F21 axiom model as the workbench base.** Item 71 built the F21 Phase 1 axiom model, the reverse and forward mappings, the profile checks and `/$/ontology/{ds}` in the `sparkles-owl` crate. Almost every ontology editing, refactoring, diff, documentation and classification phase depends on it, so it is the root of this workstream.
 
-**Functional, Manchester, OWL/XML, OBO and OBO Graphs JSON syntaxes.** Add readers and writers for OFN, Manchester, OWL/XML, OBO 1.4 and OBO Graphs JSON in sparkles-owl, registered with the loader, formatter, linter and LSP, with a Manchester class-expression editor mode. Ontologies are distributed in these formats and Protégé users write Manchester. `sparkles_owl::manchester` reads Manchester class expressions and one-line axioms against an ontology's names and labels for the ontology editor and `POST /$/ontology/{ds}/parse`, and whole Manchester documents remain. It depends on item 71.
+**Functional, Manchester, OWL/XML, OBO and OBO Graphs JSON syntaxes.** Add readers and writers for OFN, Manchester, OWL/XML, OBO 1.4 and OBO Graphs JSON in sparkles-owl, registered with the loader, formatter, linter and LSP, with a Manchester class-expression editor mode. Ontologies are distributed in these formats and Protégé users write Manchester. `sparkles_owl::manchester` reads Manchester class expressions and one-line axioms against an ontology's names and labels for the ontology editor and `POST /$/ontology/{ds}/parse`, and reads and formats whole Manchester documents with document-local prefixes. It depends on item 71.
 
 **SSSOM mapping sets.** Import and export SSSOM TSV as RDF and review mapping sets in the UI. Crosswalks between vocabularies have no support.
 

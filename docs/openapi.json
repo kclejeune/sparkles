@@ -37657,6 +37657,10 @@
           "authEnabled": {
             "type": "boolean"
           },
+          "branch": {
+            "description": "The branch used to evaluate dataset grants.",
+            "type": "string"
+          },
           "canMintTokens": {
             "type": "boolean"
           },
@@ -53932,13 +53936,14 @@
             "$ref": "#/components/parameters/ifNoneMatch"
           },
           {
-            "description": "`full` (the default) or `head`. The head answers the header, the counts of declared entities, the graphs read, the imports and the imports closure from bounded index reads, without mapping the whole graph into axioms, and leaves out `axioms`, `axiomCount`, `triples`, `unmapped`, `diagnostics` and `cached`. Its entity tag also names the commit for an edit's `If-Match`. It refuses `metrics`.",
+            "description": "The diagram returns bounded nodes and labelled edges with a truncation flag. It refuses metrics and fetching imports. `full` (the default) or `head`. The head answers the header, the counts of declared entities, the graphs read, the imports and the imports closure from bounded index reads, without mapping the whole graph into axioms, and leaves out `axioms`, `axiomCount`, `triples`, `unmapped`, `diagnostics` and `cached`. Its entity tag also names the commit for an edit's `If-Match`. It refuses `metrics`.",
             "in": "query",
             "name": "view",
             "schema": {
               "enum": [
                 "full",
-                "head"
+                "head",
+                "diagram"
               ],
               "type": "string"
             }
@@ -53959,26 +53964,100 @@
                 "schema": {
                   "additionalProperties": true,
                   "properties": {
+                    "commit": {
+                      "type": "integer"
+                    },
+                    "dataset": {
+                      "type": "string"
+                    },
+                    "edges": {
+                      "items": {
+                        "properties": {
+                          "count": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "inverse": {
+                            "type": "boolean"
+                          },
+                          "kind": {
+                            "type": "string"
+                          },
+                          "property": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "source": {
+                            "type": "string"
+                          },
+                          "target": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "source",
+                          "target",
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
                     "fetchWarnings": {
-                      "description": "With `imports=fetch`, why each import that could not be fetched was left unresolved.",
                       "items": {
                         "type": "string"
                       },
                       "type": "array"
                     },
                     "fetchedImports": {
-                      "description": "With `imports=fetch`, the imports fetched, each into its own graph and commit.",
                       "items": {
                         "type": "string"
                       },
                       "type": "array"
+                    },
+                    "graphs": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "nodes": {
+                      "items": {
+                        "properties": {
+                          "iri": {
+                            "type": "string"
+                          },
+                          "kinds": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "iri",
+                          "kinds"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    },
+                    "view": {
+                      "type": "string"
                     }
                   },
                   "type": "object"
                 }
               }
             },
-            "description": "The summary."
+            "description": "The summary or the read-only diagram."
           },
           "304": {
             "description": "The summary is still at the tagged commit."
@@ -54598,6 +54677,39 @@
                     ],
                     "type": "string"
                   },
+                  "refactor": {
+                    "additionalProperties": false,
+                    "description": "Preview a graph-scoped refactor with dryRun and commit it with If-Match. Move takes a target and axioms. Delete takes an IRI and refuses references. Other operations take an IRI and a replacement.",
+                    "properties": {
+                      "axioms": {
+                        "items": {},
+                        "type": "array"
+                      },
+                      "iri": {
+                        "type": "string"
+                      },
+                      "op": {
+                        "enum": [
+                          "rename",
+                          "merge",
+                          "deprecate",
+                          "delete",
+                          "move"
+                        ],
+                        "type": "string"
+                      },
+                      "replacement": {
+                        "type": "string"
+                      },
+                      "target": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "op"
+                    ],
+                    "type": "object"
+                  },
                   "remove": {
                     "items": {
                       "oneOf": [
@@ -54664,6 +54776,9 @@
                     },
                     "baseCommit": {
                       "description": "Base commit sequence used for concurrent merge.",
+                      "type": "integer"
+                    },
+                    "commit": {
                       "type": "integer"
                     },
                     "committed": {
@@ -55434,6 +55549,13 @@
                     "description": "Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL. The dataset keeps EL-only classifications separately from default runs.",
                     "type": "boolean"
                   },
+                  "engine": {
+                    "description": "Run the operator-installed sandboxed DL adapter. A target publishes the validated taxonomy.",
+                    "enum": [
+                      "external"
+                    ],
+                    "type": "string"
+                  },
                   "expansion": {
                     "description": "The expansion strategy of the disjunctive rules, `cautious` by default. Both give the same answer.",
                     "enum": [
@@ -55447,6 +55569,9 @@
                   },
                   "imports": {
                     "type": "boolean"
+                  },
+                  "justify": {
+                    "description": "An OFN string or JSON axiom for a checked minimal support. Only graph selectors and assertions apply."
                   },
                   "lang": {
                     "description": "Preferred labels for frame projection only.",
@@ -55539,6 +55664,59 @@
                     },
                     {
                       "$ref": "#/components/schemas/OntologyFrameClassification"
+                    },
+                    {
+                      "properties": {
+                        "commit": {
+                          "type": "integer"
+                        },
+                        "goal": {
+                          "type": "object"
+                        },
+                        "support": {
+                          "items": {
+                            "type": "object"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "support",
+                        "goal"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "properties": {
+                        "axioms": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "commit": {
+                          "type": "integer"
+                        },
+                        "consistent": {
+                          "type": "boolean"
+                        },
+                        "engine": {
+                          "enum": [
+                            "external"
+                          ],
+                          "type": "string"
+                        },
+                        "unsatisfiable": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        }
+                      },
+                      "required": [
+                        "engine"
+                      ],
+                      "type": "object"
                     }
                   ]
                 }
@@ -56120,6 +56298,14 @@
                 "strict"
               ],
               "type": "string"
+            }
+          },
+          {
+            "description": "Classify both revisions and include hierarchy changes, Manchester text and clause effects in JSON. Unsupported effects are unknown.",
+            "in": "query",
+            "name": "semantic",
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -58773,6 +58959,111 @@
         "x-sparkles-permission": "read"
       }
     },
+    "/$/ontology/{ds}/iri-policy": {
+      "get": {
+        "description": "Returns the caller's C30 vocabulary policies and resource IDs for this dataset, optionally filtered to one named graph. Reserve an IRI with mintVocabularyIri on main.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
+        },
+        "operationId": "getOntologyIriPolicy",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
+            "description": "A graph read: an IRI or `default` (repeatable). The default graph when none is named.",
+            "in": "query",
+            "name": "graph",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Follow `owl:imports` to graphs of the dataset (the default).",
+            "in": "query",
+            "name": "imports",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped.",
+            "in": "query",
+            "name": "mode",
+            "schema": {
+              "enum": [
+                "lenient",
+                "strict"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "dataset": {
+                      "type": "string"
+                    },
+                    "policies": {
+                      "items": {
+                        "properties": {
+                          "graphs": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          },
+                          "policy": {
+                            "type": "object"
+                          },
+                          "resource": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "reservationBranch": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Matching policies."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Discover vocabulary IRI policies",
+        "tags": [
+          "Ontology"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
     "/$/ontology/{ds}/parse": {
       "post": {
         "description": "Reads `text` in OWL 2 Manchester syntax as `as` (`classExpression` by default, or `dataRange`, `individual`, `literal` or `axiom`) and answers its JSON form, its functional-style text and its Manchester rendering. Names are full IRIs in angle brackets, prefixed names with the dataset's prefixes, local names, and labels in single quotes when they hold a space. They resolve against the entities and the `rdfs:label` and `skos:prefLabel` values of the ontology. Text that does not read is `400` with `code` `invalid-manchester`, `reason` (`syntax`, `unknown`, `ambiguous` or `kind`), the span `start` and `end` in UTF-16 code units, and for an ambiguous name the `candidates` with their IRIs, kinds and labels.",
@@ -58801,7 +59092,8 @@
                       "dataRange",
                       "individual",
                       "literal",
-                      "axiom"
+                      "axiom",
+                      "document"
                     ],
                     "type": "string"
                   },
@@ -58830,7 +59122,7 @@
               }
             }
           },
-          "description": "The ontology and the text.",
+          "description": "The ontology and the text. Document input uses its own prefixes and returns the header, axioms and both document renderings.",
           "required": true
         },
         "responses": {
@@ -58838,11 +59130,36 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "additionalProperties": true,
+                  "properties": {
+                    "as": {
+                      "type": "string"
+                    },
+                    "axioms": {
+                      "items": {
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "header": {
+                      "type": "object"
+                    },
+                    "manchester": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "ofn": {
+                      "type": "string"
+                    },
+                    "value": {}
+                  },
                   "type": "object"
                 }
               }
             },
-            "description": "The value in its JSON form, `ofn` and `manchester`."
+            "description": "The parsed value or a Manchester document with its header and axioms."
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -60360,7 +60677,7 @@
     },
     "/$/ontology/{ds}/search": {
       "get": {
-        "description": "The entities whose labels, synonyms, short forms, IRIs or definitions match `q`, in any language and with typo tolerance, ranked for a typeahead: a label equal to the query first, then labels that start with it, synonyms, short forms and IRIs equal to it or starting with it, labels and then synonyms that contain its words, matches within a few edits, and definitions that contain its words. Within each tier the order is the edits, the field, entities that are not deprecated first, the caller's language, the length of the matched text, the text and the IRI. The search reads the head of the branch from an entity index that each commit's changes keep current, and the caller sees only the graphs their grants allow. A query of 1 to 3 characters takes no edits as typed, 4 to 7 characters take one and longer queries two. `at` and `inferences` are refused.",
+        "description": "The entities whose labels, synonyms, short forms, IRIs or definitions match `q`, in any language and with typo tolerance, ranked for a typeahead: a label equal to the query first, then labels that start with it, synonyms, short forms and IRIs equal to it or starting with it, labels and then synonyms that contain its words, matches within a few edits, and definitions that contain its words. Within each tier the order is the edits, the field, entities that are not deprecated first, the caller's language, the length of the matched text, the text and the IRI. The search reads the head of the branch from an entity index that each commit's changes keep current, and the caller sees only the graphs their grants allow. A query of 1 to 3 characters takes no edits as typed, 4 to 7 characters take one and longer queries two. Retained revisions use a temporary index.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#ontology"
         },
@@ -60412,6 +60729,17 @@
                   "type": "string"
                 }
               ]
+            }
+          },
+          {
+            "$ref": "#/components/parameters/at"
+          },
+          {
+            "description": "Include readable materialized types and labels.",
+            "in": "query",
+            "name": "inferences",
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -60482,6 +60810,18 @@
                     },
                     "dataset": {
                       "type": "string"
+                    },
+                    "fetchWarnings": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "fetchedImports": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
                     },
                     "graphs": {
                       "items": {
@@ -72850,11 +73190,16 @@
     },
     "/$/whoami": {
       "get": {
-        "description": "Answers `401` only for invalid credentials.",
+        "description": "Grants and restrictions apply to the selected branch, defaulting to main. Branch selection does not disclose branch existence.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#whoami"
         },
         "operationId": "whoami",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/branch"
+          }
+        ],
         "responses": {
           "200": {
             "content": {

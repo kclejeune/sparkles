@@ -4,7 +4,7 @@ description: BM25 full-text search, HNSW vector search, hybrid ranking, ontology
 
 # Search and graph analysis
 
-Sparkles runs BM25 full-text search, HNSW vector search, hybrid rank fusion, typo-tolerant entity search, weighted path search, graph algorithms, and GeoSPARQL 1.1 inside SPARQL or HTTP. SPARQL operators honor the query snapshot and grants; text queries read retained commits and `text: true` snapshots, while entity typeahead reads the branch head.
+Sparkles runs BM25 full-text search, HNSW vector search, hybrid rank fusion, typo-tolerant entity search, weighted path search, graph algorithms, and GeoSPARQL 1.1 inside SPARQL or HTTP. SPARQL operators honor the query snapshot and grants; text queries read retained commits and `text: true` snapshots, and entity typeahead reads the head or a retained commit.
 
 ![Search and graph analysis overview across text, vector, hybrid, spatial, graph, and entity search](../images/search-graph-overview.svg)
 
@@ -27,7 +27,7 @@ exclude inferred graphs before taking the best hits when reasoning is disabled.
 
 ### Entity search
 
-`GET /$/ontology/{ds}/search` and Python, Node.js, and JVM ontology handles serve typo-tolerant typeahead over OWL/RDFS classes, properties, individuals, datatypes, and SKOS concepts, schemes, and collections ([API.md](../API.md#ontology)). The lazy per-branch index folds case/diacritics/punctuation across labels, synonyms, short forms, and definitions, tolerates 1–2 Levenshtein edits via prefix-pruning automata, updates incrementally, and enforces grants. On ChEBI lite: 1.3 s [index build](../benchmarks/entity-search/RESULTS.md#index-build-and-memory) and 8.34 ms p99 [typeahead](../benchmarks/entity-search/RESULTS.md#typeahead-latency) across 7,800 searches (8.92 ms for 2-typo).
+`GET /$/ontology/{ds}/search` and Python, Node.js, and JVM ontology handles serve typo-tolerant typeahead over OWL/RDFS classes, properties, individuals, datatypes, and SKOS concepts, schemes, and collections ([API.md](../API.md#ontology)). Persistent branches warm in the background. Historical reads build a private index and `inferences=true` includes readable materialized facts. The per-branch index folds case/diacritics/punctuation across labels, synonyms, short forms, and definitions, tolerates 1–2 Levenshtein edits via prefix-pruning automata, updates incrementally, and enforces grants. On ChEBI lite: 1.3 s [index build](../benchmarks/entity-search/RESULTS.md#index-build-and-memory) and 8.34 ms p99 [typeahead](../benchmarks/entity-search/RESULTS.md#typeahead-latency) across 7,800 searches (8.92 ms for 2-typo).
 
 ### Vector search and embeddings
 

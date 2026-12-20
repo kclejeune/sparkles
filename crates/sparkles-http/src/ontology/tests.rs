@@ -2232,7 +2232,7 @@ async fn the_entity_search_ranks_typeahead_hits() {
         "/$/ontology/t/search?q=x&limit=101",
         "/$/ontology/t/search?q=x&kind=planet",
         "/$/ontology/t/search?q=x&lang=not_a_tag!",
-        "/$/ontology/t/search?q=x&at=1",
+        "/$/ontology/t/search?q=x&at=commit:bad",
         "/$/ontology/t/search?q=x&offset=10000",
     ] {
         let r = get(&s.app, uri).await;
@@ -5896,4 +5896,163 @@ async fn a_read_with_imports_fetch_stops_at_the_read_deadline() {
     assert_eq!(get(&s.app, "/$/ontology/t").await.json()["commit"], commit);
     let entries = get(&s.app, "/$/ontology/t/imports").await.json();
     assert_eq!(entries["entries"], json!([]), "{entries}");
+}
+
+#[tokio::test]
+async fn diagram_and_manchester_document_round_trip() {
+    let s = server();
+    let j = get(&s.app, "/$/ontology/t?view=diagram").await.json();
+    assert_eq!(j["truncated"], false, "{j}");
+    assert!(
+        j["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "some" && e["property"] == "http://ex.org/teaches")
+    );
+    {
+        let text =
+            "Prefix: : <http://ex.org/> Ontology: <urn:o> Class: :A SubClassOf: :B Class: :B";
+        let r = post(
+            &s.app,
+            "/$/ontology/t/parse",
+            json!({"as":"document","text":text}),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let again = post(
+            &s.app,
+            "/$/ontology/t/parse",
+            json!({"as":"document","text":r.json()["manchester"]}),
+        )
+        .await;
+        assert_eq!(again.json()["ofn"], r.json()["ofn"]);
+    }
+}
+
+#[tokio::test]
+async fn semantic_diff_checks_the_opposite_revision_and_search_keeps_the_live_index() {
+    let s = persistent();
+    let rev = s._state.get("h").unwrap().store.head_commit().seq;
+    let r = post(
+        &s.app,
+        "/$/ontology/h/axioms",
+        json!({"add":[sub("http://ex.org/Person",json!("http://ex.org/Course"))]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = get(
+        &s.app,
+        &format!("/$/ontology/h/diff?semantic=true&from={rev}&assertions=true"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert!(j["added"][0]["manchester"].is_string(), "{j}");
+    assert!(
+        !j["hierarchy"]["added"]["edges"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{j}"
+    );
+    let r = get(
+        &s.app,
+        &format!("/$/ontology/h/search?q=prof&at=commit:{rev}"),
+    )
+    .await;
+    assert_eq!(r.json()["commit"], rev);
+    assert_eq!(r.json()["index"], "built");
+    let goal = json!({"justify":"SubClassOf(<http://ex.org/Professor> <http://ex.org/Course>)"});
+    let r = post(&s.app, "/$/ontology/h/classify", goal).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["support"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn refactor_preview_and_usage_check_preserve_the_head() {
+    let s = server();
+    let read = get(&s.app, "/$/ontology/t").await;
+    let tag = read.headers[header::ETAG].to_str().unwrap();
+    let op = json!({"refactor":{"op":"rename","iri":"http://ex.org/Professor","replacement":"urn:Teacher"}});
+    let preview = post(&s.app, "/$/ontology/t/axioms?dryRun=true", op.clone()).await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.text());
+    let write = send(
+        &s.app,
+        "POST",
+        "/$/ontology/t/axioms",
+        &[("if-match", tag), ("content-type", "application/json")],
+        &op.to_string(),
+    )
+    .await;
+    assert_eq!(write.status, StatusCode::OK, "{}", write.text());
+    let found = get(&s.app, "/$/ontology/t/search?q=Teacher").await.json();
+    assert_eq!(found["results"][0]["iri"], "urn:Teacher");
+    let denied = post(
+        &s.app,
+        "/$/ontology/t/axioms?dryRun=true",
+        json!({"refactor":{"op":"delete","iri":"urn:Teacher"}}),
+    )
+    .await;
+    assert!(denied.status.is_client_error(), "{}", denied.text());
+}
+
+#[tokio::test]
+async fn move_checks_the_source_and_commits_both_graphs_together() {
+    let s = server();
+    let read = get(&s.app, "/$/ontology/t").await;
+    let tag = read.headers[header::ETAG].to_str().unwrap();
+    let action = |name: &str| json!({"refactor":{"op":"move", "target":"urn:archive", "axioms":[format!("SubClassOf(<http://ex.org/{name}> <http://ex.org/Person>)")]}});
+    let missing = post(
+        &s.app,
+        "/$/ontology/t/axioms?dryRun=true",
+        action("Missing"),
+    )
+    .await;
+    assert!(missing.status.is_client_error(), "{}", missing.text());
+    let write = send(
+        &s.app,
+        "POST",
+        "/$/ontology/t/axioms",
+        &[("if-match", tag), ("content-type", "application/json")],
+        &action("Professor").to_string(),
+    )
+    .await;
+    assert_eq!(write.status, StatusCode::OK, "{}", write.text());
+    for (scope, expected) in [("default", false), ("urn:archive", true)] {
+        let r = get(&s.app, &format!("/$/ontology/t/axioms?graph={scope}")).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(
+            r.json()["axioms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ax| ax["ofn"]
+                    .as_str()
+                    .is_some_and(|ofn| ofn.starts_with("SubClassOf(") && ofn.contains("Person"))),
+            expected,
+            "{}",
+            r.text()
+        );
+    }
+}
+
+/// Run with SPARKLES_DL_ROOT pointing to a self-contained test adapter.
+#[tokio::test]
+#[ignore = "requires an operator-installed external DL adapter and Bubblewrap"]
+async fn external_dl_adapter_round_trip() {
+    let s = server();
+    let r = post(
+        &s.app,
+        "/$/ontology/t/classify",
+        json!({"engine":"external"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["engine"], "external");
+    assert_eq!(r.json()["consistent"], true);
+    assert!(r.json()["axioms"].as_array().unwrap().iter().any(|a| {
+        a.as_str()
+            .is_some_and(|text| text.contains("Professor") && text.contains("Person"))
+    }));
 }

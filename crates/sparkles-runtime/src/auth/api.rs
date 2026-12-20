@@ -339,6 +339,7 @@ pub fn render_metrics(st: &AppState, o: &mut String) {
 pub async fn whoami(
     State(st): State<Arc<AppState>>,
     Extension(p): Extension<Principal>,
+    branch: Option<Extension<crate::http::branch_ctx::SelectedBranch>>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let mut datasets = Map::new();
@@ -375,6 +376,7 @@ pub async fn whoami(
         "principal": principal,
         "method": p.scheme.as_str(),
         "server": server,
+        "branch": branch.as_ref().map_or(sparkles::branch::MAIN, |Extension(b)| b.0.as_str()),
         "datasets": datasets,
         "restricted": restricted,
         "canMintTokens": false,

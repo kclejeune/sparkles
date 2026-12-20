@@ -1204,12 +1204,26 @@ mod auth_regressions {
         data: &str,
         fmt: oxrdfio::RdfFormat,
     ) -> (TestServer, std::path::PathBuf) {
+        auth_server_with_pool(toml, data, fmt, None)
+    }
+
+    fn auth_server_with_pool(
+        toml: &str,
+        data: &str,
+        fmt: oxrdfio::RdfFormat,
+        capacity: Option<u64>,
+    ) -> (TestServer, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("auth.toml");
         std::fs::write(&cfg_path, toml).unwrap();
         let (auth, _) = Auth::open(&cfg_path, dir.path()).unwrap();
-        let mut state =
-            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        let mut state = AppState::with_memory(
+            dir.path(),
+            StoreOptions::default(),
+            Duration::from_secs(30),
+            capacity,
+        )
+        .unwrap();
         state.auth = Some(Arc::new(auth));
         let state = Arc::new(state);
         let ds = state.attach("ont", DbType::Persistent, None).unwrap();
@@ -1436,7 +1450,7 @@ graphs = ["{g_open}"]
 }}
 "#
         );
-        let (s, _) = auth_server(&toml, &trig, oxrdfio::RdfFormat::TriG);
+        let (s, _) = auth_server_with_pool(&toml, &trig, oxrdfio::RdfFormat::TriG, Some(128 << 20));
         let entity = "http://ex.org/Professor";
         let enc_entity = "http%3A%2F%2Fex.org%2FProfessor";
         let enc_open = "http%3A%2F%2Fex.org%2Fopen";
@@ -1495,6 +1509,8 @@ graphs = ["{g_open}"]
         .await;
         assert_eq!(st, StatusCode::OK, "{r}");
 
+        let pool = s.state.catalog.pool().unwrap();
+        let admitted = pool.stats().admitted;
         for (who, sse) in [
             ("open_reader", &mut open_reader_sse),
             ("admin", &mut admin_sse),
@@ -1514,6 +1530,12 @@ graphs = ["{g_open}"]
                 "{who} must not see secret graph removal: {ev}"
             );
         }
+
+        assert!(
+            pool.stats().admitted >= admitted + 2,
+            "each stream admits its own comparison"
+        );
+        assert_eq!(pool.waiting(), 0);
 
         // Multi-graph DELETE /entity also publishes only `open`'s axioms to the `open` room.
         let enc_course = "http%3A%2F%2Fex.org%2FCourse";

@@ -2097,8 +2097,11 @@ then the others, and without a preference untagged and English texts rank alike.
 and `next` gives the offset of the next page, or null when no page can start there
 because the window ends. `fuzzy=false` and `definitions=false` leave out those tiers. The
 graphs, imports and branch are chosen as for the other routes, and the caller sees only
-the graphs and triples their grants allow. The search reads the head, so `at` and
-`inferences` are refused. An IRI prefix ranks at most the first 10,000 matching IRIs
+the graphs and triples their grants allow. A search with `at` builds a temporary
+index at that retained revision. The branch index remains at the head.
+`inferences=true` includes readable types and labels in the materialized graph.
+The same search covers OWL and SKOS, with ICU dictionary segmentation for scripts
+such as Chinese, Japanese and Thai. An IRI prefix ranks at most the first 10,000 matching IRIs
 that the caller can see, in IRI order, and the answer warns when it matched more.
 
 ```json
@@ -2407,6 +2410,73 @@ terminology mapping cost and type/bucket budgets still apply. Term axioms and st
 retain their actual graph provenance, including facts also asserted in an input graph.
 These facts do not establish classifier completeness or provide entailment proofs.
 
+### Ontology review and refactoring
+
+The following operations use the dataset prefix `/$/ontology/{ds}` and the
+requested branch. The summary with `view=diagram` returns a read-only graph of
+declared entities and named hierarchy, domain, range and restriction edges. Each
+node carries `iri` and `kinds`. Edges include `source`, `target`, `kind`, `property`
+and `inverse`. Cardinality and functional edges include a numeric `count`.
+Check `truncated` before relying on the diagram for coverage. Read observed
+instance counts separately from `GET /$/schema/{ds}/profiles` at the same
+commit with the same graph selector. The diagram refuses `metrics` and remote fetches.
+
+`POST /parse` accepts `{"as":"document","text":"Ontology: <urn:o> Class: <urn:C>"}`.
+It uses the document's prefixes and returns `header`, `axioms`, `ofn` and
+`manchester`. The input limit is 1 MiB and the prefix expansion budget is 4 MiB.
+
+`GET /iri-policy?graph=urn:terms` lists visible vocabulary resources and their
+IRI policies. Omit `graph` to list policies across the dataset. Only the caller's
+OBO ranges are shown. Reserve the IRI on main with
+`POST /$/resources/{id}/mint/{ds}` before applying the edit. A reservation
+survives an abandoned edit.
+
+`POST /axioms?dryRun=true` previews a refactoring. Repeat the request without
+`dryRun` and with the previewed revision's single commit tag in `If-Match`.
+A rename replaces matching RDF terms in every explicitly selected graph,
+including quoted triples and literal datatypes. Merge requires an existing
+destination. Deprecation records `owl:deprecated` and `IAO_0100001`. Delete
+refuses a source used as a predicate or object in the selected scope.
+These operations require a complete read view. Move takes one source graph,
+a distinct target and the axioms that must be present in the source.
+
+```json
+{"graph":"urn:terms","refactor":{"op":"rename","iri":"urn:A","replacement":"urn:B"}}
+```
+
+```json
+{"graph":"urn:terms","refactor":{"op":"move","target":"urn:archive","axioms":["SubClassOf(<urn:A> <urn:B>)"]}}
+```
+
+`GET /diff?from=1&to=2&semantic=true` compares two revisions of the selected
+branch. JSON rows include Manchester text and an `effect` of `effectual`,
+`ineffectual` or `unknown`. Named hierarchy consequences are checked against
+the opposite classification. `hierarchy` reports added and removed direct
+relationships, truncation and whether both classifications were complete.
+An entity filter and text output are unavailable in this mode.
+
+`POST /classify` with `{"justify":"SubClassOf(<urn:A> <urn:B>)"}` accepts an
+axiom in functional syntax or JSON. The reply includes the goal, commit and
+one checked support. A classifier that cannot prove the goal returns an error.
+This request does not require a kept classification or publish trial results.
+
+`POST /classify` with `{"engine":"external"}` runs the operator's adapter in
+a private Linux sandbox. Set `SPARKLES_DL_ROOT` to a self-contained root
+filesystem containing an executable `/reasoner`. The host needs `prlimit`
+and `bwrap`. The sandbox has a read-only root, temporary storage, isolated
+network and no inherited environment. It reads a flattened functional-syntax
+ontology of at most 16 MiB from standard input and writes one JSON object to
+standard output. It has 30 seconds, 1 GiB of address space and 4 MiB of output.
+
+```json
+{"format":1,"consistent":true,"axioms":["SubClassOf(<urn:A> <urn:B>)"],"unsatisfiable":[]}
+```
+
+Only named taxonomy axioms and unsatisfiable class IRIs are accepted.
+An unknown format, failed adapter or invalid reply leaves the target unchanged.
+A consistent result may replace the taxonomy of a separate named `target`
+under the usual write grants and revision checks.
+
 ### Reading a kept classification
 
 `GET /$/ontology/{ds}/classification` reads an existing classification without running
@@ -2430,8 +2500,7 @@ The request requires `about`, `resultId`, `at=commit:N` and the original input a
 selectors. It refuses restricted views, mismatched clauses and results, and fetches.
 The response adds `justification`, a list of functional-style axioms. The classifier
 checks one sufficient support by deleting axioms and rerunning the selected rules
-under the read's budget. It accepts up to 256 logical axioms and 1 MiB of estimated
-axiom storage and limits the rendered support to 1 MiB. It publishes no trial result.
+under the read's budget. It accepts up to 1 MiB of estimated axiom storage and limits the rendered support to 1 MiB. It publishes no trial result.
 
 The response has `commit`, `status`, nullable `reason`, `result`, `outcome`, `entity`,
 `activity`, `page` and `staleCommit`. `available` describes an immutable completed result
@@ -13247,10 +13316,13 @@ another name gets no credentials of this server.
 ### whoami
 
 `GET /$/whoami` describes the caller, with `Cache-Control: no-store`. It returns `401`
-only for invalid credentials.
+only for invalid credentials. `?branch=dev2` evaluates the dataset levels and
+restrictions on that branch. The default is `main`. A level describes the caller's
+grants and does not establish whether a branch exists or allows direct edits.
 
 ```ts
 type Whoami = {
+  branch: string;
   authEnabled: boolean;
   principal: { kind: "local" | "anonymous" | "user" | "token" | "oidc" | "proxy";
                name?: string; displayName?: string; groups?: string[];

@@ -1742,7 +1742,14 @@ impl Ontologies {
             written: None,
         };
         if let Some(target) = &c.target {
-            classified.written = Some(self.write_taxonomy(req, &classified, target, c, &opts)?);
+            classified.written = Some(self.write_taxonomy(
+                req,
+                &classified.opened,
+                classified.classification.taxonomy.axioms(),
+                target,
+                c,
+                &opts,
+            )?);
         }
         Ok(classified)
     }
@@ -2655,7 +2662,8 @@ impl Ontologies {
     fn write_taxonomy(
         &self,
         req: &OntologyRequest,
-        cl: &Classified,
+        opened: &Opened,
+        mut add: Vec<Axiom>,
         target: &GraphRef,
         c: &ClassifyRequest,
         opts: &QueryOptions,
@@ -2667,7 +2675,7 @@ impl Ontologies {
         };
         let g_node =
             NamedNode::new(g.as_str()).map_err(|e| Error::invalid(format!("target <{g}>: {e}")))?;
-        if g == INFERRED_GRAPH || cl.opened.graphs.contains(target) {
+        if g == INFERRED_GRAPH || opened.graphs.contains(target) {
             return Err(Error::invalid(format!(
                 "the target <{g}> is a graph the classification reads; name another graph"
             )));
@@ -2682,7 +2690,6 @@ impl Ontologies {
         };
         let props = ["wasGeneratedBy", "generatedAtTime", "wasDerivedFrom"]
             .map(|l| AnnotationProperty::new(format!("{PROV}{l}")));
-        let mut add: Vec<Axiom> = cl.classification.taxonomy.axioms();
         add.extend(
             props
                 .iter()
@@ -2699,12 +2706,11 @@ impl Ontologies {
         if let Some(before) = BEFORE_TAXONOMY_WRITE.with(|h| h.borrow_mut().take()) {
             before();
         }
-        let read_commit = cl.opened.snapshot.commit;
-        let read_kinds = kinds_of(&cl.opened);
+        let read_commit = opened.snapshot.commit;
+        let read_kinds = kinds_of(opened);
         let mut classified_req = req.clone();
         classified_req.at = None;
-        let derived: Vec<String> = cl
-            .opened
+        let derived: Vec<String> = opened
             .graphs
             .iter()
             .filter_map(|g| match g {
@@ -4020,4 +4026,5 @@ fn retained_saturation_shrinks_to_its_current_size() {
     assert_eq!(pool.domain_stats().retained_reserved, 0);
 }
 
+mod external;
 mod justify;

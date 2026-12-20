@@ -192,6 +192,7 @@ pub struct SharedOntology {
     /// held by the one request that searches for `rules`, so that requests that find the
     /// cell empty together search once
     rules_search: parking_lot::Mutex<()>,
+    rl: parking_lot::Mutex<Option<dl_query::RlBase>>,
 }
 
 impl SharedOntology {
@@ -1234,8 +1235,8 @@ impl Ontologies {
     /// snapshot, as if the request named its commit, without resolving history again,
     /// so a pinned snapshot stays readable after retention prunes its commit. A request
     /// whose `at` names anything other than `commit:N` of the snapshot is refused, and
-    /// so are edits, entity removals, classifications that write a taxonomy, diffs and
-    /// entity searches. Every read refuses a snapshot of another dataset or branch, or
+    /// so are edits, entity removals, classifications that write a taxonomy and diffs.
+    /// A pinned search builds a private index. Every read refuses a snapshot of another dataset or branch, or
     /// of a separately opened copy of this dataset, before it reads a cache. The
     /// methods that take a state, [`open_at`](Self::open_at), [`head_at`](Self::head_at),
     /// [`kept_entity_at_opened`](Self::kept_entity_at_opened) and
@@ -2081,6 +2082,7 @@ impl Ontologies {
             _memory: lease,
             rules: std::sync::OnceLock::new(),
             rules_search: parking_lot::Mutex::new(()),
+            rl: Default::default(),
         });
         let inner = Arc::new(inner);
         if keep {
@@ -3170,6 +3172,7 @@ pub(crate) fn check_terminology(
         _memory: None,
         rules: std::sync::OnceLock::new(),
         rules_search: parking_lot::Mutex::new(()),
+        rl: Default::default(),
     });
     let opened = Opened {
         origin_ontology: ontology.clone(),
@@ -3967,6 +3970,7 @@ pub mod file;
 pub mod head;
 pub mod kept;
 pub mod metrics;
+pub mod refactor;
 pub mod search;
 pub mod transform;
 pub mod wire;

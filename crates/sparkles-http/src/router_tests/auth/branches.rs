@@ -1510,3 +1510,33 @@ branches = ["dev*"]
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
+
+#[tokio::test]
+async fn whoami_uses_the_selected_branch_without_exposing_grant_patterns() {
+    let s = br_server(&format!(
+        r#"
+[[users]]
+name = "editor"
+password = "{}"
+datasets = {{ br = "read" }}
+[[users.grants]]
+dataset = "br"
+level = "write"
+branches = ["dev*"]
+"#,
+        user_pw("editor")
+    ));
+    for (suffix, branch, level) in [
+        ("", "main", "read"),
+        ("?branch=dev2", "dev2", "write"),
+        ("?branch=other", "other", "read"),
+    ] {
+        let r = get_as(&s.app, &format!("/$/whoami{suffix}"), Some(&b("editor"))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(r.json()["datasets"]["br"], level);
+        assert_eq!(r.json()["branch"], branch);
+        assert!(!r.text().contains("dev*"));
+    }
+    let r = get_as(&s.app, "/$/whoami?branch=*", Some(&b("editor"))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}

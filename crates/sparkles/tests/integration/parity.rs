@@ -754,6 +754,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
         // the import map (item 624) is a file of the server beside the dataset, like the
         // ingest and memory settings, and a fetch goes through the server's outbound
         // policy; a library caller passes the map's targets in `OntologyRequest`
+        server_only!("getOntologyIriPolicy", Process),
         server_only!("getOntologyImportMap", Process),
         server_only!("patchOntologyImportMap", Process),
         // the automatic classification is a schedule of the server's built-in worker

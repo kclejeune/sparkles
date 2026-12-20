@@ -979,7 +979,7 @@ impl Ontologies {
         };
         let mut a = match engine {
             DlEngine::El => self.el(&o, req, q, &ax, why, &opts)?,
-            DlEngine::Rl => rl(o, q, &ax, why, &opts)?,
+            DlEngine::Rl => rl(self, o, q, &ax, why, &opts)?,
         };
         a.value.elapsed = start.elapsed();
         Ok(AdmittedDlQueryAnswer(Arc::new(a)))
@@ -1432,9 +1432,25 @@ impl Drop for Charged {
     }
 }
 
-/// A query under the OWL 2 RL rules by demand reasoning, over a private copy of
-/// the terminology with the defining axiom and, for instance answers, the assertions.
+/// One admitted private base per shared mapping. A mapping can survive
+/// assertion-only commits, so the copy has its own revision and ABox key.
+pub(super) struct RlBase {
+    commit: u64,
+    instances: bool,
+    dataset: Dataset,
+    _memory: Memory,
+}
+
+impl std::fmt::Debug for RlBase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RlBase")
+            .field("commit", &self.commit)
+            .finish_non_exhaustive()
+    }
+}
+
 fn rl(
+    handle: &Ontologies,
     o: Opened,
     q: &DlQueryRequest,
     ax: &Axiom,
@@ -1444,31 +1460,70 @@ fn rl(
     let work = working(opts, &o);
     let (count, bytes) = write::axiom_projection_cost(ax);
     work.lock().grow((2048 + count * 256 + bytes * 4) as u64)?;
-    let mut quads = Vec::new();
-    let mut push = |triple: &oxrdf::Triple| -> Result<()> {
-        check(opts)?;
-        let terms = sparkles_owl::read::triple_payload(triple) as u64;
-        work.lock()
-            .grow(COPY_BYTES_PER_TRIPLE + terms.saturating_mul(4))?;
-        quads.push(triple.clone().in_graph(GraphName::DefaultGraph));
-        Ok(())
-    };
-    for t in &o.ontology.triples {
-        push(t)?;
+    let mapping = o.ontology.clone();
+    let cacheable = handle.can_keep(&o, opts)
+        && Arc::ptr_eq(&o.snapshot, &o.view)
+        && opts.graphs.is_none()
+        && o.snapshot.cacheable;
+    // A concurrent reader can use a separate private base. Never queue a
+    // cancelled query behind a long-running demand derivation.
+    let mut slot = cacheable.then(|| mapping.rl.try_lock()).flatten();
+    let key = (o.snapshot.commit, q.answers.instances);
+    let mut private = None;
+    if !slot
+        .as_deref()
+        .and_then(Option::as_ref)
+        .is_some_and(|b| (b.commit, b.instances) == key)
+    {
+        let start = work.lock().bytes();
+        let dataset = Dataset::memory();
+        {
+            let mut txn = dataset.store().write();
+            let mut labels = Default::default();
+            let mut push = |triple: &oxrdf::Triple| -> Result<()> {
+                check(opts)?;
+                let terms = sparkles_owl::read::triple_payload(triple) as u64;
+                work.lock()
+                    .grow(COPY_BYTES_PER_TRIPLE + terms.saturating_mul(4))?;
+                let quad = triple.clone().in_graph(GraphName::DefaultGraph);
+                let ids = txn.encode_quad(&quad, &mut labels)?;
+                txn.insert(ids)?;
+                Ok(())
+            };
+            for t in &o.ontology.triples {
+                push(t)?;
+            }
+            if q.answers.instances {
+                o.assertion_triples_with_memory(opts, Some(&work), |t, _| {
+                    push(t)?;
+                    Ok(true)
+                })?;
+            }
+            txn.commit()?;
+        }
+        let size = work.lock().bytes() - start;
+        let mut memory = work.lock().split(size)?;
+        if let Some(cache) = slot.as_deref_mut()
+            && size <= 256 << 20
+            && handle
+                .ds
+                .pool()
+                .is_none_or(|pool| super::kept::admit_cached_memory(opts, pool, &mut memory))
+        {
+            *cache = Some(RlBase {
+                commit: key.0,
+                instances: key.1,
+                dataset,
+                _memory: memory,
+            });
+        } else {
+            work.lock().absorb(&mut memory)?;
+            private = Some(dataset);
+        }
     }
-    let prefix = format!("dlq{}x", uuid::Uuid::new_v4().simple());
-    for t in write::axiom_triples(ax, &mut write::counter(&prefix)) {
-        push(&t)?;
-    }
-    if q.answers.instances {
-        o.assertion_triples_with_memory(opts, Some(&work), |t, _| {
-            push(t)?;
-            Ok(true)
-        })?;
-    }
-    let mem = Dataset::memory();
-    mem.extend(quads.iter().map(|q| q.as_ref()))?;
-    drop(quads);
+    let mem = private
+        .as_ref()
+        .unwrap_or_else(|| &slot.as_deref().and_then(Option::as_ref).unwrap().dataset);
     let view = mem.inference_view(ReasoningMode::Demand(Demand {
         profile: Some(sparkles_reasoner::Profile::OwlRl),
         max_derived: q.max_derived,
@@ -1480,7 +1535,24 @@ fn rl(
     qo.grant = opts.grant.clone();
     qo.pool = opts.pool.clone();
     qo.no_cache = true;
-    let snapshot = private_rl_snapshot(&mem);
+    // Dry-run rollback discards the query's vocabulary and blank nodes on
+    // success, failure and cancellation. No demand cache may retain this view.
+    let mut txn = mem.store().try_write_with(
+        crate::commit::CommitKind::Transaction,
+        crate::guard::WriteOptions {
+            dry_run: Some(Default::default()),
+            ..Default::default()
+        },
+    )?;
+    let mut labels = Default::default();
+    for t in write::axiom_triples(ax, &mut write::counter("dlq")) {
+        check(opts)?;
+        let ids = txn.encode_quad(&t.in_graph(GraphName::DefaultGraph), &mut labels)?;
+        txn.insert(ids)?;
+    }
+    let mut snapshot = txn.view();
+    snapshot.cacheable = false;
+    let snapshot = Arc::new(snapshot);
 
     let rdfs = sparkles_owl::vocab::RDFS_SUB_CLASS_OF;
     let nothing = sparkles_owl::vocab::OWL_NOTHING;
@@ -1625,6 +1697,7 @@ fn rl(
     })
 }
 
+#[cfg(test)]
 fn private_rl_snapshot(dataset: &Dataset) -> Arc<Snapshot> {
     // The private generation dies with the DL query, so no schema publication
     // can be reused. Exclude it from demand caches before session construction.

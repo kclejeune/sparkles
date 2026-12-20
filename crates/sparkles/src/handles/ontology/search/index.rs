@@ -920,7 +920,20 @@ impl Index {
     /// The index of `snap`, read from its type facts and then the watched properties.
     /// The index of `snap`. `check` runs between the scans and every 65,536 facts, and
     /// its error ends the build.
+    #[cfg(test)]
     pub(super) fn build(snap: &Snapshot, check: &dyn Fn() -> Result<()>) -> Result<Index> {
+        Self::build_charged(
+            snap,
+            check,
+            &mut crate::reasoning::memory::Memory::new(None, None),
+        )
+    }
+
+    pub(super) fn build_charged(
+        snap: &Snapshot,
+        check: &dyn Fn() -> Result<()>,
+        memory: &mut crate::reasoning::memory::Memory,
+    ) -> Result<Index> {
         let mut ix = Index::empty();
         ix.seq = snap.commit;
         let voc = Vocab::of(snap);
@@ -943,38 +956,36 @@ impl Index {
         let mut quads: Vec<[Id; 4]> = Vec::new();
         for (tid, t) in types {
             check()?;
-            quads.clear();
-            snap.scan(Perm::Pos, &[rdf_type.0, tid.0], |c| {
-                let before = quads.len();
+            snap.scan_checked(Perm::Pos, &[rdf_type.0, tid.0], check, |c| {
+                quads.clear();
                 push_quads(Perm::Pos, c, &mut quads);
-                if before / 65_536 != quads.len() / 65_536 {
-                    check()?;
+                let before = ix.values.len();
+                for q in &quads {
+                    let e = match ids.get(&q[0]) {
+                        Some(&e) => e,
+                        None => {
+                            let Some(iri) = iri_of(snap, q[0]) else {
+                                continue;
+                            };
+                            memory.grow(512 + iri.len() as u64 * 2)?;
+                            let (e, _) = ix.entity(&iri)?;
+                            ids.insert(q[0], e);
+                            e
+                        }
+                    };
+                    let Some(graph) = ix.graph(&mut g, q[3]) else {
+                        continue;
+                    };
+                    let ts = &mut ix.entities[e as usize].types;
+                    if !ts.contains(&(graph, t)) {
+                        ts.push((graph, t));
+                    }
+                }
+                for value in &ix.values[before..] {
+                    memory.grow(256 + value.text.len() as u64 * 8)?;
                 }
                 Ok(true)
             })?;
-            for (i, q) in quads.iter().enumerate() {
-                if i % 65_536 == 65_535 {
-                    check()?;
-                }
-                let e = match ids.get(&q[0]) {
-                    Some(&e) => e,
-                    None => {
-                        let Some(iri) = iri_of(snap, q[0]) else {
-                            continue;
-                        };
-                        let (e, _) = ix.entity(&iri)?;
-                        ids.insert(q[0], e);
-                        e
-                    }
-                };
-                let Some(graph) = ix.graph(&mut g, q[3]) else {
-                    continue;
-                };
-                let ts = &mut ix.entities[e as usize].types;
-                if !ts.contains(&(graph, t)) {
-                    ts.push((graph, t));
-                }
-            }
         }
         // the facts of the entities, one watched predicate at a time
         let mut preds: Vec<(Id, Watch)> = voc
@@ -990,34 +1001,31 @@ impl Index {
         let mut fresh = FxHashSet::default();
         for (pid, w) in preds {
             check()?;
-            quads.clear();
-            snap.scan(Perm::Pos, &[pid.0], |c| {
-                let before = quads.len();
+            snap.scan_checked(Perm::Pos, &[pid.0], check, |c| {
+                quads.clear();
                 push_quads(Perm::Pos, c, &mut quads);
-                if before / 65_536 != quads.len() / 65_536 {
-                    check()?;
+                let before = ix.values.len();
+                for q in &quads {
+                    if let Some(&e) = ids.get(&q[0]) {
+                        ix.fact(
+                            snap,
+                            &mut g,
+                            &voc,
+                            FactUpdate {
+                                quad: q,
+                                watch: w,
+                                entity: e,
+                                add: true,
+                            },
+                            &mut fresh,
+                        );
+                    }
+                }
+                for value in &ix.values[before..] {
+                    memory.grow(256 + value.text.len() as u64 * 8)?;
                 }
                 Ok(true)
             })?;
-            for (i, q) in quads.iter().enumerate() {
-                if i % 65_536 == 65_535 {
-                    check()?;
-                }
-                if let Some(&e) = ids.get(&q[0]) {
-                    ix.fact(
-                        snap,
-                        &mut g,
-                        &voc,
-                        FactUpdate {
-                            quad: q,
-                            watch: w,
-                            entity: e,
-                            add: true,
-                        },
-                        &mut fresh,
-                    );
-                }
-            }
         }
         Ok(ix)
     }

@@ -127,6 +127,7 @@ pub fn summary_body(name: &str, o: &Opened, req: &OntologyRequest, r: &Renderer)
 pub enum SummaryView {
     Full,
     Head,
+    Diagram,
 }
 
 /// The view `v` names, `full` when it is absent.
@@ -134,7 +135,10 @@ pub fn summary_view(v: Option<&str>) -> Result<SummaryView> {
     match v {
         None | Some("full") => Ok(SummaryView::Full),
         Some("head") => Ok(SummaryView::Head),
-        Some(v) => Err(bad(format!("view must be full or head, not '{v}'"))),
+        Some("diagram") => Ok(SummaryView::Diagram),
+        Some(v) => Err(bad(format!(
+            "view must be full, diagram or head, not '{v}'"
+        ))),
     }
 }
 
@@ -1390,7 +1394,7 @@ fn members(op: &str) -> &'static [&'static str] {
         "check" => &["profiles", "assertions", "maxViolations"],
         "edit" => &["add", "remove", "declare", "target", "message"],
         "removeEntity" => &["iri", "message"],
-        "diff" => &["from", "to", "assertions", "limit"],
+        "diff" => &["from", "to", "assertions", "limit", "semantic"],
         "search" => &[
             "q",
             "kind",
@@ -1401,6 +1405,7 @@ fn members(op: &str) -> &'static [&'static str] {
             "definitions",
         ],
         "classify" => &[
+            "justify",
             "assertions",
             "elOnly",
             "target",
@@ -1808,7 +1813,15 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
     match op {
         "summary" => {
             let metrics = boolean(a, "metrics")?.unwrap_or(false);
-            if summary_view(string(a, "view")?)? == SummaryView::Head {
+            let view = summary_view(string(a, "view")?)?;
+            if view == SummaryView::Diagram {
+                if metrics || fetching {
+                    return Err(bad("diagram refuses metrics and imports=fetch"));
+                }
+                let opts = handle.anchored(opts)?;
+                return diagram_body(name, &handle.open(&req, &opts)?, &req, &opts);
+            }
+            if view == SummaryView::Head {
                 if metrics {
                     return Err(bad("metrics needs the full view"));
                 }
@@ -1966,10 +1979,30 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
             };
             let assertions = boolean(a, "assertions")?.unwrap_or(false);
             let limit = number(a, "limit", 1, MAX_LIMIT)?.unwrap_or(DIFF_LIMIT);
-            let d = handle.diff(&req, &from, &to, assertions, opts)?;
-            Ok(diff_body(name, &d, &req, assertions, limit, &r))
+            let opts = handle.anchored(opts)?;
+            let d = handle.diff(&req, &from, &to, assertions, &opts)?;
+            let mut body = diff_body(name, &d, &req, assertions, limit, &r);
+            if boolean(a, "semantic")?.unwrap_or(false) {
+                handle.semantic_diff(&req, &mut body, &d, limit, &opts)?;
+            }
+            Ok(body)
         }
         "classify" => {
+            if let Some(goal) = a.get("justify") {
+                if a.keys().any(|k| {
+                    !ONTOLOGY_MEMBERS.contains(&k.as_str())
+                        && !matches!(k.as_str(), "assertions" | "justify")
+                }) {
+                    return Err(bad("justify only takes an ontology and assertions"));
+                }
+                return handle.justification_body(
+                    name,
+                    &req,
+                    &axiom_of(goal, "justify", &prefixes)?,
+                    boolean(a, "assertions")?.unwrap_or(true),
+                    opts,
+                );
+            }
             let about = string(a, "about")?
                 .map(|s| s.trim_start_matches('<').trim_end_matches('>').to_string());
             let c = ClassifyRequest {
@@ -2003,6 +2036,9 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
         "parse" => {
             let text =
                 string(a, "text")?.ok_or_else(|| bad("text: the Manchester text to read"))?;
+            if string(a, "as")? == Some("document") {
+                return document_body(text);
+            }
             let what = what_of(string(a, "as")?)?;
             let opts = handle.anchored(opts)?;
             let o = handle.open(&req, &opts)?;
@@ -2036,7 +2072,7 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
             let s = search_request_of(a)?;
             if fetching && req.inferences {
                 return Err(bad(
-                    "the entity search reads the asserted triples and does not take inferences",
+                    "the entity search cannot fetch imports with inferences",
                 ));
             }
             read(&|opts| {
@@ -3359,3 +3395,284 @@ fn decode_argument_object(
 #[cfg(test)]
 #[path = "wire_tests.rs"]
 mod tests;
+
+/// A lossless whole-document Manchester parse and strict reformat.
+pub fn document_body(text: &str) -> Result<J> {
+    if text.len() > 1 << 20 {
+        return Err(bad("Manchester documents are limited to 1 MiB"));
+    }
+    let doc = sparkles_owl::manchester::parse_document_bounded(text, 4 << 20)
+        .map_err(|e| bad(e.to_string()))?;
+    let renderer = Renderer::new(doc.prefixes);
+    let (formatted, _) = sparkles_owl::manchester::document(
+        &renderer,
+        &doc.header,
+        &doc.axioms,
+        sparkles_owl::WriteOptions { strict: true },
+    )
+    .map_err(|e| bad(e.to_string()))?;
+    Ok(
+        json!({"as":"document", "header":header_json(&doc.header, &renderer),
+        "axioms":doc.axioms.iter().map(|a| axiom_json(a,None,&renderer)).collect::<Vec<_>>(),
+        "ofn":sparkles_owl::ofn::document(&renderer, &doc.header, &doc.axioms),
+        "manchester":formatted}),
+    )
+}
+
+/// The diagram retains typed, isolated declarations as well as edge endpoints.
+/// Stop at a complete axiom boundary and report truncation to the canvas.
+pub fn diagram_body(
+    name: &str,
+    o: &Opened,
+    req: &OntologyRequest,
+    opts: &QueryOptions,
+) -> Result<J> {
+    use AxiomKind as A;
+    use ClassExpression as C;
+    use std::collections::BTreeMap;
+    let mut body = opened_json(name, o, req);
+    let mut nodes = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut edges = Vec::new();
+    let mut truncated = false;
+    let mut memory = crate::reasoning::memory::Memory::query_after(opts, o.request_bytes);
+    for ax in o.ontology.axiom_set() {
+        super::check(opts)?;
+        if nodes.len() + 2 > MAX_LIMIT || edges.len() >= MAX_LIMIT {
+            truncated = true;
+            break;
+        }
+        let mut node = |iri, kind| {
+            nodes.entry(iri).or_default().insert(kind);
+        };
+        let mut count = None;
+        let mut data = None;
+        let mut datatype = false;
+        let (source, target, label, property) = match &ax.kind {
+            A::Declaration(e) if e.kind() != EntityKind::NamedIndividual => {
+                memory.grow(512 + 4 * e.iri().as_str().len() as u64)?;
+                node(e.iri().as_str(), e.kind().name());
+                continue;
+            }
+            A::SubClassOf(C::Class(a), C::Class(b)) => (a.as_str(), b.as_str(), "subClassOf", None),
+            A::EquivalentClasses(cs) if cs.len() == 2 => {
+                let (Some(C::Class(a)), Some(C::Class(b))) = (cs.first(), cs.last()) else {
+                    continue;
+                };
+                (a.as_str(), b.as_str(), "equivalent", None)
+            }
+            A::SubClassOf(
+                C::Class(a),
+                rhs @ (C::ObjectMinCardinality(n, p, b)
+                | C::ObjectMaxCardinality(n, p, b)
+                | C::ObjectExactCardinality(n, p, b)),
+            ) => {
+                let target = match b.as_deref() {
+                    Some(C::Class(c)) => c.as_str(),
+                    None => sparkles_owl::vocab::OWL_THING,
+                    _ => continue,
+                };
+                count = Some(*n);
+                let kind = match rhs {
+                    C::ObjectMinCardinality(..) => "min",
+                    C::ObjectMaxCardinality(..) => "max",
+                    _ => "exactly",
+                };
+                (a.as_str(), target, kind, Some(p))
+            }
+            A::FunctionalObjectProperty(p) => {
+                count = Some(1);
+                (
+                    p.named().as_str(),
+                    sparkles_owl::vocab::OWL_THING,
+                    "functional",
+                    Some(p),
+                )
+            }
+            A::FunctionalDataProperty(p) => {
+                count = Some(1);
+                data = Some(p.as_str());
+                datatype = true;
+                (
+                    p.as_str(),
+                    "http://www.w3.org/2000/01/rdf-schema#Literal",
+                    "functional",
+                    None,
+                )
+            }
+            A::DataPropertyDomain(p, C::Class(c)) => {
+                data = Some(p.as_str());
+                (p.as_str(), c.as_str(), "domain", None)
+            }
+            A::DataPropertyRange(p, sparkles_owl::DataRange::Datatype(d)) => {
+                data = Some(p.as_str());
+                datatype = true;
+                (p.as_str(), d.as_str(), "range", None)
+            }
+            A::SubClassOf(
+                C::Class(a),
+                C::ObjectSomeValuesFrom(p, b) | C::ObjectAllValuesFrom(p, b),
+            ) => {
+                let C::Class(b) = b.as_ref() else { continue };
+                let some = matches!(&ax.kind, A::SubClassOf(_, C::ObjectSomeValuesFrom(..)));
+                (
+                    a.as_str(),
+                    b.as_str(),
+                    if some { "some" } else { "only" },
+                    Some(p),
+                )
+            }
+            A::ObjectPropertyDomain(p, C::Class(c)) | A::ObjectPropertyRange(p, C::Class(c)) => {
+                let domain = matches!(ax.kind, A::ObjectPropertyDomain(..));
+                (
+                    p.named().as_str(),
+                    c.as_str(),
+                    if domain { "domain" } else { "range" },
+                    Some(p),
+                )
+            }
+            _ => continue,
+        };
+        let prop = data.or_else(|| property.map(|p| p.named().as_str()));
+        memory.grow(3072 + 8 * (source.len() + target.len() + prop.map_or(0, str::len)) as u64)?;
+        node(
+            source,
+            if data.is_some() {
+                "DataProperty"
+            } else if matches!(label, "range" | "domain" | "functional") {
+                "ObjectProperty"
+            } else {
+                "Class"
+            },
+        );
+        node(target, if datatype { "Datatype" } else { "Class" });
+        edges.push(
+            json!({"source":source,"target":target,"kind":label,"property":prop,"count":count,
+            "inverse":matches!(property,Some(ObjectPropertyExpression::InverseOf(_)))}),
+        );
+    }
+    body["view"] = json!("diagram");
+    body["nodes"] = J::Array(
+        nodes
+            .into_iter()
+            .map(|(iri, kinds)| json!({"iri":iri,"kinds":kinds}))
+            .collect(),
+    );
+    body["edges"] = J::Array(edges);
+    body["truncated"] = truncated.into();
+    Ok(body)
+}
+
+impl super::Ontologies {
+    /// Render a checked support in both editor syntaxes.
+    pub fn justification_body(
+        &self,
+        name: &str,
+        req: &OntologyRequest,
+        goal: &Axiom,
+        assertions: bool,
+        opts: &QueryOptions,
+    ) -> Result<J> {
+        let (o, support) = self.justify_axiom(req, goal, assertions, opts)?;
+        let mut j = opened_json(name, &o, req);
+        let r = renderer(&self.ds);
+        let m = sparkles_owl::manchester::Renderer::new(self.ds.prefixes());
+        j["goal"] = axiom_json(goal, None, &r);
+        j["support"] = J::Array(
+            support
+                .iter()
+                .map(|a| {
+                    let mut row = axiom_json(a, None, &r);
+                    row["manchester"] = json!(m.axiom(a));
+                    row
+                })
+                .collect(),
+        );
+        Ok(j)
+    }
+
+    /// Compare each changed clause with the opposite, pinned classification.
+    /// A missing consequence of an incomplete run carries no verdict.
+    pub fn semantic_diff(
+        &self,
+        req: &OntologyRequest,
+        body: &mut J,
+        diff: &OntologyDiff,
+        limit: usize,
+        opts: &QueryOptions,
+    ) -> Result<()> {
+        let classify = |commit| {
+            let at = OntologyRequest {
+                at: Some(At::Commit(commit)),
+                ..req.clone()
+            };
+            self.classify(
+                &at,
+                &ClassifyRequest {
+                    assertions: body["assertions"] == true,
+                    ..Default::default()
+                },
+                opts,
+            )
+        };
+        let before = classify(diff.from)?;
+        let after = classify(diff.to)?;
+        let mut hierarchy = json!({});
+        for (side, changes, own, other) in [
+            ("added", &diff.added, &after, &before),
+            ("removed", &diff.removed, &before, &after),
+        ] {
+            let mine = &own.classification.taxonomy;
+            let theirs = &other.classification.taxonomy;
+            let vocab = self.vocabulary_admitted(&own.opened, opts)?;
+            let m = sparkles_owl::manchester::Renderer::of_vocabulary(&vocab);
+            for (index, change) in changes.iter().take(limit).enumerate() {
+                super::check(opts)?;
+                let row = &mut body[side][index];
+                row["manchester"] = json!(m.axiom(&change.axiom));
+                let goal = &change.axiom.kind;
+                row["effect"] = json!(if !other.classification.consistent {
+                    "unknown"
+                } else if other.opened.ontology.contains(&change.axiom) {
+                    "ineffectual"
+                } else {
+                    match sparkles_owl::transform::hierarchy_entails(theirs, goal) {
+                        Some(true) => "ineffectual",
+                        Some(false) if other.complete() => "effectual",
+                        _ => "unknown",
+                    }
+                });
+            }
+            let mut rows = Vec::new();
+            let mut more = false;
+            'nodes: for n in mine.nodes() {
+                super::check(opts)?;
+                let Some(a) = n.classes.first() else { continue };
+                for (kind, b) in n.classes.iter().skip(1).map(|b| ("equivalent", b)).chain(
+                    n.parents
+                        .iter()
+                        .filter_map(|&i| mine.node(i).classes.first().map(|b| ("subClassOf", b))),
+                ) {
+                    if theirs.is_subclass(a, b)
+                        && (kind != "equivalent" || theirs.is_subclass(b, a))
+                    {
+                        continue;
+                    }
+                    if rows.len() == limit {
+                        more = true;
+                        break 'nodes;
+                    }
+                    rows.push(json!({"source":a.as_str(),"target":b.as_str(),"kind":kind}));
+                }
+            }
+            hierarchy[side] = json!({"edges":rows,"truncated":more});
+        }
+        hierarchy["complete"] = json!(
+            before.complete()
+                && after.complete()
+                && before.classification.consistent
+                && after.classification.consistent
+        );
+        body["hierarchy"] = hierarchy;
+        Ok(())
+    }
+}

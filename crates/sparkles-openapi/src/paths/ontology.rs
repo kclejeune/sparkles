@@ -223,9 +223,18 @@ pub(super) fn ontology(p: &mut Paths) {
             .q_bool("inferences", "Also read the materialized inferences while the dataset has them, so that the axioms include the materialized closure. The answer's `inferences` says whether they were read and whether they are stale.")
             .param("ifMatch")
             .param("ifNoneMatch")
-            .q_enum("view", &["full", "head"], "`full` (the default) or `head`. The head answers the header, the counts of declared entities, the graphs read, the imports and the imports closure from bounded index reads, without mapping the whole graph into axioms, and leaves out `axioms`, `axiomCount`, `triples`, `unmapped`, `diagnostics` and `cached`. Its entity tag also names the commit for an edit's `If-Match`. It refuses `metrics`.")
+            .q_enum("view", &["full", "head", "diagram"], "The diagram returns bounded nodes and labelled edges with a truncation flag. It refuses metrics and fetching imports. `full` (the default) or `head`. The head answers the header, the counts of declared entities, the graphs read, the imports and the imports closure from bounded index reads, without mapping the whole graph into axioms, and leaves out `axioms`, `axiomCount`, `triples`, `unmapped`, `diagnostics` and `cached`. Its entity tag also names the commit for an edit's `If-Match`. It refuses `metrics`.")
             .q_bool("metrics", "Also stream assertions and return scoped axiom counts, distinct signature entities, a conservative containing DL and bounded EL, QL, RL and DL reports in metrics. Refuses scopes over 1000000 mapped axioms and assertion triples or signature entities. Ordinary summaries omit this work.")
-            .ok_inline("The summary.", fetch_report.clone())
+            .ok_inline("The summary or the read-only diagram.", open_schema! {
+                "commit":int(), "dataset":string(), "graphs":strings(),
+                "fetchedImports":strings(), "fetchWarnings":strings(),
+                "view":string(), "truncated":boolean(),
+                "nodes":array(obj_schema! { *"iri":string(), *"kinds":strings() }),
+                "edges":array(obj_schema! {
+                    *"source":string(), *"target":string(), *"kind":string(),
+                    "property":nullable("string"), "inverse":boolean(), "count":nullable("integer"),
+                }),
+            })
             .resp("304", "The summary is still at the tagged commit.", None)
             .errors(&[400, 403, 404, 408, 412, 422, 503, 504, 507]);
 
@@ -321,6 +330,8 @@ pub(super) fn ontology(p: &mut Paths) {
             .query("assertions", boolean().default_val(true), "Classify with the assertions the store holds, true by default. `false` classifies the terminology alone, which counts an assertion with logical content as left out. An `assertions` value in the JSON body takes precedence.")
             .json_inline_body(false, "The ontology and what to answer.", closed_schema! {
                 ..sel_props.clone(),
+                "engine": string_enum(&["external"]) => "Run the operator-installed sandboxed DL adapter. A target publishes the validated taxonomy.",
+                "justify": any() => "An OFN string or JSON axiom for a checked minimal support. Only graph selectors and assertions apply.",
                 "assertions": boolean().default_val(true) => "Classify with the assertions the store holds (the default), which can make the ontology inconsistent. False classifies the terminology alone, which counts an assertion with logical content as left out. The dataset keeps assertion-inclusive classifications separately from terminology-only runs.",
                 "elOnly": boolean() => "Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL. The dataset keeps EL-only classifications separately from default runs.",
                 "target": string() => "A named graph outside the graphs read that takes the direct taxonomy.",
@@ -337,7 +348,7 @@ pub(super) fn ontology(p: &mut Paths) {
                 "expansion": string_enum(&["cautious", "eager"]) => "The expansion strategy of the disjunctive rules, `cautious` by default. Both give the same answer.",
             })
             .resp("200", "The classification, or the receipt-bearing classification under `application/x-sparkles+json` when a `target` write asks for a receipt.", Some(media_content([
-                ("application/json", one_of([sref("OntologyClassification"), sref("OntologyFrameClassification")])),
+                ("application/json", one_of([sref("OntologyClassification"), sref("OntologyFrameClassification"), obj_schema! { *"support": array(any_obj()), *"goal": any_obj(), "commit":int() }, obj_schema! { *"engine":string_enum(&["external"]), "consistent":boolean(), "axioms":strings(), "unsatisfiable":strings(), "commit":int() }])),
                 ("application/x-sparkles+json", sref("OntologyClassificationReceipt")),
                 ("text/owl-functional", string()),
             ])))
@@ -346,12 +357,15 @@ pub(super) fn ontology(p: &mut Paths) {
         POST "/$/ontology/{ds}/parse" => "parseManchester", "Read Manchester syntax"
             .param("branch")
             .doc("Reads `text` in OWL 2 Manchester syntax as `as` (`classExpression` by default, or `dataRange`, `individual`, `literal` or `axiom`) and answers its JSON form, its functional-style text and its Manchester rendering. Names are full IRIs in angle brackets, prefixed names with the dataset's prefixes, local names, and labels in single quotes when they hold a space. They resolve against the entities and the `rdfs:label` and `skos:prefLabel` values of the ontology. Text that does not read is `400` with `code` `invalid-manchester`, `reason` (`syntax`, `unknown`, `ambiguous` or `kind`), the span `start` and `end` in UTF-16 code units, and for an ambiguous name the `candidates` with their IRIs, kinds and labels.")
-            .json_inline_body(true, "The ontology and the text.", closed_schema! {
+            .json_inline_body(true, "The ontology and the text. Document input uses its own prefixes and returns the header, axioms and both document renderings.", closed_schema! {
                 ..sel_props.clone(),
                 *"text": string() => "The Manchester text.",
-                "as": string_enum(&["classExpression", "dataRange", "individual", "literal", "axiom"]) => "What the text is (`classExpression` by default).",
+                "as": string_enum(&["classExpression", "dataRange", "individual", "literal", "axiom", "document"]) => "What the text is (`classExpression` by default).",
             })
-            .ok_obj("The value in its JSON form, `ofn` and `manchester`.")
+            .ok_inline("The parsed value or a Manchester document with its header and axioms.", open_schema! {
+                "as":string(), "value":any(), "ofn":string(), "manchester":nullable("string"),
+                "header":any_obj(), "axioms":array(any_obj()),
+            })
             .errors(&[400, 404, 408]);
 
         POST "/$/ontology/{ds}/dl-query" => "dlQueryOntology", "Answer a DL query"
@@ -376,6 +390,7 @@ pub(super) fn ontology(p: &mut Paths) {
     routes! { p, tag = "Ontology", see = "ontology", wrap = read => {
         GET "/$/ontology/{ds}/diff" => "diffOntology", "Diff the axioms of two commits"
             .doc("The axioms that differ between the commits `from` and `to` (the head by default), with the graph of each. The terminology of each state is read as the summary reads it, and the two sets of axioms are compared. With `assertions=true`, the assertions that the triples changed between the two commits carry are added and removed too. When no triple of the graphs read changed, the diff is empty. `format=text` answers `+ axiom` and `- axiom` lines in functional-style syntax. With `entity`, only the axioms that mention that IRI are kept, which is how the entity frame's history reads one commit. A caller whose grants limit endpoints needs the `diff` endpoint.")
+            .q_bool("semantic", "Classify both revisions and include hierarchy changes, Manchester text and clause effects in JSON. Unsupported effects are unknown.")
             .q_str("from", "The earlier state: a commit number, a timestamp or a named snapshot, as `at` takes them.")
             .q_str("to", "The later state (the head by default).")
             .q_bool("assertions", "Also diff the assertions that the changed triples carry.")
@@ -385,9 +400,19 @@ pub(super) fn ontology(p: &mut Paths) {
             .resp("200", "The axioms added and removed.", Some(media_content([("application/json", any_obj()), ("text/plain", string())])))
             .errors(&[400, 404, 408, 410]);
 
+        GET "/$/ontology/{ds}/iri-policy" => "getOntologyIriPolicy", "Discover vocabulary IRI policies"
+            .doc("Returns the caller's C30 vocabulary policies and resource IDs for this dataset, optionally filtered to one named graph. Reserve an IRI with mintVocabularyIri on main.")
+            .ok_inline("Matching policies.", obj_schema! {
+                "dataset": string(), "reservationBranch": string(),
+                "policies": array(obj_schema! { "resource": string(), "graphs": strings(), "policy": any_obj() }),
+            })
+            .errors(&[400,403,404]);
+
         GET "/$/ontology/{ds}/search" => "searchOntology", "Search the entities of an ontology"
             .requery("imports", fetching_imports(), fetching_imports_doc)
-            .doc("The entities whose labels, synonyms, short forms, IRIs or definitions match `q`, in any language and with typo tolerance, ranked for a typeahead: a label equal to the query first, then labels that start with it, synonyms, short forms and IRIs equal to it or starting with it, labels and then synonyms that contain its words, matches within a few edits, and definitions that contain its words. Within each tier the order is the edits, the field, entities that are not deprecated first, the caller's language, the length of the matched text, the text and the IRI. The search reads the head of the branch from an entity index that each commit's changes keep current, and the caller sees only the graphs their grants allow. A query of 1 to 3 characters takes no edits as typed, 4 to 7 characters take one and longer queries two. `at` and `inferences` are refused.")
+            .doc("The entities whose labels, synonyms, short forms, IRIs or definitions match `q`, in any language and with typo tolerance, ranked for a typeahead: a label equal to the query first, then labels that start with it, synonyms, short forms and IRIs equal to it or starting with it, labels and then synonyms that contain its words, matches within a few edits, and definitions that contain its words. Within each tier the order is the edits, the field, entities that are not deprecated first, the caller's language, the length of the matched text, the text and the IRI. The search reads the head of the branch from an entity index that each commit's changes keep current, and the caller sees only the graphs their grants allow. A query of 1 to 3 characters takes no edits as typed, 4 to 7 characters take one and longer queries two. Retained revisions use a temporary index.")
+            .param("at")
+            .q_bool("inferences","Include readable materialized types and labels.")
             .q_str("q", "The text searched for.")
             .q_str("kind", "Entity kinds, comma separated: `class`, `property` (every kind of property), `objectProperty`, `dataProperty`, `annotationProperty`, `individual`, `datatype`, `concept`, `conceptScheme` or `collection` (all kinds by default).")
             .q_str("lang", "The caller's languages, comma separated and most preferred first, as BCP 47 tags. `Accept-Language` is read when it is absent. Values in these languages rank first within a tier, then untagged values, then English, then the others.")
@@ -400,6 +425,7 @@ pub(super) fn ontology(p: &mut Paths) {
                 "commit": int(),
                 "graphs": strings(),
                 "query": string(),
+                "fetchedImports": strings(), "fetchWarnings": strings(),
                 "results": array(obj_schema! {
                     "type": string_enum(&["entity"]),
                     "iri": string(),
@@ -568,6 +594,10 @@ pub(super) fn ontology(p: &mut Paths) {
                 ..sel_props.clone(),
                 "add": array(axiom_in.clone()),
                 "remove": array(axiom_in),
+                "refactor": closed_schema! {
+                    *"op": string_enum(&["rename","merge","deprecate","delete","move"]),
+                    "iri":string(), "replacement":string(), "target":string(), "axioms":array(any()),
+                } => "Preview a graph-scoped refactor with dryRun and commit it with If-Match. Move takes a target and axioms. Delete takes an IRI and refuses references. Other operations take an IRI and a replacement.",
                 "declare": boolean(),
                 "target": string() => "The graph that takes the added axioms.",
                 "message": string(),
@@ -576,6 +606,7 @@ pub(super) fn ontology(p: &mut Paths) {
                 "entity": string() => "Optional entity IRI being co-edited, used to scope conflict reports and broadcast delta events.",
             })
             .ok_inline("What the edit did, with the receipt when asked for.", obj_schema! {
+                "commit":int(),
                 "added": int(),
                 "present": int(),
                 "removed": int(),
