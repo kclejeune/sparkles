@@ -579,6 +579,17 @@ impl Endpoint {
                 "catalog access needs server admin",
             ));
         }
+        if let (Some(name), Some(args)) = (tool, args)
+            && let Some(ds) =
+                super::branches::missing_admin_scope(&self.server, p, &full, name, args)
+        {
+            return Some(crate::auth::insufficient_scope(
+                p,
+                &public,
+                oauth::ADMIN,
+                &format!("{name} on {ds} needs the sparkles:admin scope"),
+            ));
+        }
         let need = if tool.is_some_and(|t| {
             super::branches::call_writes(t, args)
                 || self.stored_target(p, t).is_some_and(|(_, writes)| writes)

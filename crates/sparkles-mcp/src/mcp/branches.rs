@@ -342,6 +342,60 @@ struct HandoffArgs {
     keep: Option<bool>,
 }
 
+/// Preflight only. The tool still checks the live branch under the mutation lock.
+/// Look up branch metadata only after checking the full grants on that branch.
+#[cfg(feature = "auth")]
+pub(super) fn missing_admin_scope(
+    server: &McpServer,
+    p: &Principal,
+    full: &Principal,
+    tool: &str,
+    args: &Value,
+) -> Option<String> {
+    let (dataset, name) = match tool {
+        "delete_branch" => {
+            let a: DeleteArgs = serde_json::from_value(args.clone()).ok()?;
+            (a.dataset, a.name)
+        }
+        "handoff_branch" => {
+            let a: HandoffArgs = serde_json::from_value(args.clone()).ok()?;
+            validate_handoff_recipients(&a.to).ok()?;
+            (a.dataset, a.name)
+        }
+        _ => return None,
+    };
+    let name = name.trim();
+    if !server.offers(tool) || name == MAIN || !sparkles::branch::valid_name(name) {
+        return None;
+    }
+    // A scoped caller may see a single dataset and omit its name.
+    let ds = server
+        .main_dataset(p, dataset.as_deref())
+        .or_else(|_| server.main_dataset(full, dataset.as_deref()))
+        .ok()?;
+    let q = on_branch(&ds.name, name);
+    if full.level(&q) != Some(Level::Admin)
+        || p.level(&q) == Some(Level::Admin)
+        || !full.can_at(&q, Endpoint::Branches, Level::Write)
+    {
+        return None;
+    }
+    let info = ds.store.branch_info(name).ok()?;
+    let needs_admin = if tool == "delete_branch" {
+        info.protected
+            && (!full.restricted(&q)
+                || info
+                    .scratch
+                    .as_ref()
+                    .is_some_and(|s| s.allows_participant(&full.id())))
+    } else {
+        info.scratch
+            .as_ref()
+            .is_some_and(|s| s.creator != full.id())
+    };
+    needs_admin.then(|| ds.name.clone())
+}
+
 /// When a branch last changed: its last own commit, or its creation when it has none.
 fn last_activity_ms(b: &BranchInfo) -> i64 {
     let own = match (&b.head, &b.from) {

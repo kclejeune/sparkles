@@ -35,6 +35,7 @@ pub mod mcp_tool;
 pub mod profile;
 mod prompts;
 mod repair;
+mod resources;
 #[cfg(test)]
 mod routing_tests;
 mod schema;
@@ -143,6 +144,63 @@ const SUMMARY_MIN_LEFT: Duration = Duration::from_secs(5);
 /// A step's event, as §5.2 names them: `ground`, `clarify`, `draft`, `escalate`,
 /// `check`, `run`, `diagnosis`, `result`, `summary`, `usage` and `error`.
 pub type OnEvent<'a> = dyn FnMut(&str, &Value) + 'a;
+
+/// A stored answer and the exact state from which its disclosure record is built.
+/// Policy-bound reads also open independent evidence views for live revalidation.
+/// Only certify those when the live binding stayed unchanged throughout the ask.
+fn stored_ask(
+    server: &McpServer,
+    models: &Models,
+    principal: &Principal,
+    o: &mut AskOptions,
+    on: &mut OnEvent,
+) -> (Value, Option<Arc<sparkles::store::Snapshot>>) {
+    let deadline = o.deadline_at.unwrap_or_else(|| Instant::now() + o.deadline);
+    let who = principal.clone().on_branch(o.branch.as_deref());
+    let options = sparkles::history::HistoryOptions {
+        deadline: Some(deadline),
+        cancel: o.cancel.clone(),
+    };
+    let ctx = crate::mcp::errors::ErrorContext {
+        timeout_secs: o.deadline.as_secs_f64(),
+        max_timeout_secs: server.cfg().max_timeout.as_secs_f64(),
+        prefix_names: &[],
+        request_id: "ask",
+    };
+    let pinned = match server.pin_ask(&who, &o.dataset, o.at.as_ref(), &options, &ctx) {
+        Ok(pinned) => pinned,
+        Err(e) => {
+            let mut error = e.meta();
+            error["message"] = e.message.into();
+            on("error", &error);
+            return (
+                json!({"outcome":"error", "error":error, "question":o.question, "dataset":o.dataset}),
+                None,
+            );
+        }
+    };
+    o.deadline_at = Some(deadline);
+    let out = ask(&pinned, models, principal, o, on);
+    let read = pinned
+        .ask_disclosure_snapshot()
+        .filter(|snap| {
+            if out["result"]["commit"]
+                .as_u64()
+                .is_some_and(|c| c != snap.commit)
+            {
+                return false;
+            }
+            if o.review_policy.is_none() && o.matching_policy.is_none() {
+                return true;
+            }
+            matches!(
+                crate::mcp::tools::selector(None, o.at.as_ref()),
+                Ok(None | Some(sparkles::history::At::Head))
+            ) && pinned.ask_head_unchanged()
+        })
+        .cloned();
+    (out, read)
+}
 
 /// Run one question. The returned object holds `outcome` (`answered`, `empty`,
 /// `clarify`, `unanswerable`, `checked`, `not-run`, `failed` or `error`), and the
@@ -1137,7 +1195,7 @@ impl Asking<'_, '_> {
         let (predicates, predicate_head) =
             grounding::balanced_entries(&common, &schema, "predicates", max_predicates);
         // with type hints the linker reads the matched classes, so it runs after the schema
-        let linked = match linked {
+        let mut linked = match linked {
             Some(l) => l,
             None => {
                 let l = self.link_mentions(
@@ -1153,6 +1211,7 @@ impl Asking<'_, '_> {
                 l
             }
         };
+        self.ground_resources(&mut linked, &scope, &mut specific);
         let (stable_classes, rest_classes) = classes.split_at(class_head);
         let (stable_predicates, rest_predicates) = predicates.split_at(predicate_head);
         let shared_classes = shared.classes(stable_classes);
@@ -1281,7 +1340,19 @@ impl Asking<'_, '_> {
             .map(|i| grounding::expanded(i, &link_prefixes))
             .collect();
         let mut clarification_use = String::new();
-        if !small {
+        if small && self.o.about_iri.is_some() {
+            // Keep a small page-specific sample even when the rest of the
+            // predicate inventory is trimmed for the model's context window.
+            let page = &usage_entities[..usage_entities.len().min(1)];
+            let words = crate::mcp::relevance::words(&self.o.question);
+            let prefixes = schema_prefixes.as_object().expect("schema prefix map");
+            let sample = self.predicate_use(&scope, page, &[], &words, prefixes);
+            if !sample.is_empty() {
+                ctx.push_str("\nPage predicates (sample):\n");
+                ctx.push_str(&prompts::cut(&sample, 800));
+                ground_event["predicateUse"] = json!({"entities":page,"classes":[]});
+            }
+        } else if !small {
             let words = crate::mcp::relevance::words(&self.o.question);
             let answer = self.o.clarification.as_deref().and_then(|a| {
                 grounding::answered_iri(a, &link_prefixes)

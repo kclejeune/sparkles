@@ -18,6 +18,7 @@
     "kind": "openai",
     "endpoint": "https://api.openai.com/v1",
     "secret": "openai",
+    "promptCaching": { "enabled": true },
     "model": "gpt-6-luna",
     "modelOptions": {
       "contextTokens": 200000,

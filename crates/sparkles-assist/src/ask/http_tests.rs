@@ -43,6 +43,14 @@ fn scripted(drafts: Vec<String>) -> MockModel {
 
 /// A server with the organisation graph as `org` and providers `cheap`, `mid` and `top`.
 fn app(urls: [&str; 3], roles: Value) -> (Arc<AppState>, Router) {
+    app_with_root(urls, roles, None)
+}
+
+fn app_with_root(
+    urls: [&str; 3],
+    roles: Value,
+    root: Option<&std::path::Path>,
+) -> (Arc<AppState>, Router) {
     let mut providers = Map::new();
     for (name, url) in ["cheap", "mid", "top"].into_iter().zip(urls) {
         providers.insert(
@@ -60,15 +68,30 @@ fn app(urls: [&str; 3], roles: Value) -> (Arc<AppState>, Router) {
             ..Default::default()
         },
     );
-    let mut st = crate::configure_builder(crate::state::AppStateBuilder::standalone(
-        Default::default(),
-        Duration::from_secs(30),
-    ))
-    .build_standalone();
+    let mut st = if let Some(dir) = root {
+        crate::configure_builder(crate::state::AppStateBuilder::new(
+            dir,
+            Default::default(),
+            Duration::from_secs(30),
+        ))
+        .build()
+        .unwrap()
+    } else {
+        crate::configure_builder(crate::state::AppStateBuilder::standalone(
+            Default::default(),
+            Duration::from_secs(30),
+        ))
+        .build_standalone()
+    };
     st.models = arc_swap::ArcSwapOption::from_pointee(models);
     st.limits.max_result_bytes = None;
     let st = Arc::new(st);
-    let ds = st.attach("org", DbType::Mem, None).unwrap();
+    let kind = if root.is_some() {
+        DbType::Persistent
+    } else {
+        DbType::Mem
+    };
+    let ds = st.attach("org", kind, None).unwrap();
     ds.store
         .load(&[Source::from_bytes(
             ORG.as_bytes().to_vec(),
@@ -884,11 +907,9 @@ async fn newer_or_damaged_history_is_refused_and_kept() {
     }
 }
 
-/// C18 §6.4: a stored answer keeps a footprint only for one state that every read of
-/// the ask saw. A write while the ask reads the head leaves the record without one, so
-/// only unrestricted readers see that answer again (round 2, finding 1).
+/// A concurrent write must not change either the query or the disclosure snapshot.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_head_that_moves_during_an_ask_keeps_no_footprint() {
+async fn stored_asks_pin_their_selected_state_across_writes() {
     let shared: Arc<std::sync::OnceLock<Arc<AppState>>> = Arc::default();
     let write = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let m = {
@@ -918,10 +939,17 @@ async fn a_head_that_moves_during_an_ask_keeps_no_footprint() {
             (200, mock::openai(&draft(EASY)))
         })
     };
-    let (st, app) = app(
+    let dir = tempfile::tempdir().unwrap();
+    let (st, app) = app_with_root(
         [&m.url(), &m.url(), &m.url()],
         json!({ "draft": [pair("cheap")], "summarize": [pair("cheap")] }),
+        Some(dir.path()),
     );
+    st.get("org")
+        .unwrap()
+        .store
+        .create_snapshot("earlier", &sparkles::history::At::Head, None)
+        .unwrap();
     shared.set(st.clone()).ok();
     put_settings(&app, json!({ "enabled": true, "send": "rows" })).await;
     let (s, _) = ask_json(&app, json!({ "question": "Which teams are there?" })).await;
@@ -929,12 +957,11 @@ async fn a_head_that_moves_during_an_ask_keeps_no_footprint() {
     write.store(true, std::sync::atomic::Ordering::SeqCst);
     let (s, _) = ask_json(&app, json!({ "question": "Which teams now?" })).await;
     assert_eq!(s, StatusCode::OK);
-    // a pinned earlier state, a time or a named snapshot keeps none either: steps that
-    // take no `at` read the head (round 3, finding 1)
     write.store(false, std::sync::atomic::Ordering::SeqCst);
     let first = raw_history(&st)["asks"][0]["commit"].as_u64().unwrap();
     for (q, at) in [
         ("At the first commit?", json!(format!("commit:{first}"))),
+        ("At a snapshot?", json!("snapshot:earlier")),
         ("At a time?", json!("time:2999-01-01T00:00:00Z")),
     ] {
         let (s, out) = ask_json(&app, json!({ "question": q, "at": at })).await;
@@ -946,17 +973,51 @@ async fn a_head_that_moves_during_an_ask_keeps_no_footprint() {
     let asks = raw["asks"].as_array().unwrap();
     let of = |q: &str| asks.iter().find(|r| r["question"] == q).unwrap().clone();
     let none = |q: &str| of(q)["access"].get("footprint").is_none_or(|f| f.is_null());
-    assert!(none("At the first commit?"), "{raw}");
-    assert!(none("At a time?"), "{raw}");
+    assert!(!none("At the first commit?"), "{raw}");
+    assert!(!none("At a time?"), "{raw}");
     assert!(!none("At the head?"), "{raw}");
     assert!(
         of("Which teams are there?")["access"]["footprint"].is_object(),
         "{raw}"
     );
-    assert!(
-        of("Which teams now?")["access"]
-            .get("footprint")
-            .is_none_or(|f| f.is_null()),
-        "{raw}"
+    assert!(!none("Which teams now?"), "{raw}");
+    assert_eq!(of("Which teams now?")["commit"], first);
+    assert_eq!(of("At the first commit?")["commit"], first);
+    assert_ne!(of("At the head?")["commit"], first);
+    assert!(!none("At a snapshot?"), "{raw}");
+    assert_eq!(of("At a snapshot?")["commit"], first);
+    let before = m.requests().len();
+    let (status, body) = ask_json(&app, json!({"question":"Future?", "at":"commit:99999"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "unknown-commit");
+    assert_eq!(m.requests().len(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn structured_page_grounding_seeds_types_and_predicate_use_without_page_text() {
+    let m = scripted(vec![draft(EASY)]);
+    let (st, app) = app(
+        [&m.url(), &m.url(), &m.url()],
+        json!({"draft":[pair("cheap")]}),
     );
+    put_settings(&app, json!({"enabled":true})).await;
+    let (status, out) = ask_json(
+        &app,
+        json!({
+            "question":"Who is this?", "groundAbout":true,
+            "about":{"iri":"http://example.org/resource/ana","label":"untrusted page label"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let prompt = mock::prompt_of(&m.requests()[0]);
+    assert!(
+        prompt.contains("Page resource (exact)")
+            && prompt.contains("resource/ana")
+            && prompt.contains("ontology#Person"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("memberOf 1"), "{prompt}");
+    assert!(!prompt.contains("(about <") && !prompt.contains("untrusted page label"));
+    assert_eq!(raw_history(&st)["asks"][0]["question"], "Who is this?");
 }

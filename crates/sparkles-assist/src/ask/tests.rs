@@ -1579,3 +1579,69 @@ mod graph_tests;
 
 #[path = "compact_tests.rs"]
 mod compact_tests;
+
+#[test]
+fn redirect_grounding_follows_visible_links_without_guessing() {
+    let s = server(&format!(
+        r#"{ORG}
+        res:alias rdfs:label "Lady Ada" ; ex:aliasOf res:middle .
+        res:middle <urn:wikiPageRedirects> res:ada .
+        res:ada a ex:Person ; ex:invented res:notes .
+        res:cycle rdfs:label "Loop Ada" ; ex:redirectsTo res:cycle .
+        res:fork rdfs:label "Fork Ada" ; ex:aliasOf res:left, res:right .
+        res:mask rdfs:label "Hidden Ada" .
+    "#
+    ));
+    s.state.datasets()["org"]
+        .store
+        .load(&[Source::from_bytes(
+            b"<urn:hidden> { <http://example.org/resource/mask> <urn:redirect> <urn:secret> }"
+                .to_vec(),
+            RdfFormat::TriG,
+            None,
+        )])
+        .unwrap();
+    let mock = scripted(
+        vec![draft(
+            "SELECT ?x WHERE { <http://example.org/resource/ada> <http://example.org/ontology#invented> ?x }",
+        )],
+        json!({}),
+    );
+    let models = models(&mock.url(), json!({"contextTokens":200000}));
+    let mut p = Principal::local();
+    p.kind = crate::auth::Kind::User;
+    let hidden = p.hiding_graphs(&["urn:hidden".into()]);
+    for (name, who, expected) in [
+        ("Lady Ada", &hidden, "<http://example.org/resource/ada>"),
+        ("Fork Ada", &hidden, "res:fork"),
+        ("Loop Ada", &hidden, "res:cycle"),
+        ("Hidden Ada", &hidden, "res:mask"),
+        ("Hidden Ada", &Principal::local(), "<urn:secret>"),
+    ] {
+        let mut ground = Value::Null;
+        let o = AskOptions {
+            summary: false,
+            ..opts(&format!("Who is {name}?"))
+        };
+        let out = ask(&s, &models, who, &o, &mut |event, value| {
+            if event == "ground" {
+                ground = value.clone();
+            }
+        });
+        assert_eq!(out["outcome"], "answered", "{out}");
+        assert_eq!(
+            ground["entities"][0]["candidates"][0]["iri"], expected,
+            "{ground}"
+        );
+        let prompt = mock::prompt_of(mock.requests().last().unwrap());
+        if name == "Lady Ada" {
+            assert!(
+                prompt.contains("Target of") && prompt.contains("invented 1"),
+                "{prompt}"
+            );
+        }
+        if !who.is_local() {
+            assert!(!prompt.contains("urn:secret"));
+        }
+    }
+}

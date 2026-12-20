@@ -96,7 +96,7 @@ fn model_options() -> (Vec<&'static str>, J) {
             "outputPerMTok": titled(num(), "Output price", "The price of one million output tokens. A model's prices replace all of the provider's prices.").min(0.0).default_val(0),
             "cacheWritePerMTok": unset(titled(num(), "Cache write price", "The price of one million input tokens written to the prompt cache with the shorter TTL, five minutes for the anthropic kind and 30 minutes for OpenAI.").min(0.0), "1.25 times the input price"),
             "cacheWrite1hPerMTok": unset(titled(num(), "1-hour cache write price", "The price of one million input tokens written to the prompt cache with the 1-hour TTL.").min(0.0), "2 times the input price"),
-            "cacheReadPerMTok": unset(titled(num(), "Cache read price", "The price of one million input tokens read from the prompt cache. Claude Opus 5.5 and Sonnet 5.5 read at 0.05 times the input price and Claude Fable 5.1 at 0.025 times.").min(0.0), "0.1 times the input price"),
+            "cacheReadPerMTok": unset(titled(num(), "Cache read price", "The price of one million input tokens read from the prompt cache. Claude Opus 5.5 and Sonnet 5.5 read at 0.05 times the input price and Claude Fable 5.1 at 0.025 times.").min(0.0), "model rate or 0.1 times the input price"),
         },
     )
     .title("Pricing")
@@ -207,13 +207,13 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
             ordered(
                 &["enabled", "ttl"],
                 props! {
-                    "enabled": titled(boolean(), "Prompt caching", "Mark the stable start of each prompt so that the provider caches it. A cached prefix is read at a tenth of the input price and written at 1.25 times it, or 2 times with the 1-hour TTL. An openai provider also takes `enabled`, false by default, in its JSON configuration: true sends an Ask repair as the first draft's user message unchanged followed by a second user message, so that OpenAI's own caching serves the repair.").default_val(true),
+                    "enabled": titled(boolean(), "Prompt caching", "Anthropic marks reusable prefixes by default. For OpenAI-compatible providers, enable separate follow-up messages to reuse the first draft during repairs. The OpenAI preset enables this option.").default_val(true),
                     "ttl": kinds(titled(string_enum(&["5m", "1h"]), "Cache lifetime", "How long the provider keeps a cached prefix after its last use. The 1-hour TTL doubles the write price and pays when calls sharing a prefix come more than 5 minutes apart.").default_val("5m"), &["anthropic"]),
                 },
             )
             .title("Prompt caching")
-            .desc("Prompt caching of the Anthropic API. Each call's stable prefix (its system text, and a dataset's shared grounding) is marked for the provider's cache. The TTL applies to the anthropic kind only."),
-            &["anthropic"],
+            .desc("Reuse stable prompt prefixes. Only Anthropic accepts a cache lifetime."),
+            &["anthropic", "openai"],
         ),
         "tls": tls,
         "models": map_of(sref("ModelOptions"))

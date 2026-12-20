@@ -230,7 +230,8 @@ fn asking(put: &mut dyn FnMut(&str, J)) {
         "drafts": int() => "First drafts whose results vote on the query, 1 to 5. Over the dataset's `repairs.drafts`.",
         "typeHints": boolean() => "Link mentions with the classes the words around them name. Over the dataset's `repairs.typeHints`.",
         "thread": string() => "The thread a follow-up continues: the `threadId` of an earlier ask, 1 to 64 letters, digits, `_` or `-`. The first ask of a thread names none and its own id becomes the thread's.",
-        "about": about.clone() => "The resource on the page the question was asked from. The pipeline reads the question with `(about <iri>)` after it, and the history keeps the question as written with `about` beside it.",
+        "groundAbout": boolean() => "Use about.iri directly as a linked entity with its classes and predicates. The default is false.",
+        "about": about.clone() => "The resource on the page the question was asked from. By default the pipeline reads the question with `(about <iri>)` after it, and the history keeps the question as written with `about` beside it.",
         "reviewPolicy": string() => "A review policy of the dataset's evidence settings. In local answers, the summary reads the claim occurrences about the linked entities with their state under the policy and may cite them in `claimCitations`. In global answers, only community reports built under that policy are selected.",
         "matchingPolicy": string() => "A matching policy of the dataset's evidence settings. In local answers, it resolves the linked entities for the claims the summary reads. In global answers, it resolves the entity identities referenced by the selected community reports.",
     }};

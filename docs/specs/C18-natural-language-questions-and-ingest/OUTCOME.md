@@ -2245,3 +2245,17 @@ pipeline through the `ask` tool in `crates/sparkles-mcp/src/mcp/ask.rs`.
   usage charging, runtime `maxTokens`, `perDatasetPerDay` / `perPrincipalPerDay` daily
   budgets, `/$/mcp` HTTP execution, and standalone `--model-config` / `--model-secret`
   CLI startup and `--url` refusal.
+
+### Resource grounding, stored answers and cache accounting (items 263, 593, 717, 718 and 503)
+
+Ask follows unambiguous visible redirect and alias chains from exact links. It
+retains the source and uses the target for predicate lookup. The optional
+`groundAbout` request field seeds the page resource directly. It stays off by
+default pending evaluation. A request-local snapshot now covers tools with and
+without a selector and supplies the stored Query and Info footprints.
+
+The OpenAI preset enables prompt caching. The server accounts for inclusive
+OpenAI input and model-specific read prices, and logs cache usage by role at
+debug level. The paid proxy supports optional Anthropic cache diagnostics.
+Offline fixtures cover these changes. Paired QALD-9-plus and db25 accuracy,
+provider hit rates and unseen-question effects remain unmeasured.

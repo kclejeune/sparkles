@@ -1,7 +1,7 @@
 //! `ask` MCP tool execution adapter (C18 / C33, item 488), registered on
 //! `sparkles_mcp::AssistHooks::ask`.
 
-use crate::ask::{AskMode, AskOptions, AskPreparation, MAX_CONTEXT, Turn, ask};
+use crate::ask::{AskMode, AskOptions, AskPreparation, MAX_CONTEXT, Turn, stored_ask};
 use crate::assistant::{self, AskAbout, AskRepairs, Send};
 use crate::auth::{Endpoint, Level};
 use crate::models::{Pair, Role};
@@ -55,6 +55,8 @@ struct AskToolArgs {
     shape_check: Option<bool>,
     drafts: Option<usize>,
     type_hints: Option<bool>,
+    #[serde(default)]
+    ground_about: bool,
     about: Option<AskAbout>,
     review_policy: Option<String>,
     matching_policy: Option<String>,
@@ -98,6 +100,7 @@ pub fn run_ask_tool(
     }
     let written = question.clone();
     let prompt_question = match &a.about {
+        Some(_) if a.ground_about => question,
         Some(about) => about.render(&question),
         None => question,
     };
@@ -183,7 +186,7 @@ pub fn run_ask_tool(
         server.dataset(&call.principal, a.dataset.as_deref())?
     };
     // Verify the branch exists and the caller has read access on it.
-    let target_ds = tools.dataset(Some(&main_ds.name))?;
+    tools.dataset(Some(&main_ds.name))?;
     if !call
         .principal
         .can_at(&main_ds.name, Endpoint::Query, Level::Read)
@@ -365,6 +368,11 @@ pub fn run_ask_tool(
     let model_routing = models.config.routing.clone().unwrap_or_default();
     let repairs = settings.repairs.or(asked_repairs);
     let mut opts = AskOptions {
+        about_iri: a
+            .about
+            .as_ref()
+            .filter(|_| a.ground_about)
+            .map(|a| a.iri.clone()),
         dataset: main_ds.name.clone(),
         question: prompt_question,
         id: Some(id.clone()),
@@ -414,19 +422,6 @@ pub fn run_ask_tool(
     };
     repairs.apply(&mut opts);
 
-    let start = target_ds.store.snapshot().pin_live_evidence();
-    let pinned_to_head = match &opts.at {
-        None => true,
-        Some(Value::String(s)) => match s.parse::<sparkles::history::At>() {
-            Ok(sparkles::history::At::Head) => true,
-            Ok(sparkles::history::At::Commit(c)) => c == start.commit,
-            _ => false,
-        },
-        Some(Value::Number(n)) => n.as_u64() == Some(start.commit),
-        Some(_) => false,
-    };
-    let start = pinned_to_head.then_some(start);
-
     let inner = internal_server(server, deadline_at);
     let mut ground = Value::Null;
     let mut on = |event: &str, data: &Value| {
@@ -434,7 +429,7 @@ pub fn run_ask_tool(
             ground = data.clone();
         }
     };
-    let out = ask(&inner, &models, &ask_principal, &opts, &mut on);
+    let (out, read) = stored_ask(&inner, &models, &ask_principal, &mut opts, &mut on);
 
     // Account tokens, metrics, recent asks and history identically to POST /{ds}/ask.
     let tokens = crate::models::budget_of(&out["usage"]);
@@ -444,15 +439,6 @@ pub fn run_ask_tool(
         assistant::recent_of(&main_ds.name, &me, &out),
         &out["usage"],
     );
-    let read = start.filter(|s| {
-        let now = target_ds.store.snapshot().pin_live_evidence();
-        now.commit == s.commit
-            && now.managed_generation() == s.managed_generation()
-            && now.evidence_visibility_key() == s.evidence_visibility_key()
-            && out["result"]["commit"]
-                .as_u64()
-                .is_none_or(|c| c == s.commit)
-    });
     let access = assistant::ask_access(
         read.as_ref(),
         &ask_principal,
@@ -483,7 +469,7 @@ pub fn run_ask_tool(
             .as_str()
             .unwrap_or("the ask failed")
             .to_string();
-        let status = crate::ask::http::status_of(code).as_u16();
+        let status = crate::ask::http::error_status(&out["error"], code).as_u16();
         let mut err = ToolError::new(code, status, message);
         if code == "budget-exceeded" {
             err.budget = Some("tokens");

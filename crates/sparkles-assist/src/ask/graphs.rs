@@ -63,7 +63,11 @@ impl Asking<'_, '_> {
             && self.o.at.is_none()
             && let Ok(ds) = self.server.dataset(self.principal, Some(&self.o.dataset))
         {
-            let snap = ds.store.snapshot();
+            let snap = self
+                .server
+                .ask_snapshot()
+                .cloned()
+                .unwrap_or_else(|| ds.store.snapshot());
             let default = sparkles::id::Id::DEFAULT_GRAPH.0;
             let inserts = &snap.delta.ins[sparkles::index::Perm::Gspo.index()];
             if (snap.generation.meta.quads == 0

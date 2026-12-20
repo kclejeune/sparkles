@@ -13577,7 +13577,7 @@ configured model providers. The common arguments are:
 | `recall` | `query` (≤ 2000 characters) or `seeds` (≤ 20 IRIs) or both, `types` (≤ 5 class IRIs), `graphs` (≤ 20 IRIs or `default`), `hops` (1, ≤ 2), `seedLimit` (10, ≤ 50), `maxTriples` (150, ≤ 1000), `maxBytes` (32768, ≤ `--mcp-max-bytes`), `includeSuperseded` (false), `statuses` (both), `unreviewedWeight` (0.7), `recency` (a half-life such as `90d`), `communities` (false), `communityLevel` (the finest), `format` (`text`\|`json`), `timeoutSeconds` (30) | One text block: the facts around the seeds with their citations, described below. No `structuredContent`. |
 | `community_reports` | `query` (≤ 2000 characters), `level` (the finest level with at most 100 reports), `reviewedOnly` (false), `limit` (10, ≤ 100), `findings` (true), `reviewPolicy` (a review policy name), `matchingPolicy` (a matching policy name), `timeoutSeconds` (30) | `{dataset, available, reason?, message?, reportsGraph, level, levels: [{level, reports}], ranking, stale, reviewPolicy?, resolution?, reports: [{iri, community, level, title, summary, status, rating, memberCount, score?, reviewPolicy?, identities?, findings: [{iri, text, cites, about?, claims?, decisions?}]}]}`, described below. |
 | `why_empty` | `query` (required, ≤ 65536 characters), `timeoutSeconds` (30) | `{dataset, commit, empty, first?, steps, unchecked?, complete, message, prefixes}`, described in [Checking and explaining queries](#checking-and-explaining-queries). |
-| `ask` | `question` (required, 1–2000 characters), `context` (≤ 5 `{question, query}` turns), `clarification` (string or `{id?, value}`), `mode` (`auto`\|`local`\|`global`), `run` (true; false stops after `check_query` in local/auto mode and is rejected with `mode: "global"`), `summary` (true; local mode only), `maxRows` (1000, ≤ `--mcp-max-rows`), `reviewedOnly` (false), `query` (≤ 65536 characters), `tryHarder` (earlier `askId`), `explore`, `shapeCheck`, `drafts` (1–5), `typeHints`, `about` (`{iri, kind?, label?}`), `reviewPolicy`, `matchingPolicy`, `provider` and `model` (together; requires `serverModels` or dataset admin), `maxTokens` (≤ dataset `budget.perRequest`), `timeoutSeconds` (30, bounded by dataset `deadlineSecs` and `--timeout`) | `{outcome, mode, dataset, branch?, question, result?, summary?, clarify?, claims?, resolution?, points?, reports?, global?, attempts, notes, error?, usage}`. Runs the checked, self-repairing [Ask pipeline](#asking-in-the-server) as the caller over the caller's view, respecting grants, graph visibility, branches, MCP deadlines and cancellation, and Ask token and row-egress budgets. Listed only while models are configured and a visible dataset has an enabled assistant with an allowed draft pair, and open-world (`openWorldHint: true`) because prompts go to configured model providers. Read-only MCP sessions keep usage and retry state in memory without writing `asks.json`. |
+| `ask` | `question` (required, 1–2000 characters), `context` (≤ 5 `{question, query}` turns), `clarification` (string or `{id?, value}`), `mode` (`auto`\|`local`\|`global`), `run` (true; false stops after `check_query` in local/auto mode and is rejected with `mode: "global"`), `summary` (true; local mode only), `maxRows` (1000, ≤ `--mcp-max-rows`), `reviewedOnly` (false), `query` (≤ 65536 characters), `tryHarder` (earlier `askId`), `explore`, `shapeCheck`, `drafts` (1–5), `typeHints`, `about` (`{iri, kind?, label?}`), `groundAbout` (false), `reviewPolicy`, `matchingPolicy`, `provider` and `model` (together; requires `serverModels` or dataset admin), `maxTokens` (≤ dataset `budget.perRequest`), `timeoutSeconds` (30, bounded by dataset `deadlineSecs` and `--timeout`) | `{outcome, mode, dataset, branch?, question, result?, summary?, clarify?, claims?, resolution?, points?, reports?, global?, attempts, notes, error?, usage}`. Runs the checked, self-repairing [Ask pipeline](#asking-in-the-server) as the caller over the caller's view, respecting grants, graph visibility, branches, MCP deadlines and cancellation, and Ask token and row-egress budgets. Listed only while models are configured and a visible dataset has an enabled assistant with an allowed draft pair, and open-world (`openWorldHint: true`) because prompts go to configured model providers. Read-only MCP sessions keep usage and retry state in memory without writing `asks.json`. |
 | `explain_inference` | `triple` (required, Turtle with the dataset's prefixes, such as `ex:tom a ex:Animal`), `mode` (`why` or `whyNot`), `maxTrees` (1, at most 10), `maxDepth` (32, at most 64), `timeoutSeconds` | The answer of [Explanations](#explanations) with `dataset`, `summaries` (one line per tree, such as `ex:tom a ex:Animal because ex:tom a ex:Cat (asserted) and ex:Cat rdfs:subClassOf ex:Animal (asserted), by rdfs9`) and `prefixes`. A triple with no derivation from facts the caller reads gives `entailed: false` and a `message`. Offered in builds with the `reasoning` feature. |
 | `entailment_diff` | `dataset`, `from` (required), `to` (`head`), `profile`, `rules`, `inputs`, `sampleLimit` (100, 1–100 per direction), `timeoutSeconds` (30, capped by server policy) | Complete entailment counts, bounded samples and new findings between two retained states. The tool is read-only and requires the reasoning feature. |
 | `share_query` | `query` (required, ≤ 65536 characters), `question` (≤ 2000 characters), `explanation` (≤ 400 characters), `assumptions` (≤ 5), `branch`, `atCommit` | `{url, dataset, commit, ok, issues, prefixes}`. The link opens the query in a new tab of the UI's query page with the question header. The query is checked and never run. Listed only when the server knows the UI's address, which is the request's own host over HTTP and `--ui-url` over stdio. A payload over 32 KiB is refused with `too-large`, and an update with `not-a-query`. |
@@ -14316,9 +14316,10 @@ because providers rarely define per-dataset scopes, and the broader scope includ
 narrower ones. When the grants do not allow the message either, a new scope would not
 help, so the tool answers as it does for any caller, for example with `unknown-dataset`.
 `tools/list` lists the write tools by the principal's grants, so that a client with
-`sparkles:read` sees them and steps up when it calls one. Operations inside a tool that
-need admin, such as deleting a protected branch, are refused by the tool without a
-challenge.
+`sparkles:read` sees them and steps up when it calls one. Deleting a protected
+branch or handing off another creator's scratch branch challenges for
+`sparkles:admin` when the principal has the required branch grants and the token
+lacks that scope. The tool checks the branch again before changing it.
 
 ### Errors
 
@@ -16054,8 +16055,8 @@ An `openai` provider with `promptCaching.enabled` set to `true` also receives
 a repair as the first draft's user message, unchanged, followed by a second
 user message with the repair and the answer format. This lets the provider
 reuse the question as well as the common context. The settings form offers
-prompt caching for the `anthropic` kind only, so an `openai` provider sets it
-in its JSON configuration. Only the `anthropic` kind accepts `promptCaching.ttl`.
+prompt caching for both kinds. The OpenAI preset enables it by default.
+Only the `anthropic` kind accepts `promptCaching.ttl`.
 
 For `gemini-*` models on an `openai` provider with `promptCaching.enabled` set to
 `true` and JSON Schema output, Ask sends the answer format and common vocabulary
@@ -16087,9 +16088,13 @@ from `input_tokens`. A step's record keeps `inputTokens` as the uncached input a
 tokens, or 2 tokens with the 1-hour TTL, and a cache read as 0.1 token, which are
 Anthropic's standard prices relative to uncached input. `pricing` takes
 `cacheWritePerMTok`, `cacheWrite1hPerMTok` and `cacheReadPerMTok`, which default to
-those multiples of `inputPerMTok`. Claude Opus 5.5 and Sonnet 5.5 read at 0.05 times
-the input price and Claude Fable 5.1 at 0.025 times, so their estimates need an explicit
-`cacheReadPerMTok`, while their token budgets still count a read at the standard 0.1.
+those multiples of `inputPerMTok`. A configured cache price always wins.
+For Claude Opus 5.5 and Sonnet 5.5 the default read estimate uses 0.05 times the
+input price and for Claude Fable 5.1 it uses 0.025 times. On their respective
+endpoints GPT-6.1 Terra and Sol, GPT-6.2 Sol, Gemini 4 Hydrogen and Neon and Gemini
+Helium use 0.05 times. Token budgets still count a read at 0.1. Sparkles subtracts
+OpenAI's `prompt_tokens_details.cached_tokens` from the inclusive prompt count
+before charging uncached input.
 A GraphRAG build reserves a cached attempt's input at the write price, so a cap holds
 however the provider splits the prompt between the classes.
 
@@ -16156,6 +16161,7 @@ a term the caller cannot read.
 | `query` | A query to check, run and summarize without a draft, for a query that the caller edited. |
 | `thread` | The `threadId` of an earlier ask, for a follow-up in the same thread: 1 to 64 letters, digits, `_` or `-`. Without it the ask starts a thread under its own id. |
 | `about` | The resource the question is about, `{iri, kind?, label?}`, such as the class on the page it was asked from. The pipeline reads the question with ` (about <iri>)` after it, and the [history](#ask-history) keeps the question as written with `about` beside it. `iri` is an absolute IRI, `kind` holds at most 32 characters and `label` at most 200. |
+| `groundAbout` | With `true`, grounding also reads the page IRI's visible classes and predicate use as an exact linked entity. The default is `false`. |
 | `reviewPolicy` | A review policy of the dataset's evidence settings. In local answers, the summary reads and may cite claim occurrences about linked entities under that policy. In global answers, only community reports built under that policy are selected. Requires activated configuration history and read grants on the policy's graphs. |
 | `matchingPolicy` | A matching policy of the dataset's evidence settings. In local answers, it resolves linked entities for claims grounding. In global answers, it resolves the entity identities referenced by the selected community reports' findings and returns the map revision and mapped entities in `resolution` and per-report `identities`. |
 
@@ -16194,8 +16200,9 @@ whose draft pair was the last is a `409` with code `no-later-pair`.
 [answer questions about the whole dataset](specs/C22-graph-rag-community-summaries.md#7-global-answering).
 In `auto` mode a question that names an entity that `link_entities` links exactly is
 answered with a query, and the draft of any other question also returns a `scope` of
-`local` or `global` when the caller may read reports. A `global` question skips the
-query. The server reads up to 100 reports at the finest level that has at most 100,
+`local` or `global` when the caller may read reports. The prompt gives examples of global synthesis across
+communities and local questions a single query answers, including counts over the
+whole dataset. A `global` question skips the query. The server reads up to 100 reports at the finest level that has at most 100,
 through `community_reports` as the caller, ranked by a search for the question when the
 dataset has a full-text or embedding index and by rating otherwise. The `summarize` role
 reads the reports in batches that fit the smallest context window, after the output
@@ -17109,10 +17116,11 @@ protections apart. `GET` lists the `answer` only while the caller may query the 
 the ask read and the caller's current view of it reads every one of those graphs with
 the same protections in force. Otherwise it lists the entry with `answerWithheld: true`
 and without the answer. A caller whose view is unrestricted sees it unless the branch is
-gone. An entry records no footprint when the head moved while its ask ran, when the ask was
-pinned with `at` to a state other than the head's commit, or when its view read more
-than 512 named graphs or 512 reports graphs, and then only unrestricted callers see its
-answer. A global answer's text is also withheld while its reports graph is not
+gone. The server resolves `at` or the current head once for grounding, checking and
+execution. A concurrent write does not change that snapshot. An entry records no
+footprint if a fresh report selection or a separate policy view cannot be verified
+against that snapshot, or if its view read more than 512 named graphs or 512 reports graphs. Only
+unrestricted callers see its answer in those cases. A global answer's text is also withheld while its reports graph is not
 proven for the caller. An entry of a branch other than `main` lists that `branch`.
 
 A thread groups an ask and its follow-ups. The first ask of a thread names none, and its

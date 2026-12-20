@@ -68,7 +68,7 @@ pub fn draft() -> OutputSchema {
 }
 
 /// The line of the draft prompt that asks for the scope (C22 §7.1).
-pub const SCOPE_FORMAT: &str = "\nAlso give scope: \"global\" when the question asks about the dataset as a whole, such as its main themes, areas or groups, so that no single query answers it, and \"local\" when a query over specific resources answers it.\n";
+pub const SCOPE_FORMAT: &str = "\nChoose scope before drafting. Use \"global\" for a synthesis across the dataset or several communities, even when examples or individual query results could support it. For example, 'What themes run through the dataset?', 'How do the groups relate to each other?' and 'What broad patterns or gaps stand out?' need community reports. For global scope leave query and clarification empty. Use \"local\" for facts, lists, counts, rankings and other questions a single SPARQL query answers, even over the whole dataset. For example, 'How many people are there?' and 'Which teams share a member?' are local.\n";
 
 /// The `Draft` with the `scope` member that classifies the question (C22 §7.1).
 pub fn draft_scoped() -> OutputSchema {

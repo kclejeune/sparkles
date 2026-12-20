@@ -81,6 +81,8 @@ impl std::fmt::Debug for AskPreparation {
 /// What one ask is asked to do.
 #[derive(Clone, Debug)]
 pub struct AskOptions {
+    /// Opt-in structured page grounding. Never infer this from question text.
+    pub about_iri: Option<String>,
     pub dataset: String,
     pub question: String,
     /// the ask's id, reported in `usage` (`POST /{ds}/ask` gives one)
@@ -196,6 +198,7 @@ impl Default for AskOptions {
             shape_check: false,
             drafts: 1,
             type_hints: false,
+            about_iri: None,
             review_policy: None,
             matching_policy: None,
         }

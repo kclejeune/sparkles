@@ -68,6 +68,7 @@ pub(super) fn tool_def(cfg: &McpConfig) -> ToolDef {
         .b("explore", "Explore the data once after an empty or failed draft and re-draft (overrides the dataset's repairs.explore).")
         .b("shapeCheck", "Repair once when the result shape does not fit the question (overrides repairs.shapeCheck).")
         .p("drafts", int_range(1, MAX_DRAFTS).desc("Number of first drafts whose results vote on the answer, 1 to 5 (overrides repairs.drafts)."))
+        .bd("groundAbout", false, "Use about.iri as a linked page resource with its classes and predicates instead of appending it to the question.")
         .b("typeHints", "Hint mention types from surrounding question words (overrides repairs.typeHints).")
         .p(
             "about",

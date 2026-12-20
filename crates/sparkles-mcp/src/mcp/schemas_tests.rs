@@ -110,7 +110,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "ask",
-        "684a560f32cfe09a4a2db3038eb5140c599702be48d13bb76e7be96fdab2017f",
+        "2cd795b85fb13ab23e12ab05e793e75e5d90d3472b5365c82dddadbcb45636dd",
     ),
     (
         "explain_inference",

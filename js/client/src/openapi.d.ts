@@ -5244,7 +5244,7 @@ export interface components {
         };
         /** @description A question for the dataset. */
         AskRequest: {
-            /** @description The resource on the page the question was asked from. The pipeline reads the question with `(about <iri>)` after it, and the history keeps the question as written with `about` beside it. */
+            /** @description The resource on the page the question was asked from. By default the pipeline reads the question with `(about <iri>)` after it, and the history keeps the question as written with `about` beside it. */
             about?: {
                 /** @description An absolute IRI of at most 2000 characters. */
                 iri: string;
@@ -5270,6 +5270,8 @@ export interface components {
             drafts?: number;
             /** @description Explore the data once after a draft without a query or with an empty result. Over the dataset's `repairs.explore`. */
             explore?: boolean;
+            /** @description Use about.iri directly as a linked entity with its classes and predicates. The default is false. */
+            groundAbout?: boolean;
             /** @description A matching policy of the dataset's evidence settings. In local answers, it resolves the linked entities for the claims the summary reads. In global answers, it resolves the entity identities referenced by the selected community reports. */
             matchingPolicy?: string;
             /** @description The rows returned in `result`, 1000 by default. */
@@ -11072,12 +11074,12 @@ export interface components {
             };
             /**
              * Prompt caching
-             * @description Prompt caching of the Anthropic API. Each call's stable prefix (its system text, and a dataset's shared grounding) is marked for the provider's cache. The TTL applies to the anthropic kind only.
+             * @description Reuse stable prompt prefixes. Only Anthropic accepts a cache lifetime.
              */
             promptCaching?: {
                 /**
                  * Prompt caching
-                 * @description Mark the stable start of each prompt so that the provider caches it. A cached prefix is read at a tenth of the input price and written at 1.25 times it, or 2 times with the 1-hour TTL. An openai provider also takes `enabled`, false by default, in its JSON configuration: true sends an Ask repair as the first draft's user message unchanged followed by a second user message, so that OpenAI's own caching serves the repair.
+                 * @description Anthropic marks reusable prefixes by default. For OpenAI-compatible providers, enable separate follow-up messages to reuse the first draft during repairs. The OpenAI preset enables this option.
                  * @default true
                  */
                 enabled: boolean;

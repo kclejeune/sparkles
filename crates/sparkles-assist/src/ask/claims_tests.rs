@@ -1452,6 +1452,7 @@ async fn global_answer_filters_by_review_policy_and_resolves_report_identities()
     }
 
     // 3c) mode="auto" routes global questions with reviewPolicy and matchingPolicy to global.
+    let before_scope = m.requests().len();
     let auto_global = ask(
         &app,
         json!({
@@ -1464,6 +1465,12 @@ async fn global_answer_filters_by_review_policy_and_resolves_report_identities()
     .await;
     assert_eq!(auto_global["outcome"], "answered", "{auto_global}");
     assert_eq!(auto_global["mode"], "global", "{auto_global}");
+    let scoped = m.requests()[before_scope].body.to_string();
+    assert!(
+        scoped.contains("What themes run through the dataset?")
+            && scoped.contains("How many people are there?"),
+        "{scoped}"
+    );
     assert_eq!(auto_global["global"]["reviewPolicy"]["name"], "main");
     assert_eq!(auto_global["resolution"]["policy"], "people");
     assert_eq!(auto_global["reports"][0]["iri"], "urn:r:main");

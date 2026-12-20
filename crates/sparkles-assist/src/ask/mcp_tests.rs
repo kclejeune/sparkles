@@ -348,6 +348,7 @@ async fn ask_discovery_schema_and_list_datasets() {
         "context",
         "clarification",
         "atCommit",
+        "groundAbout",
         "at",
         "reasoning",
         "mode",
@@ -1281,6 +1282,13 @@ async fn ask_shares_snapshot_pins_across_calls() {
     assert_eq!(ask_c1["outcome"], "answered", "{ask_c1}");
     assert_eq!(ask_c1["result"]["commit"], commit1);
     assert_eq!(ask_c1["result"]["results"]["returned"], 2);
+    let history = crate::assistant::history_of(&st, &ds).unwrap();
+    let access = history[0].access.as_ref().unwrap();
+    assert_eq!(access.footprint.as_ref().unwrap().source_commit, commit1);
+    assert!(
+        matches!(&access.info_access, crate::assistant::InfoAccess::Footprint(info)
+        if info.footprint.as_ref().is_some_and(|fp| fp.source_commit == commit1))
+    );
 
     // Direction 2: `ask` reads commit 2 (pinning it into the shared outer `Pins`), head
     // advances to commit 3, and `sparql_query(atCommit: commit2)` still reads commit 2.
@@ -1520,10 +1528,32 @@ GRAPH <http://example.org/g/secret> { <http://example.org/r/s> a ex:SecretThing 
     });
     let asker = Principal::new(Kind::User, "alice", Scheme::Basic, split_access);
     let server = McpServer::new(st.clone(), McpConfig::default());
+    // A caller with limited grants should still see the answer at a past pin,
+    // and losing Info access must still withhold both answer and query.
+    let earlier = server
+        .call(
+            "sparql_query",
+            args_map(json!({"dataset":"org", "query":TEAMS_QUERY, "format":"json"})),
+            call_for(asker.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .into_json_value()["commit"]
+        .as_u64()
+        .unwrap();
+    ds.store
+        .load(&[Source::from_bytes(
+            b"<urn:new> <urn:p> <urn:value> .".to_vec(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    assert_ne!(earlier, ds.store.snapshot().commit);
     let Outcome::Structured(out) = server
         .call(
             "ask",
-            args_map(json!({ "dataset": "org", "question": "List teams" })),
+            args_map(json!({ "dataset": "org", "question": "List teams", "atCommit":earlier })),
             call_for(asker.clone()),
         )
         .await
@@ -1533,6 +1563,8 @@ GRAPH <http://example.org/g/secret> { <http://example.org/r/s> a ex:SecretThing 
         panic!("expected structured ask output");
     };
     assert_eq!(out["outcome"], "answered", "{out}");
+
+    assert_eq!(out["result"]["commit"], earlier);
 
     // Helper to query GET /$/asks/org as a given principal.
     let read_history = |p: Principal| {

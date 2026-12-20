@@ -94,6 +94,14 @@ const models = (over: Partial<SettingsKind> = {}): SettingsKind => ({
 });
 
 describe('the form of the models kind', () => {
+  it('offers OpenAI follow-ups without an Anthropic lifetime', () => {
+    const fields = modelFields(models({ effective: { providers: { p: { kind: 'openai' } } } }));
+    expect(fields.find((d) => d.path === 'providers.p.promptCaching.enabled')?.fallback).toBe(
+      false,
+    );
+    expect(fields.some((d) => d.path === 'providers.p.promptCaching.ttl')).toBe(false);
+  });
+
   it('has a group of fields for each provider, the roles and the routing', () => {
     const k = models();
     expect(providerNames(k)).toEqual(['claude', 'gw.internal']);
@@ -376,6 +384,7 @@ describe('presets', () => {
             kind: 'openai',
             endpoint: 'https://api.openai.com/v1',
             apiKey: { secret: 'team-key' },
+            promptCaching: { enabled: true },
             models: {
               'gpt-6-luna': {
                 structuredOutput: 'auto',
@@ -397,6 +406,7 @@ describe('presets', () => {
         kind: 'openai',
         endpoint: 'https://api.openai.com/v1',
         apiKey: { secret: 'team-key' },
+        promptCaching: { enabled: true },
         models: { 'gpt-6.1-sol': { structuredOutput: 'auto' } },
       },
     });

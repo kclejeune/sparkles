@@ -342,3 +342,21 @@ fn the_local_kind() {
             .contains("does not answer prompts")
     );
 }
+
+#[test]
+fn cache_rates_resolve_per_model_and_preserve_explicit_prices() {
+    let cfg = ModelsConfig::from_value(&serde_json::json!({"providers":{
+        "claude":{"kind":"anthropic","endpoint":"https://api.anthropic.com","pricing":{"inputPerMTok":4}},
+        "openai":{"kind":"openai","endpoint":"https://api.openai.com/v1","pricing":{"inputPerMTok":4},
+            "models":{"gpt-6.1-sol":{"pricing":{"inputPerMTok":10,"cacheReadPerMTok":0}}}},
+        "gateway":{"kind":"openai","endpoint":"https://example.org/v1","pricing":{"inputPerMTok":4}}
+    }})).unwrap();
+    let read = |p: &str, m: &str| cfg.providers[p].model(m).pricing.unwrap().cache_read();
+    assert_eq!(read("claude", "claude-sonnet-5-5"), 0.2);
+    assert_eq!(read("claude", "claude-opus-5-5"), 0.2);
+    assert_eq!(read("claude", "claude-haiku-5-5"), 0.4);
+    assert_eq!(read("openai", "gpt-6.1-sol"), 0.0);
+    assert_eq!(read("openai", "gpt-6.2-sol"), 0.2);
+    assert_eq!(read("openai", "gpt-6-luna"), 0.4);
+    assert_eq!(read("gateway", "gpt-6.2-sol"), 0.4);
+}
