@@ -1084,6 +1084,14 @@ acknowledged commits and their annotations. The crash-image suite exercises this
 with a single writer on both the buffered and direct I/O paths. The WAL and annotation
 formats are unchanged.
 
+Each queued commit reserves its records and unwritten terms through synchronization.
+For item 1490, an unannotated fence skips the additional reservation for file growth
+when the WAL records and a conservative bound on the vocabulary chunks fit in
+existing padding. The bound allows one chunk per unwritten key at the longest key
+width, including terms left by abandoned writers. Without a growth reservation
+the writer disables additional padding even if direct I/O falls back to buffered
+writes. The synchronization and publication order stays the same.
+
 The native writes benchmark on `forge` compared `a599af6a` with the pre-merge `3ba8f6d6`.
 All eleven serial cases met the 10% p50 and p90 limit. With batching enabled, paired
 p50 rose by 2.4% to 3.8% for commits without messages and fell by 24.3% for annotated
