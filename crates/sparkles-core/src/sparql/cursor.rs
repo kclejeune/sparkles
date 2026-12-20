@@ -756,6 +756,13 @@ fn wire_ahead_depth(memory_remaining: u64, took: u64) -> usize {
         .unwrap_or(1)
 }
 
+/// A pulled batch already owns its columns. Its wire decoder has not started, so
+/// none of its scratch or rendered bytes appear in the live total yet. Leave one
+/// allowance for every pending decode, even as DISTINCT grows during the pull.
+fn wire_pull_fits(room: u64, allowance: u64, pending: usize) -> bool {
+    room >= allowance.saturating_mul(pending as u64 + 1)
+}
+
 /// Minimum rows in a cursor batch to build a sorted-ID [`WireBatchCache`]. Smaller
 /// batches stay on zero-allocation per-row direct raw-key/inline formatting.
 const CURSOR_WIRE_MIN_ROWS: usize = 64;
@@ -2866,7 +2873,9 @@ impl QueryCursor {
     ) -> (Vec<QueryBatch>, Option<Error>) {
         let mut group = Vec::with_capacity(depth);
         while group.len() < depth && *remaining > 0 {
-            if (holding || !group.is_empty()) && self.ctx.memory_room() < allowance {
+            if (holding || !group.is_empty())
+                && !wire_pull_fits(self.ctx.memory_room(), allowance, group.len())
+            {
                 break;
             }
             match self.next_batch_at_most(*remaining) {
@@ -8576,6 +8585,15 @@ mod tests {
                 assert_eq!(cached, 1000 - batch_rows, "{batch_rows}");
             }
         }
+    }
+
+    #[test]
+    fn wire_read_ahead_keeps_room_for_all_pending_decoders() {
+        assert!(wire_pull_fits(4096, 1024, 3));
+        assert!(!wire_pull_fits(4095, 1024, 3));
+        assert!(wire_pull_fits(1024, 1024, 0));
+        assert!(!wire_pull_fits(1024, 1024, 1));
+        assert!(!wire_pull_fits(4096, u64::MAX, 7));
     }
 
     /// A writer that decodes ahead pulls each batch after the first before it writes the

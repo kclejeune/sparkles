@@ -165,3 +165,73 @@ fn the_cursor_answers_within_a_budget_far_below_the_eager_join() {
     assert!(plan.is_some(), "automatic execution streams");
     assert_eq!(sorted(rows), expected);
 }
+
+/// The same skewed join, this time through the resumable TSV serializer. The sink
+/// retains no rows. Crossing a response budget must not turn a prefix into success.
+#[test]
+fn q4_tsv_handoff_keeps_the_query_and_response_budgets_independent() {
+    use sparkles_core::sparql::results::{
+        CursorWriteOptions, CursorWriter, Format, LimitedWriter, SolutionsFormat, WriteStep,
+    };
+    let store = fixture();
+    let opts = QueryOptions {
+        max_memory_bytes: Some(MEMORY),
+        no_cache: true,
+        ..Default::default()
+    };
+    for limit in [64 << 10, 1 << 20] {
+        let start = std::time::Instant::now();
+        let QueryExecution::Select(cursor) = query_execution(
+            store.snapshot(),
+            Q4,
+            &opts,
+            &CursorOptions::default(),
+            ExecutionMode::Auto,
+        )
+        .unwrap() else {
+            panic!("q4 must stream")
+        };
+        let mut writer = CursorWriter::select(
+            *cursor,
+            CursorWriteOptions {
+                format: Format::Solutions(SolutionsFormat::Tsv),
+                send: None,
+                prefixes: vec![],
+                metadata: None,
+                ledger: None,
+            },
+        );
+        let mut sink = Some(LimitedWriter::new(std::io::sink(), Some(limit), None));
+        assert!(matches!(
+            writer.write_until(&mut sink, 8192).unwrap(),
+            WriteStep::Paused
+        ));
+        let handoff = start.elapsed();
+        let prefix = writer.rows_written();
+        assert!(prefix > 0);
+        let result = writer.finish(&mut sink);
+        let sink = sink.unwrap();
+        assert!(sink.written() <= limit);
+        assert!(writer.stats().mem_peak_bytes <= MEMORY);
+        eprintln!(
+            "q4 limit={limit} handoff={handoff:?} total={:?} prefix_rows={prefix} rows={} bytes={} peak={}",
+            start.elapsed(),
+            writer.rows_written(),
+            sink.written(),
+            writer.stats().mem_peak_bytes
+        );
+        let pairs = 200 * 199 / 2;
+        if limit == 64 << 10 {
+            let Err(error) = result else {
+                panic!("response exceeded its cap")
+            };
+            assert!(
+                matches!(sink.classify(error), Error::BudgetExceeded(b) if b.kind == BudgetKind::ResultBytes)
+            );
+            assert!((prefix..pairs).contains(&writer.rows_written()));
+        } else {
+            result.unwrap();
+            assert_eq!(writer.rows_written(), pairs);
+        }
+    }
+}
