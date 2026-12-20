@@ -2416,18 +2416,20 @@ curl -X PUT 'localhost:3030/$/compaction/db' -H 'Content-Type: application/json'
 A database that no server holds is never compacted on its own. `sparkles compact --loc db
 --if-due` compacts it only when its policy says so, which suits a cron job.
 
-A compaction whose delta uses only terms the dataset already has rewrites only the index
-blocks that the delta touches and copies the others. Numbers, dates, booleans and blank
-nodes never add terms, and neither do links between existing resources. A delta that adds
-a term, such as a new IRI or string, rebuilds the whole index. The `partial` setting
-chooses: `auto` compacts partially when the delta adds no term and that is estimated to
-be quicker than a rebuild, `off` always rebuilds, and `always` compacts partially whenever
-the delta adds no term. `sparkles compact --partial off` rebuilds once, which also drops terms that no quad
-uses any more. The compaction's task message and `last` in its status say which it was.
+A partial compaction rewrites the index blocks the delta touches and copies the
+others. It can extend a nonempty vocabulary when every new term is an IRI that
+sorts after its last key. Existing term IDs then stay fixed. A new literal or a key
+between existing keys requires a full build. A binding memory limit also selects
+the full builder, which admits its working storage against the limit.
+
+The `partial` setting defaults to `auto`, which estimates whether a partial build
+will cost less. The value `always` requests a partial build whenever the layout and
+settings allow it. The value `off` requests a full rebuild, which also drops unused
+terms. The task message and the status field `last` report which build ran.
 
 ```sh
 sparkles compaction --loc db --set partial=off     # always rebuild this dataset's index
-sparkles compact --loc db --partial always         # one partial compaction, if no term was added
+sparkles compact --loc db --partial always         # request one partial compaction
 ```
 
 Each compaction makes the next incremental backup upload the whole new generation, and a
@@ -2807,8 +2809,9 @@ and 2 when there are warnings only.
   `text.old` and set-aside catalogs produce warnings. Inspect ongoing work
   before removing anything.
 - A full vocabulary check validates every FSST suffix code. The sparse
-  `vocab.idx` must point to each block's offset and first key. An unusable
-  sparse index produces a warning because the server ignores it.
+  `vocab.idx` must match the offset and first key of each indexed block.
+  Both open and check reject a mismatch. Version 2 also verifies the digest
+  of all index entries. Version 1 remains readable.
 - The log reports version 0 for a headerless log and 1 for a version 1
   header. An unsupported header is an error. Trailing zero padding after a
   commit is [reserved space](#log-space-and-commit-durability).
@@ -2825,10 +2828,10 @@ and 2 when there are warnings only.
 Errors are states that `Store::open` refuses, that lose acknowledged data or history, or
 that queries would read wrongly. Warnings are states that open handles by itself. A
 server that writes during the check can cause transient warnings, because an in-flight
-transaction looks like a torn tail, but never errors. A compaction or history upkeep that
-retires a generation during the check is different. The configuration-history check can
-then report the retired generation's vanished files as an error. A check made while no
-compaction or upkeep runs does not report it.
+transaction looks like a torn tail, but never errors. If compaction switches the current generation,
+the check starts again. History upkeep can retire older generations without a switch,
+so a failed configuration-history check also rereads the complete history. Each check
+makes up to three attempts. Errors on the final attempt remain errors.
 
 If full-text commits or merges keep replacing files during inspection, the text check
 warns that the index changed and asks for another run. It inspects up to three metadata

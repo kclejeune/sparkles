@@ -84,19 +84,17 @@ impl<'a> Workspace<'a> {
     }
 }
 
-/// Hashes only select a collision bucket. Full controlled string comparisons
-/// decide graph identity; no digest acts as a source or permission authority.
+/// Every scan uses the same pinned snapshot. Its dictionary IDs are exact
+/// term identities for the lifetime of this local index and never escape it.
 #[derive(Default)]
 struct LocalIndex {
-    graphs: HashMap<[u8; 32], Vec<NamedGraph>>,
+    graphs: HashMap<Id, NamedGraph>,
 }
 
 struct NamedGraph {
     name: String,
     state: GraphFootprints,
-    // Valid footprint names have the fixed prefix and64 hex digits, so hashing a
-    // name here is bounded. Long graph names never enter an uncontrolled hasher.
-    covered: HashSet<String>,
+    covered: HashSet<Id>,
 }
 
 struct OwnedIndex {
@@ -145,11 +143,9 @@ pub(super) fn exempt(
     // partial result, evict legacy shared entries or retain one entry per cap.
     let index = read_index(snap, preparation)?;
     let mut output = Exemptions::new(preparation)?;
-    for bucket in index.value.graphs.values() {
-        for graph in bucket {
-            if proven(snap, &graph.name, &graph.state, view, preparation)? {
-                output.push(&graph.name)?;
-            }
+    for graph in index.value.graphs.values() {
+        if proven(snap, &graph.name, &graph.state, view, preparation)? {
+            output.push(&graph.name)?;
         }
     }
     preparation.check()?;
@@ -165,42 +161,6 @@ fn digest(text: &str, preparation: &Preparation) -> Result<[u8; 32]> {
     }
     preparation.check()?;
     Ok(hash.finalize().into())
-}
-
-fn graph<'a>(
-    index: &'a mut LocalIndex,
-    name: &str,
-    workspace: &mut Workspace<'_>,
-) -> Result<&'a mut NamedGraph> {
-    let key = digest(name, workspace.preparation)?;
-    if !index.graphs.contains_key(&key) {
-        workspace.map(&mut index.graphs)?;
-        index.graphs.insert(key, Vec::new());
-    }
-    let bucket = index
-        .graphs
-        .get_mut(&key)
-        .expect("prepared collision bucket");
-    let mut found = None;
-    for (at, graph) in bucket.iter().enumerate() {
-        if workspace.preparation.compare(&graph.name, name)?.is_eq() {
-            found = Some(at);
-            break;
-        }
-    }
-    let at = if let Some(at) = found {
-        at
-    } else {
-        workspace.vector(bucket)?;
-        let name = workspace.copy(name)?;
-        bucket.push(NamedGraph {
-            name,
-            state: GraphFootprints::default(),
-            covered: HashSet::new(),
-        });
-        bucket.len() - 1
-    };
-    Ok(&mut bucket[at])
 }
 
 fn iri(snap: &GuardSnapshot<'_>, id: Id, workspace: &mut Workspace<'_>) -> Result<Option<String>> {
@@ -228,7 +188,7 @@ fn predicate(
 fn read_index(snap: &GuardSnapshot<'_>, preparation: &Preparation) -> Result<OwnedIndex> {
     let mut workspace = Workspace::new(preparation)?;
     let mut inputs = Workspace::new(preparation)?;
-    let mut covers: HashMap<Id, Vec<String>> = HashMap::new();
+    let mut covers: HashMap<Id, Vec<Id>> = HashMap::new();
     let mut json: HashMap<Id, Vec<String>> = HashMap::new();
     let mut index = LocalIndex::default();
     let dg = snap.lookup_iri(preparation, DISCLOSURE_GRAPH)?;
@@ -241,19 +201,32 @@ fn read_index(snap: &GuardSnapshot<'_>, preparation: &Preparation) -> Result<Own
                 if graph != dg {
                     return Ok(());
                 }
-                let mut row = Workspace::new(preparation)?;
-                if let Some(name) = iri(snap, object, &mut row)?
-                    .filter(|name| super::super::settings::is_guarded(name))
-                {
-                    let name = inputs.copy(&name)?;
-                    if !covers.contains_key(&subject) {
-                        inputs.map(&mut covers)?;
-                        covers.insert(subject, Vec::new());
-                    }
-                    let values = covers.get_mut(&subject).expect("prepared covers subject");
-                    inputs.vector(values)?;
-                    values.push(name);
+                if !index.graphs.contains_key(&object) {
+                    let Some(name) = snap.with_iri(preparation, object, |iri| {
+                        iri.filter(|name| super::super::settings::is_guarded(name))
+                            .map(|name| workspace.copy(name))
+                            .transpose()
+                    })?
+                    else {
+                        return Ok(());
+                    };
+                    workspace.map(&mut index.graphs)?;
+                    index.graphs.insert(
+                        object,
+                        NamedGraph {
+                            name,
+                            state: GraphFootprints::default(),
+                            covered: HashSet::new(),
+                        },
+                    );
                 }
+                if !covers.contains_key(&subject) {
+                    inputs.map(&mut covers)?;
+                    covers.insert(subject, Vec::new());
+                }
+                let values = covers.get_mut(&subject).expect("prepared covers subject");
+                inputs.vector(values)?;
+                values.push(object);
                 Ok(())
             },
         )?;
@@ -280,7 +253,7 @@ fn read_index(snap: &GuardSnapshot<'_>, preparation: &Preparation) -> Result<Own
             },
         )?;
     }
-    for (subject, names) in &covers {
+    for (subject, graphs) in &covers {
         preparation.check()?;
         let mut row = Workspace::new(preparation)?;
         let name = iri(snap, *subject, &mut row)?;
@@ -288,71 +261,44 @@ fn read_index(snap: &GuardSnapshot<'_>, preparation: &Preparation) -> Result<Own
             (Some(name), Some([text])) => parse(name, text, &mut workspace)?,
             _ => None,
         };
-        for name_graph in names {
+        for id in graphs {
             preparation.check()?;
-            let graph = graph(&mut index, name_graph, &mut workspace)?;
+            let graph = index.graphs.get_mut(id).expect("admitted covered graph");
             workspace.vector(&mut graph.state.footprints)?;
             graph.state.footprints.push(fp.clone());
-            if fp.is_some() {
-                let name = name.as_ref().expect("validated named footprint");
-                // parse verifies this exact fixed-length name against its JSON.
-                if !graph.covered.contains(name) {
-                    workspace.set(&mut graph.covered)?;
-                    graph.covered.insert(workspace.copy(name)?);
-                }
+            if fp.is_some() && !graph.covered.contains(subject) {
+                workspace.set(&mut graph.covered)?;
+                graph.covered.insert(*subject);
             }
         }
     }
     drop(covers);
     drop(json);
     drop(inputs);
-    // A disclosure row's effect depends only on its graph and object, and repeating
-    // a pair changes nothing, so recently seen pairs skip decoding and hashing. The
-    // table has a fixed size and lives on the stack.
-    let mut seen = [None::<(Id, Id)>; SEEN_PAIRS];
-    predicate(
-        snap,
-        &gr("disclosure"),
-        preparation,
-        |[_, _, object, graph_id]| {
-            if Some(graph_id) == dg {
-                return Ok(());
-            }
-            let slot = seen_slot(graph_id, object);
-            if seen[slot] == Some((graph_id, object)) {
-                return Ok(());
-            }
-            seen[slot] = Some((graph_id, object));
-            let mut row = Workspace::new(preparation)?;
-            let Some(name) = iri(snap, graph_id, &mut row)?
-                .filter(|name| super::super::settings::is_guarded(name))
-            else {
-                return Ok(());
-            };
-            let linked = iri(snap, object, &mut row)?;
-            let graph = graph(&mut index, &name, &mut workspace)?;
-            let covered = linked.as_ref().is_some_and(|name| {
-                name.len() == FOOTPRINT_PREFIX.len() + 64 && graph.covered.contains(name)
-            });
-            if !covered {
-                graph.state.missing = true;
-            }
-            Ok(())
-        },
-    )?;
+    // Disclosure can only disqualify a graph with a covers row. Never
+    // materialize an uncovered graph, even if each report names a new one.
+    if !index.graphs.is_empty() {
+        predicate(
+            snap,
+            &gr("disclosure"),
+            preparation,
+            |[_, _, object, id]| {
+                if Some(id) != dg
+                    && let Some(graph) = index.graphs.get_mut(&id)
+                    && !graph.state.missing
+                    && !graph.covered.contains(&object)
+                {
+                    graph.state.missing = true;
+                }
+                Ok(())
+            },
+        )?;
+    }
     preparation.check()?;
     Ok(OwnedIndex {
         value: index,
         _held: workspace.held,
     })
-}
-
-const SEEN_PAIRS: usize = 256;
-
-fn seen_slot(graph: Id, object: Id) -> usize {
-    let mixed = (graph.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ object.0)
-        .wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    (mixed >> 56) as usize % SEEN_PAIRS
 }
 
 struct ControlledRead<'a> {
@@ -854,30 +800,5 @@ mod tests {
                 .as_ref(),
             &fp
         );
-    }
-
-    #[test]
-    fn graph_collision_buckets_require_full_text_identity() {
-        let preparation = Preparation::new(Control::none(), 1 << 20).unwrap();
-        let mut workspace = Workspace::new(&preparation).unwrap();
-        let mut index = LocalIndex::default();
-        let name = "urn:x-sparkles:graphrag:one";
-        // Force an occupied digest bucket with a different full name. A digest
-        // match must never make that existing record the requested graph.
-        index.graphs.insert(
-            digest(name, &preparation).unwrap(),
-            vec![NamedGraph {
-                name: "urn:x-sparkles:graphrag:other".into(),
-                state: GraphFootprints {
-                    missing: true,
-                    ..Default::default()
-                },
-                covered: HashSet::new(),
-            }],
-        );
-        let actual = graph(&mut index, name, &mut workspace).unwrap();
-        assert_eq!(actual.name, name);
-        assert!(!actual.state.missing);
-        assert_eq!(index.graphs.values().next().unwrap().len(), 2);
     }
 }

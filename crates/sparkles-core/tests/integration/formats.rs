@@ -265,7 +265,7 @@ fn each_removed_form_is_refused_from_a_minimal_file() {
     let original_meta = std::fs::read(&meta).unwrap();
     let mut m: serde_json::Value = serde_json::from_slice(&original_meta).unwrap();
     assert_eq!(m["format_version"], 5);
-    assert_eq!(m["features"], serde_json::json!([]));
+    assert_eq!(m["features"], serde_json::json!(["vocab-idx-digest"]));
     for format in [2, 3, 4] {
         m["format_version"] = format.into();
         std::fs::write(&meta, serde_json::to_vec(&m).unwrap()).unwrap();

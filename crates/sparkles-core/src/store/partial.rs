@@ -6,10 +6,10 @@
 //! keys is decoded, merged with the delta and encoded again into as few blocks as its
 //! rows need, of even size. Every other block is copied byte for byte, so the new
 //! permutation reads the same as a full build of the same quads would, block boundaries
-//! aside. The vocabulary is shared, so a delta that adds terms needs a full build: the
-//! base vocabulary's ids follow the order of its terms, and a new term in the middle
-//! would change the id of every term after it. The statistics are updated from the delta
-//! and exact counts of the old generation, and the predicate patterns from the old
+//! aside. An ordered tail of new IRIs extends the encoded vocabulary without
+//! moving existing IDs. An interleaved key needs the full remapping path. The statistics
+//! are updated from the delta and exact counts of the old generation, and the
+//! predicate patterns from the old
 //! generation's tables and the subjects the delta touches ([`crate::patterns::rewrite`]).
 //!
 //! The C13 spec (Phase 2) has the design and the cost model.
@@ -43,12 +43,12 @@ pub(crate) const MAX_FRAGMENTATION: f64 = 1.25;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PartialMode {
-    /// when the delta adds no terms and touches few enough blocks
+    /// when the base IDs stay fixed and the delta touches few enough blocks
     #[default]
     Auto,
     /// never: every compaction rebuilds the whole generation
     Off,
-    /// whenever the delta adds no terms, however many blocks it touches
+    /// whenever the base IDs stay fixed, however many blocks it touches
     Always,
 }
 
@@ -82,8 +82,9 @@ enum Seg {
 }
 
 /// The blocks a partial compaction rewrites and copies.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct PartialPlan {
+    extension: Option<Extension>,
     perms: Vec<Vec<Seg>>,
     /// old blocks rewritten
     pub rewritten: u64,
@@ -148,6 +149,97 @@ impl PartialPlan {
     }
 }
 
+struct Extension {
+    keys: Vec<Vec<u8>>,
+    translated: Box<Snapshot>,
+}
+
+// Each quad position leads one permutation. Only visit the delta-ID range
+// in each tree, and translate each changed quad once even if it has several
+// new terms. The snapshot's other persistent subtrees remain shared.
+fn new_terms(
+    snap: &Snapshot,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<std::result::Result<Option<Extension>, String>> {
+    let g = &snap.generation;
+    let mut ids = FxHashMap::default();
+    let mut entries = Vec::new();
+    let mut last = None;
+    let changed = |perm: Perm| {
+        snap.delta.ins[perm.index()].range(
+            [Id::delta(0).0, 0, 0, 0]
+                ..=[Id::delta(id::PAYLOAD_MASK).0, u64::MAX, u64::MAX, u64::MAX],
+        )
+    };
+    let by_position = [Perm::Spo, Perm::Pso, Perm::Osp, Perm::Gspo];
+    for perm in by_position {
+        for (i, key) in changed(perm).enumerate() {
+            if i.is_multiple_of(1024) {
+                check()?;
+            }
+            let id = Id(key[0]);
+            if ids.insert(id, Id::UNDEF).is_none() {
+                let refusal =
+                    || Err("inserted terms not in the vocabulary would move existing IDs".into());
+                if g.vocab.is_empty() {
+                    return Ok(refusal());
+                }
+                if last.is_none() {
+                    last =
+                        Some(g.vocab.get(g.vocab.len() - 1).ok_or_else(|| {
+                            Error::Corrupt("invalid final vocabulary key".into())
+                        })?);
+                }
+                let term = g
+                    .dvocab
+                    .get(id.payload())
+                    .ok_or_else(|| Error::Corrupt("missing delta vocabulary key".into()))?;
+                // No literal or triple-term boundary, numeric value, FSST
+                // split or existing ID may move under a partial rewrite.
+                if !term.starts_with(b"<") || last.as_ref().is_some_and(|key| *key >= term) {
+                    return Ok(refusal());
+                }
+                entries.push((term, id));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Ok(Ok(None));
+    }
+    sparkles_budget::sort_checked(&mut entries, check)?;
+    let mut keys = Vec::with_capacity(entries.len());
+    for (i, (key, id)) in entries.into_iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            check()?;
+        }
+        let index = g
+            .vocab
+            .len()
+            .checked_add(i as u64)
+            .filter(|n| *n <= id::PAYLOAD_MASK)
+            .ok_or_else(|| Error::invalid("vocabulary ID overflow"))?;
+        ids.insert(id, Id::vocab(index));
+        keys.push(key);
+    }
+    let mut translated = Box::new(snap.clone());
+    for (position, perm) in by_position.into_iter().enumerate() {
+        for (i, key) in changed(perm).enumerate() {
+            if i.is_multiple_of(1024) {
+                check()?;
+            }
+            let q = perm.to_quad(key);
+            if q[..position].iter().any(|x| x.tag() == Tag::Delta) {
+                continue;
+            }
+            let remapped = q.map(|id| ids.get(&id).copied().unwrap_or(id));
+            if !translated.delta.remove_inserted(&q) || !translated.delta.insert_quad(&remapped) {
+                return Err(Error::Corrupt("duplicate quad extending vocabulary".into()));
+            }
+        }
+    }
+    Ok(Ok(Some(Extension { keys, translated })))
+}
+
 /// The plan of a partial compaction of `snap`, or why there can be none.
 #[cfg(test)]
 pub(crate) fn plan(snap: &Snapshot) -> std::result::Result<PartialPlan, String> {
@@ -162,20 +254,19 @@ pub(super) fn plan_checked(
     if g.dir.is_none() {
         return Ok(Err("the generation has no index files".into()));
     }
-    for (i, k) in snap.delta.ins[Perm::Spo.index()].iter().enumerate() {
-        if i.is_multiple_of(4096) {
-            check()?;
-        }
-        if k.iter().any(|&x| Id(x).tag() == Tag::Delta) {
-            return Ok(Err(
-                "inserted quads use terms that are not in the vocabulary".into(),
-            ));
-        }
-    }
+    let extension = match new_terms(snap, check)? {
+        Ok(extension) => extension,
+        Err(reason) => return Ok(Err(reason)),
+    };
     let mut plan = PartialPlan {
+        extension,
         delta_quads: (snap.delta.inserts() + snap.delta.deletes()) as u64,
         ..Default::default()
     };
+    let snap = plan
+        .extension
+        .as_ref()
+        .map_or(snap, |tail| &*tail.translated);
     for p in Perm::ALL {
         check()?;
         let idx = g.perm(p);
@@ -243,37 +334,35 @@ fn plan_perm(
             }],
         });
     }
-    let mut ins = ins.iter().peekable();
-    let mut del = del.iter().peekable();
+    // The delta trees already maintain exact subtree cardinalities on
+    // every insert, removal and rollback. Two rank differences give the
+    // counts per touched block without walking all keys in a dense run.
+    use std::ops::Bound::{Excluded, Unbounded};
     let mut segs = Vec::new();
     let mut next = 0;
-    let mut visited = 0usize;
-    loop {
-        let first = match (ins.peek(), del.peek()) {
-            (Some(i), Some(d)) => *i.min(d),
-            (Some(k), None) | (None, Some(k)) => *k,
-            (None, None) => break,
-        };
+    let mut lower = Unbounded;
+    while next < blocks.len() {
+        check()?;
+        let first = [ins, del]
+            .into_iter()
+            .filter_map(|set| set.range((lower, Unbounded)).next())
+            .min();
+        let Some(first) = first else { break };
         let b = next + blocks[next..blocks.len() - 1].partition_point(|m| m.last < *first);
         if next < b {
             segs.push(Seg::Copy { lo: next, hi: b });
         }
         next = b + 1;
-        let mut rows = i64::from(blocks[b].rows);
-        for (it, sign) in [(&mut ins, 1), (&mut del, -1)] {
-            while it
-                .next_if(|k| next == blocks.len() || **k <= blocks[b].last)
-                .is_some()
-            {
-                if visited.is_multiple_of(4096) {
-                    check()?;
-                }
-                visited += 1;
-                rows += sign;
-            }
-        }
-        let rows = u64::try_from(rows)
-            .map_err(|_| Error::Corrupt("negative rows in partial compaction".into()))?;
+        let upper = if next == blocks.len() {
+            Unbounded
+        } else {
+            std::ops::Bound::Included(blocks[b].last)
+        };
+        let count = |set: &KeySet| set.count_range((lower, upper)) as u64;
+        let rows = (u64::from(blocks[b].rows) + count(ins))
+            .checked_sub(count(del))
+            .ok_or_else(|| Error::Corrupt("negative rows in partial compaction".into()))?;
+        lower = Excluded(blocks[b].last);
         if let Some(Seg::Run {
             hi, rows: total, ..
         }) = segs.last_mut()
@@ -447,32 +536,15 @@ pub(crate) fn write(
             .ok_or_else(|| Error::invalid("the generation has no index files"))?,
     };
     std::fs::create_dir_all(dir)?;
-    // Only these immutable, generation-local files are identical in their
-    // entirety. Each directory owns its own name, so dropping either generation
-    // leaves the other readable. Never link the mutable delta vocabulary or WAL.
-    let mut reflink = true;
-    for f in [
-        "vocab.dat",
-        "vocab.off",
-        "vocab.idx",
-        crate::vocab::numeric::FILE,
-        crate::vocab::fsst::FILE,
-    ] {
-        interrupt()?;
-        let src = from.join(f);
-        let meta = match src.symlink_metadata() {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        // A relative symlink need not resolve in the new generation.
-        let mode = if meta.is_file() {
-            CloneMode::Link
-        } else {
-            CloneMode::Auto
-        };
-        super::clone::share_file(&src, &dir.join(f), meta.len(), mode, &mut reflink, None)?;
-    }
+    let extended;
+    let (snap, vocabulary) = if let Some(tail) = &plan.extension {
+        g.vocab.extend_iris(dir, &tail.keys, interrupt)?;
+        extended = Vocab::open_codec(dir, g.vocab.is_fsst())?;
+        (&*tail.translated, &extended)
+    } else {
+        share_vocabulary(&from, dir, interrupt)?;
+        (snap, &*g.vocab)
+    };
     interrupt()?;
     // the permutations and the statistics, which read only the old generation
     let t0 = std::time::Instant::now();
@@ -498,7 +570,7 @@ pub(crate) fn write(
         || {
             rayon::join(
                 || {
-                    let r = update_stats(snap, &incremental_pool()?);
+                    let r = update_stats(snap, vocabulary, &incremental_pool()?);
                     tracing::debug!(
                         target: "sparkles::store::partial",
                         "partial compaction: statistics updated in {:?}",
@@ -539,24 +611,26 @@ pub(crate) fn write(
             stats.value.quads
         )));
     }
-    let rdf_reifies = g
-        .vocab
+    let rdf_reifies = vocabulary
         .find(crate::reifiers::RDF_REIFIES_KEY)
         .ok()
         .map(Id::vocab);
     let reifiers = if rdf_reifies.is_some() {
         let pos = crate::index::PermIndex::open(dir, Perm::Pos)?;
-        crate::reifiers::build(dir, &g.vocab, &pos, rdf_reifies, &|| interrupt())?
+        crate::reifiers::build(dir, vocabulary, &pos, rdf_reifies, &|| interrupt())?
     } else {
         crate::reifiers::ReifierInfo::empty()
     };
-    // the vocabulary is copied, and with it its features
-    let features = g.meta.features.clone();
+    let features = if plan.extension.is_some() {
+        g.vocab_codec().features()
+    } else {
+        g.meta.features.clone()
+    };
     let meta = IndexMeta {
         format_version: crate::builder::FORMAT_VERSION,
         features,
         quads,
-        terms: g.meta.terms,
+        terms: vocabulary.len(),
         next_bnode: next_bnode.max(g.meta.next_bnode),
         prefixes,
         created: crate::builder::now_rfc3339(),
@@ -661,7 +735,7 @@ fn count_entry<'a, T>(
 /// them. The characteristic sets beyond [`MAX_CHARSETS`] are the exception: a full build
 /// keeps the most common sets among those it sees, and this keeps the most common among
 /// the old ones and those the delta makes.
-fn update_stats(snap: &Snapshot, pool: &ParentHandle) -> Result<ChargedStats> {
+fn update_stats(snap: &Snapshot, vocabulary: &Vocab, pool: &ParentHandle) -> Result<ChargedStats> {
     let g = &snap.generation;
     let old = &g.stats;
     let mut result = ChargedStats::copy_from(old, pool)?;
@@ -751,8 +825,7 @@ fn update_stats(snap: &Snapshot, pool: &ParentHandle) -> Result<ChargedStats> {
     }
     graphs.retain(|&(_, n)| n > 0);
     // classes: distinct instances by rdf:type
-    let rdf_type = g
-        .vocab
+    let rdf_type = vocabulary
         .find(&id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
         .ok()
         .map(|i| Id::vocab(i).0);
@@ -1093,6 +1166,40 @@ fn update_charsets(
         if let Some(r) = rest {
             c.node_rest = r;
         }
+    }
+    Ok(())
+}
+
+fn share_vocabulary(
+    from: &Path,
+    dir: &Path,
+    interrupt: &crate::builder::InterruptFn,
+) -> Result<()> {
+    // Only these immutable, generation-local files are identical in their
+    // entirety. Each directory owns its own name, so dropping either generation
+    // leaves the other readable. Never link the mutable delta vocabulary or WAL.
+    let mut reflink = true;
+    for f in [
+        "vocab.dat",
+        "vocab.off",
+        "vocab.idx",
+        crate::vocab::numeric::FILE,
+        crate::vocab::fsst::FILE,
+    ] {
+        interrupt()?;
+        let src = from.join(f);
+        let meta = match src.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        // A relative symlink need not resolve in the new generation.
+        let mode = if meta.is_file() {
+            CloneMode::Link
+        } else {
+            CloneMode::Auto
+        };
+        super::clone::share_file(&src, &dir.join(f), meta.len(), mode, &mut reflink, None)?;
     }
     Ok(())
 }

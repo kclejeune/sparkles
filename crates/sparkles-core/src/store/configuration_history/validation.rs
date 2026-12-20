@@ -298,6 +298,7 @@ fn inspect_generation(
 ) -> Result<()> {
     let start = budget.used();
     let result = (|| {
+        inspection_point(gen_name);
         let physical = commit::read_gen_commit_with(directory, budget)?;
         let (base, binding, branch) = match &physical {
             Some(identity) => {

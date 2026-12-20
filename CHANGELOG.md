@@ -3818,6 +3818,11 @@ Claims without validity keep their record and payload digests. `ClaimInput` has 
 
 ### Format
 
+New vocabularies write `vocab.idx` version 2 with a SHA-256 digest of its
+entries. The generation declares the required `vocab-idx-digest` feature.
+Version 1 remains readable. Both versions must match each indexed block's
+offset and first key at open.
+
 A combined guard writes the ordered guard list and both inline sources in
 `validation.json` format 4. A standalone ShEx guard with a graph and file schema also
 writes format 4. Standalone formats 1 through 3 remain readable.

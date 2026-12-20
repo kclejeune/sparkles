@@ -360,6 +360,7 @@ fn writes(op: &str) -> bool {
             | "schema.predicates"
             | "schema.diff"
             | "branches.commitGraph"
+            | "branches.exempt.get"
             | "indexes.geo.features"
             | "indexes.vector.recall"
             | "indexes.vector.projection"
@@ -612,6 +613,25 @@ impl NativeDataset {
         let write = writes(&op)
             || (op == "ontology.classify" && a.get("target").is_some_and(|t| !t.is_null()));
         let shared = self.get(write)?;
+        if op.starts_with("branches.") {
+            let store = shared.ds.store();
+            // Capture logical ownership on the JS thread, before dispatch
+            // changes thread identity or the main writer permit can block.
+            match op.as_str() {
+                "branches.get" | "branches.note" | "branches.protect" | "branches.rename" => {
+                    if write {
+                        store
+                            .check_transaction_caller(Some(store.branch_id()))
+                            .map_err(err)?;
+                    }
+                    store
+                        .check_branch_info_caller(text(&a, "name").map_err(err)?)
+                        .map_err(err)?;
+                }
+                "branches.exempt.get" => {}
+                _ => store.check_transaction_caller(None).map_err(err)?,
+            }
+        }
         let v = parse(&options)?;
         let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
@@ -639,7 +659,9 @@ impl NativeDataset {
                 } else {
                     run_admin(&shared.ds, &op, &a, &v, flag, &ctl)?
                 };
-                ctl.progress.report(1.0, "complete");
+                if op != "compact" {
+                    ctl.progress.report(1.0, "complete");
+                }
                 Ok(if op == "graphql.execute" {
                     result.to_string()
                 } else if matches!(op.as_str(), "history.prune" | "reasoning.clear") {
@@ -1638,7 +1660,13 @@ fn run_admin(
             })
         }
         "compact" => {
-            ds.compact_with(&Default::default(), ctl)?;
+            let opts = sparkles::store::CompactOptions {
+                max_memory_bytes: checked_unit(v, "maxMemoryBytes", (1 << 53) - 1)?,
+                ..Default::default()
+            };
+            if let Some(why) = ds.compact_with(&opts, ctl)?.abandoned {
+                return Err(EngineError::Conflict(why));
+            }
             Value::Null
         }
         "cloneTo" => {

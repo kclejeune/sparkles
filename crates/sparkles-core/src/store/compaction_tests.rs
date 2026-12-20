@@ -2457,3 +2457,100 @@ fn measure_sealed_ranges_graph_order_and_scalars() {
         scalar_frames * 8
     );
 }
+
+#[test]
+fn partial_compaction_extends_sorted_iris_and_keeps_the_encoded_prefix() {
+    use crate::builder::VocabCodec;
+    for codec in [VocabCodec::Front, VocabCodec::Fsst] {
+        let dir = tempfile::tempdir().unwrap();
+        let options = StoreOptions {
+            build: crate::builder::BuildOptions {
+                vocab_codec: Some(codec),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let s = Store::open(dir.path(), options.clone()).unwrap();
+        s.load(&[nt(24000, 0)]).unwrap();
+        upd(
+            &s,
+            r#"INSERT DATA { <urn:s1> <urn:q> "001"^^<http://www.w3.org/2001/XMLSchema#integer> }"#,
+        );
+        s.compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            ..Default::default()
+        })
+        .unwrap();
+        let old = s.snapshot();
+        let old_dir = old.generation.dir.as_ref().unwrap();
+        let encoded = std::fs::read(old_dir.join("vocab.dat")).unwrap();
+        let terms = old.generation.vocab.len();
+        upd(
+            &s,
+            "INSERT DATA { GRAPH <urn:zz3> { <urn:zz2> <urn:zz1> <urn:zz0> . <urn:s5> <urn:q> <urn:zz2> } } ; DELETE DATA { <urn:s8> <urn:q> 8 }",
+        );
+        let expected = dump(&s);
+        let report = s
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Always),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(report.mode, "partial", "{report:?}");
+        assert!(report.blocks_copied > 0);
+        let after = s.snapshot();
+        assert_eq!(after.generation.vocab.len(), terms + 4);
+        assert_eq!(after.delta.inserts(), 0);
+        for i in 0..4 {
+            assert_eq!(
+                after.lookup_iri(&format!("urn:zz{i}")),
+                Some(Id::vocab(terms + i))
+            );
+        }
+        let bytes =
+            std::fs::read(after.generation.dir.as_ref().unwrap().join("vocab.dat")).unwrap();
+        assert!(bytes.starts_with(&encoded));
+        assert_eq!(dump(&s), expected);
+        assert_eq!(old.lookup_iri("urn:zz0"), None);
+        drop((after, old, s));
+        let reopened = Store::open(dir.path(), options).unwrap();
+        assert_eq!(dump(&reopened), expected);
+        let report = crate::check::check(dir.path(), &Default::default()).unwrap();
+        assert_eq!(report.errors, 0, "{}", report.to_text());
+    }
+}
+
+#[test]
+fn controlled_compaction_only_reports_completion_after_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = partial_store(dir.path(), 80, PartialMode::Always);
+    upd(&s, "INSERT DATA { <urn:zzz> <urn:q> 8 }");
+    let original = s.snapshot().generation.name.clone();
+    for cancel in [true, false] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut ctl = crate::task::Control::none();
+        let flag = ctl.cancel.flag();
+        ctl.progress = crate::task::Progress::new({
+            let events = events.clone();
+            move |f, _| {
+                events.lock().push(f);
+                if cancel && f >= 0.75 {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+        let result = s.compact_controlled(&Default::default(), &ctl);
+        let phases = events.lock();
+        assert!(phases.is_sorted());
+        assert!(phases.contains(&0.75));
+        if cancel {
+            assert!(matches!(result, Err(Error::Cancelled)));
+            assert_eq!(s.snapshot().generation.name, original);
+            assert!(!phases.contains(&1.0));
+        } else {
+            result.unwrap();
+            assert_ne!(s.snapshot().generation.name, original);
+            assert_eq!(phases.last(), Some(&1.0));
+        }
+    }
+}

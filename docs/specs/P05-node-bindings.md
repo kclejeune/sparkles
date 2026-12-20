@@ -1653,17 +1653,13 @@ it while its queries run.
 
 ### Operation progress
 
-Roadmap item 14 owns the shared controlled load/compaction progress and Node
-`onProgress` hooks previously grouped with release work. Loads, compaction and index
-builds report through the engine progress control, and the addon forwards updates
-through a ThreadsafeFunction that retains only the latest value while JavaScript is
-busy, as §5.2 specifies. This is planned work, not an existing callback guarantee.
-
-Acceptance covers monotonic phase counters, completion, failure, cancellation and
-closing the dataset while callbacks are pending. A slow or throwing JavaScript
-consumer must not retain an unbounded queue, block engine cancellation or publish
-a false success. Engine, HTTP and embedded consumers share operation progress rather
-than creating a separate unbudgeted load path in the binding.
+The addon sends load and compaction progress through one latest-only slot.
+The JavaScript continuation flushes the final fraction before resolving a
+successful operation and discards it on failure. The shared compaction control
+reports the build, index preparation and catch-up phases. Only a published
+generation reaches 1.0. A Node.js compaction that loses its publication race
+rejects with a conflict. The optional `maxMemoryBytes` selects the admitted
+full builder.
 
 ### Remaining integration contract
 

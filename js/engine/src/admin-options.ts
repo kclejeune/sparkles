@@ -138,6 +138,7 @@ const keys: Record<string, readonly string[]> = {
   'evidence.claimStates': ['branch', 'at'],
   'evidence.resolveEntities': ['branch'],
   'evidence.findDependents': ['branch', 'transitive'],
+  compact: ['maxMemoryBytes'],
   stats: ['at'],
   applyPatch: ['message', 'ifHead'],
 };

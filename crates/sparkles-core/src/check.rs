@@ -18,7 +18,7 @@
 //! A server writing meanwhile can cause transient warnings (an in-flight transaction
 //! looks like a torn tail; the catalog or the full-text index lags the WAL), never errors.
 //! The catalog is read before the WAL for that reason. A compaction during the check
-//! switches `CURRENT`; that is reported, and the check should be run again.
+//! switches `CURRENT`, so the check retries against the new generation.
 //!
 //! `--quick` checks metadata only: block metadata instead of decoding every block, the
 //! first key of each vocabulary block instead of every key, and segment files' presence
@@ -363,8 +363,21 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
             root.display()
         )));
     }
+    // A switch can retire the directory between any two path opens. Discard
+    // that mixed report and start from the new CURRENT. Never downgrade errors
+    // on the final pass, even if another switch races it.
+    for attempt in 0..3 {
+        if let Some(mut report) = check_once(root, opts, attempt < 2) {
+            report.millis = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok(report);
+        }
+    }
+    unreachable!()
+}
+
+fn check_once(root: &Path, opts: &CheckOptions, retry: bool) -> Option<CheckReport> {
     let mut c = Checker::new(root, !opts.quick);
-    c.layout();
+    let observed = c.layout();
     if let Some(gen_name) = c.current.clone() {
         let dir = root.join(&gen_name);
         c.index_files(&dir, &gen_name);
@@ -401,16 +414,26 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
     c.reasoning();
     c.branches();
     let mut configuration = Run::new("configuration-history");
-    if let Err(error) = configuration_history(root, false, &crate::task::Control::none()) {
-        configuration.add(Issue::error(error.to_string()));
+    // History upkeep retires generations without switching CURRENT. Retry
+    // the entire closure from fresh directory entries, including linked
+    // segments. Only a successful proof can clear a failed observation.
+    for attempt in 0..3 {
+        match configuration_history(root, false, &crate::task::Control::none()) {
+            Ok(()) => break,
+            Err(error) if attempt == 2 => configuration.add(Issue::error(error.to_string())),
+            Err(_) => continue,
+        }
     }
     c.checks.push(
         configuration.done("published configuration closure and accepted primary references"),
     );
     // a compaction while checking: the files read may belong to different generations
-    if let Some(before) = &c.current {
+    if let Some(before) = observed {
         let now = std::fs::read_to_string(root.join("CURRENT")).map(|s| s.trim().to_string());
         if now.as_deref().ok() != Some(before.as_str()) {
+            if retry {
+                return None;
+            }
             let i = Issue::warning(format!(
                 "CURRENT changed during the check (from {before}): a compaction or bulk load ran; check again"
             ))
@@ -436,7 +459,7 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
         .map(|x| x.status)
         .max()
         .unwrap_or(Status::Ok);
-    Ok(CheckReport {
+    Some(CheckReport {
         root: root.to_path_buf(),
         mode: if opts.quick { "quick" } else { "full" },
         status,
@@ -446,7 +469,7 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
         index_quads: c.meta.as_ref().map(|m| m.quads),
         errors: c.checks.iter().map(|x| x.errors).sum(),
         warnings: c.checks.iter().map(|x| x.warnings).sum(),
-        millis: t0.elapsed().as_secs_f64() * 1000.0,
+        millis: 0.0,
         checks: c.checks,
     })
 }
@@ -532,6 +555,49 @@ pub(crate) fn retained_generation(root: &Path, g: &crate::history::GenEntry) -> 
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+
+    #[test]
+    fn branch_switch_discards_only_the_retired_generations_issues() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let store = crate::store::Store::open(root, Default::default()).unwrap();
+        store.create_branch("dev", &Default::default()).unwrap();
+        let dev = store.branch("dev").unwrap();
+        let dir = dev.root().unwrap();
+        let main = std::fs::read(root.join("CURRENT")).unwrap();
+        let checker = Checker::new(root, true);
+        let mut run = Run::new("branches");
+        let mut passes = 0;
+        let linked = checker.branch_generation(dir, "dev", &mut run, |first, pass| {
+            passes += 1;
+            if passes == 1 {
+                assert!(checker.branch_link(first, "dev", pass));
+                dev.compact().unwrap();
+                // Model a retired overlay disappearing between the two opens.
+                pass.add(Issue::error("missing overlay"));
+                return true;
+            }
+            checker.branch_link(first, "dev", pass)
+        });
+        assert_eq!(passes, 2);
+        assert!(!linked);
+        assert_eq!(run.errors, 0);
+        assert_eq!(std::fs::read(root.join("CURRENT")).unwrap(), main);
+
+        let current = std::fs::read_to_string(dir.join("CURRENT")).unwrap();
+        std::fs::write(dir.join(current.trim()).join("link.json"), b"{").unwrap();
+        let report = check(root, &Default::default()).unwrap();
+        assert!(
+            report.get("branches").unwrap().errors > 0,
+            "{}",
+            report.to_text()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -725,7 +791,10 @@ fn map(path: &Path) -> std::io::Result<Option<memmap2::Mmap>> {
 impl Checker<'_> {
     // ------------------------------------------------------------------ layout ------
 
-    fn layout(&mut self) {
+    fn layout(&mut self) -> Option<String> {
+        // Keep the observed pointer even if its directory has already
+        // disappeared by the time we inspect it.
+        let mut observed = None;
         let mut run = Run::new("layout");
         let root = self.root;
         match std::fs::read(root.join("CURRENT")) {
@@ -736,6 +805,7 @@ impl Checker<'_> {
             Err(e) => run.add(Issue::error(format!("CURRENT: {e}")).file("CURRENT")),
             Ok(b) => {
                 let name = String::from_utf8_lossy(&b).trim().to_string();
+                observed = Some(name.clone());
                 if !is_gen_name(&name) {
                     run.add(
                         Issue::error(format!("CURRENT names {name:?}, not a generation"))
@@ -880,6 +950,7 @@ impl Checker<'_> {
             (None, _) => "no usable generation".to_string(),
         };
         self.checks.push(run.done(summary));
+        observed
     }
 
     // -------------------------------------------------------------- generation ------
@@ -2405,48 +2476,10 @@ impl Checker<'_> {
                     continue;
                 }
             }
-            let first = std::fs::read_to_string(dir.join("CURRENT"))
-                .map(|c| dir.join(c.trim()))
-                .unwrap_or_else(|_| dir.join("gen-0001"));
-            let link = match crate::store::read_link_file(&first) {
-                Ok(link) => link,
-                Err(e) => {
-                    run.add(
-                        Issue::error(format!("branch {name}: {e}")).file(
-                            first
-                                .join("link.json")
-                                .strip_prefix(self.root)
-                                .unwrap()
-                                .to_string_lossy(),
-                        ),
-                    );
-                    None
-                }
-            };
-            if let Some(link) = link {
+            if self.branch_generation(&dir, name, &mut run, |first, pass| {
+                self.branch_link(first, name, pass)
+            }) {
                 linked += 1;
-                for seg in link {
-                    let sdir = self.root.join(&seg.0);
-                    let wal = std::fs::metadata(sdir.join("wal.log"))
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    if wal < seg.1 {
-                        run.add(Issue::error(format!(
-                            "branch {name}: its link reads {} bytes of {}/wal.log, which has {wal}",
-                            seg.1, seg.0
-                        )).file(file));
-                    }
-                    let terms = std::fs::read(sdir.join("delta.vocab"))
-                        .ok()
-                        .and_then(|b| Some(parse_delta(&b).ok()?.keys.len() as u64))
-                        .unwrap_or(0);
-                    if !seg.0.contains("branches/") && terms < seg.2 {
-                        run.add(Issue::error(format!(
-                            "branch {name}: its link names {} delta terms of {}, which has {terms}",
-                            seg.2, seg.0
-                        )).file(file));
-                    }
-                }
             }
             for (m, what) in [
                 (self.root.join("merges.bin"), "main"),
@@ -2470,6 +2503,110 @@ impl Checker<'_> {
             }
         );
         self.checks.push(run.done(summary));
+    }
+
+    /// Branch compaction can switch its own CURRENT without changing main's.
+    /// Keep each attempt's counts and issues private until its pointer is stable.
+    fn branch_generation(
+        &self,
+        dir: &Path,
+        name: &str,
+        run: &mut Run,
+        mut inspect: impl FnMut(&Path, &mut Run) -> bool,
+    ) -> bool {
+        let current = dir.join("CURRENT");
+        let file = current.strip_prefix(self.root).unwrap().to_string_lossy();
+        for attempt in 0..3 {
+            let before = match std::fs::read_to_string(&current) {
+                Ok(value) => value,
+                Err(e) => {
+                    run.add(Issue::error(format!("branch {name}: CURRENT: {e}")).file(file));
+                    return false;
+                }
+            };
+            let generation = before.trim();
+            let first = dir.join(generation);
+            let mut pass = Run::new("branches");
+            let linked = if is_gen_name(generation) && first.is_dir() {
+                inspect(&first, &mut pass)
+            } else {
+                pass.add(Issue::error(format!(
+                    "branch {name}: CURRENT names an invalid or missing generation {generation:?}"
+                )).file(&*file));
+                false
+            };
+            if std::fs::read_to_string(&current)
+                .as_deref()
+                .map(str::trim)
+                .ok()
+                != Some(generation)
+            {
+                if attempt < 2 {
+                    continue;
+                }
+                pass.add(Issue::warning(format!(
+                    "branch {name}: CURRENT changed during the check (from {generation}); check again"
+                )).file(&*file));
+            }
+            run.status = run.status.max(pass.status);
+            run.errors += pass.errors;
+            run.warnings += pass.warnings;
+            run.issues
+                .extend(pass.issues.into_iter().take(MAX_ISSUES - run.issues.len()));
+            return linked;
+        }
+        unreachable!()
+    }
+
+    fn branch_link(&self, first: &Path, name: &str, run: &mut Run) -> bool {
+        let file = crate::store::BRANCHES_FILE;
+        let link = match crate::store::read_link_file(first) {
+            Ok(link) => link,
+            Err(e) => {
+                run.add(
+                    Issue::error(format!("branch {name}: {e}")).file(
+                        first
+                            .join("link.json")
+                            .strip_prefix(self.root)
+                            .unwrap()
+                            .to_string_lossy(),
+                    ),
+                );
+                None
+            }
+        };
+        let Some(link) = link else {
+            return false;
+        };
+        for seg in link {
+            let sdir = self.root.join(&seg.0);
+            let wal = std::fs::metadata(sdir.join("wal.log"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if wal < seg.1 {
+                run.add(
+                    Issue::error(format!(
+                        "branch {name}: its link reads {} bytes of {}/wal.log, which has {wal}",
+                        seg.1, seg.0
+                    ))
+                    .file(file),
+                );
+            }
+            let terms = std::fs::read(sdir.join("delta.vocab"))
+                .ok()
+                .and_then(|b| Some(parse_delta(&b).ok()?.keys.len() as u64))
+                .unwrap_or(0);
+            if !seg.0.contains("branches/") && terms < seg.2 {
+                run.add(
+                    Issue::error(format!(
+                        "branch {name}: its link names {} delta terms of {}, which has {terms}",
+                        seg.2, seg.0
+                    ))
+                    .file(file),
+                );
+            }
+        }
+        true
     }
 
     fn reasoning(&mut self) {

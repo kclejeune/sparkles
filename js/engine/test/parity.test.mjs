@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   Bindings,
+  BudgetExceededError,
   Dataset,
   InvalidInputError,
   SparqlSyntaxError,
@@ -262,6 +263,33 @@ test('prepared queries preserve Auto streaming and strict allowMaterialization p
   }
 });
 
+for (const stop of ['abort', 'close']) {
+  test(`compact resolves when final progress triggers ${stop}`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sparkles-node-compact-'));
+    const ds = await Dataset.open(dir);
+    const controller = new AbortController();
+    let closing;
+    let completions = 0;
+    try {
+      await ds.update('INSERT DATA { <urn:s> <urn:p> 1 }');
+      await ds.compact({
+        signal: controller.signal,
+        onProgress({ fraction }) {
+          if (fraction !== 1) return;
+          completions++;
+          if (stop === 'abort') controller.abort();
+          else closing = ds.close();
+        },
+      });
+      assert.equal(completions, 1);
+      assert.ok(stop === 'abort' ? controller.signal.aborted : closing);
+    } finally {
+      await (closing ?? ds.close());
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test('onProgress delivers final completion update and tolerates throwing or rejecting consumers', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sparkles-node-progress-'));
   const cloneDir = join(dir, 'clone');
@@ -337,9 +365,28 @@ test('onProgress delivers final completion update and tolerates throwing or reje
     });
     assert(compactEvents.length >= 1, 'expected progress event on compact');
     assert.equal(compactEvents[compactEvents.length - 1].fraction, 1);
-    for (let i = 1; i < compactEvents.length; i++) {
-      assert(compactEvents[i].fraction >= compactEvents[i - 1].fraction);
-    }
+    assert.equal(compactEvents.filter((event) => event.fraction === 1).length, 1);
+    assert.ok(
+      compactEvents.every((event, i) => i === 0 || event.fraction >= compactEvents[i - 1].fraction),
+    );
+    const refused = [];
+    await assert.rejects(
+      ds.compact({
+        maxMemoryBytes: 1,
+        onProgress: (event) => refused.push(event.fraction),
+      }),
+      BudgetExceededError,
+    );
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+      ds.compact({
+        signal: controller.signal,
+        onProgress: (event) => refused.push(event.fraction),
+      }),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(!refused.includes(1));
 
     // Clone to disk delivers final 1.0 before settling
     const cloneEvents = [];

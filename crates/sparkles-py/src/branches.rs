@@ -100,6 +100,8 @@ impl PyBranches {
             .map(crate::dataset::at_from_py)
             .transpose()?
             .unwrap_or(sparkles::history::At::Head);
+        py.detach(|| ds.store().check_branch_create_caller(&from_branch, &at))
+            .py(py)?;
         let r = interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
             let r = ds.create_branch(
                 &name,

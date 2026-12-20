@@ -249,8 +249,11 @@ pub const FORMAT_VERSION: u32 = 5;
 /// §4.1).
 pub const FEATURE_FSST_VOCAB: &str = "fsst-vocab";
 
+/// The generation writes a version 2 sparse vocabulary index.
+pub const FEATURE_VOCAB_DIGEST: &str = "vocab-idx-digest";
+
 /// The features this build reads.
-pub const KNOWN_FEATURES: &[&str] = &[FEATURE_FSST_VOCAB];
+pub const KNOWN_FEATURES: &[&str] = &[FEATURE_FSST_VOCAB, FEATURE_VOCAB_DIGEST];
 
 /// How the base vocabulary stores the suffixes of its front-coded keys (spec X11 §4.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +267,16 @@ pub enum VocabCodec {
 }
 
 impl VocabCodec {
+    /// Required features of a freshly written vocabulary. A linked copy
+    /// of a legacy vocabulary keeps its original feature list instead.
+    pub(crate) fn features(self) -> Vec<String> {
+        let mut features = vec![FEATURE_VOCAB_DIGEST.into()];
+        if self == Self::Fsst {
+            features.push(FEATURE_FSST_VOCAB.into());
+        }
+        features
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             VocabCodec::Front => "front",
@@ -1155,10 +1168,7 @@ impl Builder {
             crate::reifiers::ReifierInfo::empty()
         };
 
-        let features: Vec<String> = match self.opts.vocab_codec.unwrap_or_default() {
-            VocabCodec::Front => Vec::new(),
-            VocabCodec::Fsst => vec![FEATURE_FSST_VOCAB.into()],
-        };
+        let features = self.opts.vocab_codec.unwrap_or_default().features();
         let meta = IndexMeta {
             format_version: FORMAT_VERSION,
             features,

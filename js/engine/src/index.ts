@@ -751,7 +751,9 @@ export class Dataset extends Queryable implements QueryAdministration {
       ['evidence.configure', 'evidence.propose', 'evidence.review', 'evidence.withdraw'].includes(
         op,
       );
-    const runOptions = answersWhenStopped ? { ...options, answersWhenStopped } : options;
+    // Native compaction flushes final progress after publishing. That callback
+    // can abort the signal or close the dataset before the promise settles.
+    const runOptions = { ...options, answersWhenStopped, publishedWins: op === 'compact' };
     const encode = (v: unknown) =>
       JSON.stringify(v, (_, value) => (typeof value === 'bigint' ? value.toString() : value));
     const progress = makeProgress(options.onProgress);
@@ -856,7 +858,7 @@ export class Dataset extends Queryable implements QueryAdministration {
         call<Configuration>('graphql.draft', { name }, o, false),
     };
   }
-  compact(options: UpdateOptions = {}) {
+  compact(options: UpdateOptions & { maxMemoryBytes?: number } = {}) {
     return this.admin<void>('compact', {}, options, true);
   }
   async cloneToMemory(name = 'clone', options: QueryOptions & { graphs?: string[] } = {}) {

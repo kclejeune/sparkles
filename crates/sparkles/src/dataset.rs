@@ -2131,24 +2131,13 @@ impl Dataset {
     }
 
     /// [`compact`](Self::compact) with options, cancelled by `ctl` (the generation is
-    /// then unchanged) and reporting the build's phases to its progress, ending at 1.0.
+    /// then unchanged). Progress reaches 1.0 only after a successful switch.
     pub fn compact_with(
         &self,
         opts: &crate::store::CompactOptions,
         ctl: &crate::task::Control,
     ) -> Result<crate::store::CompactReport> {
-        ctl.check()?;
-        let progress = ctl.progress.clone();
-        let mut o = opts.clone();
-        o.cancel = Some(ctl.cancel.flag());
-        if progress.is_some() {
-            progress.report(0.0, "compacting");
-            let p = progress.clone();
-            o.progress = Some(Arc::new(move |m: &str| p.report(0.0, m)));
-        }
-        let r = self.inner.store.compact_with(&o)?;
-        progress.report(1.0, "compacted");
-        Ok(r)
+        self.inner.store.compact_controlled(opts, ctl)
     }
 
     /// Write a compressed N-Quads backup into `dir` (zstd, or gzip in builds without zstd);

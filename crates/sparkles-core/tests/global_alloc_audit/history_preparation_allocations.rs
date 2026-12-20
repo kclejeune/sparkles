@@ -372,3 +372,115 @@ fn controlled_permission_preparation_cost_diagnostic() {
         }
     }
 }
+fn durable_bytes(
+    root: &std::path::Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, [u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut pending = vec![root.to_path_buf()];
+    let mut hashes = std::collections::BTreeMap::new();
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(entry.path());
+            } else {
+                hashes.insert(
+                    entry.path(),
+                    Sha256::digest(std::fs::read(entry.path()).unwrap()).into(),
+                );
+            }
+        }
+    }
+    hashes
+}
+
+fn segmented_base_lookup(backward: bool) {
+    use sparkles_core::index::SEG_ROWS;
+    let _lock = serial();
+    let cap = if backward { 352 << 10 } else { 256 << 10 };
+    // The same selector, WAL records and seed fit when the last segment is
+    // short. Only the 52 bytes per row of point-decode workspace grow.
+    for rows in [8, SEG_ROWS] {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            root.path(),
+            StoreOptions {
+                cache_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let change = |text: &str| update(&store, text, &QueryOptions::default()).unwrap();
+        let data = (0..rows)
+            .map(|i| format!("<urn:s{i}> <urn:p> 1 ."))
+            .collect::<String>();
+        change(&format!("INSERT DATA {{ {data} }}"));
+        store.compact().unwrap();
+        let current = std::fs::read_to_string(root.path().join("CURRENT")).unwrap();
+        let dir = root.path().join(current.trim());
+        assert!(dir.join("spo.seg").is_file());
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["format_version"], 5);
+        change("DELETE DATA { <urn:s0> <urn:p> 1 }");
+        if backward {
+            change("INSERT DATA { <urn:extra> <urn:p> 2 }");
+        }
+        let target = store.head_commit().seq;
+        let contents = |snap: &sparkles_core::store::Snapshot| {
+            let mut keys = Vec::new();
+            snap.for_each_quad(|q| {
+                keys.push(q.map(|id| id.0));
+                Ok(())
+            })
+            .unwrap();
+            keys.sort_unstable();
+            keys
+        };
+        let expected = contents(&store.snapshot());
+        if backward {
+            // One undo is closer than the two transactions from the base.
+            change("DELETE DATA { <urn:s1> <urn:p> 1 }");
+        } else {
+            // Two later transactions put the live seed farther away.
+            change("INSERT DATA { <urn:future> <urn:p> 2 }");
+            change("INSERT DATA { <urn:future2> <urn:p> 3 }");
+        }
+        store.flush_change_log().unwrap();
+        let before = durable_bytes(root.path());
+        let read = |limit| {
+            store.snapshot_at_limited(&At::Commit(target), &HistoryOptions::default(), limit)
+        };
+        let (result, largest, total) = measure(|| read(cap));
+        if rows == SEG_ROWS {
+            assert!(
+                matches!(result, Err(Error::BudgetExceeded(_))),
+                "full segment unexpectedly admitted"
+            );
+            assert!(
+                largest <= cap as usize && total <= cap as usize,
+                "largest={largest}, cumulative={total}, cap={cap}"
+            );
+            assert_eq!(before, durable_bytes(root.path()));
+        } else {
+            assert_eq!(
+                contents(&result.expect("short segment must fit").0),
+                expected
+            );
+        }
+        let (view, resolved) = read(2 << 20).unwrap();
+        assert_eq!(resolved.commit.seq, target);
+        assert_eq!(contents(&view), expected);
+        assert_eq!(before, durable_bytes(root.path()));
+    }
+}
+
+#[test]
+fn cold_segmented_base_lookup_is_admitted_before_decode() {
+    segmented_base_lookup(false);
+}
+
+#[test]
+fn backward_segmented_base_lookup_is_admitted_before_decode() {
+    segmented_base_lookup(true);
+}

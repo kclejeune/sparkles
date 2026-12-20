@@ -1908,14 +1908,14 @@ guard as deletion and protection. These checks preserve genuine other-thread wai
 
 ### Remaining binding transaction dependencies
 
-Roadmap item 754 covers the worker-mediated contexts that the named target checks do
-not identify. These include Node.js manual transactions, raw FFI administration,
-nested upstream head dependencies, Python and Node.js branch information listings,
-and deletion cleanup that encounters an unrelated transaction worker. Such calls can
-still wait for their logical caller's transaction, and they need refusal before any
-mutation. Node.js transaction callbacks already guard note and delete operations
-through their family context. The remaining work must preserve legitimate operations
-from another thread and on independent datasets.
+The transaction worker registers its caller thread and branch ID in the open
+dataset family while it owns the writer. Python, Node.js and raw FFI branch
+administration check that identity. Node.js checks before dispatch or writer
+admission. A branch information read and the metadata change that returns it
+depend on the target and its listed upstream. Listing and deletion cleanup can
+visit other branches, so both refuse a caller with a family transaction before
+mutation. A different thread still waits for the writer. Separate openings
+have independent registration tables, even when their stored UUIDs agree.
 
 Python's `branches.update(name, note=None)` now distinguishes explicit `None` from an
 omitted `note` argument and clears the note like Rust and the JVM, while omitting `note`

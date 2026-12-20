@@ -68,6 +68,9 @@ impl ManagedSlot {
 /// Retained last by each store and branch set, after their owned resources.
 pub(crate) struct Family {
     pub(crate) gate: Arc<FamilyGate>,
+    // A binding may run a transaction on a worker on behalf of a host
+    // thread. The branch UUID is meaningful only within this opening.
+    pub(super) transaction_callers: Mutex<Vec<(uuid::Uuid, std::thread::ThreadId)>>,
     pub(super) index_settings: super::index_settings::State,
     /// The managed-graph registry every member admits its commits against (see
     /// [`crate::managed`]). One registry serves main and every branch, including those
@@ -100,6 +103,7 @@ impl Family {
         }
         Arc::new(Self {
             gate: Arc::new(FamilyGate::default()),
+            transaction_callers: Default::default(),
             index_settings: Default::default(),
             managed: Arc::new(ManagedSlot::empty()),
             managed_change: Mutex::new(()),

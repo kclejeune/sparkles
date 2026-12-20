@@ -2805,6 +2805,87 @@ impl Store {
         }
     }
 
+    /// Register a binding's logical caller while its worker holds this writer.
+    /// The registration ends before the worker releases the writer, on unwind too.
+    #[doc(hidden)]
+    pub fn register_transaction_caller(&self, caller: std::thread::ThreadId) -> impl Drop + '_ {
+        struct Registration<'a>(&'a Store, std::thread::ThreadId);
+        impl Drop for Registration<'_> {
+            fn drop(&mut self) {
+                let pair = (self.0.branch_id(), self.1);
+                let mut callers = self.0.family.transaction_callers.lock();
+                if let Some(at) = callers.iter().position(|entry| *entry == pair) {
+                    callers.swap_remove(at);
+                }
+            }
+        }
+        self.family
+            .transaction_callers
+            .lock()
+            .push((self.branch_id(), caller));
+        Registration(self, caller)
+    }
+
+    /// Refuse an operation that needs a caller-owned writer. Operations
+    /// listing or cleaning up the family can depend on any branch.
+    #[doc(hidden)]
+    pub fn check_transaction_caller(&self, branch: Option<uuid::Uuid>) -> Result<()> {
+        let caller = std::thread::current().id();
+        if self
+            .family
+            .transaction_callers
+            .lock()
+            .iter()
+            .any(|&(id, thread)| thread == caller && branch.is_none_or(|target| target == id))
+        {
+            return Err(Error::Conflict(
+                "branch operation would wait for this caller's open transaction".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bindings that dispatch administration to another thread check both
+    /// heads on the host thread, before waiting for a writer permit.
+    #[doc(hidden)]
+    pub fn check_branch_info_caller(&self, name: &str) -> Result<()> {
+        let set = self.owned_set()?;
+        self.check_branch_info_writers(set, name)
+    }
+
+    /// A binding that dispatches a fork to a worker must check inherited
+    /// history on the caller thread. A timestamp can resolve before several
+    /// forks, and branch info follows retired parents to a listed upstream.
+    #[doc(hidden)]
+    pub fn check_branch_create_caller(&self, name: &str, at: &At) -> Result<()> {
+        let set = self.owned_set()?;
+        let source = self.branch(name)?;
+        self.check_branch_writer(set, source.branch_id())?;
+        if name == MAIN || matches!(at, At::Head) {
+            return Ok(());
+        }
+        // Probe the committed catalog without taking a writer. Creation itself
+        // resolves the request again and reports any history or input errors.
+        if let Err(error) =
+            source.resolve_in_seq(at, source.snapshot().commit, &crate::budgeted::Unlimited)
+            && let Some(parent) = branch::inherited_commit(&error)
+        {
+            // Follow every fork, including retired branches. Release the table
+            // before each writer check and bound the walk on a corrupt cycle.
+            let mut id = parent.branch_id;
+            let mut seen = HashSet::new();
+            while seen.insert(id) {
+                self.check_branch_writer(set, id)?;
+                let Some(from) = set.start_of(&set.table.lock(), id) else {
+                    return Ok(());
+                };
+                id = from.branch_id;
+            }
+            return Err(Error::Corrupt("cycle in branch ancestry".into()));
+        }
+        Ok(())
+    }
+
     /// Every branch, `main` first, then by name.
     pub fn branches(&self) -> Result<Vec<BranchInfo>> {
         self.branches_until(&Default::default())
@@ -2814,6 +2895,7 @@ impl Store {
     /// while waiting for branch writers, branch tables, and cold branch opens.
     pub fn branches_until(&self, o: &crate::guard::WriteOptions) -> Result<Vec<BranchInfo>> {
         o.check()?;
+        self.check_transaction_caller(None)?;
         let set = self.owned_set()?;
         let mut names: Vec<String> = crate::budgeted::Control::lock(o, &set.table)?
             .branches
@@ -2875,7 +2957,8 @@ impl Store {
     /// Refuse before a branch operation waits for this thread's own transaction,
     /// compaction, or admitted direct publication tail. Other threads retain the
     /// ordinary writer-mutex / drain serialization.
-    fn check_branch_writer(&self, set: &BranchSet, id: uuid::Uuid) -> Result<()> {
+    pub(super) fn check_branch_writer(&self, set: &BranchSet, id: uuid::Uuid) -> Result<()> {
+        self.check_transaction_caller(Some(id))?;
         let held = if id == self.dataset_id() {
             self.branching.publish_tails.owns_current_thread()
                 || crate::sparql::extensions::owns_writer(self)
@@ -2901,6 +2984,7 @@ impl Store {
         id: uuid::Uuid,
         o: &crate::guard::WriteOptions,
     ) -> Result<()> {
+        self.check_transaction_caller(Some(id))?;
         let held = if id == self.dataset_id() {
             self.branching.publish_tails.owns_current_thread()
                 || crate::sparql::extensions::owns_writer(self)
@@ -4495,6 +4579,9 @@ impl Store {
         o: &branch::DeleteOptions,
         only_if_unadvanced: bool,
     ) -> Result<()> {
+        // Cleanup may revisit unrelated open branches after publication.
+        // Refuse that dependency before changing holds or the branch table.
+        self.check_transaction_caller(None)?;
         let _family = self.shared_family(&Default::default())?;
         if name == MAIN {
             return Err(branch::invalid_branch("branch main cannot be deleted"));

@@ -163,6 +163,16 @@ impl Store {
             }
         }
         let wanted = |n: &str| o.branches.as_ref().is_none_or(|w| w.iter().any(|x| x == n));
+        // Check the complete selection before waiting for any head. A caller
+        // can own a later branch while an earlier one is busy on another thread.
+        if wanted(MAIN) {
+            self.check_branch_writer(set, self.dataset_id())?;
+        }
+        for (name, id, ..) in &entries {
+            if wanted(name) {
+                self.check_branch_writer(set, *id)?;
+            }
+        }
         let mut runs: Vec<Run<'_>> = Vec::new();
         if wanted(MAIN) {
             let created_ms = commit::read_dataset_created(self.root.as_deref())
