@@ -190,6 +190,12 @@ impl Requests {
             let dir = file.parent().unwrap();
             super::reject_symlink_if_exists(dir.parent().unwrap(), kind().dir)?;
             super::reject_symlink_if_exists(dir, KIND)?;
+            // Make the completion durable before unlinking it. Otherwise a
+            // restart could miss the file while an older approval can return.
+            if self.unsynced_completions.contains(&id) {
+                super::sync_dir(dir)?;
+                self.unsynced_completions.remove(&id);
+            }
             std::fs::remove_file(file)?;
             store.quota.invalidate();
         }
@@ -199,7 +205,6 @@ impl Requests {
         if let Some(file) = path {
             let dir = file.parent().unwrap();
             super::sync_dir(dir)?;
-            self.unsynced_completions.remove(&id);
             std::fs::remove_dir(dir)?;
             super::sync_dir(dir.parent().unwrap())?;
         }
@@ -281,8 +286,7 @@ impl Store {
         else {
             return false;
         };
-        // An interrupted removal can leave the entry absent from memory
-        // while the previous approval is still recoverable on disk.
+        // A visible completion may still roll back to the previous approval.
         if requests.unsynced_completions.contains(&id) {
             return true;
         }
@@ -950,7 +954,22 @@ mod tests {
             s.merge_request(r.id).unwrap().unwrap().status,
             Status::Merged
         );
-        evict_merge_commit(&s, &r);
+        // Registry pressure must not unlink the only visible definition
+        // while the previous approval can still come back after power loss.
+        FAIL_DIR_SYNC.with(|flag| *flag.borrow_mut() = Some(file.parent().unwrap().to_owned()));
+        let prune = s.owned_set().unwrap().requests.lock().prune(&s, r.id);
+        FAIL_DIR_SYNC.with(|flag| *flag.borrow_mut() = None);
+        assert!(
+            prune
+                .unwrap_err()
+                .to_string()
+                .contains("injected directory sync failure")
+        );
+        assert!(file.is_file());
+        assert_eq!(
+            s.merge_request(r.id).unwrap().unwrap().status,
+            Status::Merged
+        );
         drop(s);
 
         // Reopening alone does not flush the rename. A failed retry must
@@ -964,6 +983,7 @@ mod tests {
                 .unwrap()
                 .pending_request_marker(r.target_head + 1, &r.marker())
         );
+        evict_merge_commit(&reopened, &r);
         drop(reopened);
 
         // A power loss can roll back the unsynced rename to the last durable approval.
