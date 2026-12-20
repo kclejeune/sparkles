@@ -26,6 +26,13 @@ use uuid::Uuid;
 const MEMORY: u64 = 64 << 20;
 const VERSION: u32 = 1;
 
+/// One clock for every observation and relative deadline of this pin.
+/// Queueing behind the writer cannot move the evaluation horizon.
+pub(super) struct Timing {
+    pub evaluated_ms: i64,
+    pub observation_expiry: Option<i64>,
+}
+
 /// Version 1 never consumes inferred graphs. A count reads the entire declared
 /// graph set, including absent rows. A resolution also depends on C25 lifecycle
 /// and configuration changes, so it uses the whole dataset as its footprint.
@@ -296,6 +303,8 @@ impl Jobs {
         let store = self.ds.store();
         let name = &st.s.definition;
         let plan = Plan::parse(&st.s.payload, st.def)?;
+        let timing = st.timing.as_ref().ok_or_else(unverified)?;
+        let requested = read::<Uuid>(state, &target(name))?;
         if !st.durable_submitter
             || st.inputs.len() != 1
             || st.inputs[0].seq != stamp.head
@@ -303,12 +312,34 @@ impl Jobs {
         {
             return Err(unverified());
         }
-        if let Some(expected) = st.s.idempotency_key.strip_prefix("analysis-refresh/")
-            && read::<Uuid>(state, &target(name))?.is_none_or(|id| id.to_string() != expected)
+        // Automatic refreshes carry the exact durable timer inspected by
+        // reconciliation. A client-supplied key alone is never a timer fence.
+        if let Some(expected) = st.refresh {
+            if !self.same_origin(expected)
+                || expected.definition != *name
+                || expected.job_revision != st.revision
+                || expected.plan != plan
+                || expected.principal != st.caller.principal.as_str()
+                || requested != Some(expected.run)
+                || manifest(state, expected.run)? != *expected
+                || state.origin()?.is_some()
+                || Ledger::new(state)
+                    .recovery()?
+                    .is_some_and(|r| expected.submitted_seq <= r.checkpoint_seq)
+            {
+                return Err(unverified());
+            }
+        } else if st.s.idempotency_key.starts_with("analysis-refresh/") {
+            return Err(Error::invalid("reserved analysis refresh key"));
+        }
+        if timing
+            .observation_expiry
+            .is_some_and(|d| d <= stamp.time_ms)
+            || st.s.retry_of.is_some_and(|id| requested != Some(id))
         {
             return Err(unverified());
         }
-        if let Some(id) = read::<Uuid>(state, &target(name))?
+        if let Some(id) = requested
             && Ledger::new(state)
                 .run_header(id)?
                 .is_none_or(|r| !r.state.terminal())
@@ -339,10 +370,13 @@ impl Jobs {
                 Executor::Entities { .. } => ReadFootprint::Dataset,
             },
             submitted_seq: stamp.seq,
-            evaluated_ms: stamp.time_ms,
+            evaluated_ms: timing.evaluated_ms,
             expires_ms: plan
                 .valid_for_ms
-                .map(|ms| stamp.time_ms.saturating_add(ms as i64)),
+                .map(|ms| timing.evaluated_ms.saturating_add(ms as i64))
+                .into_iter()
+                .chain(timing.observation_expiry)
+                .min(),
             plan,
             previous: read(state, &current(name))?,
         };
@@ -550,6 +584,10 @@ impl Jobs {
     /// Inspect an immutable revision under the original unrestricted principal.
     /// A status read proves freshness again, even before a refresh tick.
     pub fn analysis_status(&self, id: Uuid, caller: &Caller) -> Result<Option<Status>> {
+        self.analysis_status_at(id, caller, now_ms())
+    }
+
+    fn analysis_status_at(&self, id: Uuid, caller: &Caller, clock: i64) -> Result<Option<Status>> {
         if authorize(caller).is_err() {
             return Ok(None);
         }
@@ -578,7 +616,7 @@ impl Jobs {
                 .is_some_and(|r| m.submitted_seq <= r.checkpoint_seq)
         {
             Freshness::Unknown
-        } else if expired(&m, now_ms())
+        } else if expired(&m, clock)
             || m.registry_revision != settings.revision
             || settings.revisions.get(&m.definition) != Some(&m.job_revision)
             || manifest(&state, latest)?.revision != m.revision
@@ -719,6 +757,18 @@ impl Jobs {
     /// last examined frontier and the expiry timer. A newer request coalesces
     /// intervening changes. Its run ID fences a late timer from the old revision.
     pub fn reconcile_analysis(&self, name: &str, caller: &Caller) -> Result<Option<Submitted>> {
+        self.reconcile_analysis_with_fence(name, caller, || Ok(()))
+    }
+
+    /// Recheck the live dataset authority at admission, after waiting for
+    /// the writer. Claim and publication independently fence the worker lease.
+    pub fn reconcile_analysis_with_fence<G>(
+        &self,
+        name: &str,
+        caller: &Caller,
+        authorize_now: impl FnOnce() -> Result<G>,
+    ) -> Result<Option<Submitted>> {
+        let clock = now_ms();
         authorize(caller)?;
         let state = self.published()?;
         let Some(id) = read::<Uuid>(&state, &target(name))? else {
@@ -739,11 +789,12 @@ impl Jobs {
         {
             return Ok(None);
         }
-        let Some(status) = self.analysis_status(id, caller)? else {
+        let Some(status) = self.analysis_status_at(id, caller, clock)? else {
             return Ok(None);
         };
         let m = status.manifest;
-        if self.settings()?.revisions.get(name) != Some(&m.job_revision) {
+        let settings = self.settings()?;
+        if !settings.settings.enabled || settings.revisions.get(name) != Some(&m.job_revision) {
             // A replacement configuration needs its own explicit plan.
             return Ok(None);
         }
@@ -752,8 +803,8 @@ impl Jobs {
             || (run.state == super::State::Failed
                 && run.reason.as_deref() != Some(LOST_PIN)
                 && status.head == m.commit
-                && self.settings()?.revision == m.registry_revision
-                && !expired(&m, now_ms()))
+                && settings.revision == m.registry_revision
+                && !expired(&m, clock))
         {
             return Ok(None);
         }
@@ -762,8 +813,15 @@ impl Jobs {
             serde_json::to_value(&m.plan).expect("plan serializes"),
             &format!("analysis-refresh/{id}"),
         );
-        self.submit_at_revision(&request, &m.job_revision, caller)
-            .map(Some)
+        self.submit_checked(
+            &request,
+            caller,
+            true,
+            Some(&m.job_revision),
+            Some(&m),
+            authorize_now,
+        )
+        .map(Some)
     }
 }
 

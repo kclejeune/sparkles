@@ -77,6 +77,7 @@
   import ResultMap from '$components/ResultMap.svelte';
   import Modal from '$components/Modal.svelte';
   import ResultTable from '$components/ResultTable.svelte';
+  import ValidTime from '$components/ValidTime.svelte';
   import TimeSlider, { type TimeChange } from '$components/TimeSlider.svelte';
   import SparqlEditor from '$components/SparqlEditor.svelte';
   import PatternPane, { type CountAnswer } from '$components/PatternPane.svelte';
@@ -2846,6 +2847,7 @@
   }
 
   function readHistoryLink() {
+    if (page.url.searchParams.has('validAt') || page.url.searchParams.has('validBetween')) return;
     if (!active.stored && kind !== 'UPDATE' && active.query.trim()) void run('history');
   }
 
@@ -4122,6 +4124,9 @@
         onchange={onTimeChange}
         onclose={closeTime}
       />
+      {#key target}
+        <ValidTime {target} at={app.queryAt} url={page.url} />
+      {/key}
     {/if}
   </div>
 

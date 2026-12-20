@@ -1021,3 +1021,54 @@ mod availability {
         assert_eq!(ds.store().head_commit(), head);
     }
 }
+
+#[test]
+fn embedded_projection_keeps_branch_history_and_candidate_identity() {
+    use sparkles::evidence::binding::project_validity_bytes;
+    use sparkles::task::Control;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let def = serde_json::from_value(json!({
+        "query": "SELECT ?claim WHERE { ?claim <urn:p> <urn:o> }"
+    }))
+    .unwrap();
+    let saved = ds.queries().put("claims", def, Default::default()).unwrap();
+    ds.store()
+        .create_branch("draft", &Default::default())
+        .unwrap();
+    let draft = ds.branch("draft").unwrap();
+    draft
+        .update("INSERT DATA { <urn:draft> <urn:p> <urn:o> }")
+        .unwrap();
+    let mut request = json!({
+        "at":"head","profile":1,"claimGraphs":[GRAPH],"validAt":instant(0),
+        "candidate":{"name":"claims","version":1,"digest":saved.stored.version.digest}
+    });
+    let project = |branch, request: &Value| {
+        project_validity_bytes(
+            &ds,
+            branch,
+            &serde_json::to_vec(request).unwrap(),
+            &Control::none(),
+        )
+    };
+    assert_eq!(project(None, &request).unwrap()["rows"], json!([]));
+    let original = project(Some("draft"), &request).unwrap();
+    assert_eq!(original["rows"][0]["bindings"]["claim"], "<urn:draft>");
+    request["branchId"] = original["branchId"].clone();
+    assert!(matches!(
+        project(None, &request),
+        Err(sparkles::Error::Conflict(_))
+    ));
+    draft
+        .update("DELETE DATA { <urn:draft> <urn:p> <urn:o> }")
+        .unwrap();
+    request["at"] = json!(format!("commit:{}", original["commit"]));
+    assert_eq!(project(Some("draft"), &request).unwrap(), original);
+    request["candidate"]["digest"] = json!("changed");
+    assert!(matches!(
+        project(Some("draft"), &request),
+        Err(sparkles::Error::NotFound(_))
+    ));
+}

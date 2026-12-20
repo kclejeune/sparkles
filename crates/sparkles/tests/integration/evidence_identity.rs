@@ -2724,7 +2724,7 @@ fn maintained_entity_assessment_requires_live_temporal_support() {
 #[cfg(feature = "shacl")]
 #[test]
 fn maintained_entity_refresh_refuses_registry_only_policy_changes() {
-    for policy in ["people", "main"] {
+    for policy in ["people", "main", "normalization"] {
         exercise_maintained_entity(Some(policy));
     }
 }
@@ -2848,6 +2848,36 @@ fn exercise_maintained_entity(policy_change: Option<&str>) {
         resolution.supports[0].verdict,
         Some(TemporalVerdict::Definite)
     );
+    if policy_change == Some("normalization") {
+        let mut corrected = plan.clone();
+        let Executor::Entities { selection, .. } = &mut corrected.executor else {
+            unreachable!()
+        };
+        selection.normalization = "urn:norm:2".into();
+        let before = ds.head_commit().seq;
+        let replacement = jobs
+            .submit_analysis("match", &corrected, "correction", &owner)
+            .unwrap();
+        assert_eq!(
+            jobs.analysis("match", &owner).unwrap().unwrap().freshness,
+            Freshness::Stale
+        );
+        let next = jobs.claim(&[], &owner).unwrap().unwrap();
+        assert_eq!(next.run, replacement.run);
+        let candidate = jobs
+            .compute_analysis(&next, &owner, &Control::none())
+            .unwrap();
+        jobs.publish_analysis(&next, uuid::Uuid::new_v4(), &candidate, &owner)
+            .unwrap();
+        let prior = jobs.analysis_status(c.run, &owner).unwrap().unwrap();
+        assert_eq!(prior.manifest, initial.manifest);
+        assert_eq!(prior.freshness, Freshness::Superseded);
+        let installed = jobs.analysis("match", &owner).unwrap().unwrap();
+        assert_eq!(installed.manifest.plan, corrected);
+        assert_eq!(installed.freshness, Freshness::Current);
+        assert_eq!(ds.head_commit().seq, before);
+        return;
+    }
     if let Some(policy) = policy_change {
         let head = ds.store().head_commit().seq;
         let mut changed = standard_settings(1);

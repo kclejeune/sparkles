@@ -1,18 +1,14 @@
 # C27: Valid-time profiles and temporal analysis
 
-> **Status:** implemented in part
+> **Status:** implemented
 >
-> **Phases:** Phase 1 and the Phase 2 backend are complete. Version 1 profile
-> resources, shapes, fixtures and stored-query templates are available,
-> authenticated claim proposals assign server-owned local availability, refuse
-> backdating and carry validity records, and the `temporal` settings kind and
-> `POST /{ds}/temporal/select` NDJSON validity projection helper have shipped.
-> Phase 2's event-time UI controls and Phase 3's C26 expiry and F22 invalidation
-> integration remain open under item 341. No temporal index is added.
+> **Phases:** The version 1 RDF profile, authenticated proposals, bounded
+> projection helper, event-time controls, embedded bindings and maintained
+> assessment expiry are available. The profile uses the ordinary RDF indexes.
 >
 > **User docs:** [Valid-time profile](../ai/graphrag-and-ingestion.md#valid-time-profile).
 >
-> The [Outcome](#outcome) records the delivered scope and unmet acceptance.
+> The [Outcome](#outcome) records the implementation and its checks.
 
 This design builds on [F06](F06-snapshots-and-point-in-time.md),
 [U01](U01-time-slider.md), [C25](C25-evidence-and-assessments.md),
@@ -555,11 +551,35 @@ service calls, and streams NDJSON rows with `temporalVerdict`, `sourceRevision`,
 by `crates/sparkles-http/src/router_tests/temporal.rs` and OpenAPI parity tests).
 Shared bitemporal contract primitives (`ValidTimeSelection`, `VerdictPolicy`,
 `TemporalVerdict`, `BitemporalSelection`, and `evaluate_validity`) remain available in
-`sparkles::access::contract` and `sparkles::evidence::contract`. Event-time UI controls
-(**Recorded state** and **Valid time**, A11), Phase 3 C26 expiry fencing with F22
-invalidation integration (A12 through A14) and `evidence.project_validity` binding parity
-across Python, JVM and Node.js remain open under item 341. The existing U01 slider
-continues to select recorded history.
+`sparkles::access::contract` and `sparkles::evidence::contract`.
+
+The Query and Explore history panels pair the retained **Recorded state** slider
+with **Valid time**. A projection link records the resolved commit, both UUIDs,
+profile and candidate versions and digests, typed parameters, selector and verdict
+policy. The controls abort superseded reads and show uncertainty as text in a
+separate table. The temporal UI tests cover A11, including branch links and
+refusal of a mismatched response or incomplete stream.
+
+Python, Node.js and JVM bindings use the same selector parser, prepared read
+view, metadata join and row encoding as HTTP. The embedded caller supplies
+the graph list. Each binding returns one bounded document and keeps the row
+reservations through construction of that document.
+
+C26 uses the F22 analysis manifest as the durable timer. Submission finds the
+earliest future `vt:expiresAt` in the declared graphs and combines it with the
+plan's relative lifetime. It records the clock used for both. A due assessment
+reads as stale immediately. Automatic refresh verifies the original manifest,
+including the deadline, and the current target under the writer. Admission,
+claim and publication each check live authority. Publication also checks the
+lease, immutable input manifest and predecessor. A later generation cannot be
+replaced by retrying a cancelled refresh. No timer deletes evidence or changes a
+claim's valid-time interval. A new normalization IRI changes the entity plan's
+revision and leaves its predecessor stale until the replacement publishes.
+
+The jobs and entity integration tests cover A12 through A14 across reopening,
+duplicate delivery, authority refusal, cancellation, a superseding normalization
+and repeated evaluation of a pinned run. This reuses the version 1 manifest
+and C26 control records without changing their encoding.
 
 ### Scope changes
 

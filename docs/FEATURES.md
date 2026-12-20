@@ -163,7 +163,9 @@ manage commit-pinned claims, shared entity resolution over live protected record
 deleted-origin foreign holds and scheduled hold reconciliation.
 [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile)
 record when a claim held, and [`POST /{ds}/temporal/select`](API.md#temporal-select)
-streams bounded validity projections at a pinned commit.
+streams bounded validity projections at a pinned commit. Query, Explore,
+Python, Node.js and JVM expose the same selection. Observation deadlines
+invalidate maintained assessments without deleting historical evidence.
 
 [MCP](ai/README.md#mcp-server) exposes tools by profile and emits
 `sparkles:admin` scope challenges when an operation requires administrative

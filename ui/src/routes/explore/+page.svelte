@@ -71,6 +71,7 @@
   import { coverage, objectKinds, shortenExpression, valuesRange } from '$lib/schema-history';
   import SimilarPanel from '$components/SimilarPanel.svelte';
   import TermView from '$components/TermView.svelte';
+  import ValidTime from '$components/ValidTime.svelte';
   import TimeSlider from '$components/TimeSlider.svelte';
   import MemoryTab from '$components/MemoryTab.svelte';
   import OverviewView, { type OverviewCommunity } from '$components/OverviewView.svelte';
@@ -3074,6 +3075,9 @@
                 syncUrl(selected?.term.type === 'uri' ? selected.iri : null);
               }}
             />
+            {#key resourceTarget ?? ds}
+              <ValidTime target={resourceTarget ?? ds} at={exAt} url={page.url} />
+            {/key}
             {#if graphNote}<p class="faint small graph-note">{graphNote}</p>{/if}
           </div>
         {/if}
@@ -3485,6 +3489,11 @@
                         syncUrl(n.iri);
                       }}
                     />
+                    {#if !graphTimeOpen}
+                      {#key resourceTarget ?? ds}
+                        <ValidTime target={resourceTarget ?? ds} at={exAt} url={page.url} />
+                      {/key}
+                    {/if}
                     {#if hist.commits.length === 0}
                       <p class="faint small">No changes to this resource.</p>
                     {/if}
@@ -3870,6 +3879,9 @@
             onchange={() => syncUrl(null)}
             onclose={closeSchemaTime}
           />
+          {#key ds}
+            <ValidTime target={ds} at={exAt} url={page.url} />
+          {/key}
         {/if}
         <div class="schema-body scroll">
           {#if schemaLoading && !schema}

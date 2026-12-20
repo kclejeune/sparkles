@@ -1005,6 +1005,29 @@ export interface EvidenceResolvedRecord {
 }
 /** One resolved reference returned by `evidence.resolve`. */
 export type EvidenceResolvedReference = EvidenceResolvedStoredFact | EvidenceResolvedRecord;
+/** Claim verdicts at one recorded state and valid-time selection. */
+export interface EvidenceValidityResult {
+  datasetId: string;
+  branchId: string;
+  commit: bigint;
+  profile: number;
+  profileDigest: string;
+  candidate: { name: string; version: bigint; digest: string };
+  candidateDigest: string;
+  claimGraphs: string[];
+  validTime:
+    | { kind: 'at'; instant_ms: number }
+    | { kind: 'between'; start_ms: number; end_ms: number };
+  verdictPolicy: string | { outsideOnly: { include_unknown: boolean } } | null;
+  rows: {
+    bindings: Record<string, string | null>;
+    temporalVerdict: 'definite' | 'possible' | 'unknown' | 'outside';
+    sourceRevision: string | null;
+    interval: string | null;
+    reason: string | null;
+  }[];
+}
+
 /** Outcome of resolving stored-fact and record references. */
 export interface EvidenceResolveResult {
   resolved: EvidenceResolvedReference[];
@@ -2157,6 +2180,25 @@ export class Administration {
           options,
           false,
         ),
+      projectValidity: async (request: Configuration, options: EvidenceReadOptions = {}) => {
+        const candidate = request.candidate as Configuration | undefined;
+        return call<EvidenceValidityResult>(
+          'evidence.projectValidity',
+          {
+            branch: options.branch,
+            request: {
+              ...request,
+              at: evAt(request.at),
+              candidate: candidate && {
+                ...candidate,
+                version: evU64(candidate.version, 'version'),
+              },
+            },
+          },
+          options,
+          false,
+        );
+      },
       propose: async (proposal: Configuration, options: EvidenceWriteOptions = {}) =>
         call<EvidenceProposeResult>(
           'evidence.propose',
@@ -2385,7 +2427,10 @@ function validateWithdrawRequest(req: Configuration): Configuration {
 }
 
 function decodeAdmin(v: any, key: string, countKeys: Set<string>): any {
-  if (['definition', 'config', 'variables', 'data', 'default', 'settings'].includes(key)) return v;
+  if (
+    ['definition', 'config', 'variables', 'data', 'default', 'settings', 'bindings'].includes(key)
+  )
+    return v;
   if (typeof v === 'string' && /^\d+$/.test(v)) {
     if (countKeys.has(key)) return BigInt(v);
     if (numbers.has(key)) return Number(v);

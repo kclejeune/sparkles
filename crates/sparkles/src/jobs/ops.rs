@@ -785,6 +785,8 @@ pub(super) fn jobs_disabled(error: &Error) -> bool {
 
 /// What a submission checked before it took the writer.
 pub(super) struct Staging<'a> {
+    pub(super) refresh: Option<&'a super::analysis::Manifest>,
+    pub(super) timing: Option<super::analysis::Timing>,
     pub(super) s: &'a Submission,
     pub(super) caller: &'a Caller,
     pub(super) durable_submitter: bool,
@@ -1331,7 +1333,7 @@ impl Jobs {
         caller: &Caller,
         durable_submitter: bool,
     ) -> Result<Submitted> {
-        self.submit_checked(s, caller, durable_submitter, None)
+        self.submit_checked(s, caller, durable_submitter, None, None, || Ok(()))
     }
 
     /// [`submit`](Self::submit), only while the definition's revision is `revision`. A
@@ -1345,15 +1347,17 @@ impl Jobs {
         revision: &str,
         caller: &Caller,
     ) -> Result<Submitted> {
-        self.submit_checked(s, caller, true, Some(revision))
+        self.submit_checked(s, caller, true, Some(revision), None, || Ok(()))
     }
 
-    fn submit_checked(
+    pub(super) fn submit_checked<G>(
         &self,
         s: &Submission,
         caller: &Caller,
         durable_submitter: bool,
         revision: Option<&str>,
+        refresh: Option<&super::analysis::Manifest>,
+        authorize: impl FnOnce() -> Result<G>,
     ) -> Result<Submitted> {
         let ds = self.main()?;
         self.ensure_epoch()?;
@@ -1422,15 +1426,39 @@ impl Jobs {
         }
         // Resolve the implicit pin only after the idempotency lookup. A retry of
         // the same request after a write still returns its original manifest.
+        let mut timing = None;
         if def.kind == super::KIND_ANALYSIS {
             if !durable_submitter || !inputs.is_empty() || s.checkpoint.is_some() {
                 return Err(Error::invalid(
                     "an analysis requires a durable principal and owns its pin and checkpoint",
                 ));
             }
+            // Inspect the predicate index outside the writer. stage_analysis
+            // verifies this exact head and refuses a crossed boundary.
+            let head = ds.head_commit();
+            let snap = store.snapshot();
+            if snap.commit != head.seq {
+                return Err(Error::Conflict(
+                    "analysis head changed during submission".into(),
+                ));
+            }
+            let mut control = crate::task::Control::none();
+            control.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            let prep = Preparation::new(control, 64 << 20)?;
+            let evaluated_ms = now_ms().max(head.timestamp_ms);
+            let observation_expiry = sparkles_core::evidence::temporal::next_expiry(
+                &snap,
+                &def.graphs,
+                evaluated_ms,
+                &prep,
+            )?;
+            timing = Some(super::analysis::Timing {
+                evaluated_ms,
+                observation_expiry,
+            });
             inputs.push(CommitRef {
                 branch_id: store.branch_id(),
-                seq: ds.head_commit().seq,
+                seq: head.seq,
             });
         }
         self.collect_at(now_ms(), s.retry_of)?;
@@ -1466,6 +1494,8 @@ impl Jobs {
         });
         let staged = self.stage_submission(
             Staging {
+                refresh,
+                timing,
                 s,
                 caller,
                 durable_submitter,
@@ -1498,7 +1528,19 @@ impl Jobs {
             }
         };
         store.failpoint("jobs-before-commit");
-        let committed = t.commit();
+        // Acquire the live authority fence only after the writer, and keep it
+        // through publication. A refusal must release this submission's pin.
+        let committed = match authorize() {
+            Ok(_authority) => t.commit(),
+            Err(e) => {
+                drop(t);
+                drop(release);
+                if held {
+                    self.maybe_release_hold(run);
+                }
+                return Err(e);
+            }
+        };
         // the publication guard goes first, since a release waits for every publication
         drop(release);
         let receipt = match committed {
@@ -2820,6 +2862,8 @@ impl Jobs {
             caller,
             durable_submitter,
             revision,
+            None,
+            || Ok(()),
         )
     }
 

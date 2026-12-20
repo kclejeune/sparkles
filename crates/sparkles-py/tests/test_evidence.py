@@ -727,3 +727,45 @@ def test_evidence_reentrant_serialization_guards(tmp_path: Path) -> None:
     with pytest.raises(InvalidInputError, match="closed") as exc:
         ds_close.evidence.propose(ClosingDict(_claim_proposal()), timeout=0.2)
     assert exc.value.code is None
+
+
+def test_project_validity_pins_candidate_and_commit(tmp_path: Path) -> None:
+    with Dataset(tmp_path / "db") as ds:
+        ds.evidence.configure(_settings())
+        proposal = _claim_proposal()
+        proposal["claims"][0]["validity"] = {
+            "start": {"kind": "unbounded"},
+            "end": {"kind": "unbounded"},
+            "normalization": {
+                "status": "normalized",
+                "method": "urn:normalize",
+                "methodVersion": "1",
+                "calendar": "urn:x-sparkles:valid-time:Gregorian",
+            },
+        }
+        records = ds.evidence.propose(proposal)["records"]
+        claim = next(r["iri"] for r in records if r["key"] == "c1")
+        saved = ds.queries.put(
+            "claims", "SELECT ?claim WHERE { VALUES ?claim { <" + claim + "> <urn:missing> } }"
+        )["stored"]
+        request = {
+            "at": "head",
+            "profile": 1,
+            "candidate": {"name": "claims", "version": 1, "digest": saved["digest"]},
+            "claimGraphs": [PROPOSALS_G, SOURCES_G],
+            "validAt": "2026-01-01T00:00:00Z",
+        }
+        result = ds.evidence.project_validity(request)
+        assert result["commit"] == ds.head_commit.seq
+        assert {r["temporalVerdict"] for r in result["rows"]} == {"definite", "unknown"}
+        filtered = ds.evidence.project_validity({**request, "verdictPolicy": "definiteOnly"})
+        assert filtered["rows"][0]["interval"] == claim + "#validity"
+        assert len(filtered["rows"]) == 1
+        with pytest.raises(InvalidInputError):
+            ds.evidence.project_validity({**request, "validAt": "2026-01-01"})
+        token = CancelToken()
+        token.cancel()
+        with pytest.raises(CancelledError):
+            ds.evidence.project_validity(request, cancel=token)
+        with ds.transaction(), pytest.raises(ConflictError):
+            ds.evidence.project_validity(request)

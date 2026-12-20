@@ -4,8 +4,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sparkles::access::{
     GraphAccess, Preparation, Reservation,
-    contract::{ValidTimeSelection, VerdictPolicy, parse_rfc3339_ms},
-    preparation::term_heap_bytes,
+    contract::{ValidTimeSelection, VerdictPolicy},
 };
 use sparkles::history::At;
 use sparkles::sparql::{CursorOptions, select_source_cursor};
@@ -46,21 +45,12 @@ fn invalid() -> ApiError {
 impl Request {
     fn selectors(&self, max_span: u64) -> ApiResult<(At, ValidTimeSelection)> {
         let at = self.at.parse().map_err(|_| invalid())?;
-        let parse = |s: &str| parse_rfc3339_ms(s).ok_or_else(invalid);
-        let selection = match (&self.valid_at, &self.valid_between) {
-            (Some(s), None) => ValidTimeSelection::At {
-                instant_ms: parse(s)?,
-            },
-            (None, Some([a, b])) => {
-                let (start_ms, end_ms) = (parse(a)?, parse(b)?);
-                if start_ms.abs_diff(end_ms) > max_span {
-                    return Err(invalid());
-                }
-                ValidTimeSelection::Between { start_ms, end_ms }
-            }
-            _ => return Err(invalid()),
-        };
-        selection.validate().map_err(|_| invalid())?;
+        let selection = sparkles::valid_time::selection(
+            self.valid_at.as_deref(),
+            self.valid_between.as_ref(),
+            max_span,
+        )
+        .map_err(|_| invalid())?;
         Ok((at, selection))
     }
 }
@@ -217,20 +207,13 @@ fn project(
             {
                 continue;
             }
-            let terms = cursor.variables().iter().zip(row.values());
-            let size = terms
-                .clone()
-                .map(|(k, t)| 128 + k.len() + t.as_ref().map_or(0, term_heap_bytes))
-                .sum::<usize>()
-                + projection.interval.as_ref().map_or(0, |i| i.as_str().len())
-                + projection.revision.as_ref().map_or(0, |r| r.as_str().len());
-            let held = prep.reserve(2048 + 16 * size as u64)?;
-            let bindings: BTreeMap<_, _> = terms
-                .map(|(k, t)| (k, t.as_ref().map(ToString::to_string)))
-                .collect();
-            output.send(json!({"bindings":bindings,"temporalVerdict":projection.verdict,
-                "sourceRevision":projection.revision.as_ref().map(|r|r.as_str()),
-                "interval":projection.interval.as_ref().map(|i|i.as_str()),"reason":projection.reason}),held)?;
+            let (frame, held) = sparkles::valid_time::projection_row(
+                &prep,
+                cursor.variables(),
+                row.values(),
+                &projection,
+            )?;
+            output.send(frame, held)?;
         }
     }
     Ok(())

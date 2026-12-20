@@ -560,6 +560,8 @@ impl Jobs {
                     &settings,
                     &mut ledger,
                     Staging {
+                        refresh: None,
+                        timing: None,
                         s: &s,
                         caller,
                         durable_submitter: true,

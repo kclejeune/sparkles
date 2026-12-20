@@ -637,6 +637,190 @@ mod analysis {
     }
 
     #[test]
+    fn one_evaluation_clock_survives_replay_and_lease_recomputation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        let mut timed = plan();
+        timed.valid_for_ms = Some(60_000);
+        let submitted = jobs
+            .submit_analysis("inventory", &timed, "clock", &owner())
+            .unwrap();
+        let original = jobs
+            .analysis_status(submitted.run, &owner())
+            .unwrap()
+            .unwrap()
+            .manifest;
+        assert_eq!(original.expires_ms, Some(original.evaluated_ms + 60_000));
+        let c = jobs.claim(&[], &owner()).unwrap().unwrap();
+        let candidate = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        let replay = jobs
+            .submit_analysis("inventory", &timed, "clock", &owner())
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(submitted.run, replay.run);
+        let repeated = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        let op = Uuid::new_v4();
+        jobs.publish_analysis(&c, op, &candidate, &owner()).unwrap();
+        assert!(
+            jobs.publish_analysis(&c, op, &repeated, &owner())
+                .unwrap()
+                .replayed
+        );
+        assert_eq!(
+            jobs.analysis("inventory", &owner())
+                .unwrap()
+                .unwrap()
+                .manifest,
+            original
+        );
+    }
+
+    #[test]
+    fn observation_expiry_recovers_once_and_fences_a_cancelled_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, deadline, commit) = {
+            let ds = Dataset::open(dir.path()).unwrap();
+            configure(&ds);
+            let jobs = ds.jobs();
+            let deadline = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+                + 1800;
+            ds.update(&format!(r#"PREFIX vt: <urn:x-sparkles:valid-time:>
+                PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+                INSERT DATA {{
+                    GRAPH <urn:g> {{ <urn:observation> vt:expiresAt "{}"^^xsd:dateTime ;
+                        <urn:p> "original" . <urn:later> vt:expiresAt "2099-01-01T00:00:00Z"^^xsd:dateTime }}
+                    GRAPH <urn:other> {{ <urn:ignored> vt:expiresAt "invalid" }}
+                }}"#, sparkles::commit::rfc3339_ms(deadline))).unwrap();
+            let c = claim(&jobs, "timer");
+            let first = jobs
+                .analysis_status(c.run, &owner())
+                .unwrap()
+                .unwrap()
+                .manifest;
+            assert_eq!(first.expires_ms, Some(deadline));
+            let candidate = jobs
+                .compute_analysis(&c, &owner(), &Control::none())
+                .unwrap();
+            jobs.publish_analysis(&c, Uuid::new_v4(), &candidate, &owner())
+                .unwrap();
+            assert!(
+                jobs.reconcile_analysis("inventory", &owner())
+                    .unwrap()
+                    .is_none()
+            );
+            (first, deadline, ds.head_commit().seq)
+        };
+        let due = std::time::UNIX_EPOCH + std::time::Duration::from_millis(deadline as u64);
+        if let Ok(delay) = due.duration_since(std::time::SystemTime::now()) {
+            std::thread::sleep(delay);
+        }
+        let refresh = {
+            let ds = Dataset::open(dir.path()).unwrap();
+            let jobs = ds.jobs();
+            let status = jobs.analysis("inventory", &owner()).unwrap().unwrap();
+            assert_eq!(status.freshness, Freshness::Stale);
+            assert_eq!(status.manifest, old);
+            let mut settings = jobs.settings().unwrap().settings;
+            settings.enabled = false;
+            jobs.configure(&settings).unwrap();
+            assert!(
+                jobs.reconcile_analysis("inventory", &owner())
+                    .unwrap()
+                    .is_none()
+            );
+            settings.enabled = true;
+            jobs.configure(&settings).unwrap();
+            let forged = format!("analysis-refresh/{}", old.run);
+            assert!(
+                jobs.submit_analysis("inventory", &plan(), &forged, &owner())
+                    .is_err()
+            );
+            assert!(
+                jobs.reconcile_analysis_with_fence("inventory", &owner(), || Err::<(), _>(
+                    sparkles::Error::Cancelled
+                ))
+                .is_err()
+            );
+            assert!(jobs.claim(&[], &owner()).unwrap().is_none());
+            let next = jobs
+                .reconcile_analysis("inventory", &owner())
+                .unwrap()
+                .unwrap();
+            assert!(
+                jobs.reconcile_analysis("inventory", &owner())
+                    .unwrap()
+                    .is_none()
+            );
+            next.run
+        };
+        let ds = Dataset::open(dir.path()).unwrap();
+        let jobs = ds.jobs();
+        assert!(
+            jobs.reconcile_analysis("inventory", &owner())
+                .unwrap()
+                .is_none()
+        );
+        let c = jobs.claim(&[], &owner()).unwrap().unwrap();
+        assert_eq!(c.run, refresh);
+        let candidate = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        jobs.cancel(refresh, &owner()).unwrap();
+        assert!(
+            jobs.reconcile_analysis("inventory", &owner())
+                .unwrap()
+                .is_none()
+        );
+        let replacement = claim(&jobs, "corrected");
+        let new = jobs
+            .compute_analysis(&replacement, &owner(), &Control::none())
+            .unwrap();
+        jobs.publish_analysis(&replacement, Uuid::new_v4(), &new, &owner())
+            .unwrap();
+        assert!(
+            jobs.publish_analysis(&c, Uuid::new_v4(), &candidate, &owner())
+                .is_err()
+        );
+        assert!(jobs.retry(refresh, "late", &owner()).is_err());
+        let status = jobs.analysis("inventory", &owner()).unwrap().unwrap();
+        assert_eq!(status.manifest.run, replacement.run);
+        assert_eq!(status.manifest.previous, Some(old.run));
+        assert_eq!(status.manifest.expires_ms, Some(4070908800000));
+        assert_eq!(status.freshness, Freshness::Current);
+        assert_eq!(
+            jobs.analysis_status(old.run, &owner())
+                .unwrap()
+                .unwrap()
+                .manifest,
+            old
+        );
+        assert_eq!(ds.head_commit().seq, commit);
+    }
+
+    #[test]
+    fn invalid_deadline_cannot_silently_publish_a_fresh_assessment() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        ds.update(r#"INSERT DATA { GRAPH <urn:g> { <urn:observation> <urn:x-sparkles:valid-time:expiresAt> "2026-01-01" } }"#).unwrap();
+        assert!(
+            ds.jobs()
+                .submit_analysis("inventory", &plan(), "bad", &owner())
+                .is_err()
+        );
+        assert!(ds.jobs().analysis("inventory", &owner()).unwrap().is_none());
+    }
+
+    #[test]
     fn expiry_is_checked_before_the_timer_runs_and_survives_reopening() {
         let dir = tempfile::tempdir().unwrap();
         let (expires, run) = {

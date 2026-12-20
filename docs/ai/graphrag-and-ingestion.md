@@ -65,6 +65,33 @@ Python, Node.js, and JVM expose `.evidence` handles with typed refusal codes ([i
 
 Version 1 [valid-time resources](../../crates/sparkles/resources/valid-time/v1/README.md) (`sparkles::valid_time::profile(1)`) ship vocabulary, SHACL shapes, normalization rules, and half-open temporal queries without altering `at` history reads. Proposals stamp server-owned `ev:firstAvailableAt`, reject caller availability (`400 invalid-proposal`), and attach validated `validity` records ([spec](../specs/C27-valid-time-profiles.md#43-local-availability-and-backdating)). When the `temporal` settings kind is enabled, `POST /{ds}/temporal/select` streams bounded NDJSON validity projections for a pinned stored SELECT at one recorded commit ([API.md](../API.md#temporal-select)).
 
+In Query or Explore, open History and choose **Recorded state**. Under **Valid
+time**, select a stored SELECT with a `?claim` column, enter its parameters as
+JSON and choose an instant or a half-open interval. Times include seconds and a
+UTC offset. **Check validity** shows up to 1,000 rows within 4 MiB. The table
+shows possible and unknown results explicitly. The graph, map and editor query
+keep their existing meaning. **Link to this projection** includes the parameters,
+dataset and branch IDs, resolved commit, profile, candidate version and digests.
+Share the link only with readers who may see the parameter values.
+
+Python exposes `ds.evidence.project_validity(request)`. Node.js uses
+`ds.evidence.projectValidity(request)` and Jena uses
+`ds.evidence().projectValidity(request)`. The request follows the
+[HTTP example](../API.md#temporal-select) with an additional `claimGraphs`
+array of one to 64 distinct graph IRIs. Include both proposal and source graphs.
+The handle supplies the dataset and branch identities and checks either UUID
+when provided. The optional `branch` argument selects a branch from the main
+handle. The result contains the header fields and a `rows` array. The cursor
+and retained rows share a 64 MiB query budget. Candidates are limited to
+100,000 rows and the metadata join to one million lookups.
+
+A maintained analysis uses the earlier of its `validForMs` lifetime and the next
+`vt:expiresAt` in its declared input graphs. Deadlines must be exact
+`xsd:dateTime` values with an offset. The assessment becomes stale at that
+boundary even while the worker is offline. Automatic refresh evaluates the
+retained evidence again and schedules the next future boundary. Expiry changes
+freshness without deleting an observation or shortening its validity interval.
+
 ## Shared entity representation
 
 The [shared entity profile](../specs/A01-shared-entity-representation/README.md) (`sparkles::shared_entity::profile(1)`) includes vocabularies, SHACL shapes, matching policies, and 8 competency queries ([resources](../../crates/sparkles/resources/entity-representation/v1/README.md), [corpus](../../testsuite/entity-representation/v1/README.md)). Managed shared-entity resolution (`sparkles::evidence::representation`) resolves version 1 entities directly over protected C25 review records, C27 authenticated availability and temporal verdicts, C26 durable publication, and F22 freshness while validating through shipped SHACL shapes and charging each input byte once. An offline [replay example](../../crates/sparkles/examples/shared_entity_replay.rs) resolves local RDF deliveries without network or store writes, verifying digests and selectors under a 256 MiB default cap.

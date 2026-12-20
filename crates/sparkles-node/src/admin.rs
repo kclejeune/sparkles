@@ -164,7 +164,9 @@ fn evidence_raw_limit(op: &str) -> Option<usize> {
         "evidence.acquireHold" => Some(binding::MAX_HOLD_BYTES),
         "evidence.resolve" => Some(binding::MAX_RESOLVE_BYTES + ENVELOPE_MAX),
         "evidence.propose" => Some(binding::MAX_CLAIMS_BYTES + ENVELOPE_MAX),
-        "evidence.review" | "evidence.withdraw" => Some(binding::MAX_REVIEW_BYTES + ENVELOPE_MAX),
+        "evidence.projectValidity" | "evidence.review" | "evidence.withdraw" => {
+            Some(binding::MAX_REVIEW_BYTES + ENVELOPE_MAX)
+        }
         "evidence.claimStates" => Some(binding::MAX_RESOLVE_BYTES),
         "evidence.resolveEntities" | "evidence.findDependents" => Some(binding::MAX_REVIEW_BYTES),
         "evidence.settings" | "evidence.detach" | "evidence.holds" | "evidence.releaseHold" => {
@@ -434,6 +436,7 @@ fn writes(op: &str) -> bool {
             | "memory.shapeTemplate"
             | "evidence.settings"
             | "evidence.holds"
+            | "evidence.projectValidity"
             | "evidence.resolve"
             | "evidence.claimStates"
             | "evidence.resolveEntities"
@@ -627,6 +630,13 @@ impl NativeDataset {
             || fetch
             || (op == "ontology.classify" && a.get("target").is_some_and(|t| !t.is_null()));
         let shared = self.get(write)?;
+        if op == "evidence.projectValidity" {
+            shared
+                .ds
+                .store()
+                .check_transaction_caller(None)
+                .map_err(err)?;
+        }
         if let Some(operation) = memory
             && operation.needs_writer_check(&args).map_err(err)?
         {
@@ -673,7 +683,11 @@ impl NativeDataset {
                 None
             };
             // the overview runs a number of queries, so it waits for a reader's turn like one
-            let _reader = if memory.is_some() || matches!(op.as_str(), "graph.groups" | "explain") {
+            let _reader = if memory.is_some()
+                || matches!(
+                    op.as_str(),
+                    "graph.groups" | "explain" | "evidence.projectValidity"
+                ) {
                 Some(query_permit(&v, &flag, deadline).await?)
             } else {
                 None
@@ -1884,17 +1898,17 @@ fn run_evidence(
             let req: EvidenceReleaseHoldArgs = parse_evidence_json(args)?;
             Value::Bool(sparkles::evidence::binding::release_hold(ds, &req.id)?)
         }
-        "evidence.resolve" => {
+        "evidence.resolve" | "evidence.projectValidity" => {
             let env: EvidenceResolveEnvelope<'_> = parse_evidence_json(args)?;
             let req = env
                 .request
                 .ok_or_else(|| EngineError::invalid("request is required"))?;
-            sparkles::evidence::binding::resolve_bytes(
-                ds,
-                env.branch.as_deref(),
-                req.get().as_bytes(),
-                ctl,
-            )?
+            let read = if op == "evidence.projectValidity" {
+                sparkles::evidence::binding::project_validity_bytes
+            } else {
+                sparkles::evidence::binding::resolve_bytes
+            };
+            read(ds, env.branch.as_deref(), req.get().as_bytes(), ctl)?
         }
         "evidence.propose" => {
             let env: EvidenceWriteEnvelope<'_> = parse_evidence_json(args)?;
