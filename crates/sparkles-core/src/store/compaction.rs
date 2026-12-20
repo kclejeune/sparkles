@@ -1797,7 +1797,7 @@ impl Store {
             && relink.is_none()
             && let Err(error) = self.tier_current()
         {
-            tracing::warn!(%error, "segment transfer incomplete, retry with tier_current");
+            tracing::warn!(target: "sparkles::store::compaction", %error, "segment transfer incomplete, retry with tier_current");
         }
         Ok(CompactReport {
             generation: name,
@@ -5691,7 +5691,7 @@ mod tests {
         }
 
         // 2. Under an 8 MiB binding budget with 7 threads requested, permutation workers clamp to
-        // 1 (~5.7 MiB) and finish, then Step 5 `node_sets_seen` data-dependent admission (~14.6 MiB)
+        // 1 (~5.7 MiB) and finish, then Step 5 node set and link sample admission
         // refuses cleanly instead of overrunning the limit.
         let err = store
             .compact_with(&CompactOptions {
@@ -5712,16 +5712,30 @@ mod tests {
             other => panic!("expected BudgetExceeded at Step 5 node_sets_seen, got {other}"),
         }
 
-        // 3. Under a 24 MiB binding budget with 7 threads requested, permutation concurrency clamps
-        // (4 workers ~22.8 MiB fit while 5 workers ~28.5 MiB do not), Step 5 `node_sets_seen`
-        // clamps to 1 worker (~23.2 MiB with insert-only hash-table accounting because
-        // `total_nodes <= node_sets_seen`) and fits, and streaming completes cleanly.
+        // 3. The link sample adds about 4 MiB to the single-worker node set peak.
+        // The old 24 MiB budget must refuse cleanly. With 28 MiB the build still
+        // has to clamp both permutation and node set concurrency to finish.
+        let err = store
+            .compact_with(&CompactOptions {
+                partial: Some(PartialMode::Off),
+                threads: Some(7),
+                max_memory_bytes: Some(24 << 20),
+                ..Default::default()
+            })
+            .unwrap_err();
+        match err {
+            Error::BudgetExceeded(b) => {
+                assert_eq!(b.limit, 24 << 20);
+                assert!(b.requested > b.limit && b.requested <= 28 << 20, "{b:?}");
+            }
+            other => panic!("expected BudgetExceeded for node sets and links, got {other}"),
+        }
         let msgs: Arc<Mutex<Vec<String>>> = Default::default();
         let rep = store
             .compact_with(&CompactOptions {
                 partial: Some(PartialMode::Off),
                 threads: Some(7),
-                max_memory_bytes: Some(24 << 20),
+                max_memory_bytes: Some(28 << 20),
                 progress: Some(Arc::new({
                     let msgs = msgs.clone();
                     move |m: &str| msgs.lock().push(m.to_string())

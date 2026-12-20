@@ -1754,7 +1754,7 @@ ex:gBad geo:asWKT "NOT WKT"^^geo:wktLiteral .
 
         {
             let ds = Store::open(dir.path(), StoreOptions::default()).unwrap();
-            ds.load(&[RdfSource::from_bytes(
+            ds.load_base(&[RdfSource::from_bytes(
                 ttl.as_bytes().to_vec(),
                 RdfFormat::Turtle,
                 None,

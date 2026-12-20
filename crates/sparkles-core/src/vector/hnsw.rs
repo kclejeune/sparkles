@@ -289,7 +289,9 @@ pub(crate) fn level_of(i: u32, p: &Params) -> usize {
 thread_local! {
     /// visit marks: per-node stamp (`base | 1` = scored, `base | 2` = 2-hop expanded),
     /// and the current base stamp (always a non-zero multiple of 4).
-    static VISITED: RefCell<(Vec<u32>, u32)> = const { RefCell::new((Vec::new(), 0)) };
+    /// Keep only a pointer in the native addon TLS segment. Each vector worker
+    /// allocates the arena header on first use and reuses it across searches.
+    static VISITED: Box<RefCell<(Vec<u32>, u32)>> = Box::default();
 }
 
 struct VisitState<'a> {

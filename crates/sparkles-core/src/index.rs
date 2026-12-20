@@ -810,7 +810,9 @@ pub(crate) fn decode_frame_into(bytes: &[u8], out: &mut [u64]) -> Result<()> {
     thread_local! {
         static RAW: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    RAW.with_borrow_mut(|raw| decode_frame_with_scratch(bytes, out, raw))
+    // A store operation in another thread-local destructor can outlive RAW.
+    RAW.try_with(|raw| decode_frame_with_scratch(bytes, out, &mut raw.borrow_mut()))
+        .unwrap_or_else(|_| decode_frame_with_scratch(bytes, out, &mut Vec::new()))
 }
 
 /// A spill reader supplies its own admitted storage for up to ten bytes

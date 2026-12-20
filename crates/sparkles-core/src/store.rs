@@ -5514,7 +5514,7 @@ impl Store {
         {
             let mut init = (*current.load_full()).clone();
             init.derived = DerivedLayer::recover(root, &init, &head).unwrap_or_else(|error| {
-                tracing::warn!(%error, "ignoring unreadable derived layer");
+                tracing::warn!(target: "sparkles::store", %error, "ignoring unreadable derived layer");
                 None
             });
             init.history_origin = Some(evidence_view::HistoryOriginHandle::Resident(
@@ -12666,7 +12666,7 @@ impl Drop for WriteTxn<'_> {
         // A staged layer owns its fresh terms until the commit takes it.
         if self.layer.is_some() {
             if let Err(error) = self.discard_terms() {
-                tracing::error!(%error, "failed to roll back derived terms");
+                tracing::error!(target: "sparkles::store", %error, "failed to roll back derived terms");
             }
             return;
         }
@@ -14215,7 +14215,7 @@ impl WriteTxn<'_> {
             if let Some(layer) = snap.derived_layer()
                 && let Err(error) = layer.persist(root)
             {
-                tracing::warn!(%error, "derived layer cache unavailable on reopen");
+                tracing::warn!(target: "sparkles::store", %error, "derived layer cache unavailable on reopen");
             }
             if prior_layer {
                 derived::retire(root, receipt.commit.seq - 1);

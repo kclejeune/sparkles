@@ -686,7 +686,7 @@ async fn sparql_update(
 #[tokio::test]
 async fn writes_return_commits_and_reads_name_them() {
     let s = server();
-    // the fixture's bulk load into the empty in-memory dataset was commit 1
+    // The small first load is a transactional commit.
     let list = send(
         &s.app,
         Request::get("/$/commits/ds").body(Body::empty()).unwrap(),
@@ -695,7 +695,7 @@ async fn writes_return_commits_and_reads_name_them() {
     .json();
     assert_eq!(list["head"], 1);
     assert_eq!(list["commits"][0]["kind"], "load");
-    assert_eq!(list["commits"][0]["bulk"], true);
+    assert_eq!(list["commits"][0]["bulk"], false);
     assert_eq!(list["commits"][1]["kind"], "create");
     assert_eq!(list["commits"][1]["parent"], J::Null);
     let id = list["datasetId"].as_str().unwrap().to_string();

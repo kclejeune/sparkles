@@ -61,6 +61,8 @@ fn server_with(limit: Option<u64>, extra: &str) -> Server {
             None,
         )])
         .unwrap();
+    // The byte goldens use the base index scan order.
+    ds.store.compact().unwrap();
     state.set_phase(Phase::Ready);
     let app = router(state.clone());
     Server { _dir: dir, app }

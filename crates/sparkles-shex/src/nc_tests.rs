@@ -24,6 +24,7 @@ fn store() -> Store {
         None,
     )])
     .unwrap();
+    s.compact().unwrap();
     let mut txn = s.write();
     let p = txn.intern(&iri("http://ex.org/p")).unwrap();
     let b = txn.intern(&iri("http://ex.org/b")).unwrap();

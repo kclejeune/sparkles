@@ -47,6 +47,7 @@ use crate::codec::Codec;
 use crate::error::{Error, Result};
 use crate::io::{RdfSyntax, Source};
 use crate::sparql::QueryOptions;
+use crate::store::{Store, StoreOptions};
 use oxrdf::{NamedOrBlankNode, Term, Triple};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -122,7 +123,12 @@ pub(super) fn read_owx(path: &Path, iri_mode: IriMode) -> Result<ofn_read::Docum
 /// Load a standalone ontology for commands that need a dataset. RDF formats
 /// retain their usual validation policy, independent of the OWL reader.
 pub fn load_dataset(path: &Path, iri_mode: IriMode) -> Result<Dataset> {
-    let ds = Dataset::memory();
+    // StoreOrder mirrors a bulk load's vocabulary order. A small load left in
+    // the delta would list imports and unmapped triples in insertion ID order.
+    let ds = Dataset::from_store(Store::in_memory(StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    }));
     let source = if is_owx(path) {
         None
     } else {

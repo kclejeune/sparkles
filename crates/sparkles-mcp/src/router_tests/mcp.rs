@@ -1229,7 +1229,7 @@ mod auth {
             &s.app,
             "tools/call",
             json!({"_meta": tasks_meta, "name": "sparql_query", "arguments": {"dataset": "slow",
-                   "query": "SELECT (COUNT(*) AS ?n) WHERE { ?a ex:v ?x . ?b ex:v ?y }"}}),
+                   "query": "SELECT (COUNT(*) AS ?n) WHERE { ?a ex:v ?x . ?b ex:v ?y FILTER(?x + ?y >= 0) }"}}),
             &[("authorization", &alice)],
         )
         .await;

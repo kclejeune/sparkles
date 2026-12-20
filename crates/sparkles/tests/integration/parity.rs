@@ -374,6 +374,14 @@ fn entries() -> Vec<(&'static str, Entry)> {
             ds.merge("dev", "main", &Default::default());
             ds.merge_with("dev", "main", &Default::default(), &Control::none());
         }),
+        // The store holds proposal records. The server filters them by principal
+        // and binds each review and merge to the authenticated approver (C31).
+        server_only!("listMergeRequests", Credentials),
+        server_only!("getMergeRequest", Credentials),
+        server_only!("createMergeRequest", Credentials),
+        server_only!("updateMergeRequest", Credentials),
+        server_only!("reviewMergeRequest", Credentials),
+        server_only!("mergeMergeRequest", Credentials),
         op!("previewRevert", "branches.preview_revert", |ds| {
             ds.preview_revert("main", 3, &Default::default());
         }),
@@ -1216,6 +1224,8 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("oauthProtectedResourceMcp", Credentials),
         // C18: the MCP tools over HTTP, and the server's model and assistant settings
         server_only!("checkQuery", Mcp),
+        server_only!("linkEntities", Mcp),
+        server_only!("shapeTemplate", Mcp),
         server_only!("recallFacts", Mcp),
         server_only!("diagnoseQuery", Mcp),
         server_only!("assertFacts", Mcp),

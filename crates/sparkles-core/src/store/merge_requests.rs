@@ -448,7 +448,7 @@ impl Store {
                 Err(error) => {
                     // Damage to one branch must not block unrelated requests.
                     options.check()?;
-                    tracing::warn!(%error, request = %r.id, "cannot open merge request target for recovery");
+                    tracing::warn!(target: "sparkles::store::merge_requests", %error, request = %r.id, "cannot open merge request target for recovery");
                     continue;
                 }
             };

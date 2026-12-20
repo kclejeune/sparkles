@@ -113,6 +113,18 @@ fn a_restart_reads_the_list_the_last_run_recorded() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    // Prewarming records reads of immutable index blocks.
+    let out = Command::new(BIN)
+        .args(["compact", "--loc"])
+        .arg(dir.join("db"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
     // the first run has no list yet, and its shutdown writes one
     let log1 = dir.join("first.log");
     let mut s = start(dir, &log1);

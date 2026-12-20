@@ -1209,6 +1209,7 @@ fn native_one_constant_relation_admits_lit_pass_memo() {
         None,
     )])
     .unwrap();
+    s.compact().unwrap();
     s.enable_geo(sparkles_core::geo::GeoConfig {
         query_rewrite: true,
         ..Default::default()

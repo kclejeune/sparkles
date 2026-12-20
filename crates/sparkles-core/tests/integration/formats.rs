@@ -754,24 +754,28 @@ fn old_stamped_database(root: &Path) {
 
 #[test]
 fn a_refused_open_changes_no_files() {
-    let newer: &[(&str, serde_json::Value)] = &[
-        ("compaction.json", serde_json::json!({"format": 2})),
-        ("describe.json", serde_json::json!({"format": 2})),
-        ("history.json", serde_json::json!({"format": 2})),
-        ("quota.json", serde_json::json!({"format": 2})),
-        ("branches.json", serde_json::json!({"format": 8})),
-        (
-            "rdfs.json",
-            serde_json::json!({"rdfsFormat": 2, "graph": "default"}),
-        ),
-        ("reasoning.json", serde_json::json!({"reasoningFormat": 4})),
-        (
-            "query-reasoning.json",
-            serde_json::json!({"queryReasoningFormat": 3}),
-        ),
-    ];
+    let newer = [
+        "compaction.json",
+        "describe.json",
+        "history.json",
+        "quota.json",
+        "branches.json",
+        "rdfs.json",
+        "reasoning.json",
+        "query-reasoning.json",
+    ]
+    .map(|name| {
+        let setting = sparkles_core::formats::settings_file(name).unwrap();
+        let mut content = serde_json::json!({(setting.member): setting.writes + 1});
+        if name == "rdfs.json" {
+            content["graph"] = "default".into();
+        }
+        (name, content)
+    });
     let mut failures = Vec::new();
-    for (name, content) in newer {
+    // History format 2 also requires a dataset with configuration history enabled.
+    let unactivated = ("history.json", serde_json::json!({"format": 2}));
+    for (name, content) in newer.iter().chain([&unactivated]) {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("db");
         old_stamped_database(&root);

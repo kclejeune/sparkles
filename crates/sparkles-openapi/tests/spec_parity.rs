@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 const SETTING_KINDS: &[&str] = &[
+    "gate",
     "assistant",
     "memory",
     "ingest",

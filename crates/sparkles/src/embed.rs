@@ -1209,6 +1209,7 @@ mod tests {
         // 10,000 quads in the base index, all removed by the transaction, so one batch of
         // the transaction's scan passes over every deleted base key and gives none
         let ds = union_default();
+        ds.compact().unwrap();
         ds.transaction(|tx| {
             assert_eq!(tx.remove_matching(&QuadPattern::any())?, 10_000);
             let snap = tx.snapshot();

@@ -1177,6 +1177,7 @@ fn a_deep_plan_is_written_without_ids() {
     use sparkles::sparql::exec::{MAX_ID_DEPTH, PLAN_FORMAT};
     on_small_stack(|| {
         let ds = cyclic();
+        ds.compact().unwrap();
         // the node sets estimate every link of a chain, and the planner then joins its
         // links in pairs into a shallow plan, so the chain is planned without them to stay
         // as deep as it is long
