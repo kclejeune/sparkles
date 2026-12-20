@@ -604,7 +604,9 @@ and subclass hypotheses.
 The HTTP route, library, CLI, MCP tool and Python and Node bindings expose both modes.
 Explore shows rule details and a Why-not form. `why_empty` attaches verified hypotheses
 to a grounded failing intensional pattern at the diagnosis's own visible snapshot.
-Query-cell actions remain roadmap item 285, as the phase plan allowed. Pattern abduction
+A result row offers **Why?** for each intensional triple pattern whose terms
+resolve from the projected bindings and constants. The action opens the existing
+explanation panel with that triple. Pattern abduction
 with unbound target variables remains item 286 and needs a target-pattern API beyond
 §2.1's ground triple.
 

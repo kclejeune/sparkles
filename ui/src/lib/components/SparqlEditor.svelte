@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { matches, editorKey } from '$lib/keymap';
   import { closeBrackets, closeBracketsKeymap, completionKeymap } from '@codemirror/autocomplete';
   import {
     defaultKeymap,
@@ -64,8 +65,7 @@
       Prec.highest(
         EditorView.domEventHandlers({
           keydown(e, view) {
-            if (e.key !== 'Enter' || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey)
-              return false;
+            if (!matches(e, 'query.run')) return false;
             if (view.hasFocus && !view.composing && e.target === view.contentDOM) onrun(e);
             return true;
           },
@@ -75,13 +75,13 @@
         keymap.of([
           // VS Code's binding (Mod-Shift-f is left alone: Firefox and some IMEs use it)
           {
-            key: 'Shift-Alt-f',
+            key: editorKey('query.format'),
             run: () => (onformat ? (onformat(), true) : false),
             preventDefault: true,
           },
           { key: 'Mod-/', run: toggleComment },
           {
-            key: 'Alt-p',
+            key: editorKey('query.pattern'),
             run: () => (onpattern ? (onpattern(), true) : false),
             preventDefault: true,
           },

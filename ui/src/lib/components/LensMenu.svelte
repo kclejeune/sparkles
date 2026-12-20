@@ -2,7 +2,7 @@
   /**
    * The lens menu of a graph toolbar (docs/specs/U10-canvas-lenses.md §2.1, §2.5 and §2.6):
    * one row per channel, each a combobox of its lenses, with the run's status and the note
-   * that nothing is saved. Shift+L opens it, and Shift+1 to Shift+4 turn the size, colour,
+   * that nothing is saved. Shift+L opens it, and {keymap['lens.size']} to {keymap['lens.edge']} turn the size, colour,
    * badge and edge lens off and on again while `keys` is set. At 390 px it is a bottom sheet.
    * A polite live region announces each lens's result.
    */
@@ -148,22 +148,23 @@
     return `${r.summary ?? `${n.toLocaleString('en-US')} ${what}`}${ms}`;
   }
 
+  import { useKeymap } from '$lib/launcher.svelte';
+  import { keymap } from '$lib/keymap';
+  useKeymap([
+    {
+      id: 'lens.menu',
+      label: 'Show or hide graph lenses',
+      active: () => keys,
+      run: () => (open ? hide() : void show()),
+    },
+    ...CHANNELS.map((ch) => ({
+      id: `lens.${ch}` as const,
+      label: `Toggle ${CHANNEL_NAMES[ch]} lens`,
+      active: () => keys,
+      run: () => lenses.toggle(ch),
+    })),
+  ]);
   onMount(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!keys || e.metaKey || e.ctrlKey || e.altKey || !e.shiftKey) return;
-      if ((e.target as HTMLElement)?.closest?.('input, textarea, [contenteditable]')) return;
-      if (e.code === 'KeyL') {
-        e.preventDefault();
-        if (open) hide();
-        else void show();
-        return;
-      }
-      const i = ['Digit1', 'Digit2', 'Digit3', 'Digit4'].indexOf(e.code);
-      if (i >= 0) {
-        e.preventDefault();
-        lenses.toggle(CHANNELS[i]);
-      }
-    };
     const onDown = (e: MouseEvent) => {
       if (!open) return;
       const t = e.target as Node;
@@ -171,12 +172,11 @@
       hide(false);
     };
     const onResize = () => open && place();
-    document.addEventListener('keydown', onKey);
+
     document.addEventListener('mousedown', onDown);
     window.addEventListener('resize', onResize);
     window.addEventListener('scroll', onResize, true);
     return () => {
-      document.removeEventListener('keydown', onKey);
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('scroll', onResize, true);
@@ -191,7 +191,7 @@
     aria-haspopup="dialog"
     aria-expanded={open}
     aria-controls={`lens-panel-${uid}`}
-    title="Size, colour, badge and edge lenses (Shift+L)"
+    title="Size, colour, badge and edge lenses ({keymap['lens.menu']})"
     onclick={() => (open ? hide() : show())}
     ><Icon name="layers" size={13} /> Lenses{#if count}<span
         class="count"
@@ -231,7 +231,7 @@
               id={`lens-${uid}-${ch}`}
               class="select sm"
               value={selectValue(ch)}
-              aria-keyshortcuts={`Shift+${i + 1}`}
+              aria-keyshortcuts={keymap[`lens.${ch}`]}
               onchange={(e) => choose(ch, (e.currentTarget as HTMLSelectElement).value as LensId)}
             >
               {#each options(ch) as o (o.id)}
@@ -388,7 +388,9 @@
       {/if}
       {#if extra}{@render extra()}{/if}
       <p class="note faint">These views are computed for this picture and are not saved.</p>
-      <p class="note faint keys">Shift+1 to Shift+4 turn a channel off and on again.</p>
+      <p class="note faint keys">
+        {keymap['lens.size']} to {keymap['lens.edge']} turn a channel off and on again.
+      </p>
     </div>
   {/if}
   <div class="sr-only" aria-live="polite">{lenses.announcement}</div>

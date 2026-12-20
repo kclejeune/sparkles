@@ -73,7 +73,7 @@
     if (t === 'backups') p.delete('tab');
     else p.set('tab', t);
     const qs = p.toString();
-    goto(`${resolve('/admin/backups')}${qs ? `?${qs}` : ''}`, {
+    return goto(`${resolve('/admin/backups')}${qs ? `?${qs}` : ''}`, {
       // a tab is a step that Back returns to (ROADMAP item 633)
       keepFocus: true,
       noScroll: true,
@@ -111,6 +111,14 @@
   });
 
   const reachableCount = $derived(repositories.filter(b.reachable).length);
+  import { useCommands, useSearchField } from '$lib/launcher.svelte';
+  useSearchField('input[aria-label="Search backups"]', () =>
+    tab === 'backups' ? undefined : setTab('backups'),
+  );
+  useCommands(() => [
+    { id: 'backups.refresh', label: 'Refresh backup repositories', run: reload },
+    { id: 'backups.activity', label: 'Open backup activity', run: () => setTab('activity') },
+  ]);
 </script>
 
 <svelte:head><title>Backups | Sparkles</title></svelte:head>

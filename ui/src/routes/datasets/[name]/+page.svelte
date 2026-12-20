@@ -72,6 +72,7 @@
   import Icon from '$components/Icon.svelte';
   import ReviewBadge from '$components/ReviewBadge.svelte';
   import { reviewCounts } from '$lib/review-count.svelte';
+  import DatasetOperations from '$components/DatasetOperations.svelte';
   import ReasoningPanel from '$components/ReasoningPanel.svelte';
   import ShexPanel from '$components/ShexPanel.svelte';
   import SpatialIndexPanel from '$components/SpatialIndexPanel.svelte';
@@ -1906,6 +1907,7 @@ ex:PersonShape a sh:NodeShape ;
 
           <!-- reasoning -->
           <ReasoningPanel
+            graphs={namedGraphs}
             {name}
             {branch}
             canWrite={auth.can(name, 'write') && !readOnly}
@@ -2006,6 +2008,12 @@ ex:PersonShape a sh:NodeShape ;
         </section>
 
         {#if !revision}<!-- tasks -->
+          {#key name}<DatasetOperations
+              {name}
+              head={branch ? undefined : info?.head}
+              admin={auth.can(name, 'admin')}
+              {readOnly}
+            />{/key}
           <section class="panel">
             <div class="panel-head"><h2>Tasks</h2></div>
             <div class="panel-body">

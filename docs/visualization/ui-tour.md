@@ -8,7 +8,7 @@ The Sparkles browser interface at `/ui/` brings SPARQL querying, graph explorati
 
 ## App shell and command palette
 
-The application shell adapts from desktop sidebars to a compact icon rail and a mobile navigation drawer while keeping dataset, branch, and label-display controls in the top bar. Press `Ctrl+K`, `Cmd+K`, or `/` outside inputs to open the command palette with `@` for entities, `#` for datasets and branches, `?` for saved queries, and `>` for commands. The top bar switches between labels, prefixes, and full IRIs, while copying always preserves the full IRI.
+The application shell adapts from desktop sidebars to a compact icon rail and a mobile navigation drawer while keeping dataset, branch, and label-display controls in the top bar. Outside inputs, `/` focuses the active page search or opens the palette. Press `Ctrl+K` or `Cmd+K` to open the command palette with `@` for entities, `#` for datasets and branches, `?` for saved queries, and `>` for commands. The top bar switches between labels, prefixes, and full IRIs, while copying always preserves the full IRI.
 
 ![Top bar search opened from a dataset page with Ctrl+K, filtering entities matching org in the results listbox.](../images/shell-search.png)
 
@@ -195,6 +195,23 @@ Ask answers plain-language questions with checked SPARQL queries and cited rows 
 ![Resource explorer Memory tab for Ana Lima with predicate provenance cards and a supersession timeline pairing the superseded team res:platform with res:payments.](../images/memory-facts.png)
 
 ## Datasets, watches, and administration
+
+**Dataset activity** lists running queries by ID. Cancellation targets the
+selected registration even when two callers use the same ID. **Views** lists
+definitions and starts a WebSocket preview on main. The preview displays
+up to 100 rows and stops above 50,000 distinct or ordered rows. Administrators
+can create and delete views, inspect jobs and deliveries, cancel jobs and retry
+eligible failures.
+
+The reasoning panel selects data and ontology graphs, sets import policy,
+accepts JSON location mappings and refreshes imports. **RDFS on read** takes
+a dataset graph or a schema file. **Write validation** saves SHACL and ShEx
+guards together with independent sources, modes and baselines.
+
+Branch settings list required suites and gate runs. A merge preview distinguishes
+a gate refusal from a write guard report. An administrator can preview an
+override with a reason for the listed checks. The override applies to the two
+reviewed heads and expires when the candidate changes.
 
 Dataset overview pages summarize top classes and storage controls, Watches track commits touching watched ontology subtrees, and Server administration configures model allowlists and notification channels. See [Deployment and operations](../operations/README.md) and [model settings](../USAGE.md#changing-models-and-keys-at-runtime).
 

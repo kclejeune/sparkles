@@ -194,6 +194,22 @@
   const uptime = $derived(info ? info.uptimeSeconds + (now - fetchedAt) / 1000 : 0);
   const totalQuads = $derived(info?.datasets.reduce((a, d) => a + d.quads, 0) ?? 0);
   const origin = typeof location !== 'undefined' ? location.origin : '';
+  import { useCommands, useSearchField } from '$lib/launcher.svelte';
+  let search = $state('');
+  useSearchField('#dataset-search');
+  const matchesDataset = (d: { name: string }) =>
+    d.name.toLowerCase().includes(search.trim().toLowerCase());
+  useCommands(() => [
+    {
+      id: 'server.refresh',
+      label: 'Refresh server status',
+      run: () => {
+        void load();
+        void loadStatus();
+        void app.ping();
+      },
+    },
+  ]);
 </script>
 
 <svelte:head><title>Server | Sparkles</title></svelte:head>
@@ -213,6 +229,14 @@
       <p class="muted">{origin}</p>
     </div>
     <PageActions>
+      <input
+        id="dataset-search"
+        type="search"
+        aria-label="Search datasets"
+        placeholder="Filter datasets"
+        class="input"
+        bind:value={search}
+      />
       <button
         class="btn"
         data-primary
@@ -293,7 +317,7 @@
           </tr>
         </thead>
         <tbody>
-          {#each readiness.datasets as d (d.name)}
+          {#each readiness.datasets.filter(matchesDataset) as d (d.name)}
             <tr>
               <td><a href={resolve('/datasets/[name]', { name: d.name })}>{d.name}</a></td>
               <td class="muted">{d.type}</td>
@@ -397,7 +421,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each snap.datasets as d (d.name)}
+            {#each snap.datasets.filter(matchesDataset) as d (d.name)}
               {@const rc = d.resultCache}
               <tr>
                 <td class:faint={!isDataset(d.name)}>{dsLabel(d.name)}</td>
@@ -509,7 +533,7 @@
           ></thead
         >
         <tbody>
-          {#each info.datasets as d (d.name)}
+          {#each info.datasets.filter(matchesDataset) as d (d.name)}
             <tr>
               <td><a href={resolve('/datasets/[name]', { name: d.name })}>{d.name}</a></td>
               <td class="mono">{d.endpoints.query}</td>

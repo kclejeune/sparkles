@@ -480,6 +480,9 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+A result lens compares an asserted probe with a probe using the query's
+reasoning mode and profile. The asserted probe omits the profile.
+
 ### Phase 1, 2026-10-23
 
 Phase 1 shipped the lens model, the menu, the legend and the list columns, with the degree,

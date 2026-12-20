@@ -30,17 +30,17 @@ test.describe('at 1440 pixels', () => {
     await onDataset(page, 'uni');
     const pages: [string, string | null][] = [
       ['/ui/query', 'Run query'],
-      ['/ui/explore?ds=uni', null],
+      ['/ui/explore?ds=uni', 'Find a resource'],
       ['/ui/workbench/ontology?ds=uni', 'New class…'],
       ['/ui/workbench/thesaurus?ds=thes', 'New concept…'],
-      ['/ui/similar?ds=uni', null],
-      ['/ui/memory?ds=uni', null],
-      ['/ui/similar/map?ds=uni', null],
+      ['/ui/similar?ds=uni', 'Find similar entities'],
+      ['/ui/memory?ds=uni', 'Open review inbox'],
+      ['/ui/similar/map?ds=uni', 'Toggle lasso selection'],
       ['/ui/datasets', 'Refresh the dataset list'],
       ['/ui/datasets/uni', 'Show settings'],
-      ['/ui/admin/backups', null],
-      ['/ui/admin/server', null],
-      ['/ui/admin/tokens', null],
+      ['/ui/admin/backups', 'Open backup activity'],
+      ['/ui/admin/server', 'Refresh server status'],
+      ['/ui/admin/tokens', 'Refresh API tokens'],
     ];
     for (const [url, command] of pages) {
       await visit(page, url);
@@ -239,7 +239,7 @@ test.describe('at 1440 pixels', () => {
     await expect(page.getByRole('dialog', { name: /dataset/i })).toBeVisible();
   });
 
-  test('`/` filters the ontology tree, and opens the palette elsewhere', async ({ page }) => {
+  test('`/` focuses the page search field', async ({ page }) => {
     await onDataset(page, 'uni');
     await visit(page, '/ui/workbench/ontology?ds=uni');
     await expect(page.getByRole('searchbox', { name: 'Filter' })).toBeVisible();
@@ -260,9 +260,18 @@ test.describe('at 1440 pixels', () => {
     await page.keyboard.press('/');
     await expect(labels).toBeFocused();
 
-    await visit(page, '/ui/admin/server');
-    await page.keyboard.press('/');
-    await expect(search(page)).toBeFocused();
+    for (const [url, label] of [
+      ['admin/server', 'Search datasets'],
+      ['admin/tokens', 'Search tokens'],
+      ['admin/backups', 'Search backups'],
+      ['memory?ds=uni', 'Search memory'],
+    ]) {
+      await visit(page, '/ui/' + url);
+      const field = page.getByRole('searchbox', { name: label, exact: true });
+      await expect(field).toBeVisible();
+      await page.keyboard.press('/');
+      await expect(field).toBeFocused();
+    }
   });
 
   test('puts recent picks first, across pages and reloads', async ({ page }) => {

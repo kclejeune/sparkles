@@ -234,7 +234,11 @@ test('the entity picker offers instances of the field class only', async ({ page
   const list = page.getByRole('listbox', { name: 'Works for choices' });
   await expect(list.getByRole('option', { name: /Andes Cargo/ })).toBeVisible();
   await expect(list.getByRole('option', { name: /Rahman/ })).toHaveCount(0);
-  await list.getByRole('option', { name: /Andes Cargo/ }).click();
+  await expect(list.getByRole('option', { name: /Andes Cargo/ })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  await form.getByRole('combobox', { name: 'Works for' }).press('Enter');
   await expect(form.getByText(/^0 problems · 1 change/)).toBeVisible();
 });
 
@@ -374,4 +378,188 @@ test('a refused recheck cannot reuse an earlier reject-guard approval', async ({
   ).toBe(`/$/forms/${DS}/check`);
   expect(checks).toBe(3);
   expect(saves).toBe(0);
+});
+
+test('node choices validate in the browser and switch fields in a single conditional save', async ({
+  page,
+  request,
+}) => {
+  await update(
+    request,
+    'INSERT DATA { ex:choice a ex:Person ; rdfs:label "Choice"@en ; ex:worksFor ex:meridian ; ex:age 25 }',
+  );
+  let tag = '';
+  await page.route(
+    (url) => url.pathname === '/$/forms/' + DS,
+    async (route) => {
+      const response = await route.fetch();
+      tag = response.headers().etag;
+      const model = await response.json();
+      const options = ['Age', 'Email'].map((label) => {
+        const f = model.fields.find((field: { label: string }) => field.label === label);
+        return {
+          shape: 'urn:' + label,
+          label,
+          fields: [
+            {
+              id: f.id,
+              common: false,
+              widget: f.widget,
+              constraints: { ...f.constraints, minCount: 1 },
+            },
+          ],
+        };
+      });
+      await route.fulfill({
+        response,
+        json: { ...model, alternatives: [{ kind: 'xone', options }] },
+      });
+    },
+  );
+  const form = await openEdit(page, 'choice');
+  await expect(form.getByLabel('Age', { exact: true })).toHaveValue('25');
+  await form.getByRole('combobox', { name: /Choose exactly one/ }).selectOption({ label: 'Email' });
+  await expect(form.getByLabel('Age', { exact: true })).toHaveCount(0);
+  await form.getByLabel('Email', { exact: true }).fill('bad');
+  await expect(form.getByText(/must match/).first()).toBeVisible();
+  await form.getByLabel('Email', { exact: true }).fill('choice@example.org');
+  const preview = page.waitForRequest((r) => r.url().endsWith('/forms/' + DS + '/check'));
+  await form.getByRole('button', { name: 'Preview' }).click();
+  expect(tag).toBeTruthy();
+  expect((await preview).headers()['if-match']).toBe(tag);
+  await expect(form.getByRole('region', { name: 'Preview' })).toBeVisible();
+  const previous = tag;
+  await update(
+    request,
+    'DELETE DATA { ex:choice ex:age 25 } ; INSERT DATA { ex:choice ex:age 26 ; ex:email "other@example.org" }',
+  );
+  const submit = form.getByRole('button', { name: 'Save', exact: true });
+  await submit.click();
+  const conflicts = form.getByRole('region', { name: 'Conflicting changes' });
+  await expect(conflicts).toContainText('Age');
+  await expect(conflicts).toContainText('other@example.org');
+  const keep = conflicts.getByRole('button', { name: 'Keep mine' });
+  await expect(keep).toHaveCount(2);
+  await keep.first().click();
+  await keep.click();
+  await expect(conflicts).toHaveCount(0);
+  const fresh = tag;
+  expect(fresh).not.toBe(previous);
+  const save = page.waitForRequest((r) => r.url().endsWith('/forms/' + DS + '/save'));
+  await submit.click();
+  const req = await save;
+  expect(req.headers()['if-match']).toBe(fresh);
+  const age = '<' + W + 'age>',
+    email = '<' + W + 'email>';
+  const storedAge = [expect.objectContaining({ value: '26' })];
+  const storedEmail = [expect.objectContaining({ value: 'other@example.org' })];
+  expect(req.postDataJSON().expect).toMatchObject({ [age]: storedAge, [email]: storedEmail });
+  expect(req.postDataJSON().changes).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ field: age, remove: storedAge }),
+      expect.objectContaining({
+        field: email,
+        remove: storedEmail,
+        add: [expect.objectContaining({ value: 'choice@example.org' })],
+      }),
+    ]),
+  );
+  await expect(page.getByText(/Saved commit \d+ to main/)).toBeVisible();
+});
+
+test('blank-named graph values stay visible and read-only on an otherwise editable form', async ({
+  page,
+}) => {
+  await page.route(
+    (url) => url.pathname === '/$/forms/' + DS,
+    async (route) => {
+      const response = await route.fetch();
+      const model = await response.json();
+      const age = model.fields.find((field: { label: string }) => field.label === 'Age');
+      age.values[0].graph = '_:blank';
+      await route.fulfill({ response, json: model });
+    },
+  );
+  const form = await openEdit(page, 'amira');
+  await expect(form.locator('[data-field$="age>"] .ro-value')).toContainText(
+    'in a graph you cannot write to',
+  );
+  await expect(form.getByLabel('Age', { exact: true })).toHaveCount(0);
+  await expect(form.getByLabel('Email', { exact: true })).toBeEditable();
+});
+
+for (const action of ['Preview', 'Save']) {
+  test('unrelated commits keep edits during ' + action, async ({ page, request }) => {
+    const form = await openEdit(page, 'amira');
+    const email = form.getByLabel('Email', { exact: true });
+    const value = action.toLowerCase() + '@example.org';
+    await email.fill(value);
+    await update(request, 'INSERT DATA { ex:other ex:change "' + action + '" }');
+    const responses: string[] = [];
+    page.on('request', (r) => {
+      if (r.url().endsWith('/forms/' + DS + '/save')) responses.push(r.headers()['if-match']);
+    });
+    const checked = page.waitForResponse(
+      (r) => r.url().endsWith('/forms/' + DS + '/check') && r.ok(),
+    );
+    await form.getByRole('button', { name: action, exact: true }).click();
+    const fresh = (await checked).request().headers()['if-match'];
+    expect(fresh).toBeTruthy();
+    await expect(form.getByRole('region', { name: 'Preview' })).toContainText(
+      'The save would commit.',
+    );
+    await expect(email).toHaveValue(value);
+    await expect(form.getByText('Reload form and discard edits')).toHaveCount(0);
+    expect(responses).toHaveLength(action === 'Save' ? 1 : 0);
+    await form.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByText(/Saved commit \d+ to main/)).toBeVisible();
+    expect(responses.at(-1)).toBe(fresh);
+    await expect(email).toHaveValue(value);
+  });
+}
+
+test('a stale Save asks for confirmation when the refreshed guard only warns', async ({
+  page,
+  request,
+}) => {
+  const guard = `/$/validation/${DS}`;
+  const shapes = {
+    inline: `@prefix sh: <http://www.w3.org/ns/shacl#> .
+      <urn:PersonShape> a sh:NodeShape ; sh:targetClass <${W}Person> ;
+        sh:property [ sh:path <${W}worksFor> ; sh:class <${W}Company> ] .`,
+    syntax: 'text/turtle',
+  };
+  expect((await request.put(guard, { data: { mode: 'reject', shapes } })).ok()).toBe(true);
+  try {
+    const form = await openEdit(page, 'valentina');
+    // A city in place of the employer violates a class constraint only the server checks.
+    await form.getByRole('button', { name: 'Clear Works for' }).click();
+    await form.getByRole('combobox', { name: 'Works for' }).fill(`<${W}lima>`);
+    await page.getByRole('option', { name: /Use/ }).click();
+    await expect(form.getByText(/^0 problems · 1 change/)).toBeVisible();
+
+    expect((await request.put(guard, { data: { mode: 'warn', shapes } })).ok()).toBe(true);
+    await update(request, 'INSERT DATA { ex:other ex:change "guard relaxed" }');
+    let saves = 0;
+    page.on('request', (r) => {
+      if (r.url().endsWith(`/$/forms/${DS}/save`)) saves++;
+    });
+    const checks: number[] = [];
+    page.on('response', (r) => {
+      if (r.url().endsWith(`/$/forms/${DS}/check`)) checks.push(r.status());
+    });
+    await form.getByRole('button', { name: 'Save', exact: true }).click();
+    const confirm = form.getByRole('button', { name: 'Save with problems' });
+    await expect(confirm.or(page.getByText(/Saved commit \d+ to main/))).toBeVisible();
+    expect(checks).toEqual([412, 200]);
+    expect(saves).toBe(0);
+    await expect(form.locator('[data-field$="worksFor>"]')).toContainText(
+      'Value does not have class',
+    );
+    await confirm.click();
+    await expect(page.getByText(/Saved commit \d+ to main/)).toBeVisible();
+    expect(saves).toBe(1);
+  } finally {
+    await request.delete(guard);
+  }
 });

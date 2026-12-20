@@ -669,16 +669,38 @@
   );
   const pct = (x: number) => `${(x * 100).toFixed(x < 0.1 ? 1 : 0)}%`;
 
-  function onkey(e: KeyboardEvent) {
-    const t = e.target as HTMLElement | null;
-    if (t?.closest?.('input, textarea, select, [contenteditable]')) return;
-    if (e.key === 'l' && !e.metaKey && !e.ctrlKey) mode = mode === 'lasso' ? 'pan' : 'lasso';
-    else if (e.key === 'b' && !e.metaKey && !e.ctrlKey) mode = mode === 'box' ? 'pan' : 'box';
-  }
+  import { useCommands, useKeymap, useSearchField } from '$lib/launcher.svelte';
+  useSearchField('input[aria-label="Search points"]', () => {
+    showList = true;
+  });
+  useCommands(() => [
+    {
+      id: 'embedding.list',
+      label: 'Show or hide points list',
+      run: () => {
+        showList = !showList;
+      },
+    },
+  ]);
+  useKeymap([
+    {
+      id: 'embedding.lasso',
+      label: 'Toggle lasso selection',
+      run: () => {
+        mode = mode === 'lasso' ? 'pan' : 'lasso';
+      },
+    },
+    {
+      id: 'embedding.box',
+      label: 'Toggle box selection',
+      run: () => {
+        mode = mode === 'box' ? 'pan' : 'box';
+      },
+    },
+  ]);
 </script>
 
 <svelte:head><title>Embedding map{ds ? ` · ${ds}` : ''} | Sparkles</title></svelte:head>
-<svelte:window onkeydown={onkey} />
 
 <div class="page-container">
   <header class="page-head">

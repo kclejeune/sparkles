@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'svelte/server';
 import type { Term } from './api';
+import { rowWhyContext } from './result-why';
 import WhyPanel from './components/WhyPanel.svelte';
 import {
   deeper,
@@ -248,6 +249,17 @@ describe('explainTriple', () => {
     await explainTriple('ds', triple, { source: 'materialized' });
     const request = vi.mocked(fetch).mock.calls.at(-1)?.[1];
     expect(JSON.parse(String(request?.body)).source).toBe('materialized');
+  });
+
+  it('sends the demand source and the profile of the query that produced a row', async () => {
+    answer(200, explanation({ source: 'demand' }));
+    await explainTriple('ds', triple, rowWhyContext('demand', 'owl-rl'));
+    const request = vi.mocked(fetch).mock.calls.at(-1)?.[1];
+    expect(JSON.parse(String(request?.body))).toMatchObject({
+      mode: 'why',
+      source: 'demand',
+      profile: 'owl-rl',
+    });
   });
 
   it('returns the trees', async () => {

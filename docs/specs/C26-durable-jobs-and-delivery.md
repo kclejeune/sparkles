@@ -854,6 +854,11 @@ implementation status. This spec's status and Outcome describe its delivery.
 
 ## Outcome
 
+Dataset administrators can page through jobs and deliveries, inspect status,
+cancel work and retry a job or delivery. The UI derives the retry key from the
+failed or cancelled run ID. Retrying that run after a lost response or page reload
+uses the same key. A new run has its own retry key.
+
 Item 339 delivered the generic durable ledger, transactional delivery outbox
 and recurring definitions. [Ontology classification](../API.md#automatic-classification)
 and [Git sync](F25-git-sync-and-remotes/SPEC.md#outcome) are built-in consumers.
@@ -959,7 +964,7 @@ Several parts of the design wait for later items. The idle overhead of the contr
 and its checkpoints is verified under item 935. Current task records and the C21
 operator notification queue remain process-local. The `analysis` kind shipped under
 item 899 (`ec06c4577`), while the batch kind is item 900, clones that keep job records
-are item 936, and the bindings, MCP and UI are item 901.
+are item 936, and the bindings and MCP are item 901.
 
 Items 902, 903 and 934 landed in `2da17d795` (`2f53c723f`, `07b2e5b6d`).
 `crates/sparkles/src/jobs/index.rs` maintains a rebuildable in-memory dispatch index
@@ -1020,7 +1025,7 @@ Item 339 covers Phase 2. Wave D12 (`ec06c4577`) closed item 899 by registering t
 `analysis` kind (`KIND_ANALYSIS`) over C26 with F22 unchanged-input and freshness checks
 under the writer, dataset reader 13 (`ANALYSIS_READER`), privacy-preserving redacted
 cancellation receipts for administrators lacking inspection rights and the background
-analysis reconciler. Items 900 and 901 remain for batch publication and binding/MCP/UI
+analysis reconciler. Items 900 and 901 remain for batch publication and binding/MCP
 handles.
 
 Phase 3's first registered maintenance kind is `classify`, which roadmap item 589 adds as

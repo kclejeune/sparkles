@@ -56,7 +56,8 @@ export type CheckOptions = {
   explain?: boolean;
   terms?: boolean;
   maxSuggestions?: number;
-  reasoning?: boolean;
+  reasoning?: import('./api').Reasoning;
+  reasoningProfile?: import('./api').QueryTimeProfile;
   at?: string;
   atCommit?: number;
   timeoutSeconds?: number;
@@ -93,7 +94,13 @@ export type Diagnosis = {
 export function diagnoseQuery(
   ds: string,
   query: string,
-  opts: { reasoning?: boolean; at?: string; atCommit?: number; signal?: AbortSignal } = {},
+  opts: {
+    reasoning?: import('./api').Reasoning;
+    reasoningProfile?: import('./api').QueryTimeProfile;
+    at?: string;
+    atCommit?: number;
+    signal?: AbortSignal;
+  } = {},
 ) {
   const { signal, ...rest } = opts;
   return json<Diagnosis>(`/${enc(ds)}/sparql/diagnose`, post({ query, ...rest }, signal));
@@ -296,7 +303,8 @@ export type AskRequest = {
   clarification?: { id: string; value: string };
   at?: string;
   branch?: string;
-  reasoning?: boolean;
+  reasoning?: import('./api').Reasoning;
+  reasoningProfile?: import('./api').QueryTimeProfile;
   run?: boolean;
   summary?: boolean;
   maxRows?: number;

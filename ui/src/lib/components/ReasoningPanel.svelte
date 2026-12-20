@@ -7,6 +7,7 @@
   import type { PrefixMap } from '$lib/rdf';
   import { poll, type PollRetry } from '$lib/poll';
   import { taskActive, taskFeed } from '$lib/tasks.svelte';
+  import InferenceSettings from './InferenceSettings.svelte';
   import DiagnosticsPanel from './DiagnosticsPanel.svelte';
   import Icon from './Icon.svelte';
   import ReasoningTelemetry from './ReasoningTelemetry.svelte';
@@ -18,6 +19,7 @@
     busy = false,
     readOnly = false,
     canWrite = false,
+    graphs = [],
     prefixes,
     explore,
     onstart,
@@ -31,6 +33,7 @@
     busy?: boolean;
     readOnly?: boolean;
     canWrite?: boolean;
+    graphs?: string[];
     prefixes: PrefixMap;
     /** Explorer URL of an IRI. */
     explore: (iri: string) => string;
@@ -134,6 +137,11 @@
   });
 
   // --- materialization -------------------------------------------------------
+  let inputs = $state<api.ReasonInputs>();
+  $effect(() => {
+    void target;
+    inputs = undefined;
+  });
   let profile = $state<api.ReasonProfile>('rdfs');
   let rules = $state(`# Jena rule syntax. rdf:, rdfs:, owl: and xsd: are predefined.
 # Add a built-in rule set with:  @include <rdfs> .   (or <owl-rl>)
@@ -239,6 +247,20 @@
     {#if activeReasonTask || status}
       <ReasoningTelemetry {status} activeTask={activeReasonTask} />
     {/if}
+    {#key target}<InferenceSettings
+        {target}
+        {graphs}
+        {status}
+        {readOnly}
+        {onchanged}
+        bind:inputs
+      />{/key}
+    {#if r && !readOnly}<button
+        class="btn sm"
+        disabled={busy}
+        onclick={() => onstart('Refresh imports', () => api.rerunReasoning(target, true))}
+        >Refresh imports</button
+      >{/if}
     <div class="profiles" role="radiogroup" aria-label="Reasoning profile">
       {#each [{ v: 'rdfs', l: 'RDFS', d: 'subClassOf, subPropertyOf, domain, range' }, { v: 'owl-rl', l: 'OWL 2 RL', d: 'RDFS plus inverse, symmetric, transitive, sameAs…' }, { v: 'rules', l: 'Custom rules', d: 'Your own rules, Jena rule syntax' }] as const as p (p.v)}
         <label class="opt" class:sel={profile === p.v}>
@@ -262,8 +284,8 @@
       <span class="spacer"></span>
       <button
         class="btn primary"
-        disabled={busy || readOnly || (profile === 'rules' && !rules.trim())}
-        onclick={() => onstart('Reasoning', () => api.reason(target, profile, rules))}
+        disabled={busy || readOnly || inputs?.invalid || (profile === 'rules' && !rules.trim())}
+        onclick={() => onstart('Reasoning', () => api.reason(target, profile, rules, inputs))}
       >
         <Icon name="wand" size={14} /> Materialize inferences
       </button>

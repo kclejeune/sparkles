@@ -257,3 +257,47 @@ test('hidden changes require acknowledgement and a larger preview reads the same
   expect(heads).toHaveLength(2);
   expect(heads[1]).toEqual(heads[0]);
 });
+
+test('a gate override previews the refused checks against both branch identities', async ({
+  page,
+  request,
+}) => {
+  await dataset(request, 'gatetest');
+  await update(request, 'gatetest@dev', swap('a', 'height', 1, 3));
+  await page.route('**/$/merge/gatetest', async (route) => {
+    const body = route.request().postDataJSON();
+    if (!body.gateOverride)
+      return route.fulfill({
+        status: 422,
+        json: {
+          code: 'gate-failed',
+          error: 'Blocked',
+          gate: {
+            passed: false,
+            source: { branch: 'dev', seq: body.expect.source, branchId: 'a' },
+            target: { branch: 'main', seq: body.expect.target, branchId: 'b' },
+            suites: [{ suite: 'urn:suite', blocked: ['urn:check'], passed: false }],
+          },
+        },
+      });
+    expect(body).toMatchObject({
+      dryRun: true,
+      expect: { sourceId: 'a', targetId: 'b' },
+      gateOverride: { checks: ['urn:check'], reason: 'known exception' },
+    });
+    await route.fulfill({
+      json: {
+        dryRun: true,
+        outcome: 'commit',
+        wouldCommit: true,
+        changes: { total: 0, quads: [], truncated: false, limit: 100 },
+      },
+    });
+  });
+  await page.goto('/ui/datasets/gatetest/merge?source=dev&target=main');
+  await expect(page.getByText('Merge gate refused this candidate.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Merge into main' })).toBeDisabled();
+  await page.getByLabel('Reason for overriding').fill('known exception');
+  await page.getByRole('button', { name: 'Preview override' }).click();
+  await expect(page.getByRole('button', { name: 'Override and merge into main' })).toBeEnabled();
+});

@@ -2,7 +2,7 @@
 
 > **Status:** implemented in part (Phase 4)
 >
-> **Phases:** Phase 4 shipped on 2026-10-23, and Phases 1 to 3 are not built. Phase 1 is a
+> **Phases:** The registry, cancellation and Phase 4 are available. Phase 1 specifies a
 > progress registry in the engine and server,
 > `GET /$/running/{id}` as JSON and server-sent events, cancellation by id, and the query
 > page's plan tree updating while a query runs. Phase 2 adds hot-spot marks, **Stop and
@@ -516,7 +516,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
-Phases 1 to 3 are not built, and [ROADMAP](../ROADMAP.md) item 27 tracks them. Phase 4,
+The dataset page polls `/$/running` and cancels an execution by ID and registration.
+The query page sends a request ID and reads the server's `Sparkles-Query-Id`.
+The registry omits query text. Item 27 retains live operator progress, hotspots
+and verified rewrites. Phase 4,
 item 102, shipped on 2026-10-23.
 
 ### Phase 4 (2026-10-23)

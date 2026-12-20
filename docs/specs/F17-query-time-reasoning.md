@@ -1650,15 +1650,10 @@ Jena's forward engine does not, and the reasoning guide lists the difference.
 **Profile** select under demand and auto with the dataset's profile, `rdfs`, `rdfs-simple`,
 `owl-rl` and `owl-ql`. The page sends `reasoning` and `reasoningProfile` to `/{ds}/sparql`,
 `/{ds}/explain`, stored queries and downloads, and a download of a result uses the mode
-and profile the result ran with, which the page reads once when the query starts. The
-endpoints that take only a boolean, such as the Ask bar's checks, the diagnosis of an
-empty result and the facet panel, get `true` for materialized, `false` for off and nothing
-for the query-time modes. They derive nothing, and without the parameter they read the
-materialized inferences when the dataset has them. The graph lenses of a result read
-asserted edges from `/{ds}/sparql` with `reasoning=false` and check inferred edges with
-the parameter left out, so the dataset's default applies to that check rather than the
-result's mode and profile. Roadmap item 986 carries
-the result's mode and profile to these reads. A result that derived
+and profile the result ran with, which the page reads once when the query starts. Ask checks,
+empty-result diagnosis and facet counts carry the mode and profile. Graph lenses
+probe asserted edges with `reasoning=false` and repeat the lookup with the
+result's mode and profile. A result that derived
 facts shows a badge from the `Sparkles-Reasoning` header, which the server now exposes to
 cross-origin pages. A result of `auto` that read a fresh materialization derived nothing
 and has no badge. Stored queries reserve `reasoningProfile`, `maxDerived` and

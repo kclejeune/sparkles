@@ -19,7 +19,8 @@ export type GuardForm = {
 };
 const lines = (s: string) => s.split(/\s+/).filter(Boolean);
 
-export function guardForm(v: SingleWriteValidation | null): GuardForm {
+export type GuardSource = Pick<SingleWriteValidation, 'language' | 'config'>;
+export function guardForm(v: GuardSource | null): GuardForm {
   const c = v?.config;
   const src = v?.language === 'shex' ? c?.schema : c?.shapes;
   return {
@@ -58,10 +59,7 @@ export function guardForm(v: SingleWriteValidation | null): GuardForm {
 }
 
 /** Preserve source metadata when reusing it, and replace it when changing sources. */
-export function guardConfig(
-  f: GuardForm,
-  previous: SingleWriteValidation | null,
-): ValidationConfig {
+export function guardConfig(f: GuardForm, previous: GuardSource | null): ValidationConfig {
   if (!Number.isFinite(f.timeoutSeconds) || f.timeoutSeconds <= 0)
     throw new Error('Timeout must be positive.');
   if (!Number.isInteger(f.reportLimit) || f.reportLimit < 1 || f.reportLimit > 10000)

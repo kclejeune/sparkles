@@ -298,6 +298,26 @@ describe('the inferred-edge comparison', () => {
     ]);
   });
 
+  it('verifies demand CONSTRUCT edges against the same profile and an asserted probe', async () => {
+    const r = recorder(answer);
+    const { inferred } = await readInferred(
+      {
+        ds: 'ds@dev',
+        at: 'commit:7',
+        readOptions: { reasoning: 'demand', reasoningProfile: 'rdfs-simple' },
+        select: r.select,
+      },
+      edges,
+      new Map(),
+      true,
+    );
+    expect([...inferred]).toEqual(['e1']);
+    expect(r.calls.map((c) => [c.opts.reasoning, c.opts.reasoningProfile, c.opts.at])).toEqual([
+      [false, undefined, 'commit:7'],
+      ['demand', 'rdfs-simple', 'commit:7'],
+    ]);
+  });
+
   it('with verify, an edge absent both ways is not inferred', async () => {
     const made: LensEdge = {
       id: 'e5',

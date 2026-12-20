@@ -19,8 +19,8 @@ Checks discover shape-dependent targets beyond two hops and refuse incomplete ad
 * [Forms API](../../API.md#editing-forms).
 * [Capabilities and limits](../../visualization/README.md#web-ui).
 
-Roadmap items 612 to 615 track node-level alternatives, complex nested
-paths, blank-named graph contexts with model-source admission and the remaining
+Forms expose node-level alternatives and show values from blank-named graphs
+read-only. Roadmap items 613 and 615 track complex nested paths and the remaining
 target-node expression producers. [C29](../C29-bounded-view-preparation/README.md) supplies the controlled physical
 readers shared across guarded reads and form preparation. Ordinary SHACL validation has its
 own supported language and resource contract.

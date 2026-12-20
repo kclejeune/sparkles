@@ -152,8 +152,12 @@ it keeps it, and the staleness pass remembers at most 16 MiB of the suites it re
 parent commit numbers under a branch-specific subject in the same commit. Pages
 seek from the cursor and read complete groups of records. MCP callers limited to some graphs cannot
 merge into a gated branch, a refusal that core makes again under the target's writer
-([item 1457](../../ROADMAP-DETAILS.md#tier-3-big-bets)), and the UI has no gate view
-([item 1456](../../ROADMAP-DETAILS.md#tier-3-big-bets)).
+([item 1457](../../ROADMAP-DETAILS.md#tier-3-big-bets)).
+
+The branch panel lists required suites and gate runs and lets administrators pin
+suites. The merge page separates gate failures from write validation. An override
+requires a reason, all blocking checks and both reviewed branch identities and
+heads. Changing the candidate clears the override and triggers a new preview.
 
 The record design writes each run into `urn:x-sparkles:checks:runs` in the merge commit
 itself rather than in a second write after it, so a crash cannot leave an overridden merge

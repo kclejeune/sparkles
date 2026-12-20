@@ -14,6 +14,8 @@
     BRUSH_PAUSE_MS,
     FIRST_FACETS,
     KIND_LABEL,
+    monthQuery,
+    refineMonths,
     MAX_FACETS,
     binLabel,
     binsFor,
@@ -41,6 +43,7 @@
     prefixes = {},
     drawn = null,
     reasoning = null,
+    reasoningProfile,
     onmatch,
     onapply,
     applyLabel = 'Apply to query',
@@ -58,7 +61,8 @@
     /** The term keys of the drawn entities, whose values decide what the canvas dims. */
     drawn?: string[] | null;
     /** False to count the asserted data alone, as a result read with `reasoning=false`. */
-    reasoning?: boolean | null;
+    reasoning?: api.Reasoning | null;
+    reasoningProfile?: api.QueryTimeProfile;
     /** The drawn entities every brush keeps, or null when nothing is brushed. */
     onmatch?: (ids: Set<string> | null, text: string) => void;
     onapply?: (brushes: Brush[]) => void;
@@ -91,14 +95,37 @@
 
   // ------------------------------------------------------------------ requests ------
 
-  async function load(req: api.FacetsRequest): Promise<FacetsAnswer | null> {
+  async function load(req: api.FacetsRequest, used: Brush[] = []): Promise<FacetsAnswer | null> {
     controller?.abort();
     const c = new AbortController();
     controller = c;
     loading = true;
     try {
-      const a = await api.graphFacets(ds, req, c.signal, { reasoning: reasoning ?? undefined });
-      if (controller !== c) return null;
+      const a = await api.graphFacets(ds, req, c.signal, {
+        reasoningProfile,
+        reasoning: reasoning ?? undefined,
+      });
+      const set = within;
+      if (set && !('query' in set)) {
+        if (used.some((b) => b.kind === 'date' && b.monthly) && answer) a.size = answer.size;
+        for (const f of a.facets) {
+          const bins = f.bins;
+          if (f.kind !== 'date' || !bins?.length || bins.at(-1)!.to - bins[0].from > 2) continue;
+          const rows = await api.select(ds, monthQuery(set, used, f.property), {
+            signal: c.signal,
+            at: 'commit:' + a.commit,
+            reasoning: reasoning ?? undefined,
+            reasoningProfile,
+            send: 25,
+          });
+          const counts = new Map<number, number>();
+          for (const { month, n } of rows)
+            if (month?.type === 'literal' && n?.type === 'literal')
+              counts.set(Number(month.value), Number(n.value));
+          refineMonths(f, counts);
+        }
+      }
+      if (controller !== c || c.signal.aborted) return null;
       error = null;
       return a;
     } catch (e) {
@@ -134,7 +161,7 @@
     if (!within || !specs.length) return;
     const used = brushList;
     const req = facetsRequest(within, specs, used, { at });
-    const a = await load(req);
+    const a = await load(req, used);
     if (!a) return;
     answer = a;
     answered = JSON.stringify(used);
@@ -162,6 +189,8 @@
 
   $effect(() => {
     const w = within;
+    void reasoning;
+    void reasoningProfile;
     void at;
     void ds;
     untrack(() => {
@@ -226,7 +255,7 @@
   let dimController: AbortController | null = null;
 
   async function valuesOf(property: string, ids: string[], signal: AbortSignal) {
-    const key = `${ds}|${at}`;
+    const key = JSON.stringify([ds, at, reasoning, reasoningProfile]);
     if (key !== cacheKey) {
       valueCache = new Map();
       cacheKey = key;
@@ -241,6 +270,7 @@
       const batch = missing.slice(i, i + 200);
       const rows = await api.select(ds, valuesQuery(property, batch), {
         at: at || undefined,
+        reasoningProfile,
         reasoning: reasoning ?? undefined,
         signal,
       });
@@ -491,7 +521,8 @@
       >
         <div class="frow">
           <span class="fname" title={spec.property}>{short(spec.property)}</span>
-          {#if f?.kind}<span class="faint kind">{KIND_LABEL[f.kind]}</span>{/if}
+          {#if f?.kind}<span class="faint kind">{f.months ? 'month' : KIND_LABEL[f.kind]}</span
+            >{/if}
           <span class="spacer"></span>
           {#if f?.bins?.length}
             <button

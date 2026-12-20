@@ -143,11 +143,9 @@
     <h2>Write-time validation</h2>
     <span class="spacer"></span>
     {#if canEdit && loaded && loaded.kind !== 'unsupported'}
-      {#if !combined}
-        <button class="btn sm" disabled={disabling} onclick={() => (editing = !editing)}
-          >{editing ? 'Cancel' : v ? 'Configure' : 'Configure validation'}</button
-        >
-      {/if}
+      <button class="btn sm" disabled={disabling} onclick={() => (editing = !editing)}
+        >{editing ? 'Cancel' : v ? 'Configure' : 'Configure validation'}</button
+      >
       {#if installed}<button class="btn ghost sm" disabled={disabling} onclick={disable}
           >{disabling ? 'Disabling…' : 'Disable'}</button
         >{/if}
@@ -286,11 +284,11 @@
       {/if}
       {@render rejections(st)}
     {/if}
-    {#if editing && !combined && canEdit && loaded && loaded.kind !== 'unsupported'}
+    {#if editing && canEdit && loaded && loaded.kind !== 'unsupported'}
       {#key target}
         <ValidationConfigForm
           {target}
-          current={v}
+          current={installed}
           {prefixes}
           oncancel={() => (editing = false)}
           onsaved={(savedTarget) => {

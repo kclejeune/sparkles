@@ -1,3 +1,4 @@
+import { keymap } from './keymap';
 // The command palette's own sources (ROADMAP item 631, docs/visualization/README.md, "App
 // shell"): the commands pages register, the pages of the shell, the datasets, the open
 // dataset's saved queries and a page's branches. Each is a launcher provider
@@ -290,20 +291,20 @@ export function shellCommands(
       label: 'Switch dataset or branch…',
       group: 'global',
       icon: 'swap',
-      shortcut: '#',
+      shortcut: keymap['dataset.switch'],
       keywords: ['open dataset', 'change'],
       active: () => app.datasets.length > 0,
-      run: { query: '#' },
+      run: { query: keymap['dataset.switch'] },
     },
     {
       id: 'saved.open',
       label: 'Open saved query…',
       group: 'global',
       icon: 'code',
-      shortcut: '?',
+      shortcut: keymap['saved.open'],
       keywords: ['stored queries'],
       active: () => !!ds(),
-      run: { query: '?' },
+      run: { query: keymap['saved.open'] },
     },
     theme('light', 'light'),
     theme('dark', 'dark'),
@@ -382,7 +383,7 @@ export function shellCommands(
       label: 'Search this page',
       group: 'global',
       icon: 'search',
-      shortcut: '/',
+      shortcut: keymap['search.page'],
       keywords: ['filter', 'find'],
       active: () => launcher.hasPageSearch,
       run: () => void launcher.focusPageSearch(),

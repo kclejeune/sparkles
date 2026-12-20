@@ -22,7 +22,7 @@ import {
   type PatternOk,
 } from './pattern';
 import { agreesWith, editAny, patternVars, type AnyEdit, type Parse } from './pattern-edits';
-import { localName, toSparql } from './rdf';
+import { localName, sparqlIri, toSparql } from './rdf';
 
 /** The most facets a request counts, as the route allows. */
 export const MAX_FACETS = 6;
@@ -37,7 +37,7 @@ const XSD = 'http://www.w3.org/2001/XMLSchema#';
 
 /** A brush on one facet: a range `[from, to)` of a numeric or date facet, or values. */
 export type Brush =
-  | { property: string; kind: 'numeric' | 'date'; range: [number, number] }
+  | { property: string; kind: 'numeric' | 'date'; monthly?: boolean; range: [number, number] }
   | { property: string; kind: 'values'; values: Term[] };
 
 /** The bins a histogram asks for: about twice the square root of the set, 8 to 40. */
@@ -66,6 +66,10 @@ export function numberText(x: number): string {
 export function brushCondition(b: Brush, v: string): string {
   if (b.kind === 'values') return `${v} IN (${b.values.map(toSparql).join(', ')})`;
   const [a, z] = b.range;
+  if (b.monthly) {
+    const month = `(YEAR(${v}) * 12 + MONTH(${v}) - 1)`;
+    return `${month} >= ${a} && ${month} < ${z}`;
+  }
   if (b.kind === 'date') return `YEAR(${v}) >= ${numberText(a)} && YEAR(${v}) < ${numberText(z)}`;
   return `${v} >= ${numberText(a)} && ${v} < ${numberText(z)}`;
 }
@@ -79,7 +83,7 @@ export function brushFilter(b: Brush): FacetFilter {
 
 /** The edges of a range facet's bins. */
 export function edgesOf(f: FacetAnswer): number[] {
-  const bins = f.bins ?? [];
+  const bins = f.months ?? f.bins ?? [];
   if (!bins.length) return [];
   return [...bins.map((b) => b.from), bins[bins.length - 1].to];
 }
@@ -103,7 +107,15 @@ export function facetsRequest(
   opts: { candidates?: boolean; at?: string } = {},
 ): FacetsRequest {
   const req: FacetsRequest = { within, facets: facets.slice(0, MAX_FACETS) };
-  if (brushes.length) req.filters = brushes.map(brushFilter);
+  const monthly = brushes.filter((b) => b.kind === 'date' && b.monthly);
+  if (monthly.length) {
+    req.within = {
+      query: `SELECT DISTINCT ?entity WHERE { ${explorePattern(within, monthly)} }`,
+      variable: 'entity',
+    };
+  }
+  const rest = brushes.filter((b) => !monthly.includes(b));
+  if (rest.length) req.filters = rest.map(brushFilter);
   if (opts.candidates) req.candidates = true;
   if (opts.at) req.at = opts.at;
   return req;
@@ -114,7 +126,12 @@ export function binsBrush(f: FacetAnswer, i: number, j: number): Brush | null {
   const bins = f.bins ?? [];
   const [a, z] = i <= j ? [i, j] : [j, i];
   if (!bins[a] || !bins[z] || (f.kind !== 'numeric' && f.kind !== 'date')) return null;
-  return { property: f.property, kind: f.kind, range: [bins[a].from, bins[z].to] };
+  return {
+    property: f.property,
+    kind: f.kind,
+    ...(f.months ? { monthly: true } : {}),
+    range: [bins[a].from, bins[z].to],
+  };
 }
 
 /** The bins a range brush covers, first and last, or null. */
@@ -136,6 +153,7 @@ export function brushedBins(f: FacetAnswer, b: Brush | undefined): [number, numb
 export function binLabel(f: FacetAnswer, i: number): string {
   const b = f.bins?.[i];
   if (!b) return '';
+  if (f.months) return monthLabel(b.from);
   const whole = Number.isInteger(b.from) && Number.isInteger(b.to);
   const to = whole ? b.to - 1 : b.to;
   if (whole && to === b.from) return fmt(b.from, f.kind === 'date');
@@ -153,6 +171,7 @@ export function brushText(b: Brush, name: string, label?: (t: Term) => string): 
     return `${name} is ${vals.length > 3 ? `${vals.slice(0, 3).join(', ')} and ${vals.length - 3} more` : vals.join(' or ')}`;
   }
   const [a, z] = b.range;
+  if (b.monthly) return `${name} from ${monthLabel(a)} to ${monthLabel(z - 1)}`;
   const whole = Number.isInteger(a) && Number.isInteger(z);
   return whole
     ? `${name} from ${fmt(a, b.kind === 'date')} to ${fmt(z - 1, b.kind === 'date')}`
@@ -218,7 +237,9 @@ export function inBrush(values: Term[], b: Brush): boolean {
   if (b.kind === 'values') return values.some((v) => b.values.some((w) => sameTerm(v, w)));
   const [a, z] = b.range;
   return values.some((v) => {
-    const x = b.kind === 'date' ? yearOf(v) : numberOf(v);
+    let x = b.kind === 'date' ? yearOf(v) : numberOf(v);
+    if (b.monthly && x != null && v.type === 'literal')
+      x = x * 12 + Number(/^\s*-?\d+-(\d{2})-/.exec(v.value)?.[1]) - 1;
     return x !== null && x >= a && x < z;
   });
 }
@@ -420,3 +441,55 @@ export const KIND_LABEL: Record<FacetKind, string> = {
   date: 'year',
   values: 'values',
 };
+
+function monthLabel(n: number) {
+  const year = Math.floor(n / 12);
+  return `${year}-${String(n - year * 12 + 1).padStart(2, '0')}`;
+}
+
+function explorePattern(set: FacetSetSpec, brushes: Brush[]) {
+  if ('query' in set) throw Error('Monthly bins require a class or a set of nodes.');
+  const base =
+    'class' in set
+      ? `?entity a ${sparqlIri(set.class)} .`
+      : `VALUES ?entity { ${set.nodes.map(sparqlIri).join(' ')} }`;
+  return [
+    base,
+    ...brushes.map(
+      (b, i) =>
+        `FILTER EXISTS { ?entity ${sparqlIri(b.property)} ?f${i} . FILTER(${brushCondition(b, '?f' + i)}) }`,
+    ),
+  ].join('\n');
+}
+
+/** Count distinct entities, omitting the facet's own brush as the facets route does. */
+export function monthQuery(set: FacetSetSpec, brushes: Brush[], property: string) {
+  return `SELECT ?month (COUNT(DISTINCT ?entity) AS ?n) WHERE {
+    ${explorePattern(
+      set,
+      brushes.filter((b) => b.property !== property),
+    )}
+    ?entity ${sparqlIri(property)} ?date .
+    BIND(YEAR(?date)*12 + MONTH(?date) - 1 AS ?month)
+    FILTER(BOUND(?month))
+  } GROUP BY ?month LIMIT 25`;
+}
+
+export function refineMonths(f: FacetAnswer, counts: Map<number, number>) {
+  const years = f.bins;
+  if (!years?.length) return;
+  const first = years[0].from * 12,
+    length = years.at(-1)!.to * 12 - first;
+  if (
+    length < 1 ||
+    length > 24 ||
+    [...counts.keys()].some((k) => !Number.isInteger(k) || k < first || k >= first + length)
+  )
+    return;
+  f.months = years;
+  f.bins = Array.from({ length }, (_, i) => ({
+    from: first + i,
+    to: first + i + 1,
+    count: counts.get(first + i) ?? 0,
+  }));
+}

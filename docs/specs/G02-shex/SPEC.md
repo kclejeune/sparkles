@@ -1623,6 +1623,10 @@ design remains part of its original record.
 
 ## Outcome
 
+The dataset editor saves SHACL and ShEx guards together in format 4. Each
+guard keeps its own source, mode, baseline and limits. Editing preserves the
+installed order and allows either guard to be removed.
+
 ShExC, ShExJ and ShExR validation, persisted typing and incremental write guards are available within the supported language subset. [Item 54](OUTCOME.md#guards-schema-sources-and-cli-controls) adds combined SHACL and ShEx guards, graph and file schema composition, and CLI outbound controls. Pre-Wave D hardening checks reverse dependency offsets before allocation, enforces two-state reader limits (`9483d06bd`), and verifies simultaneous selector and inverse-path edits against full validation (`56682ff10`).
 
 See the [delivery record](OUTCOME.md#outcome) for implementation departures,

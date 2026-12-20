@@ -5,6 +5,7 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
+  import { keymap, matches } from '$lib/keymap';
   import { launcher, useCommands, useProvider } from '$lib/launcher.svelte';
   import { askThread, useAskContext } from '$lib/ask-thread.svelte';
   import { branchProvider } from '$lib/palette.svelte';
@@ -76,6 +77,9 @@
   import PlanView from '$components/PlanView.svelte';
   import ResultMap from '$components/ResultMap.svelte';
   import Modal from '$components/Modal.svelte';
+  import LiveQuery from '$components/LiveQuery.svelte';
+  let liveOpen = $state(false);
+  import { rowExplanations, rowWhyContext } from '$lib/result-why';
   import ResultTable from '$components/ResultTable.svelte';
   import ValidTime from '$components/ValidTime.svelte';
   import { clearTemporalInputs, temporalInputs } from '$lib/temporal';
@@ -159,6 +163,7 @@
     | { state: 'error' };
   type View = 'table' | 'graph' | 'map' | 'facets' | 'plan' | 'pattern' | 'raw' | 'explain';
   type Outcome = {
+    queryId?: string;
     status: 'running' | 'done' | 'error';
     ds: string;
     /** The branch it ran on (null: `main`). */
@@ -728,9 +733,10 @@
   /** `reasoningProfile=` of the selector's demand or auto mode. */
   const profileFor = (r: api.Reasoning | null | undefined): api.QueryTimeProfile | undefined =>
     (r === 'demand' || r === 'auto') && reasoningProfile ? reasoningProfile : undefined;
-  /** The materialized-inference flag of the endpoints that take only `true` or `false`. */
-  const inferencesOf = (r: api.Reasoning | null | undefined): boolean | undefined =>
-    r === false ? false : r === true || r === 'materialized' ? true : undefined;
+  function helperSettings() {
+    const reasoning = reasoningFor();
+    return { reasoning, reasoningProfile: profileFor(reasoning) };
+  }
 
   let lastBranch = app.queryBranch;
   $effect(() => {
@@ -1037,7 +1043,7 @@
       try {
         checked = await askApi.checkQuery(onBranch(name, branch), src.query, {
           terms: true,
-          reasoning: inferencesOf(reasoningFor(name)),
+          ...helperSettings(),
           signal: savedReads.signal('save'),
         });
       } catch {
@@ -1290,11 +1296,11 @@
       toasts.push('error', 'Invalid At', (e as Error).message);
       return null;
     }
-    const reasoning = inferencesOf(reasoningFor(name));
+
     return {
       ...(at ? { at } : {}),
       ...(branch ? { branch } : {}),
-      ...(reasoning != null ? { reasoning } : {}),
+      ...helperSettings(),
       maxRows: limit,
     };
   }
@@ -1350,7 +1356,7 @@
       tabs.find((x) => x.id === tabId) === tab;
     let diagnosis: askApi.Diagnosis | undefined;
     const started = performance.now();
-    const reasoning = reasoningFor(name);
+    const { reasoning, reasoningProfile } = helperSettings();
     const id = tabId;
     const t = () => tabs.find((x) => x.id === id);
     const q = () => t()?.ask;
@@ -1400,6 +1406,7 @@
               startedAt: started,
               elapsed: performance.now() - started,
               reasoning,
+              reasoningProfile,
             };
             if (cols) gCols = cols;
             else autoPickColumns(res);
@@ -1696,7 +1703,7 @@
       const result = await askApi.checkQuery(dsTarget, text, {
         terms: true,
         explain: true,
-        reasoning: inferencesOf(reasoningFor(dsName)),
+        ...helperSettings(),
         at,
       });
       next = { text, result };
@@ -1746,7 +1753,7 @@
       const result = await askApi.checkQuery(onBranch(name, branchParam(h.branch ?? '')), h.query, {
         terms: true,
         explain: true,
-        reasoning: inferencesOf(reasoningFor(name)),
+        ...helperSettings(),
         ...(h.atCommit != null ? { atCommit: h.atCommit } : {}),
       });
       if (isNotAQuery(result)) {
@@ -2168,6 +2175,9 @@
           const i = progress.push({ rows: 0, bytes: 0 }) - 1;
           return api.queryWithReplay(target, stored ?? text, {
             ...o,
+            onQueryId(id) {
+              if (i === 0 && owns()) outcomes[tabId].queryId = id;
+            },
             preview: {
               rows: runLimit,
               bytes: RESULT_BYTES,
@@ -2336,7 +2346,8 @@
     let next: EmptyDiagnosis;
     try {
       const d = await askApi.diagnoseQuery(dsTarget, text, {
-        reasoning: inferencesOf(reasoning),
+        reasoning,
+        reasoningProfile: outcomes[tabId].reasoningProfile,
         at,
       });
       next = { state: 'done', d };
@@ -3195,7 +3206,7 @@
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const el = e.target as HTMLElement | null;
     if (el?.closest?.('input, select, textarea, .cm-editor, .gpaths')) return;
-    if (e.key === 'P' && e.shiftKey) {
+    if (matches(e, 'query.paths')) {
       e.preventDefault();
       openPaths();
       return;
@@ -3231,7 +3242,10 @@
       edges: drawnGraph.edges
         .filter((e) => e.change !== 'removed')
         .map((e) => ({ id: e.id, source: e.source, target: e.target, triple: e.triple })),
-      reasoning: (!!info?.reasoning && o.reasoning !== false) || !!info?.rdfs,
+      reasoning:
+        o.reasoning !== false &&
+        !!(info?.reasoning || info?.rdfs || o.reasoning || o.result.derivation),
+      readOptions: { reasoning: o.reasoning ?? undefined, reasoningProfile: o.reasoningProfile },
       // a result's triples need not be in the data, so they are read with reasoning too
       verify: true,
       label: (id) => drawnGraph.nodes.find((n) => n.id === id)?.label ?? id,
@@ -3381,7 +3395,7 @@
       id: 'query.run',
       label: 'Run query',
       icon: 'play',
-      shortcut: 'Mod+Enter',
+      shortcut: keymap['query.run'],
       keywords: ['execute'],
       active: () => canRun(paletteSource) && !!active.query.trim(),
       run: () => runCommand(paletteSource),
@@ -3390,7 +3404,7 @@
       id: 'query.format',
       label: 'Format query',
       icon: 'wand',
-      shortcut: 'Shift+Alt+F',
+      shortcut: keymap['query.format'],
       keywords: ['pretty print', 'indent', 'tidy'],
       active: () => !!active.query.trim(),
       run: () => formatQuery(),
@@ -3416,16 +3430,23 @@
       id: 'query.history',
       label: 'Show or hide history',
       icon: 'clock',
-      shortcut: 'H',
+      shortcut: keymap['query.history'],
       keywords: ['time slider', 'commits'],
       active: () => !!ds,
       run: toggleTime,
     },
     {
+      id: 'query.paths',
+      label: 'Find paths in result graph',
+      shortcut: keymap['query.paths'],
+      active: () => outcome?.view === 'graph',
+      run: () => openPaths(),
+    },
+    {
       id: 'query.pattern',
       label: 'Show or hide the pattern pane',
       icon: 'graph',
-      shortcut: 'Alt+P',
+      shortcut: keymap['query.pattern'],
       keywords: ['visual query'],
       run: () => (patternOpen ? void (patternOpen = false) : togglePattern('page')),
     },
@@ -3478,19 +3499,13 @@
         return;
       }
       // Alt+P outside the editor (whose own keymap has it): the pane, or back to the editor
-      if (
-        e.altKey &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        e.code === 'KeyP' &&
-        !el?.closest?.('.cm-editor')
-      ) {
+      if (matches(e, 'query.pattern') && !el?.closest?.('.cm-editor')) {
         e.preventDefault();
         void togglePattern(el?.closest?.('.ppane') ? 'pane' : 'page');
         return;
       }
       if (
-        (e.key === 'h' || e.key === 'H') &&
+        matches(e, 'query.history') &&
         !e.metaKey &&
         !e.ctrlKey &&
         !e.altKey &&
@@ -3936,7 +3951,7 @@
           <button
             class="btn sm"
             aria-pressed={askThread.open}
-            title="Ask a question beside the editor (Shift+A)"
+            title="Ask a question beside the editor ({keymap['ask.open']})"
             onmousedown={(e) => {
               if (!askThread.open) e.preventDefault();
             }}
@@ -3950,7 +3965,7 @@
           class="btn sm"
           aria-pressed={patternOpen}
           aria-label="Pattern"
-          title="Show the query's pattern beside the editor (Alt+P)"
+          title="Show the query's pattern beside the editor ({keymap['query.pattern']})"
           onclick={() => (patternOpen ? (patternOpen = false) : void togglePattern('page'))}
         >
           <Icon name="graph" size={13} /><span class="lbl">Pattern</span>
@@ -3960,7 +3975,7 @@
             class="btn sm format"
             onclick={() => formatQuery()}
             disabled={!active.query.trim() || formatting}
-            title="Format (Shift+Alt+F)"
+            title="Format ({keymap['query.format']})"
           >
             <Icon name="wand" size={14} /><span class="lbl">Format</span>
           </button>
@@ -4011,6 +4026,13 @@
         >
           <Icon name="plan" size={14} /> Explain
         </button>
+        {#if ds && !branch && !app.queryAt && !timeOpen && !reasoningMode && !activeStored && (kind === 'SELECT' || kind === 'ASK')}
+          <button
+            class="btn sm"
+            title="Watch this query on main at the dataset defaults"
+            onclick={() => (liveOpen = true)}>Live</button
+          >
+        {/if}
         {#if explaining[activeId]}
           <button class="btn sm danger" onclick={() => explaining[activeId]?.abort()}
             >Cancel Explain</button
@@ -4476,7 +4498,8 @@
             <span class="row faint"
               ><span class="spinner"></span> Running {fmtMs(
                 now - (outcome.runningSince ?? outcome.startedAt),
-              )}{#if outcome.progress}
+              )}{#if outcome.queryId}
+                · {outcome.queryId}{/if}{#if outcome.progress}
                 · {fmtInt(outcome.progress.rows)} rows · {fmtBytes(
                   outcome.progress.bytes,
                 )}{/if}</span
@@ -4868,6 +4891,19 @@
               <ResultTable
                 {...tableScope}
                 vars={r.vars ?? []}
+                why={!shownDiff ? rowExplanations(r.meta.plan, r.vars ?? []) : undefined}
+                onwhy={(triple, opener) =>
+                  (whyTarget = {
+                    kind: 'triple',
+                    triple,
+                    context: rowWhyContext(
+                      outcome?.reasoning,
+                      outcome?.reasoningProfile ?? outcome?.evidence?.profile,
+                    ),
+                    opener,
+                    past: !!r.at?.historical,
+                    badge: activeRuleBadge ?? 'Query result',
+                  })}
                 rows={shownDiff ? shownDiff.rows : (r.rows ?? [])}
                 marks={shownDiff?.marks}
                 {prefixes}
@@ -4975,7 +5011,7 @@
                   <button
                     class="btn sm"
                     aria-pressed={pathsOpen}
-                    title="Find paths between two entities (Shift+P)"
+                    title="Find paths between two entities ({keymap['query.paths']})"
                     onclick={() => (pathsOpen ? closePaths() : openPaths())}
                     ><Icon name="route" size={13} /> Paths</button
                   >
@@ -5182,7 +5218,8 @@
                 at={tableScope.at ?? ''}
                 {prefixes}
                 drawn={facetDrawn}
-                reasoning={inferencesOf(outcome.reasoning)}
+                reasoning={outcome.reasoning}
+                reasoningProfile={outcome.reasoningProfile}
                 onmatch={facetMatch}
                 onapply={applyFacets}
               >
@@ -5427,6 +5464,13 @@
     {/if}
   {/if}
 {/snippet}
+
+<Modal bind:open={liveOpen} title="Live results on main" width={800}>
+  {#if ds}{#key JSON.stringify([ds, activeId, active.query])}<LiveQuery
+        name={ds}
+        query={active.query}
+      />{/key}{/if}
+</Modal>
 
 <Modal
   bind:open={saveOpen}

@@ -33,6 +33,8 @@
     cited,
     highlight = null,
     onhover,
+    why,
+    onwhy,
     marks,
   }: {
     /** Dataset and branch, and immutable state of the result to label. */
@@ -50,6 +52,9 @@
     cited?: ReadonlySet<number>;
     /** A row to scroll to and highlight (0-based). */
     highlight?: { row: number } | null;
+    /** Derived triples grounded by the bindings of this row. */
+    why?: (row: (Term | null)[]) => import('$lib/why').WhyTriple[];
+    onwhy?: (triple: import('$lib/why').WhyTriple, opener: HTMLElement) => void;
     /** The row under the pointer (0-based), or null when it leaves the rows. */
     onhover?: (row: number | null) => void;
     /**
@@ -177,7 +182,7 @@
       for (const iri of rows[i].flatMap(termIris)) batch.want(iri);
     }
   });
-  const rnWidth = $derived(Math.max(44, String(rows.length).length * 8 + 20));
+  const rnWidth = $derived(Math.max(44, String(rows.length).length * 8 + 20) + (why ? 88 : 0));
   const CHG_W = 34;
   const chgWidth = $derived(marks ? CHG_W : 0);
   const template = $derived(
@@ -346,6 +351,7 @@
     <div class="window" style:transform="translateY({start * ROW_H}px)">
       {#each visible as ri, k (ri)}
         {@const row = rows[ri]}
+        {@const targets = why?.(row) ?? []}
         <div
           class="tr"
           class:odd={(start + k) % 2 === 1}
@@ -359,6 +365,28 @@
           data-ri={ri}
         >
           <div class="cell rn" class:cited={cited?.has(ri)} role="rowheader">
+            {#if targets.length === 1}
+              <button class="btn sm ghost" onclick={(e) => onwhy?.(targets[0], e.currentTarget)}
+                >Why?</button
+              >
+            {:else if targets.length > 1}
+              <select
+                class="select sm"
+                style="max-width:82px"
+                aria-label="Why? Row {ri + 1}"
+                onchange={(e) => {
+                  const el = e.currentTarget;
+                  const index = Number(el.value);
+                  el.value = '';
+                  onwhy?.(targets[index], el);
+                }}
+              >
+                <option value="" disabled selected>Why?</option>
+                {#each targets as t, i}<option value={i}
+                    >{[t.s, t.p, t.o].map((x) => toSparql(x)).join(' ')}</option
+                  >{/each}
+              </select>
+            {/if}
             {#if cited?.has(ri)}<span class="cite-mark" title="Cited by the summary">◂</span
               >{/if}{ri + 1}
           </div>

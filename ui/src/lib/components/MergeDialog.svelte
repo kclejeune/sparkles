@@ -103,7 +103,8 @@
       open = false;
       onmerged?.(r);
     } catch (e) {
-      if (e instanceof api.ApiError && e.code === 'merge-conflict') openPage();
+      if (e instanceof api.ApiError && (e.code === 'merge-conflict' || e.code === 'gate-failed'))
+        openPage();
       else if (e instanceof api.ApiError && e.code === 'head-moved') {
         note = `${source} or ${target} changed since the preview. Check the new preview and merge again.`;
         void load();
@@ -123,6 +124,9 @@
       </select>
     </label>
 
+    {#if targets.find((b) => b.name === target)?.protected}
+      <button class="btn sm" onclick={openPage}>Review gate and merge options</button>
+    {/if}
     {#if loading && !preview}
       <p class="faint row"><span class="spinner"></span> Comparing the branches…</p>
     {:else if error}

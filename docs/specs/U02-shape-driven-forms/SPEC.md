@@ -255,11 +255,21 @@ validation. The form adds nothing there.
 
 ### 2.7 Concurrent changes
 
-The form remembers the values it loaded for each field. A save sends them as the
-expected values of the fields it changes. When another commit changed one of those
-fields meanwhile, the save fails with `409 form-conflict` and the fields. The form then
-shows, per field, the value it loaded, the value now stored and the person's value, and
-the person picks one. Changes to fields the person did not touch never conflict.
+The form sends the loaded values of each changed field as its expectations.
+Checks and saves on the opened branch also send the model ETag in `If-Match`.
+A session branch created on the first save has no matching main branch revision,
+so a redirected edit uses field expectations alone.
+
+After a `412`, an unscoped resource form checks the same edits against the latest
+revision of the same branch. If no edited field conflicts, it keeps the edits and
+shows the refreshed preview. A refused write needs another press of **Save**.
+A graph-scoped form, an explicit revision pin or a different branch identity
+requires a reload.
+
+A check can report overlapping fields, and a save can return them in
+`409 form-conflict`. The form shows the loaded, stored and edited values for
+each field, including fields hidden by a change of alternative. Each choice
+updates the expected values for the next conditional save.
 
 ### 2.8 Empty and error states
 
@@ -452,9 +462,9 @@ ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
   terms.
 - **Parsing shapes in the browser.** The UI ships no RDF parser for Turtle and SHACLC, and
   `sparkles-shacl` already resolves targets and paths. The browser gets a resolved model.
-- **Conditional saves on the dataset's entity tag (`If-Match`).** Any commit to the
-  dataset would fail a save, even one to another resource. Field expectations conflict
-  only on real overlaps.
+- **Using the entity tag as the only conflict check.** An unrelated commit also
+  changes the tag. Field expectations let an unscoped form distinguish a concurrent
+  edit of the same field from a change elsewhere on the branch.
 - **A separate review page for form edits.** The merge page already shows a branch's
   changes and conflicts, and two review flows would diverge.
 - **Using a form library that interprets shapes.** The forms must follow Sparkles' grants,
@@ -490,7 +500,7 @@ capabilities and remaining work are described by the spec status and Outcome.
 - **Rejected** (spec §9):
   - SPARQL Update text generated in the browser;
   - parsing shapes in the browser;
-  - conditional saves on the dataset's entity tag;
+  - relying solely on the entity tag to detect field conflicts;
   - a separate review page for form edits;
   - a third-party library that interprets shapes.
 
@@ -516,7 +526,15 @@ describes this phase.
 The model describes node-level `sh:or` and `sh:xone` choices whose branches have
 property fields. Each option retains its constraints and refers to the ordinary fields
 by ID. A single change can remove values from one option and add values to another.
-Browser selection and checks remain under item 612. Nested values through complex
+The browser checks the selected fields and the unconditional constraints together.
+Switching choices sends removals and additions in one change set. Values in graphs
+named by blank nodes remain visible and read-only. Both scoped and unscoped
+forms send the model ETag for checks and saves on the opened branch. An automatic
+redirect to a session branch uses field expectations because the main branch tag
+cannot identify the destination. An unscoped resource form rechecks stale edits on
+the same branch and retains them when another commit changed unrelated fields.
+[Concurrent changes](#27-concurrent-changes) describes conflict resolution.
+Nested values through complex
 paths and the remaining target and query producers belong to items 613 and 615. Strict
 physical reader admission uses the bounded-read preparation work of item 395, and the
 discovery allowance is not a total SHACL heap limit.

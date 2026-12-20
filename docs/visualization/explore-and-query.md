@@ -12,6 +12,10 @@ Sparkles pairs a SPARQL editor with branch/time/limit **Options**, a synced visu
 
 ![The Pattern pane maps the company, name and optional home of each regional head to the SPARQL and its seven result rows.](../images/pattern.png)
 
+**Live** opens a WebSocket preview for a SELECT or ASK query on main with
+the dataset defaults. Closing the preview ends the subscription. The dataset
+page also opens a live query from a view definition.
+
 ### Graph answers and reruns
 
 Graph results include statement graphs in tables, history diffs, and graph views. **Raw** previews up to 500 rows; **Save received JSON** exports browser-received rows up to the display limit; N-Quads, TriG, and JSON-LD preserve named graphs.
@@ -22,9 +26,17 @@ Format export buttons rerun the original request without the display limit at th
 
 Select **Off**, **Demand**, **Materialized**, **Auto**, or **Dataset default** beside **Explain** on read queries (updates omit the selector). **Auto** uses compatible fresh inferences (or stale when configured) and derives the rest on demand; **Explain** inspects plans without execution, and **QL Rewrite Inspector** lists axioms outside OWL 2 QL.
 
+Ask checks, empty-result diagnosis, facets and graph lenses use the selected
+reasoning mode and profile. A result row offers **Why?** when its bindings
+identify a triple in a derivation step. The panel opens on that triple.
+
 [Query syntax](../querying/README.md#sparql-queries-and-updates) · [Reasoning modes](../reasoning/README.md)
 
 ## Explore
+
+The branch selector applies to the graph, map and facets. Changing branches
+clears the comparison and selection. Date facets spanning at most two calendar
+years show distinct entity counts by month.
 
 Sparkles renders resource neighbourhoods, vector neighbours, `text:query` hits, and nearby features in Explore using sigma.js WebGL and ForceAtlas2 (`L` list view; Cytoscape fallback without WebGL; [spec](../specs/U06-large-graph-rendering.md), [USAGE.md](../USAGE.md#the-explore-overview)). The canvas holds 100,000 nodes under a 5,000-node draw budget (WebGL past 1,000 visible nodes), groups >25 fan-out predicates into paged nodes, and filters locally via **Filters** (`Shift+G`).
 

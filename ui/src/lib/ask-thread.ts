@@ -54,7 +54,8 @@ export type ThreadTurn = {
   /** The state a page pinned the turn to (`at`), for asking it again. */
   readAt?: string;
   context?: Turn[];
-  reasoning?: boolean;
+  reasoning?: import('./api').Reasoning;
+  reasoningProfile?: import('./api').QueryTimeProfile;
   maxRows?: number;
   run?: boolean;
   /** Head fallback rows cannot substantiate the original answer's citations. */

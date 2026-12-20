@@ -8,7 +8,8 @@
 // search of `GET /$/ontology/{ds}/search` (lib/entity-search.ts), and the palette's own
 // sources and commands (lib/palette.svelte.ts).
 
-import { onMount } from 'svelte';
+import { onMount, tick } from 'svelte';
+import { keymap, matches, type Binding } from './keymap';
 
 /** One row of the launcher's list. */
 export interface LauncherItem {
@@ -309,7 +310,11 @@ export function isLauncherKey(e: KeyLike): boolean {
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k')
     return true;
   return (
-    e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey && !isTypingTarget(e.target ?? null)
+    e.key === keymap['search.page'] &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.altKey &&
+    !isTypingTarget(e.target ?? null)
   );
 }
 
@@ -330,4 +335,44 @@ export function highlightParts(
   }
   if (at < text.length) out.push({ text: text.slice(at), hit: false });
   return out;
+}
+
+/** Register each binding once for both the keyboard and the launcher. */
+export function useKeymap(
+  commands: (Omit<LauncherCommand, 'shortcut' | 'run'> & {
+    id: Binding;
+    run: () => void;
+    accepts?: (e: KeyboardEvent) => boolean;
+  })[],
+) {
+  useCommands(() => commands.map((c) => ({ ...c, shortcut: keymap[c.id] })));
+  onMount(() => {
+    function keydown(e: KeyboardEvent) {
+      if (
+        e.repeat ||
+        launcher.open ||
+        document.querySelector('dialog[open]') ||
+        isTypingTarget(e.target)
+      )
+        return;
+      const command = commands.find(
+        (c) => matches(e, c.id) && (!c.active || c.active()) && (!c.accepts || c.accepts(e)),
+      );
+      if (command) {
+        e.preventDefault();
+        command.run();
+      }
+    }
+    document.addEventListener('keydown', keydown);
+    return () => document.removeEventListener('keydown', keydown);
+  });
+}
+
+/** Open the search surface first, then focus its input once Svelte mounts it. */
+export function useSearchField(selector: string, open?: () => void | Promise<void>) {
+  usePageSearch(() => {
+    const focus = () => document.querySelector<HTMLElement>(selector)?.focus();
+    if (!open && !document.querySelector(selector)) return false;
+    void Promise.resolve(open?.()).then(tick).then(focus);
+  });
 }

@@ -99,6 +99,20 @@
     await auth.ensure();
     await refresh();
   });
+  import { useCommands, useSearchField } from '$lib/launcher.svelte';
+  let search = $state('');
+  useSearchField('#token-search');
+  useCommands(() => [
+    { id: 'tokens.refresh', label: 'Refresh API tokens', run: refresh },
+    {
+      id: 'tokens.new',
+      label: 'New token',
+      active: () => !!auth.who?.canMintTokens,
+      run: () => {
+        createOpen = true;
+      },
+    },
+  ]);
 </script>
 
 <svelte:head><title>API tokens | Sparkles</title></svelte:head>
@@ -113,6 +127,14 @@
       </p>
     </div>
     <PageActions>
+      <input
+        id="token-search"
+        type="search"
+        aria-label="Search tokens"
+        placeholder="Search tokens"
+        class="input"
+        bind:value={search}
+      />
       {#if admin}
         <label class="form-row">
           <input type="checkbox" bind:checked={showAll} onchange={refresh} /> All tokens
@@ -150,7 +172,9 @@
           </tr>
         </thead>
         <tbody>
-          {#each tokens as t (t.id)}
+          {#each tokens.filter((t) => [t.name, t.id, t.owner].some((x) => x
+                ?.toLowerCase()
+                .includes(search.trim().toLowerCase()))) as t (t.id)}
             <tr>
               <td>
                 <strong>{t.name}</strong>

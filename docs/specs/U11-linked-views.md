@@ -510,8 +510,7 @@ with a GPU.
 Phase 3. The frame times above were measured in software rendering on a busy machine and
 are not a published figure. The layout of 20,000 distinct arcs runs on the main thread and
 takes about 100 to 220 ms, which is felt as a pause after a zoom, and moving it to a worker
-is a later option. Explore's map reads the dataset and not a branch, because Explore itself
-has no branch selector. In compare mode with a branch, the nodes that only the other branch
+is a later option. Explore's map follows the branch selected in Explore. In compare mode with a branch, the nodes that only the other branch
 had are listed as not located. On the query page, the entities that only removed rows use are
 located at the state of the left side, and an entity that moved between the two states is
 drawn at its current position. The lookup that offers the Map tab to a result of plain
@@ -639,13 +638,12 @@ graph tab from a map and from the query page's facets, the empty state and A10 a
 with taps. The mock counts the facets with the route's queries through oxigraph.
 `ui/tests/e2e/facets.spec.ts` runs A3 and A5 against a real server.
 
-**Limits.** Date facets count whole years, so a set whose dates fall within one year gets
-one bin. At a phone's width Explore's facets sit below the graph and the page scrolls to
+**Limits.** Explore refines short date spans to monthly counts of distinct entities.
+Query result facets retain year bins. At a phone's width Explore's facets sit below the graph and the page scrolls to
 them, rather than in a full-screen tab of their own. A query set runs again inside each of
 the route's counts, which costs one run of the query per count until the answer is cached,
 and the route was not measured on a set near its 1,000,000 cap. The candidates are an
-estimate from 1,000 entities. Explore's facets read the dataset and not a branch, as its
-map does. Brushes on several values of one property use `IN`, which compares literals by
+estimate from 1,000 entities. Explore's facets and map share the selected branch. Brushes on several values of one property use `IN`, which compares literals by
 value where the bar list counts terms, so two spellings of one number would count apart
 but filter together. Open question 3, facets of IRI values by the class of the value, is
 still open. The panel keeps its brushes while it stays open on one set. In Explore a new
@@ -813,8 +811,6 @@ marks the Node.js and JVM bindings as planned.
 #### Developer ecosystem and UI workstream
 
 These phases belong to [ROADMAP](../ROADMAP.md) item 468, the developer ecosystem and UI workstream. Each phase gets its own numbered item when it is ready to start.
-
-**Explore branch selector.** Let the graph, path finder, lenses, Why? panel, map and facets read a chosen branch. U09, U10 and U11 all record that Explore reads only `main`. It depends on item 140.
 
 **Relationship facets by value class.** Facet IRI-valued properties by the class of the value, with a budget per facet. Entity browsing needs relationship facets.
 

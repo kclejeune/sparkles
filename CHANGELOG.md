@@ -14,6 +14,15 @@
 - Stored template runs preserve lookup blank nodes and use sorted runs for
   replacement. Long writes return a task to callers with full branch access.
   Administrators of the selected branch can cancel the task.
+- The dataset page manages views, streams live results, cancels running queries
+  and manages durable jobs and deliveries. Administrators can configure inference
+  inputs, imports, RDFS on read, branch gates and combined SHACL and ShEx guards.
+- Forms check node alternatives and commit preconditions, preserve read-only
+  blank graph values and save changes together. Fix previews check the selected
+  focus node. Merge overrides name the blocking checks and both branch heads.
+- Query helpers retain reasoning settings and result rows link to explanations.
+  Explore selects branches and counts short date spans by month. Page commands
+  share keyboard bindings with the command palette.
 - Git sync supports exclusive per-dataset repository roots, limits new webhook
   deliveries per remote and keeps the newest queued delivery for each ref.
   Imports compare graphs incrementally, and fast-forward checks fold repeated

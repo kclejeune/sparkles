@@ -44,6 +44,7 @@ export function limiter(n = IN_FLIGHT): Limiter {
 
 /** Where and how the lens queries read: the canvas's dataset (with its branch) and state. */
 export type ReadContext = {
+  readOptions?: Pick<api.QueryOptions, 'reasoning' | 'reasoningProfile'>;
   ds: string;
   at?: string;
   signal?: AbortSignal;
@@ -64,6 +65,7 @@ async function run(ctx: ReadContext, sparql: string, extra: api.QueryOptions = {
       send: ROWS,
       ...(ctx.at ? { at: ctx.at } : {}),
       signal: ctx.signal,
+      ...(extra.reasoning == null ? ctx.readOptions : {}),
       ...extra,
     });
     if (rows.length >= ROWS)

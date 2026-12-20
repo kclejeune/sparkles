@@ -53,6 +53,14 @@
   import DiffLines from './DiffLines.svelte';
   import FormField from './FormField.svelte';
   import Icon from './Icon.svelte';
+  import NodeOptions from './NodeOptions.svelte';
+  import {
+    conflictField,
+    initialOptions,
+    optionFields,
+    optionChecks,
+    type Selection,
+  } from '$lib/node-options';
   import NodeFields from './NodeFields.svelte';
   import TermView from './TermView.svelte';
 
@@ -111,7 +119,7 @@
   let nodes = $state<Record<string, FormNode>>({});
   let newNodes = 0;
   let message = $state('');
-  let check = $state<{ answer: FormCheckAnswer; key: string } | null>(null);
+  let check = $state<{ answer: FormCheckAnswer; key: string; saveAgain?: boolean } | null>(null);
   let checking = $state(false);
   let checkError = $state<string | null>(null);
   let saving = $state(false);
@@ -127,10 +135,38 @@
 
   const STATE_MSG = 'This form cannot be saved.';
 
+  let picks = $state<Selection>({});
+  let stale = $state(false);
+  const selected = $derived(model ? optionFields(model, picks['']) : []);
+  function choose(key: string, index: number, option: number) {
+    const node = key ? nodes[key] : model;
+    if (!node || !model) return;
+    const before = optionFields(node, picks[key]);
+    picks[key][index] = option;
+    const after = optionFields(node, picks[key]);
+    for (const f of before) {
+      if (!f.editable || after.some((x) => x.id === f.id)) continue;
+      const id = fieldKey(key, f.id);
+      entries[id] = entries[id].filter((e) => e.readOnly);
+    }
+    for (const f of after) {
+      const id = fieldKey(key, f.id);
+      if (!entries[id].length) entries[id] = entriesOf({ ...f, values: [] }, model);
+      else if (widgetOf(f) !== before.find((x) => x.id === f.id)?.widget)
+        entries[id] = entries[id].map((e) => entryOf(e.term, widgetOf(f), e.label, e.readOnly));
+    }
+    confirmed = null;
+    check = null;
+  }
+  function failure(e: unknown) {
+    if (e instanceof api.ApiError && e.status === 412) {
+      stale = true;
+      return 'The branch changed. Reload the form before saving.';
+    }
+    return api.errorMessage(e);
+  }
   /** The widget of each field, by id. */
-  const widgets = $derived(
-    Object.fromEntries((model?.fields ?? []).map((f) => [f.id, widgetOf(f)])),
-  );
+  const widgets = $derived(Object.fromEntries(selected.map((f) => [f.id, widgetOf(f)])));
 
   function entriesOf(f: Field, m: Pick<FormModel, 'editable'>): Entry[] {
     const w = widgetOf(f);
@@ -172,16 +208,28 @@
         ...(shapes ? { shapes } : {}),
       });
       if (c !== ctl) return;
+      stale = false;
+      saveError = checkError = null;
+      picks = { '': initialOptions(m) };
       model = m;
       onmodel?.(m);
       const es: Record<string, Entry[]> = Object.fromEntries(
-        m.fields.map((f) => [f.id, entriesOf(f, m)]),
+        m.fields.map((f) => [f.id, entriesOf(selected.find((x) => x.id === f.id) ?? f, m)]),
       );
       const ns: Record<string, FormNode> = {};
       for (const n of m.nestedNodes ?? []) {
         if (n.term.type !== 'bnode') continue;
-        ns[n.term.value] = { key: n.term.value, term: n.term, fields: n.fields, isNew: false };
-        for (const f of n.fields) es[fieldKey(n.term.value, f.id)] = entriesOf(f, m);
+        ns[n.term.value] = {
+          key: n.term.value,
+          term: n.term,
+          fields: n.fields,
+          alternatives: n.alternatives,
+          isNew: false,
+        };
+        picks[n.term.value] = initialOptions(n);
+        const active = optionFields(n, picks[n.term.value]);
+        for (const f of n.fields)
+          es[fieldKey(n.term.value, f.id)] = entriesOf(active.find((x) => x.id === f.id) ?? f, m);
       }
       nodes = ns;
       entries = es;
@@ -239,10 +287,11 @@
   /** The browser's problems, by field (editable fields only: the others do not change). */
   /** The fields the form shows by key: the root's, and those of reachable children. */
   const liveFields = $derived.by(() => {
-    const out: [string, Field][] = (model?.fields ?? []).map((f) => [f.id, f]);
+    const out: [string, Field][] = selected.map((f) => [f.id, f]);
     if (model)
       for (const r of reachable(model, current, nodes))
-        for (const f of r.node.fields) out.push([fieldKey(r.node.key, f.id), f]);
+        for (const f of optionFields(r.node, picks[r.node.key]))
+          out.push([fieldKey(r.node.key, f.id), f]);
     return out;
   });
   const problems = $derived.by(() => {
@@ -254,6 +303,25 @@
         if (e.error) ps.push({ index: i, message: e.error });
       });
       if (ps.length) out[key] = ps;
+    }
+    if (model && editable) {
+      for (const [key, node] of [
+        ['', model] as const,
+        ...reachable(model, current, nodes).map((r) => [r.node.key, r.node] as const),
+      ]) {
+        const { checks, ambiguous } = optionChecks(node, picks[key], key, current);
+        for (const f of checks) {
+          const id = fieldKey(key, f.id);
+          for (const p of checkField(f, current[id] ?? []))
+            if (!out[id]?.some((x) => x.index === p.index && x.message === p.message))
+              (out[id] ??= []).push(p);
+        }
+        for (const id of ambiguous)
+          (out[id] ??= []).push({
+            index: null,
+            message: 'matches more than one sh:xone alternative',
+          });
+      }
     }
     return out;
   });
@@ -302,7 +370,9 @@
     return {
       ...(cls ? { class: cls } : { focus: iri }),
       graph,
-      ifMatch,
+      // A server-created session branch has no revision on the opened branch.
+      // Its first redirected edit still carries the per-field expectations.
+      ifMatch: ifMatch ?? (model?.save.branch === openBranch ? model.etag : undefined),
       ...(openBranch !== MAIN ? { branch: openBranch } : {}),
       ...(shapes ? { shapes } : {}),
       changes: changes.changes,
@@ -312,8 +382,77 @@
     };
   }
 
+  // Recheck the exact same edits against a newer revision of the same branch.
+  // Only a deliberate choice for every conflicting field unblocks another save.
+  // Never retry the write, rebase a scoped edit or follow a replacement branch.
+  async function reviewConflict(
+    e: unknown,
+    owner: AbortController | undefined,
+    key: string,
+    saveAgain = false,
+  ) {
+    if (
+      !(e instanceof api.ApiError) ||
+      e.status !== 412 ||
+      !model?.etag ||
+      graph ||
+      ifMatch ||
+      cls ||
+      owner !== ctl
+    )
+      return null;
+    const original = model;
+    const identity = (tag?: string) => tag?.match(/^W\/"(.+):[0-9]+:ttl"$/)?.[1];
+    const id = identity(original.etag);
+    if (!id) return null;
+    try {
+      const latest = await getForm(ds, iri, {
+        branch,
+        lang,
+        shapes,
+        nested: true,
+        signal: owner?.signal,
+      });
+      if (
+        owner !== ctl ||
+        key !== changeKey ||
+        !latest.editable ||
+        latest.branch !== original.branch ||
+        latest.save.branch !== original.branch ||
+        identity(latest.etag) !== id
+      )
+        return null;
+      const preview = await checkForm(ds, { ...body(), ifMatch: latest.etag }, owner?.signal);
+      if (
+        owner !== ctl ||
+        owner?.signal.aborted ||
+        key !== changeKey ||
+        preview.branch !== original.branch ||
+        preview.preview.outcome === 'precondition-failed'
+      )
+        return null;
+      original.etag = latest.etag;
+      original.commit = latest.commit;
+      original.guard = latest.guard;
+      confirmed = null;
+      if (preview.conflicts?.length) {
+        conflicts = preview.conflicts;
+        check = null;
+        showSummary('Some of these fields changed since you opened the form.');
+      } else {
+        conflicts = null;
+        check = { answer: preview, key, saveAgain };
+        checkError = saveError = blockedWhy = null;
+        summaryShown = false;
+      }
+      return preview;
+    } catch {
+      return null;
+    }
+  }
+
   async function runCheck(): Promise<FormCheckAnswer | null> {
-    if (!nChanges) return null;
+    if (stale || !nChanges) return null;
     const key = changeKey;
     const owner = ctl;
     // A failed or incomplete recheck must not leave an earlier approval current.
@@ -330,7 +469,9 @@
       }
       return answer;
     } catch (e) {
-      checkError = api.errorMessage(e);
+      const preview = await reviewConflict(e, owner, key);
+      if (preview) return preview;
+      if (owner === ctl) checkError = failure(e);
       return null;
     } finally {
       checking = false;
@@ -344,16 +485,28 @@
   }
 
   async function onSave() {
-    if (!model || !nChanges || saving || checking || loading || loadError || (graph && !ifMatch))
+    if (
+      stale ||
+      !model ||
+      !nChanges ||
+      saving ||
+      checking ||
+      loading ||
+      loadError ||
+      (graph && !ifMatch)
+    )
       return;
     if (!editable) return showSummary(STATE_MSG);
     if (conflicts?.length) return showSummary('Choose a value for each field that changed.');
     let p = plan;
     if (p === 'check') {
       const a = await runCheck();
+      if (!a && conflicts?.length) return;
       if (!a) return showSummary(checkError ?? 'The changes could not be checked.');
       if (a.conflicts?.length) return;
-      p = a.preview.outcome === 'rejected' ? 'blocked' : 'save';
+      // A stale check can refresh the guard as well as the validation results.
+      p = a.preview.outcome === 'rejected' ? 'blocked' : plan;
+      if (p === 'check') return;
     }
     if (p === 'blocked')
       return showSummary(
@@ -370,8 +523,9 @@
     saving = true;
     saveError = null;
     confirmed = null;
+    const owner = ctl;
+    const key = changeKey;
     try {
-      const owner = ctl;
       const r = await saveForm(ds, body());
       if (owner !== ctl || owner?.signal.aborted) return;
       if ('conflict' in r) {
@@ -397,7 +551,8 @@
         () => {},
       );
     } catch (e) {
-      saveError = api.errorMessage(e);
+      if ((await reviewConflict(e, owner, key, true)) || owner !== ctl) return;
+      saveError = failure(e);
       showSummary(saveError);
     } finally {
       saving = false;
@@ -412,7 +567,7 @@
   /** Resolve a conflict: the stored values become the loaded ones, and `take` copies them. */
   function resolveConflict(c: FieldConflict, take: boolean) {
     const key = conflictKey(c);
-    const f = fieldOf(key);
+    const f = conflictField(model, nodes, c);
     if (!f || !model) return;
     if (!take && f.constraints.node?.length) {
       // the person keeps a child that another commit removed: it is saved as a new child
@@ -448,7 +603,9 @@
           },
         ]
       : c.now.map((term) => ({ term, graph }));
-    if (take) entries[key] = entriesOf(f, model);
+    if (take) entries[key] = entriesOf(fieldOf(key) ?? f, model);
+    confirmed = null;
+    check = null;
     conflicts = (conflicts ?? []).filter((x) => conflictKey(x) !== key);
     if (!conflicts.length) conflicts = null;
   }
@@ -472,7 +629,8 @@
     const term: Term = { type: 'bnode', value: key };
     // a new child's fields copy the template's, so that each child has its own
     const fields: Field[] = JSON.parse(JSON.stringify(t.fields));
-    nodes[key] = { key, term, fields, isNew: true };
+    nodes[key] = { key, term, fields, alternatives: t.alternatives, isNew: true };
+    picks[key] = initialOptions(t);
     for (const tf of fields) entries[fieldKey(key, tf.id)] = entriesOf(tf, model);
     const k = fieldKey(owner, f.id);
     entries[k] = [...(entries[k] ?? []).filter((e) => e.term), entryOf(term, 'nested')];
@@ -522,6 +680,8 @@
   {#if nodes[k]}
     <NodeFields
       node={nodes[k]}
+      {picks}
+      {choose}
       path={[k]}
       {nodes}
       bind:entries
@@ -686,7 +846,7 @@
           {#each conflicts ?? [] as c (conflictKey(c))}
             <li>
               <a href="#conflict-{fieldDomId(conflictKey(c))}"
-                >{fieldOf(conflictKey(c))?.label}: changed since you opened the form</a
+                >{conflictField(model, nodes, c)?.label ?? c.id}: changed since you opened the form</a
               >
             </li>
           {/each}
@@ -698,7 +858,7 @@
       <section class="conflicts" aria-label="Conflicting changes">
         <h3>Changed since you opened the form</h3>
         {#each conflicts as c (conflictKey(c))}
-          {@const f = fieldOf(conflictKey(c))}
+          {@const f = conflictField(model, nodes, c)}
           <div class="conflict" id="conflict-{fieldDomId(conflictKey(c))}" tabindex="-1">
             <strong>{f?.label ?? c.id}</strong>
             <dl>
@@ -736,7 +896,13 @@
         onSave();
       }}
     >
-      {#each grouped(m).filter((g) => !groups || (g.group && groups.includes(g.group.iri ?? ''))) as g (g.group?.iri ?? '')}
+      <NodeOptions model={m} node="" selection={picks} {choose} disabled={!editable || saving} />
+      {#if stale}<div class="banner warn">
+          The branch changed. <button type="button" class="btn sm" onclick={load}
+            >Reload form and discard edits</button
+          >
+        </div>{/if}
+      {#each grouped( { ...m, fields: selected } ).filter((g) => !groups || (g.group && groups.includes(g.group.iri ?? ''))) as g (g.group?.iri ?? '')}
         <fieldset class="group" disabled={saving}>
           {#if g.group}<legend>{g.group.label}</legend>{:else}<legend class="sr">Fields</legend
             >{/if}
@@ -788,6 +954,12 @@
       {#if checkCurrent && check}
         {@const a = check.answer}
         <section class="preview small" aria-label="Preview" aria-live="polite">
+          {#if check.saveAgain}
+            <p>
+              The branch changed elsewhere. Review this updated preview and save again to apply your
+              edits.
+            </p>
+          {/if}
           <p>
             <strong>{OUTCOME[a.preview.outcome] ?? a.preview.outcome}</strong>
             {#if a.preview.commit}
@@ -853,7 +1025,7 @@
             <button
               type="button"
               class="btn sm"
-              disabled={!nChanges || checking}
+              disabled={stale || !nChanges || checking}
               onclick={runCheck}
             >
               {#if checking}<span class="spinner"></span>{/if} Preview
@@ -866,7 +1038,7 @@
                 >Save with problems</button
               >
             {:else}
-              <button type="submit" class="btn sm primary" disabled={!nChanges || saving}>
+              <button type="submit" class="btn sm primary" disabled={stale || !nChanges || saving}>
                 {#if saving}<span class="spinner"></span>{/if} Save
               </button>
             {/if}

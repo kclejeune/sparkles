@@ -215,6 +215,16 @@ has a [command palette](visualization/ui-tour.md#app-shell-and-command-palette).
 in [Explore](visualization/explore-and-query.md#explore) and locations on
 [maps](visualization/explore-and-query.md#maps).
 
+The dataset page manages views, streams live results, lists running queries and
+cancels individual executions. Administrators inspect durable jobs and deliveries,
+retry failures and configure SHACL and ShEx guards together. Branch pages list
+required suites and gate runs. Merge previews distinguish failed checks from
+write validation and bind an override to the reviewed branch heads.
+
+Explore applies the selected branch to maps and facets. Short date ranges show
+monthly counts. Query helpers use the selected reasoning mode and profile, and
+**Why?** opens an explanation for a derived triple bound by a result row.
+
 ## Libraries and integrations
 
 A persistent dataset stays locked while its owning process holds it open, so the

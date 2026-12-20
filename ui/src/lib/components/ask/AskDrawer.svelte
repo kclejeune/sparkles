@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { keymap, matches } from '$lib/keymap';
   // The Ask drawer (C18 §6.2): the app's one thread docked beside any page. At 1200 px and
   // wider it is a column of the shell and the page narrows; at medium widths it lies over
   // the page's right side, and the page stays usable; on a phone it is a bottom sheet over
@@ -31,11 +32,7 @@
     const key = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
       if (
-        e.key === 'A' &&
-        e.shiftKey &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey &&
+        matches(e, 'ask.open') &&
         !el?.closest?.('input, textarea, select, [contenteditable], .cm-editor')
       ) {
         if (!askThread.canAsk || e.defaultPrevented || el?.closest?.('dialog')) return;
@@ -80,7 +77,7 @@
       label: 'Ask a question',
       group: 'global',
       icon: 'sparkle',
-      shortcut: 'Shift+A',
+      shortcut: keymap['ask.open'],
       keywords: ['question', 'assistant', 'drawer'],
       active: () => askThread.canAsk,
       run: () => (onAskPage ? askThread.focus() : askThread.show()),

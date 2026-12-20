@@ -31,9 +31,16 @@ hidden and unwritable quads, lists, malformed lists and the guard, and a SKOS fi
 covers a concept with labels in two languages, broader links, SKOS-XL labels and an
 ordered collection. HTTP tests cover the route members and the bodies, and the browser
 has unit tests, mock Playwright tests and real-server Playwright tests of the SKOS forms.
-Node-level alternatives, complex nested paths, blank-named graph contexts with
-model-source admission and the remaining target producers remain under items
-612 to 615.
+
+The browser also checks node-level alternatives against the chosen property
+constraints and saves a switch in one request. Blank-named graphs remain
+read-only. Checks and saves on the opened branch include the model ETag.
+After a `412`, an unscoped resource form rechecks its edits against a new
+revision of the same branch. Unrelated changes refresh the ETag, commit and
+preview without discarding edits. Overlapping changes require a choice for each
+affected field, including hidden alternatives. The form never resubmits a write
+automatically. Scoped edits and replacement branches require a reload. Complex nested paths and
+the remaining target producers stay under items 613 and 615.
 
 ## Nested library read models
 
@@ -49,7 +56,7 @@ The request shares its preparation allowance across layouts, retained values, fr
 entries and repeated declarations. Node, field, anchor and depth limits refuse the
 whole result. Complex nested paths and matching composite bound comparisons refuse
 before uncontrolled producer work. The [design](SPEC.md#231-nested-read-models-in-the-rust-library)
-records the finite limits and remaining model-source preparation. The physical reader
+records the finite limits. Source parsing and prefix metadata now share the allowance. The physical reader
 shares the request budget with permission masks, retained history and nested work.
 Controlled key lookups preserve stored blank identities for child and conflict checks.
 
