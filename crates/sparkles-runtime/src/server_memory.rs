@@ -1,6 +1,7 @@
 //! Server-wide memory settings: the memory profiles, the shared cache sizes and the
 //! query memory pool with its admission queue (spec X08 §2 to §4).
 
+pub mod feed;
 pub mod transfer;
 use crate::ratelimit::Class;
 use crate::state::AppState;
@@ -220,6 +221,7 @@ pub const WAIT_BOUNDS: [f64; 9] = [0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0
 /// The server's admission settings and counters.
 pub struct Admission {
     transfers: transfer::Transfers,
+    feeds: feed::Feeds,
     pub profile: Profile,
     /// how long a request waits for memory before `503`
     pub wait: Duration,
@@ -231,6 +233,7 @@ impl Default for Admission {
     fn default() -> Self {
         Admission {
             transfers: Default::default(),
+            feeds: Default::default(),
             profile: Profile::Default,
             wait: Duration::from_secs(2),
             buckets: Default::default(),
@@ -317,6 +320,20 @@ async fn admit_inner(
     } else {
         req
     };
+    // Never queue an observation ahead of readers. The reservation and the
+    // ceiling check share one atomic operation, including for simultaneous arrivals.
+    if class == Some(Class::Update)
+        && req.headers().contains_key(feed::SOURCE)
+        && let Some(pool) = st.catalog.pool()
+    {
+        let want = initial_grant(&st, pool);
+        let Some(grant) = pool.try_grant_below(want, pool.capacity() / 2) else {
+            pool.note_rejected();
+            return feed::busy().into_response();
+        };
+        st.admission.observe(Duration::ZERO);
+        return GRANT.scope(Arc::new(grant), next.run(req)).await;
+    }
     granted(&st, req, next).await
 }
 

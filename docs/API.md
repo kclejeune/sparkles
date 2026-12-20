@@ -5455,6 +5455,26 @@ type Commit = {
 };
 ```
 
+**Ordered observations.** A SPARQL Update client can send `Sparkles-Write-Source`
+with a source identifier of 1 to 128 ASCII letters, digits, dots, underscores, colons
+or hyphens. A repeated or malformed header returns `400`. The client sends observations
+in source order and waits for each receipt before sending the next observation.
+Sparkles admits one active update per source, client rate-limit identity and dataset
+branch. Different sources can share a group commit. A disconnect leaves the source
+occupied until the worker finishes.
+
+An overlapping update or a full feed returns `503` with code `write-backpressure`
+and `Retry-After: 1`. That refusal writes nothing. The client retries the refused
+observation before sending later ones. An interrupted connection can leave an
+ambiguous commit, so clients should use stable observation identifiers. The header
+provides neither deduplication nor persistent sequence checking. Up to 32 feed
+updates can execute at once across the server. With a query pool, the limit falls
+to half the number of initial grants that fit, rounded down with a minimum of one.
+A feed request takes an initial grant only if that leaves half the pool free or
+the pool is idle and one grant needs more than half of it. A feed never passes
+a waiting reader. Subsequent query growth still draws from the shared pool.
+Ordinary memory, validation, access and request limits still apply.
+
 **Commit messages.** A write can carry a message in the `Sparkles-Commit-Message` request
 header. Updates, Graph Store `PUT`, `POST` and `DELETE`, uploads and patches accept it. The message
 is stored with the commit and appears as `message` in receipts, in `/$/commits` and in

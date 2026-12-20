@@ -231,10 +231,18 @@ impl QueryPool {
 
     /// A grant of `bytes` if the pool has them and nobody is queued ahead.
     pub fn try_grant(self: &Arc<Self>, bytes: u64) -> Option<PoolGrant> {
+        self.try_grant_below(bytes, self.capacity)
+    }
+
+    /// Non-queueing admission for a class that leaves headroom for other callers.
+    /// The ceiling applies only to initial admission. At least one rounded grant
+    /// fits an idle pool, even when the ceiling is below one granule.
+    pub fn try_grant_below(self: &Arc<Self>, bytes: u64, ceiling: u64) -> Option<PoolGrant> {
         let bytes = self.clamp(bytes);
+        let ceiling = ceiling.clamp(bytes, self.capacity);
         // under the queue's lock, so that a request cannot pass one that is queued
         let q = self.queue.lock();
-        if q.waiters.is_empty() && self.reserve(bytes, self.capacity) {
+        if q.waiters.is_empty() && self.reserve(bytes, ceiling) {
             drop(q);
             self.admitted.fetch_add(1, Ordering::Relaxed);
             return Some(PoolGrant::with(self.clone(), bytes));
@@ -866,6 +874,22 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn feed_admission_preserves_room_and_never_passes_waiting_readers() {
+        let pool = QueryPool::new(4 * GRANULE);
+        let feed = || pool.try_grant_below(GRANULE, 2 * GRANULE);
+        let a = feed().unwrap();
+        let b = feed().unwrap();
+        assert!(feed().is_none());
+        let reader = pool.try_grant(2 * GRANULE).unwrap();
+        let waiting = pool.enter(4 * GRANULE, None);
+        drop((a, b, reader));
+        assert!(feed().is_none());
+        drop(waiting);
+        assert_eq!(pool.granted(), 0);
+        assert!(pool.try_grant_below(1, 0).is_some());
     }
 
     #[test]
