@@ -27,9 +27,23 @@ struct Backend {
     objects: Mutex<HashMap<String, Vec<u8>>>,
     gets: AtomicUsize,
     fault: AtomicUsize,
+    writer_probe: Mutex<std::sync::Weak<Store>>,
 }
 
 impl Backend {
+    fn assert_writer_free(&self) {
+        if let Some(store) = self.writer_probe.lock().unwrap().upgrade() {
+            let options = sparkles_core::guard::WriteOptions {
+                no_wait: true,
+                ..Default::default()
+            };
+            drop(
+                store
+                    .try_write_with(sparkles_core::commit::CommitKind::Update, options)
+                    .expect("a backend call must not hold the writer"),
+            );
+        }
+    }
     fn new(root: &Path) -> Arc<Self> {
         Arc::new(Self {
             id: Uuid::new_v4(),
@@ -37,6 +51,7 @@ impl Backend {
             objects: Mutex::default(),
             gets: AtomicUsize::new(0),
             fault: AtomicUsize::new(0),
+            writer_probe: Mutex::default(),
         })
     }
 }
@@ -45,6 +60,7 @@ impl SegmentBackend for Backend {
         self.id
     }
     fn create(&self, key: &str, len: u64, input: &mut dyn Read) -> Result<String> {
+        self.assert_writer_free();
         let dir = current(&self.root);
         assert!(dir.join("commit.json").is_file());
         assert!(!dir.join("BUILDING").exists());
@@ -73,6 +89,7 @@ impl SegmentBackend for Backend {
         Ok("immutable-1".into())
     }
     fn get(&self, key: &str, version: &str) -> Result<Box<dyn Read + Send>> {
+        self.assert_writer_free();
         assert_eq!(version, "immutable-1");
         let mut data = self.objects.lock().unwrap()[key].clone();
         if key.starts_with("v1/objects/") {
@@ -240,8 +257,18 @@ fn interrupted_transfer_retries_without_losing_local_data() {
         );
         drop(store);
         backend.fault.store(0, SeqCst);
-        let store = Store::open(&root, opts(&tier)).unwrap();
+        let store = Arc::new(Store::open(&root, opts(&tier)).unwrap());
+        *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
         assert_eq!(store.tier_current().unwrap(), 6);
+        assert_eq!(
+            store
+                .snapshot()
+                .perm(Perm::Pos)
+                .decode_block(0)
+                .unwrap()
+                .len(),
+            3
+        );
         assert_eq!(store.tier_current().unwrap(), 0);
     }
 }

@@ -108,23 +108,16 @@ impl Ranges {
         if member.slot.cold() {
             crate::store::tier::allow_remote()?;
         }
-        // Avoid waiting for a concurrent fill if eviction raced the cold
-        // check above. Local-only readers may still wait on local mmap I/O.
-        let mut weak = if let Some(guard) = member.lock.try_lock() {
-            guard
-        } else {
-            if member.slot.cold() {
-                crate::store::tier::allow_remote()?;
-            }
-            member.lock.lock()
-        };
-        if let Some(map) = weak.upgrade() {
+        // Never hold the member mutex across a fill. A local-only reader
+        // could have checked the slot just before eviction. The cache gate
+        // serializes downloads and the mapping pool shares the resulting inode.
+        if let Some(map) = member.lock.lock().upgrade() {
             return Ok(map);
         }
         let map = member.slot.with_file(&member.path, |path| {
             crate::format6::mappings::acquire(path, &member.physical.descriptor.dat, true)
         })?;
-        *weak = Arc::downgrade(&map);
+        *member.lock.lock() = Arc::downgrade(&map);
         Ok(map)
     }
 }
