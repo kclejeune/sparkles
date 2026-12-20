@@ -1,7 +1,6 @@
 //! Views and live queries on datasets with RDFS on read or materialized inferences
-//! (spec F13 §4.5). They evaluate the whole query again with the dataset's inference,
-//! so their rows are those of the one-off query after every change, and turning the
-//! inference on or off switches them between the two modes without detaching them.
+//! (spec F13 §4.5). Supported patterns stay incremental and return the same rows as
+//! a one-off query after each data, schema or inference setting change.
 
 use crate::common::views::{Follower, WAIT, oracle, view};
 use sparkles::Dataset;
@@ -51,10 +50,7 @@ fn rdfs_on_read_views_follow_data_and_schema() {
         .unwrap();
     put(&ds, "people", PEOPLE);
     put(&ds, "counts", COUNTS);
-    assert_eq!(
-        mode(&ds, "people"),
-        (Some(Mode::Recompute), Some("RDFS on read".into()))
-    );
+    assert_eq!(mode(&ds, "people"), (Some(Mode::Incremental), None));
     let views = [("people", PEOPLE), ("counts", COUNTS)];
     let mut live = [
         (PEOPLE, Follower::new(&ds, PEOPLE)),
@@ -118,13 +114,7 @@ fn materialized_inferences_reach_views() {
         .unwrap();
     put(&ds, "people", PEOPLE);
     put(&ds, "counts", COUNTS);
-    assert_eq!(
-        mode(&ds, "people"),
-        (
-            Some(Mode::Recompute),
-            Some("materialized inferences".into())
-        )
-    );
+    assert_eq!(mode(&ds, "people"), (Some(Mode::Incremental), None));
     let views = [("people", PEOPLE), ("counts", COUNTS)];
     let mut live = [
         (PEOPLE, Follower::new(&ds, PEOPLE)),
@@ -146,9 +136,8 @@ fn materialized_inferences_reach_views() {
     assert_eq!(view(&ds, "people").len(), 1);
 }
 
-/// Turning RDFS on read and materialized inferences on and off keeps the views and the
-/// live queries, which switch between incremental maintenance and evaluating again
-/// with their rows kept correct.
+/// Turning inference on and off preserves the views and live queries and updates
+/// their rows to match the current settings.
 #[test]
 fn switching_inference_keeps_views() {
     let ds = Dataset::memory();
@@ -186,7 +175,7 @@ fn switching_inference_keeps_views() {
         .unwrap();
     check(&ds, &views, &mut live);
     assert_eq!(view(&ds, "people").len(), 2);
-    assert_eq!(mode(&ds, "people").0, Some(Mode::Recompute));
+    assert_eq!(mode(&ds, "people"), (Some(Mode::Incremental), None));
     ds.update("INSERT DATA { <urn:d> a <urn:Student> . <urn:d> <urn:n> 6 }")
         .unwrap();
     check(&ds, &views, &mut live);
@@ -199,13 +188,7 @@ fn switching_inference_keeps_views() {
         .unwrap();
     check(&ds, &views, &mut live);
     assert_eq!(view(&ds, "people").len(), 4);
-    assert_eq!(
-        mode(&ds, "people"),
-        (
-            Some(Mode::Recompute),
-            Some("RDFS on read and materialized inferences".into())
-        )
-    );
+    assert_eq!(mode(&ds, "people"), (Some(Mode::Incremental), None));
 
     ds.reasoning().rdfs().reset().unwrap();
     ds.state().set_reasoning(None).unwrap();
@@ -243,7 +226,7 @@ fn inferred_views_survive_a_reopen() {
     {
         let ds = Dataset::open(dir.path()).unwrap();
         ds.views().wait_built("people", WAIT).unwrap();
-        assert_eq!(mode(&ds, "people").0, Some(Mode::Recompute));
+        assert_eq!(mode(&ds, "people"), (Some(Mode::Incremental), None));
         assert_eq!(view(&ds, "people"), oracle(&ds, PEOPLE));
         ds.update("INSERT DATA { <urn:b> a <urn:Student> }")
             .unwrap();
