@@ -1471,9 +1471,10 @@ cached target identity, including a handle whose name is being changed. A cold b
 keeps the original operation's validation, so an unopenable branch can still be
 force-deleted.
 
-Roadmap item 754 retains nested upstream dependencies, branch listings and deletion
-cleanup that meets an unrelated transaction worker. Those paths need the logical
-caller's ownership checked before any wait or mutation.
+Roadmap item 754 (delivered in `bc2f6e0a9`) extended logical transaction caller
+ownership checks across nested upstream fork ancestors, cycle rejection, branch listings
+and deletion cleanup across Rust, Python, Node.js and raw FFI before any wait or
+mutation.
 
 ### Python note argument presence
 

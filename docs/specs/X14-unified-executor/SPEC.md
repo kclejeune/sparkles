@@ -744,9 +744,10 @@ rather than one cell at a time, and its additional live storage counts against t
 budget. These remain estimated heap charges rather than process RSS limits.
 
 The remaining stage 4 ownership seams are tracked by their own items. Retaining every
-result table under its own lease belongs to the merge phase of item 453. Binding result
-buffers belong to item 1306, strict decoding across all callers belongs to item 1308
-and the post-merge retained-source flip for MCP rendering belongs to item 1305.
+result table under its own lease belongs to the merge phase of item 453. Item 1308
+closed strict decoding across all callers, and Wave D10 (`e1483a3dc`) closed MCP
+retained-range compact rendering (item 1305) and language-binding result-buffer query
+credit across Python, Node.js and FFI/JVM (item 1306).
 
 MCP tool results, resource reads and completed task results keep their rendered payloads
 and encoded wire frames under query memory credit until the transport writes or drops
@@ -799,8 +800,8 @@ front and returns a `PreparedTxnView` borrowed from the writer so neither the vi
 its `ScopedQueryResult` can outlive `WriteTxn::discard_terms` or a dry-run rollback;
 `PreparedTxnView::query` also refuses owning snapshot callbacks (`QueryOptions::reasoning`
 and `QueryOptions::views`) so a provider cannot retain the transaction snapshot past drop.
-`QueryBatch::transient_term`, used only by the FFI cursor encoder, remains deferred to
-coordinate with items 1306 and 1308.
+`QueryBatch::transient_term`, used by the FFI cursor encoder, was coordinated with
+strict decoding (item 1308) and FFI/binding query credit (item 1306, `e1483a3dc`).
 
 The remaining audited getters are intentional caller-owned unbudgeted views or unbound
 policy builders documented as limitations in the server and storage guides. These cover

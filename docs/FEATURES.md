@@ -55,9 +55,9 @@ Pin a [named snapshot](storage/versioning.md#time-travel-and-snapshots)
 before compaction when an earlier answer must stay readable across rewrites.
 Include the text index when the query uses full-text search.
 
-[Branches](storage/versioning.md#branches-and-merges) isolate proposed changes, enforce
-logical transaction ownership across bindings and retry live integrity checks across
-compaction switches and history retirement.
+[Branches](storage/versioning.md#branches-and-merges) isolate proposed changes and
+enforce logical transaction ownership across bindings, while `sparkles check` retries
+live integrity checks across compaction switches and history retirement.
 Compare the graphs before merging, follow the [change feed](storage/versioning.md#diffs-change-feeds-and-history-queries)
 or [export to Git](storage/versioning.md#git-serialization-and-export).
 Account for retained data when setting [storage quotas](storage/README.md#dataset-storage-quotas).
@@ -85,8 +85,9 @@ such as which galleries are nearest to a point.
 When `Portrait` is a subclass of `Painting`, [RDFS inference](reasoning/README.md#reasoning)
 includes portraits in a query for paintings without duplicating asserted triples.
 An explanation traces a derived fact to the assertions and rules that support it,
-backed by compact columnar derivation records, provenance-aware visibility with
-`reviewedOnly` filtering and stratified maintenance over negative rule dependencies.
+backed by compact columnar derivation records, `inferences = "supported"` triple
+protections, Ask `reviewedOnly` filtering and stratified maintenance over negative rule
+dependencies.
 The OWL RL profile runs [DL-safe SWRL rules](reasoning/README.md#dl-safe-swrl-rules)
 during materialization and on demand, and `DESCRIBE` derives facts under demand reasoning.
 Rules share equality and property chains with the rest of the profile. OWL 2 QL rewrites

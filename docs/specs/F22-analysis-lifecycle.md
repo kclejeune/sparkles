@@ -1,11 +1,14 @@
 # F22: Maintained analyses and evidence dependencies
 
-> **Status:** implemented in part (Phases 1–2 shipped).
+> **Status:** implemented in part (Phase 1 and core Phase 2 C26 publication and invalidation shipped).
 >
 > **Phases:** Phase 1 (immutable run manifests, conservative read dependencies and bounded
-> recomputation) and Phase 2 (automatic invalidation, guarded full-recompute publication
-> over C26 `analysis` jobs and dataset reader 13) shipped in Wave D12 (`ec06c4577`).
-> Phase 3 incremental maintenance over F13 remains in Wave G under
+> recomputation) and the core Phase 2 C26 publication and invalidation path (automatic
+> invalidation, guarded full-recompute publication over C26 `analysis` jobs and dataset
+> reader 13) shipped in Wave D12 (`ec06c4577`, closing item 899). Remaining Phase 2 C27
+> timers and CLI/UI/MCP job workflows are tracked under items 341 (`D1`) and 901 (`F1`,
+> `F5`), while Phase 3 incremental maintenance over F13, configurable auto-refresh
+> debounce/backoff/quotas and redacted orphaned-UUID listing remain in Wave G under
 > [item 340](../ROADMAP-DETAILS.md#tier-1-now).
 >
 > **User docs:** [API: Durable jobs](../API.md#durable-jobs).
@@ -401,8 +404,9 @@ implementation status. This spec's status and Outcome describe its delivery.
 
 ## Outcome
 
-Wave D12 (`ec06c4577`: `a2c8d6203`, `cb3660f89`, `95b9e01e6`) delivered Phases 1 and 2
-and closed item 899 (`KIND_ANALYSIS` over C26):
+Wave D12 (`ec06c4577`: `a2c8d6203`, `cb3660f89`, `95b9e01e6`) delivered Phase 1 and the
+core Phase 2 C26 publication and invalidation path, closing item 899 (`KIND_ANALYSIS`
+over C26):
 
 * **Registered `analysis` job kind (`crates/sparkles/src/jobs/analysis.rs`).** Registers
   `KIND_ANALYSIS` (`"analysis"`) in C26 `jobs.json` with immutable run manifests,
@@ -425,15 +429,20 @@ and closed item 899 (`KIND_ANALYSIS` over C26):
   processing one generation per definition per pass under the defining administrator's
   authority fence and bounded half-lease deadlines.
 
-### Remaining scope (item 340, Wave G)
+### Remaining scope
 
-* **Phase 3 incremental analysis maintenance.** Maintain eligible analyses incrementally
-  over [F13](F13-incremental-views-and-provenance.md) graph views and per-fact provenance
-  once item 17 ships.
-* **Auto-refresh controls and orphaned-run listing.** Add configurable per-definition
-  auto-refresh debounce, backoff and concurrency or rate quotas for background
-  reconciliation, and expose redacted list entries for orphaned private analysis UUIDs so
-  administrators can discover and cancel stale runs without knowing the UUID out of band.
+* **Remaining Phase 2 C27 timers and CLI/UI/MCP workflows (items 341 and 901, v1).**
+  C27 expiry job fencing with F22 invalidation integration is tracked under item 341
+  (`D1`), and durable job handles across Python, Node.js, JVM, MCP and the web UI are
+  tracked under item 901 (`F1`, `F5`).
+* **Phase 3 incremental analysis maintenance (item 340, Wave G).** Maintain eligible
+  analyses incrementally over [F13](F13-incremental-views-and-provenance.md) graph views
+  and per-fact provenance once item 17 ships.
+* **Auto-refresh controls and orphaned-run listing (item 340, Wave G).** Add configurable
+  per-definition auto-refresh debounce, backoff and concurrency or rate quotas for
+  background reconciliation, and expose redacted list entries for orphaned private
+  analysis UUIDs so administrators can discover and cancel stale runs without knowing
+  the UUID out of band.
 
 ### Scope changes
 

@@ -1447,8 +1447,8 @@ for roadmap item 985.
   queries and while it scans the terminology, and the scan charges only the triples of the
   input graphs the caller reads. `budget.maxMillis` bounds the rewriting as it bounds a
   derivation. The factored rewriting handles individual and datatype atoms alongside
-  independent choices expressed with `VALUES`. Enumerating individuals can still scan
-  every triple in the input graphs, which item 1740 covers.
+  independent choices expressed with `VALUES`, and item 1740 (`0f2fe4f86`) eliminated
+  full input triple scans when enumerating individuals.
 
 **Decisions where this spec left the choice open.**
 
@@ -1496,8 +1496,8 @@ for roadmap item 985.
    stored facts, as demand derivation reads them. The program's rules are the inclusions
    of the TBox, one rule for each inclusion into a class and each between properties, so
    it reads no axiom outside OWL 2 QL. It has no rule for an existential on the right, a
-   reflexive property or `owl:Thing` on the left, and derives no fact of the RDF, RDFS or
-   OWL vocabularies, which item 1740 follows. The rule of a data existential on the left
+   reflexive property or `owl:Thing` on the left; item 1740 (`0f2fe4f86`) added charged
+   transitive fallback schema closure (`FallbackRules::of` / `tbox.fallback_charged`). The rule of a data existential on the left
    reads its values with the `inValueSpace` builtin, the test of the rewriting's filter.
    An explanation under `owl-ql` derives with the same program, and the session keeps the
    reservation of its copy of the rules in the session's budget.
@@ -1506,7 +1506,8 @@ for roadmap item 985.
    `GET` and `PUT /$/reason/{ds}/query` list the axioms outside the profile, those the
    rewriting does not use, the triples about undeclared terms it reads and the
    terminology triples that map to no axiom, for the graphs the caller reads, and every
-   query's warnings count them. A check at the commit itself is item 1740.
+   query's warnings count them. Item 1740 (`0f2fe4f86`) added commit-time terminology
+   checks for explicit `owl-ql`.
 6. A reflexive property relates every individual to itself, and `owl:Thing` on the left
    makes every individual a member. Both read the individuals of the stored facts: the
    subjects and the objects other than literals of triples whose property is outside the

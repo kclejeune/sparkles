@@ -232,9 +232,10 @@ path meets the [acceptance gates](SPEC.md#acceptance-gates), measured as the
 
 The reasoner's budgets and incremental views have parents in the query pool. A graph
 result keeps the query's admitted high point charged to the pool until the result drops,
-as the design says for eager contexts until the merge leases every table. The remaining seams are tracked separately and do not block stage 5 or the
-merge: MCP native frames in item 1305, binding result buffers in item 1306, snapshot and
-access escapes in item 1307 and strict decoding across all callers in item 1308.
+as the design says for eager contexts until the merge leases every table. The remaining seams did not block stage 5 or the merge and have since shipped: MCP
+native frames and retained-range rendering (item 1305, `e1483a3dc`), binding result
+buffers (item 1306, `e1483a3dc`), snapshot and access escapes (item 1307) and strict
+decoding across all callers (item 1308).
 
 ### Decoding twins, item 678
 

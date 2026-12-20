@@ -493,8 +493,9 @@ whole and complete without counting.
 Item 1325 checks the written arity of functional-style class unions and intersections
 independently of operand deduplication. A construct with fewer than two written operands
 is invalid. When the set has one distinct operand, the reader returns that
-expression. The resulting ontology classifies as its simplified form. Item 1476 follows
-data ranges and the OWL/XML and RDF readers.
+expression. The resulting ontology classifies as its simplified form. Item 1476
+(delivered in `ffc36d281`) extended uniform repeated-operand normalization to data ranges
+and the OWL/XML and RDF readers.
 
 Item 1326 keeps simple irreflexive roles in the rooted index. The index marks each declared
 role, its inverse and their subroles. Tier D interns the inverse of every named object
@@ -5271,21 +5272,22 @@ details checkpoint eligibility. Terminal records in the ledger are subject to bo
 30-day run-family retention protecting recovery and unresolved deliveries (closed in
 item 934). A caller who does not
 read every graph reads the setting without its payload and without the latest checkpoint.
-The classification reads a snapshot, so writers do not wait while a run classifies. The
-publication takes the writer for one commit, and while it holds it the publication encodes
-the taxonomy and scans the definition's graph, so other writers wait for a time that grows
-with the size of the taxonomy. Item 1497 computes that change off the writer. The
-submitter's grants are checked when the worker claims the run and not again when it
-publishes, so a grant revoked while a run of several hours works does not stop its
-publication. Item 1498 checks them again under the writer.
+The classification reads a snapshot, so writers do not wait while a run classifies.
+Under item 1497 (`ffc36d281`), taxonomy encoding and digest preparation now run off the
+writer on a pinned snapshot before taking the writer lock for publication (with SNOMED CT
+writer hold-time measurement still open under item 1497). Under item 1498 (`ffc36d281`),
+the worker rechecks the submitter's grants under the writer at publication so a grant
+revoked during a long run stops publication.
 
 A run of several hours holds the dataset's classification flight, so an interactive
 classification of the same mode waits for it under its own deadline and times out, while
 reads of the kept classification of an earlier commit go on. Persistent datasets write
 the kept classification atomically to `<store-root>/kept-classification/` under a
 commit-pinned, versioned format (`SPKCLSF` version 1) so a restart reloads it lazily
-without reclassifying and refuses unknown newer format versions cleanly (item 1495). The run uses the server's per-query
-memory budget, and item 1496 gives durable runs a budget of their own.
+without reclassifying and refuses unknown newer format versions cleanly (item 1495).
+Under item 1496 (`ffc36d281`), durable classification runs use a dedicated memory budget
+configured via `--classify-memory-mb` (`classifyMemoryBytes`) rather than sharing the
+per-query budget.
 Library tests in `jobs/tests.rs` cover definition checks, payload and submitter checks, the
 claim fence, publication and replacement of the taxonomy, the kept classification of a
 run without a graph, a run that imports the definition's graph, a taxonomy past the
@@ -12302,11 +12304,11 @@ whose entities are all declared reads without the store and has no unmapped trip
 with an undeclared entity takes the store's reading, in which a domain or range of an
 undeclared property is such a triple. A class assertion whose class is a blank node that
 no triple of the terminology describes, such as `:x a _:c` alone, is one too. A
-classification later in a ROBOT chain, such as `relax` followed by `classify`, counts the
-unmapped triples of the input that the chain read, while a `check` there checks the
-mapped document, which has lost them, and a classification with unmapped triples still
-runs the modules' pass for its left-out axioms, whose answer the unmapped triples then
-override; roadmap item 1309 tracks both. A typing as `rdf:Property` alone, as RDFS
+classification later in a ROBOT chain, such as `relax` followed by `classify`, counts
+the unmapped triples of the input that the chain read. Item 1309 (delivered in
+`ffc36d281`) preserved unmapped-triple hygiene across ROBOT chains (including chained
+`check`), constructors and retention estimates, and skipped redundant module extraction
+when unmapped triples already force an incomplete classification verdict. A typing as `rdf:Property` alone, as RDFS
 vocabularies type their properties, carries no logical content, so a classification does
 not count it, while the read and the profile checks still report it as unmapped. The GO and ChEBI lite releases in RDF/XML, and stores of
 OWL2Bench and of LUBM with their assertions, count no unmapped triple. A classification

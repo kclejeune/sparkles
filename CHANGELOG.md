@@ -5,7 +5,7 @@
 ### Wave D
 
 - **F05 backup hardening, Object Lock recovery library, create-only probe and codec
-  decisions (items 442, 1335, 1737, 1755; item 1336 library core).** Landed in
+  harnesses (items 442, 1335, 1737; items 1336, 1755 cores).** Landed in
   `8def2b1d9` (`775ed4ee1`, `6dbaf2d5a`). Preserved failed `view.json` definitions
   byte for byte bound by SHA-256 references so they restore paused without blocking
   backups or clones while refusing symlinked view directories (item 442), captured
@@ -13,9 +13,10 @@
   publication (item 1335), added the strict `If-None-Match: *` `probe_create_only`
   and `check_replica_bootstrap` conformance probes, `RepoStore` per-operation metrics
   and a backdating fault-injection store for lease/lock expiry tests (item 1737),
-  added `compaction_upload_gate` and `repository_codec_probe` harnesses and recorded
-  the decision keeping fixed 32 MiB chunking as the default (FastCDC opt-in) and
-  repository zstd reserved (item 1755), and delivered `ProtectedVersions`,
+  added `compaction_upload_gate` and `repository_codec_probe` harnesses while keeping
+  fixed 32 MiB chunking as the default (FastCDC opt-in) and repository zstd reserved
+  (item 1755 remains open for running the F11 §6.4 / A11 10.5M-quad upload-byte gate
+  and recording comparative zstd evidence), and delivered `ProtectedVersions`,
   `protected_versions`, `shadowed_objects` and `restore_protected` in `sparkles-backup`
   (item 1336 remains open for CLI/HTTP operator commands and external inventory workflows).
 - **X14 physical kernel sharing, strict vocabulary scratch, balanced pure-star
@@ -34,16 +35,18 @@
   (`1144`/`1192`), conditional merge/EXISTS warm-up (`854`/`1197`), non-star n-ary
   planning (`84`) and quiet Intel timing screens (`7`, `453`, `534`, `293`, `1185`,
   `1187`, `1192`, `1195`, `855`, `1754`) remain open in `D10`.
-- **A01 shared entity integration and F22 Phases 1–2 maintained analyses over C26
-  (items 396, 899; item 340 Phases 1–2).** Landed in `ec06c4577` (`a2c8d6203`,
-  `cb3660f89`, `95b9e01e6`). Completed A01 managed integration over live C25 protected
-  review records, C27 availability and temporal verdicts, C26 publication and F22
-  freshness while validating through shipped SHACL shapes and charging each input byte
-  once (item 396). Delivered F22 Phases 1–2 as the registered C26 `analysis` job kind
-  (`KIND_ANALYSIS`, item 899) gated by dataset reader 13 (`ANALYSIS_READER`), with
-  immutable run manifests, conservative read dependencies, invalidation, guarded
-  full-recompute publication, a background reconciler and privacy-preserving redacted
-  cancellation receipts for administrators lacking inspection rights. Item 340 moves
+- **A01 shared entity integration and F22 Phase 1 and core Phase 2 maintained analyses
+  over C26 (items 396, 899; item 340 Phase 1 and core Phase 2).** Landed in `ec06c4577`
+  (`a2c8d6203`, `cb3660f89`, `95b9e01e6`). Completed A01 managed integration over live
+  C25 protected review records, C27 availability and temporal verdicts, C26 publication
+  and F22 freshness while validating through shipped SHACL shapes and charging each
+  input byte once (item 396). Delivered F22 Phase 1 and the core Phase 2 publication
+  and invalidation path as the registered C26 `analysis` job kind (`KIND_ANALYSIS`,
+  item 899) gated by dataset reader 13 (`ANALYSIS_READER`), with immutable run
+  manifests, conservative read dependencies, invalidation, guarded full-recompute
+  publication, a background reconciler and privacy-preserving redacted cancellation
+  receipts for administrators lacking inspection rights. Remaining Phase 2 C27 timers
+  and CLI/UI/MCP workflows are tracked under items 341 and 901, while item 340 moves
   to Wave G for Phase 3 incremental maintenance over F13, configurable auto-refresh
   debounce/backoff/quotas and redacted list entries for orphaned private analysis UUIDs.
 - **Compaction delta/vocab extension, `vocab.idx` v2 digest, live `sparkles check`
@@ -79,12 +82,14 @@
   (item 1207), normalized repeated operands across functional, OWL/XML and RDF readers
   (item 1476), and made SPARQL decoders, SHACL, ShEx and OWL RL diagnostics fail closed
   on damaged undecodable IDs (item 1164).
-- **F18 Phase 3 supported derivations, demand `DESCRIBE` and OWL 2 QL follow-ups
-  (items 18, 193, 1740; items 558, 190 cores).** Landed in `0f2fe4f86` (`68ad4ef74`,
-  `0232f2193`, `eb3e95c3d`, `31d318910`). Wired provenance-aware `reviewedOnly` and
-  supported-derivation visibility over compact derivation records and F13 witnesses
-  with writer-ordered proof publication, rematerialization invalidation and conservative
-  fail-closed SWRL hiding when any SWRL rule triple is hidden (item 18), enabled
+- **F18 Phase 3 supported derivations in part, demand `DESCRIBE` and OWL 2 QL
+  follow-ups (items 193, 1740; items 18, 558, 190 cores).** Landed in `0f2fe4f86`
+  (`68ad4ef74`, `0232f2193`, `eb3e95c3d`, `31d318910`). Wired `inferences = "supported"`
+  triple protections and Ask `reviewedOnly` over derived facts through compact
+  derivation records and F13 witnesses with writer-ordered proof publication,
+  rematerialization invalidation and conservative fail-closed SWRL hiding when any SWRL
+  rule triple is hidden (item 18 remains open for replacing the conservative
+  `LegacyReviewedOnlyHideInferred` fallback on the C25 evidence read contract), enabled
   `DESCRIBE` under `reasoning=demand` and OWL 2 QL (item 193), completed OWL 2 QL
   individual enumeration, charged fallback schema closure, terminology commit checks
   and factored rewriting tests (item 1740), charged rule-plan construction and

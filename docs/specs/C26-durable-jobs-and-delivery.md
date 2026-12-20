@@ -957,9 +957,9 @@ which the control state is published after the snapshot.
 
 Several parts of the design wait for later items. The idle overhead of the control log
 and its checkpoints is verified under item 935. Current task records and the C21
-operator notification queue remain process-local. The analysis and batch kinds are
-items 899 and 900, clones that keep job records are item 936, and the bindings, MCP and
-UI are item 901.
+operator notification queue remain process-local. The `analysis` kind shipped under
+item 899 (`ec06c4577`), while the batch kind is item 900, clones that keep job records
+are item 936, and the bindings, MCP and UI are item 901.
 
 Items 902, 903 and 934 landed in `2da17d795` (`2f53c723f`, `07b2e5b6d`).
 `crates/sparkles/src/jobs/index.rs` maintains a rebuildable in-memory dispatch index

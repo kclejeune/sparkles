@@ -1,11 +1,12 @@
 # A01: Shared entity representation, convergence and evolution
 
-> **Status:** implemented in part. Versioned resources, acceptance fixtures and bounded
-> private offline replay are available.
+> **Status:** implemented. Versioned resources, acceptance fixtures, bounded private
+> offline replay and Phase 3 managed integration over C25, C27, C26 and F22 are
+> available.
 >
 > **Phases:** Phase 1 supplies versioned resources and independent acceptance
-> fixtures. Phase 2 provides bounded offline reference replay and selected fixture mappings.
-> Phase 3 adopts the shared managed runtimes after their required acceptance gates.
+> fixtures. Phase 2 provides bounded offline reference replay and selected fixture
+> mappings. Phase 3 adopts the shared managed runtimes (`ec06c4577`, closing item 396).
 
 ## 1. Purpose and scope
 
@@ -564,12 +565,11 @@ emits `unavailable-input`.
 Retained source and mandatory selector verification reuse C25 digest and lexical JSON
 helpers. Record caps are checked during ingestion, decoded bytes accumulate across
 deliveries and operation memory, source bytes, cancellation and deadlines remain
-bounded. Refusals produce no comparison artifact or current-pointer update. The memory
-accounting is conservative. The CLI's read buffers, the parsed delivery and the parser
-workspace each charge the same input bytes, about seven times the delivery size before
-its statements are charged. The 256 MiB operation cap therefore refuses deliveries above
-about 36 MiB, below the 64 MiB decoded cap, with `replay-limit`. Roadmap item 396
-retains charging each byte once.
+bounded. Refusals produce no comparison artifact or current-pointer update. The initial Phase 2 memory accounting was conservative, charging the CLI's read buffers,
+the parsed delivery and the parser workspace about seven times the delivery size before
+statements were charged so the 256 MiB cap refused deliveries above about 36 MiB with
+`replay-limit`. Item 396 (`ec06c4577`) replaced that accounting so each input byte is
+charged once.
 
 The Cargo.lock adapter test checks its digest against the software-inventory manifest,
 and a separate test recomputes every digest and byte count that manifest records. The

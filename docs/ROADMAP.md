@@ -52,12 +52,13 @@ evidence forward and test only the gaps.
 Make a revision mean the same thing across queries, search, inference and
 history across the remaining workstreams (`D1`–`D4`, `D6`–`D11`). Finish
 valid-time UI, expiry integration and binding parity, control-log idle
-verification, adaptive compaction, Object Lock CLI recovery and the remaining
-unified executor mode-removal and Intel timing gates. Complete external
-performance confirmation for the shared reasoner maintenance core, derivation
-records, incremental view change-ring commits, ontology scale budgets,
-off-writer classification timing, witness accounting and quiet-host test and
-write-screen qualifications.
+verification, adaptive compaction, Object Lock CLI recovery, the backup
+chunking and codec measurement gate, and the remaining unified executor
+mode-removal and Intel timing gates. Complete external performance confirmation
+for the shared reasoner maintenance core, derivation records, incremental view
+change-ring commits, ontology scale budgets, off-writer classification timing,
+C25 evidence read-contract `reviewedOnly` visibility, witness accounting and
+quiet-host test and write-screen qualifications.
 [Wave D workstreams](ROADMAP-DETAILS.md#wave-d-core-database-and-standards-completeness)
 
 ### Wave E. Competitive benchmarks and scale optimization

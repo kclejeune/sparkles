@@ -1,12 +1,13 @@
 # F18: Explanations and entailment diffs
 
-> **Status:** implemented in part, Phases 1 and 2.
+> **Status:** implemented in part (Phases 1 and 2, and Phase 3 in part).
 >
 > **Phases:** Derivation trees, bounded why-not explanations, entailment diffs between
-> retained states and branch heads, write and merge previews, and minimal justifications
-> are available. The reasoner records witnesses with F13's provenance algebra when a run
-> asks for them. Phase 3's provenance-aware inferred visibility and reviewed-only
-> protections, which read those witnesses, remain planned.
+> retained states and branch heads, write and merge previews, minimal justifications,
+> `inferences = "supported"` triple protections and Ask `reviewedOnly` over derived
+> facts are available. The reasoner records witnesses with F13's provenance algebra when
+> a run asks for them. Phase 3's C25 evidence read-contract `reviewedOnly` integration
+> remains open under item 18.
 >
 > **User docs:** [Explanations](../API.md#explanations),
 > [entailment diffs](../API.md#entailment-diffs),
@@ -784,16 +785,18 @@ route, and the tests compare the two on the same closures. U10 Phase 3 builds th
 before F17, as U10's open question 1 proposed.
 
 
-### Supported visibility and evidence review (Phase 3, item 18)
+### Supported visibility and evidence review (Phase 3 in part, item 18)
 
 Wave D11 (`0f2fe4f86`: `68ad4ef74`, `0232f2193`, `eb3e95c3d`, `31d318910`) delivered
-F18 Phase 3 supported visibility and `reviewedOnly` over derived facts, closing item 18:
+F18 Phase 3 in part (`inferences = "supported"` triple protections and Ask
+`reviewedOnly` over derived facts), while C25 evidence read-contract `reviewedOnly`
+support remains open under item 18:
 
 * **Supported-derivation filtering (`crates/sparkles-core/src/access/triples/support.rs`,
   `crates/sparkles-reasoner/src/maintain/support.rs`).** `ProofSlot` checks compact
   columnar derivation records and alternative F13 witnesses against the caller's current
-  read mask and review policy without copying derivations into the caller's view. A
-  derived triple stays visible only when a complete derivation has visible asserted
+  `GraphAccess` and hidden quad keys without copying derivations into the caller's view.
+  A derived triple stays visible only when a complete derivation has visible asserted
   leaves, and missing or truncated witnesses fail closed.
 * **Writer-ordered proof publication and invalidation.** Proof publication order is
   reserved under the dataset writer lock (`31d318910`), and rematerialization without a
@@ -805,6 +808,12 @@ F18 Phase 3 supported visibility and `reviewedOnly` over derived facts, closing 
   any SWRL rule triple is hidden from the caller, provenance-aware visibility drops
   flattened witnesses and conservatively hides all SWRL-derived facts, evaluating only
   compact derivation proofs that traverse no data-sourced SWRL rule.
+* **Remaining C25 evidence read-contract `reviewedOnly` (item 18).** Ask `reviewedOnly`
+  and `inferences = "supported"` triple protections use provenance-aware filtering, while
+  `crates/sparkles/src/evidence/contract.rs` still applies `LegacyReviewedOnlyHideInferred`
+  and hides all materialized inferences on the C25 evidence read contract. Replacing that
+  conservative fallback with provenance-aware `reviewedOnly` visibility remains open
+  under item 18 (`D11`).
 * **Remaining witness accounting (item 558).** Rule plan construction (`Plans::charged`)
   and deletion-search sets and queues admit growth via `push_charged` and
   `insert_set_charged`. Charging spare capacity of the node and support lists and both

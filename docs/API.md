@@ -5863,7 +5863,10 @@ its own range, so labels never collide across branches.
 A protected branch can require gate suites on every merge into it. A protected branch
 refuses reverts and cherry-picks, so none reaches a gated branch. A gate suite is an RDF description of checks with severities, as the
 [reasoning and validation guide](reasoning/validation.md#gate-suite-validation) describes,
-stored in the named graph whose name is the suite's IRI. `PUT /$/gate/{ds}/{name}` with
+stored in the named graph whose name is the suite's IRI. Suites can combine SHACL,
+ShEx, SPARQL, and `chk:UnsatisfiableClassesCheck` checks; `chk:UnsatisfiableClassesCheck`
+runs over the fail-closed OWL terminology reader, refuses unmapped structural
+constructors, and normalizes repeated operands uniformly. `PUT /$/gate/{ds}/{name}` with
 `{"suites": [IRI, …]}` requires the suites and pins each one at the revision the branch
 holds now, together with the digest of each shapes graph the suite reads. The route
 waits for the branch's writer lock and reads the suites under it, so a merge in progress
@@ -12863,7 +12866,8 @@ lifts = ["patients"]
 | `graphs` | The graphs it applies in, written as in grants. Absent: every graph. |
 | `pattern` | A SPARQL group graph pattern that lets a matched triple through (see below). |
 | `prefixes` | Prefixes for the pattern. |
-| `hide_inferences` | Whether callers it hides triples from lose the inferred graph. Default `true`. |
+| `inferences` | How the protection treats `urn:x-sparkles:inferred`: `"hide"` hides materialized inferences, `"show"` leaves them readable, and `"supported"` exposes only derived triples with a complete proof from visible asserted premises (failing closed when proofs are absent or truncated, or when a SWRL rule triple is hidden). Takes precedence over `hide_inferences`. |
+| `hide_inferences` | Legacy boolean controlling whether callers it hides triples from lose the inferred graph when `inferences` is omitted. Default `true`. |
 
 A protection covers a triple when all of its fields match. A grant lifts the protections
 listed in its `lifts`, in the graphs it covers, through the endpoints it applies to, at
@@ -12917,9 +12921,14 @@ hidden counts as removed. The change feed `/{ds}/changes` filters each change wh
 protections match by predicate and graph only. With a protection by class or pattern it
 answers `403`, since it would need the caller's view of every commit.
 
-While a protection with `hide_inferences` is in force, the caller does not read the
-inferred graph `urn:x-sparkles:inferred`, whose materialized inferences can restate the
-hidden triples in other words.
+While a protection with `inferences = "hide"` (or the default `hide_inferences = true`
+when `inferences` is omitted) is in force, the caller does not read the inferred graph
+`urn:x-sparkles:inferred`, whose materialized inferences can restate hidden triples.
+With `inferences = "supported"`, materialized inferences remain visible only when a
+complete derivation or retained witness rests on asserted triples visible to the caller,
+failing closed when proofs are missing or truncated or when any SWRL rule triple is
+hidden. With `inferences = "show"` (or `hide_inferences = false`), materialized
+inferences remain readable.
 
 #### Writes of a protected caller
 
