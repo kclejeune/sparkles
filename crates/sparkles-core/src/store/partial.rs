@@ -7,13 +7,14 @@
 //! rows need, of even size. Every other block is copied byte for byte, so the new
 //! permutation reads the same as a full build of the same quads would, block boundaries
 //! aside. An ordered tail of new IRIs extends the encoded vocabulary without
-//! moving existing IDs. An interleaved key needs the full remapping path. The statistics
+//! moving existing IDs. Format 6 also fits interleaved keys into free labels. The statistics
 //! are updated from the delta and exact counts of the old generation, and the
 //! predicate patterns from the old
 //! generation's tables and the subjects the delta touches ([`crate::patterns::rewrite`]).
 //!
 //! The C13 spec (Phase 2) has the design and the cost model.
 
+mod six;
 use super::*;
 use crate::builder::correlations::{self, NodeTally, Rest, RestTally};
 use crate::builder::stats_collector::{StatsCredit, admit_vec_grow, incremental_pool};
@@ -151,6 +152,7 @@ impl PartialPlan {
 
 struct Extension {
     keys: Vec<Vec<u8>>,
+    placements: Vec<six::Placement>,
     translated: Box<Snapshot>,
 }
 
@@ -184,7 +186,7 @@ fn new_terms(
                 if g.vocab.is_empty() {
                     return Ok(refusal());
                 }
-                if last.is_none() {
+                if g.meta.directory.is_none() && last.is_none() {
                     last = Some(
                         g.vocab
                             .get(crate::vocab::VocabRank(g.vocab.len() - 1))
@@ -197,7 +199,10 @@ fn new_terms(
                     .ok_or_else(|| Error::Corrupt("missing delta vocabulary key".into()))?;
                 // No literal or triple-term boundary, numeric value, FSST
                 // split or existing ID may move under a partial rewrite.
-                if !term.starts_with(b"<") || last.as_ref().is_some_and(|key| *key >= term) {
+                if last
+                    .as_ref()
+                    .is_some_and(|key| !term.starts_with(b"<") || *key >= term)
+                {
                     return Ok(refusal());
                 }
                 entries.push((term, id));
@@ -208,17 +213,28 @@ fn new_terms(
         return Ok(Ok(None));
     }
     sparkles_budget::sort_checked(&mut entries, check)?;
+    let placements = if let Some(d) = &g.meta.directory {
+        let Some(labels) = six::place(&g.vocab, d.shift, &entries, check)? else {
+            return Ok(Err("the insertion gap has no free vocabulary labels".into()));
+        };
+        labels
+    } else {
+        Vec::new()
+    };
     let mut keys = Vec::with_capacity(entries.len());
     for (i, (key, id)) in entries.into_iter().enumerate() {
         if i.is_multiple_of(1024) {
             check()?;
         }
-        let index = g
-            .vocab
-            .len()
-            .checked_add(i as u64)
-            .and_then(|n| crate::vocab::VocabRank(n).format5_id())
-            .ok_or_else(|| Error::invalid("vocabulary ID overflow"))?;
+        let index = if let Some(p) = placements.get(i) {
+            p.id
+        } else {
+            g.vocab
+                .len()
+                .checked_add(i as u64)
+                .and_then(|n| crate::vocab::VocabRank(n).format5_id())
+                .ok_or_else(|| Error::invalid("vocabulary ID overflow"))?
+        };
         ids.insert(id, index);
         keys.push(key);
     }
@@ -238,8 +254,14 @@ fn new_terms(
             }
         }
     }
-    Ok(Ok(Some(Extension { keys, translated })))
+    Ok(Ok(Some(Extension {
+        keys,
+        placements,
+        translated,
+    })))
 }
+
+pub(super) use six::compact as compact_six;
 
 /// The plan of a partial compaction of `snap`, or why there can be none.
 #[cfg(test)]

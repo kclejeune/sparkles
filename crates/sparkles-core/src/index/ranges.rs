@@ -110,6 +110,12 @@ impl Ranges {
 }
 
 impl PermIndex {
+    #[cfg(test)]
+    pub(crate) fn shares_maps(&self, other: &Self) -> bool {
+        self.segs.children[0].1.map.as_slice().as_ptr()
+            == other.segs.children[0].1.map.as_slice().as_ptr()
+            && Arc::ptr_eq(&self.mapping(0).unwrap(), &other.mapping(0).unwrap())
+    }
     pub(crate) fn open_ranges<C: crate::budgeted::BudgetControl>(
         dir: &Path,
         perm: Perm,

@@ -519,17 +519,22 @@ fn queries_answer_the_same_after_a_compaction() {
 
 #[test]
 fn a_crash_at_any_point_recovers() {
-    crash_at_each_point(churn, PartialMode::Off);
+    crash_at_each_point(churn, PartialMode::Off, false);
 }
 
 #[test]
 fn a_crash_during_a_partial_compaction_recovers() {
-    crash_at_each_point(churn_known, PartialMode::Always);
+    crash_at_each_point(churn_known, PartialMode::Always, false);
+}
+
+#[test]
+fn format6_interrupted_partial_and_catch_up() {
+    crash_at_each_point(churn, PartialMode::Always, true);
 }
 
 /// Crash a compaction at each of its points, with commits made by `churn` before and
 /// during the build, and check what a reopen recovers.
-fn crash_at_each_point(churn: fn(&Store, usize), mode: PartialMode) {
+fn crash_at_each_point(churn: fn(&Store, usize), mode: PartialMode, format6: bool) {
     for point in [
         "compact-started",
         "compact-built",
@@ -548,7 +553,11 @@ fn crash_at_each_point(churn: fn(&Store, usize), mode: PartialMode) {
         }))
         .unwrap();
         s.load_base(&[nt(1500, 0)]).unwrap();
-        s.compact().unwrap();
+        let options = CompactOptions {
+            format6,
+            ..Default::default()
+        };
+        s.compact_with(&options).unwrap();
         for i in 0..30 {
             churn(&s, i);
         }
@@ -588,7 +597,7 @@ fn crash_at_each_point(churn: fn(&Store, usize), mode: PartialMode) {
                 })),
             );
         }
-        let r = s.compact_with(&CompactOptions::default()).unwrap();
+        let r = s.compact_with(&options).unwrap();
         let expected = if mode == PartialMode::Off {
             "full"
         } else {
@@ -626,7 +635,7 @@ fn crash_at_each_point(churn: fn(&Store, usize), mode: PartialMode) {
         assert_eq!(gens(&crash), vec![current(&crash)], "{point}");
         // the recovered store takes writes and compacts
         churn(&c, 130);
-        c.compact().unwrap();
+        c.compact_with(&options).unwrap();
         assert_eq!(gens(&crash), vec![current(&crash)], "{point}");
     }
 }
@@ -2558,4 +2567,203 @@ fn controlled_compaction_only_reports_completion_after_publication() {
             assert_eq!(phases.last(), Some(&1.0));
         }
     }
+}
+
+#[test]
+fn format6_partial_preserves_grid_and_switches_modes() {
+    let root = tempfile::tempdir().unwrap();
+    let s = Store::open(root.path(), Default::default()).unwrap();
+    let o = CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    };
+    s.load_base(&[nt(40, 0)]).unwrap();
+    assert_eq!(s.compact_with(&o).unwrap().mode, "full");
+    let base = s.snapshot();
+    let old = &base.generation.vocab;
+    let left = old.find_id(b"<urn:s1").unwrap().payload();
+    let d = base.generation.meta.directory.as_ref().unwrap();
+    let tail = d.partitions[0].last_id;
+    upd(&s, "INSERT DATA { <urn:s1!> <urn:q> <urn:zz> }");
+    let expected = dump(&s);
+    assert_eq!(s.compact_with(&o).unwrap().mode, "partial");
+    assert_eq!(dump(&s), expected);
+    let first = s.snapshot();
+    let v = &first.generation.vocab;
+    assert_eq!(v.find_id(b"<urn:s1!").unwrap().payload(), left + 256);
+    assert_eq!(
+        v.find_id(b"<urn:zz").unwrap().payload(),
+        tail + (1 << d.shift)
+    );
+    let p = &first.generation.meta.directory.as_ref().unwrap().partitions[0];
+    assert_eq!(p.ids.as_ref().unwrap().bytes, 40);
+    let mut insert = String::from("INSERT DATA {");
+    for i in 0..90 {
+        insert.push_str(&format!("<urn:s1!{i:03}> <urn:q> {i} . "));
+    }
+    insert.push('}');
+    upd(&s, &insert);
+    let expected = dump(&s);
+    assert_eq!(s.compact_with(&o).unwrap().mode, "partial");
+    assert_eq!(dump(&s), expected);
+    let now = s.snapshot();
+    let p = &now.generation.meta.directory.as_ref().unwrap().partitions[0];
+    assert_eq!(p.ids.as_ref().unwrap().bytes, 24 + p.terms * 8);
+    v.for_each(|rank, k| {
+        assert_eq!(
+            now.generation.vocab.find_id(k),
+            v.id_at(crate::vocab::VocabRank(rank))
+        )
+    });
+    assert_eq!(
+        now.generation
+            .vocab
+            .find_id(b"<urn:s1!000")
+            .unwrap()
+            .payload(),
+        left + 512
+    );
+    drop(s);
+    let check =
+        crate::check::check(root.path(), &crate::check::CheckOptions { quick: false }).unwrap();
+    assert_eq!(check.errors, 0, "{check:?}");
+    assert_eq!(
+        dump(&Store::open(root.path(), Default::default()).unwrap()),
+        expected
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn format6_branch_links_and_retained_snapshot_survive_deletion() {
+    use std::os::unix::fs::MetadataExt;
+    let temp = tempfile::tempdir().unwrap();
+    let s = Store::open(temp.path(), Default::default()).unwrap();
+    s.load_base(&[nt(50, 0)]).unwrap();
+    let o = CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    };
+    s.compact_with(&o).unwrap();
+    let base = s.snapshot();
+    let old = base.generation.meta.directory.as_ref().unwrap();
+    let expected = dump(&s);
+    s.create_branch("dev", &Default::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    assert!(
+        commit::read_dataset_versions(dev.root().unwrap())
+            .unwrap()
+            .unwrap()
+            .minimum_reader
+            >= 15
+    );
+    let report = dev.compact_with(&o).unwrap();
+    assert_eq!(report.mode, "partial", "{report:?}");
+    let snap = dev.snapshot();
+    let d = snap.generation.meta.directory.as_ref().unwrap();
+    assert_ne!(old.build, d.build);
+    assert_eq!(old.partitions, d.partitions);
+    assert_eq!(old.permutations, d.permutations);
+    let dir = base.generation.dir.as_ref().unwrap();
+    for (name, _) in old
+        .files()
+        .into_iter()
+        .filter(|(name, _)| name.contains('-'))
+    {
+        let a = dir.join(&name).metadata().unwrap();
+        let b = snap
+            .generation
+            .dir
+            .as_ref()
+            .unwrap()
+            .join(name)
+            .metadata()
+            .unwrap();
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+        assert!(a.nlink() >= 2);
+    }
+    for perm in Perm::ALL {
+        assert!(
+            base.generation
+                .perm(perm)
+                .shares_maps(snap.generation.perm(perm))
+        );
+    }
+    assert!(base.generation.vocab.shares_maps(&snap.generation.vocab));
+    upd(&dev, "INSERT DATA { <urn:s1> <urn:q> 1000 }");
+    assert_eq!(dev.compact_with(&o).unwrap().mode, "partial");
+    let private = dev.snapshot();
+    let r = &private
+        .generation
+        .meta
+        .directory
+        .as_ref()
+        .unwrap()
+        .permutations
+        .spo[0];
+    assert_eq!(r.owner.dataset, dev.dataset_id());
+    assert_ne!(r.owner.build, old.build);
+    let mut changed = expected.clone();
+    changed.push("<urn:s1> <urn:q> \"1000\"^^<http://www.w3.org/2001/XMLSchema#integer> .".into());
+    changed.sort();
+    s.delete_branch("dev", true).unwrap();
+    assert_eq!(dump(&s), expected);
+    assert_eq!(lines(&snap), expected);
+    assert_eq!(lines(&private), changed);
+    assert_eq!(
+        dir.join(old.partitions[0].owner.stem("v"))
+            .with_extension("dat")
+            .metadata()
+            .unwrap()
+            .nlink(),
+        1
+    );
+}
+
+#[test]
+fn format6_memory_refusal_and_exhausted_range_repopulation() {
+    let temp = tempfile::tempdir().unwrap();
+    let s = Store::open(temp.path(), Default::default()).unwrap();
+    let o = CompactOptions {
+        format6: true,
+        partial: Some(PartialMode::Always),
+        ..Default::default()
+    };
+    s.load_base(&[nt(8, 0)]).unwrap();
+    s.compact_with(&o).unwrap();
+    let before = current(temp.path());
+    let old = dump(&s);
+    let tight = CompactOptions {
+        max_memory_bytes: Some(1),
+        ..o.clone()
+    };
+    assert!(matches!(
+        s.compact_with(&tight),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(current(temp.path()), before);
+    assert_eq!(dump(&s), old);
+    upd(&s, "CLEAR ALL");
+    assert_eq!(s.compact_with(&o).unwrap().mode, "partial");
+    assert!(
+        s.snapshot()
+            .generation
+            .meta
+            .directory
+            .as_ref()
+            .unwrap()
+            .permutations
+            .spo
+            .is_empty()
+    );
+    upd(&s, "INSERT DATA { <urn:added> <urn:p1> <urn:s3> }");
+    let expected = dump(&s);
+    assert_eq!(s.compact_with(&o).unwrap().mode, "partial");
+    drop(s);
+    assert_eq!(
+        dump(&Store::open(temp.path(), Default::default()).unwrap()),
+        expected
+    );
 }

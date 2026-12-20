@@ -4329,6 +4329,18 @@ impl Store {
             } else {
                 dataset
             };
+            // A linked child must refuse readers that cannot open its base.
+            let dataset = if !build
+                && let Some(base) = start.segments.first()
+                && base.dir(root).join("meta.json").try_exists()?
+                && crate::builder::read_index_meta(&base.dir(root), None)?
+                    .directory
+                    .is_some()
+            {
+                commit::with_reader(&dataset, crate::format6::READER)?
+            } else {
+                dataset
+            };
             write_synced(&tmp.join("dataset.json"), &dataset)?;
             // the first generation is gen-0001, linked or built (0 names in-memory ones)
             let gen_no: u32 = 1;

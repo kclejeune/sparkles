@@ -461,13 +461,22 @@ fn format6_roundtrip() {
             crate::reifiers::RDF_REIFIES
         ),
     );
-    let expected = dump(&store);
     store
         .compact_with(&crate::store::CompactOptions {
             format6: true,
             ..Default::default()
         })
         .unwrap();
+    upd(&store, "INSERT DATA { <urn:x2> <urn:other> \"new\" }");
+    let expected = dump(&store);
+    let result = store
+        .compact_with(&crate::store::CompactOptions {
+            format6: true,
+            partial: Some(crate::store::PartialMode::Always),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(result.mode, "partial");
     let snap = store.snapshot();
     assert_eq!(snap.generation.meta.format_version, 6);
     let d = snap.generation.meta.directory.as_ref().unwrap();

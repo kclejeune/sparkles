@@ -595,7 +595,7 @@ impl Drop for Rebuilding<'_> {
 /// How [`Store::compact_with`] builds.
 #[derive(Clone, Default)]
 pub struct CompactOptions {
-    /// Opt in to a full Format 6 build. Partial range reuse is disabled.
+    /// Opt in to Format 6. Only a Format 6 base can share its immutable ranges.
     pub format6: bool,
     /// threads for the build (`None`: the global pool, every core)
     pub threads: Option<usize>,
@@ -1820,7 +1820,9 @@ impl Store {
     ) -> Result<(IndexMeta, How)> {
         let codec = snap.generation.vocab_codec();
         let why = match mode {
-            _ if o.format6 => "a Format 6 build rewrites every range".into(),
+            _ if o.format6 && snap.generation.meta.directory.is_none() => {
+                "conversion to Format 6 requires a full build".into()
+            }
             PartialMode::Off => "partial compaction is off".to_string(),
             // The streaming full path admits its allocations under both caps.
             _ if o.max_memory_bytes.is_some() || self.private_memory.is_some() => {
@@ -1837,6 +1839,17 @@ impl Store {
                         == Some(crate::patterns::DISABLED_FOR_BUILD)) =>
             {
                 "the previous generation has no predicate patterns to update".into()
+            }
+            _ if o.format6 => {
+                let interrupt = self.compaction_interrupt(o, dir);
+                match partial::compact_six(self, snap, dir, next_bnode, build.patterns, &interrupt)?
+                {
+                    Ok((meta, rewritten, copied)) => {
+                        interrupt()?;
+                        return Ok((meta, How::Partial { rewritten, copied }));
+                    }
+                    Err(reason) => reason,
+                }
             }
             _ => match partial::plan_checked(snap, &*self.compaction_interrupt(o, dir))? {
                 Err(why) => why,
@@ -1894,6 +1907,9 @@ impl Store {
         interrupt()?;
         if let Some(p) = &o.progress {
             p(RELINK_READING);
+        }
+        if source.generation.meta.directory.is_some() {
+            self.require_format6()?;
         }
         let changes = main.toggles(
             main.owned_set()?,
@@ -2121,6 +2137,18 @@ impl Store {
         }
     }
 
+    pub(super) fn require_format6(&self) -> Result<()> {
+        if let Some(root) = self.managed_root() {
+            commit::require_reader(&root, crate::format6::READER)?;
+        }
+        if self.is_branch()
+            && let Some(root) = &self.root
+        {
+            commit::require_reader(root, crate::format6::READER)?;
+        }
+        Ok(())
+    }
+
     /// Reference full-compaction path through [`Builder`] and [`write_snapshot`].
     fn build_compacted_reference(
         &self,
@@ -2149,14 +2177,7 @@ impl Store {
         write_snapshot(&builder, snap, None, |_| Ok(true), &[])?;
         builder.add_prefixes(self.prefixes());
         let meta = if o.format6 {
-            if let Some(root) = self.managed_root() {
-                commit::require_reader(&root, crate::format6::READER)?;
-            }
-            if self.is_branch()
-                && let Some(root) = &self.root
-            {
-                commit::require_reader(root, crate::format6::READER)?;
-            }
+            self.require_format6()?;
             let number =
                 commit::generation_number(dir.file_name().and_then(|n| n.to_str()).unwrap_or(""));
             builder.finish_format6(self.dataset_id(), number)?

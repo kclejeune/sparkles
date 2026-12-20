@@ -1200,6 +1200,15 @@ async fn format6_repository_roundtrip() {
         ..Default::default()
     })
     .unwrap();
+    fixture::upd(&db, "INSERT DATA { <urn:s1!> <urn:p0> \"new\" }");
+    let partial = db
+        .compact_with(&sparkles_core::store::CompactOptions {
+            format6: true,
+            partial: Some(sparkles_core::store::PartialMode::Always),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(partial.mode, "partial");
     let repo = fixture::memory_repo().await;
     repo.create(
         db.backup_capture("format6").unwrap().into(),

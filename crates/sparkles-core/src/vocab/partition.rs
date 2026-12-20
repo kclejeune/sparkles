@@ -8,6 +8,12 @@ pub(super) struct Part {
 }
 
 impl Vocab {
+    #[cfg(test)]
+    pub(crate) fn shares_maps(&self, other: &Self) -> bool {
+        !self.data.as_slice().is_empty()
+            && self.data.as_slice().as_ptr() == other.data.as_slice().as_ptr()
+            && self.offsets.as_slice().as_ptr() == other.offsets.as_slice().as_ptr()
+    }
     pub(crate) fn open_partitioned<C: BudgetControl>(
         dir: &Path,
         d: &Directory,

@@ -3821,7 +3821,14 @@ Claims without validity keep their record and payload digests. `ClaimInput` has 
 The index reader accepts Formats 5 and 6. Full builds still write Format 5 by
 default. The opt-in Format 6 writer partitions the vocabulary and permutation
 files and records their lengths and SHA-256 digests in the generation manifest.
-Format 6 compaction raises the dataset reader floor to 15.
+Format 6 compaction raises the dataset reader floor to 15. A partial build
+leaves occupied vocabulary labels in place and hard-links unchanged partitions
+and permutation ranges. A full build assigns new labels when a gap fills.
+Readers share immutable mappings across branches and generations. Vocabulary
+and segment directories stay mapped while their readers live. Permutation
+data map on demand, with up to 64 warm data mappings across the process.
+A reader that outlives its generation pins the remaining data mappings before
+collection. A mapping budget refusal can delay collection.
 
 New vocabularies write `vocab.idx` version 2 with a SHA-256 digest of its
 entries. The generation declares the required `vocab-idx-digest` feature.

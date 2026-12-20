@@ -15,6 +15,12 @@ pub(crate) fn shift(n: u64) -> Result<u8> {
         (60 - (n + 1).next_power_of_two().ilog2()) as u8
     })
 }
+pub(crate) fn targets(terms: u64, quads: u64) -> (u64, u64) {
+    (
+        (16 * terms.div_ceil(16 * 1024)).max(1 << 20),
+        quads.div_ceil(BLOCK_ROWS as u64).div_ceil(1024).max(256),
+    )
+}
 pub(crate) struct Build<'a> {
     pub dir: &'a Path,
     pub scratch: &'a Path,
@@ -25,16 +31,37 @@ pub(crate) struct Build<'a> {
 }
 impl Build<'_> {
     pub fn finish(&self, m: &mut IndexMeta) -> Result<()> {
-        let blocks = m.quads.div_ceil(BLOCK_ROWS as u64).div_ceil(1024).max(256);
-        let terms = (16 * m.terms.div_ceil(16 * 1024)).max(1 << 20);
+        let (terms, blocks) = targets(m.terms, m.quads);
         self.partition(m, terms, blocks)
     }
-    fn install(&self, from: &Path, stem: &str, ext: &str) -> Result<File> {
+    pub(crate) fn install(&self, from: &Path, stem: &str, ext: &str) -> Result<File> {
         let path = self.dir.join(stem).with_extension(ext);
         fs::rename(from.with_extension(ext), &path)?;
         File::read(&path, self.interrupt)
     }
-    pub(super) fn partition(&self, m: &mut IndexMeta, target: u64, blocks: u64) -> Result<()> {
+    pub(crate) fn vocab_writer(
+        &self,
+        codec: VocabCodec,
+        base: u64,
+        end: u64,
+        key: impl Fn(u64) -> Result<Vec<u8>>,
+    ) -> Result<VocabWriter> {
+        Ok(if codec == VocabCodec::Fsst {
+            let mut samples = [Vec::new(), Vec::new()];
+            for i in (base..end).step_by((end - base).div_ceil(256) as usize) {
+                let mut k = key(i)?;
+                k.truncate(1024);
+                samples[usize::from(!fsst::is_first_kind(&k))].push(k);
+            }
+            let refs = samples
+                .each_ref()
+                .map(|keys| keys.iter().map(Vec::as_slice).collect::<Vec<_>>());
+            VocabWriter::create_fsst(self.scratch, fsst::Encoder::train([&refs[0], &refs[1]]))?
+        } else {
+            VocabWriter::create(self.scratch)?
+        })
+    }
+    pub(crate) fn partition(&self, m: &mut IndexMeta, target: u64, blocks: u64) -> Result<()> {
         let build = Uuid::new_v4();
         let origin = |slot: usize| -> Result<Origin> {
             Ok(Origin {
@@ -88,23 +115,7 @@ impl Build<'_> {
             let source = if base == 0 && end == m.terms {
                 self.dir.join("vocab")
             } else {
-                let mut w = if codec == VocabCodec::Fsst {
-                    let mut samples = [Vec::new(), Vec::new()];
-                    for i in (base..end).step_by((end - base).div_ceil(256) as usize) {
-                        let mut k = key(i)?;
-                        k.truncate(1024);
-                        samples[usize::from(!fsst::is_first_kind(&k))].push(k);
-                    }
-                    let refs = samples
-                        .each_ref()
-                        .map(|keys| keys.iter().map(Vec::as_slice).collect::<Vec<_>>());
-                    VocabWriter::create_fsst(
-                        self.scratch,
-                        fsst::Encoder::train([&refs[0], &refs[1]]),
-                    )?
-                } else {
-                    VocabWriter::create(self.scratch)?
-                };
+                let mut w = self.vocab_writer(codec, base, end, key)?;
                 for i in base..end {
                     if i % 4096 == 0 {
                         (self.interrupt)()?;
