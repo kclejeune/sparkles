@@ -105,8 +105,8 @@ graph storage, canonical `owl:sameAs` representatives across materialization and
 demand, and incremental equality maintenance. An explanation traces a derived
 fact to the assertions and rules that support it, backed by compact columnar
 derivation records, `inferences = "supported"` triple protections,
-`reviewedOnly` filtering in Ask and evidence reads, F13-maintained query-time reasoning tables with `why`
-provenance and stratified maintenance over negative rule dependencies.
+`reviewedOnly` filtering in Ask and the Rust evidence read contract,
+F13-maintained query-time reasoning tables with `why` provenance and stratified maintenance over negative rule dependencies.
 The OWL RL profile runs [DL-safe SWRL rules](reasoning/README.md#dl-safe-swrl-rules)
 during materialization and on demand, and `DESCRIBE` derives facts under demand reasoning.
 Rules share equality and property chains with the rest of the profile. OWL 2 QL rewrites

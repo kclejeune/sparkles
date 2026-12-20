@@ -220,7 +220,7 @@ sparkles infer --loc db --why 'ex:alice a ex:Employee'
 
 Entailment diffs (`GET /$/reason/{ds}/diff`) compare commits or branches under one rule program, including write and merge previews ([API.md](../API.md#entailment-diffs)). Minimal justifications (`POST /$/reason/{ds}/justify`) explain inconsistencies and unsatisfiable classes ([API.md](../API.md#minimal-justifications)). Enabling `ReasonOptions::witnesses` retains minimal input-quad witnesses in memory at additional runtime cost ([reasoning benchmarks](../benchmarks/reasoning/RESULTS.md#reasoner-witnesses)).
 
-The evidence read contract applies `reviewedOnly` to both graph and layer
+The Rust evidence read contract applies `reviewedOnly` to both graph and layer
 storage. Each inferred fact needs a complete proof whose asserted leaves
 are visible, live accepted projections. A named review policy selects its
 output graph. Otherwise all visible review outputs qualify. An alternative
@@ -232,7 +232,9 @@ data-sourced rules.
 Witness memory counts spare node and support slots and the physical hash
 buckets retained after deletion. Growth must fit both allocations during
 a move. A tight `max_memory` limit can therefore refuse a run even when
-the final table alone would fit.
+the final table alone would fit. A budgeted incremental run that requests
+witnesses also reserves a working copy of the previous closure so that a
+refusal can restore its proofs.
 
 ## Configuration and usage
 

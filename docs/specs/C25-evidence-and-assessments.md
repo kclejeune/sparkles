@@ -2890,9 +2890,11 @@ configuration after checking full original policy visibility and omit it when hi
 configuration is unavailable (including pre-activation commits). Existing HTTP and MCP
 routes continue to dispatch through their established typed handlers.
 
-Under `reviewedOnly`, materialized facts require a proof over visible accepted
-projections at that same commit. The named review policy restricts the inputs
-to its output. Without a selection, any visible review output qualifies.
+The Rust read contract requires a proof over visible accepted projections at
+that same commit for materialized facts under `reviewedOnly`. The caller must
+be able to read the decisions, supports and output graphs before the policy
+can supply proof inputs. A named policy selects its output. Without a selection,
+all eligible outputs qualify.
 The [F18 proof check](F18-explanations-and-entailment-diffs.md#supported-visibility-and-evidence-review-phase-3-item-18)
 uses the shared preparation allowance and cancellation control for graph and
 layer storage. A physical fallback has no authenticated review outputs.

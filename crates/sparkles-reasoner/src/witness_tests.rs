@@ -478,7 +478,10 @@ fn a_truncated_fact_converges_after_a_deletion() {
             .collect();
         let gone = *facts
             .iter()
-            .find(|t| kept_keys.contains(&fact_key(&c, t)) == drop_kept && t[1] == sub)
+            .find(|t| {
+                kept_keys.contains(&fact_key(&c, t, &c.terms.budget()).unwrap()) == drop_kept
+                    && t[1] == sub
+            })
             .unwrap();
         base.remove(&gone);
         let snap = set_default_graph(&v, &base);
@@ -513,12 +516,9 @@ fn a_truncated_fact_converges_after_a_deletion() {
         let (ws, trunc) = kept(&c, &w, &target).unwrap();
         assert!(!trunc, "drop_kept {drop_kept}: still truncated");
         assert_eq!(ws.len(), 1);
-        assert!(
-            ws[0]
-                .atoms()
-                .iter()
-                .all(|a| matches!(a, Atom::Fact(k) if *k != fact_key(&c, &gone)))
-        );
+        assert!(ws[0].atoms().iter().all(
+            |a| matches!(a, Atom::Fact(k) if *k != fact_key(&c, &gone, &c.terms.budget()).unwrap())
+        ));
     }
 }
 
@@ -542,8 +542,10 @@ fn closure_operator_facts_have_path_witnesses() {
     let (ws, trunc) = kept(&c, &w, &[i[0], p, i[4]]).unwrap();
     assert!(!trunc);
     let mut want: Vec<Atom> = (0..4)
-        .map(|k| Atom::Fact(fact_key(&c, &[i[k], p, i[k + 1]])))
-        .chain([Atom::Fact(fact_key(&c, &[p, ty, trans]))])
+        .map(|k| Atom::Fact(fact_key(&c, &[i[k], p, i[k + 1]], &c.terms.budget()).unwrap()))
+        .chain([Atom::Fact(
+            fact_key(&c, &[p, ty, trans], &c.terms.budget()).unwrap(),
+        )])
         .collect();
     want.sort_unstable();
     assert_eq!(ws, vec![Witness::new(want)]);
@@ -1188,4 +1190,45 @@ fn retained_witness_bytes_match_the_allocator_through_growth_and_removal() {
     drop(w);
     assert_eq!(live_bytes(), start);
     assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn large_literal_fact_key_is_refused_before_copying_and_releases_scratch() {
+    use crate::alloc_probe::peak_and_largest_of;
+    use sparkles_core::id::term_key;
+    let v = Vocab::new();
+    let literal = oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("x".repeat(256 << 10)));
+    let object = term_key(&literal);
+    let mut txn = v.store.write();
+    let o = txn.intern_key(&object).unwrap();
+    let t = [v.inds[0], v.props[0], o.0];
+    txn.insert([Id(t[0]), Id(t[1]), o, Id::DEFAULT_GRAPH])
+        .unwrap();
+    txn.commit().unwrap();
+    let c = full(&v, crate::RDFS_RULES, &[t].into_iter().collect());
+    let tight = Budget::new(Some(8192));
+    let other = Held::try_new_exact(&tight, 4096).unwrap();
+    let (err, _, largest) = peak_and_largest_of(|| fact_key(&c, &t, &tight).unwrap_err());
+    assert!(BudgetFailure::from_anyhow(&err).is_some(), "{err:#}");
+    assert!(
+        largest < object.len(),
+        "allocated {largest} bytes before refusal"
+    );
+    assert_eq!(tight.used(), other.bytes());
+    drop(other);
+    assert_eq!(tight.used(), 0);
+
+    let enough = Budget::new(Some(1 << 20));
+    let key = fact_key(&c, &t, &enough).unwrap();
+    assert_eq!(
+        key,
+        FactKey::of_keys(
+            &c.terms.key_of(t[0]).unwrap(),
+            &c.terms.key_of(t[1]).unwrap(),
+            &object,
+            None
+        )
+    );
+    assert!(enough.peak() >= object.len());
+    assert_eq!(enough.used(), 0);
 }

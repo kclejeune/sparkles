@@ -322,38 +322,83 @@ fn cancelled(cx: &Cx<'_>) -> bool {
     cx.abort.load(Ordering::Relaxed) || cx.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
-/// The key of the input quad that holds the base fact `t`: with several input graphs,
-/// the smallest key among the graphs that hold it (F13 §5.1).
-pub(crate) fn fact_key(c: &Closure, t: &Triple) -> FactKey {
-    let terms = &c.terms;
-    let key = |x: u64| terms.key_of(x).unwrap_or_default();
-    let (s, p, o) = (key(t[0]), key(t[1]), key(t[2]));
-    let Some(base) = c.graph.base() else {
-        return FactKey::of_keys(&s, &p, &o, None);
+/// Charge the owned key before copying it. A compressed vocabulary can
+/// also need a temporary reconstruction buffer while the copy is made.
+fn witness_key(terms: &crate::terms::Terms, raw: u64, held: &mut Held) -> anyhow::Result<Vec<u8>> {
+    use sparkles_core::id::{self, Tag};
+    let id = Id(raw);
+    let budget = held.budget().clone();
+    let mut copy = |key: &[u8]| -> anyhow::Result<Vec<u8>> {
+        held.try_grow(key.len())?;
+        Ok(key.to_vec())
     };
-    let graphs = base.graph_ids();
-    let of = |g: Id| {
-        let gk = (g != Id::DEFAULT_GRAPH).then(|| key(g.0));
-        FactKey::of_keys(&s, &p, &o, gk.as_deref())
-    };
-    if graphs.len() == 1 {
-        return of(graphs[0]);
+    match id.tag() {
+        Tag::Local => copy(terms.local_key(raw).unwrap_or_default()),
+        Tag::Delta => terms
+            .snap
+            .generation
+            .dvocab
+            .with(|vocab| copy(vocab.get(id.payload()).unwrap_or_default())),
+        Tag::Vocab => {
+            let scratch = std::cell::RefCell::new(Held::new(&budget));
+            let vocab = &terms.snap.generation.vocab;
+            Ok(vocab
+                .get_with_controlled_capacity(
+                    vocab.rank_or_end(id),
+                    |old, new| -> anyhow::Result<()> {
+                        Ok(scratch.borrow_mut().try_set(old.saturating_add(new))?)
+                    },
+                    |capacity| Ok(scratch.borrow_mut().try_set(capacity)?),
+                    copy,
+                )?
+                .unwrap_or_default())
+        }
+        _ => {
+            let _decode = Held::try_new_exact(&budget, id::inline_decode_peak_bytes(id.tag()))?;
+            let Some(term) = terms.snap.term(id) else {
+                return Ok(Vec::new());
+            };
+            let len = id::term_key_len(term.as_ref()).unwrap_or(usize::MAX);
+            held.try_grow(len)?;
+            let mut key = Vec::with_capacity(len);
+            id::write_term_key(&term, &mut key);
+            debug_assert_eq!(key.len(), len);
+            Ok(key)
+        }
     }
-    let snap = &base.snap;
-    let stored = t
-        .iter()
-        .all(|&x| Id(x).tag() != sparkles_core::id::Tag::Local);
-    graphs
-        .iter()
-        .filter(|&&g| {
-            stored
-                && snap
-                    .contains(&[Id(t[0]), Id(t[1]), Id(t[2]), g])
-                    .unwrap_or(false)
-        })
-        .map(|&g| of(g))
-        .min()
-        .unwrap_or_else(|| of(graphs[0]))
+}
+
+/// The smallest input-quad key for this assertion (F13 §5.1). Stream
+/// graph IDs and release each graph key before examining the next one.
+fn fact_key(c: &Closure, t: &Triple, budget: &Arc<Budget>) -> anyhow::Result<FactKey> {
+    let mut held = Held::new(budget);
+    let mut key = |x| witness_key(&c.terms, x, &mut held);
+    let (s, p, o) = (key(t[0])?, key(t[1])?, key(t[2])?);
+    let of = |g: Id| -> anyhow::Result<FactKey> {
+        let mut graph = Held::new(budget);
+        let gk = (g != Id::DEFAULT_GRAPH)
+            .then(|| witness_key(&c.terms, g.0, &mut graph))
+            .transpose()?;
+        Ok(FactKey::of_keys(&s, &p, &o, gk.as_deref()))
+    };
+    let Some(base) = c.graph.base() else {
+        return of(Id::DEFAULT_GRAPH);
+    };
+    let first = base.iter_graph_ids().next().unwrap_or(Id::DEFAULT_GRAPH);
+    if base.one_graph()
+        || t.iter()
+            .any(|&x| Id(x).tag() == sparkles_core::id::Tag::Local)
+    {
+        return of(first);
+    }
+    let mut smallest = None;
+    for g in base.iter_graph_ids() {
+        if base.snap.contains(&[Id(t[0]), Id(t[1]), Id(t[2]), g])? {
+            let k = of(g)?;
+            smallest = Some(smallest.map_or(k, |old: FactKey| old.min(k)));
+        }
+    }
+    smallest.map_or_else(|| of(first), Ok)
 }
 
 /// The extra live bytes and the peak above the starting footprint when
@@ -582,8 +627,8 @@ impl Found {
     fn into_nodes(
         self,
         held: &mut Held,
-        mut node: impl FnMut(&Triple) -> Result<u32, BudgetFailure>,
-    ) -> Result<Ins, BudgetFailure> {
+        mut node: impl FnMut(&Triple) -> anyhow::Result<u32>,
+    ) -> anyhow::Result<Ins> {
         held.try_grow(self.bodies.len() * size_of::<Box<[u32]>>())?;
         let mut bodies = Vec::with_capacity(self.bodies.len());
         for body in self.bodies {
@@ -1285,7 +1330,7 @@ impl Witnesses {
         if !c.graph.contains(t) || kind(c, t) != Kind::Base {
             return None;
         }
-        let w = Witness::new(vec![Atom::Fact(fact_key(c, t))]);
+        let w = Witness::new(vec![Atom::Fact(fact_key(c, t, self.held.budget()).ok()?)]);
         Some(Annotation {
             count: 1,
             lineage: Vec::new(),
@@ -1414,7 +1459,9 @@ impl Witnesses {
         let sh = Held::try_new(cx.budget, heads.len() * size_of::<u32>())?;
         let mut seeds = Vec::with_capacity(heads.len());
         for &t in &heads {
-            let key = (kind(c, &t) == Kind::Base).then(|| fact_key(c, &t));
+            let key = (kind(c, &t) == Kind::Base)
+                .then(|| fact_key(c, &t, cx.budget))
+                .transpose()?;
             seeds.push(w.add_node(t, key)?);
             // the nodes charge themselves as they are added
             cx.budget.check()?;
@@ -1427,8 +1474,10 @@ impl Witnesses {
                 let ins = f.into_nodes(&mut held, |u| match w.node(u) {
                     Some(j) => Ok(j),
                     None => {
-                        let key = (kind(c, u) == Kind::Base).then(|| fact_key(c, u));
-                        w.add_node(*u, key)
+                        let key = (kind(c, u) == Kind::Base)
+                            .then(|| fact_key(c, u, cx.budget))
+                            .transpose()?;
+                        Ok(w.add_node(*u, key)?)
                     }
                 })?;
                 owned.shrink(fb);
@@ -1508,7 +1557,7 @@ impl Witnesses {
             if let Some(i) = self.node(t)
                 && let Some(k) = self.nodes[i as usize].key
             {
-                let now = fact_key(c, t);
+                let now = fact_key(c, t, &limits.budget)?;
                 if now != k {
                     bound.add(0)?;
                     insert_set_charged(&mut p.dead, k, &mut reached)?;
@@ -1676,7 +1725,7 @@ impl Witnesses {
             }
             let i = self.add_node(*t, None)?;
             if kind(c, t) == Kind::Base {
-                self.nodes[i as usize].key = Some(fact_key(c, t));
+                self.nodes[i as usize].key = Some(fact_key(c, t, &limits.budget)?);
             }
             push_charged(&mut seeds, i, &mut sh)?;
             self.held.budget().check()?;
@@ -1693,7 +1742,7 @@ impl Witnesses {
                 && kind(c, t) == Kind::Base
                 && self.nodes[i as usize].key.is_none()
             {
-                self.nodes[i as usize].key = Some(fact_key(c, t));
+                self.nodes[i as usize].key = Some(fact_key(c, t, &limits.budget)?);
                 push_charged(&mut seeds, i, &mut sh)?;
             }
         }
@@ -1810,7 +1859,7 @@ impl Witnesses {
                     return Ok(j);
                 }
                 let base = kind(cx.c, u) == Kind::Base;
-                let key = base.then(|| fact_key(cx.c, u));
+                let key = base.then(|| fact_key(cx.c, u, cx.budget)).transpose()?;
                 let j = self.add_node(*u, key)?;
                 if let Some(k) = key {
                     let h = hidden(cx.c, cx.opaque, u);
@@ -1851,7 +1900,9 @@ impl Witnesses {
             out.push(match self.node(&h) {
                 Some(j) => j,
                 None => {
-                    let key = (kind(cx.c, &h) == Kind::Base).then(|| fact_key(cx.c, &h));
+                    let key = (kind(cx.c, &h) == Kind::Base)
+                        .then(|| fact_key(cx.c, &h, cx.budget))
+                        .transpose()?;
                     self.add_node(h, key)?
                 }
             });
@@ -1903,7 +1954,9 @@ impl Witnesses {
             }
             let k = kind(cx.c, &t);
             match (k, self.nodes[i as usize].key) {
-                (Kind::Base, None) => self.nodes[i as usize].key = Some(fact_key(cx.c, &t)),
+                (Kind::Base, None) => {
+                    self.nodes[i as usize].key = Some(fact_key(cx.c, &t, cx.budget)?)
+                }
                 (Kind::Derived | Kind::Flagged, Some(_)) => self.nodes[i as usize].key = None,
                 _ => {}
             }

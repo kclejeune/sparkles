@@ -563,7 +563,7 @@ fn active_grants_uniform_policy_hiding_bounded_refusal_and_combined_fallback_par
     both_req.policies.reviewed_only = true;
     let mut prepared = prepare_read_contract(&unact, &unact, &both_req).expect("combined fallback");
     assert!(
-        prepared
+        !prepared
             .prepared_view()
             .allows_read_iri(sparkles::access::triples::INFERRED_GRAPH)
     );
@@ -4669,11 +4669,15 @@ mod reviewed_inferences {
             Ok(())
         })
         .unwrap();
-        assert_eq!(
-            snap.count(sparkles_core::index::Perm::Gspo, &[graph.0])
-                .unwrap(),
-            predicates.len() as u64
-        );
+        if view.allows_read_iri(INFERRED_GRAPH) {
+            assert_eq!(
+                snap.count(sparkles_core::index::Perm::Gspo, &[graph.0])
+                    .unwrap(),
+                predicates.len() as u64
+            );
+        } else {
+            assert!(predicates.is_empty());
+        }
         assert!(
             read.into_envelope(())
                 .unwrap()
@@ -4683,6 +4687,178 @@ mod reviewed_inferences {
         );
         predicates.sort();
         predicates
+    }
+
+    #[test]
+    fn hidden_and_missing_review_policies_have_the_same_preparation_boundary() {
+        let (ds, _) = accepted();
+        let cache = Cache::default();
+        materialize(&ds, &cache, Storage::Graph, Some(8));
+        for granted in [DECISIONS, SUPPORTS] {
+            let grants = read_only(&[SOURCES, CLAIMS, OUTPUT, INFERRED_GRAPH, granted]);
+            let refusal = |name: &str, bytes| {
+                let mut req = ReadContractRequest::new(
+                    StatePin::head(),
+                    ActiveGrants::read_only(None, grants.clone(), None, Some(bytes)),
+                );
+                req.policies.reviewed_only = true;
+                req.policies.review_policy = Some(PolicyTarget::named(name));
+                let err = prepare_read_contract(&ds, &ds, &req)
+                    .err()
+                    .expect("policy refused");
+                if matches!(err, Error::BudgetExceeded(_)) {
+                    return None;
+                }
+                let text = err.to_string().replace(name, "NAME");
+                assert!(text.contains("no review policy NAME"), "{text}");
+                Some(text)
+            };
+            // Find the smallest allowance at which a missing policy gets
+            // its normal refusal, independent of allocator and build profile.
+            let (mut lo, mut hi) = (0, 16 << 20);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if refusal("gone", mid).is_some() {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            assert!(refusal("gone", hi).is_some());
+            for cap in [lo, hi] {
+                assert_eq!(
+                    refusal("main", cap),
+                    refusal("gone", cap),
+                    "{granted} {cap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_proofs_exclude_the_graph_without_building_a_denial_list() {
+        for storage in [Storage::Graph, Storage::Layer] {
+            let (ds, _) = accepted();
+            let cache = Cache::default();
+            materialize(&ds, &cache, storage, Some(8));
+            let access = mask_predicates_in(
+                "review",
+                &["urn:irrelevant"],
+                Some(&[OUTPUT]),
+                Graphs::All,
+                Graphs::none(),
+                Limits {
+                    max_hidden: 0,
+                    ..Limits::default()
+                },
+            );
+            let mut req = ReadContractRequest::new(
+                StatePin::head(),
+                ActiveGrants::read_only(None, access, None, None),
+            );
+            req.policies.reviewed_only = true;
+            cache.clear();
+            let read = prepare_read_contract(&ds, &ds, &req).unwrap();
+            assert!(!read.prepared_view().allows_read_iri(INFERRED_GRAPH));
+            assert!(
+                read.prepared_view()
+                    .snapshot_arc()
+                    .derived_layer()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn reviewed_layer_masks_unreviewed_equivalent_spellings_in_scans_and_counts() {
+        use sparkles_core::index::Perm;
+        let (ds, _) = accepted();
+        ds.update(
+            "INSERT DATA { <urn:release> <http://www.w3.org/2002/07/owl#sameAs> <urn:alias> }",
+        )
+        .unwrap();
+        let schema = make_claim_batch(
+            "schema",
+            "schema-occ",
+            Triple::new(
+                iri("urn:affectedBy"),
+                iri("http://www.w3.org/2000/01/rdf-schema#subPropertyOf"),
+                iri("urn:result"),
+            ),
+            Polarity::Positive,
+            "urn:author:reporter",
+            "body:schema",
+            None,
+        );
+        let mut read = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+        let proposed = propose_default(&ds, &schema, &write(&ds), &mut read).unwrap();
+        let mut req = write(&ds);
+        req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        let claim = proposed_record(&proposed.payload, "claim");
+        review_default(
+            &ds,
+            &[decision_for(
+                "schema-accept",
+                &claim,
+                Disposition::Accepted,
+                None,
+            )],
+            &req,
+            &mut read,
+        )
+        .unwrap();
+        let cache = Cache::default();
+        materialize_incremental(
+            ds.store(),
+            &Profile::OwlRl,
+            &Extras::default(),
+            Incremental {
+                since: None,
+                cache: Some(&cache),
+            },
+            &ReasonOptions {
+                storage: Storage::Layer,
+                witnesses: Some(8),
+                inputs: Inputs {
+                    data_graphs: vec![GraphRef::Default, GraphRef::Named(OUTPUT.into())],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let base = ds.store().snapshot();
+        assert!(base.derived_layer().unwrap().class_sizes().any(|n| n == 2));
+        let quad = |s| {
+            [s, "urn:result", "urn:cve", INFERRED_GRAPH].map(|iri| base.lookup_iri(iri).unwrap())
+        };
+        let (public, alias) = (quad("urn:release"), quad("urn:alias"));
+        assert!(base.contains(&public).unwrap() && base.contains(&alias).unwrap());
+        let mut req = ReadContractRequest::new(StatePin::head(), ActiveGrants::unrestricted());
+        req.policies.reviewed_only = true;
+        let read = prepare_read_contract(&ds, &ds, &req).unwrap();
+        let snap = read.prepared_view().snapshot_arc();
+        assert!(snap.contains(&public).unwrap());
+        assert!(!snap.contains(&alias).unwrap());
+        assert_eq!(snap.derived_layer().unwrap().class_sizes().count(), 0);
+        let prefix = [public[1].0, public[2].0];
+        assert_eq!(base.count(Perm::Pos, &prefix).unwrap(), 2);
+        assert_eq!(snap.count(Perm::Pos, &prefix).unwrap(), 1);
+        assert_eq!(
+            snap.scan_keys(Perm::Pos, &prefix).unwrap(),
+            [Perm::Pos.to_key(&public)]
+        );
+        for perm in Perm::ALL {
+            for q in [public, alias] {
+                let key = perm.to_key(&q);
+                for len in 0..=4 {
+                    let prefix = &key[..len];
+                    let rows = snap.scan_keys(perm, prefix).unwrap();
+                    assert!(!rows.contains(&perm.to_key(&alias)));
+                    assert_eq!(snap.count(perm, prefix).unwrap(), rows.len() as u64);
+                }
+            }
+        }
     }
 
     #[test]

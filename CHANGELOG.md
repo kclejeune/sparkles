@@ -144,6 +144,12 @@ tracked in `docs/ROADMAP-DETAILS.md`.
 
 ### Wave D
 
+- **Reviewed inferences and witness accounting (D11, items 18 and 558).**
+  The Rust C25 evidence read contract now checks `reviewedOnly` proofs against
+  visible accepted projections in graph and layer storage. Missing or truncated
+  proofs fail closed. Witness growth reserves spare slots, vocabulary scratch
+  and overlapping table allocations. A refused incremental witness update
+  restores the previously published proofs.
 - **F05 backup hardening, Object Lock recovery library, create-only probe and codec
   harnesses (items 442, 1335, 1737; items 1336, 1755 cores).** Landed in
   `8def2b1d9` (`775ed4ee1`, `6dbaf2d5a`). Preserved failed `view.json` definitions
@@ -228,13 +234,11 @@ tracked in `docs/ROADMAP-DETAILS.md`.
   triple protections and Ask `reviewedOnly` over derived facts through compact
   derivation records and F13 witnesses with writer-ordered proof publication,
   rematerialization invalidation and conservative fail-closed SWRL hiding when any SWRL
-  rule triple is hidden (item 18 remains open for replacing the conservative
-  `LegacyReviewedOnlyHideInferred` fallback on the C25 evidence read contract), enabled
+  rule triple is hidden (item 18), enabled
   `DESCRIBE` under `reasoning=demand` and OWL 2 QL (item 193), completed OWL 2 QL
   individual enumeration, charged fallback schema closure, terminology commit checks
   and factored rewriting tests (item 1740), charged rule-plan construction and
-  deletion-search sets/queues (item 558; node/support spare capacity and dual-table
-  growth accounting remain open), and added `OnceLock` built-in demand program caching,
+  deletion-search sets and queues (item 558), and added `OnceLock` built-in demand program caching,
   half-cache overlay guarding and direct `AutoReasoner` profile/extras checks (item 190;
   quiet Intel LUBM 10u and `auto` dispatch confirmations remain open alongside item 1244).
 - **CI integration fixes and binding parity registration.** Landed in `1394137d8`

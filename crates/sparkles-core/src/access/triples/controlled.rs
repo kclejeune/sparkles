@@ -174,27 +174,6 @@ fn prepare_input(
         let view = Arc::get_mut(&mut access).expect("freshly bound policy");
         view.read = std::mem::replace(&mut view.read, Graphs::none()).supported();
     }
-    // Class membership can reveal a denied premise even for a graph-only
-    // restriction. A restricted view recomputes from its own readable inputs.
-    let asserted;
-    let keep_layer = reviewed && access.read.allows_named_iri(INFERRED_GRAPH);
-    let snap = if snap.derived.is_some() && !access.reads_everything() && !keep_layer {
-        asserted = snap.asserted();
-        &asserted
-    } else {
-        snap
-    };
-    let mut hides = false;
-    if let Some(rules) = &access.triples {
-        for rule in &rules.rules {
-            preparation.check()?;
-            if !rule.read.is_all() {
-                hides = true;
-                break;
-            }
-        }
-    }
-    let rules = access.triples.as_ref().filter(|_| hides);
     let ev_config = if access.reads_everything() {
         evidence::EvidenceConfig::None
     } else {
@@ -221,16 +200,61 @@ fn prepare_input(
     {
         for (name, policy) in &cfg.settings.policies {
             preparation.check()?;
-            if review_policy.is_none_or(|selected| selected == name)
-                && preparation.allows_iri(&access.read, &policy.output)?
+            // Check the same grants as policy resolution before comparing
+            // names. Even the budget spent checking a hidden graph must be
+            // independent of whether the requested policy exists.
+            if preparation.allows_named_graph_iri(&access.read, &policy.decisions)?
+                && preparation.allows_named_graph_iri(&access.read, &policy.supports)?
+                && preparation.allows_named_graph_iri(&access.read, &policy.output)?
+                && review_policy.is_none_or(|selected| selected == name)
                 && let Some(id) = preparation.lookup_iri(snap, &policy.output)?
             {
                 outputs.push(id)?;
             }
         }
     }
+    let mut generation = super::support::generation(&access, snap);
+    if reviewed && (outputs.is_empty() || generation == Some(0)) {
+        // A whole-graph denial needs no per-quad mask. In particular this
+        // covers physical fallback, which has no authenticated outputs.
+        let view = Arc::get_mut(&mut access).expect("freshly bound policy");
+        let Graphs::Only(rule) = &mut view.read else {
+            unreachable!()
+        };
+        let cap = rule.excluded.capacity();
+        if rule.excluded.len() == cap {
+            let slot = size_of::<String>() as u64;
+            held.merge(preparation.reserve((cap as u64 + 1) * slot)?);
+            rule.excluded.reserve_exact(1);
+            drop(held.split(cap as u64 * slot));
+        }
+        held.merge(preparation.reserve(INFERRED_GRAPH.len() as u64)?);
+        rule.excluded.push(INFERRED_GRAPH.to_owned());
+        rule.supported_inferences = false;
+        generation = None;
+    }
     let reviewed_outputs = reviewed.then_some(&outputs[..]);
-    let generation = super::support::generation(&access, snap);
+    // Class membership can reveal a denied premise even for a graph-only
+    // restriction. A restricted view recomputes from its own readable inputs.
+    let asserted;
+    let keep_layer = reviewed && access.read.allows_named_iri(INFERRED_GRAPH);
+    let snap = if snap.derived.is_some() && !access.reads_everything() && !keep_layer {
+        asserted = snap.asserted();
+        &asserted
+    } else {
+        snap
+    };
+    let mut hides = false;
+    if let Some(rules) = &access.triples {
+        for rule in &rules.rules {
+            preparation.check()?;
+            if !rule.read.is_all() {
+                hides = true;
+                break;
+            }
+        }
+    }
+    let rules = access.triples.as_ref().filter(|_| hides);
     if let Some(mask) = snap.mask.as_ref() {
         if rules.is_none() && !ev_policy_applicable && !access.read.requires_support() {
             // A policy that hides no triples keeps an existing mask, which only hides more.
