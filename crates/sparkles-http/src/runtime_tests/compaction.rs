@@ -76,8 +76,9 @@ fn server(set: impl FnOnce(&mut AppState)) -> (tempfile::TempDir, Arc<AppState>,
     set(&mut st);
     let st = Arc::new(st);
     st.create("p", DbType::Persistent).unwrap();
-    // the first load into an empty dataset builds its base
+    // Start the scheduler with a base and no outstanding delta.
     insert(&st, "p", 10, "seed");
+    st.get("p").unwrap().store.compact().unwrap();
     let app = router(st.clone());
     (dir, st, app)
 }

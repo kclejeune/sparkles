@@ -12844,7 +12844,7 @@ export interface components {
                     /** @description Physical WAL extent including any preallocated tail. */
                     totalBytes: number;
                 };
-                /** @description `open`, `degraded` when serving without an auxiliary index, `opening` during startup or `failed` when the dataset did not open. */
+                /** @description `open`, `degraded` when serving without an auxiliary index, `idle` when ready for demand opening, `opening` during recovery or `failed` when the dataset did not open. */
                 state: string;
                 /** @enum {string} */
                 type: "persistent" | "mem";

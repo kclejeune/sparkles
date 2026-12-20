@@ -519,6 +519,7 @@ fn cancellation_stops_cold_and_cached_overlay_queries() {
 #[test]
 fn overlapping_shared_overlays_emit_restored_base_quad_once() {
     let store = build_store("ex:a0 a ex:Base . ex:a1 a ex:Other .");
+    store.compact().unwrap();
     let snap0 = store.snapshot();
     let a0 = snap0
         .lookup_term(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(
@@ -699,6 +700,7 @@ fn cow_merge_charges_metered_node_copies_against_query_budget() {
 #[test]
 fn duplicate_deleted_base_quad_in_single_with_overlay_emits_once() {
     let store = build_store("ex:a0 a ex:Base .");
+    store.compact().unwrap();
     let snap0 = store.snapshot();
     let a0 = snap0
         .lookup_term(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(

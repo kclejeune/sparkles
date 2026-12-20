@@ -4,7 +4,7 @@
 use serde_json::Value as J;
 use sparkles::Dataset;
 use sparkles::handles::ontology::classify::ClassifyRequest;
-use sparkles::handles::ontology::file::OntologyFile;
+use sparkles::handles::ontology::file::{OntologyFile, load_dataset};
 use sparkles::handles::ontology::wire::{
     ClassificationView, ClassifyQuery, MAX_LIMIT, check_body, classification_body, classify_body,
     reports_body,
@@ -134,9 +134,7 @@ fn store_answers(
     c: &ClassifyRequest,
     check: &CheckRequest,
 ) -> (J, J) {
-    let ds = Dataset::memory();
-    let src = sparkles::io::Source::from_path(path, None).unwrap();
-    ds.store().load(&[src]).unwrap();
+    let ds = load_dataset(path, sparkles::owl::IriMode::Strict).unwrap();
     let name = path.display().to_string();
     let r = sparkles::handles::ontology::wire::renderer(&ds);
     let q = ClassifyQuery {

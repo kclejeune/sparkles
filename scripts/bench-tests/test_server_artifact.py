@@ -843,6 +843,20 @@ for arg in sys.argv:
                             rocky.add(runtime)
                         else:
                             self.assertIn(runtime, calls[0])
+            # Resolve the upload path against the archives the script actually wrote.
+            workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
+            linux = workflow.split("\n  linux:\n", 1)[1].split("\n  installed:\n", 1)[0]
+            upload = linux.split("uses: actions/upload-artifact@", 1)[1]
+            self.assertIn("include-hidden-files: true", upload)
+            self.assertIn("if-no-files-found: error", upload)
+            path = re.search(r"^ +path: (.+)$", upload, re.M).group(1)
+            targets = re.findall(r"arch: (\w+), runner: [^,]+, abi: (\w+)", linux)
+            self.assertEqual(len(targets), 3)
+            for arch, abi in targets:
+                archive = path.replace("${{ matrix.arch }}", arch).replace("${{ matrix.abi }}", abi)
+                self.assertEqual(Path(archive).name, f"sparkles-{arch}-unknown-linux-{abi}.tar.gz")
+                with tarfile.open(Path(temp) / archive) as bundle:
+                    self.assertEqual(bundle.getnames(), ["sparkles"])
         self.assertEqual(len(rocky), 2)
 
     def test_main_ref_and_resource_limits_are_exact_and_precede_builds(self):
@@ -856,7 +870,7 @@ for arg in sys.argv:
         self.assertIn("|| '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048'", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}", workflow)
-        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["90", "90", "10"])
+        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["120", "120", "10"])
         self.assertLess(workflow.index("# BEGIN SERVER ARTIFACT PREFLIGHT"),
                         workflow.index("actions-rust-lang/setup-rust-toolchain"))
         self.assertLess(workflow.index("# BEGIN SERVER ARTIFACT PREFLIGHT"),

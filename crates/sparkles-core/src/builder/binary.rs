@@ -44,7 +44,7 @@ impl Mapping {
         let valid = self.valid.get_or_init(|| {
             let valid = self.validate();
             if !valid {
-                tracing::warn!("stats.bin failed validation, ignoring its characteristic sets");
+                tracing::warn!(target: "sparkles::builder::binary", "stats.bin failed validation, ignoring its characteristic sets");
             }
             valid
         });

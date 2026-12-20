@@ -47,7 +47,8 @@ jobs:
   build:
     # Set SPARKLES_RUNNER_LARGE to a 32 GiB runner for parallel builds on same-repository events.
     runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
-    timeout-minutes: 90
+    # A cold single-job release build can still be linking after 75 minutes.
+    timeout-minutes: 120
     # UI, Wasm and Rust use one workspace and one managed target in this container. On
     # GitHub's runner the container is held to 4 CPUs and 14 GiB. One Cargo job
     # keeps the default-feature server's ThinLTO build within that memory budget.
@@ -170,7 +171,7 @@ jobs:
           - {arch: aarch64, runner: ubuntu-24.04-arm, abi: musl}
           - {arch: x86_64, runner: ubuntu-24.04, abi: musl}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
         with: {persist-credentials: false}
@@ -180,7 +181,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: server-candidate-${{ matrix.arch }}-unknown-linux-${{ matrix.abi }}
-          path: .artifacts/server-*/sparkles-*.tar.gz
+          path: .artifacts/server-${{ matrix.arch }}-unknown-linux-${{ matrix.abi }}/sparkles-${{ matrix.arch }}-unknown-linux-${{ matrix.abi }}.tar.gz
+          include-hidden-files: true
           if-no-files-found: error
 
   installed:

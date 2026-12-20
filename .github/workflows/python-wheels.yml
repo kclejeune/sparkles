@@ -49,6 +49,7 @@ on:
       - "!crates/sparkles*/tests/**"
       - "crates/sparkles-py/tests/**"
       - "crates/sparkles-core/tests/patch/**"
+      - "testsuite/memory/demo21-core.json"
       - "!crates/sparkles*/benches/**"
       - "!crates/sparkles*/examples/**"
       - "vendor/**"

@@ -45,9 +45,12 @@ fn server() -> Server {
 
 /// A ready server with dataset `ds`; `configure` sets limits and flags first.
 fn server_with(configure: impl FnOnce(&mut AppState)) -> Server {
+    server_with_options(StoreOptions::default(), configure)
+}
+
+fn server_with_options(opts: StoreOptions, configure: impl FnOnce(&mut AppState)) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let mut state =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    let mut state = AppState::new(dir.path(), opts, Duration::from_secs(30)).unwrap();
     configure(&mut state);
     let state = Arc::new(state);
     let ds = state.attach("ds", DbType::Mem, None).unwrap();
@@ -800,7 +803,13 @@ async fn metrics_count_work_memory_peaks_and_rebuilds() {
 #[tokio::test]
 async fn metrics_parity_dataset_cap_reset_reopen_and_auth() {
     // 1. Dataset-label cap (`--metrics-max-datasets=1`): overflow datasets aggregate into `$other`.
-    let s = server_with(|st| st.metrics = sparkles_runtime::obs::Metrics::new(true, 1));
+    let s = server_with_options(
+        StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        },
+        |st| st.metrics = sparkles_runtime::obs::Metrics::new(true, 1),
+    );
     // Trigger `ds` first so it claims the 1 named slot.
     assert_eq!(get(&s.app, ALL).await.status, StatusCode::OK);
     for extra in ["extra1", "extra2"] {
@@ -1041,7 +1050,15 @@ async fn metrics_parity_dataset_cap_reset_reopen_and_auth() {
     let dir = tempfile::tempdir().unwrap();
     {
         let st = Arc::new(
-            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+            AppState::new(
+                dir.path(),
+                StoreOptions {
+                    bulk_threshold: 0,
+                    ..Default::default()
+                },
+                Duration::from_secs(30),
+            )
+            .unwrap(),
         );
         let d = st.create("disk", DbType::Persistent).unwrap();
         d.store
@@ -1565,7 +1582,7 @@ async fn readiness_reports_phase_and_datasets() {
     assert!(j["uptimeSeconds"].as_u64().is_some());
     assert_eq!(
         j["datasets"],
-        serde_json::json!([{"name":"ds","type":"mem","state":"open","ready":true,"walBytes":0,"deltaQuads":0,"replication":{"role":"primary","ready":true}}])
+        serde_json::json!([{"name":"ds","type":"mem","state":"open","ready":true,"walBytes":0,"deltaQuads":11,"replication":{"role":"primary","ready":true}}])
     );
     assert_eq!(get(&s.app, "/$/ready/ds").await.status, StatusCode::OK);
     assert_eq!(

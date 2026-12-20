@@ -174,6 +174,7 @@ fn cold_mapped_giant_base_key_is_not_reconstructed_during_preparation() {
             None,
         )])
         .unwrap();
+    store.compact().unwrap();
     let target = store.head_commit().seq;
     store
         .create_snapshot("retained", &At::Commit(target), None)
@@ -238,6 +239,7 @@ fn cold_replay_with_giant_base_triple_term_respects_allowance() {
             None,
         )])
         .unwrap();
+    store.compact().unwrap();
     // Commit 1: small WAL insert with an UNRELATED predicate referencing the giant base triple term.
     update(
         &store,
@@ -348,6 +350,7 @@ fn cold_replay_with_giant_base_triple_term_respects_allowance() {
             None,
         )])
         .unwrap();
+    absent_store.compact().unwrap();
     update(
         &absent_store,
         &format!(

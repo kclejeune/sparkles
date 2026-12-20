@@ -534,7 +534,6 @@ async fn commits_that_would_fill_the_disk_or_memory_get_507() {
     st.create("disk", DbType::Persistent).unwrap();
     st.create("mem", DbType::Mem).unwrap();
     st.create("fresh-put", DbType::Mem).unwrap();
-    st.create("fresh-post", DbType::Mem).unwrap();
     let app = router(st.clone());
     let small = "<http://example.org/a> <http://example.org/p> \"1\" .";
     // an in-memory dataset below its limit takes writes
@@ -592,8 +591,6 @@ async fn commits_that_would_fill_the_disk_or_memory_get_507() {
         put("/disk/data?default", "application/n-triples", small),
         post("/disk/upload", "application/n-triples", small),
         put("/mem/data?default", "application/n-triples", &large),
-        // A first POST builds a generation on temporary disk even for a memory store.
-        post("/fresh-post/data?default", "application/n-triples", &large),
     ];
     for req in writes {
         let what = format!("{} {}", req.method(), req.uri());
@@ -609,22 +606,31 @@ async fn commits_that_would_fill_the_disk_or_memory_get_507() {
     assert_eq!(st.get("disk").unwrap().store.head_commit().seq, 0);
     assert_eq!(st.get("mem").unwrap().store.snapshot().len(), 1);
     assert!(st.get("fresh-put").unwrap().store.snapshot().is_empty());
-    assert!(st.get("fresh-post").unwrap().store.snapshot().is_empty());
-    // With disk space available the same bulk generation fits the memory limit.
-    let fresh = server_with(
-        StoreOptions {
-            min_free_disk_bytes: None,
-            ..opts
-        },
-        |_| {},
-        None,
-    );
-    let ds = fresh.state.create("fresh-post", DbType::Mem).unwrap();
-    let r = send(
-        &fresh.app,
-        post("/fresh-post/data?default", "application/n-triples", &large),
-    )
-    .await;
-    assert!(r.status.is_success(), "{}", r.text());
-    assert_eq!(ds.store.snapshot().len(), 5000);
+    // Force a bulk POST on both servers. Even a memory store needs temporary
+    // disk for the generation, but the finished index fits the memory limit.
+    for min_free_disk_bytes in [opts.min_free_disk_bytes, None] {
+        let fresh = server_with(
+            StoreOptions {
+                bulk_threshold: 0,
+                min_free_disk_bytes,
+                ..opts.clone()
+            },
+            |_| {},
+            None,
+        );
+        let ds = fresh.state.create("fresh-post", DbType::Mem).unwrap();
+        let r = send(
+            &fresh.app,
+            post("/fresh-post/data?default", "application/n-triples", &large),
+        )
+        .await;
+        if min_free_disk_bytes.is_some() {
+            assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.text());
+            assert_eq!(r.json()["code"], "storage-full");
+            assert!(ds.store.snapshot().is_empty());
+        } else {
+            assert!(r.status.is_success(), "{}", r.text());
+            assert_eq!(ds.store.snapshot().len(), 5000);
+        }
+    }
 }

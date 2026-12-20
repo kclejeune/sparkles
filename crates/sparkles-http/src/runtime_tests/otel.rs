@@ -1150,18 +1150,18 @@ fn assert_all_three_phase2_parity(st: &Arc<AppState>, harness: &MetricsHarness, 
     }
 }
 
+// These tests count real bulk rebuilds, even for a single small triple.
+fn bulk_options() -> StoreOptions {
+    StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn phase2_metrics_match_prometheus_json_and_otlp() {
     let dir = tempfile::tempdir().unwrap();
-    let mut st = AppState::new(
-        dir.path(),
-        StoreOptions {
-            bulk_threshold: 1,
-            ..Default::default()
-        },
-        Duration::from_secs(30),
-    )
-    .unwrap();
+    let mut st = AppState::new(dir.path(), bulk_options(), Duration::from_secs(30)).unwrap();
     st.hosts =
         sparkles_runtime::exposure::Hosts::new("127.0.0.1", &["sparql.example".into()]).unwrap();
     let st = Arc::new(st);
@@ -1466,12 +1466,8 @@ async fn phase2_metrics_match_prometheus_json_and_otlp() {
 
     // 6. Dataset-label cap (`max_datasets = 1`): `$other` aggregates identically in all 3 formats.
     let cap_dir = tempfile::tempdir().unwrap();
-    let mut cap_st = AppState::new(
-        cap_dir.path(),
-        StoreOptions::default(),
-        Duration::from_secs(30),
-    )
-    .unwrap();
+    let mut cap_st =
+        AppState::new(cap_dir.path(), bulk_options(), Duration::from_secs(30)).unwrap();
     cap_st.metrics = sparkles_runtime::obs::Metrics::new(true, 1);
     let cap_st = Arc::new(cap_st);
     for name in ["a", "b", "c"] {
@@ -1535,12 +1531,7 @@ async fn phase2_metrics_match_prometheus_json_and_otlp() {
     let disk_dir = tempfile::tempdir().unwrap();
     {
         let st1 = Arc::new(
-            AppState::new(
-                disk_dir.path(),
-                StoreOptions::default(),
-                Duration::from_secs(30),
-            )
-            .unwrap(),
+            AppState::new(disk_dir.path(), bulk_options(), Duration::from_secs(30)).unwrap(),
         );
         let d = st1.create("disk", DbType::Persistent).unwrap();
         d.store
@@ -1620,15 +1611,7 @@ async fn phase2_metrics_match_prometheus_json_and_otlp() {
 #[tokio::test]
 async fn phase2_otlp_cardinality_limit_at_default_cap() {
     let dir = tempfile::tempdir().unwrap();
-    let mut st = AppState::new(
-        dir.path(),
-        StoreOptions {
-            bulk_threshold: 1,
-            ..Default::default()
-        },
-        Duration::from_secs(30),
-    )
-    .unwrap();
+    let mut st = AppState::new(dir.path(), bulk_options(), Duration::from_secs(30)).unwrap();
     st.metrics = sparkles_runtime::obs::Metrics::new(
         true,
         sparkles_runtime::obs::DEFAULT_METRICS_MAX_DATASETS,
@@ -1696,15 +1679,7 @@ async fn phase2_otlp_delta_and_cumulative_monotonic_on_other_delete_and_same_cyc
     // Part A: `$other` deletion, final overflow deletion, new overflow arrival, and promotion
     // under both Cumulative and Delta temporalities.
     let dir = tempfile::tempdir().unwrap();
-    let mut st = AppState::new(
-        dir.path(),
-        StoreOptions {
-            bulk_threshold: 1,
-            ..Default::default()
-        },
-        Duration::from_secs(30),
-    )
-    .unwrap();
+    let mut st = AppState::new(dir.path(), bulk_options(), Duration::from_secs(30)).unwrap();
     st.metrics = sparkles_runtime::obs::Metrics::new(true, 1);
     let st = Arc::new(st);
     for name in ["a", "b", "c"] {
@@ -1926,17 +1901,8 @@ async fn phase2_otlp_delta_and_cumulative_monotonic_on_other_delete_and_same_cyc
     // Part B: Named dataset delete & recreate BETWEEN collections (no absent cycle) under
     // both Delta and Cumulative temporalities.
     let dir2 = tempfile::tempdir().unwrap();
-    let st2 = Arc::new(
-        AppState::new(
-            dir2.path(),
-            StoreOptions {
-                bulk_threshold: 1,
-                ..Default::default()
-            },
-            Duration::from_secs(30),
-        )
-        .unwrap(),
-    );
+    let st2 =
+        Arc::new(AppState::new(dir2.path(), bulk_options(), Duration::from_secs(30)).unwrap());
     {
         let tmp = st2.create("tmp", DbType::Mem).unwrap();
         for batch in 0..2 {
@@ -2243,15 +2209,7 @@ async fn phase2_otlp_delta_and_cumulative_monotonic_on_other_delete_and_same_cyc
 #[tokio::test]
 async fn phase2_otlp_snapshot_refreshes_when_index_zero_dropped_and_out_of_order() {
     let dir = tempfile::tempdir().unwrap();
-    let mut st = AppState::new(
-        dir.path(),
-        StoreOptions {
-            bulk_threshold: 1,
-            ..Default::default()
-        },
-        Duration::from_secs(30),
-    )
-    .unwrap();
+    let mut st = AppState::new(dir.path(), bulk_options(), Duration::from_secs(30)).unwrap();
     // Keep `max_datasets` below the `sparkles.requests` cardinality-view threshold
     // (`3 * 108 = 324 <= 2000`) so the Drop view is the sole view matching index 0.
     st.metrics = sparkles_runtime::obs::Metrics::new(true, 1);
@@ -2464,15 +2422,7 @@ async fn phase2_otlp_concurrent_delete_and_promotion_never_drop_or_double_count(
 
     // Part A: Collection paused inside `delete`'s `leaving` window via `delete_hook`.
     let dir = tempfile::tempdir().unwrap();
-    let mut st = AppState::new(
-        dir.path(),
-        StoreOptions {
-            bulk_threshold: 1,
-            ..Default::default()
-        },
-        Duration::from_secs(30),
-    )
-    .unwrap();
+    let mut st = AppState::new(dir.path(), bulk_options(), Duration::from_secs(30)).unwrap();
     st.metrics = sparkles_runtime::obs::Metrics::new(true, 1);
     let st = Arc::new(st);
     st.create("a", DbType::Mem).unwrap();
@@ -2725,15 +2675,7 @@ async fn phase2_otlp_concurrent_delete_and_promotion_never_drop_or_double_count(
 async fn phase2_otlp_persistent_rename_failed_rename_and_memory_roundtrip() {
     // Part A: Persistent overflow dataset rename (`b -> c`) conserves `$other` rebuilds.
     let dir = tempfile::tempdir().unwrap();
-    let mut st = AppState::new(
-        dir.path(),
-        StoreOptions {
-            bulk_threshold: 1,
-            ..Default::default()
-        },
-        Duration::from_secs(30),
-    )
-    .unwrap();
+    let mut st = AppState::new(dir.path(), bulk_options(), Duration::from_secs(30)).unwrap();
     st.metrics = sparkles_runtime::obs::Metrics::new(true, 1);
     let st = Arc::new(st);
     st.create("a", DbType::Mem).unwrap();
@@ -2871,17 +2813,8 @@ async fn phase2_otlp_persistent_rename_failed_rename_and_memory_roundtrip() {
     // Part C: Failed rename (409 Conflict target exists) and memory `m1 -> m2 -> m1`
     // roundtrip must preserve `open_id` and never double-count OTLP rebuilds.
     let dir2 = tempfile::tempdir().unwrap();
-    let st2 = Arc::new(
-        AppState::new(
-            dir2.path(),
-            StoreOptions {
-                bulk_threshold: 1,
-                ..Default::default()
-            },
-            Duration::from_secs(30),
-        )
-        .unwrap(),
-    );
+    let st2 =
+        Arc::new(AppState::new(dir2.path(), bulk_options(), Duration::from_secs(30)).unwrap());
     {
         let m1 = st2.create("m1", DbType::Mem).unwrap();
         for batch in 0..2 {
@@ -2966,15 +2899,7 @@ async fn phase2_otlp_persistent_rename_failed_rename_and_memory_roundtrip() {
 
     // Part D: Failed rename on a promoted memory dataset preserves `promoted_offset`.
     let dir3 = tempfile::tempdir().unwrap();
-    let mut st3 = AppState::new(
-        dir3.path(),
-        StoreOptions {
-            bulk_threshold: 1,
-            ..Default::default()
-        },
-        Duration::from_secs(30),
-    )
-    .unwrap();
+    let mut st3 = AppState::new(dir3.path(), bulk_options(), Duration::from_secs(30)).unwrap();
     st3.metrics = sparkles_runtime::obs::Metrics::new(true, 1);
     let st3 = Arc::new(st3);
     st3.create("slot", DbType::Mem).unwrap();
@@ -3051,9 +2976,8 @@ async fn phase2_otlp_unscraped_named_eligible_delete_and_final_other_cache_count
     let mut st = AppState::new(
         dir.path(),
         StoreOptions {
-            bulk_threshold: 1,
             result_cache_min_ms: 0.0,
-            ..Default::default()
+            ..bulk_options()
         },
         Duration::from_secs(30),
     )
@@ -3322,9 +3246,8 @@ async fn phase2_otlp_restored_during_scrape_pruned_on_delete_pending_and_promoti
     let mut st = AppState::new(
         dir.path(),
         StoreOptions {
-            bulk_threshold: 1,
             result_cache_min_ms: 0.0,
-            ..Default::default()
+            ..bulk_options()
         },
         Duration::from_secs(30),
     )
@@ -3658,9 +3581,8 @@ async fn phase2_otlp_stale_scrape_across_concurrent_memory_rename() {
         let mut st = AppState::new(
             dir.path(),
             StoreOptions {
-                bulk_threshold: 1,
                 result_cache_min_ms: 0.0,
-                ..Default::default()
+                ..bulk_options()
             },
             Duration::from_secs(30),
         )
@@ -3768,15 +3690,7 @@ async fn phase2_otlp_stale_scrape_across_concurrent_memory_rename() {
     // must not resurrect a permanent ghost named slot for dead alias `a`.
     {
         let dir = tempfile::tempdir().unwrap();
-        let mut st = AppState::new(
-            dir.path(),
-            StoreOptions {
-                bulk_threshold: 1,
-                ..Default::default()
-            },
-            Duration::from_secs(30),
-        )
-        .unwrap();
+        let mut st = AppState::new(dir.path(), bulk_options(), Duration::from_secs(30)).unwrap();
         st.metrics = sparkles_runtime::obs::Metrics::new(true, 2);
         let st = Arc::new(st);
         {
@@ -3853,9 +3767,8 @@ async fn phase2_otlp_stale_scrape_across_concurrent_memory_rename() {
         let mut st = AppState::new(
             dir.path(),
             StoreOptions {
-                bulk_threshold: 1,
                 result_cache_min_ms: 0.0,
-                ..Default::default()
+                ..bulk_options()
             },
             Duration::from_secs(30),
         )
@@ -3966,9 +3879,8 @@ async fn check_successive_renames(cap: usize) {
     let mut st = AppState::new(
         dir.path(),
         StoreOptions {
-            bulk_threshold: 1,
             result_cache_bytes: 0,
-            ..Default::default()
+            ..bulk_options()
         },
         Duration::from_secs(30),
     )
@@ -4070,9 +3982,8 @@ async fn phase2_otlp_failed_delete_promotion_conserves_published_pending_counter
     let mut st = AppState::new(
         dir.path(),
         StoreOptions {
-            bulk_threshold: 1,
             result_cache_min_ms: 0.0,
-            ..Default::default()
+            ..bulk_options()
         },
         Duration::from_secs(30),
     )
@@ -4324,9 +4235,8 @@ async fn phase2_otlp_work_completed_during_delete_drain_is_retired() {
     let mut st = AppState::new(
         dir.path(),
         StoreOptions {
-            bulk_threshold: 1,
             result_cache_min_ms: 0.0,
-            ..Default::default()
+            ..bulk_options()
         },
         Duration::from_secs(30),
     )
@@ -4467,9 +4377,8 @@ async fn phase2_otlp_in_place_backup_restore_retires_overflow_and_handles_refusa
     let mut st = AppState::new(
         dir.path(),
         StoreOptions {
-            bulk_threshold: 1,
             result_cache_min_ms: 0.0,
-            ..Default::default()
+            ..bulk_options()
         },
         Duration::from_secs(30),
     )
@@ -4716,9 +4625,8 @@ fn phase2_restore_fixture() -> (tempfile::TempDir, Arc<AppState>, u64) {
     let mut st = AppState::new(
         dir.path(),
         StoreOptions {
-            bulk_threshold: 1,
             result_cache_min_ms: 0.0,
-            ..Default::default()
+            ..bulk_options()
         },
         Duration::from_secs(30),
     )

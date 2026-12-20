@@ -513,29 +513,32 @@ mod tests {
 
     #[test]
     fn run_and_management_use_infer() {
-        let Cmd::Infer(run) = parse(&["run", "--loc", "db", "--check"]).unwrap() else {
-            panic!()
-        };
-        assert_eq!(run.args.run.profile.as_deref(), Some("auto"));
-        assert!(run.args.run.check);
-        let Cmd::Infer(diagnostics) =
-            parse(&["diagnostics", "--loc", "db", "--checks", "a,b", "--justify"]).unwrap()
-        else {
-            panic!()
-        };
-        assert!(diagnostics.args.run.check && diagnostics.args.run.justify);
-        assert!(diagnostics.args.run.profile.is_none());
-        assert_eq!(diagnostics.args.run.checks, ["a", "b"]);
-        let Cmd::Infer(diff) = parse(&["diff", "--loc", "db", "--diff", "1..head"]).unwrap() else {
-            panic!()
-        };
-        assert_eq!(diff.args.diff.as_deref(), Some("1..head"));
-        let Cmd::Infer(explain) =
-            parse(&["explain", "--loc", "db", "--why-not", "triple"]).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(explain.args.why_not.as_deref(), Some("triple"));
+        // Keep a single parsed command on the stack across the four routes.
+        for args in [
+            &["run", "--loc", "db", "--check"][..],
+            &["diagnostics", "--loc", "db", "--checks", "a,b", "--justify"],
+            &["diff", "--loc", "db", "--diff", "1..head"],
+            &["explain", "--loc", "db", "--why-not", "triple"],
+        ] {
+            let Cmd::Infer(command) = parse(args).unwrap() else {
+                panic!("expected infer for {args:?}")
+            };
+            let infer = &command.args;
+            match args[0] {
+                "run" => {
+                    assert_eq!(infer.run.profile.as_deref(), Some("auto"));
+                    assert!(infer.run.check);
+                }
+                "diagnostics" => {
+                    assert!(infer.run.check && infer.run.justify);
+                    assert!(infer.run.profile.is_none());
+                    assert_eq!(infer.run.checks, ["a", "b"]);
+                }
+                "diff" => assert_eq!(infer.diff.as_deref(), Some("1..head")),
+                "explain" => assert_eq!(infer.why_not.as_deref(), Some("triple")),
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]

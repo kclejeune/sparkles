@@ -426,6 +426,7 @@ fn assert_report(report: &Value, root: &Path, status: &str, errors: u64, warning
 fn check_json_distinguishes_clean_warnings_errors_and_usage() {
     let f = Fixture::new();
     f.seed();
+    f.expect(&["compact", "--loc", "db"], 0, "");
     let args = ["check", "--loc", "db", "--format", "json", "--quick"];
     let clean = check_json(&f, &args, 0);
     assert_report(&clean, Path::new("db"), "ok", 0, 0);

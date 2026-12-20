@@ -8870,6 +8870,7 @@ ex:r_lines ex:txt "first\rline\nsecond" .
             None,
         )])
         .unwrap();
+    store.compact().unwrap();
     // Also add delta triples so both compacted base (`vocab.num`) and delta paths are exercised.
     sparkles_core::sparql::update::update(
         &store,
@@ -9288,6 +9289,7 @@ ex:d_num ex:v "1.50"^^xsd:double .
                 None,
             )])
             .unwrap();
+        store.compact().unwrap();
         let snap = store.snapshot();
         assert!(snap.generation.vocab.numeric().is_some());
         let gen_dir = snap.generation.dir.as_ref().unwrap().clone();
@@ -9505,6 +9507,7 @@ ex:f_ninf_lower ex:v "-inf"^^xsd:float .
                 None,
             )])
             .unwrap();
+        store.compact().unwrap();
         let snap = store.snapshot();
         assert!(snap.generation.vocab.numeric().is_none());
         gen_dir = snap.generation.dir.as_ref().unwrap().clone();
@@ -9619,6 +9622,7 @@ fn directional_string_function_compatibility_and_results() {
             None,
         )])
         .unwrap();
+    store.compact().unwrap();
 
     // Helper: run a query eagerly (ALL and NONE), via streaming cursors (batch 1, 3,
     // 4096 with FallbackPolicy::RejectMaterialization), and compare against the reference
@@ -10231,7 +10235,8 @@ fn a_cached_answer_the_budget_cannot_hold_runs_the_plan() {
 /// eighth of the cache, and stores a result within it.
 #[test]
 fn a_cursor_gives_its_copy_up_past_the_largest_entry() {
-    // 8 KiB entries at most, which is 341 rows of 24 bytes
+    // The 8 KiB entry limit includes the key, column descriptors and reuse
+    // metadata as well as the 24 bytes of cells per row.
     let s = cached_store(2_000, 64 << 10);
     let cache = s.result_cache();
     let misses = cache.misses();
@@ -10240,12 +10245,13 @@ fn a_cursor_gives_its_copy_up_past_the_largest_entry() {
         .unwrap();
     assert_eq!(rows.len(), 2_000);
     assert_eq!((cache.entries(), cache.misses()), (0, misses + 1));
-    let limited = format!("{BOUND_ROWS} LIMIT 300");
+    let limited = format!("{BOUND_ROWS} LIMIT 200");
     let rows = cache_cursor(&s, &limited, &QueryOptions::default(), 64)
         .collect()
         .unwrap();
-    assert_eq!(rows.len(), 300);
+    assert_eq!(rows.len(), 200);
     assert_eq!(cache.entries(), 1);
+    assert!((200 * 24..=8 << 10).contains(&cache.bytes()));
     assert!(
         cache_cursor(&s, &limited, &QueryOptions::default(), 64)
             .plan()

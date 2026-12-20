@@ -390,12 +390,13 @@ fn detail(st: &AppState, id: &str) -> J {
         .unwrap()
 }
 
-/// A source without changes since its bulk load shares its files (by copy or reflink,
+/// A source without changes since its compaction shares its files (by copy or reflink,
 /// or hard links with `mode=link`); `mode=rebuild` and a write since force a rebuild.
 #[tokio::test]
 async fn clones_share_files_when_they_can() {
     let dir = tempfile::tempdir().unwrap();
     let st = prod(dir.path());
+    st.get("prod").unwrap().store.compact().unwrap();
     let app = router(st.clone());
     for (name, query, want) in [
         ("auto", "", None),
@@ -418,7 +419,7 @@ async fn clones_share_files_when_they_can() {
         assert_eq!(c["origin"]["method"], d["method"]);
         assert_eq!(count(&app, name, ALL).await, 5);
     }
-    // a write since the load: rebuilt, and the detail says why
+    // a write since compaction: rebuilt, and the detail says why
     let r = send(
         &app,
         Request::post("/prod/update")

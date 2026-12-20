@@ -2957,7 +2957,7 @@ mod tests {
             ));
         }
         store
-            .load(&[RdfSource::from_bytes(
+            .load_base(&[RdfSource::from_bytes(
                 nq.into_bytes(),
                 RdfFormat::NQuads,
                 None,
@@ -3550,7 +3550,7 @@ mod tests {
         }
         let ds_same = Store::in_memory(StoreOptions::default());
         ds_same
-            .load(&[RdfSource::from_bytes(
+            .load_base(&[RdfSource::from_bytes(
                 ttl_same.into_bytes(),
                 RdfFormat::Turtle,
                 None,
@@ -3647,7 +3647,7 @@ mod tests {
         }
         let ds_sat = Store::in_memory(StoreOptions::default());
         ds_sat
-            .load(&[RdfSource::from_bytes(
+            .load_base(&[RdfSource::from_bytes(
                 ttl_sat.into_bytes(),
                 RdfFormat::Turtle,
                 None,
@@ -3751,7 +3751,7 @@ mod tests {
         }
         let ds_zero = Store::in_memory(StoreOptions::default());
         ds_zero
-            .load(&[RdfSource::from_bytes(
+            .load_base(&[RdfSource::from_bytes(
                 ttl_zero.into_bytes(),
                 RdfFormat::Turtle,
                 None,
@@ -3796,7 +3796,7 @@ mod tests {
         }
         let ds_pos = Store::in_memory(StoreOptions::default());
         ds_pos
-            .load(&[RdfSource::from_bytes(
+            .load_base(&[RdfSource::from_bytes(
                 ttl_pos.into_bytes(),
                 RdfFormat::Turtle,
                 None,

@@ -89,6 +89,10 @@ fn decompressed_size_is_capped() {
             sparkles_core::io::RdfFormat::NTriples,
             None,
         );
+        // Brotli has no magic bytes and this source has no filename.
+        if codec == Codec::Brotli {
+            s.compression = Some(codec);
+        }
         s.max_decompressed = Some(10_000);
         let e = store
             .load(&[s])
