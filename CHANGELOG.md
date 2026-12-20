@@ -4,6 +4,15 @@
 
 ### Wave F
 
+- The Ontology Workbench converts Manchester documents, previews graph
+  refactorings, compares classified commits and diagrams declared relationships
+  with observed counts. Review also runs an external DL adapter or requests
+  a checked native support for an axiom (457).
+- Workbench and Browse use branch grants, catalog reservations and ranked
+  entity search. The editors page concept trees, resolve mapping labels
+  across datasets and expose indirect axiom changes in history. Browse adds
+  structured OWL and collection fields and opens the OWL mapping on entry
+  to edit mode.
 - Git sync supports exclusive per-dataset repository roots, limits new webhook
   deliveries per remote and keeps the newest queued delivery for each ref.
   Imports compare graphs incrementally, and fast-forward checks fold repeated

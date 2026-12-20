@@ -19,6 +19,13 @@ import {
   thesaurusLabels as labels,
 } from '../helpers/workbench';
 
+// The mock server predates C30 policy discovery. These fixtures have no catalog.
+test.beforeEach(async ({ page }) => {
+  await page.route('**/$/ontology/*/iri-policy?*', (route) =>
+    route.fulfill({ json: { policies: [] } }),
+  );
+});
+
 test.describe.configure({ mode: 'serial', timeout: 90_000 });
 
 const TH = 'http://example.org/thesaurus/';

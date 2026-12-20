@@ -1,4 +1,7 @@
 <script lang="ts">
+  import StructuredAxiom from '$lib/browse/StructuredAxiom.svelte';
+  import ShapeForm from '$components/ShapeForm.svelte';
+  import { ontologySummary } from '$lib/ontology';
   import OntologyMetrics from '$lib/components/OntologyMetrics.svelte';
   import { iriForm } from '$lib/iri-form.svelte';
   // The ontology browser (docs/specs/U12-ontology-workbench/SPEC.md, "Ontology browser"):
@@ -19,6 +22,7 @@
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
+  import { branchAccess } from '$lib/workbench/access.svelte';
   import { branchParam, branchPath, MAIN, onBranch } from '$lib/branches';
   import {
     annotationsOp,
@@ -60,7 +64,7 @@
   import AnnotationRows from '$components/AnnotationRows.svelte';
   import OntoPreview from '$components/OntoPreview.svelte';
   import SkosLabels from '$components/SkosLabels.svelte';
-  import SkosLinks from '$components/SkosLinks.svelte';
+  import SkosLinks from '$lib/workbench/SkosLinks.svelte';
   import AxiomEditor from '$components/browse/AxiomEditor.svelte';
   import DefinitionField from '$components/browse/DefinitionField.svelte';
   import EditBar from '$components/browse/EditBar.svelte';
@@ -117,7 +121,7 @@
   import { WELL_KNOWN } from '$lib/rdf';
   import Icon from '$components/Icon.svelte';
   import DownloadButtons from '$components/browse/DownloadButtons.svelte';
-  import EntitySearchList from '$components/browse/EntitySearchList.svelte';
+  import EntitySearchList from '$lib/browse/EntitySearchList.svelte';
   import LineageTree from '$components/browse/LineageTree.svelte';
   import TermGraph from '$components/browse/TermGraph.svelte';
   import TermHeader from '$components/browse/TermHeader.svelte';
@@ -156,6 +160,10 @@
   const q = $derived(page.url.searchParams);
   const name = $derived(q.get('ds') ?? app.current ?? '');
   const branch = $derived(branchParam(q.get('branch')));
+  const access = branchAccess(
+    () => name,
+    () => branch,
+  );
   const target = $derived(onBranch(name, branch));
   const graph = $derived(q.get('graph') || null);
   const at = $derived(q.get('at') || null);
@@ -738,7 +746,7 @@
   const termDiffMeta = $derived(
     term && browseDiff ? (browseDiff.meta.get(term.iri) ?? null) : null,
   );
-  const canWrite = $derived(auth.loaded && auth.can(name, 'write'));
+  const canWrite = $derived(auth.loaded && access.can('write'));
   /** Edit mode needs write access, a branch head (not a past state) and the term's tag. */
   const canEdit = $derived(
     canWrite && !at && !!term?.etag && (isSkos || (!!editorKind && editorKind !== 'Datatype')),
@@ -763,7 +771,7 @@
   });
   // a caller who may not edit keeps no `edit=1` in the address
   $effect(() => {
-    if (wantEdit && term && auth.loaded && !canEdit) setEdit(false);
+    if (wantEdit && term && access.ready && !canEdit) setEdit(false);
   });
 
   let branchList = $state<api.Branch[]>([]);
@@ -851,14 +859,14 @@
     if (!t || !i) return;
     try {
       const got = await fetchTerm(t, s, i);
-      if (t !== target || i !== iri) return;
+      if (t !== target || i !== iri || s.graph !== graph || s.at !== at) return;
       term = got;
       termTarget = t;
       const kind = treeKindOf(got.kinds);
       treeKind = kind;
       if (kind) {
         const h = await fetchHierarchy(t, s, { kind, iri: i, ancestors: true, limit: 50 });
-        if (t === target && i === iri) tree = h;
+        if (t === target && i === iri && s.graph === graph && s.at === at) tree = h;
       }
     } catch (e) {
       toasts.error('Could not read the entity again', e);
@@ -882,7 +890,19 @@
       () => !!term && termTarget === t,
     );
   });
-  onMount(() => session.keys(() => readonly || session.previewOpen || launcher.open));
+  onMount(() =>
+    session.keys(() => access.restricted || readonly || session.previewOpen || launcher.open),
+  );
+  // Entering OWL edit mode opens the same mapped graph and imports as the
+  // axioms writer. The preview still checks the term's own tag, even if this
+  // best-effort read lost a race with a new commit or cache eviction.
+  $effect(() => {
+    if (!editing || readonly || isSkos || !term || termTarget !== target) return;
+    void term.commit;
+    const ctl = new AbortController();
+    void ontologySummary(target, { graph, imports: true }, ctl.signal).catch(() => {});
+    return () => ctl.abort();
+  });
   const onedit: OnEdit = (op, label, after) => session.edit(op, label, after);
   const describe = (a: AxiomInput) =>
     describeAxiom(a, (i) => displayName(i, term?.names, prefixes), prefixes);
@@ -1175,7 +1195,7 @@
       label: 'Undo',
       icon: 'stepBack',
       shortcut: 'Mod+Z',
-      active: () => editing && !readonly && session.done.length > 0,
+      active: () => editing && !readonly && !access.restricted && session.done.length > 0,
       run: () => session.undoLast(),
     },
     {
@@ -1183,7 +1203,7 @@
       label: 'Redo',
       icon: 'stepForward',
       shortcut: 'Mod+Shift+Z',
-      active: () => editing && !readonly && session.undone.length > 0,
+      active: () => editing && !readonly && !access.restricted && session.undone.length > 0,
       run: () => session.redoLast(),
     },
     {
@@ -1421,8 +1441,8 @@
           branch={branch ?? MAIN}
           {protectedBranch}
           canSession={!branch}
-          undoLabel={session.done.at(-1)?.label ?? null}
-          redoLabel={session.undone.at(-1)?.label ?? null}
+          undoLabel={access.restricted ? null : (session.done.at(-1)?.label ?? null)}
+          redoLabel={access.restricted ? null : (session.undone.at(-1)?.label ?? null)}
           notice={session.notice}
           error={sessionError}
           editorHref={editLink}
@@ -1645,6 +1665,45 @@
                         />
                       </div>
                     </section>
+                    {#if term.kinds.includes('collection')}
+                      <section class="term-sec" aria-label="Collection members">
+                        <h2>Members</h2>
+                        {#if access.restricted}<p>Member validation requires full graph access.</p>
+                        {:else}
+                          {#key JSON.stringify([target, graph, term.iri, term.etag])}
+                            <fieldset disabled={readonly}>
+                              <ShapeForm
+                                ds={name}
+                                iri={term.iri}
+                                {branch}
+                                {prefixes}
+                                {title}
+                                shapes="skos"
+                                graph={graph ?? 'default'}
+                                ifMatch={term.etag ?? undefined}
+                                groups={['urn:x-sparkles:skos:Members']}
+                                onsaved={(a) => {
+                                  if (
+                                    a.branchCreated ||
+                                    (a.branch && a.branch !== (branch ?? MAIN))
+                                  ) {
+                                    void goto(
+                                      hrefOf(iri, { branch: a.branch === MAIN ? null : a.branch }),
+                                    );
+                                  } else {
+                                    session.record(
+                                      a.committed ? a.commit.seq : null,
+                                      'Edit collection members',
+                                    );
+                                    void refresh();
+                                  }
+                                }}
+                              />
+                            </fieldset>
+                          {/key}
+                        {/if}
+                      </section>
+                    {/if}
                     <section class="term-sec links-edit" aria-labelledby="links-edit-h">
                       <h2 id="links-edit-h">Related concepts and mappings</h2>
                       <SkosLinks
@@ -1781,6 +1840,7 @@
             {#if !isSkos && editorKind}
               <!-- the entity's frame in Manchester syntax, after Definition on a phone -->
               {#snippet axiomEditor()}
+                <StructuredAxiom iri={term!.iri} kind={editorKind!} {readonly} {onedit} />
                 <AxiomEditor
                   {groups}
                   kind={editorKind!}
@@ -2177,7 +2237,7 @@
           {/if}
           {#if inferredKind}
             <!-- the frame draws its own card, so its heading sits in the card's ruled head -->
-            <aside aria-label="Inferred hierarchy">
+            <aside class="b-inferred" aria-label="Inferred hierarchy">
               <InferredTreeView
                 card
                 {target}
@@ -2254,19 +2314,18 @@
           {landingError}
         </div>
       {/if}
-      <!-- the entity search reads a branch head, so a past state has no search box (item 658) -->
-      {#if !at}
-        <EntitySearchList
-          {prefixes}
-          {target}
-          {graph}
-          href={(i) => hrefOf(i)}
-          {chips}
-          placeholder={entityTotal
-            ? `Search ${entityTotal.toLocaleString('en-US')} entities by label, synonym, ID or definition`
-            : 'Search by label, synonym, ID or definition'}
-        />
-      {/if}
+      <EntitySearchList
+        {at}
+        initialInferences={q.get('inferences') === 'true'}
+        {prefixes}
+        {target}
+        {graph}
+        href={(i) => hrefOf(i)}
+        {chips}
+        placeholder={entityTotal
+          ? `Search ${entityTotal.toLocaleString('en-US')} entities by label, synonym, ID or definition`
+          : 'Search by label, synonym, ID or definition'}
+      />
       <OntologyMetrics {target} sel={{ graph, imports: false }} {at} />
       <div class="cols">
         {#if roots}
@@ -2345,8 +2404,8 @@
     branch={branch ?? MAIN}
     {protectedBranch}
     canSession={!branch}
-    undoLabel={session.done.at(-1)?.label ?? null}
-    redoLabel={session.undone.at(-1)?.label ?? null}
+    undoLabel={access.restricted ? null : (session.done.at(-1)?.label ?? null)}
+    redoLabel={access.restricted ? null : (session.undone.at(-1)?.label ?? null)}
     notice={session.notice}
     error={sessionError}
     editorHref={editLink}
@@ -2429,6 +2488,7 @@
     order: 4;
     min-width: 0;
   }
+  .b-inferred,
   .b-tree {
     order: 5;
     min-width: 0;
@@ -2455,6 +2515,7 @@
     .browse .b-info {
       order: 3;
     }
+    .browse .b-inferred,
     .browse :global(.b-tree) {
       order: 4;
     }

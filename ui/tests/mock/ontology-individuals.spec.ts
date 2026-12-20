@@ -116,11 +116,21 @@ test('a delayed reveal of the previous selection cannot open or scroll its type'
   const started = new Promise<void>((r) => {
     received = r;
   });
+  let finish!: () => void;
+  const settled = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
   await page.route('**/$/ontology/uni/individuals?*', async (route) => {
     const url = new URL(route.request().url());
     if (url.searchParams.get('iri')?.endsWith('#ada')) {
       received();
       await held;
+      try {
+        await route.fallback();
+      } finally {
+        finish();
+      }
+      return;
     }
     await route.fallback();
   });
@@ -132,13 +142,9 @@ test('a delayed reveal of the previous selection cannot open or scroll its type'
   await tree.getByRole('button', { name: 'Expand Graduate student', exact: true }).click();
   await tree.getByRole('button', { name: 'Alan Turing', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Alan Turing', exact: true })).toBeVisible();
-  const memberPage = page.waitForResponse(
-    (r) =>
-      new URL(r.url()).pathname.endsWith('/individuals') &&
-      new URL(r.url()).searchParams.get('type')?.endsWith('#Professor') === true,
-  );
+  // The superseded reveal is aborted before it can fetch that membership page.
   release();
-  await (await memberPage).finished();
+  await settled;
   await page.evaluate(
     () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r()))),
   );
@@ -174,9 +180,10 @@ test('filter membership stays at the displayed commit after a failed root read',
 }) => {
   await pinnedSummary(page);
   const lookups: URL[] = [];
-  await page.route('**/$/ontology/uni/search?*', (route) =>
-    route.fulfill({ json: { results: [{ iri: 'http://example.org/ada' }] } }),
-  );
+  await page.route('**/$/ontology/uni/search?*', (route) => {
+    expect(new URL(route.request().url()).searchParams.get('at')).toBe('commit:101');
+    return route.fulfill({ json: { commit: 101, results: [{ iri: 'http://example.org/ada' }] } });
+  });
   await page.route('**/$/ontology/uni/individuals?*', async (route) => {
     const url = new URL(route.request().url());
     if (!url.searchParams.has('iri'))
@@ -204,7 +211,10 @@ for (const status of [404, 500]) {
     await pinnedSummary(page);
     await page.route('**/$/ontology/uni/search?*', (route) =>
       route.fulfill({
-        json: { results: [{ iri: 'http://example.org/ada' }, { iri: 'http://example.org/new' }] },
+        json: {
+          commit: 101,
+          results: [{ iri: 'http://example.org/ada' }, { iri: 'http://example.org/new' }],
+        },
       }),
     );
     await page.route('**/$/ontology/uni/individuals?*', async (route) => {
@@ -243,3 +253,46 @@ for (const status of [404, 500]) {
       ).toBeVisible();
   });
 }
+
+test('historical inferred hits and their memberships share a scope and open the retained page', async ({
+  page,
+}) => {
+  await pinnedSummary(page);
+  const iri = 'http://example.org/ada';
+  const requests: URL[] = [];
+  await page.route('**/$/ontology/uni/search?*', (route) => {
+    requests.push(new URL(route.request().url()));
+    return route.fulfill({
+      json: { commit: 99, inferences: { included: true, stale: true }, results: [{ iri }] },
+    });
+  });
+  await page.route('**/$/ontology/uni/individuals?*', (route) => {
+    const u = new URL(route.request().url());
+    if (!u.searchParams.has('iri'))
+      return route.fulfill({
+        json: { commit: 101, individuals: [], groups: [], total: 0, next: null },
+      });
+    requests.push(u);
+    return route.fulfill({ json: individualAnswer(99, 'Historic Ada') });
+  });
+  await page.goto(
+    '/ui/workbench/ontology?ds=uni&kind=NamedIndividual&at=commit:99&inferences=true',
+  );
+  await page.getByRole('searchbox', { name: 'Filter', exact: true }).fill('ada');
+  const row = page.getByRole('button', { name: 'Historic Ada', exact: true });
+  await expect(row).toBeVisible();
+  await expect(page.getByText(/stale materialized inferences/)).toBeVisible();
+  expect(requests.length).toBe(2);
+  for (const request of requests)
+    expect(Object.fromEntries(request.searchParams)).toMatchObject({
+      at: 'commit:99',
+      inferences: 'true',
+    });
+  await row.click();
+  await expect(page).toHaveURL(
+    (url) =>
+      url.pathname.endsWith('/browse') &&
+      url.searchParams.get('at') === 'commit:99' &&
+      url.searchParams.get('iri') === iri,
+  );
+});

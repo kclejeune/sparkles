@@ -7,7 +7,7 @@
   import * as api from '$lib/api';
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
-  import { graphRestricted } from '$lib/auth';
+  import { branchAccess } from '$lib/workbench/access.svelte';
   import { branchParam, MAIN, onBranch } from '$lib/branches';
   import { fmtCount, fmtInt } from '$lib/format';
   import { EditSession, startSessionBranch } from '$lib/edit-session.svelte';
@@ -43,6 +43,10 @@
   const q = $derived(page.url.searchParams);
   const name = $derived(q.get('ds') ?? app.current ?? '');
   const branch = $derived(branchParam(q.get('branch')));
+  const access = branchAccess(
+    () => name,
+    () => branch,
+  );
   const target = $derived(onBranch(name, branch));
   const graph = $derived(q.get('graph') || null);
   const sourceKey = $derived(JSON.stringify([target, graph]));
@@ -97,17 +101,13 @@
   const currentBranch = $derived(branchList.find((b) => b.name === (branch ?? MAIN)));
   // A triple-filtered graph is not a complete shape definition. Graph-only grants still
   // use server-side visibility, exact graph writes and patch endpoint authorization.
-  const hiddenTriples = $derived(
-    auth.who?.authEnabled === true &&
-      !auth.hasServer('server-admin') &&
-      !!auth.who.restricted?.[name]?.triples,
-  );
+  const hiddenTriples = $derived(access.triples);
   const readonly = $derived(
     !auth.loaded ||
       !!auth.error ||
       serverReadOnly ||
       hiddenTriples ||
-      !auth.can(name, 'write') ||
+      !access.can('write') ||
       !currentBranch ||
       currentBranch.protected ||
       !!currentBranch.broken,
@@ -153,6 +153,7 @@
   });
   $effect(() => {
     const key = sourceKey;
+    if (!access.ready) return;
     untrack(() => {
       source = null;
       stale = false;
@@ -224,29 +225,11 @@
     try {
       await auth.ensure();
       if (origin.graph) parseIri(`<${origin.graph}>`, {});
+      if (!access.can('read')) throw new Error('Could not confirm read access to this branch.');
       if (hiddenTriples)
         throw new Error(
           'Triple-filtered access cannot establish a complete shapes graph. Open this editor with read access to the whole shapes graph.',
         );
-      // whoami describes main's grants. A cheap empty-schema SHACL read confirms
-      // unrestricted visibility on a different branch before accepting a full graph.
-      if (origin.branch && graphRestricted(auth.who, origin.name, origin.branch)) {
-        try {
-          await api.shacl(origin.target, '', {
-            targets: [iri('urn:x-sparkles:shape-editor:visibility-probe')],
-            reasoning: false,
-            timeout: 1,
-            signal,
-            maxResponseBytes: 4096,
-          });
-        } catch (e) {
-          if (e instanceof api.ApiError && e.status === 403)
-            throw new Error(
-              'The server cannot confirm complete shape visibility on this branch with your current grants.',
-            );
-          throw e;
-        }
-      }
       const [head, branches, server] = await Promise.all([
         readHead(origin.target, origin.graph, signal).catch((e) => {
           if (e instanceof api.ApiError && e.status === 404) return null;
@@ -366,8 +349,7 @@
     }
   }
   function revert(redo = false) {
-    if (!source || !canSubmit || source.draft.dirty || graphRestricted(auth.who, name, branch))
-      return;
+    if (!source || !canSubmit || source.draft.dirty || access.restricted) return;
     if (redo) session.redoLast();
     else session.undoLast();
     if (session.previewOp)
@@ -678,7 +660,7 @@
       <button class="btn" disabled={loading} onclick={() => void load()}>Refresh</button>
       <button
         class="btn"
-        disabled={!auth.can(name, 'write') ||
+        disabled={!access.can('write') ||
           serverReadOnly ||
           !!source?.draft.dirty ||
           pending.size > 0}
@@ -735,17 +717,11 @@
         >
         <button
           class="btn ghost"
-          disabled={!canSubmit ||
-            source.draft.dirty ||
-            !session.done.length ||
-            graphRestricted(auth.who, name, branch)}
+          disabled={!canSubmit || source.draft.dirty || !session.done.length || access.restricted}
           onclick={() => revert()}>Undo commit</button
         ><button
           class="btn ghost"
-          disabled={!canSubmit ||
-            source.draft.dirty ||
-            !session.undone.length ||
-            graphRestricted(auth.who, name, branch)}
+          disabled={!canSubmit || source.draft.dirty || !session.undone.length || access.restricted}
           onclick={() => revert(true)}>Redo commit</button
         >
         <button class="btn" onclick={() => (textOpen = !textOpen)}>View Turtle</button>
