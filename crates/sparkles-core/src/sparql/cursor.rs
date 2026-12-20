@@ -1981,12 +1981,13 @@ fn from_prepared(
     // an open cursor keeps of the text itself, such as a graph template or the names of
     // its variables, is at most the text, so a long literal is not charged many times
     // over and a LIMIT over it answers within the budget it does eagerly.
-    // Keep the checked source reservation with the plan and charge only the
-    // balance here. The query text is separate from both plan estimates.
+    // Checked plans keep their source reservation. Ordinary plans keep
+    // their leases on the context, even if admitting the balance fails.
+    // Neither covers the query text.
     let covered = prepared
         .plan_payload
         .as_ref()
-        .map_or(0, |held| held.bytes());
+        .map_or_else(|| ctx.plan_lease_bytes(), |held| held.bytes());
     let bytes = plan_bytes(&prepared.node)
         .saturating_sub(covered)
         .saturating_add(query.len() as u64);
@@ -7187,6 +7188,80 @@ fn successor(mut key: Key) -> Option<Key> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn wide_hub_cursor_admits_retained_join_metadata_once() {
+        use crate::io::{RdfFormat, Source};
+        let store = crate::store::Store::in_memory(Default::default());
+        store
+            .load(&[Source::from_bytes(
+                b"<urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> .".to_vec(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let width = 257;
+        let vars: String = (0..width).map(|i| format!("?v{i} ")).collect();
+        let row = "<urn:s> ".repeat(width);
+        let branches: String = (0..width)
+            .map(|i| format!("?v{i} <urn:p> <urn:o> . "))
+            .collect();
+        let query =
+            format!("SELECT ?v0 WHERE {{ VALUES ({vars}) {{ ({row}) ({row}) }} {branches} }}");
+        let parsed = super::super::parse_query(&query, None, &[]).unwrap();
+        let levels = depth::check_query(&parsed).unwrap();
+        depth::with_stack(levels, || {
+            let mut options = QueryOptions {
+                no_cache: true,
+                max_memory_bytes: Some(64 << 20),
+                ..Default::default()
+            };
+            let prepared =
+                super::super::prepare_query(store.snapshot(), &parsed, &options, None).unwrap();
+            let bytes = plan_bytes(&prepared.node) + query.len() as u64;
+            // Force admission to fail while another owner can still
+            // observe the original plan credit.
+            let ctx = prepared.ctx.clone();
+            ctx.share_batch_credit().unwrap();
+            let leased = ctx.plan_lease_bytes();
+            assert!(leased > 0);
+            let pressure = OwnedCharge::new(&ctx, ctx.memory_remaining()).unwrap();
+            let refused = from_prepared(
+                prepared,
+                &parsed,
+                &query,
+                &options,
+                &CursorOptions::default(),
+                Instant::now(),
+                0.0,
+                0.0,
+                levels,
+                QueryKind::Select,
+            );
+            assert!(
+                matches!(refused, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory)
+            );
+            assert_eq!(ctx.plan_lease_bytes(), leased);
+            drop(pressure);
+
+            // Allow the operators' column mappings, but set the limit
+            // below what a second charge for the same plan would need
+            // even before the first operator opens.
+            options.max_memory_bytes = Some(bytes + leased - 1);
+            let cursor = select_cursor(
+                store.snapshot(),
+                &query,
+                &options,
+                &CursorOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                cursor.ctx.plan_lease_bytes() + cursor._plan_charge.bytes(),
+                bytes
+            );
+            assert!(cursor.ctx.live_bytes() >= bytes);
+        });
+    }
 
     fn unconfigured_cursor(
         query: &str,

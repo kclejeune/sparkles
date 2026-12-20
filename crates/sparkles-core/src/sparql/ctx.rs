@@ -3496,6 +3496,15 @@ impl Ctx {
         self.plan_scratch_leases.lock().push(lease);
     }
 
+    /// Credit for the prepared plan that stays live with this context.
+    /// Cursor admission reads it before execution can add temporary plans.
+    pub(super) fn plan_lease_bytes(&self) -> u64 {
+        self.plan_scratch_leases
+            .lock()
+            .iter()
+            .fold(0, |bytes, lease| bytes.saturating_add(lease.bytes))
+    }
+
     pub(super) fn plan_lease_count(&self) -> usize {
         self.plan_scratch_leases.lock().len()
     }
