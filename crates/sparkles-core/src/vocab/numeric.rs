@@ -1385,7 +1385,7 @@ pub(crate) mod tests {
         }
         use crate::sparql::{Optimizations, QueryOptions, query};
         let store = crate::store::Store::in_memory(Default::default());
-        store.load(&[crate::io::Source::from_bytes(
+        store.load_base(&[crate::io::Source::from_bytes(
             b"<urn:a> <urn:p> \"0042\"^^<http://www.w3.org/2001/XMLSchema#int> .\n<urn:b> <urn:p> \"0007\"^^<http://www.w3.org/2001/XMLSchema#int> .\n".to_vec(), oxrdfio::RdfFormat::NTriples, None)]).unwrap();
         let options = QueryOptions {
             no_cache: true,

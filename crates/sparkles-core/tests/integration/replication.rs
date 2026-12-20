@@ -1209,7 +1209,14 @@ fn adopt_generation_preserves_flags_repairs_same_head_and_recovers_pending_cut()
     let r_dir = dir.path().join("replica");
     let stage_dir = dir.path().join("stage");
 
-    let primary = Store::open(&p_dir, StoreOptions::default()).unwrap();
+    let primary = Store::open(
+        &p_dir,
+        StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     // Commit 1: bulk load (bulk = true).
     primary
         .load(&[Source::from_bytes(

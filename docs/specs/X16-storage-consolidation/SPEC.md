@@ -865,6 +865,21 @@ memory. The gates were the table test, the entry-point tests, the deadline tests
 default and the saturated threshold, lane CI and eight review rounds. Durability, the write-ahead
 log and the on-disk formats did not change.
 
+Item 1097 routes a first unrestricted file load or buffered POST through a transaction
+up to the smaller of 8,192 estimated quads and the configured bulk threshold. A zero
+threshold selects the builder. This provisional cap comes from paired first-load
+probes and still needs release validation. The stream probe, held-byte rule, mixed
+stream and file rebuild, graph restrictions, replacement and SPARQL rules are unchanged.
+The first file transaction stages source prefixes before publication and keeps the
+empty-document receipt. It runs no fallible index build after commit.
+
+An empty base contributes zero to exact predicate counts. Statistics for predicates
+confined to the delta include their distinct subjects and objects. Characteristic-set
+queries scan until a base is available. Vector and spatial searches include the delta
+overlay. Local index creation compacts a nonempty dataset with an empty base before
+building files or reporting base diagnostics. Tests that require packed identifiers,
+generation files or a bulk receipt request a base explicitly.
+
 Item 846 extends `LoadPlan::choose` with `Entry::SparqlLoad` for a SPARQL `LOAD` that is
 the only operation of its request. It follows the strict threshold rule of `replace_with`
 on both empty and non-empty stores, so a small file or HTTP stream stays transactional and

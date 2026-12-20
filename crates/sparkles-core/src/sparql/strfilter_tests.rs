@@ -85,7 +85,7 @@ fn store(seed: u64, n: usize, union: bool) -> Store {
             trig.push_str(&format!("ex:s{i} ex:self ex:s{o} .\n"));
         }
     }
-    s.load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
+    s.load_base(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
         .unwrap();
     s
 }

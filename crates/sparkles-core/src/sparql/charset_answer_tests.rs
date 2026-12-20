@@ -151,6 +151,22 @@ fn check(s: &Store, sets: bool) {
 }
 
 #[test]
+fn first_load_answers_by_scanning_until_sets_are_built() {
+    let s = Store::in_memory(StoreOptions::default());
+    s.load(&[crate::io::Source::from_bytes(
+        films(30).into_bytes(),
+        RdfFormat::Turtle,
+        None,
+    )])
+    .unwrap();
+    assert!(!s.snapshot().delta.is_empty());
+    let expected = same(&s, EXACT[0], false);
+    assert!(!expected.is_empty());
+    s.compact().unwrap();
+    assert_eq!(same(&s, EXACT[0], true), expected);
+}
+
+#[test]
 fn exact_sets_answer_class_counts() {
     let s = Store::in_memory(StoreOptions::default());
     load(&s, &films(600), RdfFormat::Turtle);

@@ -1791,6 +1791,8 @@ fn weighted_bounded_edge_cases() {
     // 4d. Bounded eager kShortest stops once path:limit is filled by an empty path or a
     // prior target instead of opening Yen or advancing to the next target.
     let kshort_cycle = store_of("ex:s ex:p ex:a . ex:a ex:p ex:s . ex:s ex:p ex:u .");
+    // The one-visit budget depends on lexical vocabulary order (a before s).
+    kshort_cycle.compact().unwrap();
     let kshort_empty_limit = rows(
         &kshort_cycle,
         "SELECT ?len WHERE { SERVICE path:search { [] path:source ex:s ; path:target ex:s ; \

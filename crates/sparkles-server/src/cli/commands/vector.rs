@@ -139,6 +139,7 @@ fn run_local(loc: &std::path::Path, opts: StoreOptions, action: Action) -> Resul
                 config.validate()?;
             }
             let t = std::time::Instant::now();
+            crate::cli::common::prepare_index_base(&ds)?;
             let created = vector.put(&name, config)?;
             let s = vector.wait(&name).context("the index was dropped")?;
             eprintln!(

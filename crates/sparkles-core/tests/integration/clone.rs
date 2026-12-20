@@ -335,7 +335,14 @@ fn a_clone_cancelled_during_its_text_build_leaves_nothing() {
 #[test]
 fn a_shared_generation_with_a_newer_meta_is_unsupported() {
     let dir = tempfile::tempdir().unwrap();
-    let s = Store::open(&dir.path().join("src"), StoreOptions::default()).unwrap();
+    let s = Store::open(
+        &dir.path().join("src"),
+        StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     s.load(&[Source::from_bytes(
         TRIG.as_bytes().to_vec(),
         RdfFormat::TriG,

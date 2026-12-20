@@ -2491,7 +2491,7 @@ mod tests {
             ));
         }
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 nt.into_bytes(),
                 RdfFormat::NTriples,
                 None,
@@ -2531,7 +2531,7 @@ mod tests {
         }
         let nt = format!("<x:s> <x:p> {term} .\n");
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 nt.into_bytes(),
                 RdfFormat::NTriples,
                 None,
@@ -2597,7 +2597,7 @@ mod tests {
             ));
         }
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 nt.into_bytes(),
                 RdfFormat::NTriples,
                 None,

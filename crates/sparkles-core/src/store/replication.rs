@@ -3617,7 +3617,7 @@ mod tests {
 
         // Commit 1 on primary: real bulk commit (`bulk = true`).
         primary
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 b"<http://example.org/b1> <http://example.org/p> \"v1\" .\n<http://example.org/b2> <http://example.org/p> \"v2\" .\n".to_vec(),
                 RdfFormat::NTriples,
                 None,
@@ -3748,7 +3748,7 @@ mod tests {
 
             // Primary commit 1: bulk load (`bulk = true`) with annotation "primary-c1".
             primary
-                .load(&[Source::from_bytes(
+                .load_base(&[Source::from_bytes(
                     b"<http://example.org/s1> <http://example.org/p> \"primary-v1\" .\n".to_vec(),
                     RdfFormat::NTriples,
                     None,
@@ -4039,7 +4039,7 @@ mod tests {
             .unwrap();
 
         primary
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 b"<http://example.org/b1> <http://example.org/p> \"v1\" .\n<http://example.org/b2> <http://example.org/p> \"v2\" .\n".to_vec(),
                 RdfFormat::NTriples,
                 None,

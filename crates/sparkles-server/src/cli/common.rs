@@ -426,6 +426,17 @@ pub(crate) fn open_dataset(loc: &Path, opts: StoreOptions) -> Result<sparkles::D
     Ok(sparkles::Dataset::open_existing_with(loc, opts)?)
 }
 
+/// A local index build reports packed vectors or geometry literal diagnostics
+/// from the base. Pay for the first base here only if the load left none.
+pub(crate) fn prepare_index_base(ds: &sparkles::Dataset) -> Result<()> {
+    let snap = ds.snapshot();
+    if snap.generation.meta.quads == 0 && !snap.is_empty() {
+        drop(snap);
+        ds.compact()?;
+    }
+    Ok(())
+}
+
 /// The store of an existing database directory, as [`open_dataset`] opens it.
 pub(crate) fn open_store(loc: &Path, opts: StoreOptions) -> Result<sparkles::store::Store> {
     require_database(loc)?;

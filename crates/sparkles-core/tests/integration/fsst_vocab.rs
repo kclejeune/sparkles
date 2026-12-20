@@ -464,7 +464,14 @@ fn index_settings_apply_to_builds_and_compactions_without_relabeling_snapshots()
     assert_eq!(store.snapshot().generation.vocab_codec(), VocabCodec::Fsst);
     assert!(store.snapshot().generation.patterns.file.is_none());
     let fresh_root = temp.path().join("fresh");
-    let fresh = Store::open(&fresh_root, options(None)).unwrap();
+    let fresh = Store::open(
+        &fresh_root,
+        StoreOptions {
+            bulk_threshold: 0,
+            ..options(None)
+        },
+    )
+    .unwrap();
     fresh.set_index_settings(switched).unwrap();
     fresh
         .load(&[Source::from_bytes(
@@ -558,6 +565,7 @@ fn explicit_patterns_respect_the_budget_without_forcing_full_compaction() {
     let store = Store::open(
         temp.path(),
         StoreOptions {
+            bulk_threshold: 0,
             build: BuildOptions {
                 pattern_bytes: 1,
                 ..Default::default()

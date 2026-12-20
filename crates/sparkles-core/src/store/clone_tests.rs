@@ -22,7 +22,7 @@ fn upd(s: &Store, u: &str) {
 }
 
 fn load(s: &Store, trig: &str) {
-    s.load(&[Source::from_bytes(
+    s.load_base(&[Source::from_bytes(
         trig.as_bytes().to_vec(),
         RdfFormat::TriG,
         None,

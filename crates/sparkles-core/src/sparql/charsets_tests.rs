@@ -42,7 +42,7 @@ fn opts(opt: Optimizations) -> QueryOptions {
 
 fn load(ttl: String) -> Store {
     let s = Store::in_memory(StoreOptions::default());
-    s.load(&[Source::from_bytes(
+    s.load_base(&[Source::from_bytes(
         ttl.into_bytes(),
         RdfFormat::Turtle,
         None,
@@ -332,7 +332,7 @@ fn stars_are_estimated_from_the_remainder() {
     let q = "SELECT * WHERE { ?s ex:b ?b ; ex:c ?c ; ex:d ?d }";
     let (kept, rows) = {
         let s = Store::open(&root, StoreOptions::default()).unwrap();
-        s.load(&[Source::from_bytes(
+        s.load_base(&[Source::from_bytes(
             subjects(600).into_bytes(),
             RdfFormat::Turtle,
             None,
@@ -397,7 +397,7 @@ fn correlations_of_another_version_are_refused() {
     let q = "SELECT * WHERE { ?x ex:d ?y . ?y ex:b ?b }";
     {
         let s = Store::open(&root, StoreOptions::default()).unwrap();
-        s.load(&[Source::from_bytes(
+        s.load_base(&[Source::from_bytes(
             subjects(300).into_bytes(),
             RdfFormat::Turtle,
             None,
@@ -453,7 +453,7 @@ fn node_sets_past_the_limit_keep_whole_signatures() {
         t.push_str(&format!("ex:s{i} ex:q {i} .\n"));
     }
     let s = Store::open(&root, StoreOptions::default()).unwrap();
-    s.load(&[Source::from_bytes(t.into_bytes(), RdfFormat::Turtle, None)])
+    s.load_base(&[Source::from_bytes(t.into_bytes(), RdfFormat::Turtle, None)])
         .unwrap();
     assert!(s.snapshot().generation.stats.quads > 3 * 32_768);
     drop(s);
@@ -544,7 +544,7 @@ fn node_sets_are_the_same_at_every_thread_count() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let s = Store::open(&root, StoreOptions::default()).unwrap();
-    s.load(&[Source::from_bytes(
+    s.load_base(&[Source::from_bytes(
         many_signatures().into_bytes(),
         RdfFormat::Turtle,
         None,
@@ -602,7 +602,7 @@ fn loads_at_every_thread_count_write_the_same_statistics() {
                 ..Default::default()
             };
             let s = Store::open(&root, opts).unwrap();
-            s.load(&[Source::from_bytes(
+            s.load_base(&[Source::from_bytes(
                 data.clone().into_bytes(),
                 RdfFormat::Turtle,
                 None,

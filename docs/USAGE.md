@@ -958,6 +958,14 @@ cat books.ttl.gz | sparkles load --loc books --format ttl --receipt json -
 cat books.ttl.gz | sparkles load --server http://localhost:3030 --dataset books --format ttl --receipt json -
 ```
 
+On an empty dataset, Sparkles inserts a small first file load or buffered Graph Store
+POST into the delta in one transaction. It estimates one quad per 80 bytes after
+allowing for compression. A file load above 8,192 estimated quads or a lower configured
+bulk threshold builds a base generation. A zero threshold forces a bulk file load.
+Reads include the delta immediately. Compaction builds the base statistics and
+characteristic sets. Local vector and spatial index creation can also compact the
+dataset when its base is empty.
+
 Standard input streams through the local parser or into a single remote request.
 The local parser refuses `--parse-mode buffered` for stdin. A second pass for
 `--check`, a remote load combining files and stdin, or a compression format
@@ -7269,11 +7277,11 @@ iteration, after the quads that came before it.
 
 `Dataset.load` and `Dataset.replace` read a file object once, as it arrives, in every
 syntax. In automatic and streaming mode they never copy it to a temporary file. Into an
-empty dataset `load` runs the bulk loader with its parallel encoders, as a load from a
-path does. A stream whose decompressed bytes end within 8 MiB, about 100,000 quads,
-goes in by a transaction instead, since a rebuild has a fixed cost of about 20 ms and parses such a
-stream on one thread. Into a dataset that holds data it inserts the quads in one transaction, since
-the size of a stream is not known before it is read. `replace` reads up to about 20 MB of
+empty dataset `load` inserts a stream in one transaction if its decompressed bytes
+end within 8 MiB. Longer streams use the bulk loader with its parallel encoders.
+A path uses the file size estimate described under the `sparkles load` command.
+For a dataset that holds data, `load` inserts the stream in one transaction because
+its size is unknown before the read. `replace` reads up to about 20 MB of
 the decompressed stream ahead, and a longer stream goes through the bounded bulk
 replacement instead of being held in memory. The bytes read ahead are parsed afterwards,
 and every read of the raw stream, including the decompressor's own, stops at the write's

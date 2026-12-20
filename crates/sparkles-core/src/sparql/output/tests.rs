@@ -985,7 +985,7 @@ fn stored_literal_answer(shared: bool) -> super::super::QueryResult {
     use oxrdfio::RdfFormat;
     let store = Store::in_memory(StoreOptions::default());
     store
-        .load(&[Source::from_bytes(
+        .load_base(&[Source::from_bytes(
             format!("<urn:s> <urn:p> \"{}\" .", "x".repeat(4096)).into_bytes(),
             RdfFormat::Turtle,
             None,

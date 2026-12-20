@@ -8,7 +8,14 @@ use sparkles_core::store::{Store, StoreOptions};
 #[test]
 fn borrowed_base_terms_preserve_json_tsv_and_other_id_branches() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let store = Store::open(
+        dir.path(),
+        StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     store.load(&[Source::from_bytes(
         b"<urn:s0> <urn:p> <urn:o> .\n<urn:s1> <urn:p> \"caf\xc3\xa9\"@fr .\n<urn:s2> <urn:p> \"custom\"^^<urn:datatype> .\n".to_vec(),
         RdfFormat::NTriples, None,
@@ -100,7 +107,14 @@ fn borrowed_base_terms_preserve_json_tsv_and_other_id_branches() {
 #[test]
 fn sorted_vocabulary_contains_count_preserves_exact_result() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+    let store = Store::open(
+        dir.path(),
+        StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let n = 8192;
     let data: String = (0..n)
         .map(|i| {

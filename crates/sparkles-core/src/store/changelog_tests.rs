@@ -319,7 +319,7 @@ fn bulk_limits_stage_rechecks_merge_space_after_a_concurrent_insert() {
         ..Default::default()
     }));
     store
-        .load(&[history_source("<urn:s> <urn:p> <urn:o> .\n")])
+        .load_base(&[history_source("<urn:s> <urn:p> <urn:o> .\n")])
         .unwrap();
     let writer = store.clone();
     staged_load::BEFORE_RECONCILE_FOR_TEST.with(|f| {
@@ -422,7 +422,7 @@ fn bulk_history_rebased_onto_an_empty_store_needs_distinct_state_evidence() {
         ..Default::default()
     }));
     store
-        .load(&[history_source("<urn:s> <urn:p> <urn:o> .\n")])
+        .load_base(&[history_source("<urn:s> <urn:p> <urn:o> .\n")])
         .unwrap();
     let writer = store.clone();
     staged_load::BEFORE_RECONCILE_FOR_TEST.with(|f| {

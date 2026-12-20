@@ -4619,7 +4619,7 @@ mod tests {
             ));
         }
         store
-            .load(&[crate::io::Source::from_bytes(
+            .load_base(&[crate::io::Source::from_bytes(
                 nt.into_bytes(),
                 oxrdfio::RdfFormat::Turtle,
                 None,

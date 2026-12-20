@@ -8428,7 +8428,7 @@ mod tests {
             .map(|i| format!("<urn:s:{i}> <urn:p> \"object number {i}\" .\n"))
             .collect::<String>();
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.into_bytes(),
                 oxrdfio::RdfFormat::Turtle,
                 None,
@@ -8518,7 +8518,7 @@ mod tests {
             })
             .collect::<String>();
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.into_bytes(),
                 oxrdfio::RdfFormat::NTriples,
                 None,

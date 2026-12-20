@@ -147,7 +147,7 @@ ex:item2 ex:kind ex:VocabIri ;
     ex:btripleObj <<( ex:s ex:p _:stored2 )>> .
 "#;
     store
-        .load(&[IoSource::from_bytes(
+        .load_base(&[IoSource::from_bytes(
             base_ttl.as_bytes().to_vec(),
             RdfFormat::Turtle,
             None,

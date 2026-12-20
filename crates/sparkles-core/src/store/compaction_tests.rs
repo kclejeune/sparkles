@@ -221,7 +221,7 @@ fn volume_in_memory_bulk_honors_the_temporary_volume_floor() {
         ..Default::default()
     });
     assert!(matches!(
-        store.load(&[nt(20, 0)]),
+        store.load_base(&[nt(20, 0)]),
         Err(Error::StorageFull(_))
     ));
     assert!(store.snapshot().is_empty());
@@ -242,7 +242,7 @@ fn volume_zero_floor_bulk_and_commit_obey_a_sibling_promise() {
     let _disk = crate::disk::fake::install(root, dir_size(root) + (1 << 20));
     let sibling = crate::disk::Reservation::new(root, 4096, (1 << 20) - 4096).unwrap();
     assert!(matches!(
-        store.load(&[nt(200, 0)]),
+        store.load_base(&[nt(200, 0)]),
         Err(Error::StorageFull(_))
     ));
     assert!(matches!(
@@ -254,7 +254,7 @@ fn volume_zero_floor_bulk_and_commit_obey_a_sibling_promise() {
         Err(Error::StorageFull(_))
     ));
     drop(sibling);
-    store.load(&[nt(200, 0)]).unwrap();
+    store.load_base(&[nt(200, 0)]).unwrap();
 }
 
 #[test]
@@ -547,7 +547,7 @@ fn crash_at_each_point(churn: fn(&Store, usize), mode: PartialMode) {
             ..Default::default()
         }))
         .unwrap();
-        s.load(&[nt(1500, 0)]).unwrap();
+        s.load_base(&[nt(1500, 0)]).unwrap();
         s.compact().unwrap();
         for i in 0..30 {
             churn(&s, i);
@@ -751,12 +751,12 @@ fn rebuilds_are_counted_by_reason() {
         ..Default::default()
     });
     assert_eq!(s.rebuilds(RebuildReason::Bulk).count(), 0);
-    // the first load and a large one are bulk commits; a small update goes to the delta
+    // Only the large load rebuilds. Both the small first load and the update use the delta.
     s.load(&[nt(10, 0)]).unwrap();
     s.load(&[nt(100, 10)]).unwrap();
     upd(&s, "INSERT DATA { <urn:x> <urn:y> 1 }");
     let bulk = s.rebuilds(RebuildReason::Bulk);
-    assert_eq!(bulk.count(), 2, "{bulk:?}");
+    assert_eq!(bulk.count(), 1, "{bulk:?}");
     assert_eq!(s.rebuilds(RebuildReason::Compact).count(), 0);
     s.compact().unwrap();
     let c = s.rebuilds(RebuildReason::Compact);
@@ -773,7 +773,7 @@ fn rebuilds_are_counted_by_reason() {
         Err(Error::DryRun(p)) => assert!(p.commit.unwrap().bulk),
         r => panic!("not a dry run: {r:?}"),
     }
-    assert_eq!(s.rebuilds(RebuildReason::Bulk).count(), 2);
+    assert_eq!(s.rebuilds(RebuildReason::Bulk).count(), 1);
 }
 
 #[test]
@@ -1121,7 +1121,7 @@ fn partial_store(root: &Path, n: usize, mode: PartialMode) -> Store {
         ..Default::default()
     }))
     .unwrap();
-    s.load(&[nt(n, 0)]).unwrap();
+    s.load_base(&[nt(n, 0)]).unwrap();
     s
 }
 
@@ -1369,7 +1369,7 @@ fn commits_during_a_partial_build_are_carried_over() {
     let root = dir.path().join("db");
     let s = partial_store(&root, 3000, PartialMode::Always);
     let control = Arc::new(Store::in_memory(StoreOptions::default()));
-    control.load(&[nt(3000, 0)]).unwrap();
+    control.load_base(&[nt(3000, 0)]).unwrap();
     for i in 0..60 {
         churn_known(&s, i);
         churn_known(&control, i);

@@ -2221,7 +2221,7 @@ mod tests {
             })
             .collect::<String>();
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.into_bytes(),
                 RdfFormat::Turtle,
                 None,
@@ -2770,7 +2770,7 @@ mod tests {
             })
             .collect::<String>();
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.into_bytes(),
                 RdfFormat::Turtle,
                 None,
@@ -3127,7 +3127,7 @@ mod tests {
             ttl.push_str(&format!("<urn:iri:{i:04}> <urn:p> \"lit{i:04}\" .\n"));
         }
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 ttl.into_bytes(),
                 RdfFormat::Turtle,
                 None,
@@ -3437,7 +3437,7 @@ mod tests {
             ));
         }
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 ttl.into_bytes(),
                 RdfFormat::Turtle,
                 None,

@@ -13,7 +13,7 @@ mod reference;
 pub(super) const PREFIXES: &str = "PREFIX ex: <http://ex.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> ";
 
 pub(super) fn load(s: &Store, text: &str, format: RdfFormat) {
-    s.load(&[Source::from_bytes(text.as_bytes().to_vec(), format, None)])
+    s.load_base(&[Source::from_bytes(text.as_bytes().to_vec(), format, None)])
         .unwrap();
 }
 

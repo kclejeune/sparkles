@@ -9,7 +9,7 @@ fn base_answer() -> (QueryResult, Arc<QueryPool>, tempfile::TempDir) {
     let store = Store::open(directory.path(), StoreOptions::default()).unwrap();
     let payload = "x".repeat(64 << 10);
     store
-        .load(&[Source::from_bytes(
+        .load_base(&[Source::from_bytes(
             format!("<urn:s> <urn:p> \"{payload}\" .").into_bytes(),
             RdfFormat::NTriples,
             None,
@@ -212,7 +212,7 @@ fn large_answer() -> (QueryResult, Arc<QueryPool>, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path(), StoreOptions::default()).unwrap();
     store
-        .load(&[Source::from_bytes(
+        .load_base(&[Source::from_bytes(
             b"<urn:s0> <urn:p> \"small\" .".to_vec(),
             RdfFormat::NTriples,
             None,
@@ -322,7 +322,7 @@ fn bulk_parallel_payloads_are_owned_and_joined_with_one_and_eight_threads() {
             text.push_str(&format!("<urn:s{i}> <urn:p> \"v{i:05}\" .\n"));
         }
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 text.into_bytes(),
                 RdfFormat::NTriples,
                 None,
@@ -567,7 +567,7 @@ fn bulk_nested_terms_decode_and_retire_on_their_protected_stack() {
         format!("<urn:s> <urn:p> {term} .")
     });
     store
-        .load(&[Source::from_bytes(
+        .load_base(&[Source::from_bytes(
             text.into_bytes(),
             RdfFormat::NTriples,
             None,
@@ -656,7 +656,7 @@ fn second_payload_refusal_retires_the_real_nonempty_decoded_prefix() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path(), StoreOptions::default()).unwrap();
     store
-        .load(&[Source::from_bytes(
+        .load_base(&[Source::from_bytes(
             format!(
                 "<urn:a> <urn:p> \"{}\" .\n<urn:b> <urn:p> \"{}\" .",
                 "a".repeat(64 << 10),
@@ -733,7 +733,7 @@ fn bulk_rows_preserve_real_base_delta_local_inline_and_unbound_cells() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path(), StoreOptions::default()).unwrap();
     store
-        .load(&[Source::from_bytes(
+        .load_base(&[Source::from_bytes(
             b"<urn:base> <urn:p> \"base\" .".to_vec(),
             RdfFormat::NTriples,
             None,

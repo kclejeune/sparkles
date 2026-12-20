@@ -528,7 +528,7 @@ ex:g2 { ex:a ex:p 4 . }
         let store = Store::in_memory(StoreOptions::default());
         let trig = format!("{TRIG} _:g {{ <urn:blank-subject> <http://ex.org/p> 2 . }}");
         store
-            .load(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
+            .load_base(&[Source::from_bytes(trig.into_bytes(), RdfFormat::TriG, None)])
             .unwrap();
         let snap = store.snapshot();
         let a = iri(&snap, "a");
@@ -575,7 +575,7 @@ ex:g2 { ex:a ex:p 4 . }
             writeln!(text, "<urn:s> <urn:p> <urn:o{n:04}> <urn:excluded> .").unwrap();
         }
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 text.into_bytes(),
                 RdfFormat::NQuads,
                 None,
@@ -641,7 +641,7 @@ ex:g2 { ex:a ex:p 4 . }
             writeln!(text, "<urn:s{n:04}> <urn:p> <urn:o> .").unwrap();
         }
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 text.into_bytes(),
                 RdfFormat::NTriples,
                 None,

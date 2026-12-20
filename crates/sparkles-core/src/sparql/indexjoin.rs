@@ -506,7 +506,7 @@ mod first_rows_admission_tests {
             data.push_str(&format!("<urn:key> <urn:p> {i} . <urn:f{i}> <urn:q> {i} . <urn:d{i}> <urn:point> <urn:tag> .\n"));
         }
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.into_bytes(),
                 oxrdfio::RdfFormat::Turtle,
                 None,
@@ -3675,7 +3675,7 @@ mod dense_ahead_tests {
             del.push_str(&t);
         }
         del.push_str("}\n");
-        s.load(&[Source::from_bytes(
+        s.load_base(&[Source::from_bytes(
             nt.into_bytes(),
             RdfFormat::NTriples,
             None,

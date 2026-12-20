@@ -61,7 +61,10 @@ fn data() -> String {
 }
 
 fn store() -> Store {
-    let s = Store::in_memory(StoreOptions::default());
+    let s = Store::in_memory(StoreOptions {
+        bulk_threshold: 0,
+        ..Default::default()
+    });
     s.load(&[Source::from_bytes(
         data().into_bytes(),
         RdfFormat::TriG,

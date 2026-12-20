@@ -479,7 +479,7 @@ fn bulk_commits_are_recorded_or_summarized() {
     let s = Store::open(
         &dir.path().join("db"),
         StoreOptions {
-            bulk_threshold: 10,
+            bulk_threshold: 1,
             change_log_bulk_max_quads: 50,
             ..opts()
         },

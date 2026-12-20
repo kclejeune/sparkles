@@ -8,8 +8,9 @@
 //! in `load_plan_tests.rs` records the plan each one chooses at every boundary.
 //!
 //! One rule serves the five entry points. A size is above the threshold only when it is
-//! strictly greater. A load goes into an empty store by a rebuild unless its sources are
-//! all streams that end within [`SMALL_STREAM_BYTES`]. A replace or a single-operation
+//! strictly greater. For the first load, files and buffered bodies use the smaller of
+//! the configured threshold and [`FIRST_LOAD_QUADS`]. Streams keep their separate
+//! [`SMALL_STREAM_BYTES`] probe. A replace or a single-operation
 //! SPARQL `LOAD`, whatever the store holds, and a load into a store that holds data go by
 //! a rebuild when their estimate is above the threshold or their streams hold more than
 //! [`BYTES_PER_QUAD`] bytes per threshold quad, so a small replace or SPARQL `LOAD` into
@@ -39,6 +40,10 @@ pub(crate) const SMALL_STREAM_BYTES: u64 = 8 << 20;
 /// which a stream probe turns the quad threshold into a byte bound.
 pub(crate) const BYTES_PER_QUAD: u64 = 80;
 
+/// Cap the first load at the last size where a transaction won consistently
+/// in both persistent and in-memory probes. Estimates assume 80 bytes per quad.
+pub(crate) const FIRST_LOAD_QUADS: u64 = 8192;
+
 /// The path a write takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoadPlan {
@@ -46,6 +51,8 @@ pub(crate) enum LoadPlan {
     Bulk,
     /// Per-quad inserts into the delta.
     Transactional,
+    /// A transaction with the commit and prefix semantics of a first file load.
+    FirstLoad,
 }
 
 /// The entry point that asks for a plan.
@@ -145,13 +152,20 @@ impl LoadPlan {
             // to some graphs parses them in a transaction.
             Entry::Load | Entry::Replace | Entry::SparqlLoad if i.restricted => false,
             Entry::Load if i.empty_head => {
-                // A stream that ends within a few thousand quads goes into an empty
-                // store by a transaction, which costs less than the fixed cost of a
-                // rebuild. Its bytes are read ahead to tell, as only a read can.
-                let small_streams = i.sources > 0
-                    && i.streams == i.sources
-                    && !sizes.exceeds(SMALL_STREAM_BYTES)?;
-                !small_streams
+                // Preserve the all-reader probe and never read ahead in a mixed
+                // load. A threshold of zero explicitly requests the builder, even
+                // for a file shorter than one estimated quad.
+                if i.sources > 0 && i.streams == i.sources {
+                    sizes.exceeds(SMALL_STREAM_BYTES)?
+                } else if i.streams == 0
+                    && i.sources > 0
+                    && i.threshold > 0
+                    && sizes.estimate() <= i.threshold.min(FIRST_LOAD_QUADS)
+                {
+                    return Ok(LoadPlan::FirstLoad);
+                } else {
+                    true
+                }
             }
             Entry::Load | Entry::Replace | Entry::SparqlLoad => {
                 // a bound past the largest byte count is one no stream exceeds

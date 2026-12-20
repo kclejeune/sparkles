@@ -8317,7 +8317,7 @@ mod charge_tests {
         nt.push_str("<urn:s:n> <urn:p> \"5\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n");
         nt.push_str("<urn:s:l> <urn:p> \"ab\"@en .\n");
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 nt.into_bytes(),
                 RdfFormat::NTriples,
                 None,
@@ -8396,7 +8396,7 @@ mod charge_tests {
             writeln!(nt, "<urn:s> <urn:p> {literal} .").unwrap();
         }
         store
-            .load(&[crate::io::Source::from_bytes(
+            .load_base(&[crate::io::Source::from_bytes(
                 nt.into_bytes(),
                 oxrdfio::RdfFormat::NTriples,
                 None,

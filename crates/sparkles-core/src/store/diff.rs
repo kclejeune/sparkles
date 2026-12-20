@@ -6528,7 +6528,7 @@ mod tests {
              <urn:f1:shared_s> <urn:f1:anchor_p> \"anchor\" .\n",
         );
         store
-            .load(&[crate::io::Source::from_bytes(
+            .load_base(&[crate::io::Source::from_bytes(
                 init_nq.into_bytes(),
                 oxrdfio::RdfFormat::NQuads,
                 None,
@@ -6625,7 +6625,7 @@ mod tests {
         }
         init_nq.push_str("<urn:dense:anchor> <urn:dense:anchor_p> \"anchor\" .\n");
         store
-            .load(&[crate::io::Source::from_bytes(
+            .load_base(&[crate::io::Source::from_bytes(
                 init_nq.into_bytes(),
                 oxrdfio::RdfFormat::NQuads,
                 None,
@@ -7587,7 +7587,7 @@ mod tests {
         }
         init_nq.push_str("<urn:probe:anchor> <urn:probe:anchor_p> \"anchor\" .\n");
         store
-            .load(&[crate::io::Source::from_bytes(
+            .load_base(&[crate::io::Source::from_bytes(
                 init_nq.into_bytes(),
                 oxrdfio::RdfFormat::NQuads,
                 None,
@@ -7910,7 +7910,7 @@ mod tests {
         }
         init_nq.push_str("<urn:mq:anchor> <urn:mq:anchor_p> \"anchor\" .\n");
         store
-            .load(&[crate::io::Source::from_bytes(
+            .load_base(&[crate::io::Source::from_bytes(
                 init_nq.into_bytes(),
                 oxrdfio::RdfFormat::NQuads,
                 None,
@@ -8943,7 +8943,7 @@ mod tests {
             "<urn:r7:s> <{long_pred}> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
         ));
         r7_store
-            .load(&[crate::io::Source::from_bytes(
+            .load_base(&[crate::io::Source::from_bytes(
                 r7_init.into_bytes(),
                 oxrdfio::RdfFormat::NQuads,
                 None,
@@ -9042,7 +9042,7 @@ mod tests {
              <urn:r8:c> <urn:r8:p2> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
         );
         r8_store
-            .load(&[crate::io::Source::from_bytes(
+            .load_base(&[crate::io::Source::from_bytes(
                 r8_init.into_bytes(),
                 oxrdfio::RdfFormat::NQuads,
                 None,
@@ -9167,7 +9167,7 @@ mod tests {
              <urn:r9:c> <{r9_pred}> \"999\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
         ));
         r9_store
-            .load(&[crate::io::Source::from_bytes(
+            .load_base(&[crate::io::Source::from_bytes(
                 r9_init.into_bytes(),
                 oxrdfio::RdfFormat::NQuads,
                 None,

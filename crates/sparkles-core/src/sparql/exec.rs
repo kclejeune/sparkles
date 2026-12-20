@@ -18098,7 +18098,7 @@ mod paid_eager_producer_tests {
 
         let store = Store::in_memory(StoreOptions::default());
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 b"<urn:base> <urn:p> \"9999.5\"^^<http://www.w3.org/2001/XMLSchema#float> .\n"
                     .to_vec(),
                 RdfFormat::Turtle,
@@ -18195,7 +18195,7 @@ mod paid_eager_producer_tests {
         let n = PAR_THRESHOLD + 64;
         let store = Store::in_memory(StoreOptions::default());
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 b"<urn:base> <urn:p> \"999999.5\"^^<http://www.w3.org/2001/XMLSchema#float> .\n"
                     .to_vec(),
                 RdfFormat::Turtle,
@@ -18357,7 +18357,7 @@ mod paid_eager_producer_tests {
             ));
         }
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.into_bytes(),
                 RdfFormat::Turtle,
                 None,
@@ -18626,7 +18626,7 @@ mod paid_eager_producer_tests {
         for i in 0..256 {
             data.push_str(&format!("ex:s{i} ex:p \"word {i:04}\" .\n"));
         }
-        disk.load(&[Source::from_bytes(
+        disk.load_base(&[Source::from_bytes(
             data.as_bytes().to_vec(),
             RdfFormat::Turtle,
             None,
@@ -18766,7 +18766,7 @@ mod paid_eager_producer_tests {
         for i in 0..16 {
             data.push_str(&format!("ex:s{i} ex:p \"short {i:02}\" .\n"));
         }
-        disk.load(&[Source::from_bytes(
+        disk.load_base(&[Source::from_bytes(
             data.as_bytes().to_vec(),
             RdfFormat::Turtle,
             None,
@@ -18818,7 +18818,7 @@ mod paid_eager_producer_tests {
         let dir2 = tempfile::tempdir().unwrap();
         let disk2 = Store::open(dir2.path(), StoreOptions::default()).unwrap();
         disk2
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.as_bytes().to_vec(),
                 RdfFormat::Turtle,
                 None,
@@ -18865,7 +18865,7 @@ mod paid_eager_producer_tests {
         let dir3 = tempfile::tempdir().unwrap();
         let disk3 = Store::open(dir3.path(), StoreOptions::default()).unwrap();
         disk3
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 data.into_bytes(),
                 RdfFormat::Turtle,
                 None,
@@ -19321,7 +19321,7 @@ mod string_order_tests {
             nt.push_str(&format!("<urn:z:{k}> <urn:p> {v} .\n"));
         }
         let s = Store::in_memory(StoreOptions::default());
-        s.load(&[Source::from_bytes(
+        s.load_base(&[Source::from_bytes(
             nt.into_bytes(),
             RdfFormat::NTriples,
             None,
@@ -19723,7 +19723,7 @@ mod string_order_tests {
             nt.push_str(&format!("<urn:s:{i}> <urn:p> \"string number {i:06}\" .\n"));
         }
         let s = Store::in_memory(StoreOptions::default());
-        s.load(&[Source::from_bytes(
+        s.load_base(&[Source::from_bytes(
             nt.into_bytes(),
             RdfFormat::NTriples,
             None,
@@ -19954,7 +19954,7 @@ mod string_order_tests {
             nt.push_str(&format!("<urn:s:{i}> <urn:p> \"{}\" .\n", long(i)));
         }
         let s = Store::in_memory(StoreOptions::default());
-        s.load(&[Source::from_bytes(
+        s.load_base(&[Source::from_bytes(
             nt.into_bytes(),
             RdfFormat::NTriples,
             None,
@@ -20037,7 +20037,7 @@ mod string_order_tests {
                 "<urn:s:0> <urn:p> \"{long}\" .\n<urn:s:1> <urn:p> \"b\"@en .\n<urn:s:2> <urn:p> \"c\"@en .\n"
             );
             let s = Store::in_memory(StoreOptions::default());
-            s.load(&[Source::from_bytes(
+            s.load_base(&[Source::from_bytes(
                 nt.into_bytes(),
                 RdfFormat::NTriples,
                 None,
@@ -20092,7 +20092,7 @@ mod string_order_tests {
     fn a_short_floor_after_an_unrelated_long_key_fits_the_cursor_budget() {
         use super::super::expr::CmpOp;
         let s = Store::in_memory(StoreOptions::default());
-        s.load(&[Source::from_bytes(
+        s.load_base(&[Source::from_bytes(
             format!(
                 "<urn:s:0> <urn:p> \"a{}\" .\n<urn:s:1> <urn:p> \"b\" .\n<urn:s:2> <urn:p> \"c\" .\n",
                 "é".repeat(8192)
@@ -20146,7 +20146,7 @@ mod string_order_tests {
             nt.push_str(&format!("<urn:s:{i}> <urn:p> \"{}\" .\n", word(i)));
         }
         let s = Store::in_memory(StoreOptions::default());
-        s.load(&[Source::from_bytes(
+        s.load_base(&[Source::from_bytes(
             nt.into_bytes(),
             RdfFormat::NTriples,
             None,
@@ -21175,7 +21175,7 @@ mod string_order_tests {
         nt.push_str("<urn:s:lang> <urn:p> \"w000100\"@en .\n");
         nt.push_str("<urn:s:typed> <urn:p> \"w000101\"^^<urn:dt> .\n");
         let s = Store::in_memory(StoreOptions::default());
-        s.load(&[Source::from_bytes(
+        s.load_base(&[Source::from_bytes(
             nt.into_bytes(),
             RdfFormat::NTriples,
             None,
@@ -21496,7 +21496,7 @@ mod string_order_tests {
         nt.push_str("<urn:s> <urn:p> \"a\"@en .\n");
         nt.push_str("<urn:s> <urn:p> \"b\"@en .\n");
         let s = Store::in_memory(StoreOptions::default());
-        s.load(&[Source::from_bytes(
+        s.load_base(&[Source::from_bytes(
             nt.into_bytes(),
             RdfFormat::NTriples,
             None,
@@ -22228,7 +22228,7 @@ mod string_order_tests {
             },
             ..Default::default()
         });
-        s.load(&[Source::from_bytes(
+        s.load_base(&[Source::from_bytes(
             nt.into_bytes(),
             RdfFormat::NTriples,
             None,
@@ -24308,7 +24308,7 @@ mod reach_seen_tests {
             text.push_str(&format!("<urn:b{i}> <urn:p> <urn:b{}> .\n", i + 1));
         }
         store
-            .load(&[crate::io::Source::from_bytes(
+            .load_base(&[crate::io::Source::from_bytes(
                 text.into_bytes(),
                 crate::io::RdfFormat::NTriples,
                 None,

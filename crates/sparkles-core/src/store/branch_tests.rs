@@ -2121,7 +2121,7 @@ fn a_linked_branch_compacts_partially_from_its_upstreams_files() {
     for i in 0..2000 {
         nt.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{}> .\n", i % 50));
     }
-    s.load(&[Source::from_bytes(
+    s.load_base(&[Source::from_bytes(
         nt.into_bytes(),
         crate::io::RdfFormat::NTriples,
         None,

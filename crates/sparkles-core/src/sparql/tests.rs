@@ -27,7 +27,7 @@ ex:x ex:p 9 .
 
 fn store() -> Store {
     let s = Store::in_memory(StoreOptions::default());
-    s.load(&[Source::from_bytes(
+    s.load_base(&[Source::from_bytes(
         DATA.as_bytes().to_vec(),
         RdfFormat::Turtle,
         None,

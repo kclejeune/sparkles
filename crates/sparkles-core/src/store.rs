@@ -2313,7 +2313,10 @@ impl Snapshot {
             return None;
         };
         let stats = &self.generation.stats;
-        if stats.predicates.is_empty() || stats.quads != self.perm(perm).rows {
+        // An empty base has an exact zero for every predicate, even before
+        // the builder has written any statistics.
+        if stats.quads != self.perm(perm).rows || (stats.quads != 0 && stats.predicates.is_empty())
+        {
             return None;
         }
         // the statistics list every predicate of the base, so one not listed has no quads
@@ -9547,8 +9550,9 @@ impl Store {
         }
     }
 
-    /// Load RDF sources. Into an empty store (or for large inputs) this runs the bulk
-    /// builder and rebuilds the base generation; small loads are transactional inserts.
+    /// Load RDF sources. Small loads, including the first, insert into the delta.
+    /// Large loads rebuild the base generation. Use [`compact`](Self::compact) to
+    /// build base statistics and segments from a transactional load.
     /// Returns the number of new quads.
     pub fn load(&self, sources: &[Source]) -> Result<u64> {
         let r = self.load_as(sources, CommitKind::Load)?;
@@ -9649,6 +9653,38 @@ impl Store {
         let plan = self
             .source_plan(entry, sources, o, false)
             .map_err(|e| classify_source_error(e, allow_source_io))?;
+        self.load_planned(entry, sources, kind, o, hook, plan)
+    }
+
+    /// Seed a test that inspects base files, statistics, or generation-relative
+    /// IDs without changing the bulk threshold for the writes under test.
+    #[cfg(test)]
+    pub(crate) fn load_base(&self, sources: &[Source]) -> Result<u64> {
+        self.check_writable_role()?;
+        let opts = crate::guard::WriteOptions::default();
+        control_streams(sources, &opts)?;
+        let (_, receipt) = self
+            .load_planned(
+                load_plan::Entry::Load,
+                sources,
+                CommitKind::Load,
+                &opts,
+                None,
+                LoadPlan::Bulk,
+            )
+            .map_err(SparqlLoadError::into_inner)?;
+        Ok(receipt.commit.inserted)
+    }
+
+    fn load_planned(
+        &self,
+        entry: load_plan::Entry,
+        sources: &[Source],
+        kind: CommitKind,
+        o: &crate::guard::WriteOptions,
+        hook: Option<crate::guard::CommitHook<'_>>,
+        plan: LoadPlan,
+    ) -> std::result::Result<(u64, Receipt), SparqlLoadError> {
         if plan == LoadPlan::Bulk {
             // Staging, retries and rollback all release leases. A waiter may
             // synchronously reenter this writer, so defer it past every guard.
@@ -9688,7 +9724,7 @@ impl Store {
                 Ok((input, receipt))
             })
         } else {
-            self.load_transactional(sources, kind, o, hook)
+            self.load_transactional(sources, kind, o, hook, plan == LoadPlan::FirstLoad)
         }
     }
 
@@ -9708,6 +9744,7 @@ impl Store {
         kind: CommitKind,
         o: &crate::guard::WriteOptions,
         hook: Option<crate::guard::CommitHook<'_>>,
+        first_load: bool,
     ) -> std::result::Result<(u64, Receipt), SparqlLoadError> {
         let mut txn: Option<WriteTxn<'s>> = None;
         let mut staged = staged::StagedQuads::new(self);
@@ -9855,7 +9892,11 @@ impl Store {
         // A reviewed write must finish all prefix work under the transaction's
         // publication checks. Even add_prefixes(empty) rechecks branch liveness
         // and could turn an earned receipt into a refusal after a deletion.
-        if o.stages_transactional_load_prefixes() {
+        // An unrestricted first file load has always committed even an empty
+        // document. Keep that receipt and publish source prefixes with it, so
+        // no fallible metadata write follows a successful commit.
+        txn.force = first_load;
+        if first_load || o.stages_transactional_load_prefixes() {
             txn.stage_prefixes(prefixes);
             txn.source_prefixes_only = !txn.is_dirty() && o.dry_run.is_none();
             return with_early_refusal(txn.commit_with_hook(hook), early)
@@ -17161,7 +17202,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), Default::default()).unwrap();
         let vocab_thread = |s: &Store| s.group.as_ref().unwrap().vocab.lock().thread_id();
-        store.load(&[src()]).unwrap();
+        store.load_base(&[src()]).unwrap();
         assert!(vocab_thread(&store).is_none());
         let commit = |s: &str, o: &str| {
             let mut t = store.write();
@@ -17444,7 +17485,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
         {
             let store = Store::open(&root, StoreOptions::default()).unwrap();
             assert!(store.snapshot().is_empty());
-            store.load(&[src()]).unwrap();
+            store.load_base(&[src()]).unwrap();
             assert_eq!(store.snapshot().len(), 5);
             // update: insert + delete
             let s0 = store.snapshot();
@@ -17571,7 +17612,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
         }
         let store = Store::in_memory(StoreOptions::default());
         store
-            .load(&[Source::from_bytes(nt.into_bytes(), RdfFormat::NQuads, None)])
+            .load_base(&[Source::from_bytes(nt.into_bytes(), RdfFormat::NQuads, None)])
             .unwrap();
         assert!(store.snapshot().perm(Perm::Spo).blocks.len() > 2);
         let mut model: std::collections::BTreeSet<[Id; 4]> = Default::default();
@@ -17688,7 +17729,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
         }
         let store = Store::in_memory(StoreOptions::default());
         store
-            .load(&[Source::from_bytes(nt.into_bytes(), RdfFormat::NQuads, None)])
+            .load_base(&[Source::from_bytes(nt.into_bytes(), RdfFormat::NQuads, None)])
             .unwrap();
         let mut base: Vec<[Id; 4]> = Vec::new();
         store
@@ -17751,7 +17792,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
     #[test]
     fn predicate_stats_include_delta() {
         let store = Store::in_memory(StoreOptions::default());
-        store.load(&[src()]).unwrap();
+        store.load_base(&[src()]).unwrap();
         let mut t = store.write();
         let p = t
             .intern(&Term::NamedNode(named("http://ex.org/new")))
@@ -17787,7 +17828,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
     #[test]
     fn predicate_counts_from_statistics_match_exact_counts() {
         let store = Store::in_memory(StoreOptions::default());
-        store.load(&[src()]).unwrap();
+        store.load_base(&[src()]).unwrap();
         let named = |t: &str| Term::NamedNode(named(&format!("http://ex.org/{t}")));
         let mut t = store.write();
         let (a, p, q, new) = (
@@ -17835,7 +17876,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
     #[test]
     fn predicate_counts_need_statistics_of_the_same_base() {
         let store = Store::in_memory(StoreOptions::default());
-        store.load(&[src()]).unwrap();
+        store.load_base(&[src()]).unwrap();
         let mut snap = (*store.snapshot()).clone();
         drop(store);
         let p = snap.generation.stats.predicates[0].p;
@@ -18084,7 +18125,7 @@ ex:a ex:p 1, 2, 3 . ex:b ex:p 2 . ex:c ex:q "hello"@en .
             ex:g1 { ex:s ex:p ex:o1 . }
             ex:g2 { ex:s ex:p ex:o2 . ex:s ex:p ex:o3 . }"#;
         store
-            .load(&[Source::from_bytes(
+            .load_base(&[Source::from_bytes(
                 trig.as_bytes().to_vec(),
                 RdfFormat::TriG,
                 None,

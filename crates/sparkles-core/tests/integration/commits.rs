@@ -777,12 +777,12 @@ fn compaction_keeps_the_head_and_bulk_writes_are_commits() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let opts = || StoreOptions {
-        bulk_threshold: 10,
+        bulk_threshold: 1,
         ..Default::default()
     };
     {
         let s = Store::open(&root, opts()).unwrap();
-        // a load into an empty store is a bulk commit
+        // an above-threshold first load is a bulk commit
         let r = s.load_as(&[ttl(20, "a")], CommitKind::Load).unwrap();
         assert!(r.committed && r.commit.bulk && r.commit.exact);
         assert_eq!(

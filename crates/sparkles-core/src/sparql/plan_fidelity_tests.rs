@@ -7,7 +7,7 @@ use crate::store::{Store, StoreOptions};
 
 fn store_with(data: &str, opts: StoreOptions) -> Store {
     let s = Store::in_memory(opts);
-    s.load(&[Source::from_bytes(
+    s.load_base(&[Source::from_bytes(
         data.as_bytes().to_vec(),
         RdfFormat::Turtle,
         None,

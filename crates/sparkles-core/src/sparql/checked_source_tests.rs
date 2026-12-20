@@ -1743,7 +1743,7 @@ fn transferred_vocabulary_literal_frees_its_buffer_before_original_preparation_c
     let _observe = Observe;
     let store = Store::in_memory(StoreOptions::default());
     store
-        .load(&[crate::io::Source::from_bytes(
+        .load_base(&[crate::io::Source::from_bytes(
             format!("<urn:s> <urn:p> \"{}\" .", "x".repeat(4096)).into_bytes(),
             crate::io::RdfFormat::Turtle,
             None,

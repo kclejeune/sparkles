@@ -1941,7 +1941,7 @@ fn ordered_concat_admits_growth_before_allocating_and_polls_repetitions() {
     });
     let nt = format!("<urn:s> <urn:p> \"a0\" .\n<urn:s> <urn:p> \"{existing_48k}\" .\n");
     store
-        .load(&[crate::io::Source::from_bytes(
+        .load_base(&[crate::io::Source::from_bytes(
             nt.into_bytes(),
             oxrdfio::RdfFormat::NTriples,
             None,

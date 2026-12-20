@@ -11,7 +11,7 @@ const EX: &str = "http://ex.org/";
 
 fn store(data: &str) -> Store {
     let s = Store::in_memory(StoreOptions::default());
-    s.load(&[Source::from_bytes(
+    s.load_base(&[Source::from_bytes(
         data.as_bytes().to_vec(),
         RdfFormat::TriG,
         None,
