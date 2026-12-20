@@ -515,6 +515,8 @@ impl<'a> Checker<'a> {
                 let mut run = Run::new("index directory");
                 run.add(Issue::error(e.to_string()));
                 self.checks.push(run.done("invalid Format 6 generation"));
+                self.delta_vocabulary(dir, name);
+                return;
             }
             self.delta_vocabulary(dir, name);
             self.patterns(dir, name);

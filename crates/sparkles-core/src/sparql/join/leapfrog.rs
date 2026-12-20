@@ -3925,6 +3925,9 @@ mod tests {
     }
 
     fn build_skewed_triangle_fixture(n: usize) -> (tempfile::TempDir, Arc<Snapshot>) {
+        triangle_fixture(n, false)
+    }
+    fn triangle_fixture(n: usize, format6: bool) -> (tempfile::TempDir, Arc<Snapshot>) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
         let mut quads = Vec::with_capacity(6 * n + 150);
@@ -3951,7 +3954,12 @@ mod tests {
             }
         }
         insert_strs(&store, &quads);
-        store.compact().unwrap();
+        store
+            .compact_with(&crate::store::CompactOptions {
+                format6,
+                ..Default::default()
+            })
+            .unwrap();
         (dir, store.snapshot())
     }
 
@@ -3959,7 +3967,16 @@ mod tests {
     /// binary join on a skewed cyclic hub-star triangle (no wall-clock timing assertion).
     #[test]
     fn cyclic_triangle_natural_multiway_matches_binary() {
-        let (_dir, snap) = build_skewed_triangle_fixture(600);
+        compare_triangle(false);
+    }
+
+    #[test]
+    fn format6_leapfrog_triangle_matches_binary() {
+        compare_triangle(true);
+    }
+
+    fn compare_triangle(format6: bool) {
+        let (_dir, snap) = triangle_fixture(600, format6);
         let query = "PREFIX ex: <http://ex/> SELECT ?a ?b ?c WHERE { \
             ?a ex:p1 ?b . ?b ex:p2 ?c . ?c ex:p3 ?a }";
 

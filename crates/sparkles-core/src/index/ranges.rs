@@ -8,7 +8,7 @@ use std::{
     sync::{LazyLock, Weak},
 };
 
-pub(super) fn rotate(word: u64, g: u8) -> u64 {
+pub(crate) fn rotate(word: u64, g: u8) -> u64 {
     if g == 0 || word >> 60 != crate::id::Tag::Vocab as u64 {
         return word;
     }

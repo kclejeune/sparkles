@@ -663,10 +663,6 @@ pub(crate) async fn read_manifest(
     Ok((m, bytes))
 }
 
-#[cfg(test)]
-#[path = "manifest_tests.rs"]
-mod tests;
-
 /// Bind F05's flat file list to the authenticated generation metadata before
 /// publication and restore. Each retained directory has its own format.
 pub(crate) fn check_index(m: &Manifest, generation: &str, bytes: &[u8]) -> Result<()> {
@@ -678,8 +674,11 @@ pub(crate) fn check_index(m: &Manifest, generation: &str, bytes: &[u8]) -> Resul
             }
             _ => bad(&e.to_string()),
         })?;
+    // A legacy Format 5 manifest may omit its feature list. The generation
+    // reader above still checks all features declared in meta.json.
     if generation == m.generation
-        && (m.index_format != meta.format_version || m.index_features != meta.features)
+        && (m.index_format != meta.format_version
+            || (meta.directory.is_some() && m.index_features != meta.features))
     {
         return Err(bad("index metadata differs from manifest"));
     }
@@ -724,3 +723,7 @@ pub(crate) fn index_generations(m: &Manifest) -> impl Iterator<Item = &str> {
             .filter(|g| *g != m.generation),
     )
 }
+
+#[cfg(test)]
+#[path = "manifest_tests.rs"]
+mod tests;

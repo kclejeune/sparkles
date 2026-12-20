@@ -564,6 +564,58 @@ fn format6_refusals() {
 }
 
 #[test]
+fn format6_numeric_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("db");
+    let store = source(&root);
+    upd(
+        &store,
+        r#"INSERT DATA { <urn:n> <urn:value> "0049"^^<http://www.w3.org/2001/XMLSchema#int> }"#,
+    );
+    store
+        .compact_with(&crate::store::CompactOptions {
+            format6: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let snap = store.snapshot();
+    let dir = root.join(&snap.generation.name);
+    let vocab = crate::vocab::Vocab::open_codec(&dir, false).unwrap();
+    assert!(vocab.numeric().is_some());
+    let d = snap.generation.meta.directory.as_ref().unwrap();
+    let num = d
+        .files()
+        .into_iter()
+        .find(|(n, _)| n.ends_with(".num"))
+        .unwrap()
+        .0;
+    drop(vocab);
+    drop(snap);
+    drop(store);
+    let path = dir.join(num);
+    let mut raw = std::fs::read(&path).unwrap();
+    raw[..8].copy_from_slice(b"SPKVNUM9");
+    std::fs::write(path, raw).unwrap();
+    let opened = Store::open(&root, StoreOptions::default()).unwrap();
+    assert!(opened.snapshot().generation.vocab.numeric().is_none());
+    let q = "SELECT ?v WHERE { <urn:n> <urn:value> ?v FILTER(?v = 49) }";
+    assert_eq!(opened.query(q).unwrap().test_application_rows().len(), 1);
+    assert!(opened.backup_capture("bad").is_err());
+    assert!(
+        opened
+            .clone_to(
+                &temp.path().join("copy"),
+                &CloneOptions {
+                    mode: CloneMode::Rebuild,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+    );
+    assert!(crate::vocab::add_numeric_column(&dir).is_err());
+}
+
+#[test]
 fn format6_empty_and_fsst() {
     for empty in [true, false] {
         let temp = tempfile::tempdir().unwrap();

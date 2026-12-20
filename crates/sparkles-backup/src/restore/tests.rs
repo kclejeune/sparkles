@@ -1214,6 +1214,30 @@ async fn format6_repository_roundtrip() {
     drop(db);
     let m = repo.manifest("format6").await.unwrap();
     assert_eq!(m.index_format, 6);
+    let report = repo
+        .verify(
+            &["format6".into()],
+            &crate::VerifyOptions {
+                level: crate::VerifyLevel::Data,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.status, crate::VerifyStatus::Ok);
+    let meta = std::fs::read(root.join(&m.generation).join("meta.json")).unwrap();
+    let mut incomplete = m.clone();
+    incomplete
+        .files
+        .retain(|f| !f.path.ends_with("/stats.json"));
+    assert!(crate::manifest::check_index(&incomplete, &m.generation, &meta).is_err());
+    let future = br#"{"format_version":777}"#;
+    assert_eq!(
+        crate::manifest::check_index(&m, &m.generation, future)
+            .unwrap_err()
+            .code(),
+        crate::error::Code::IncompatibleFormat
+    );
     let f = m
         .files
         .iter()

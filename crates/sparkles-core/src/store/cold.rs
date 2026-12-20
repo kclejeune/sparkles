@@ -624,6 +624,11 @@ impl super::Generation {
         let bytes = control.read_file(&dir.join("stats.json"))?;
         let stats: Loaded<builder::Stats> = control.json(&bytes, "stats.json")?;
         control.drop_vec(bytes);
+        if meta.directory.is_some() && stats.value.quads != meta.quads {
+            return Err(Error::Corrupt(
+                "stats.json disagrees with the generation".into(),
+            ));
+        }
         let stats = if C::ACCOUNTS {
             retain_stats(stats, control)?
         } else {

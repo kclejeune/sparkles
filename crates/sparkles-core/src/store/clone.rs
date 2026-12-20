@@ -1037,6 +1037,25 @@ impl Store {
                 reason: None,
             });
         }
+        // Rebuilds can read a filtered, linked or delta-bearing snapshot. A
+        // damaged base must fail capture even when only a subset is needed.
+        let generation = &snap.generation;
+        if let Some(d) = &generation.meta.directory
+            && let Some(src) = generation
+                .link
+                .as_ref()
+                .map(|l| l.base_dir())
+                .or(generation.dir.as_deref())
+        {
+            if crate::builder::read_index_meta(src, None)?
+                .directory
+                .as_ref()
+                != Some(d)
+            {
+                return Err(Error::Corrupt("changed generation manifest".into()));
+            }
+            d.verify(src, true, || check_control(opts))?;
+        }
         let total = if partial {
             let mut n = 0;
             for &g in &kept {
@@ -1153,10 +1172,12 @@ fn share_generation(
     let mut files: Vec<(String, u64)> = Vec::new();
     let written_by = src.parent().and_then(crate::commit::read_written_by);
     let mut meta = crate::builder::read_index_meta(src, written_by.as_deref())?;
+    if meta != cap.snap.generation.meta
+        && (meta.directory.is_some() || cap.snap.generation.meta.directory.is_some())
+    {
+        return Err(Error::Corrupt("changed generation manifest".into()));
+    }
     if let Some(d) = &meta.directory {
-        if meta != cap.snap.generation.meta {
-            return Err(Error::Corrupt("changed generation manifest".into()));
-        }
         d.verify(src, true, || check_control(opts))?;
         files.extend(d.files().into_iter().map(|(name, f)| (name, f.bytes)));
     } else {
@@ -1207,10 +1228,7 @@ fn share_generation(
     // since, as the delta is empty): the clone never hands them out
     meta.next_bnode = meta.next_bnode.max(cap.next_bnode);
     meta.prefixes = cap.prefixes.clone();
-    write_synced(
-        &gdir.join("meta.json"),
-        &serde_json::to_vec_pretty(&meta).unwrap(),
-    )?;
+    write_synced(&gdir.join("meta.json"), &meta.encoded()?)?;
     sync_dir(gdir)?;
     Ok((meta, method, done))
 }

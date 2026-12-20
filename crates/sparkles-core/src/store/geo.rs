@@ -582,7 +582,7 @@ impl Store {
                 gdir,
                 snap.generation.meta.quads,
                 snap.generation.meta.terms,
-                cfg.index_hash(),
+                snap.generation.meta.derived_hash(cfg.index_hash()),
             ),
         ))
     }

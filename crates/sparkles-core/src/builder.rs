@@ -234,6 +234,35 @@ pub struct IndexMeta {
 }
 
 impl IndexMeta {
+    /// Bind a derived file's existing configuration fingerprint to the
+    /// immutable physical build, even if a generation number is recycled.
+    pub(crate) fn derived_hash(&self, config: u64) -> u64 {
+        use sha2::{Digest, Sha256};
+        let Some(d) = &self.directory else {
+            return config;
+        };
+        let mut h = Sha256::new();
+        h.update(config.to_le_bytes());
+        h.update(d.build.as_bytes());
+        if let Some(p) = d.partitions.first() {
+            h.update(p.owner.dataset.as_bytes());
+            h.update(p.owner.generation.to_le_bytes());
+        }
+        u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
+    }
+    pub(crate) fn encoded(&self) -> Result<Vec<u8>> {
+        let bytes = if self.directory.is_some() {
+            serde_json::to_vec(self)
+        } else {
+            serde_json::to_vec_pretty(self)
+        }
+        .map_err(std::io::Error::from)?;
+        if bytes.len() as u64 > crate::format6::LIMIT {
+            return Err(Error::invalid("meta.json exceeds 64 MiB"));
+        }
+        Ok(bytes)
+    }
+
     pub fn has_feature(&self, f: &str) -> bool {
         self.features.iter().any(|x| x == f)
     }
@@ -1208,10 +1237,7 @@ impl Builder {
         }
         std::fs::remove_dir_all(self.tmp.path())?;
         self.tmp.disable_cleanup(true);
-        let bytes = serde_json::to_vec_pretty(&meta).map_err(std::io::Error::from)?;
-        if bytes.len() as u64 > crate::format6::LIMIT {
-            return Err(Error::invalid("meta.json exceeds 64 MiB"));
-        }
+        let bytes = meta.encoded()?;
         crate::store::write_synced(&self.dir.join("meta.json"), &bytes)?;
         crate::store::sync_dir(&self.dir)?;
         {

@@ -54,10 +54,10 @@ impl Vocab {
         let labels = VocabIds {
             len: v.len,
             shift: Some(d.shift),
-            parts: maps
+            parts: d
+                .partitions
                 .iter()
-                .enumerate()
-                .any(|(i, _)| d.partitions[i].exceptions > 0)
+                .any(|p| p.exceptions > 0)
                 .then(|| maps.into()),
         };
         if v.parts.len() == 1 {
@@ -65,6 +65,10 @@ impl Vocab {
         } else {
             v.first_iri = v.parts.iter().map(|p| p.vocab.first_iri).sum();
             v.first_triple = v.parts.iter().map(|p| p.vocab.first_triple).sum();
+            let mut columns = Vec::new();
+            control.reserve(&mut columns, v.parts.len())?;
+            columns.extend(v.parts.iter_mut().map(|p| (p.base, p.vocab.num.take())));
+            v.num = numeric::NumColumn::combine(columns, v.first_triple);
         }
         v.labels = Some(labels);
         Ok(crate::store::cold::Loaded {

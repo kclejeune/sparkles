@@ -840,7 +840,7 @@ impl Store {
                         &gdir,
                         snap.generation.meta.quads,
                         snap.generation.meta.terms,
-                        cfg.build_hash(),
+                        snap.generation.meta.derived_hash(cfg.build_hash()),
                     ),
                 )
             })

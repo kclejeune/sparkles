@@ -400,18 +400,49 @@ impl Directory {
         full: bool,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        for (name, f) in self.files() {
+        let files = self.files();
+        let names: HashSet<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+        #[cfg(unix)]
+        let mut inodes = HashSet::new();
+        for entry in fs::read_dir(dir)? {
+            check()?;
+            let entry = entry?;
+            let os = entry.file_name();
+            let Some(name) = os.to_str() else { continue };
+            let Some((kind, _)) = name.split_once('-') else {
+                continue;
+            };
+            if (kind == "v" || Perm::ALL.iter().any(|p| p.name() == kind))
+                && !names.contains(name)
+                && !name.ends_with(".tmp")
+            {
+                return Err(bad(&format!("undeclared member {name}")));
+            }
+        }
+        for (name, f) in files {
             check()?;
             let path = dir.join(&name);
-            if !full
-                && (matches!(name.as_str(), "patterns.bin" | "reifiers.bin")
-                    || name.ends_with(".num"))
+            let derived =
+                matches!(name.as_str(), "patterns.bin" | "reifiers.bin") || name.ends_with(".num");
+            let md = match fs::symlink_metadata(&path) {
+                Ok(md) => md,
+                Err(e) if !full && derived && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(bad(&format!("{name}: {e}"))),
+            };
+            if !md.is_file() {
+                return Err(bad(&format!("not a regular file: {name}")));
+            }
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::MetadataExt;
+                if !inodes.insert((md.dev(), md.ino())) {
+                    return Err(bad("aliased generation members"));
+                }
+            }
+            if !full && derived {
                 continue;
             }
-            let md = fs::symlink_metadata(&path).map_err(|e| bad(&format!("{name}: {e}")))?;
-            if !md.is_file()
-                || md.len() != f.bytes
+            if md.len() != f.bytes
                 || ((full || name == "stats.json") && *f != File::read(&path, &mut check)?)
             {
                 return Err(bad(&format!("invalid {name}")));

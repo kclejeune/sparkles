@@ -192,6 +192,7 @@ pub fn classify(key: &[u8]) -> (u8, u64) {
 
 /// A memory-mapped `vocab.num`.
 pub struct NumColumn {
+    parts: Vec<(u64, Option<NumColumn>)>,
     bytes: Bytes,
     /// the header, the kinds and the rank, read into memory when they are at most
     /// [`RESIDENT`] bytes: a lookup then reads only its value
@@ -222,6 +223,35 @@ fn layout(positions: u64, count: u64, segments: u64) -> Option<(usize, usize, us
 }
 
 impl NumColumn {
+    /// Preserve local literal ordinals. A partition with no usable column
+    /// needs lexical fallback even when another partition has one.
+    pub(super) fn combine(parts: Vec<(u64, Option<Self>)>, covered: u64) -> Option<Self> {
+        if !parts.iter().any(|(_, v)| v.is_some()) {
+            return None;
+        }
+        let count = parts
+            .iter()
+            .filter_map(|(_, v)| v.as_ref())
+            .map(Self::count)
+            .sum();
+        Some(Self {
+            bytes: Bytes::Vec(Vec::new()),
+            head: None,
+            hinted: Box::new([]),
+            covered,
+            count,
+            rank: 0,
+            values: 0,
+            segments: Box::new([]),
+            parts,
+        })
+    }
+    fn local(&self, id: u64) -> (u64, Option<&Self>) {
+        let i = self.parts.partition_point(|(start, _)| *start <= id);
+        let (start, col) = &self.parts[i - 1];
+        (id - start, col.as_ref())
+    }
+
     /// An IRI tail changes only the vocabulary length in this column.
     /// Always create a new file, as older generations may share the source.
     pub(super) fn extend_iris(
@@ -243,7 +273,13 @@ impl NumColumn {
     }
 
     pub(super) fn resident_bytes(&self) -> u64 {
-        self.head.as_ref().map_or(0, |b| b.len() as u64)
+        self.parts
+            .iter()
+            .map(|(_, v)| {
+                size_of::<(u64, Option<Self>)>() as u64 + v.as_ref().map_or(0, Self::resident_bytes)
+            })
+            .sum::<u64>()
+            + self.head.as_ref().map_or(0, |b| b.len() as u64)
             + self.hinted.len() as u64 * 8
             + self.segments.len() as u64 * std::mem::size_of::<Segment>() as u64
     }
@@ -423,6 +459,7 @@ impl NumColumn {
             let chunks = b.len().div_ceil(HINT_CHUNK);
             let hinted = admit!(control.filled(chunks.div_ceil(64)));
             Some(NumColumn {
+                parts: Vec::new(),
                 head,
                 hinted,
                 bytes,
@@ -454,6 +491,12 @@ impl NumColumn {
     /// Ranges of ids that hold every number.
     pub fn segments(&self) -> usize {
         self.segments.len()
+            + self
+                .parts
+                .iter()
+                .filter_map(|(_, v)| v.as_ref())
+                .map(Self::segments)
+                .sum::<usize>()
     }
 
     /// Whether this numeric column is backed by a memory-mapped file.
@@ -466,6 +509,10 @@ impl NumColumn {
     /// every segment is not one.
     #[inline]
     pub fn may_hold(&self, id: u64) -> bool {
+        if !self.parts.is_empty() {
+            let (r, col) = self.local(id);
+            return id < self.covered && col.is_none_or(|v| v.may_hold(r));
+        }
         self.position(id).is_some()
     }
 
@@ -490,6 +537,12 @@ impl NumColumn {
 
     pub fn disk_bytes(&self) -> u64 {
         self.bytes.as_slice().len() as u64
+            + self
+                .parts
+                .iter()
+                .filter_map(|(_, v)| v.as_ref())
+                .map(Self::disk_bytes)
+                .sum::<u64>()
     }
 
     #[inline]
@@ -557,6 +610,13 @@ impl NumColumn {
     /// What the column says about base id `id`.
     #[inline]
     pub fn get(&self, id: u64) -> Numeric {
+        if !self.parts.is_empty() {
+            if id >= self.covered {
+                return Numeric::NotNumeric;
+            }
+            let (r, col) = self.local(id);
+            return col.map_or(Numeric::Unknown, |v| v.get(r));
+        }
         match self.locate(id) {
             (NOT_NUMERIC, _) => Numeric::NotNumeric,
             (k, r) if k & 8 != 0 && r < self.count => {
@@ -623,6 +683,9 @@ impl NumColumn {
     /// warm request makes no system call. It locates each id, which costs a memory read
     /// when the head is resident.
     pub fn advise_ids(&self, ids: &[u64]) {
+        if !self.parts.is_empty() {
+            return;
+        }
         if !crate::index::io_hints() || ids.len() < 2 {
             return;
         }
@@ -655,6 +718,9 @@ impl NumColumn {
     /// column in large requests: first the kinds and rank entries of the ids, unless
     /// they are in memory, then the values they point to.
     pub fn get_many(&self, ids: &[u64]) -> Vec<Numeric> {
+        if !self.parts.is_empty() {
+            return ids.iter().map(|&id| self.get(id)).collect();
+        }
         #[cfg(test)]
         GET_MANY_CALLS.with(|n| n.set(n.get() + 1));
         let hints = crate::index::io_hints() && ids.len() > 1;

@@ -50,6 +50,7 @@ impl Build<'_> {
             VocabCodec::Front
         };
         let mut partitions = Vec::new();
+        let mut fence_bytes = 0usize;
         let mut base = 0;
         let vocab = Vocab::open_codec(self.dir, m.has_feature(crate::builder::FEATURE_FSST_VOCAB))?;
         let key = |i| {
@@ -78,7 +79,10 @@ impl Build<'_> {
             }
             let first = key(base)?;
             let last = key(end - 1)?;
-            if first.len().saturating_add(last.len()) > LIMIT as usize / 2 {
+            fence_bytes = fence_bytes
+                .saturating_add(first.len())
+                .saturating_add(last.len());
+            if fence_bytes > LIMIT as usize / 2 {
                 return Err(bad("partition keys exceed meta.json limit"));
             }
             let source = if base == 0 && end == m.terms {
@@ -215,5 +219,102 @@ impl Build<'_> {
         d.validate(m)?;
         m.directory = Some(Box::new(d));
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::{Id, Tag};
+    use crate::index::BlockCache;
+    #[test]
+    fn format6_many_partitions_and_ranges() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let scratch = tempfile::tempdir_in(dir).unwrap();
+        let n = 70;
+        let g = shift(n).unwrap();
+        let mut w = VocabWriter::create(dir).unwrap();
+        let key = |r: u64| format!("<urn:test:{r:03}").into_bytes();
+        for i in 0..n {
+            w.push(&key(i)).unwrap();
+        }
+        w.finish().unwrap();
+        let id = |r: u64| Id::new(Tag::Vocab, (r + 1) << g);
+        for p in Perm::ALL {
+            let mut w = PermWriter::create(dir, p).unwrap();
+            for i in 0..n {
+                w.push(p.to_key(&[id(i), id(0), id(i), Id::DEFAULT_GRAPH]))
+                    .unwrap();
+                if i % 9 == 8 {
+                    w.end_block().unwrap();
+                }
+            }
+            w.finish(dir, p).unwrap();
+        }
+        fs::write(dir.join("stats.json"), b"{}").unwrap();
+        let mut m = IndexMeta {
+            quads: n,
+            terms: n,
+            created: crate::builder::now_rfc3339(),
+            ..Default::default()
+        };
+        Build {
+            dir,
+            scratch: scratch.path(),
+            dataset: Uuid::new_v4(),
+            generation: 2,
+            shift: g,
+            interrupt: &|| Ok(()),
+        }
+        .partition(&mut m, 16, 2)
+        .unwrap();
+        fs::write(dir.join("meta.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        let vocab = Vocab::open(dir).unwrap();
+        let ranks = (0..n).collect::<Vec<_>>();
+        let mut decoded = Vec::new();
+        vocab.get_sorted(&ranks, |r, k| {
+            assert_eq!(key(r), k);
+            decoded.push(r)
+        });
+        assert_eq!(ranks, decoded);
+        for r in ranks {
+            assert_eq!(vocab.find_id(&key(r)), Some(id(r)));
+            assert_eq!(vocab.get(VocabRank(r)), Some(key(r)));
+            assert_eq!(vocab.rank(id(r)), Some(VocabRank(r)));
+            assert_eq!(vocab.rank(Id(id(r).0 - 1)), None);
+        }
+        let cache = BlockCache::new(1 << 20);
+        for p in Perm::ALL {
+            let index = PermIndex::open(dir, p).unwrap();
+            let second = PermIndex::open(dir, p).unwrap();
+            let mut rows = Vec::new();
+            index
+                .for_each_range(&cache, &[], |block, a, b| {
+                    rows.extend((a..b).map(|i| p.to_quad(&block.key(i))[0]));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(rows, (0..n).map(id).collect::<Vec<_>>());
+            for i in [0, 17, 18, n - 1] {
+                let k = p.to_key(&[id(i), id(0), id(i), Id::DEFAULT_GRAPH]);
+                assert!(second.contains(&cache, &k).unwrap());
+                assert_eq!(index.count_between(&cache, &k, &k).unwrap(), 1);
+            }
+        }
+    }
+    #[test]
+    fn format6_shift_and_rotation() {
+        assert_eq!(shift(0).unwrap(), 0);
+        assert_eq!(shift(1).unwrap(), 59);
+        assert!(shift(1 << 60).is_err());
+        for g in 0..60 {
+            for n in [1, 7, 0x123456789abcdef, crate::id::PAYLOAD_MASK] {
+                let value = Id::new(Tag::Vocab, n).0;
+                let mut rotated = [crate::index::ranges::rotate(value, g)];
+                crate::index::ranges::restore(&mut rotated, g);
+                assert_eq!(rotated[0], value);
+                assert_eq!(crate::index::ranges::rotate(n, g), n);
+            }
+        }
     }
 }

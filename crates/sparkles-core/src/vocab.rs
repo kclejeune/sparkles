@@ -804,7 +804,11 @@ impl Vocab {
                         + p.last.capacity() as u64
                         + size_of::<partition::Part>() as u64
                 })
-                .sum();
+                .sum::<u64>()
+                + self
+                    .num
+                    .as_ref()
+                    .map_or(0, numeric::NumColumn::resident_bytes);
         }
         let s = &self.sparse;
         s.keys.capacity() as u64
@@ -842,12 +846,6 @@ impl Vocab {
     /// opens its vocabulary with [`Vocab::open_codec`] and the codec its `meta.json`
     /// names instead.
     pub fn open(dir: &Path) -> Result<Vocab> {
-        if dir.join("meta.json").try_exists()?
-            && let Some(d) = crate::builder::read_index_meta(dir, None)?.directory
-        {
-            d.verify(dir, false, || Ok(()))?;
-            return Ok(Self::open_partitioned(dir, &d, &mut Unlimited)?.value);
-        }
         Self::open_codec(dir, dir.join(fsst::FILE).exists())
     }
 
@@ -976,6 +974,12 @@ impl Vocab {
     /// Open the vocabulary in `dir`, whose suffixes are FSST-coded when `fsst` (and then
     /// `vocab.fsst` must be there).
     pub fn open_codec(dir: &Path, fsst: bool) -> Result<Vocab> {
+        if dir.join("meta.json").try_exists()?
+            && let Some(d) = crate::builder::read_index_meta(dir, None)?.directory
+        {
+            d.verify(dir, false, || Ok(()))?;
+            return Ok(Self::open_partitioned(dir, &d, &mut Unlimited)?.value);
+        }
         Ok(Self::open_with(dir, fsst, &mut Unlimited)?.value)
     }
 

@@ -1781,9 +1781,9 @@ mod tests {
 
     #[test]
     fn refusals_say_what_to_do() {
-        let e = INDEX.refuse("gen-0003", 6, Some("0.4.0")).to_string();
+        let e = INDEX.refuse("gen-0003", 7, Some("0.4.0")).to_string();
         assert!(
-            e.contains("index version 6, written by Sparkles 0.4.0"),
+            e.contains("index version 7, written by Sparkles 0.4.0"),
             "{e}"
         );
         assert!(e.contains("newer release"), "{e}");

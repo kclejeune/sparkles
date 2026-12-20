@@ -20,7 +20,12 @@ pub(crate) fn files(root: &Path, checksums: bool, p: &mut GeoProbe) {
     let Ok(meta) = crate::builder::read_index_meta(&gdir, None) else {
         return;
     };
-    let ident = Identity::of(&gdir, meta.quads, meta.terms, cfg.index_hash());
+    let ident = Identity::of(
+        &gdir,
+        meta.quads,
+        meta.terms,
+        meta.derived_hash(cfg.index_hash()),
+    );
     let dir = persist::dir_of(&gdir);
     let mut found = Vec::new();
     let mut missing = Vec::new();

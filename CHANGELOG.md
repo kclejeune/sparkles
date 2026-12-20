@@ -3818,6 +3818,11 @@ Claims without validity keep their record and payload digests. `ClaimInput` has 
 
 ### Format
 
+The index reader accepts Formats 5 and 6. Full builds still write Format 5 by
+default. The opt-in Format 6 writer partitions the vocabulary and permutation
+files and records their lengths and SHA-256 digests in the generation manifest.
+Format 6 compaction raises the dataset reader floor to 15.
+
 New vocabularies write `vocab.idx` version 2 with a SHA-256 digest of its
 entries. The generation declares the required `vocab-idx-digest` feature.
 Version 1 remains readable. Both versions must match each indexed block's
