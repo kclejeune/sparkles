@@ -51,6 +51,22 @@ pub(super) fn admit(bytes: usize) -> tantivy::Result<()> {
     Ok(())
 }
 
+/// Tantivy builds one bitset per automaton or inverted range. All filters
+/// for a segment coexist, but entity search scores one segment at a time.
+/// Include deleted document slots and round up to whole 64-bit buckets.
+pub(super) fn admit_bitset(searcher: &tantivy::Searcher) -> tantivy::Result<()> {
+    if !ACTIVE.is_set() {
+        return Ok(());
+    }
+    let words = searcher
+        .segment_readers()
+        .iter()
+        .map(|s| (s.max_doc() as usize).div_ceil(64))
+        .max()
+        .unwrap_or(0);
+    admit(words * size_of::<u64>())
+}
+
 pub(super) fn check() -> tantivy::Result<()> {
     admit(0)
 }

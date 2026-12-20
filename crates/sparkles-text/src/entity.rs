@@ -3496,6 +3496,14 @@ mod index_impl {
             if opts.limit == Some(0) {
                 return Ok(Vec::new());
             }
+            // A TermSetQuery builds an automaton bitset even for one graph
+            // and LIMIT 1. Reserve all such filters before either the pruning
+            // or exhaustive path constructs its first segment scorer.
+            for (_, filter) in &filter_clauses {
+                if filter.is::<TermSetQuery>() {
+                    entity_control::admit_bitset(&searcher).map_err(tantivy_err)?;
+                }
+            }
             let max_hits = opts.max_hits.unwrap_or(self.budgets.max_hits);
             if max_hits == 0 {
                 return Err(EntityError::InvalidConfig("max_hits must be > 0".into()));
@@ -5241,6 +5249,118 @@ mod tests {
         assert_eq!(std::fs::read(&src_collide).unwrap(), b"collision-bytes");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(feature = "text")]
+    #[test]
+    fn cancelled_union_df_never_changes_the_next_search_score() {
+        fn build() -> EntityIndex {
+            let cfg = EntityConfig::new(vec![
+                EntityFieldConfig::new("title", ["ex:title"]),
+                EntityFieldConfig::new("summary", ["ex:summary"]),
+                EntityFieldConfig::new("body", ["ex:body"]),
+            ]);
+            let mut index = EntityIndex::in_ram(cfg).unwrap();
+            // "common" uses the full heap union. "skew" uses inclusion-exclusion,
+            // with two smaller posting lists outside the largest list.
+            let docs = (0..1600).map(|i| {
+                EntityDocument::new(EntityId::new(format!("ex:s{i}")))
+                    .with_field("title", if i < 1320 { "common skew" } else { "common" })
+                    .with_field(
+                        "summary",
+                        if (1320..1460).contains(&i) {
+                            "common skew"
+                        } else {
+                            "common"
+                        },
+                    )
+                    .with_field("body", if i >= 1460 { "common skew" } else { "common" })
+            });
+            index.index_entities_streaming(docs).unwrap();
+            index.commit().unwrap();
+            assert_eq!(index.segment_count(), 1);
+            index
+        }
+
+        let opts = EntitySearchOptions::new().with_limit(3);
+        let mut index = build();
+        let scores = |hits: Vec<EntityHit>| {
+            hits.into_iter()
+                .map(|h| (h.id, h.score.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        for term in ["common", "skew"] {
+            let mut polls = 0;
+            let fresh = build();
+            let reference = fresh
+                .search_controlled(term, &opts, |_| {
+                    polls += 1;
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+                .unwrap();
+            let expected = scores(reference);
+            assert_eq!(expected.len(), 3);
+            assert!(fresh.bm25f_cache_stats().union_df_misses > 0);
+            for cancel_at in 1..=polls {
+                index.set_bm25f_cache(std::sync::Arc::new(crate::bm25f::Bm25fStatsCache::new()));
+                let mut step = 0;
+                let interrupted = index.search_controlled(term, &opts, |_| {
+                    step += 1;
+                    if step == cancel_at {
+                        Err("cancelled")
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(interrupted.unwrap_err(), "cancelled");
+                // Retain both cache levels across the cancellation and retry.
+                let actual = scores(index.search(term, &opts).unwrap());
+                assert_eq!(
+                    actual, expected,
+                    "{term} cancelled at poll {cancel_at}/{polls}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "text")]
+    #[test]
+    fn warm_entity_filter_reserves_one_bitset_per_term_set_before_scoring() {
+        let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["ex:title"])]);
+        let mut index = EntityIndex::in_ram(cfg).unwrap();
+        let docs = (0..1025).map(|i| {
+            EntityDocument::new(EntityId::in_graph(format!("ex:s{i}"), "ex:g"))
+                .with_field("title", "common")
+        });
+        index.index_entities_streaming(docs).unwrap();
+        index.commit().unwrap();
+        let mut opts = EntitySearchOptions::new().with_limit(1);
+        opts.graph = GraphFilter::Only(vec!["ex:g".into()]);
+        let bytes = 1025usize.div_ceil(64) * size_of::<u64>();
+        for sets in [1, 2] {
+            if sets == 2 {
+                opts.subjects = Some(vec!["ex:s0".into()]);
+            }
+            let warm = index.search("common", &opts).unwrap();
+            assert_eq!(warm.len(), 1);
+            let mut remaining = sets * bytes - 1;
+            let refused = index.search_controlled("common", &opts, |n| {
+                remaining = remaining.checked_sub(n).ok_or("memory")?;
+                Ok::<_, &str>(())
+            });
+            assert_eq!(refused.unwrap_err(), "memory");
+            let mut charged = 0;
+            let hits = index
+                .search_controlled("common", &opts, |n| {
+                    charged += n;
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(charged, sets * bytes);
+            assert_eq!(hits, warm);
+        }
     }
 
     /// R2-P3: Differential parity between exact-signature cached BM25F union DF +

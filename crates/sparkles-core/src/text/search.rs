@@ -1928,6 +1928,60 @@ mod tests {
     }
 
     #[test]
+    fn warm_single_graph_entity_limit_one_admits_the_filter_bitset() {
+        use crate::io::{RdfFormat, Source};
+        use sparkles_text::entity::{EntityConfig, EntityFieldConfig};
+
+        let store = Store::in_memory(StoreOptions::default());
+        let data: String = (0..1025)
+            .map(|i| format!("<urn:s{i}> <urn:label> \"fox\" <urn:g> .\n"))
+            .collect();
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::NQuads,
+                None,
+            )])
+            .unwrap();
+        let config = EntityConfig::new(vec![EntityFieldConfig::new("label", ["urn:label"])]);
+        store
+            .enable_text(TextConfig {
+                entities: Some(config.try_into().unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        let snap = store.snapshot();
+        let mut spec = text_spec("fox", Some(1));
+        spec.entity = true;
+        spec.graph = GraphFilter::One(snap.lookup_iri("urn:g").unwrap().0);
+        let warm = search(&Ctx::new(snap.clone()), &spec, &[0]).unwrap();
+        assert_eq!(warm.len(), 1);
+
+        // One encoded graph key, one retained hit and one 1,025-slot
+        // bitset, including the final partially occupied word.
+        let bytes = 256 + 256 + 1025u64.div_ceil(64) * 8;
+        // Isolate scorer admission from output row and score interning costs.
+        let open = |ctx: &Ctx| -> Result<usize> {
+            let held = ctx.charge(0)?;
+            let reader = Reader::open(ctx, &spec, &[0], &mut |n| held.resize(n))?.unwrap();
+            Ok(reader.remaining())
+        };
+        let mut tight = Ctx::new(snap.clone());
+        tight.mem_limit = bytes - 1;
+        let Err(Error::BudgetExceeded(b)) = open(&tight) else {
+            panic!("the graph filter must be admitted before scoring");
+        };
+        assert_eq!(b.kind, crate::BudgetKind::Memory);
+        assert_eq!(b.requested, bytes);
+        assert_eq!(tight.live_bytes(), 0);
+
+        let mut exact = Ctx::new(snap);
+        exact.mem_limit = bytes;
+        assert_eq!(open(&exact).unwrap(), 1);
+        assert_eq!(exact.live_bytes(), 0);
+    }
+
+    #[test]
     fn scorer_admits_parsed_and_scoped_segment_bitsets_even_without_hits() {
         use crate::io::{RdfFormat, Source};
         let store = Store::in_memory(StoreOptions::default());

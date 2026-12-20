@@ -1406,19 +1406,6 @@ impl MultiFieldBuilder<'_> {
         }
     }
 
-    // An automaton or inverted range materializes one segment bitset.
-    // Only one segment is scored at a time.
-    fn admit_bitset(&self) -> Res<()> {
-        let words = self
-            .searcher
-            .segment_readers()
-            .iter()
-            .map(|s| (s.max_doc() as usize).div_ceil(64))
-            .max()
-            .unwrap_or(0);
-        crate::entity_control::admit(words * size_of::<u64>()).map_err(|e| e.to_string())
-    }
-
     fn target_indices(&self) -> Vec<usize> {
         match self.active_field.get() {
             Some(idx) => vec![idx],
@@ -1652,7 +1639,8 @@ impl MultiFieldBuilder<'_> {
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];
-                    self.admit_bitset()?;
+                    crate::entity_control::admit_bitset(self.searcher)
+                        .map_err(|e| e.to_string())?;
                     let mut re = String::new();
                     let mut lit = String::new();
                     let flush = |lit: &mut String, re: &mut String| {
@@ -1725,7 +1713,8 @@ impl MultiFieldBuilder<'_> {
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];
-                    self.admit_bitset()?;
+                    crate::entity_control::admit_bitset(self.searcher)
+                        .map_err(|e| e.to_string())?;
                     let norm = f.normalize(r);
                     let q = Box::new(
                         RegexQuery::from_pattern(&norm, f.field)
@@ -1750,7 +1739,8 @@ impl MultiFieldBuilder<'_> {
                 let mut parts: Vec<Box<dyn Query>> = Vec::new();
                 for idx in self.target_indices() {
                     let f = &self.fields[idx];
-                    self.admit_bitset()?;
+                    crate::entity_control::admit_bitset(self.searcher)
+                        .map_err(|e| e.to_string())?;
                     let bound = |b: &Option<String>, incl: bool| match b {
                         None => Bound::Unbounded,
                         Some(b) if incl => Bound::Included(f.normalize(b)),

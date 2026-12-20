@@ -326,7 +326,11 @@ impl Reader {
         };
         // The caller's ids are borrowed. Reserve the additional encoded
         // keys, Tantivy terms and filter sets before collecting them.
-        let graph_keys = spec.graph.set_ids().map_or(0, |ids| ids.len());
+        // The search callback separately admits the per-segment bitsets.
+        let graph_keys = match &spec.graph {
+            GraphFilter::Default | GraphFilter::One(_) => 1,
+            graph => graph.set_ids().map_or(0, <[u64]>::len),
+        };
         let keys = graph_keys.saturating_add(subjects.map_or(0, <[Id]>::len));
         let scratch = ctx.charge((keys as u64).saturating_mul(256))?;
         let graph = match &spec.graph {

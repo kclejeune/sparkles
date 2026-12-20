@@ -1199,6 +1199,9 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
                         d = union.advance();
                     }
                 }
+                // A refused poll looks like an empty or exhausted DocSet.
+                // Never treat a partial small union as an exact count.
+                crate::entity_control::check()?;
             }
             return Ok(small_union.saturating_add(max_df).saturating_sub(inter));
         }
@@ -1269,6 +1272,7 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
         }
     }
     let Some(mut union) = PostingsUnion::new(postings) else {
+        crate::entity_control::check()?;
         return Ok(0);
     };
 
@@ -1281,6 +1285,8 @@ fn segment_live_union_df(seg: &SegmentReader, terms: &[&Term]) -> tantivy::Resul
         }
         cur = union.advance();
     }
+    // DocSet::advance cannot distinguish cancellation from exhaustion.
+    crate::entity_control::check()?;
     Ok(count)
 }
 
@@ -1350,6 +1356,7 @@ fn exact_live_union_doc_freq(
             } else {
                 cache.union_df_misses.fetch_add(1, AtomicOrdering::Relaxed);
                 let df = segment_live_union_df(seg, terms)?;
+                crate::entity_control::check()?;
                 let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
                 Bm25fStatsCache::sync_generation(&mut state, &live_gen);
                 let cloned_key = key.clone();
@@ -1376,6 +1383,7 @@ fn exact_live_union_doc_freq(
         }
 
         let total = total.min(live_total_docs);
+        crate::entity_control::check()?;
         let mut state = cache.state.lock().unwrap_or_else(|e| e.into_inner());
         Bm25fStatsCache::sync_generation(&mut state, &live_gen);
         if state.searcher_union_df.len() >= MAX_UNION_DF_ENTRIES
@@ -4052,6 +4060,7 @@ impl PhraseFieldMatcher {
                 }
             }
             let Some(union) = PostingsUnion::new(ps) else {
+                crate::entity_control::check()?;
                 return Ok(None);
             };
             let doc = union.doc();
