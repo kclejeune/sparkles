@@ -2200,18 +2200,21 @@ impl Snapshot {
             }
         }
         let local = tier::LocalOnly::active();
-        visits
+        let tasks = visits
             .into_par_iter()
+            // Only the read and the piece callbacks inherit the policy.
+            // The join between them may run unrelated readers.
             .map(|v| {
-                let _local = local.then(tier::LocalOnly::enter);
+                let read = |mask| {
+                    let _local = local.then(tier::LocalOnly::enter);
+                    self.cache.get_cols(base, v.b, mask)
+                };
                 let (lo, hi) = &ranges[v.r];
                 if v.ins.is_empty() && v.del.is_empty() {
                     let m = &base.blocks[v.b];
                     let whole = m.first >= *lo && m.last <= *hi;
                     let bounds = crate::index::bound_cols(lo, hi);
-                    let blk =
-                        self.cache
-                            .get_cols(base, v.b, if whole { mask } else { mask | bounds })?;
+                    let blk = read(if whole { mask } else { mask | bounds })?;
                     let (s, e) = if whole {
                         (0, blk.len())
                     } else {
@@ -2231,7 +2234,7 @@ impl Snapshot {
                 // copied into one block, which costs less than a task and an allocation for
                 // each run between two delta keys.
                 let blk = match v.base {
-                    true => Some(self.cache.get_cols(base, v.b, crate::index::ALL_COLS)?),
+                    true => Some(read(crate::index::ALL_COLS)?),
                     false => None,
                 };
                 let (s, e) = blk.as_ref().map_or((0, 0), |b| b.key_range(lo, hi));
@@ -2291,8 +2294,8 @@ impl Snapshot {
                         f(&merged, a, (a + piece).min(merged.len()))
                     })
                     .collect::<Result<Vec<T>>>()
-            })
-            .collect::<Result<Vec<Vec<T>>>>()
+            });
+        tier::LocalOnly::parallel(|| tasks.collect::<Result<Vec<Vec<T>>>>())
             .map(|parts| Some(parts.into_iter().flatten().collect()))
     }
 

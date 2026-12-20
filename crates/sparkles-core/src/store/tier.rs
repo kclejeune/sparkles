@@ -302,6 +302,20 @@ impl LocalOnly {
         LOCAL_ONLY.with(|n| n.get() != 0)
     }
 
+    /// A waiting Rayon worker may run another request. Clear the entire
+    /// nesting depth while joining, restoring it even on unwind. Callers
+    /// capture the policy first and apply it only to their own leaf reads.
+    pub(crate) fn parallel<T>(run: impl FnOnce() -> T) -> T {
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LOCAL_ONLY.set(self.0);
+            }
+        }
+        let _restore = Restore(LOCAL_ONLY.replace(0));
+        run()
+    }
+
     pub(crate) fn enter() -> Self {
         LOCAL_ONLY.with(|n| n.set(n.get() + 1));
         Self

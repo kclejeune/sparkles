@@ -2646,7 +2646,9 @@ impl WarmColumns<'_> {
                 Ok(())
             };
             match decode_pool() {
-                Some(pool) => pool.install(|| self.work.par_iter().try_for_each(decode))?,
+                Some(pool) => crate::store::tier::LocalOnly::parallel(|| {
+                    pool.install(|| self.work.par_iter().try_for_each(decode))
+                })?,
                 None => self.work.iter().try_for_each(decode)?,
             }
             // each segment decoded counts once toward its block's limit, whatever its

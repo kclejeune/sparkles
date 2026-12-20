@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::index::{Block, ColMask, Key, Perm, pad};
 use crate::store::Chunk;
+use crate::store::tier::LocalOnly;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
@@ -4602,7 +4603,7 @@ fn topk_read_keys<'ctx>(
     exact: bool,
     vars: &[VarId],
 ) -> Result<(Materialized<'ctx>, usize)> {
-    topk_read_keys_last(ctx, spec, lo, hi, exact, vars).map(|(t, n, _)| (t, n))
+    topk_read_keys_last(ctx, spec, lo, hi, exact, vars, false).map(|(t, n, _)| (t, n))
 }
 
 /// [`topk_read_keys`], with the last row the scan produced before any filter when the
@@ -4615,9 +4616,14 @@ fn topk_read_keys_last<'ctx>(
     hi: crate::index::Key,
     exact: bool,
     vars: &[VarId],
+    local: bool,
 ) -> Result<MorselBest<'ctx>> {
     let mut t = Materialized::empty_fast(ctx, vars, &[])?;
-    scan_into(ctx, &spec.scan, lo, hi, None, &mut t)?;
+    {
+        // Filters and ranking can themselves join parallel work.
+        let _local = local.then(LocalOnly::enter);
+        scan_into(ctx, &spec.scan, lo, hi, None, &mut t)?;
+    }
     let table = &mut t.table;
     let scanned = table.len();
     let last = (spec.scan.dedup && scanned > 0).then(|| {
@@ -5069,7 +5075,12 @@ fn topk_morsel_waves<T: Send>(
 ) -> impl Iterator<Item = (&[Morsel], Result<Vec<T>>)> {
     morsels
         .chunks(rayon::current_num_threads().max(1))
-        .map(move |wave| (wave, wave.par_iter().map(&read).collect()))
+        .map(move |wave| {
+            (
+                wave,
+                LocalOnly::parallel(|| wave.par_iter().map(&read).collect()),
+            )
+        })
 }
 
 /// [`topk_rest`] with a heap. The pieces are split into morsels of whole index blocks,
@@ -5160,7 +5171,10 @@ fn topk_rest_morsels<'ctx>(
     // adjacent in key order, and the scan of one morsel drops them within the morsel,
     // so a morsel can only repeat the previous one's last row, as its first row.
     let mut carried: Option<(usize, [Id; 4])> = None;
-    for (wave, parts) in topk_morsel_waves(&morsels, |m| morsel_best(ctx, spec, vars, &keys, m)) {
+    let local = LocalOnly::active();
+    for (wave, parts) in
+        topk_morsel_waves(&morsels, |m| morsel_best(ctx, spec, vars, &keys, m, local))
+    {
         let Some(parts) = parts?.into_iter().collect::<Option<Vec<_>>>() else {
             return Ok(None);
         };
@@ -5271,8 +5285,9 @@ fn morsel_best<'ctx>(
     vars: &[VarId],
     keys: &[(Expr, bool)],
     m: &Morsel,
+    local: bool,
 ) -> Result<Option<MorselBest<'ctx>>> {
-    let (mut t, n, last) = topk_read_keys_last(ctx, spec, m.first, m.last, m.exact, vars)?;
+    let (mut t, n, last) = topk_read_keys_last(ctx, spec, m.first, m.last, m.exact, vars, local)?;
     if t.table.is_empty() {
         return Ok(Some((t, n, last)));
     }

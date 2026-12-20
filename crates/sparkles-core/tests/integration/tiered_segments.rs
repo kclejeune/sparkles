@@ -592,3 +592,102 @@ fn parallel_scan_and_index_join_updates_never_fetch_under_the_writer() {
         assert!(backend.gets.load(SeqCst) > 0);
     }
 }
+
+#[test]
+fn raw_writer_index_topk_morsels_do_not_fetch() {
+    use sparkles_core::io::{RdfFormat, Source};
+    use sparkles_core::sparql::PlanInfo;
+    use std::fmt::Write;
+    fn topk(plan: &PlanInfo) -> bool {
+        plan.operator == "IndexTopK" || plan.children.iter().any(topk)
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 32 << 20).unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    // Two whole blocks of unordered literals, then enough monotone IRIs
+    // for the planner to choose the reordered POS scan.
+    let block = sparkles_core::index::BLOCK_ROWS;
+    let mut data = String::new();
+    for i in 0..6 * block {
+        let object = if i < 2 * block { "\"text\"" } else { "<urn:o>" };
+        writeln!(data, "<urn:s{i}> <urn:p> {object} .").unwrap();
+    }
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    store.compact_with(&compact()).unwrap();
+    drop(store);
+    tier.evict().unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    backend.gets.store(0, SeqCst);
+    let tx = store.write();
+    let view = Arc::new(tx.view());
+    let q = "SELECT ?s ?v WHERE { ?s <urn:p> ?v } ORDER BY DESC(?v) LIMIT 5";
+    let (_, plan) = explain(view.clone(), q, &Default::default()).unwrap();
+    assert!(topk(&plan), "{plan:#?}");
+    let result = query(view, q, &Default::default());
+    assert_eq!(backend.gets.load(SeqCst), 0);
+    assert!(matches!(result, Err(e) if e.to_string().contains("local-only")));
+}
+
+#[test]
+fn nested_scan_join_can_run_an_unrelated_cold_reader() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    drop(seed(&root, &tier));
+    tier.evict().unwrap();
+    let store = Store::open(&root, opts(&tier)).unwrap();
+    backend.gets.store(0, SeqCst);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let (ready, stolen) = channel();
+    let (done, finish) = channel();
+    let (stolen, finish) = (Mutex::new(stolen), Mutex::new(finish));
+    let timeout = Duration::from_secs(10);
+    let result = pool.install(|| {
+        let _writer = store.write();
+        let snap = store.snapshot();
+        // The second worker takes the right half and waits. The left
+        // worker must service the independent query while joining it.
+        snap.par_blocks_in_ranges(
+            Perm::Spo,
+            &[([0; 4], [u64::MAX; 4])],
+            15,
+            2,
+            |_, start, _| {
+                if start == 0 {
+                    stolen.lock().unwrap().recv_timeout(timeout).unwrap();
+                    let reader = snap.clone();
+                    let done = done.clone();
+                    rayon::spawn(move || {
+                        let rows = query(
+                            reader,
+                            "SELECT ?s WHERE { ?s <urn:p> <urn:o> }",
+                            &Default::default(),
+                        )
+                        .map(|r| r.rows().unwrap().len());
+                        let _ = done.send(rows);
+                    });
+                } else {
+                    ready.send(()).unwrap();
+                    assert_eq!(finish.lock().unwrap().recv_timeout(timeout).unwrap()?, 1);
+                }
+                Ok(())
+            },
+        )
+    });
+    assert_eq!(result.unwrap().unwrap().len(), 2);
+    assert!(backend.gets.load(SeqCst) > 0);
+}
