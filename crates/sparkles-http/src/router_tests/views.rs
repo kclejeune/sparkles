@@ -59,7 +59,7 @@ async fn views_refuse_what_they_cannot_keep() {
             "unsupported-option",
         ),
         (
-            serde_json::json!({ "query": TEAM, "keepCommits": 5 }),
+            serde_json::json!({ "query": TEAM, "maintenance": "commit" }),
             "unsupported-option",
         ),
     ] {
@@ -411,8 +411,8 @@ async fn people(s: &Server, q: &str) -> Vec<String> {
     v
 }
 
-/// With RDFS on read, a view and a live query evaluate their query again with it and
-/// say so, and turning it off switches them back without ending the stream.
+/// A view and a live query compile RDFS on read. Turning it off switches
+/// them back without ending the stream.
 #[tokio::test]
 async fn views_and_live_queries_run_with_rdfs_on_read() {
     let s = server();
@@ -427,10 +427,11 @@ async fn views_and_live_queries_run_with_rdfs_on_read() {
     assert_eq!(people(&s, q).await.len(), 2);
     let r = send(&s.app, req("GET", "/$/views/ds/people", "")).await;
     let j = r.json();
-    assert_eq!(j["evaluation"], "recompute", "{j}");
-    assert_eq!(j["evaluationReason"], "RDFS on read", "{j}");
+    assert_eq!(j["evaluation"], "incremental", "{j}");
+    assert!(!j["plan"].to_string().contains("Student"), "{j}");
+    assert!(j.get("evaluationReason").is_none());
     let r = send(&s.app, req("GET", "/$/views/ds", "")).await;
-    assert_eq!(r.json()["views"][0]["evaluation"], "recompute");
+    assert_eq!(r.json()["views"][0]["evaluation"], "incremental");
 
     let res = s
         .app
@@ -476,6 +477,7 @@ async fn views_and_live_queries_run_with_rdfs_on_read() {
     let r = send(&s.app, req("GET", "/$/views/ds/people", "")).await;
     let j = r.json();
     assert_eq!(j["evaluation"], "incremental", "{j}");
+    assert!(!j["plan"].to_string().contains("Student"), "{j}");
     assert!(j.get("evaluationReason").is_none(), "{j}");
 }
 
@@ -704,4 +706,235 @@ async fn live_response_pressure_waits_then_resumes_the_same_snapshot() {
     assert_eq!(event["more"], false);
     assert_eq!(event["rows"].as_array().unwrap().len(), 2);
     assert_eq!(id.unwrap(), event["commit"].to_string());
+}
+
+#[tokio::test]
+async fn live_websocket_multiplexes_and_releases_shared_capacity() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    let dir = tempfile::tempdir().unwrap();
+    let mut st =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    st.views_options.max_live = 2;
+    drop(st.create("ds", DbType::Mem).unwrap());
+    let app = router(Arc::new(st));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(axum::serve(listener, app.clone()).into_future());
+    let (mut socket, _) = connect_async(format!("ws://{addr}/ds/live/ws"))
+        .await
+        .unwrap();
+    let ask = "ASK { ?s ?p ?o }";
+    let cmd = |id: &str| Message::text(serde_json::json!({"id":id,"query":ask}).to_string());
+    for id in ["a", "b", "c"] {
+        socket.send(cmd(id)).await.unwrap();
+        let msg = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(frame["id"], id);
+        if id == "c" {
+            assert_eq!(frame["event"], "error", "{frame}");
+        } else {
+            assert_eq!(frame["event"], "snapshot", "{frame}");
+            assert_eq!(frame["data"]["value"], false);
+        }
+    }
+    let resp = app
+        .oneshot(
+            Request::get(format!("/ds/live?query={}", enc(ask)))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    socket
+        .send(Message::text(r#"{"id":"a","unsubscribe":true}"#))
+        .await
+        .unwrap();
+    socket.send(cmd("c")).await.unwrap();
+    let msg = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let frame: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    assert_eq!(frame["event"], "snapshot", "{frame}");
+    assert_eq!(frame["id"], "c");
+    socket.close(None).await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn live_one_off_provenance_includes_support() {
+    let s = server();
+    let resp = send(
+        &s.app,
+        Request::post("/ds/sparql?provenance=why")
+            .header("accept", "application/sparql-results+json")
+            .header("content-type", "application/sparql-query")
+            .body(Body::from("SELECT ?s WHERE { ?s a ?type }"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+    let result = resp.json();
+    let binding = &result["results"]["bindings"][0];
+    assert_eq!(
+        binding["provenance"]["witnesses"][0][0]["subject"], binding["s"],
+        "{result}"
+    );
+    assert_eq!(binding["provenance"]["count"], 1, "{result}");
+}
+
+#[tokio::test]
+async fn historical_view_reads_identify_snapshot_evaluation() {
+    let s = server();
+    let ds = s.state.get("ds").unwrap();
+    // The store must retain both snapshots even when the view's smaller
+    // diff window can no longer rewind to the first one.
+    ds.store
+        .set_retention(sparkles::history::Retention {
+            keep_commits: Some(3),
+            ..Default::default()
+        })
+        .unwrap();
+    let body = serde_json::json!({"query":TEAM,"keepCommits":1}).to_string();
+    let r = send(&s.app, req("PUT", "/$/views/ds/types", &body)).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let read = r#"PREFIX view: <urn:x-sparkles:view#> SELECT ?p WHERE { SERVICE view:read { [] view:name "types" ; view:bind ?who } BIND (?who AS ?p) }"#;
+    assert_eq!(people(&s, read).await.len(), 2);
+    let first = ds.store.snapshot().commit;
+    for i in 0..2 {
+        ds.dataset
+            .update(&format!("INSERT DATA {{ <urn:new{i}> a <urn:C> }}"))
+            .unwrap();
+        assert_eq!(people(&s, read).await.len(), 3 + i);
+    }
+    for (at, evaluated) in [(first, true), (first + 1, false)] {
+        for mode in ["eager", "streaming"] {
+            let response = s
+                .app
+                .clone()
+                .oneshot(
+                    Request::get(format!(
+                        "/ds/sparql?query={}&at=commit:{at}&execution={mode}",
+                        enc(read)
+                    ))
+                    .header("accept", "application/sparql-results+json")
+                    .body(Body::empty())
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (parts, body) = response.into_parts();
+            let data = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            assert_eq!(
+                parts.status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&data)
+            );
+            assert_eq!(
+                parts
+                    .headers
+                    .get("sparkles-view")
+                    .map(|h| h.to_str().unwrap()),
+                evaluated.then_some("evaluated"),
+                "{mode} at {at}"
+            );
+            let result: J = serde_json::from_slice(&data).unwrap();
+            assert_eq!(
+                result["results"]["bindings"].as_array().unwrap().len(),
+                (2 + at - first) as usize
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn live_branch_rename_invalidates_websocket_and_sse_even_after_rename_back() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    let dir = tempfile::tempdir().unwrap();
+    let st =
+        Arc::new(AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap());
+    let main = st.create("ds", DbType::Mem).unwrap();
+    main.dataset
+        .create_branch("dev", &Default::default())
+        .unwrap();
+    let app = router(st.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/ds@dev/live?query={}", enc("ASK { ?s ?p ?o }")))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut buf = String::new();
+    assert_eq!(next(&mut body, &mut buf).await.0, "snapshot");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let (mut socket, _) = connect_async(format!("ws://{addr}/ds@dev/live/ws"))
+        .await
+        .unwrap();
+    for (old, new) in [("dev", "private"), ("private", "dev")] {
+        main.dataset.rename_branch(old, new).unwrap();
+        st.renamed_branch(&main, old, new);
+    }
+    let _ = socket
+        .send(Message::text(r#"{"id":"new","query":"ASK { ?s ?p ?o }"}"#))
+        .await;
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap();
+    assert!(
+        matches!(frame, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+        "{frame:?}"
+    );
+    let (event, data, _) = next(&mut body, &mut buf).await;
+    assert_eq!(event, "error");
+    assert!(data.contains("access-changed"), "{data}");
+    assert!(body.next().await.is_none());
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn provenance_json_charges_large_support_before_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap();
+    st.limits.query_memory_bytes = Some(2 << 20);
+    let ds = st.create("ds", DbType::Mem).unwrap();
+    ds.dataset
+        .update(&format!(
+            r#"INSERT DATA {{ <urn:s> <urn:p> "{}" }}"#,
+            "x".repeat(256 << 10)
+        ))
+        .unwrap();
+    let app = router(Arc::new(st));
+    let resp = send(
+        &app,
+        Request::post("/ds/sparql?provenance=why")
+            .header("accept", "application/sparql-results+json")
+            .header("content-type", "application/sparql-query")
+            .body(Body::from("SELECT ?s WHERE { ?s <urn:p> ?hidden }"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        resp.status,
+        StatusCode::INSUFFICIENT_STORAGE,
+        "{}",
+        resp.status
+    );
 }

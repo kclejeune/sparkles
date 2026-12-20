@@ -4,6 +4,8 @@
 use super::*;
 
 pub(super) struct ViewEntry {
+    /// A fresh identity for each installation, even a byte-identical replacement.
+    pub(super) revision: Arc<()>,
     pub(super) def: ViewDef,
     // Keep the failed revision in the same snapshot as the parsed entries.
     // A later put/delete can replace the disk file before the uploader runs.
@@ -102,6 +104,7 @@ impl ViewEntry {
             );
         }
         ViewEntry {
+            revision: Arc::new(()),
             def,
             failed: None,
             cell: None,
@@ -194,7 +197,7 @@ impl Registry {
                 Ok(bytes) => files.push(DefinitionFile {
                     kind: "view",
                     path: views_path(name),
-                    format: views::FORMAT,
+                    format: views::running_format(&e.def),
                     bytes: bytes.into(),
                 }),
                 Err(err) => {

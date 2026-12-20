@@ -242,7 +242,7 @@ impl PreparedDestination {
             )?;
             let format =
                 super::super::definitions::check(kind, &definition.path, &definition.bytes)?;
-            if format != kind.writes || format != definition.format {
+            if !kind.running_format(format) || format != definition.format {
                 return Err(Error::invalid(
                     "captured definition is not its running format",
                 ));

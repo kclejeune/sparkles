@@ -289,6 +289,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/views/{ds}/{name}", &["GET", "PUT", "DELETE"]),
     ("/$/views/{ds}/{name}/rebuild", &["POST"]),
     ("/{ds}/live", &["GET"]),
+    ("/{ds}/live/ws", &["GET"]),
     // graph algorithms (F14): a run that writes also needs write on the dataset
     ("/$/algo/{ds}/run", &["POST"]),
     ("/$/algo/{ds}/projections", &["GET"]),
@@ -529,7 +530,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/$/algo/{ds}/run" | "/$/algo/{ds}/projections" => Dataset(Read),
         "/$/algo/{ds}/projections/{name}" if get => Dataset(Read),
         "/$/algo/{ds}/projections/{name}" => Dataset(Admin),
-        "/$/views/{ds}" | "/{ds}/live" => Dataset(Read),
+        "/$/views/{ds}" | "/{ds}/live" | "/{ds}/live/ws" => Dataset(Read),
         "/$/views/{ds}/{name}" if get => Dataset(Read),
         "/$/views/{ds}/{name}" | "/$/views/{ds}/{name}/rebuild" => Dataset(Admin),
         "/$/queries/{ds}/suggestions" if *method == Method::POST => Dataset(Read),
@@ -931,7 +932,7 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         | "/{ds}/text"
         | "/{ds}/geo"
         | "/{ds}/queries/{name}"
-        | "/{ds}/live"
+        | "/{ds}/live" | "/{ds}/live/ws"
         | "/$/graph/{ds}/groups"
         | "/$/graph/{ds}/facets"
         | "/$/graphrag/{ds}/memberships"
@@ -1194,7 +1195,7 @@ fn open_gate(st: &AppState, req: &Request) -> Option<Response> {
     let route = req.extensions().get::<MatchedPath>()?.as_str();
     let need = need(route, req.method(), req.uri(), req.headers())
         .unwrap_or(Need::Server(ServerPerm::ServerAdmin));
-    if origin_gated(req.method(), need)
+    if (route == "/{ds}/live/ws" || origin_gated(req.method(), need))
         && cross_origin(req.headers(), |o| super::api::cors_allowed(st, o), None)
     {
         return Some(json_error(
@@ -1940,7 +1941,7 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
     };
 
     // 3. CSRF gates: (a) the origin, (b) the synchronizer token of ambient principals
-    if origin_gated(&method, need)
+    if (route == "/{ds}/live/ws" || origin_gated(&method, need))
         && cross_origin(
             req.headers(),
             |o| super::api::cors_allowed(st, o),

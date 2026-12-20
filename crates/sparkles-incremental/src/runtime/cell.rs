@@ -84,7 +84,7 @@ pub(crate) struct Slot {
     pub(super) history: Arc<Mutex<HistoryBuf>>,
     pub(super) subs: Vec<Sub>,
     /// each attached view's local `memoryBytes` ceiling, by view name
-    pub(super) view_limits: FxHashMap<String, u64>,
+    pub(super) view_limits: FxHashMap<String, (u64, usize)>,
     /// set by a switch of the inference until the evaluation that follows it: the change
     /// that evaluation publishes leads from one mode to the other, and diffs from before
     /// it must not rewind a view across the switch
@@ -169,7 +169,11 @@ impl Slot {
             .iter()
             .filter(|s| s.shared.upgrade().is_some_and(|sh| !sh.is_closed()))
             .map(|s| s.budget);
-        self.view_limits.values().copied().chain(subscribers).max()
+        self.view_limits
+            .values()
+            .map(|&(bytes, _)| bytes)
+            .chain(subscribers)
+            .max()
     }
 
     /// Why the whole query is evaluated again: protections that depend on the data, or
@@ -189,8 +193,12 @@ impl Slot {
         );
         // A fresh circuit may reserve scratch before its first pass. Carry the
         // shared ceiling into the budget as well as the pass configuration.
+        c.set_provenance(self.circuit.provenance())?;
         c.set_local_limit(self.circuit.local_limit());
         c.version_pool = self.circuit.version_pool.clone();
+        if inference.is_some() && c.access.as_ref().is_none_or(|a| a.reads_everything()) {
+            c.inferred_query = Some(self.query.clone());
+        }
         c.inference = inference;
         c.aggregate_errors = self.circuit.aggregate_errors;
         Ok(c)
@@ -211,6 +219,9 @@ impl Slot {
         h.update([u8::from(union_default_graph)]);
         if let Some(i) = &self.circuit.inference {
             h.update(i.key().as_bytes());
+            if self.circuit.inferred_plan {
+                h.update(b"\0compiled-inference-v1\0");
+            }
         }
         h.update(b"\0aggregate-errors\0");
         let errors = self.circuit.aggregate_errors.unwrap_or_default();
@@ -524,7 +535,20 @@ impl Slot {
         } else {
             max
         };
+        let max = self
+            .view_limits
+            .values()
+            .map(|&(_, keep)| keep)
+            .max()
+            .unwrap_or(0)
+            .max(max);
         if rows.is_empty() {
+            // A net zero over several commits says nothing about an
+            // intermediate snapshot. Only coalesce proven single steps.
+            if to > from.saturating_add(1) {
+                self.clear_history();
+                return;
+            }
             let mut h = self.history.lock();
             if let Some(last) = h.entries.back_mut()
                 && last.rows.is_empty()
@@ -849,7 +873,7 @@ mod drop_order_tests {
         circuit.build(store.snapshot(), &Control::none()).unwrap();
         let vars: Arc<[String]> = circuit.columns().into();
         let mut view_limits = FxHashMap::default();
-        view_limits.insert("v".to_string(), 1 << 20);
+        view_limits.insert("v".to_string(), (1 << 20, 0));
         let mut slot = Slot {
             query: Arc::new(q),
             query_text_bytes: 0,

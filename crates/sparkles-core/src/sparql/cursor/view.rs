@@ -289,14 +289,23 @@ impl View {
         let open = ViewOpen {
             read: viewsvc::build_read(ctx, spec, &get_parent),
         };
-        let opened =
-            source.open_view(&open, &|| ctx.check(), &mut |bytes| match &mut admitted {
-                Some(charge) => charge.resize(scratch.saturating_add(bytes)),
-                None => {
-                    admitted = Some(OwnedCharge::new(ctx, scratch.saturating_add(bytes))?);
-                    Ok(())
-                }
-            })?;
+        let mut admit = |bytes| match &mut admitted {
+            Some(charge) => charge.resize(scratch.saturating_add(bytes)),
+            None => {
+                admitted = Some(OwnedCharge::new(ctx, scratch.saturating_add(bytes))?);
+                Ok(())
+            }
+        };
+        let opened = if spec.support {
+            OpenedView::Rows(source.support_rows(
+                &open,
+                spec.triple.as_ref(),
+                &|| ctx.check(),
+                &mut admit,
+            )?)
+        } else {
+            source.open_view(&open, &|| ctx.check(), &mut admit)?
+        };
         let mut charge = match admitted {
             Some(charge) => charge,
             None => OwnedCharge::new(ctx, scratch)?,

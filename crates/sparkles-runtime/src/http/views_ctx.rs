@@ -42,6 +42,12 @@ impl Host for ServerHost {
                     format!("the view principal {name} is not a user of the access policy"),
                 )
             })?;
+            let state = self
+                .state
+                .upgrade()
+                .ok_or_else(|| sparkles::Error::invalid("dataset closed"))?;
+            let branch = state.store.branch_name();
+            let p = p.on_branch((branch != sparkles::branch::MAIN).then_some(branch.as_str()));
             if !p.can_at(
                 &self.dataset,
                 crate::auth::Endpoint::Query,

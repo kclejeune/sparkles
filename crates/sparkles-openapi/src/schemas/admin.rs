@@ -249,7 +249,7 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
 // ------------------------------------------------------------------ views --
 
 fn views(put: &mut dyn FnMut(&str, J)) {
-    put_obj! { put, "ViewDefinition", "A view's definition. Phase 1 takes `table` views without `graph`, maintained `async` on `main`, without provenance, with `onFailure` `suspend`, `declassify` false and `keepCommits` 0.", "incremental-views" => {
+    put_obj! { put, "ViewDefinition", "A view's definition. Asynchronous table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget.", "incremental-views" => {
         "query": string() => "A SELECT or CONSTRUCT query; the dataset's prefixes apply.",
         "storedQuery": string() => "A stored query by name, in place of `query`.",
         "mode": string_enum(&["table", "graph"]),
@@ -279,7 +279,7 @@ fn views(put: &mut dyn FnMut(&str, J)) {
         "skipped": int() => "Passes its footprint skipped.",
         "passMs": num(),
         "recomputeMs": num() => "Time spent in its recompute nodes.",
-        "evaluation": string_enum(&["incremental", "recompute"]) => "`recompute` when every relevant commit evaluates the whole query again, as on a dataset with RDFS on read or materialized inferences. Absent while the view has no circuit.",
+        "evaluation": string_enum(&["incremental", "recompute"]) => "`recompute` when every relevant commit evaluates the whole query again, as with an unsupported inference rewrite. Absent while the view has no circuit.",
         "evaluationReason": string() => "With `recompute`: why the whole query is evaluated again.",
         "plan": any_object("The view's plan: each node has its `operator`, its `mode` (`incremental` or `recompute`), its `vars`, a `detail` that gives a recompute node's reason, and its `children`."),
         "task": string() => "On a PUT: the task of the first evaluation.",

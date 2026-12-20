@@ -706,6 +706,9 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub max_live_queries_per_principal: usize,
+    /// Shared worker threads for maintaining incremental views (defaults to available CPUs)
+    #[arg(long, value_name = "N", help_heading = ADVANCED_REQUEST_LIMITS, hide_short_help = true)]
+    pub view_threads: Option<std::num::NonZeroUsize>,
     /// A view's maintenance pass that runs longer suspends the view
     #[arg(
         long,
@@ -1045,6 +1048,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         max_live_queries,
         max_live_queries_per_principal,
         view_pass_timeout,
+        view_threads,
         views_memory,
         reason_threads,
         reason_max_inferred,
@@ -1428,6 +1432,9 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         anyhow::bail!("--view-pass-timeout must be a positive number of seconds");
     }
     st.views_options = sparkles::incr::RuntimeOptions {
+        pass_pool: view_threads
+            .map(sparkles::incr::ViewPool::new)
+            .unwrap_or_default(),
         max_live: max_live_queries,
         max_live_per_principal: max_live_queries_per_principal,
         pass_timeout: Duration::from_secs_f64(view_pass_timeout),
@@ -2363,6 +2370,7 @@ mod advanced_flag_tests {
         ("stream-transfer-timeout", ADVANCED_REQUEST_LIMITS),
         ("max-live-queries", ADVANCED_REQUEST_LIMITS),
         ("max-live-queries-per-principal", ADVANCED_REQUEST_LIMITS),
+        ("view-threads", ADVANCED_REQUEST_LIMITS),
         ("view-pass-timeout", ADVANCED_REQUEST_LIMITS),
         ("reason-max-derived", ADVANCED_REQUEST_LIMITS),
         ("geo-op-vertices", ADVANCED_REQUEST_LIMITS),

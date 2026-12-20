@@ -879,6 +879,24 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+### Parallel maintenance, branch state and query transports
+
+The runtime shares a configurable pass pool and partitions large ordinary join
+deltas. Unrestricted circuits compile eligible RDFS rewrites and merged default
+scans, rebuilding on schema changes. Format 3 records branch selection, in-memory
+diff retention and provenance, including the restore pause. Each matching open
+branch keeps independent state. Persistent forks can share an immutable checkpoint
+at the fork commit when the view is unrestricted and its fingerprint matches.
+Missing or incompatible checkpoints cause a build from the branch snapshot.
+
+WebSocket subscriptions use the same page producer and admission limits as SSE.
+Named results expose current witnesses and CONSTRUCT triple support to readers
+with underlying access. One-off incremental SELECT queries can return annotated
+SPARQL JSON. The graph template compiler deduplicates solutions before assigning
+skolem IRIs. Graph publication remains disabled pending reserved writes, the
+View commit kind and persistent access marks on current and historical reads.
+See the [view guide](../querying/incremental-views.md) for usage and limits.
+
 Item 1101 delivered [bounded settling and draining across mode changes](#view-read-deadlines-across-mode-changes).
 Items 224, 430, 507, 545 and 1346–1348 shipped in `b38dc82ea` (see
 [Global caps, lazy streaming and snapshot containment](#global-caps-lazy-streaming-and-snapshot-containment)).

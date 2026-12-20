@@ -2,11 +2,35 @@
 
 use super::*;
 
+impl ViewEntry {
+    pub(super) fn resume(&mut self) {
+        self.suspended = None;
+        self.error = None;
+        if let Some(c) = &self.cell {
+            c.info.lock().status = Status::Building;
+        }
+    }
+}
+
 impl Runtime {
     /// Define or replace view `name` (spec F13 §2.1) and attach it; the first
     /// evaluation runs on the next round. Returns the view with its plan.
     pub fn put(&self, store: &Store, name: &str, def: ViewDef) -> Result<ViewInfo> {
+        self.put_authorized(store, name, def, |_| Ok(()))
+    }
+
+    /// Check branch authority against the registered definition under the
+    /// same lock as the mutation, including any selectors being removed.
+    #[doc(hidden)]
+    pub fn put_authorized(
+        &self,
+        store: &Store,
+        name: &str,
+        def: ViewDef,
+        authorize: impl Fn(&ViewDef) -> Result<()>,
+    ) -> Result<ViewInfo> {
         let _operation = Operation::enter();
+        self.main_only()?;
         if !views::valid_name(name) {
             return Err(crate::error(
                 "invalid-view",
@@ -14,6 +38,7 @@ impl Runtime {
             ));
         }
         def.check()?;
+        authorize(&def)?;
         // what a backup can restore: a larger definition is refused here, not there
         let size = views::to_bytes(&def, None)?.len() as u64;
         let max = sparkles_core::formats::MAX_DEFINITION_BYTES;
@@ -40,6 +65,9 @@ impl Runtime {
         let (res, target, lagging) = {
             let mut reg = self.reg.lock();
             reg.writable()?;
+            if let Some(old) = reg.views.get(name) {
+                authorize(&old.def)?;
+            }
             let (target, lagging) = self.lagging_cells(&mut reg);
             // a new definition is the operator's: it runs, and no longer waits for a check
             let old = reg
@@ -85,21 +113,32 @@ impl Runtime {
             self.gc();
         }
         res?;
+        self.notify_branches();
         self.kick();
         self.get(store, name)
     }
 
     /// Remove view `name` and its state.
     pub fn delete(&self, name: &str) -> Result<()> {
+        self.delete_authorized(name, |_| Ok(()))
+    }
+
+    /// Check branch authority against the registered definition under the
+    /// same lock as the mutation, including any selectors being removed.
+    #[doc(hidden)]
+    pub fn delete_authorized(
+        &self,
+        name: &str,
+        authorize: impl Fn(&ViewDef) -> Result<()>,
+    ) -> Result<()> {
+        self.main_only()?;
         let _operation = Operation::enter();
         let mut deferred = DeferredDrops::default();
         let mut need_gc = false;
         {
             let mut reg = self.reg.lock();
             reg.writable()?;
-            if !reg.views.contains_key(name) {
-                return Err(not_found(name));
-            }
+            authorize(&reg.views.get(name).ok_or_else(|| not_found(name))?.def)?;
             if let Some(root) = &self.root {
                 views::remove(root, name)?;
             }
@@ -115,6 +154,7 @@ impl Runtime {
         if need_gc {
             self.gc();
         }
+        self.notify_branches();
         self.kick();
         Ok(())
     }
@@ -123,8 +163,21 @@ impl Runtime {
     /// suspension. A restored or cloned view resumes: it attaches on the next round,
     /// which resolves its principal and its stored query under the current policy.
     pub fn rebuild(&self, name: &str) -> Result<()> {
+        self.rebuild_authorized(name, |_| Ok(()))
+    }
+
+    /// Check branch authority against the registered definition under the
+    /// same lock as the mutation, including any selectors being removed.
+    #[doc(hidden)]
+    pub fn rebuild_authorized(
+        &self,
+        name: &str,
+        authorize: impl Fn(&ViewDef) -> Result<()>,
+    ) -> Result<()> {
+        self.main_only()?;
         let mut reg = self.reg.lock();
         let e = reg.views.get_mut(name).ok_or_else(|| not_found(name))?;
+        authorize(&e.def)?;
         // a resumed view's definition is written as it runs, durably, before the
         // suspension is lifted
         if e.paused && e.failed.is_some() {
@@ -138,12 +191,14 @@ impl Runtime {
             }
             e.paused = false;
         }
-        e.suspended = None;
-        e.error = None;
-        if let Some(c) = &e.cell {
-            c.info.lock().status = Status::Building;
-        }
+        e.resume();
+        let revision = e.revision.clone();
         drop(reg);
+        #[cfg(test)]
+        if let Some(hook) = self.before_rebuild_propagation_hook.lock().take() {
+            hook();
+        }
+        self.propagate(None, Some((name, &revision)));
         self.kick();
         Ok(())
     }

@@ -226,6 +226,7 @@ pub fn classify(
         | "/{ds}/diff"
         | "/{ds}/queries/{name}"
         | "/{ds}/live"
+        | "/{ds}/live/ws"
         | "/{ds}/graphql"
         | "/{ds}/graphql/schema" => Some(Class::Query),
         "/{ds}/update"
@@ -2105,4 +2106,19 @@ where
         });
     }
     resp
+}
+
+#[test]
+fn live_transports_share_query_rate_class() {
+    for path in ["/{ds}/live", "/{ds}/live/ws"] {
+        assert!(matches!(
+            classify(
+                Some(path),
+                &Method::GET,
+                &"/ds/live/ws".parse().unwrap(),
+                &HeaderMap::new()
+            ),
+            Some(Class::Query)
+        ));
+    }
 }

@@ -301,9 +301,8 @@ fn a_read_honors_deadline_and_cancel_during_worker_slow_pass_on_mode_change() {
         ),
     ] {
         // Deterministically pause the worker inside `slow`'s pass while it holds
-        // `slow`'s state lock (and does not hold the registry lock). Checking
-        // `slow_cell.state.try_lock().is_none()` ensures the failpoint fires on
-        // `slow`'s changed pass rather than an earlier cell's skipped pass.
+        // its state lock. Another worker can hold that lock while a skipped
+        // pass publishes, so identify the exact publishing cell.
         let slow_cell = rt
             .reg
             .lock()
@@ -317,15 +316,12 @@ fn a_read_honors_deadline_and_cancel_during_worker_slow_pass_on_mode_change() {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let armed = Arc::new(AtomicBool::new(true));
         let release_rx = Mutex::new(release_rx);
-        s.set_failpoint(
-            "view-pass-applied",
-            Some(Arc::new(move |_| {
-                if slow_cell.state.try_lock().is_none() && armed.swap(false, Ordering::AcqRel) {
-                    entered_tx.send(()).unwrap();
-                    let _ = release_rx.lock().recv_timeout(Duration::from_secs(10));
-                }
-            })),
-        );
+        *rt.note_pass_hook.lock() = Some(Arc::new(move |cell| {
+            if std::ptr::eq(slow_cell.as_ref(), cell) && armed.swap(false, Ordering::AcqRel) {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.lock().recv_timeout(Duration::from_secs(10));
+            }
+        }));
         sparkles_core::sparql::update::update(
             &s,
             &format!("INSERT DATA {{ <urn:other{step}> <urn:other> {step} }}"),
@@ -459,7 +455,7 @@ fn a_read_honors_deadline_and_cancel_during_worker_slow_pass_on_mode_change() {
         reader.join().unwrap();
 
         // Release `slow`'s pass and verify subsequent reads succeed in the new mode.
-        s.set_failpoint("view-pass-applied", None);
+        *rt.note_pass_hook.lock() = None;
         release_tx.send(()).unwrap();
         rt.kick();
 
@@ -1198,9 +1194,9 @@ fn reader_rejects_old_generation_published_after_mode_change() {
     {
         let mut st = agg_cell.state.lock();
         assert_eq!(st.mode_gen, 0);
-        let mut deltas = FxHashMap::default();
+        let deltas = Mutex::new(FxHashMap::default());
         let mut deferred = DeferredDrops::default();
-        assert!(rt.advance(&s, &agg_cell, &mut st, &mut deltas, &mut deferred));
+        assert!(rt.advance(&s, &agg_cell, &mut st, &deltas, &mut deferred));
         assert_eq!(st.circuit.applied, snap_n.commit + 1);
         drop(st);
         drop(deferred);
@@ -1557,7 +1553,7 @@ fn ready_pass_publishes_commit_and_rows_atomically() {
         let (publishing, at_publish) = std::sync::mpsc::channel();
         let (publish, published) = std::sync::mpsc::channel();
         let published = Mutex::new(published);
-        *rt.note_pass_hook.lock() = Some(Arc::new(move || {
+        *rt.note_pass_hook.lock() = Some(Arc::new(move |_| {
             publishing.send(()).unwrap();
             published
                 .lock()

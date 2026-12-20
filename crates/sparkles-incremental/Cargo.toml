@@ -15,6 +15,7 @@ spargebra.workspace = true
 hashbrown.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -27,7 +28,6 @@ sparkles-core = { workspace = true, features = ["failpoints", "geo"] }
 sparkles-alloc.workspace = true
 oxrdfio.workspace = true
 rand.workspace = true
-rayon.workspace = true
 tempfile.workspace = true
 
 [lints]

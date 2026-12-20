@@ -9,7 +9,9 @@ use super::super::pass::{EffectiveChanges, Pass, Which};
 use super::super::persist::{Reader, Writer};
 use super::super::prov::{self, AChanges, AnnMap, Provenance};
 use super::super::zset::{Changes, consolidate, row_bytes};
-use super::{Arrangement, Merge, Node, for_each_side_match, for_each_side_match_a};
+use super::super::{budget::ScratchLease, terms::Terms, zset::Row};
+use super::{Arrangement, Merge, Node, for_each_side_match_a};
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use sparkles_core::error::Result;
 
@@ -396,40 +398,176 @@ impl Join {
         Ok(out)
     }
 
+    // The partner arrangement and the resolved BGP slots are immutable for
+    // the duration of each half join. Resolve local constants once on the
+    // owning pass. Probes then need no access to its mutable term dictionary.
+    fn probe_delta(
+        &self,
+        p: &mut Pass,
+        rows: &mut [(Row, i64)],
+        left: bool,
+        out: &mut Changes,
+        lease: &mut ScratchLease,
+    ) -> Result<()> {
+        let (node, arrangement, which) = if left {
+            (&self.right, self.rarr.as_ref(), Which::Old)
+        } else {
+            (&self.left, self.larr.as_ref(), Which::New)
+        };
+        let bgp = node.as_bgp().map(|b| (b, b.resolve(p)));
+        let merge = &self.m;
+        let width = merge.out.len();
+        let probe = |p: &mut Pass,
+                     rows: &[(Row, i64)],
+                     out: &mut Changes,
+                     lease: &mut ScratchLease|
+         -> Result<()> {
+            for (row, weight) in rows {
+                p.tick()?;
+                let mut emit = |other: &Row, w: i64, pass: &Pass| -> Result<()> {
+                    let (a, b) = if left { (row, other) } else { (other, row) };
+                    if merge.compatible(a, b) {
+                        pass.preadmit_changes_push(out, width, lease)?;
+                        out.push((merge.merge(a, b), weight * w));
+                    }
+                    Ok(())
+                };
+                if let Some(arr) = arrangement {
+                    let key = if left {
+                        merge.key_left(row)
+                    } else {
+                        merge.key_right(row)
+                    };
+                    for (i, (r, w)) in arr.get(&key).enumerate() {
+                        if i % 1024 == 1023 {
+                            p.check_control()?;
+                        }
+                        emit(r, w, p)?;
+                    }
+                } else {
+                    let (b, slots) = bgp.as_ref().expect("unarranged side is a BGP");
+                    let seed = if left {
+                        merge.seed_right(row)
+                    } else {
+                        merge.seed_left(row)
+                    };
+                    let (matches, _credit) = b.probe_with_charged(p, slots, which, &seed)?;
+                    for (r, w) in &matches {
+                        emit(r, *w, p)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+        if rows.len() <= 10_000
+            || p.build_checks.is_some()
+            || rayon::current_thread_index().is_none()
+            || rayon::current_num_threads() == 1
+        {
+            return probe(p, rows, out, lease);
+        }
+        let (new, old, control, vars) = (&p.new, &p.old, p.control, p.vars);
+        let (access, budget, inference) = (&p.access, &p.budget, &p.inference);
+        // Partition in place so the delta stays covered by its original
+        // lease. Further split a skewed bin (including a Cartesian product)
+        // because no worker mutates the partner arrangement.
+        use std::hash::{Hash, Hasher};
+        let workers = rayon::current_num_threads().min(rows.len().div_ceil(1024));
+        let bin = |row: &Row| {
+            let mut hash = rustc_hash::FxHasher::default();
+            for &(a, b) in &merge.key {
+                row[if left { a } else { b }].hash(&mut hash);
+            }
+            hash.finish() as usize % workers
+        };
+        let mut partition_credit = p.scratch_lease();
+        partition_credit.try_reserve(workers as u64 * 128)?;
+        let mut ends = vec![0; workers];
+        for (i, (row, _)) in rows.iter().enumerate() {
+            if i % 1024 == 0 {
+                control.check()?;
+            }
+            ends[bin(row)] += 1;
+        }
+        let mut next = Vec::with_capacity(workers);
+        let mut total = 0;
+        for end in &mut ends {
+            next.push(total);
+            total += *end;
+            *end = total;
+        }
+        for i in 0..workers {
+            while next[i] < ends[i] {
+                let at = next[i];
+                let dest = bin(&rows[at].0);
+                if next[dest] % 1024 == 0 {
+                    control.check()?;
+                }
+                rows.swap(at, next[dest]);
+                next[dest] += 1;
+            }
+        }
+        let chunk = rows.len().div_ceil(workers);
+        let parts = ends
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(i, &end)| {
+                let start = if i == 0 { 0 } else { ends[i - 1] };
+                rows[start..end].chunks(chunk)
+            })
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|rows| {
+                control.check()?;
+                let mut terms = Terms::default();
+                let vis = crate::pass::Vis::new(access.as_ref(), new);
+                let mut local = Pass::new(
+                    new.clone(),
+                    old.clone(),
+                    &[],
+                    &[],
+                    &mut terms,
+                    &vis,
+                    access.clone(),
+                    control,
+                    vars,
+                );
+                local.budget = budget.clone();
+                local.inference = inference.clone();
+                let mut credit = local.scratch_lease();
+                let mut part = Changes::new();
+                probe(&mut local, rows, &mut part, &mut credit)?;
+                Ok((part, credit))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Keep all row payloads charged during the move and admit the
+        // destination vector before its allocation, in input chunk order.
+        let count = parts.iter().map(|(v, _)| v.len()).sum::<usize>();
+        let bytes = (out.len() + count).max(out.capacity()) as u64
+            * std::mem::size_of::<(Row, i64)>() as u64;
+        lease.try_set(bytes + out.len() as u64 * width as u64 * 8)?;
+        out.reserve_exact(count);
+        for (part, mut credit) in parts {
+            credit.transfer_to(lease, part.len() as u64 * width as u64 * 8);
+            out.extend(part);
+        }
+        Ok(())
+    }
+
     pub fn delta(&mut self, p: &mut Pass) -> Result<Changes> {
         let l_mark = p.output_lease_mark();
         let dl_raw = self.left.delta(p)?;
         let dl_lease = p.take_output_leases_since(l_mark);
-        let dl = consolidate(dl_raw);
+        let mut dl = consolidate(dl_raw);
         let r_mark = p.output_lease_mark();
         let dr_raw = self.right.delta(p)?;
         let dr_lease = p.take_output_leases_since(r_mark);
-        let dr = consolidate(dr_raw);
+        let mut dr = consolidate(dr_raw);
         let mut tracked = self.bytes();
-        let out_width = self.m.out.len();
         let mut out = Changes::new();
         let mut out_lease = p.scratch_lease();
         // ΔA ⋈ B_old
-        for (a, wa) in &dl {
-            p.tick()?;
-            let key = self.m.key_left(a);
-            let seed = self.m.seed_right(a);
-            for_each_side_match(
-                p,
-                &self.right,
-                self.rarr.as_ref(),
-                Which::Old,
-                &key,
-                &seed,
-                |b, wb, p| {
-                    if self.m.compatible(a, b) {
-                        p.preadmit_changes_push(&out, out_width, &mut out_lease)?;
-                        out.push((self.m.merge(a, b), wa * wb));
-                    }
-                    Ok(())
-                },
-            )?;
-        }
+        self.probe_delta(p, &mut dl, true, &mut out, &mut out_lease)?;
         let ann_other = self
             .lann
             .as_ref()
@@ -457,26 +595,7 @@ impl Join {
         drop(dl);
         drop(dl_lease);
         // A_new ⋈ ΔB
-        for (b, wb) in &dr {
-            p.tick()?;
-            let key = self.m.key_right(b);
-            let seed = self.m.seed_left(b);
-            for_each_side_match(
-                p,
-                &self.left,
-                self.larr.as_ref(),
-                Which::New,
-                &key,
-                &seed,
-                |a, wa, p| {
-                    if self.m.compatible(a, b) {
-                        p.preadmit_changes_push(&out, out_width, &mut out_lease)?;
-                        out.push((self.m.merge(a, b), wa * wb));
-                    }
-                    Ok(())
-                },
-            )?;
-        }
+        self.probe_delta(p, &mut dr, false, &mut out, &mut out_lease)?;
         if let Some(rarr) = &mut self.rarr {
             let other = self.larr.as_ref().map_or(0, |a| a.bytes()) + ann_other;
             let per_row = row_bytes(self.right.schema.len()) + row_bytes(key_w);

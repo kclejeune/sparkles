@@ -857,17 +857,17 @@ fn unknown_formats_are_refused() {
     // a newer view.json
     let file = dir.path().join("views/team-sizes/view.json");
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    v["format"] = 3.into();
+    v["format"] = 4.into();
     std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
     let rt = runtime(&s, Some(dir.path().to_path_buf()));
     let e = rt
         .put(&s, "other", ViewDef::table(q(TEAM_SIZES)))
         .unwrap_err();
     assert!(matches!(e, sparkles_core::Error::Unsupported(_)), "{e:?}");
-    // Phase 2 options are refused
+    // Extended options select format 3
     let mut def = ViewDef::table(q(TEAM_SIZES));
     def.keep_commits = 3;
-    assert!(def.check().is_err());
+    assert!(def.check().is_ok());
     let e = serde_json::from_str::<ViewDef>(r#"{"query":"x","colour":"red"}"#);
     assert!(e.is_err(), "unknown members are refused");
 }
@@ -1377,7 +1377,7 @@ fn follow(l: &super::live::LiveQuery, rows: &mut Vec<String>) {
 /// whole query again with them, and turning them on and off switches the circuits
 /// between the two modes without detaching the view or ending the live query.
 #[test]
-fn inference_switches_views_to_recompute() {
+fn inference_compiles_and_tracks_schema_changes() {
     use sparkles_core::sparql::rdfs::{RdfsOnRead, SchemaSource};
     const PEOPLE: &str = "SELECT ?x WHERE { ?x a foaf:Person }";
     let s = Store::in_memory(StoreOptions::default());
@@ -1424,11 +1424,10 @@ fn inference_switches_views_to_recompute() {
     );
     *host.0.lock() = rdfs.clone();
     check(&mut live, rdfs.as_ref());
+    let metadata = serde_json::to_string(&rt.get(&s, "people").unwrap().plan.unwrap()).unwrap();
+    assert!(!metadata.contains("Student"), "{metadata}");
     assert_eq!(live, ["a", "b"]);
-    assert_eq!(
-        mode("people"),
-        (Some(super::Mode::Recompute), Some("RDFS on read".into()))
-    );
+    assert_eq!(mode("people"), (Some(super::Mode::Incremental), None));
     upd(&s, "INSERT DATA { :d a :Student }");
     check(&mut live, rdfs.as_ref());
     upd(&s, "DELETE DATA { :Student rdfs:subClassOf foaf:Person }");
@@ -1856,21 +1855,6 @@ fn unsupported_options_on_disk_do_not_run() {
             d.maintenance = Maintenance::Commit;
             d
         }),
-        ("branches", {
-            let mut d = base();
-            d.branches = vec!["main".into(), "dev".into()];
-            d
-        }),
-        ("keep-commits", {
-            let mut d = base();
-            d.keep_commits = 5;
-            d
-        }),
-        ("provenance", {
-            let mut d = base();
-            d.provenance = super::views::Provenance::Why;
-            d
-        }),
     ];
     for (name, def) in &bad {
         assert!(def.check().is_err(), "{name} is refused by put");
@@ -1924,10 +1908,10 @@ fn unsupported_options_on_disk_do_not_run() {
         );
     }
     // a corrected definition replaces the file and runs
-    rt.put(&s, "keep-commits", base()).unwrap();
+    rt.put(&s, "at-commit", base()).unwrap();
     rt.round(&s);
     assert_eq!(
-        read(&rt, &s, "keep-commits", None).unwrap(),
+        read(&rt, &s, "at-commit", None).unwrap(),
         oracle(&s, TEAM_SIZES, None)
     );
     rt.close(&s);
@@ -3032,4 +3016,257 @@ fn live_limits_span_datasets_and_release_after_failure_or_drop() {
     assert!(rb.live(&b, &query, None, &user("one")).is_ok());
     drop(second);
     assert_eq!((ra.live_count(), rb.live_count()), (0, 0));
+}
+
+#[test]
+fn extended_views_reject_legacy_downgrades_and_unknown_versions() {
+    let mut def = ViewDef::table(q(TEAM_SIZES));
+    def.keep_commits = 32;
+    def.branches = vec!["main".into(), "dev*".into()];
+    for pause in [None, Some(super::views::Paused::now("restored"))] {
+        let bytes = super::views::to_bytes(&def, pause.as_ref()).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["format"], 3);
+        let (read, paused) = super::views::parse("view.json", &bytes).unwrap();
+        assert_eq!(def, read);
+        assert_eq!(pause.is_some(), paused.is_some());
+        for version in [1, 2, 4, 99] {
+            value["format"] = version.into();
+            assert!(
+                super::views::parse("view.json", &serde_json::to_vec(&value).unwrap()).is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn service_view_witness_and_why_follow_retractions() {
+    let s = Store::in_memory(StoreOptions::default());
+    load(&s);
+    let rt = runtime(&s, None);
+    for (name, query) in [
+        ("teams", "SELECT ?who WHERE { ?who org:memberOf :t1 }"),
+        (
+            "facts",
+            "CONSTRUCT { ?who :team :t1 } WHERE { ?who org:memberOf :t1 }",
+        ),
+    ] {
+        let mut def = ViewDef::table(q(query));
+        def.provenance = super::views::Provenance::Why;
+        rt.put(&s, name, def).unwrap();
+    }
+    let opts = QueryOptions {
+        views: Some(rt.clone()),
+        ..Default::default()
+    };
+    for n in [2, 1] {
+        rt.round(&s);
+        let result = |service: &str| {
+            let text = q(&format!(
+                "PREFIX view: <urn:x-sparkles:view#> SELECT ?s ?p ?o WHERE {{ SERVICE view:{service} ; view:witness ?w ; view:supportSubject ?s ; view:supportPredicate ?p ; view:supportObject ?o }} }}"
+            ));
+            sparql::query(s.snapshot(), &text, &opts)
+                .unwrap()
+                .test_application_rows()
+                .len()
+        };
+        assert_eq!(result(r#"read { [] view:name "teams" ; view:bind ?who"#), n);
+        assert_eq!(
+            result(r#"why { [] view:name "facts" ; view:triple <<( :a :team :t1 )>>"#),
+            n - 1
+        );
+        if n == 2 {
+            upd(&s, "DELETE DATA { :a org:memberOf :t1 }");
+        }
+    }
+}
+
+#[test]
+fn graph_blank_nodes_are_stable_over_distinct_solutions() {
+    let s = Store::in_memory(StoreOptions::default());
+    let evaluate = |name: &str| {
+        let query = sparql::parse_query(
+            "CONSTRUCT { [] <urn:p> ?o } WHERE { VALUES ?o { 1 1 2 } }",
+            None,
+            &[],
+        )
+        .unwrap();
+        let mut c = super::Circuit::new(super::compile::compile_graph(&query, name).unwrap(), None);
+        c.build(s.snapshot(), &sparkles_core::task::Control::none())
+            .unwrap();
+        let rows = rows_of(&c.rows());
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|r| r.starts_with(&format!("urn:x-sparkles:view:{name}:")))
+        );
+        rows
+    };
+    assert_eq!(evaluate("a"), evaluate("a"));
+    assert_ne!(evaluate("a"), evaluate("b"));
+}
+
+#[test]
+fn keep_commits_rewinds_each_commit_of_one_view_pass() {
+    let s = Store::in_memory(StoreOptions::default());
+    load(&s);
+    let rt = runtime(&s, None);
+    for (name, keep) in [("long", 32), ("short", 2)] {
+        let mut def = ViewDef::table(q(TEAM_SIZES));
+        def.keep_commits = keep;
+        rt.put(&s, name, def).unwrap();
+    }
+    rt.round(&s);
+    upd(&s, "INSERT DATA { :z org:memberOf :t1 }");
+    let at = s.snapshot().commit;
+    upd(&s, "DELETE DATA { :z org:memberOf :t1 }");
+    for i in 0..20 {
+        upd(&s, &format!("INSERT DATA {{ :n{i} org:memberOf :t3 }}"));
+    }
+    rt.round(&s);
+    let rewind = |name| {
+        rt.read(&ViewRead {
+            name,
+            at,
+            snap: None,
+            allow_stale: false,
+            caller: None,
+            deadline: None,
+            aggregate_errors: None,
+            memory_parent: None,
+            memory_pool: None,
+            max_memory_bytes: None,
+        })
+    };
+    assert_eq!(rows_of(&rewind("long").unwrap().rows), ["t1 3", "t2 1"]);
+    assert!(rewind("short").is_err());
+}
+
+#[test]
+fn parallel_view_join_partitions_large_insertions_and_retractions() {
+    let s = Store::in_memory(StoreOptions::default());
+    let rt = Runtime::open(
+        None,
+        s.dataset_id(),
+        RuntimeOptions {
+            pass_pool: super::ViewPool::new(2.try_into().unwrap()),
+            ..Default::default()
+        },
+    );
+    rt.set_host(Arc::new(OpenHost));
+    for (name, pattern) in [
+        ("left", "?s :match ?o . VALUES ?o { :v1 :v2 }"),
+        ("right", "VALUES ?o { :v1 :v2 } ?s :match ?o"),
+    ] {
+        rt.put(
+            &s,
+            name,
+            ViewDef::table(q(&format!("SELECT ?s WHERE {{ {pattern} }}"))),
+        )
+        .unwrap();
+    }
+    rt.round(&s);
+    use std::fmt::Write;
+    let mut triples = String::new();
+    for i in 0..10_002 {
+        writeln!(&mut triples, ":s{i} :match :v{} .", i % 3).unwrap();
+    }
+    for (action, expected) in [("INSERT", 6668), ("DELETE", 0)] {
+        upd(&s, &format!("{action} DATA {{ {triples} }}"));
+        rt.round(&s);
+        let rows = read(&rt, &s, "left", None).unwrap();
+        assert_eq!(rows.len(), expected);
+        assert_eq!(rows, read(&rt, &s, "right", None).unwrap());
+    }
+}
+
+#[test]
+fn keep_commits_does_not_merge_a_cancellation_after_sampling_head() {
+    let s = Store::in_memory(StoreOptions::default());
+    load(&s);
+    let rt = runtime(&s, None);
+    let mut def = ViewDef::table(q(TEAM_SIZES));
+    def.keep_commits = 3;
+    rt.put(&s, "teams", def).unwrap();
+    rt.round(&s);
+    upd(&s, "INSERT DATA { :z org:memberOf :t1 }");
+    let at = s.snapshot().commit;
+    s.set_failpoint(
+        "view-retention-sampled",
+        Some(Arc::new(|s| {
+            s.set_failpoint("view-retention-sampled", None);
+            upd(s, "DELETE DATA { :z org:memberOf :t1 }");
+        })),
+    );
+    rt.round(&s);
+    assert_eq!(s.snapshot().commit, at + 1);
+    let rewind = rt
+        .read(&ViewRead {
+            name: "teams",
+            at,
+            snap: None,
+            allow_stale: false,
+            caller: None,
+            deadline: None,
+            aggregate_errors: None,
+            memory_parent: None,
+            memory_pool: None,
+            max_memory_bytes: None,
+        })
+        .unwrap();
+    assert_eq!(rows_of(&rewind.rows), ["t1 3", "t2 1"]);
+}
+
+#[test]
+fn named_witness_flags_omitted_absence_premises() {
+    let s = Store::in_memory(StoreOptions::default());
+    load(&s);
+    let rt = runtime(&s, None);
+    let opts = QueryOptions {
+        views: Some(rt.clone()),
+        ..Default::default()
+    };
+    for op in ["MINUS", "OPTIONAL"] {
+        let mut def = ViewDef::table(q(&format!(
+            "SELECT ?who WHERE {{ ?who org:memberOf :t1 {op} {{ ?who :missing ?x }} }}"
+        )));
+        def.provenance = super::views::Provenance::Why;
+        rt.put(&s, op, def).unwrap();
+        rt.round(&s);
+        let query = q(&format!(
+            r#"PREFIX view: <urn:x-sparkles:view#> SELECT ?incomplete WHERE {{ SERVICE view:read {{ [] view:name "{op}" ; view:bind ?who ; view:witness ?w ; view:witnessesTruncated ?incomplete }} }}"#
+        ));
+        let rows = sparql::query(s.snapshot(), &query, &opts)
+            .unwrap()
+            .test_application_rows();
+        assert_eq!(rows.len(), 2, "{op}");
+        assert!(rows.iter().all(|r| show(&r[0]) == "true"), "{op}: {rows:?}");
+    }
+}
+
+#[test]
+fn witness_expansion_charges_projected_out_large_literals() {
+    let s = Store::in_memory(StoreOptions::default());
+    upd(
+        &s,
+        &format!(r#"INSERT DATA {{ :s :p "{}" }}"#, "x".repeat(1 << 20)),
+    );
+    let query = sparql::parse_query(&q("SELECT ?s WHERE { ?s :p ?o }"), None, &[]).unwrap();
+    let mut c = super::Circuit::new(super::compile(&query, None).unwrap(), None);
+    c.set_provenance(super::Provenance::why()).unwrap();
+    let ctl = sparkles_core::task::Control::none();
+    c.build(s.snapshot(), &ctl).unwrap();
+    c.set_local_limit(Some(c.bytes() + 65536));
+    assert!(matches!(
+        c.visit_support(&ctl, |_, _, _, _| panic!("unadmitted literal")),
+        Err(sparkles_core::Error::BudgetExceeded(_))
+    ));
+    c.set_local_limit(None);
+    let mut visited = 0;
+    c.visit_support(&ctl, |_, _, _, facts| {
+        visited += facts.len();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(visited, 1);
 }

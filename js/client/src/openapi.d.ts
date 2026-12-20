@@ -4719,6 +4719,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/{ds}/live/ws": {
+        parameters: EmptyParameters;
+        /**
+         * Live queries over WebSocket
+         * @description Send JSON with a unique string id and query, optionally after (commit:N) and coalesceMs. Send the id and unsubscribe set to true to stop. Each reply carries id, event (snapshot, diff, reset or error) and data with the same fields as the server-sent event. Only a complete page sequence advances the resume commit. Each subscription uses one live query slot.
+         */
+        get: operations["liveQueryWebSocket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/{ds}/mappings/{name}/run": {
         parameters: EmptyParameters;
         get?: never;
@@ -15367,7 +15382,7 @@ export interface components {
             /** @description With `failed`: why. */
             error?: string;
             /**
-             * @description `recompute` when every relevant commit evaluates the whole query again, as on a dataset with RDFS on read or materialized inferences. Absent while the view has no circuit.
+             * @description `recompute` when every relevant commit evaluates the whole query again, as with an unsupported inference rewrite. Absent while the view has no circuit.
              * @enum {string}
              */
             evaluation?: "incremental" | "recompute";
@@ -15394,7 +15409,7 @@ export interface components {
             /** @description On a PUT: the task of the first evaluation. */
             task?: string;
         };
-        /** @description A view's definition. Phase 1 takes `table` views without `graph`, maintained `async` on `main`, without provenance, with `onFailure` `suspend`, `declassify` false and `keepCommits` 0. */
+        /** @description A view's definition. Asynchronous table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget. */
         ViewDefinition: {
             branches?: string[];
             declassify?: boolean;
@@ -15431,7 +15446,7 @@ export interface components {
                 /** @description With `failed`: why. */
                 error?: string;
                 /**
-                 * @description `recompute` when every relevant commit evaluates the whole query again, as on a dataset with RDFS on read or materialized inferences. Absent while the view has no circuit.
+                 * @description `recompute` when every relevant commit evaluates the whole query again, as with an unsupported inference rewrite. Absent while the view has no circuit.
                  * @enum {string}
                  */
                 evaluation?: "incremental" | "recompute";
@@ -31160,6 +31175,8 @@ export interface operations {
             query?: {
                 /** @description The query. Leave it out for the service description. */
                 query?: string;
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */
@@ -31378,6 +31395,8 @@ export interface operations {
                 maxInferred?: number;
                 /** @description HTTP uses the server reasoning pool. */
                 threads?: number;
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */
@@ -33120,6 +33139,32 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    liveQueryWebSocket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching to WebSocket. */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
     runStoredMapping: {
         parameters: {
             query?: {
@@ -33810,6 +33855,8 @@ export interface operations {
             query?: {
                 /** @description The query. Leave it out for the service description. */
                 query?: string;
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */
@@ -33898,6 +33945,8 @@ export interface operations {
     queryPost: {
         parameters: {
             query?: {
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */
@@ -34227,6 +34276,8 @@ export interface operations {
             query?: {
                 /** @description The query. Leave it out for the service description. */
                 query?: string;
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */
@@ -34315,6 +34366,8 @@ export interface operations {
     sparqlQueryPost: {
         parameters: {
             query?: {
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */

@@ -35685,7 +35685,7 @@
             "type": "string"
           },
           "evaluation": {
-            "description": "`recompute` when every relevant commit evaluates the whole query again, as on a dataset with RDFS on read or materialized inferences. Absent while the view has no circuit.",
+            "description": "`recompute` when every relevant commit evaluates the whole query again, as with an unsupported inference rewrite. Absent while the view has no circuit.",
             "enum": [
               "incremental",
               "recompute"
@@ -35752,7 +35752,7 @@
         "type": "object"
       },
       "ViewDefinition": {
-        "description": "A view's definition. Phase 1 takes `table` views without `graph`, maintained `async` on `main`, without provenance, with `onFailure` `suspend`, `declassify` false and `keepCommits` 0.",
+        "description": "A view's definition. Asynchronous table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#incremental-views"
         },
@@ -35860,7 +35860,7 @@
                   "type": "string"
                 },
                 "evaluation": {
-                  "description": "`recompute` when every relevant commit evaluates the whole query again, as on a dataset with RDFS on read or materialized inferences. Absent while the view has no circuit.",
+                  "description": "`recompute` when every relevant commit evaluates the whole query again, as with an unsupported inference rewrite. Absent while the view has no circuit.",
                   "enum": [
                     "incremental",
                     "recompute"
@@ -72419,6 +72419,14 @@
             }
           },
           {
+            "description": "Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.",
+            "in": "query",
+            "name": "provenance",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/defaultGraphUri"
           },
           {
@@ -72761,6 +72769,14 @@
             "name": "threads",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "description": "Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.",
+            "in": "query",
+            "name": "provenance",
+            "schema": {
+              "type": "string"
             }
           },
           {
@@ -76843,6 +76859,45 @@
         "x-sparkles-permission": "read"
       }
     },
+    "/{ds}/live/ws": {
+      "get": {
+        "description": "Send JSON with a unique string id and query, optionally after (commit:N) and coalesceMs. Send the id and unsubscribe set to true to stop. Each reply carries id, event (snapshot, diff, reset or error) and data with the same fields as the server-sent event. Only a complete page sequence advances the resume commit. Each subscription uses one live query slot.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#live-queries"
+        },
+        "operationId": "liveQueryWebSocket",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching to WebSocket."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Live queries over WebSocket",
+        "tags": [
+          "Views"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
     "/{ds}/mappings/{name}/run": {
       "post": {
         "description": "Runs the mapping over the file parts its sources name and the server's connections, and commits once. `mode=replace` replaces the constant graphs the mapping writes in that commit, and is `400` with code `mapping-graphs-unknown` for a template graph map. The commit message defaults to `mapping NAME (version V)`, and the mapping records the run.",
@@ -78703,6 +78758,14 @@
             }
           },
           {
+            "description": "Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.",
+            "in": "query",
+            "name": "provenance",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/defaultGraphUri"
           },
           {
@@ -78851,6 +78914,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.",
+            "in": "query",
+            "name": "provenance",
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "$ref": "#/components/parameters/defaultGraphUri"
@@ -79676,6 +79747,14 @@
             }
           },
           {
+            "description": "Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.",
+            "in": "query",
+            "name": "provenance",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/defaultGraphUri"
           },
           {
@@ -79824,6 +79903,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.",
+            "in": "query",
+            "name": "provenance",
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "$ref": "#/components/parameters/defaultGraphUri"

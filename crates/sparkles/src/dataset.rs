@@ -1736,6 +1736,7 @@ impl Dataset {
             pool: state.pool.clone(),
             algo_projections: Some(state.algo.clone()),
             views: Some(Arc::new(crate::handles::views::Source {
+                evaluated: None,
                 state: self.inner.reference.clone(),
             })),
             defaults_applied: true,
