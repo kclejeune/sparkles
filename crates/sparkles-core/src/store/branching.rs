@@ -2854,8 +2854,8 @@ impl Store {
     }
 
     /// A binding that dispatches a fork to a worker must check inherited
-    /// history on the caller thread. Persistent capture visits the immediate
-    /// parent, while memory history can follow the commit to its original owner.
+    /// history on the caller thread. A timestamp can resolve before several
+    /// forks, and branch info follows retired parents to a listed upstream.
     #[doc(hidden)]
     pub fn check_branch_create_caller(&self, name: &str, at: &At) -> Result<()> {
         let set = self.owned_set()?;
@@ -2870,11 +2870,18 @@ impl Store {
             source.resolve_in_seq(at, source.snapshot().commit, &crate::budgeted::Unlimited)
             && let Some(parent) = branch::inherited_commit(&error)
         {
-            self.check_branch_writer(set, parent.branch_id)?;
-            let owner = set.normalize(parent);
-            if owner.branch_id != parent.branch_id {
-                self.check_branch_writer(set, owner.branch_id)?;
+            // Follow every fork, including retired branches. Release the table
+            // before each writer check and bound the walk on a corrupt cycle.
+            let mut id = parent.branch_id;
+            let mut seen = HashSet::new();
+            while seen.insert(id) {
+                self.check_branch_writer(set, id)?;
+                let Some(from) = set.start_of(&set.table.lock(), id) else {
+                    return Ok(());
+                };
+                id = from.branch_id;
             }
+            return Err(Error::Corrupt("cycle in branch ancestry".into()));
         }
         Ok(())
     }

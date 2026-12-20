@@ -346,6 +346,62 @@ def test_branch_transaction_owner(tmp_path: Path, kind: str, operation: str) -> 
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+DEEP_FORK_CALL = r'''
+import sys
+import time
+from pathlib import Path
+from sparkles import Catalog, ConflictError
+
+path = Path(sys.argv[1])
+kind, operation = sys.argv[2:]
+with Catalog(path / "catalog") as cat:
+    ds = cat.create("wiki", kind=kind)
+    ds.branches.create("a")
+    a = ds.branch("a")
+    a.settings.retention.set(keep_commits=10)
+    a.update("INSERT DATA { <urn:first> <urn:p> 1 }")
+    first = a.head_commit.timestamp
+    time.sleep(0.002)  # Commit timestamps have millisecond resolution.
+    a.update("INSERT DATA { <urn:second> <urn:p> 2 }")
+    assert first != a.head_commit.timestamp
+    ds.branches.create("b", from_branch="a")
+    b = ds.branch("b")
+    b.settings.retention.set(keep_commits=10)
+    b.update("INSERT DATA { <urn:third> <urn:p> 3 }")
+    at = "time:" + first
+    if operation == "retired":
+        at = b.head_commit.seq
+        b.update("INSERT DATA { <urn:fourth> <urn:p> 4 }")
+    ds.branches.create("c", from_branch="b")
+    if operation == "retired":
+        ds.branches.delete("b", force=True, reparent=True)
+        assert ds.branches.get("c")["upstream"] == "a"
+
+    with a.transaction() as tx:
+        try:
+            ds.branches.create("early", from_branch="c", at=at)
+        except ConflictError as error:
+            assert "open transaction" in str(error)
+        else:
+            raise AssertionError("fork accepted the ancestor's transaction owner")
+        tx.update("INSERT DATA { <urn:continued> <urn:p> 5 }")
+    assert a.ask("ASK { <urn:continued> <urn:p> 5 }")
+    assert "early" not in [branch["name"] for branch in ds.branches.list()]
+'''
+
+
+@pytest.mark.parametrize("kind", ["mem", "persistent"])
+@pytest.mark.parametrize("operation", ["time", "retired"])
+def test_branch_transaction_deep_fork(tmp_path: Path, kind: str, operation: str) -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", DEEP_FORK_CALL, str(tmp_path), kind, operation],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 BROKEN_BRANCH_CALL = r'''
 import shutil
 import sys
