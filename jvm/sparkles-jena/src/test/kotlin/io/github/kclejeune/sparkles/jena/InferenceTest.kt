@@ -1,6 +1,5 @@
 package io.github.kclejeune.sparkles.jena
 
-import org.apache.jena.query.QueryExecException
 import org.apache.jena.riot.Lang
 import org.apache.jena.sparql.exec.QueryExec
 import org.apache.jena.sparql.util.Context
@@ -116,7 +115,12 @@ class InferenceTest {
                         assertThrows(SparklesInvalidException::class.java) { view.explain(people, invalid) }
                         assertThrows(SparklesInvalidException::class.java) { view.prepare(people, inference = invalid).use { it.executeSelect() } }
                     }
-                    assertThrows(QueryExecException::class.java) { view.explain("DESCRIBE <urn:a>") }
+                    val describe = "DESCRIBE <urn:a>"
+                    val graph = QueryExec.dataset(view).query(describe).describe()
+                    assertTrue(graph.contains(NodeFactory.createURI("urn:a"), RDF.type.asNode(), NodeFactory.createURI("urn:Person")))
+                    val inference = view.explain(describe).get("inference").asObject
+                    assertEquals("demand", inference.getString("mode"))
+                    assertEquals("rdfs-simple", inference.getString("profile"))
                 }
                 ds.reasoning().setQuerySetting(null)
                 assertNull(ds.reasoning().querySetting())
