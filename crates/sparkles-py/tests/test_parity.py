@@ -50,8 +50,12 @@ def _resolve(tree: ast.Module, name: str) -> None:
 
 # Keys whose Python binding is deliberately deferred.
 DEFERRED = {
+    "backup.inventory.check_visibility",
     "backup.repository.copy_to",
     "backup.repository.create_run",
+    "backup.repository.protected_versions",
+    "backup.repository.restore_protected",
+    "dataset.auto_compact",
     "evidence.project_validity",
     "evidence.reauthenticate",
     "evidence.reconcile_projection",

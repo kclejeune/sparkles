@@ -1335,23 +1335,3 @@ node = "planned: restore protected S3 versions"
 python = "planned: own a cancellable embedded compaction worker"
 jvm = "planned: own a cancellable embedded compaction worker"
 node = "planned: own a cancellable embedded compaction worker"
-
-["branches.merge_requests"]
-python = "planned: list branch merge requests"
-jvm = "planned: list branch merge requests"
-node = "planned: list branch merge requests"
-
-["branches.merge_request"]
-python = "planned: read a branch merge request"
-jvm = "planned: read a branch merge request"
-node = "planned: read a branch merge request"
-
-["branches.save_merge_request"]
-python = "planned: save a branch merge request revision or review"
-jvm = "planned: save a branch merge request revision or review"
-node = "planned: save a branch merge request revision or review"
-
-["branches.complete_merge_request"]
-python = "planned: publish the outcome of a branch merge request"
-jvm = "planned: publish the outcome of a branch merge request"
-node = "planned: publish the outcome of a branch merge request"

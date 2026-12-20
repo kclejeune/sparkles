@@ -68,6 +68,60 @@ fn worker_observes_settings_and_leases_and_releases_the_store_on_drop() -> Resul
 }
 
 #[test]
+fn rekey_can_release_the_scheduler_on_its_own_worker() -> Result<()> {
+    use sparkles::store::Snapshot;
+    use sparkles_core::guard::{
+        Candidate, CommitGuard, GuardMode, GuardStatus, Severity, ValidationSummary,
+    };
+    use std::sync::{Mutex, mpsc};
+
+    struct StopOnRekey {
+        worker: Mutex<Option<CompactionScheduler>>,
+        stopped: mpsc::Sender<()>,
+    }
+    impl CommitGuard for StopOnRekey {
+        fn check(&self, _: &Candidate<'_>) -> Result<ValidationSummary> {
+            Ok(ValidationSummary::empty(
+                GuardStatus::Passed,
+                GuardMode::Reject,
+                Severity::Violation,
+            ))
+        }
+        fn describe(&self) -> String {
+            "stop on rekey".into()
+        }
+        fn rekey(&self, _: &Snapshot, _: &Snapshot) {
+            let worker = self.worker.lock().unwrap().take().unwrap();
+            drop(worker);
+            self.stopped.send(()).unwrap();
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(Store::open(dir.path(), Default::default())?);
+    let (stopped, rx) = mpsc::channel();
+    let guard = Arc::new(StopOnRekey {
+        worker: Mutex::default(),
+        stopped,
+    });
+    store.set_guard(Some(guard.clone()));
+    *guard.worker.lock().unwrap() = Some(CompactionScheduler::start(store.clone(), options())?);
+    sparkles::sparql::update::update(
+        &store,
+        "INSERT DATA { <urn:s> <urn:p> 1 }",
+        &Default::default(),
+    )?;
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("rekey must return after dropping the worker");
+    until(|| Arc::strong_count(&store) == 1);
+    assert!(!store.compaction_measures().compacting);
+    assert_eq!(store.compaction_measures().delta_quads, 0);
+    store.set_guard(None);
+    drop(CompactionScheduler::start(store, options())?);
+    Ok(())
+}
+
+#[test]
 fn dropping_the_store_scheduler_cancels_a_paced_build() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = Arc::new(Store::open(dir.path(), Default::default())?);

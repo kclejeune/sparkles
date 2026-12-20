@@ -2750,12 +2750,15 @@ async fn protected_inventory_recovers_shadowed_versions_without_overwriting() {
     run("restore-protected", &dry, 2);
     assert!(!target.exists());
     run("restore-protected", &restore, 0);
-    assert!(
-        sparkles::Dataset::open(&target)
+    let recovered = sparkles::Dataset::open(&target).unwrap();
+    assert_eq!(
+        recovered.dataset_id(),
+        sparkles::Dataset::open(home.join("original"))
             .unwrap()
-            .ask("ASK { <urn:good> <urn:p> 7 }")
-            .unwrap()
+            .dataset_id()
     );
+    assert!(recovered.ask("ASK { <urn:good> <urn:p> 7 }").unwrap());
+    drop(recovered);
     run("restore-protected", &restore, 1);
     run("check-protected", &check(), 2);
     std::fs::write(&file, b"{}").unwrap();

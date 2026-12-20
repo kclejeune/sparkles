@@ -7724,7 +7724,10 @@ unqualified `sparkles:admin` scope. The repository must use S3 Object Lock.
 | `POST /$/repositories/{repo}/protected/{backup}/restore` | Accepts `{"inventory": …, "target":"recovered"}` and returns a cancellable `202` restore task. The target must be a new dataset name. |
 
 POST bodies require `application/json` and fit within both 16 MiB and the
-admin body limit. The inventory records format 1, repository and backup IDs,
+admin body limit. Export reserves room for a compact restore request with a
+64-character target name. An inventory that cannot fit returns `413 inventory-too-large`.
+A missing manifest or manifest version returns `404 no-such-backup`.
+The inventory records format 1, repository and backup IDs,
 the backup name, the manifest version and stored SHA-256 digest, and a map of
 blob IDs to version IDs. Checking verifies the pinned manifest, exact blob set
 and retention metadata without downloading blob contents. Restore reads the

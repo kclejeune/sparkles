@@ -64782,7 +64782,7 @@
     },
     "/$/repositories/{repo}/protected/{backup}": {
       "get": {
-        "description": "Save the inventory outside the repository while the current backup is trusted.",
+        "description": "Save the inventory outside the repository while the current backup is trusted. Export reserves room for a compact restore request within the admin body limit and 16 MiB.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-routes"
         },
@@ -64814,6 +64814,9 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
           },
           "422": {
             "$ref": "#/components/responses/Unprocessable"

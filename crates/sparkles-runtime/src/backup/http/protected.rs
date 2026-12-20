@@ -1,6 +1,7 @@
 //! Server-admin recovery using only the versions named by an external inventory.
 use super::*;
 use axum::extract::Request;
+use sparkles::sparql::results::LimitedWriter;
 use sparkles_backup::{CheckLevel, Ctl, ProtectedVersions};
 
 #[derive(serde::Deserialize)]
@@ -59,7 +60,36 @@ pub(super) async fn export(State(st): St, Path((repo, name)): Path<(String, Stri
     let _admission = b.admit()?;
     let r = b.open_repo(&repo).await?;
     let pins = r.protected_versions(&name, &Ctl::default()).await?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(pins)).into_response())
+    export_response(&pins, st.limits.max_admin_body_bytes)
+}
+
+fn export_response(pins: &ProtectedVersions, admin_limit: Option<u64>) -> Res {
+    // Reserve the compact restore envelope, including the longest legal
+    // dataset name (64 ASCII bytes, none requiring JSON escapes).
+    const ENVELOPE: u64 = br#"{"inventory":,"target":""}"#.len() as u64 + 64;
+    let limit = admin_limit
+        .unwrap_or(u64::MAX)
+        .min(ProtectedVersions::MAX_BYTES);
+    let mut out = LimitedWriter::new(Vec::new(), Some(limit.saturating_sub(ENVELOPE)), None);
+    serde_json::to_writer(&mut out, pins).map_err(|e| {
+        if e.is_io() {
+            code_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "inventory-too-large",
+                format!("the inventory and restore envelope exceed the {limit}-byte request limit"),
+            )
+        } else {
+            Fail::from(BackupError::internal(e.to_string()))
+        }
+    })?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        out.into_inner(),
+    )
+        .into_response())
 }
 
 pub(super) async fn check(
@@ -112,4 +142,32 @@ pub(super) async fn restore(
         Some((inventory, admission)),
     )
     .await
+}
+
+#[test]
+fn protected_export_reserves_restore_bytes_at_both_limits() {
+    let mut pins = ProtectedVersions {
+        format: 1,
+        repository_id: Default::default(),
+        name: "good".into(),
+        backup_id: Default::default(),
+        manifest: "v\"1".into(),
+        manifest_sha256: "0".repeat(64),
+        blobs: Default::default(),
+    };
+    let target = "x".repeat(64);
+    assert!(crate::state::valid_name(&target));
+    for admin in [Some(1024_u64), None] {
+        let limit = admin.unwrap_or(16 << 20) as usize;
+        let size = serde_json::to_vec(&json!({"inventory": pins, "target": target}))
+            .unwrap()
+            .len();
+        // Only the byte count matters here. Pad the serialized field up to
+        // the exact limit without depending on a particular bucket layout.
+        pins.manifest.push_str(&"a".repeat(limit - size));
+        assert!(export_response(&pins, admin).is_ok());
+        pins.manifest.push('x');
+        let err = export_response(&pins, admin).unwrap_err();
+        assert_eq!(err.0.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
 }

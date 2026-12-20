@@ -1073,8 +1073,8 @@ impl Store {
         let since = |ms: i64| (ms != NONE).then(|| now.saturating_sub(ms).max(0) as u64);
         // a linked branch counts its own changes, those since its starting commit, for
         // the delta-size triggers: the delta it inherited is not its to compact away
-        let inherited = snap.generation.linked().map_or(0, |l| {
-            (l.base_delta.inserts() + l.base_delta.deletes()) as u64
+        let (inherited_inserts, inherited_deletes) = snap.generation.linked().map_or((0, 0), |l| {
+            (l.base_delta.inserts() as u64, l.base_delta.deletes() as u64)
         });
         CompactionMeasures {
             generation: snap.generation.name.clone(),
@@ -1082,9 +1082,9 @@ impl Store {
             head: snap.commit,
             base_quads: snap.generation.meta.quads,
             delta_quads: ((snap.delta.inserts() + snap.delta.deletes()) as u64)
-                .saturating_sub(inherited),
-            delta_inserts: snap.delta.inserts() as u64,
-            delta_deletes: snap.delta.deletes() as u64,
+                .saturating_sub(inherited_inserts + inherited_deletes),
+            delta_inserts: (snap.delta.inserts() as u64).saturating_sub(inherited_inserts),
+            delta_deletes: (snap.delta.deletes() as u64).saturating_sub(inherited_deletes),
             delta_bytes: delta_bytes(&snap.delta)
                 + snap.generation.dvocab.with(|v| v.bytes()) as u64,
             wal_bytes: self.wal_bytes(),

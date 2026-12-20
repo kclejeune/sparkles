@@ -116,7 +116,10 @@ impl Drop for CompactionScheduler {
         self.cancel.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
-            if worker.join().is_err() {
+            // A commit guard may release the scheduler in rekey, on this
+            // worker under the writer lock. Let that publication return
+            // normally and the cancellation flag end the worker loop.
+            if worker.thread().id() != thread::current().id() && worker.join().is_err() {
                 tracing::error!("automatic compaction worker panicked");
             }
         }

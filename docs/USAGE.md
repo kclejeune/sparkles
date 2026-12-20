@@ -2437,7 +2437,9 @@ Embedded Rust applications opt in with
 `CompactionScheduler::start(store.clone(), options)?` for an `Arc<Store>`.
 Both `CompactionScheduler` and `AutoCompactionOptions` are in `sparkles::store`.
 The worker keeps the dataset open and checks it once per second. Dropping
-the guard cancels any build and joins the thread. Set `options.policy`,
+the guard cancels any build and joins the thread. When a guard callback
+drops the scheduler on its own worker, the thread exits after publication.
+Set `options.policy`,
 `options.threads` and `options.io_bytes_per_sec` before starting it. A disabled
 base policy keeps the worker idle even if the dataset enables compaction.
 
@@ -2693,8 +2695,10 @@ The inventory is JSON and may occupy up to 16 MiB. The check and
 `restore-protected --dry-run` verify version metadata and report shadowed
 keys. They exit with 0 when all versions are current, 2 for shadowed keys
 and 1 on error. Restore verifies the contents and publishes the dataset or
-complete run in an absent or empty directory. The [admin routes](API.md#protected-s3-versions)
-can recover a single dataset under a new name.
+complete run in an absent or empty directory. Offline `restore-protected`
+uses `Identity::Auto` and preserves the original dataset ID. A backup of a
+selected branch gets a new ID. The [admin routes](API.md#protected-s3-versions)
+recover a single dataset under a new name and always assign a new ID.
 
 ### Encrypted repositories
 

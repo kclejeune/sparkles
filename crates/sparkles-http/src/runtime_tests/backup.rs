@@ -3422,6 +3422,18 @@ async fn protected_inventory_recovers_pinned_objects_only() {
     let path = "/$/repositories/test/protected/good";
     let check = format!("{path}/check");
     let restore = format!("{path}/restore");
+    expect(
+        &call(
+            &s.app,
+            "GET",
+            "/$/repositories/test/protected/absent",
+            admin,
+            J::Null,
+        )
+        .await,
+        StatusCode::NOT_FOUND,
+        "no-such-backup",
+    );
     let r = call(&s.app, "GET", path, admin, J::Null).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.headers["cache-control"], "no-store");

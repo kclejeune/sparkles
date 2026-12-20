@@ -919,7 +919,9 @@ additional work on commit. The status reports the same threshold the scheduler
 uses. Quiet-host measurements remain under item 14.
 
 An embedded Rust host explicitly starts a [scheduler](../USAGE.md#automatic-compaction)
-for a dataset or shared store. Its guard owns one worker and joins it on drop.
+for a dataset or shared store. Its guard cancels and joins the worker on drop.
+A drop inside the worker's own rekey callback lets publication finish and
+the thread exit without joining itself.
 It shares the server's policy, retry delays, thread defaults, I/O pacing and
 store blockers. The server retains task admission and catalog scheduling.
 The catalog and sampling designs below were proposals.

@@ -3159,7 +3159,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Export protected S3 versions
-         * @description Save the inventory outside the repository while the current backup is trusted.
+         * @description Save the inventory outside the repository while the current backup is trusted. Export reserves room for a compact restore request within the admin body limit and 16 MiB.
          */
         get: operations["exportProtectedVersions"];
         put?: never;
@@ -27905,6 +27905,7 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["Unprocessable"];
             default: components["responses"]["Error"];
         };

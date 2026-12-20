@@ -588,20 +588,21 @@ pub(crate) async fn fetch(
     fetch_with_security(repo, name, meta, &security).await
 }
 
+pub(crate) fn missing(repo: &Repository, name: &str) -> BackupError {
+    BackupError::new(
+        Code::NoSuchBackup,
+        format!("no backup {name:?} in repository {}", repo.config.name),
+    )
+}
+
 pub(crate) async fn fetch_with_security(
     repo: &Repository,
     name: &str,
     meta: Option<&ObjectMeta>,
     security: &crate::security::Security,
 ) -> Result<(Manifest, ObjectMeta, bool)> {
-    let missing = || {
-        BackupError::new(
-            Code::NoSuchBackup,
-            format!("no backup {name:?} in repository {}", repo.config.name),
-        )
-    };
     if !valid_backup_name(name) {
-        return Err(missing());
+        return Err(missing(repo, name));
     }
     if let Some(meta) = meta {
         if security.encrypted() {
@@ -621,7 +622,7 @@ pub(crate) async fn fetch_with_security(
         .await
     {
         Ok(g) => g,
-        Err(object_store::Error::NotFound { .. }) => return Err(missing()),
+        Err(object_store::Error::NotFound { .. }) => return Err(missing(repo, name)),
         Err(e) => return Err(e.into()),
     };
     let meta = got.meta.clone();

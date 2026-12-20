@@ -235,7 +235,11 @@ impl Repository {
         let got = self
             .store
             .get_opts(&layout::manifest_key(name), opts)
-            .await?;
+            .await
+            .map_err(|error| match error {
+                object_store::Error::NotFound { .. } => manifest::missing(self, name),
+                other => other.into(),
+            })?;
         let actual = self.protected_version(&got, version)?;
         let (m, stored) = manifest::read_manifest(got, name, security).await?;
         if m.name != name || m.repository_id != self.id() {

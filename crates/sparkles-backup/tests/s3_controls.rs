@@ -463,7 +463,14 @@ async fn recover_shadowed_manifest_and_blob_without_removing_any_version() {
         .await
         .unwrap();
     let ctl = Ctl::default();
+    let missing = repo.protected_versions("absent", &ctl).await.unwrap_err();
+    assert_eq!(missing.code(), Code::NoSuchBackup);
+    assert_eq!(missing.http_status(), 404);
     let versions = repo.protected_versions("good", &ctl).await.unwrap();
+    let mut stale = versions.clone();
+    stale.manifest = "unknown-version".into();
+    let missing = stale.check_visibility(&repo, &ctl).await.unwrap_err();
+    assert_eq!(missing.code(), Code::NoSuchBackup);
     assert!(
         repo.shadowed_objects(&versions, &ctl)
             .await

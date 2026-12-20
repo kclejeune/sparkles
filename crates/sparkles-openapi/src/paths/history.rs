@@ -704,9 +704,9 @@ pub(super) fn backups(p: &mut Paths) {
             .ok("The report.", "TestReport");
 
         GET "/$/repositories/{repo}/protected/{backup}" => "exportProtectedVersions", "Export protected S3 versions"
-            .doc("Save the inventory outside the repository while the current backup is trusted.")
+            .doc("Save the inventory outside the repository while the current backup is trusted. Export reserves room for a compact restore request within the admin body limit and 16 MiB.")
             .ok("The external Object Lock inventory.", "ProtectedVersions")
-            .errors(&[400, 422]);
+            .errors(&[400, 413, 422]);
 
         POST "/$/repositories/{repo}/protected/{backup}/check" => "checkProtectedVersions", "Check an external Object Lock inventory"
             .doc("Verify the pinned manifest and retention metadata and list keys hidden by other versions or delete markers. The JSON body is limited to 16 MiB and the server admin body limit.")
