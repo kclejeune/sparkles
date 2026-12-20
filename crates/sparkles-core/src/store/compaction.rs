@@ -2286,8 +2286,8 @@ mod streaming_full {
         StatsCollector, StatsCredit, admit_vec_grow, round_pow2,
     };
     use crate::builder::{
-        BuildOptions, FEATURE_FSST_VOCAB, FORMAT_VERSION, INTERRUPT_EVERY, IndexMeta, InterruptFn,
-        Stats, VocabCodec, has_stats, now_rfc3339,
+        BuildOptions, FORMAT_VERSION, INTERRUPT_EVERY, IndexMeta, InterruptFn, Stats, VocabCodec,
+        has_stats, now_rfc3339,
     };
     use crate::index::PermWriter;
     use crate::vocab::{FC_BLOCK, Vocab, VocabWriter, fsst};
@@ -4431,7 +4431,7 @@ mod streaming_full {
         let max_vocab_key_bytes = push_state.max_vocab_key_bytes;
         let sparse_entries = push_state.sparse_entries;
         let sparse_keys_bytes = push_state.sparse_keys_bytes;
-        let sparse_wire_bytes = 24u64
+        let sparse_wire_bytes = (crate::vocab::IDX_HEADER as u64)
             .saturating_add(sparse_entries.saturating_mul(12))
             .saturating_add(sparse_keys_bytes);
         if let Err(abort) = vocab_writer_guard.try_admit(sparse_wire_bytes) {
@@ -4855,10 +4855,7 @@ mod streaming_full {
         drop(new_vocab);
         drop(new_vocab_guard);
 
-        let features: Vec<String> = match codec {
-            VocabCodec::Front => Vec::new(),
-            VocabCodec::Fsst => vec![FEATURE_FSST_VOCAB.into()],
-        };
+        let features = codec.features();
         let meta = IndexMeta {
             format_version: FORMAT_VERSION,
             features,

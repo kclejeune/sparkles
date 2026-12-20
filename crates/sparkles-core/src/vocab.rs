@@ -41,7 +41,9 @@ const ALL_KEYS: u32 = (1 << FC_BLOCK) - 1;
 
 /// Front-coded blocks per entry of the sparse index (`vocab.idx`).
 const IDX_BLOCKS: usize = 128;
-const IDX_MAGIC: &[u8; 8] = b"SPKVIDX1";
+const IDX_MAGIC_V1: &[u8; 8] = b"SPKVIDX1";
+const IDX_MAGIC: &[u8; 8] = b"SPKVIDX2";
+pub(crate) const IDX_HEADER: usize = 24 + 32;
 
 /// The number of indexes `i` in `0..n` for which `pred(i)` holds, when it holds for a
 /// prefix of them.
@@ -65,8 +67,8 @@ fn partition_point_by(n: usize, pred: impl Fn(usize) -> bool) -> usize {
 /// vocabulary on disk, one random read per step: 22 reads in 3 million terms, 28 in
 /// 200 million.
 ///
-/// The file is derived data, written next to the vocabulary when it is built. A
-/// generation without it (built by an older version) looks terms up without it.
+/// Both versions are required to agree with the mapped vocabulary. Version 2
+/// also binds all framed entries to a SHA-256 digest in the header.
 struct Sparse {
     /// the keys, one after another
     keys: Vec<u8>,
@@ -153,7 +155,7 @@ impl Sparse {
         let capacity = entries
             .len()
             .checked_mul(12)
-            .and_then(|n| n.checked_add(24))
+            .and_then(|n| n.checked_add(IDX_HEADER))
             .and_then(|n| n.checked_add(keys as usize))
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| crate::Error::invalid("sparse vocabulary index too large"))?;
@@ -162,51 +164,48 @@ impl Sparse {
         out.extend_from_slice(&(IDX_BLOCKS as u32).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        out.resize(IDX_HEADER, 0);
         for (off, key) in entries {
             out.extend_from_slice(&off.to_le_bytes());
             out.extend_from_slice(&(key.len() as u32).to_le_bytes());
             out.extend_from_slice(key);
         }
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(&out[IDX_HEADER..]);
+        out[24..IDX_HEADER].copy_from_slice(&digest);
         Ok(out)
     }
 
-    /// Read `vocab.idx` for a vocabulary of `blocks` front-coded blocks and `data_len`
-    /// data bytes. Index format 5 requires the file, so a missing one, or one that does
-    /// not describe this vocabulary, is [`crate::Error::Corrupt`].
-    fn read_with<C: BudgetControl>(
-        path: &Path,
-        blocks: usize,
-        data_len: u64,
-        control: &mut C,
-    ) -> crate::error::Result<crate::store::cold::Loaded<Sparse>> {
-        let start = control.used();
-        let bytes = match control.read_file(path) {
-            Ok(bytes) => bytes,
-            Err(crate::Error::Io(error)) => {
-                control.release(control.used() - start);
-                return Err(missing_index(path, &error));
-            }
-            Err(error) => return Err(error),
+    fn open<C: BudgetControl>(path: &Path, vocab: &Vocab, control: &mut C) -> Result<Option<Self>> {
+        let wire = Bytes::open(path, false).map_err(|error| match error {
+            crate::Error::Io(e) => missing_index(path, &e),
+            other => other,
+        })?;
+        let before = control.used();
+        let parse = |control: &mut C, retain| {
+            Self::parse(
+                wire.as_slice(),
+                vocab.num_blocks(),
+                vocab.data.as_slice().len() as u64,
+                Some(vocab),
+                retain,
+                control,
+            )
         };
-        let parsed = match Self::decode_with(&bytes, blocks, data_len, control) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                control.drop_vec(bytes);
-                control.release(control.used() - start);
-                return Err(error);
-            }
-        };
-        control.drop_vec(bytes);
-        match parsed {
-            Some(value) => Ok(crate::store::cold::Loaded {
-                value,
-                charge: control.used() - start,
-            }),
-            None => {
-                // The index that does not describe this vocabulary and all of its
-                // partial storage dropped before the refusal.
-                control.release(control.used() - start);
-                Err(mismatched_index(path))
+        match parse(control, true) {
+            Ok(Some(value)) => Ok(Some(value)),
+            result => {
+                // The failed decoder dropped all of its private storage. A
+                // bounded reader can still validate mapped entries in place.
+                control.release(control.used() - before);
+                match result {
+                    Err(crate::Error::BudgetExceeded(_)) if C::ACCOUNTS => {
+                        parse(control, false)?.ok_or_else(|| mismatched_index(path))?;
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                    _ => Err(mismatched_index(path)),
+                }
             }
         }
     }
@@ -223,6 +222,17 @@ impl Sparse {
         data_len: u64,
         control: &mut C,
     ) -> crate::error::Result<Option<Sparse>> {
+        Self::parse(buf, blocks, data_len, None, true, control)
+    }
+
+    fn parse<C: BudgetControl>(
+        buf: &[u8],
+        blocks: usize,
+        data_len: u64,
+        vocab: Option<&Vocab>,
+        retain: bool,
+        control: &mut C,
+    ) -> Result<Option<Sparse>> {
         let mut failure = None;
         macro_rules! admit {
             ($expression:expr) => {
@@ -238,42 +248,75 @@ impl Sparse {
         let value = (|| {
             let u32_at = |p: usize| Some(u32::from_le_bytes(buf.get(p..p + 4)?.try_into().ok()?));
             let u64_at = |p: usize| Some(u64::from_le_bytes(buf.get(p..p + 8)?.try_into().ok()?));
-            if buf.get(..8)? != IDX_MAGIC || u32_at(8)? as usize != IDX_BLOCKS {
+            if u32_at(8)? as usize != IDX_BLOCKS || u32_at(12)? != 0 {
                 return None;
             }
-            let n = u64_at(16)? as usize;
+            let n = usize::try_from(u64_at(16)?).ok()?;
             if n != blocks.div_ceil(IDX_BLOCKS) {
                 return None;
             }
+            let mut pos = match buf.get(..8)? {
+                magic if magic == IDX_MAGIC_V1 => 24,
+                magic if magic == IDX_MAGIC => {
+                    use sha2::{Digest, Sha256};
+                    let mut hash = Sha256::new();
+                    for chunk in buf.get(IDX_HEADER..)?.chunks(64 << 10) {
+                        admit!(control.check(0));
+                        hash.update(chunk);
+                    }
+                    if hash.finalize()[..] != buf[24..IDX_HEADER] {
+                        return None;
+                    }
+                    IDX_HEADER
+                }
+                _ => return None,
+            };
+            if n > (buf.len() - pos) / 12 {
+                return None;
+            }
             let (mut starts, mut offsets) = (Vec::new(), Vec::new());
-            admit!(control.reserve(&mut starts, n));
-            admit!(control.reserve(&mut offsets, n));
-            let hinted = admit!(control.filled(n.div_ceil(64)));
-            let warm_keys = admit!(control.filled(WARM_KEY_SLOTS));
+            let count = if retain { n } else { 0 };
+            admit!(control.reserve(&mut starts, count));
+            admit!(control.reserve(&mut offsets, count));
             let mut s = Sparse {
                 keys: Vec::new(),
                 starts,
                 offsets,
-                hinted,
-                warm_keys,
+                hinted: admit!(control.filled(count.div_ceil(64))),
+                warm_keys: admit!(control.filled(if retain { WARM_KEY_SLOTS } else { 0 })),
             };
-            let mut pos = 24;
-            for _ in 0..n {
+            let mut previous = None;
+            for group in 0..n {
                 admit!(control.check(0));
                 let off = u64_at(pos)?;
                 let len = u32_at(pos + 8)? as usize;
-                let key = buf.get(pos + 12..pos + 12 + len)?;
-                if off > data_len || s.offsets.last().is_some_and(|&o| o > off) {
+                let start = pos.checked_add(12)?;
+                pos = start.checked_add(len)?;
+                let key = buf.get(start..pos)?;
+                if off > data_len {
                     return None;
                 }
-                let unordered = if s.starts.is_empty() {
-                    false
-                } else {
-                    admit!(cold::compare_with(s.key(s.len() - 1), key, control))
-                        != std::cmp::Ordering::Less
-                };
-                if unordered {
+                if let Some((last, prior)) = previous
+                    && (off <= last || !admit!(cold::compare_with(prior, key, control)).is_lt())
+                {
                     return None;
+                }
+                previous = Some((off, key));
+                if let Some(vocab) = vocab {
+                    let block = group * IDX_BLOCKS;
+                    if off != vocab.block_offset(block) as u64
+                        || !admit!(cold::compare_with(
+                            vocab.block_first_at::<false>(block)?,
+                            key,
+                            control
+                        ))
+                        .is_eq()
+                    {
+                        return None;
+                    }
+                }
+                if !retain {
+                    continue;
                 }
                 s.starts.push(u32::try_from(s.keys.len()).ok()?);
                 if C::ACCOUNTS {
@@ -288,7 +331,6 @@ impl Sparse {
                     s.keys.extend_from_slice(key);
                 }
                 s.offsets.push(off);
-                pos += 12 + len;
             }
             (pos == buf.len()).then_some(s)
         })();
@@ -849,23 +891,6 @@ impl Vocab {
                 previous = Some(offset);
             }
         }
-        let before = control.used();
-        let sparse = match Sparse::read_with(
-            &dir.join("vocab.idx"),
-            blocks,
-            data.as_slice().len() as u64,
-            control,
-        ) {
-            Ok(loaded) => Some(loaded.value),
-            Err(Error::BudgetExceeded(_)) if C::ACCOUNTS => {
-                // The index is required on disk but not in memory: a budgeted
-                // reader that cannot hold it looks terms up through the offsets,
-                // which remains exact. Its failed decoder owns no surviving storage.
-                control.release(control.used() - before);
-                None
-            }
-            Err(error) => return Err(error),
-        };
         let prefetched = control.filled(blocks.div_ceil(64))?;
         let mut vocab = Vocab {
             data,
@@ -873,31 +898,13 @@ impl Vocab {
             len,
             first_iri: 0,
             first_triple: 0,
-            sparse,
+            sparse: None,
             prefetched,
             num: None,
             fsst: tables,
             max_block_bytes: std::sync::OnceLock::new(),
         };
-        // a cheap test that the index belongs to these files: its first and last data
-        // offsets (`sparkles check` compares every entry)
-        if let Some(sparse) = &vocab.sparse
-            && let Some(last) = sparse.len().checked_sub(1)
-            && (sparse.offsets[0] != vocab.block_offset(0) as u64
-                || sparse.offsets[last] != vocab.block_offset(last * IDX_BLOCKS) as u64)
-        {
-            if C::ACCOUNTS {
-                // The index and its owned storage drop with the refused vocabulary.
-                let sparse = vocab.sparse.take().unwrap();
-                let bytes = sparse.keys.capacity() as u64
-                    + sparse.starts.capacity() as u64 * 4
-                    + sparse.offsets.capacity() as u64 * 8
-                    + (sparse.hinted.len() + sparse.warm_keys.len()) as u64 * 8;
-                drop(sparse);
-                control.release(bytes);
-            }
-            return Err(mismatched_index(&dir.join("vocab.idx")));
-        }
+        vocab.sparse = Sparse::open(&dir.join("vocab.idx"), &vocab, control)?;
         if C::ACCOUNTS {
             // Type boundaries need one byte, not a reconstructed giant literal.
             vocab.first_iri = vocab.boundary_with(b'<', control)?;
@@ -3212,7 +3219,7 @@ fn write_sparse_index(dir: &Path, entries: &[(u64, Vec<u8>)]) -> Result<()> {
 /// `offsets` and `data`. The number of its entries when it matches, and otherwise what
 /// is wrong. Index format 5 requires the file, so a missing one, one that does not read
 /// as an index of this vocabulary and one that names other offsets or keys are all
-/// errors, and the open refuses the first two.
+/// errors, and the open refuses all three.
 pub(crate) fn verify_sparse_index(
     dir: &Path,
     offsets: &[usize],
@@ -3227,8 +3234,9 @@ pub(crate) fn verify_sparse_index(
         let b = g * IDX_BLOCKS;
         let mut pos = offsets[b];
         let first = crate::index::read_varint_checked(data, &mut pos)
+            .filter(|&shared| shared == 0)
             .and_then(|_| crate::index::read_varint_checked(data, &mut pos))
-            .and_then(|len| data.get(pos..pos + len as usize));
+            .and_then(|len| data.get(pos..pos.checked_add(usize::try_from(len).ok()?)?));
         if s.offsets[g] != offsets[b] as u64 || first != Some(s.key(g)) {
             return Err(format!(
                 "entry {g} does not name the offset and first key of block {b}"
@@ -6666,7 +6674,50 @@ mod tests {
         let n = idx.len();
         idx[n - 1] -= 1;
         std::fs::write(&path, &idx).unwrap();
-        assert!(verify().unwrap_err().contains("block 384"));
+        assert!(verify().unwrap_err().contains("not a sparse index"));
+        assert!(matches!(
+            Vocab::open(dir.path()),
+            Err(crate::Error::Corrupt(_))
+        ));
+        // A foreign but internally valid index must fail too, as must a
+        // version 1 index with no digest. Both have the right offsets.
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(&idx[IDX_HEADER..]);
+        idx[24..IDX_HEADER].copy_from_slice(&digest);
+        for legacy in [false, true] {
+            if legacy {
+                idx[..8].copy_from_slice(IDX_MAGIC_V1);
+                idx.drain(24..IDX_HEADER);
+            }
+            std::fs::write(&path, &idx).unwrap();
+            assert!(verify().unwrap_err().contains("block 384"));
+            assert!(matches!(
+                Vocab::open(dir.path()),
+                Err(crate::Error::Corrupt(_))
+            ));
+            let options = crate::history::HistoryOptions::default();
+            for limit in [4096, 1 << 20] {
+                let mut budget = crate::store::cold::ColdBudget::new(crate::history::ReadLimit {
+                    options: &options,
+                    memory: Some(limit),
+                    held: 0,
+                })
+                .unwrap();
+                assert!(matches!(
+                    Vocab::open_controlled(dir.path(), false, &mut budget),
+                    Err(crate::Error::Corrupt(_))
+                ));
+            }
+        }
+        *idx.last_mut().unwrap() += 1;
+        std::fs::write(&path, &idx).unwrap();
+        assert!(Vocab::open(dir.path()).is_ok());
+        idx[7] = b'9';
+        std::fs::write(&path, &idx).unwrap();
+        assert!(matches!(
+            Vocab::open(dir.path()),
+            Err(crate::Error::Corrupt(_))
+        ));
         std::fs::write(&path, b"junk").unwrap();
         assert!(verify().unwrap_err().contains("not a sparse index"));
         std::fs::remove_file(&path).unwrap();

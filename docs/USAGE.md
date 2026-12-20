@@ -2807,8 +2807,9 @@ and 2 when there are warnings only.
   `text.old` and set-aside catalogs produce warnings. Inspect ongoing work
   before removing anything.
 - A full vocabulary check validates every FSST suffix code. The sparse
-  `vocab.idx` must point to each block's offset and first key. An unusable
-  sparse index produces a warning because the server ignores it.
+  `vocab.idx` must match the offset and first key of each indexed block.
+  Both open and check reject a mismatch. Version 2 also verifies the digest
+  of all index entries. Version 1 remains readable.
 - The log reports version 0 for a headerless log and 1 for a version 1
   header. An unsupported header is an error. Trailing zero padding after a
   commit is [reserved space](#log-space-and-commit-durability).

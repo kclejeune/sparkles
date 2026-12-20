@@ -3,7 +3,9 @@
 //! compactions, changes it when asked, and is refused by name when its meta lists a
 //! feature this build does not read.
 
-use sparkles_core::builder::{BuildOptions, FEATURE_FSST_VOCAB, FORMAT_VERSION, VocabCodec};
+use sparkles_core::builder::{
+    BuildOptions, FEATURE_FSST_VOCAB, FEATURE_VOCAB_DIGEST, FORMAT_VERSION, VocabCodec,
+};
 use sparkles_core::check::{CheckOptions, Status, check};
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::QueryOptions;
@@ -118,11 +120,11 @@ fn an_fsst_vocabulary_answers_as_front_coding_does() {
     let g = &fsst.snapshot().generation;
     assert!(g.vocab.is_fsst());
     assert_eq!(g.meta.format_version, FORMAT_VERSION);
-    assert_eq!(g.meta.features, [FEATURE_FSST_VOCAB]);
+    assert_eq!(g.meta.features, [FEATURE_VOCAB_DIGEST, FEATURE_FSST_VOCAB]);
     let fg = &front.snapshot().generation;
     assert!(!fg.vocab.is_fsst());
     assert_eq!(fg.meta.format_version, FORMAT_VERSION);
-    assert!(fg.meta.features.is_empty());
+    assert_eq!(fg.meta.features, [FEATURE_VOCAB_DIGEST]);
     let size = |s: &Store| {
         std::fs::metadata(gen_dir(s).join("vocab.dat"))
             .unwrap()
@@ -197,6 +199,30 @@ fn an_fsst_vocabulary_answers_as_front_coding_does() {
     assert!(!gen_dir(&s).join("vocab.fsst").exists());
     drop(s);
     assert_clean(&fs);
+}
+
+#[test]
+fn a_damaged_sparse_digest_is_refused_before_lookup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let s = load(&root, Some(VocabCodec::Fsst));
+    let index = gen_dir(&s).join("vocab.idx");
+    drop(s);
+    let good = std::fs::read(&index).unwrap();
+    assert_eq!(&good[..8], b"SPKVIDX2");
+    for offset in [7, 24, good.len() - 1] {
+        let mut bad = good.clone();
+        bad[offset] ^= 0x40;
+        std::fs::write(&index, &bad).unwrap();
+        let err = Store::open(&root, StoreOptions::default()).err().unwrap();
+        assert!(err.to_string().contains("vocab.idx"), "{err}");
+        let report = check(&root, &CheckOptions { quick: true }).unwrap();
+        assert_eq!(report.status, Status::Error, "{}", report.to_text());
+        assert_eq!(std::fs::read(&index).unwrap(), bad);
+    }
+    std::fs::write(&index, good).unwrap();
+    drop(Store::open(&root, StoreOptions::default()).unwrap());
+    assert_clean(&root);
 }
 
 /// A generation that lists a feature this build does not know is refused with the

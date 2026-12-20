@@ -610,6 +610,18 @@ No code from another project is copied.
 
 ## Outcome
 
+Sparse index version 2 adds a 32-byte SHA-256 digest of the framed entries after
+the 24-byte header. Generations with a newly written vocabulary declare the
+required feature `vocab-idx-digest`. The reader checks both the digest and the offset and first
+key of every group against the mapped vocabulary. It checks the same group
+boundaries for version 1 and refuses other versions. A controlled open that
+cannot retain the sparse index verifies the mapped entries without keeping
+decoded keys. Cold-open measurements at both target scales remain part of 848.
+
+The two segmented replay tests for 849 use a compacted format 5 base with its
+cache off. A short segment fits the same cap that refuses a full segment. Both
+directions check caller allocation totals, durable bytes and the exact retry state.
+
 Phase 1, the first-release format cutoff of item 479, is built. `dataset.json` is
 written as `format` 2 with reader 5 or more, the generation index as format 5 with its
 feature list and a required `vocab.idx`, and every pre-release form is refused with the

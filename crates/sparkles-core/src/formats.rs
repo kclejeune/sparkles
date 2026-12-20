@@ -207,10 +207,10 @@ pub const INDEX: FileKind = FileKind {
 pub const VOCAB_INDEX: FileKind = FileKind {
     id: "vocab-index",
     files: "gen-*/vocab.idx",
-    marker: "magic `SPKVIDX1`",
+    marker: "magic `SPKVIDX1` or `SPKVIDX2`",
     class: Class::Primary,
-    writes: 1,
-    reads: &[1],
+    writes: 2,
+    reads: &[1, 2],
 };
 
 /// The FSST symbol tables of a generation's vocabulary (spec X11 Phase 2a), present
