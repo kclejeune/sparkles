@@ -10,6 +10,7 @@ use sparkles_reasoner::{Profile, ReasonOptions, Storage, materialize};
 const PREFIXES: &str = "
     PREFIX : <urn:ex:>
     PREFIX spk: <urn:x-sparkles:>
+    PREFIX spatial: <http://jena.apache.org/spatial#>
     PREFIX geo: <http://www.opengis.net/ont/geosparql#>
     PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
 ";
@@ -32,6 +33,10 @@ fn base(data: &str) -> Store {
 }
 
 fn derive(store: &Store, predicate: &str, storage: Storage) {
+    derive_count(store, predicate, storage, 1);
+}
+
+fn derive_count(store: &Store, predicate: &str, storage: Storage, expected: u64) {
     let rule = format!("[copy: (?s <urn:ex:source> ?v) -> (?s <{predicate}> ?v)]");
     let report = materialize(
         store,
@@ -42,7 +47,7 @@ fn derive(store: &Store, predicate: &str, storage: Storage) {
         },
     )
     .unwrap();
-    assert_eq!(report.inferred, 1);
+    assert_eq!(report.inferred, expected);
     if storage == Storage::Layer {
         assert!(store.snapshot().delta.is_empty());
         assert!(store.snapshot().derived_layer().is_some());
@@ -53,7 +58,7 @@ fn has(plan: &PlanInfo, op: &str) -> bool {
     plan.operator == op || plan.children.iter().any(|p| has(p, op))
 }
 
-fn run(store: &Store, q: &str, op: &str, patterns: bool, uses_index: bool) -> Vec<Vec<String>> {
+fn run(store: &Store, q: &str, op: &str, patterns: bool, expects_op: bool) -> Vec<Vec<String>> {
     let opts = QueryOptions {
         no_cache: true,
         optimizations: Some(Optimizations {
@@ -82,7 +87,7 @@ fn run(store: &Store, q: &str, op: &str, patterns: bool, uses_index: bool) -> Ve
     rows.sort();
     assert_eq!(
         has(result.plan(), op),
-        uses_index,
+        expects_op,
         "{q} yielded {rows:?} with plan {:#?}",
         result.plan()
     );
@@ -266,4 +271,130 @@ fn schema_predicate_pruning_requires_complete_tables() {
     };
     assert!(used(&snap.asserted()).is_some());
     assert!(used(&snap).is_none());
+}
+
+#[test]
+fn layer_only_predicate_statistics_count_distinct_terms() {
+    for storage in [Storage::Graph, Storage::Layer] {
+        let store = base(":a :source :x, :y . :b :source :x . :c :source :y .");
+        derive_count(&store, "urn:ex:q", storage, 4);
+        let stats = Dataset::from_store(store)
+            .stats(&Default::default())
+            .unwrap();
+        let q = stats
+            .predicates
+            .iter()
+            .find(|p| p.iri == "urn:ex:q")
+            .unwrap();
+        assert_eq!(
+            (q.count, q.distinct_subjects, q.distinct_objects),
+            (4, 3, 2),
+            "{storage:?}"
+        );
+    }
+}
+
+#[cfg(feature = "geo")]
+mod spatial_properties {
+    use super::*;
+    use sparkles_core::geo::GeoConfig;
+    use sparkles_core::sparql::{CursorOptions, FallbackPolicy, select_cursor};
+
+    fn check(q: &str, op: &str, expected: &str, stream: bool) {
+        for storage in [Storage::Graph, Storage::Layer] {
+            // The base geometry is close enough to compete in a limited nearby search.
+            let store = base(
+                r#"
+                :point :source "POINT(1 1)"^^geo:wktLiteral .
+                :g {
+                    :winner geo:hasGeometry :point .
+                    :other geo:hasGeometry :second .
+                    :second geo:asWKT "POINT(1.5 1.5)"^^geo:wktLiteral .
+                }
+            "#,
+            );
+            store
+                .enable_geo(GeoConfig {
+                    query_rewrite: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            derive(
+                &store,
+                "http://www.opengis.net/ont/geosparql#asWKT",
+                storage,
+            );
+            assert_eq!(store.wait_geo().unwrap().state.as_str(), "ready");
+            assert_eq!(run(&store, q, op, true, true), [[expected]], "{storage:?}");
+            if stream {
+                let mut cursor = select_cursor(
+                    store.snapshot(),
+                    &format!("{PREFIXES}{q}"),
+                    &QueryOptions {
+                        no_cache: true,
+                        ..Default::default()
+                    },
+                    &CursorOptions {
+                        batch_rows: 1,
+                        fallback: FallbackPolicy::RejectMaterialization,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let mut rows = Vec::new();
+                while let Some(batch) = cursor.next_batch().unwrap() {
+                    for i in 0..batch.len() {
+                        rows.push(
+                            batch.row(i).unwrap().values()[0]
+                                .as_ref()
+                                .unwrap()
+                                .to_string(),
+                        );
+                    }
+                }
+                assert_eq!(rows, [format!("<{expected}>")], "{storage:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn spatial_equals_matches_the_inferred_point() {
+        check(
+            r#"SELECT ?s { ?s spatial:equals "POINT(1 1)"^^geo:wktLiteral }"#,
+            "SpatialRelate",
+            "urn:ex:point",
+            true,
+        );
+    }
+
+    #[test]
+    fn rewritten_sf_within_matches_the_inferred_point() {
+        check(
+            r#"SELECT ?s { ?s geo:sfWithin "POLYGON((0 0, 1.2 0, 1.2 1.2, 0 1.2, 0 0))"^^geo:wktLiteral }"#,
+            "SpatialRelate",
+            "urn:ex:point",
+            true,
+        );
+    }
+
+    #[test]
+    fn within_box_finds_the_feature_with_inferred_geometry() {
+        check(
+            "SELECT ?s { ?s spatial:withinBox(0 0 1.2 1.2) }",
+            "SpatialPf",
+            "urn:ex:winner",
+            true,
+        );
+    }
+
+    #[test]
+    fn limited_nearby_prefers_the_feature_with_inferred_geometry() {
+        // Limited property functions use the eager nearest-first operator.
+        check(
+            "SELECT ?s { ?s spatial:nearby(1 1 100000 <http://www.opengis.net/def/uom/OGC/1.0/metre> 1) }",
+            "SpatialPf",
+            "urn:ex:winner",
+            false,
+        );
+    }
 }

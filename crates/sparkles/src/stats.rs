@@ -104,7 +104,7 @@ pub struct GraphCount {
 }
 
 /// A predicate's exact count and the distinct counts from its base statistics.
-/// A predicate confined to the delta has exact distinct counts there.
+/// Predicates confined to the delta or the derived layer have exact distinct counts.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -157,6 +157,32 @@ pub struct ServiceCacheCounts {
     pub misses: u64,
 }
 
+/// Count distinct subjects (PSO) or objects (POS) for a layer-only predicate.
+/// Skip each term's remaining rows so a large equality class need not expand
+/// all its subject-object pairs.
+fn distinct_terms(snap: &Snapshot, p: u64, perm: Perm) -> Result<u64> {
+    let hi = crate::index::pad(&[p], u64::MAX);
+    let mut count = 0;
+    let mut from = 0;
+    loop {
+        let mut next = None;
+        snap.scan_between(perm, [p, from, 0, 0], hi, |c| {
+            next = Some(match c {
+                crate::store::Chunk::Block(b, start, _) => b.key(start)[1],
+                crate::store::Chunk::Row(k) => k[1],
+            });
+            Ok(false)
+        })?;
+        let Some(term) = next else { break };
+        count += 1;
+        let Some(after) = term.checked_add(1) else {
+            break;
+        };
+        from = after;
+    }
+    Ok(count)
+}
+
 impl Dataset {
     /// The counts of the state `opts.at` names, or of the head.
     pub fn stats(&self, opts: &StatsOptions) -> Result<DatasetStats> {
@@ -196,8 +222,7 @@ impl Dataset {
                 break;
             }
         }
-        // Predicate counts are exact. Use the base's distinct counts when
-        // available and the delta's for predicates confined to the delta.
+        // Only predicates absent from both physical statistics need a scan.
         let mut preds: Vec<(u64, u64)> = Vec::new();
         for p in snap.distinct_first(Perm::Pso)? {
             preds.push((p, snap.count(Perm::Pso, &[p])?));
@@ -213,19 +238,22 @@ impl Dataset {
                 let (distinct_subjects, distinct_objects) =
                     if let Some(base) = gen_.stats.predicate(p) {
                         (base.distinct_subjects, base.distinct_objects)
+                    } else if let Some(d) = snap.delta.predicate(p) {
+                        (d.distinct_subjects, d.distinct_objects)
                     } else {
-                        snap.delta
-                            .predicate(p)
-                            .map_or((0, 0), |d| (d.distinct_subjects, d.distinct_objects))
+                        (
+                            distinct_terms(snap, p, Perm::Pso)?,
+                            distinct_terms(snap, p, Perm::Pos)?,
+                        )
                     };
-                PredicateCount {
+                Ok(PredicateCount {
                     iri: term(p).unwrap_or_default(),
                     count,
                     distinct_subjects,
                     distinct_objects,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         // classes: distinct subjects typed with each class over every graph, as the
         // build statistics count them; after updates, from one ordered pass over
         // POS[rdf:type], where a subject typed in several graphs counts once

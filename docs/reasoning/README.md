@@ -123,6 +123,8 @@ A warm incremental cache can maintain explicit links across class splits
 and merges. Programs that derive equality may require expanded proofs.
 SHACL-AF, generated default geometries, retained witnesses and signed
 inference deltas require graph storage.
+The indexes for explicit `spk:vectorSearch` and full-text search cover
+only asserted triples in the base and delta.
 
 #### DL-safe SWRL rules
 

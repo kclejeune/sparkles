@@ -299,6 +299,11 @@ pub(crate) fn indexed<'a>(
     snap: &'a Snapshot,
     preds: &[Id],
 ) -> Option<(&'a GeoView, &'a Arc<GeoBase>)> {
+    // The spatial index covers assertions only. Scan the visible predicates
+    // when the snapshot can also supply inferred geometries.
+    if snap.derived_layer().is_some() {
+        return None;
+    }
     let view = snap.geo.as_deref()?;
     let base = view.usable()?;
     let lat = wgs84_lat(snap);
