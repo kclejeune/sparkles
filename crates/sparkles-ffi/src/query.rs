@@ -623,8 +623,7 @@ impl FfiQuery {
                 let cursor =
                     crate::FfiSelectCursor::new(*cursor, self.labels.clone(), self.cancel.clone());
                 let variables = cursor.variables();
-                // the batches share one dictionary, as an eager result's do
-                let mut table = TermTable::shared(&self.term_cache);
+                let mut table = TermTable::streaming(&self.term_cache, self.opts.max_memory_bytes);
                 let first = cursor.fill(first_rows, Some(&mut table))?;
                 // the timing of the work the first batch did, which is the whole query's
                 // when the batch ends the rows
@@ -646,7 +645,6 @@ impl FfiQuery {
             }
             sparkles::sparql::QueryExecution::Graph(cursor) => {
                 let kind = FfiQueryKind::from(cursor.kind());
-                // the batches share one dictionary, as an eager result's do
                 let mut st = State {
                     rows: Rows::Graph(
                         Box::new(GraphRows {
@@ -654,7 +652,7 @@ impl FfiQuery {
                             batch: None,
                             row: 0,
                         }),
-                        TermTable::shared(&self.term_cache),
+                        TermTable::streaming(&self.term_cache, self.opts.max_memory_bytes),
                     ),
                     pos: 0,
                 };
@@ -700,7 +698,7 @@ impl FfiQuery {
         }))
     }
 
-    /// The next batch of up to `max_rows` rows (fewer when the batch reaches 1 MiB). Only
+    /// The next batch of up to `max_rows` rows, possibly fewer under a memory budget. Only
     /// a completed batch is delivered. Cancellation or decoding errors end the result.
     pub fn next_batch(&self, max_rows: u32) -> FfiResult<Delivery<Batch>> {
         let _timer = NanosGuard::new(&self.native_nanos);
