@@ -383,8 +383,13 @@ fn deleting_the_branch_under_a_reading_cursor_fails_or_reads_all() {
         }
     }
     match failed {
-        // the deleted segment files are gone
-        Some(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
+        // The pager translates a missing pinned segment into a conflict.
+        Some(Error::Conflict(reason)) => {
+            assert!(
+                reason.contains("a pinned history segment was deleted"),
+                "{reason}"
+            );
+        }
         Some(e) => panic!("{e}"),
         None => assert_eq!(answer, expected, "rows went missing without an error"),
     }

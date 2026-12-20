@@ -385,7 +385,22 @@ impl HistoryPages {
             }
             Ok(true)
         };
+        #[cfg(not(feature = "failpoints"))]
         let mut storage_check = check;
+        #[cfg(feature = "failpoints")]
+        let mut storage_check = {
+            let mut n = 0u64;
+            move || {
+                n += 1;
+                // Observe the same cadence as the direct history scan, but
+                // keep checking controls on every storage callback.
+                if n.is_multiple_of(256) {
+                    crate::store::history_query::observed_scan_check(n, q.deadline, check)
+                } else {
+                    check()
+                }
+            }
+        };
         let ro_ended = if let Some(reader) = &self.log.readonly {
             reader.page(
                 &mut self.ro,

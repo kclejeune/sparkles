@@ -5378,8 +5378,11 @@ impl Operator {
             mark(plan, &why);
             return;
         }
-        if self.info.counters.is_some() {
-            plan.operator.counters.clone_from(&self.info.counters);
+        if let Some(counters) = &self.info.counters {
+            // Map::clone_from builds a second tree before dropping the previous
+            // one. Release the previous pull's snapshot before copying this one.
+            plan.operator.counters = None;
+            plan.operator.counters = Some(counters.clone());
         }
         if !self.exists_work.is_empty() && self.info.actual_rows >= 0 {
             let (probed, per_row) = self

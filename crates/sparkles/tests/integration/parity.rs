@@ -455,6 +455,10 @@ fn entries() -> Vec<(&'static str, Entry)> {
                 .vector()
                 .projection("v", &Default::default(), &Control::none());
         }),
+        op!("selectTemporal", "evidence.project_validity", |ds| {
+            let view = any::<sparkles::access::PreparedView>();
+            view.project_validity(ds.store(), &any(), any(), &[], &any(), &mut any());
+        }),
         op!("getEvidenceSettings", "evidence.settings", |ds| {
             let _ = sparkles::evidence::settings(ds);
         }),

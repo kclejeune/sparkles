@@ -49,6 +49,25 @@ fn observe_history_check(n: u64, outcome: HistoryCheckOutcome, deadline: Option<
     }
 }
 
+/// Observe the storage callback itself, including the cursor's pause-aware check.
+#[cfg(feature = "failpoints")]
+pub(super) fn observed_scan_check(
+    n: u64,
+    deadline: Option<Instant>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    observe_history_check(n, HistoryCheckOutcome::Before, deadline);
+    let result = check();
+    let outcome = match &result {
+        Ok(()) => HistoryCheckOutcome::Passed,
+        Err(Error::Cancelled) => HistoryCheckOutcome::Cancelled,
+        Err(Error::Timeout) => HistoryCheckOutcome::Timeout,
+        Err(_) => HistoryCheckOutcome::OtherError,
+    };
+    observe_history_check(n, outcome, deadline);
+    result
+}
+
 /// One end of the range of commits a history query reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistoryBound {
@@ -318,20 +337,9 @@ impl ChangeLog {
                 return Ok(());
             }
             #[cfg(feature = "failpoints")]
-            observe_history_check(n, HistoryCheckOutcome::Before, q.deadline);
-            let result = q.check();
-            #[cfg(feature = "failpoints")]
-            observe_history_check(
-                n,
-                match &result {
-                    Ok(()) => HistoryCheckOutcome::Passed,
-                    Err(Error::Cancelled) => HistoryCheckOutcome::Cancelled,
-                    Err(Error::Timeout) => HistoryCheckOutcome::Timeout,
-                    Err(_) => HistoryCheckOutcome::OtherError,
-                },
-                q.deadline,
-            );
-            result
+            return observed_scan_check(n, q.deadline, || q.check());
+            #[cfg(not(feature = "failpoints"))]
+            q.check()
         };
         let unrecorded = self.scan(
             from,

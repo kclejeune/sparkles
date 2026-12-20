@@ -1689,7 +1689,6 @@ impl Tools<'_> {
                 let (response, count) =
                     render::owned_page(&page, &prefixes, format == Format::Json, &budget)
                         .map_err(|e| ctx.engine(e))?;
-                drop(page);
                 if let render::Paging::Cursor(id) = paging
                     && count > 0
                     && start + count < len
