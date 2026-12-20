@@ -53,7 +53,7 @@ fn owned_compact_pages_match_legacy_wire_caps_and_zero_width_shape() {
                                 vars: (result.kind == QueryKind::Select)
                                     .then(|| result.variables()),
                                 rows: if result.kind == QueryKind::Select {
-                                    RowSource::Solutions(result.rows_range(0..end).unwrap())
+                                    RowSource::Solutions(&result, 0..end)
                                 } else {
                                     RowSource::Triples(&result.triples()[..end])
                                 },
@@ -128,7 +128,7 @@ fn compact_page_real_refusal_and_final_clone_preserve_original_receiver() {
         commit: Some(3),
         query_type: "SELECT",
         vars: Some(result.variables()),
-        rows: RowSource::Solutions(result.rows().unwrap()),
+        rows: RowSource::Solutions(&result, 0..result.len()),
         more_beyond: false,
         total: Some(1),
         total_is_lower_bound: false,
@@ -250,7 +250,7 @@ fn owned_table_fits_exact_max_bytes_and_truncates_one_byte_below() {
         commit: Some(1),
         query_type: "SELECT",
         vars: Some(result.variables()),
-        rows: RowSource::Solutions(result.rows_range(0..result.len()).unwrap()),
+        rows: RowSource::Solutions(&result, 0..result.len()),
         more_beyond: false,
         total: Some(result.len()),
         total_is_lower_bound: false,
@@ -299,7 +299,7 @@ fn table_and_json_omit_commit_and_elapsed_ms_when_none() {
         commit: None,
         query_type: "SELECT",
         vars: Some(result.variables()),
-        rows: RowSource::Solutions(result.rows_range(0..1).unwrap()),
+        rows: RowSource::Solutions(&result, 0..1),
         more_beyond: true,
         total: Some(2),
         total_is_lower_bound: false,
@@ -335,4 +335,59 @@ fn table_and_json_omit_commit_and_elapsed_ms_when_none() {
     let ask_doc: serde_json::Value = serde_json::from_str(ask_js.as_str()).unwrap();
     assert!(ask_doc.get("commit").is_none(), "{ask_doc}");
     assert!(ask_doc.get("elapsedMs").is_none(), "{ask_doc}");
+}
+
+#[test]
+fn compact_select_decodes_only_the_visible_range_and_one_row_at_a_time() {
+    let store = Store::in_memory(StoreOptions::default());
+    let value = "z".repeat(32 << 10);
+    let query = format!(
+        "SELECT ?s WHERE {{ VALUES ?i {{ 0 {} }} BIND(IF(?i = 0, <urn:skip>, \"{value}\") AS ?s) }}",
+        "1 ".repeat(128)
+    );
+    let pool = QueryPool::new(64 << 20);
+    let result = sparql::query(
+        store.snapshot(),
+        &query,
+        &QueryOptions {
+            pool: Some(pool.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let budget = result.output_budget();
+    let native = budget.native_budget().unwrap();
+    let page = QueryPage {
+        paging: Paging::Legacy,
+        dataset: "ds",
+        commit: None,
+        query_type: "SELECT",
+        vars: Some(result.variables()),
+        rows: RowSource::Solutions(&result, 1..result.len()),
+        more_beyond: false,
+        total: None,
+        total_is_lower_bound: false,
+        offset: 1,
+        max_rows: 128,
+        max_bytes: 512,
+        max_chars: 24,
+        elapsed_ms: None,
+        reasoning: None,
+    };
+    let prefixes = Prefixes::new(&BTreeMap::new());
+    // Leave the result its original grant. A decoded page would need an
+    // additional granule while a single decoded row fits the existing one.
+    let blocker = pool.try_grant(pool.capacity() - pool.granted()).unwrap();
+    for json in [false, true] {
+        let compact = owned_page(&page, &prefixes, json, &native).unwrap();
+        assert!(!compact.as_str().contains("urn:skip"));
+        assert!(compact.as_str().contains("zzzz"));
+        assert!(compact.as_str().len() <= 512);
+    }
+    assert!(matches!(
+        result.rows_range(1..result.len()),
+        Err(Error::BudgetExceeded(_))
+    ));
+    drop((blocker, native, budget, result));
+    assert_eq!(pool.granted(), 0);
 }

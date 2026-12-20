@@ -33,7 +33,8 @@ use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::{G, O, S};
 use crate::sparql::ctx::{Charge, Ctx};
-use crate::sparql::exec::{PlanInfo, execute_materialized};
+use crate::sparql::cursor::collect_plan;
+use crate::sparql::exec::PlanInfo;
 use crate::sparql::expr::{Expr, Row, ebv, eval};
 use crate::sparql::geojoin::{SpatialKnnJoinSpec, SpatialKnnSpec};
 use crate::sparql::geopf::{ScanShape, number, scope_covers};
@@ -122,7 +123,7 @@ impl Runner<'_, '_> {
         }
         leaf.est = rows.len() as f64;
         leaf.kind = Kind::Values(batch);
-        let (input, info) = execute_materialized(self.ctx, &t)?;
+        let (input, info) = collect_plan(self.ctx, &t)?;
         let res = input.as_table();
         self.batches += 1;
         self.empty_batches += u64::from(res.is_empty());

@@ -260,6 +260,33 @@ fn authoring_consult_engine_context_always_disables_service() {
 }
 
 #[test]
+fn collected_columns_stay_charged_through_result_decoding() {
+    let store = sparkles_core::store::Store::in_memory(Default::default());
+    let shapes = crate::Shapes::default();
+    let (data, ids) =
+        crate::data::DataGraph::new(store.snapshot(), None, &[], &[], &shapes).unwrap();
+    let options = crate::ValidateOptions {
+        query_memory: Some(1 << 20),
+        ..Default::default()
+    };
+    let engine = crate::validate::Engine::new(&shapes, &data, ids, &options).unwrap();
+    let query =
+        sparkles_core::sparql::parse_query("SELECT ?x WHERE { VALUES ?x { 1 2 3 4 } }", None, &[])
+            .unwrap();
+    let (table, ctx) = engine.run_query(&query, &[]).unwrap();
+    let rows = table.len();
+    assert_eq!(rows, 4);
+    assert!(
+        crate::validate::Engine::fresh_result_term(&ctx, table.get(0, 0), "q1")
+            .unwrap()
+            .is_some()
+    );
+    let remaining = ctx.rows_within_budget(1);
+    drop(table);
+    assert!(ctx.rows_within_budget(1) >= remaining + rows);
+}
+
+#[test]
 fn a_query_result_keeps_the_blank_nodes_it_was_given_and_renames_its_own() {
     let store = sparkles_core::store::Store::in_memory(Default::default());
     let shapes = crate::Shapes::default();

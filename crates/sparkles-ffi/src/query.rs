@@ -1,7 +1,7 @@
 //! Prepared queries and their results (`FfiQuery`).
 
 use crate::Delivery;
-use crate::encode::{self, GraphKey, Item, MAX_BATCH_BYTES, Reader, RowWriter, TermTable};
+use crate::encode::{self, GraphKey, GraphWriter, Item, MAX_BATCH_BYTES, Reader, TermTable};
 use crate::error::{ErrorKind, FfiError, FfiResult};
 use crate::labels::Labels;
 use crate::read::Batch;
@@ -201,22 +201,19 @@ impl GraphRows {
 
 /// Write one quad as a row of four cells, the graph first.
 fn push_quad(
-    w: &mut RowWriter<'_, GraphKey>,
+    w: &mut GraphWriter<'_>,
     g: GraphNameRef<'_>,
     s: oxrdf::TermRef<'_>,
     p: oxrdf::TermRef<'_>,
     o: oxrdf::TermRef<'_>,
     label: &dyn Fn(&str) -> Option<Arc<str>>,
-) {
-    let gc = match g {
-        GraphNameRef::DefaultGraph => w.default_graph(GraphKey(None)),
-        GraphNameRef::NamedNode(n) => w.term_ref_cell(n.into(), label),
-        GraphNameRef::BlankNode(b) => w.term_ref_cell(b.into(), label),
+) -> sparkles::Result<()> {
+    let graph = match g {
+        GraphNameRef::DefaultGraph => None,
+        GraphNameRef::NamedNode(n) => Some(n.into()),
+        GraphNameRef::BlankNode(b) => Some(b.into()),
     };
-    let sc = w.term_ref_cell(s, label);
-    let pc = w.term_ref_cell(p, label);
-    let oc = w.term_ref_cell(o, label);
-    w.push_row(&[gc, sc, pc, oc]);
+    w.row([graph, Some(s), Some(p), Some(o)], label)
 }
 
 impl From<&sparkles::sparql::Timing> for Timing {
@@ -399,8 +396,9 @@ impl FfiQuery {
             Rows::Quads(r, table) => {
                 let (triples, quads) = (r.triples(), r.quads());
                 let n = triples.len() + quads.len();
-                let mut w = RowWriter::new(table, 4);
-                while st.pos < n && (w.rows() as usize) < max && w.bytes() < MAX_BATCH_BYTES {
+                let mut w = GraphWriter::new(table, 4);
+                w.admit(r.output_budget())?;
+                while st.pos < n && !w.full(max as u32) {
                     if self.cancel.load(Ordering::Relaxed) {
                         return Err(sparkles::Error::Cancelled.into());
                     }
@@ -424,14 +422,15 @@ impl FfiQuery {
                                 label,
                             )
                         }
-                    }
+                    }?;
                     st.pos += 1;
                 }
-                Ok(Delivery::plain(w.finish()))
+                Ok(w.finish()?)
             }
             Rows::Graph(rows, table) => {
-                let mut w = RowWriter::new(table, 4);
-                while (w.rows() as usize) < max && w.bytes() < MAX_BATCH_BYTES {
+                let mut w = GraphWriter::new(table, 4);
+                w.admit(rows.cursor.output_budget())?;
+                while !w.full(max as u32) {
                     if self.cancel.load(Ordering::Relaxed) {
                         return Err(FfiError::from(sparkles::Error::Cancelled));
                     }
@@ -456,13 +455,13 @@ impl FfiQuery {
                         q.predicate.as_ref().into(),
                         q.object.as_ref(),
                         label,
-                    );
+                    )?;
                     rows.row += 1;
                 }
                 if rows.done() {
                     rows.batch = None;
                 }
-                Ok(Delivery::plain(w.finish()))
+                Ok(w.finish()?)
             }
             // next_batch reads a cursor itself
             Rows::Cursor(..) => Ok(Delivery::plain(encode::empty_batch(0))),

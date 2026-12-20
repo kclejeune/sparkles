@@ -381,14 +381,15 @@ pub struct QueryPage<'a> {
 }
 
 pub enum RowSource<'a> {
-    Solutions(sparkles::sparql::output::OwnedRows),
+    /// Borrow the leased table. Only the row being formatted needs decoded cells.
+    Solutions(&'a sparkles::sparql::QueryResult, std::ops::Range<usize>),
     Triples(&'a [Triple]),
 }
 
 impl RowSource<'_> {
     fn len(&self) -> usize {
         match self {
-            RowSource::Solutions(r) => r.len(),
+            RowSource::Solutions(_, range) => range.len(),
             RowSource::Triples(t) => t.len(),
         }
     }
@@ -406,8 +407,8 @@ struct Row {
 fn render_rows(page: &QueryPage, prefixes: &Prefixes) -> Vec<Row> {
     let mut out = Vec::with_capacity(page.rows.len());
     match &page.rows {
-        RowSource::Solutions(rows) => {
-            for r in rows.iter() {
+        RowSource::Solutions(result, range) => {
+            for r in result.rows_range(range.clone()).unwrap().iter() {
                 let mut t = Terms::new(prefixes, page.max_chars);
                 let cells = r
                     .values()

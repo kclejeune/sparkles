@@ -263,6 +263,8 @@ impl TermBudget {
 
 pub struct TermTable<K> {
     index: hashbrown::HashMap<K, u32, FxBuildHasher>,
+    // The dictionary spans deliveries. Its backing retires before its own credit.
+    index_credit: Option<OutputReservation>,
     budget: Option<Arc<TermBudget>>,
     retained: usize,
     restart: bool,
@@ -273,6 +275,7 @@ impl<K> TermTable<K> {
     pub fn new(limit: usize) -> Self {
         Self {
             index: hashbrown::HashMap::default(),
+            index_credit: None,
             budget: None,
             retained: 0,
             restart: false,
@@ -315,6 +318,7 @@ impl<K> TermTable<K> {
         }
         self.release();
         self.index = hashbrown::HashMap::default();
+        self.index_credit = None;
         self.restart = true;
     }
 }
@@ -328,7 +332,7 @@ impl<K> Drop for TermTable<K> {
 /// The key of a term of a graph result, `None` for the default graph. It hashes as its
 /// borrowed form [`GraphProbe`] does, so a table is probed without a copy of the term.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GraphKey(pub Option<Term>);
+pub struct GraphKey(Option<OwnedTerm>);
 
 /// A borrowed [`GraphKey`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,13 +388,13 @@ impl Hash for GraphProbe<'_> {
 
 impl Hash for GraphKey {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        GraphProbe(self.0.as_ref().map(Term::as_ref)).hash(h)
+        GraphProbe(self.0.as_ref().map(|t| t.as_term().as_ref())).hash(h)
     }
 }
 
 impl hashbrown::Equivalent<GraphKey> for GraphProbe<'_> {
     fn equivalent(&self, key: &GraphKey) -> bool {
-        self.0 == key.0.as_ref().map(Term::as_ref)
+        self.0 == key.0.as_ref().map(|t| t.as_term().as_ref())
     }
 }
 
@@ -506,6 +510,7 @@ impl<K> Drop for RowWriter<'_, K> {
             // A refused batch has definitions the decoder never saw.
             self.table.release();
             self.table.index = hashbrown::HashMap::default();
+            self.table.index_credit = None;
             self.table.restart = true;
         }
     }
@@ -513,9 +518,13 @@ impl<K> Drop for RowWriter<'_, K> {
 
 use sparkles::sparql::output::{OutputBudget, OutputReservation, OwnedTerm};
 
-/// A SELECT has an actual query account, shared by eager and streamed rows.
-pub(crate) struct SelectWriter<'a> {
-    rows: RowWriter<'a, u64>,
+pub(crate) type SelectWriter<'a> = QueryWriter<'a, u64>;
+pub(crate) type GraphWriter<'a> = QueryWriter<'a, GraphKey>;
+
+/// Eager and streamed bindings use the same query account through delivery.
+pub(crate) struct QueryWriter<'a, K> {
+    rows: RowWriter<'a, K>,
+    budget: Option<OutputBudget>,
     credit: Option<OutputReservation>,
 }
 
@@ -534,14 +543,15 @@ fn grow<T>(
     credit.grow_to(credit.bytes() + (capacity * size_of::<T>()) as u64)?;
     buffer
         .try_reserve_exact(capacity - buffer.len())
-        .map_err(|_| sparkles::Error::invalid("cannot allocate SELECT buffer"))?;
+        .map_err(|_| sparkles::Error::invalid("cannot allocate query buffer"))?;
     credit.release_to(credit.bytes() - old as u64)
 }
 
-impl<'a> SelectWriter<'a> {
-    pub(crate) fn new(table: &'a mut TermTable<u64>, columns: u16) -> Self {
+impl<'a, K: Hash + Eq> QueryWriter<'a, K> {
+    pub(crate) fn new(table: &'a mut TermTable<K>, columns: u16) -> Self {
         Self {
             rows: RowWriter::new(table, columns),
+            budget: None,
             credit: None,
         }
     }
@@ -553,39 +563,8 @@ impl<'a> SelectWriter<'a> {
     pub(crate) fn admit(&mut self, budget: OutputBudget) -> sparkles::Result<()> {
         if self.credit.is_none() {
             self.credit = Some(budget.reserve(0)?);
+            self.budget = Some(budget);
         }
-        Ok(())
-    }
-
-    /// Write directly into the admitted cells, without a second row-sized vector.
-    pub(crate) fn row(
-        &mut self,
-        mut key: impl FnMut(usize) -> sparkles::Result<Option<u64>>,
-        mut decode: impl FnMut(usize, u64) -> sparkles::Result<Option<OwnedTerm>>,
-        label: &dyn Fn(&str) -> Option<Arc<str>>,
-    ) -> sparkles::Result<()> {
-        let credit = self.credit.as_mut().expect("admitted SELECT");
-        let w = &mut self.rows;
-        grow(&mut w.cells, usize::from(w.columns), credit)?;
-        for column in 0..usize::from(w.columns) {
-            let cell = if let Some(id) = key(column)? {
-                if let Some(i) = w.table.index.get(&id) {
-                    i + 1
-                } else if let Some(term) = decode(column, id)? {
-                    let mut bytes = 0usize;
-                    encode_term(&mut bytes, term.as_term(), label);
-                    grow(&mut w.terms, bytes, credit)?;
-                    write_term(&mut w.terms, term.as_term(), label);
-                    w.add(id)
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            w.cells.push(cell);
-        }
-        w.rows += 1;
         Ok(())
     }
 
@@ -605,20 +584,95 @@ impl<'a> SelectWriter<'a> {
     }
 }
 
-impl RowWriter<'_, GraphKey> {
-    /// The cell of a borrowed term of a graph result. The table is probed with the
-    /// borrowed term, and the term is copied only the first time the table meets it.
-    pub fn term_ref_cell(
-        &mut self,
-        t: TermRef<'_>,
-        label: &dyn Fn(&str) -> Option<Arc<str>>,
-    ) -> u32 {
-        if let Some(i) = self.table.index.get(&GraphProbe(Some(t))) {
-            return i + 1;
+impl<K: Hash + Eq> RowWriter<'_, K> {
+    fn reserve_key(&mut self, budget: &OutputBudget) -> sparkles::Result<()> {
+        let table = &mut self.table;
+        if table.index.len() < table.index.capacity() {
+            return Ok(());
         }
-        let term = t.into_owned();
-        write_term(&mut self.terms, &term, label);
-        self.add(GraphKey(Some(term)))
+        // hashbrown doubles the bucket array at its load limit. Admit both
+        // arrays and the control bytes, then settle to its actual allocation.
+        let old = table.index.allocation_size();
+        let extra = (old * 2).max(4 * (size_of::<(K, u32)>() + 1) + 32);
+        let credit = match &mut table.index_credit {
+            Some(credit) => credit,
+            None => table.index_credit.insert(budget.reserve(old as u64)?),
+        };
+        credit.grow_to((old + extra) as u64)?;
+        table
+            .index
+            .try_reserve(1)
+            .map_err(|_| sparkles::Error::invalid("cannot allocate query term dictionary"))?;
+        credit.release_to(table.index.allocation_size() as u64)
+    }
+}
+
+impl SelectWriter<'_> {
+    /// Write directly into the admitted cells, without a second row-sized vector.
+    pub(crate) fn row(
+        &mut self,
+        mut key: impl FnMut(usize) -> sparkles::Result<Option<u64>>,
+        mut decode: impl FnMut(usize, u64) -> sparkles::Result<Option<OwnedTerm>>,
+        label: &dyn Fn(&str) -> Option<Arc<str>>,
+    ) -> sparkles::Result<()> {
+        let credit = self.credit.as_mut().expect("admitted SELECT");
+        let w = &mut self.rows;
+        grow(&mut w.cells, usize::from(w.columns), credit)?;
+        for column in 0..usize::from(w.columns) {
+            let cell = if let Some(id) = key(column)? {
+                if let Some(i) = w.table.index.get(&id) {
+                    i + 1
+                } else if let Some(term) = decode(column, id)? {
+                    let mut bytes = 0usize;
+                    encode_term(&mut bytes, term.as_term(), label);
+                    grow(&mut w.terms, bytes, credit)?;
+                    write_term(&mut w.terms, term.as_term(), label);
+                    w.reserve_key(self.budget.as_ref().expect("admitted SELECT"))?;
+                    w.add(id)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            w.cells.push(cell);
+        }
+        w.rows += 1;
+        Ok(())
+    }
+}
+
+impl GraphWriter<'_> {
+    pub(crate) fn row(
+        &mut self,
+        cells: [Option<TermRef<'_>>; 4],
+        label: &dyn Fn(&str) -> Option<Arc<str>>,
+    ) -> sparkles::Result<()> {
+        let budget = self.budget.as_ref().expect("admitted graph");
+        let credit = self.credit.as_mut().expect("admitted graph");
+        let w = &mut self.rows;
+        grow(&mut w.cells, cells.len(), credit)?;
+        for cell in cells {
+            let slot = if let Some(i) = w.table.index.get(&GraphProbe(cell)) {
+                i + 1
+            } else {
+                w.reserve_key(budget)?;
+                let key = cell.map(|t| budget.copy_term(t)).transpose()?;
+                if let Some(term) = &key {
+                    let mut bytes = 0;
+                    encode_term(&mut bytes, term.as_term(), label);
+                    grow(&mut w.terms, bytes, credit)?;
+                    write_term(&mut w.terms, term.as_term(), label);
+                } else {
+                    grow(&mut w.terms, 1, credit)?;
+                    w.terms.push(DEFAULT_GRAPH);
+                }
+                w.add(GraphKey(key))
+            };
+            w.cells.push(slot);
+        }
+        w.rows += 1;
+        Ok(())
     }
 }
 

@@ -531,3 +531,58 @@ fn q1_q4_cancellation_and_tight_memory_budgets() {
         }
     }
 }
+
+#[test]
+fn count_minus_fuses_only_with_a_certain_user_key() {
+    let store = make_store(
+        "<urn:a> <urn:p> 1, 2 . <urn:b> <urn:p> 3 . <urn:b> <urn:q> 4, 5 .",
+        RdfFormat::Turtle,
+    );
+    for (pattern, fused, count) in [
+        ("?p <urn:p> ?v MINUS { ?p <urn:q> ?d }", true, 2),
+        (
+            "VALUES ?p { UNDEF <urn:b> } MINUS { ?p <urn:q> ?d }",
+            false,
+            1,
+        ),
+        (
+            "?p <urn:p> ?v MINUS { VALUES ?p { UNDEF <urn:b> } }",
+            false,
+            2,
+        ),
+    ] {
+        let text = format!("SELECT (COUNT(*) AS ?c) WHERE {{ {pattern} }}");
+        let expected = run_opt(
+            store.snapshot(),
+            &text,
+            Optimizations {
+                half_join_lower: false,
+                ..Optimizations::ALL
+            },
+        );
+        let result = run_opt(store.snapshot(), &text, Optimizations::ALL);
+        assert_eq!(sorted_rows(&result), sorted_rows(&expected));
+        assert_eq!(
+            has_op(result.plan(), "CountAntiJoin"),
+            fused,
+            "{:?}",
+            result.plan()
+        );
+        assert_eq!(result.table().get(0, 0).unwrap().as_i64(), count);
+        let query = format!("{PREFIXES}{text}");
+        let cursor = select_cursor(
+            store.snapshot(),
+            &query,
+            &QueryOptions::default(),
+            &CursorOptions {
+                batch_rows: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sorted_rows(&cursor.collect().unwrap()),
+            sorted_rows(&expected)
+        );
+    }
+}

@@ -1,5 +1,5 @@
 //! Fallible pull execution over a captured snapshot. Unsupported subtrees are
-//! explicit, lazy materialization barriers; the eager query API is unchanged.
+//! explicit, lazy materialization barriers. Collection requests the complete answer.
 
 use super::ctx::OwnedCharge;
 use super::expr::Expr;
@@ -22,6 +22,10 @@ use std::time::Instant;
 pub(super) mod binary;
 mod bind;
 mod cached;
+pub(super) mod collect;
+pub(super) use collect::collect_owned;
+pub(crate) use collect::collect_plan;
+pub use collect::collect_table;
 mod countjoin;
 mod distinct;
 mod expand;
@@ -2265,23 +2269,15 @@ pub fn query_execution_with_plan(
     cursor: &CursorOptions,
     mode: ExecutionMode,
 ) -> std::result::Result<QueryExecution, Box<super::Failed>> {
-    if mode != ExecutionMode::Eager {
-        return query_cursor_with_plan(snapshot, query, options, cursor);
-    }
     let started = Instant::now();
-    // The parser recurses once per bracket, and spargebra refuses a text with more than
-    // MAX_NESTING of them, which takes about 1.5 MiB. A thread with more stack left than
-    // that, such as a server worker, parses as the eager query APIs do. Measuring the text
-    // first would scan it a second time, which costs a small query about 0.5% of its
-    // instructions. A smaller thread measures the text and grows its stack to fit.
-    depth::with_parser_stack(query, move || {
-        let (parsed, unlisted) = super::parse_query_for(query, options)?;
-        let options: &QueryOptions = &unlisted;
+    depth::with_parser_stack(query, || {
+        let (parsed, options) = super::parse_query_for(query, options)?;
         let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
         let levels = depth::check_query(&parsed)?;
-        // the algebra is dropped on the stack sized for its depth
         depth::with_stack(levels, move || {
-            collected(snapshot, &parsed, levels, query, options, parse_ms)
+            deliver(
+                snapshot, &parsed, levels, query, &options, cursor, mode, started, parse_ms,
+            )
         })
     })
 }
@@ -2305,72 +2301,64 @@ pub fn query_execution_parsed_with_plan(
 ) -> std::result::Result<QueryExecution, Box<super::Failed>> {
     super::refuse_list_bindings(options)?;
     let levels = parsed.depth();
-    if mode != ExecutionMode::Eager {
-        return query_cursor_from_parsed(
+    depth::with_stack(levels, || {
+        deliver(
             snapshot,
             parsed.query(),
             levels,
             query,
             options,
             cursor,
+            mode,
             started,
             parse_ms,
-        );
-    }
-    depth::with_stack(levels, || {
-        collected(snapshot, parsed.query(), levels, query, options, parse_ms)
+        )
     })
 }
 
-/// The collected answer of `parsed`, as the eager query APIs give it.
-fn collected(
-    snapshot: Arc<Snapshot>,
-    parsed: &spargebra::Query,
-    levels: usize,
-    query: &str,
-    options: &QueryOptions,
-    parse_ms: f64,
-) -> std::result::Result<QueryExecution, Box<super::Failed>> {
-    let mut result = super::execute_query_with_plan(snapshot, parsed, options, parse_ms)?;
-    if result.kind == QueryKind::Select {
-        super::select_star_order(query, &mut result)?;
-    }
-    let depth = levels.max(result.plan().depth());
-    Ok(QueryExecution::Eager(Box::new(MaterializedResult {
-        result: Some(result),
-        depth,
-    })))
-}
-
+/// All response forms share preparation. A collected response consumes the
+/// prepared cursor at once. Only a resumable response retains the query text's
+/// variable order and the operator state between requests.
 #[allow(clippy::too_many_arguments)]
-fn query_cursor_from_parsed(
+fn deliver(
     snapshot: Arc<Snapshot>,
     parsed: &spargebra::Query,
     levels: usize,
     query: &str,
     options: &QueryOptions,
     cursor: &CursorOptions,
+    mode: ExecutionMode,
     started: Instant,
     parse_ms: f64,
 ) -> std::result::Result<QueryExecution, Box<super::Failed>> {
-    if cursor.batch_rows == 0 || cursor.batch_bytes == 0 {
+    let collected = mode == ExecutionMode::Eager;
+    if !collected && (cursor.batch_rows == 0 || cursor.batch_bytes == 0) {
         return Err(Error::invalid("cursor batch rows and bytes must be positive").into());
     }
-    let (where_cursor, spec, kind) = open_parsed_cursor_input(
-        snapshot,
-        parsed,
-        query,
-        options,
-        cursor,
-        None,
-        None,
-        None,
-        started,
-        parse_ms,
-        Some(levels),
-        None,
-    )?;
-    execution_of(where_cursor, spec, kind, query.len())
+    let planning = Instant::now();
+    // Only a resumable reader needs independently owned batch reservations.
+    let prepared =
+        super::prepare_query(snapshot, parsed, options, (!collected).then_some(started))?;
+    let plan_ms = planning.elapsed().as_secs_f64() * 1000.0;
+    let levels = levels.max(prepared.plan_depth);
+    depth::with_stack(levels, || {
+        if collected {
+            let mut result = prepared.collect(parsed, options, parse_ms, plan_ms)?;
+            if result.kind == QueryKind::Select {
+                super::select_star_order(query, &mut result)?;
+            }
+            let depth = levels.max(result.plan().depth());
+            return Ok(QueryExecution::Eager(Box::new(MaterializedResult {
+                result: Some(result),
+                depth,
+            })));
+        }
+        let kind = prepared.kind;
+        let (where_cursor, spec, kind) = from_prepared(
+            prepared, parsed, query, options, cursor, started, parse_ms, plan_ms, levels, kind,
+        )?;
+        execution_of(where_cursor, spec, kind, query.len())
+    })
 }
 
 /// Explicit execution of any query form. SELECT and graph output are pull
@@ -2382,6 +2370,16 @@ pub enum QueryExecution {
     Ask(Box<AskResult>),
 }
 impl QueryExecution {
+    /// Collect a fresh execution of any query form under its original budget.
+    /// A cursor which has already yielded results cannot recover its prefix.
+    pub fn collect(self) -> Result<QueryResult> {
+        match self {
+            Self::Select(cursor) => cursor.collect(),
+            Self::Graph(cursor) => cursor.collect(),
+            Self::Eager(result) | Self::Ask(result) => Ok(result.into_result()),
+        }
+    }
+
     pub fn kind(&self) -> QueryKind {
         match self {
             Self::Eager(r) => r.result().kind,
@@ -2950,6 +2948,12 @@ impl QueryCursor {
     }
 
     fn pull(&mut self, rows: usize) -> Result<Option<Buffer>> {
+        self.pull_demand(Some(rows))
+    }
+
+    /// No prefix is requested when collecting the cursor. A streaming pull
+    /// keeps its row cap even when its consumer asks for usize::MAX.
+    fn pull_demand(&mut self, rows: Option<usize>) -> Result<Option<Buffer>> {
         if self.status != CursorStatus::Open {
             return Ok(None);
         }
@@ -2957,7 +2961,22 @@ impl QueryCursor {
         let result: Result<Option<Buffer>> = depth::with_stack(self.depth, || {
             self.ctx.check()?;
             let root = self.root.as_mut().expect("an open cursor has an operator");
-            let mut batch = root.next(&self.ctx, &self.options, rows)?;
+            let mut batch = match rows {
+                None if root.whole_morsel
+                    && self.ctx.spill.is_none()
+                    && self.ctx.mem_limit == u64::MAX
+                    && self.ctx.grant().is_none()
+                    && self.ctx.source_preparation.is_none()
+                    && self.ctx.max_rows_produced == u64::MAX =>
+                {
+                    Some(root.collect_morsel(&self.ctx)?)
+                }
+                _ => root.next(
+                    &self.ctx,
+                    &self.options,
+                    rows.unwrap_or(self.options.batch_rows),
+                )?,
+            };
             if let (Some(b), Some(fill)) = (&batch, &mut self.fill)
                 && !fill.push(&b.table)
             {
@@ -3040,22 +3059,14 @@ impl QueryCursor {
                 "cannot collect a partially consumed or stopped cursor".into()
             })));
         }
-        let mut output = Buffer::new(&self.ctx, &self.variables.ids, 0)?;
-        while let Some(buffer) = self.pull(self.options.batch_rows)? {
-            let len = output
-                .table
-                .len
-                .checked_add(buffer.table.len)
-                .ok_or_else(|| Error::invalid("collected query row count overflow"))?;
-            let bytes = super::ctx::table_bytes(len, self.variables.ids.len())
-                .saturating_add(self.variables.ids.len() as u64 * 40 + 128);
-            output.charge.resize(bytes)?;
-            for (column, incoming) in output.table.cols.iter_mut().zip(&buffer.table.cols) {
-                column.reserve_exact(incoming.len());
-                column.extend_from_slice(incoming);
-            }
-            output.table.len = len;
-            output.reconcile()?;
+        // Pull already projects and fills bound variables. Keep the first
+        // buffer and its admission, including for a single-batch result.
+        let mut output = match self.pull_demand(None)? {
+            Some(batch) => batch,
+            None => Buffer::new(&self.ctx, &self.variables.ids, 0)?,
+        };
+        while let Some(buffer) = self.pull_demand(None)? {
+            merge::append(&self.ctx, &mut output, &buffer.table, 0..buffer.table.len)?;
         }
         let stats = self.stats();
         let plan = self.take_plan_info()?;
@@ -3161,6 +3172,12 @@ fn consuming_plan_info(
     if let Some(held) = held {
         exec::PreparedDiagnostics::attach(&mut info, held);
     }
+    if !ctx.should_redact_plan()
+        && let Some(counters) = &info.counters
+        && (counters.contains_key("spillPartitions") || counters.contains_key("spillPasses"))
+    {
+        info.description.push_str(" [partitioned to disk]");
+    }
     info.children = plans;
     Ok(info)
 }
@@ -3207,7 +3224,7 @@ pub(super) fn spilled_join(ctx: &Arc<Ctx>, node: Node, out: &mut Table) -> Resul
 /// input ended. The rows keep the order the plan claims for `node`, which an eager
 /// operator above may rely on. A context that was never shared, as some unit tests
 /// build, runs `node` whole, so every caller that executes a plan shares its context
-/// first, through query preparation, [`Ctx::into_shared`] or the [`exec::execute`]
+/// first, through query preparation, [`Ctx::into_shared`] or the [`collect_table`]
 /// facade (item 980).
 pub(super) fn pull<'ctx>(
     ctx: &'ctx Ctx,
@@ -3238,7 +3255,7 @@ fn pull_planned<'ctx>(
             false,
             "a LIMIT, ASK or EXISTS ran in a context that was never shared"
         );
-        let (rows, info) = exec::execute_materialized(ctx, node)?;
+        let (rows, info) = collect_plan(ctx, node)?;
         return Ok((rows, info, true));
     };
     let options = CursorOptions::default();
@@ -3257,9 +3274,15 @@ fn pull_planned<'ctx>(
         while out.table.len < want {
             match root.next(&shared, &options, want - out.table.len)? {
                 Some(batch) => {
-                    let rows = out.table.len + batch.table.len;
-                    ctx.check_output(rows, out.table.width())?;
-                    merge::append(&shared, &mut out, &batch.table, 0..batch.table.len)?;
+                    if out.table.len == 0 && want == usize::MAX {
+                        out = batch;
+                    } else {
+                        let rows = out.table.len + batch.table.len;
+                        if want != usize::MAX {
+                            ctx.check_output(rows, out.table.width())?;
+                        }
+                        merge::append(&shared, &mut out, &batch.table, 0..batch.table.len)?;
+                    }
                 }
                 None => break,
             }
@@ -3684,18 +3707,14 @@ enum State {
     /// An operator without a cursor implementation whose children are cursors, whose
     /// output it collects before its eager kernel runs.
     Fallback {
-        eager: Eager,
+        eager: Materialization,
         /// Scans among the inputs, which an eager scan reads straight into a table of
         /// the right size. The fallback holds its whole input either way.
         scans: Vec<Option<Node>>,
     },
-    /// A kernel that reads no children, run once into a charged answer that it serves
-    /// batch by batch. A bounded one is native under decision 2 of the X14 plan, and an
-    /// unbounded one runs only under `AllowMaterialization`.
-    Leaf(Eager),
-    /// An operator that is not a leaf and does not read its children as input tables,
-    /// so its whole subtree runs eagerly. The strict policy refuses it.
-    EagerSubtree(Eager),
+    /// A bounded leaf or explicit materialization barrier serves the
+    /// kernel's single charged answer over as many pulls as needed.
+    Materialized(Materialization),
     Blocking {
         node: Node,
         loaded: Option<Buffer>,
@@ -3731,13 +3750,13 @@ enum State {
 
 /// An eager kernel's node, its answer once it has run, and how far its consumer has
 /// read that answer.
-struct Eager {
+struct Materialization {
     node: Node,
     loaded: Option<Buffer>,
     at: usize,
 }
 
-impl Eager {
+impl Materialization {
     fn new(node: Node) -> Self {
         Self {
             node,
@@ -3749,6 +3768,12 @@ impl Eager {
     /// The next batch of at most `cap` rows of the loaded answer.
     fn serve(&mut self, ctx: &Arc<Ctx>, cap: usize) -> Result<Option<Buffer>> {
         let table = &self.loaded.as_ref().expect("a loaded eager answer").table;
+        // A bounded leaf often fits the first demand. Its answer is already
+        // projected, sorted and charged, so move that allocation to the parent.
+        if self.at == 0 && table.len != 0 && table.len <= cap {
+            self.at = table.len;
+            return Ok(self.loaded.take());
+        }
         let batch = copy_rows(ctx, table, self.at, cap)?;
         if let Some(batch) = &batch {
             self.at += batch.table.len;
@@ -3760,14 +3785,14 @@ impl Eager {
     fn served(&self) -> bool {
         self.loaded
             .as_ref()
-            .is_some_and(|loaded| self.at == loaded.table.len)
+            .map_or(self.at != 0, |loaded| self.at == loaded.table.len)
     }
 }
 
 /// The charged answer of an eager kernel that has just run, in the order its parents
 /// rely on. The kernel's plan, with its counters and `materializedRows`, becomes the
 /// operator's `info`, keeping the operator's time and the rows it has emitted.
-fn load_eager(
+fn load_materialization(
     ctx: &Arc<Ctx>,
     mut output: super::table::Materialized<'_>,
     mut info: PlanInfo,
@@ -3828,6 +3853,9 @@ fn load_eager(
 
 struct Operator {
     state: State,
+    /// A fresh, unrestricted scan or inner join tree can give its answer
+    /// directly to a collecting parent without retaining resumable batches.
+    whole_morsel: bool,
     exists_work: Box<[Arc<super::exists::Work>]>,
     children: Vec<Operator>,
     info: PlanInfo,
@@ -4867,6 +4895,18 @@ impl Operator {
         let bind_reuse = bind_reuse_admission
             .and_then(|admission| bind::Reuse::new(ctx, admission))
             .map(Box::new);
+        let whole_morsel = match &node.kind {
+            Kind::Scan(_) => true,
+            Kind::Project(_) => children.len() == 1 && children[0].whole_morsel,
+            Kind::Join {
+                algo: super::plan::JoinAlgo::Hash | super::plan::JoinAlgo::Merge,
+                ..
+            } => {
+                (merge.is_some() || binary.is_some())
+                    && children.iter().all(|child| child.whole_morsel)
+            }
+            _ => false,
+        };
         let state = if let Some(merge) = merge {
             State::Merge(Box::new(merge))
         } else if let Some(binary) = binary {
@@ -4919,18 +4959,12 @@ impl Operator {
             }
         } else if materializes && inputs {
             State::Fallback {
-                eager: Eager::new(node),
+                eager: Materialization::new(node),
                 scans,
             }
-        } else if materializes && node.children.is_empty() {
-            State::Leaf(Eager::new(node))
         } else if materializes {
-            debug_assert!(
-                !native,
-                "{} is native but runs its subtree",
-                node.operator()
-            );
-            State::EagerSubtree(Eager::new(node))
+            debug_assert!(!native || node.children.is_empty());
+            State::Materialized(Materialization::new(node))
         } else {
             match &node.kind {
                 Kind::Scan(spec) => State::Scan(Scan::new(spec.clone(), None)),
@@ -5023,6 +5057,7 @@ impl Operator {
         let ahead = (reads_ahead && matches!(state, State::Unary(_))).then(Box::default);
         Ok(Self {
             state,
+            whole_morsel,
             children,
             info,
             vars,
@@ -5072,6 +5107,7 @@ impl Operator {
                 "{} consumes all input under the memory budget before output",
                 node.operator()
             )),
+            whole_morsel: false,
             state: State::Blocking {
                 node,
                 loaded: None,
@@ -5217,10 +5253,12 @@ impl Operator {
             d.children
         };
         let children = match &self.state {
-            State::EagerSubtree(Eager { node, .. }) => described(node)
-                .into_iter()
-                .map(|c| eager(c, "inside an eager fallback subtree", true))
-                .collect(),
+            State::Materialized(Materialization { node, .. }) if !node.children.is_empty() => {
+                described(node)
+                    .into_iter()
+                    .map(|c| eager(c, "inside an eager fallback subtree", true))
+                    .collect()
+            }
             State::Scalar(node) if !node.children.is_empty() => described(node)
                 .into_iter()
                 .map(|c| eager(c, "read by its parent", false))
@@ -5292,8 +5330,7 @@ impl Operator {
             || matches!(
                 self.state,
                 State::Fallback { .. }
-                    | State::Leaf(_)
-                    | State::EagerSubtree(_)
+                    | State::Materialized(_)
                     | State::Binary(_)
                     | State::Group(_)
                     | State::Scalar(_)
@@ -5322,6 +5359,9 @@ impl Operator {
         plan.growing_state = self.growing;
         plan.operator.actual_rows = self.info.actual_rows;
         plan.operator.time_ms = self.info.time_ms;
+        if self.whole_morsel && self.done && plan.operator.sorted_on != self.info.sorted_on {
+            plan.operator.sorted_on.clone_from(&self.info.sorted_on);
+        }
         plan.complete = self.done;
         // A skipped operator never ran, and nor did anything its plan shows below it,
         // including the children that an eager kernel describes without operators.
@@ -5380,18 +5420,11 @@ impl Operator {
             }
         }
         match &self.state {
-            State::Fallback {
-                eager: Eager {
-                    loaded: Some(_), ..
-                },
-                ..
+            State::Fallback { eager, .. } | State::Materialized(eager)
+                if eager.loaded.is_some() || eager.at != 0 =>
+            {
+                update(&self.info, plan)
             }
-            | State::Leaf(Eager {
-                loaded: Some(_), ..
-            })
-            | State::EagerSubtree(Eager {
-                loaded: Some(_), ..
-            }) => update(&self.info, plan),
             State::Scalar(_) if self.done => {
                 for (info, plan) in self.info.children.iter().zip(&mut plan.children) {
                     update(info, plan);
@@ -5651,8 +5684,7 @@ impl Operator {
                     && !matches!(
                         self.state,
                         State::Fallback { .. }
-                            | State::Leaf(_)
-                            | State::EagerSubtree(_)
+                            | State::Materialized(_)
                             | State::Scalar(_)
                             | State::Counts { .. }
                             | State::Expand(_)
@@ -5675,6 +5707,71 @@ impl Operator {
             self.done = false;
         }
         result
+    }
+
+    /// Consume exactly one whole morsel from a fresh tree. The same scan
+    /// and join kernels serve the borrowed plan and an already opened cursor.
+    /// No predicate, bound range, slice or effectful operator is admitted here.
+    fn collect_morsel(&mut self, ctx: &Arc<Ctx>) -> Result<Buffer> {
+        debug_assert!(self.whole_morsel && self.rows == 0 && !self.done);
+        ctx.check()?;
+        let began = Instant::now();
+        let mut batch = match &self.state {
+            State::Scan(scan) => {
+                let mut output =
+                    exec::scan(ctx, &scan.spec, &self.vars, &self.order)?.into_lease_owned(ctx)?;
+                let charge = OwnedCharge::adopt(ctx, &mut output.lease)?;
+                Buffer {
+                    table: output.table,
+                    charge,
+                }
+            }
+            State::Unary(node) => {
+                let Kind::Project(vars) = &node.kind else {
+                    unreachable!()
+                };
+                let mut batch = self.children[0].collect_morsel(ctx)?;
+                batch.project(vars)?;
+                batch
+            }
+            State::Binary(_) | State::Merge(_) => {
+                let left = self.children[0].collect_morsel(ctx)?;
+                if left.table.is_empty() {
+                    self.children[1].mark_skipped(exec::LEFT_EMPTY);
+                    Buffer::new(ctx, &self.vars, 0)?
+                } else {
+                    let right = self.children[1].collect_morsel(ctx)?;
+                    let table = exec::join_noted(
+                        ctx,
+                        &left.table,
+                        &right.table,
+                        matches!(self.state, State::Merge(_)),
+                        &mut None,
+                    )?;
+                    let charge = OwnedCharge::new(ctx, capacity_bytes(&table))?;
+                    let mut joined = Buffer { table, charge };
+                    joined.project(&self.vars)?;
+                    joined
+                }
+            }
+            _ => unreachable!("only plain scan, projection and inner join morsels"),
+        };
+        ctx.check_rows(batch.table.len)?;
+        ctx.produced(batch.table.len)?;
+        self.rows = batch.table.len;
+        self.info.actual_rows = self.rows.min(i64::MAX as usize) as i64;
+        self.info.time_ms += began.elapsed().as_secs_f64() * 1000.0;
+        self.done = true;
+        self.release_finished();
+        ctx.check()?;
+        // The collected hash join may probe the opposite side. A collected
+        // parent uses only the order the materialized kernel actually kept.
+        self.order.clone_from(&batch.table.sorted);
+        if !ctx.should_redact_plan() {
+            self.info.sorted_on = self.order.iter().map(|&v| ctx.var_name(v)).collect();
+        }
+        batch.reconcile()?;
+        Ok(batch)
     }
 
     fn next_inner(
@@ -5715,6 +5812,10 @@ impl Operator {
                         });
                     }
                     let table = &loaded.as_ref().expect("loaded counts").table;
+                    if *at == 0 && table.len != 0 && table.len <= cap {
+                        self.done = true;
+                        return Ok(loaded.take());
+                    }
                     let batch = copy_rows(ctx, table, *at, cap)?;
                     if let Some(batch) = &batch {
                         *at += batch.table.len;
@@ -6106,7 +6207,7 @@ impl Operator {
                         let children = &mut self.children;
                         let mut collect = |i: usize| match &scans[i] {
                             Some(scan) => {
-                                let (output, info) = exec::execute_owned(ctx, scan)?;
+                                let (output, info) = collect_owned(ctx, scan)?;
                                 let table = &output.table;
                                 let child = &mut children[i];
                                 child.rows = table.len;
@@ -6121,7 +6222,7 @@ impl Operator {
                             exec::execute_with_inputs(ctx, &eager.node, self.rows, &mut collect)?;
                         // The child operators describe themselves.
                         info.children.clear();
-                        let buffer = load_eager(
+                        let buffer = load_materialization(
                             ctx,
                             output,
                             info,
@@ -6136,10 +6237,10 @@ impl Operator {
                     self.done = eager.served();
                     batch
                 }
-                State::Leaf(eager) | State::EagerSubtree(eager) => {
+                State::Materialized(eager) => {
                     if eager.loaded.is_none() {
-                        let (output, info) = exec::execute_owned(ctx, &eager.node)?;
-                        let buffer = load_eager(
+                        let (output, info) = collect_owned(ctx, &eager.node)?;
+                        let buffer = load_materialization(
                             ctx,
                             output,
                             info,
@@ -6400,7 +6501,14 @@ fn collect_operator_into(
     input: &mut Buffer,
 ) -> Result<()> {
     while let Some(batch) = child.next(ctx, options, options.batch_rows)? {
-        merge::append(ctx, input, &batch.table, 0..batch.table.len)?;
+        if input.table.len == 0
+            && input.table.vars == batch.table.vars
+            && input.table.sorted == batch.table.sorted
+        {
+            *input = batch;
+        } else {
+            merge::append(ctx, input, &batch.table, 0..batch.table.len)?;
+        }
     }
     Ok(())
 }
@@ -7290,6 +7398,156 @@ mod tests {
             let first = Id::from_i64(1).unwrap();
             assert_eq!(out.table.get(0, 0), first);
         }
+    }
+
+    #[test]
+    fn collected_scan_join_uses_whole_morsels_and_keeps_the_row_limit() {
+        use crate::io::Source;
+        use crate::store::Store;
+        let db = Store::in_memory(Default::default());
+        db.load(&[Source::from_bytes(
+            b"<urn:a> <urn:p> 1, 2 ; <urn:q> 3, 4 . <urn:b> <urn:p> 5 ; <urn:q> 6 .".to_vec(),
+            oxrdfio::RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+        db.compact().unwrap();
+        let text = "SELECT ?b ?a WHERE { ?s <urn:p> ?a ; <urn:q> ?b }";
+        let options = QueryOptions {
+            no_cache: true,
+            optimizations: Some(crate::sparql::Optimizations::NONE),
+            ..Default::default()
+        };
+        let one = CursorOptions {
+            batch_rows: 1,
+            ..Default::default()
+        };
+        let mut cursor = select_cursor(db.snapshot(), text, &options, &one).unwrap();
+        assert!(
+            cursor.root.as_ref().unwrap().whole_morsel,
+            "{:?}",
+            cursor.plan()
+        );
+        assert_eq!(cursor.pull_demand(None).unwrap().unwrap().table.len, 5);
+        assert_eq!(cursor.status(), CursorStatus::Complete);
+        let result = select_cursor(db.snapshot(), text, &options, &one)
+            .unwrap()
+            .collect()
+            .unwrap();
+        assert_eq!(result.variables(), ["b", "a"]);
+        let mut rows = result.test_application_rows();
+        let mut expected = crate::sparql::query(db.snapshot(), text, &options)
+            .unwrap()
+            .test_application_rows();
+        rows.sort_by_key(|r| format!("{r:?}"));
+        expected.sort_by_key(|r| format!("{r:?}"));
+        assert_eq!(rows, expected);
+        let tight = QueryOptions {
+            max_rows: Some(4),
+            ..options
+        };
+        let refused = select_cursor(db.snapshot(), text, &tight, &one)
+            .unwrap()
+            .collect();
+        assert!(
+            matches!(refused, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Rows)
+        );
+    }
+
+    #[test]
+    fn collect_execution_preserves_query_forms_and_refuses_a_consumed_select() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let opts = QueryOptions {
+            no_cache: true,
+            ..Default::default()
+        };
+        let pulls = CursorOptions {
+            batch_rows: 1,
+            ..Default::default()
+        };
+        for text in [
+            "SELECT ?v WHERE { VALUES ?v { 3 UNDEF 1 } }",
+            "SELECT * WHERE {}",
+            "ASK { FILTER(false) }",
+            "ASK {}",
+            "CONSTRUCT { <urn:s> <urn:p> ?v } WHERE { VALUES ?v { 3 3 1 } }",
+            "DESCRIBE <urn:nothing>",
+        ] {
+            let expected = crate::sparql::query(store.snapshot(), text, &opts).unwrap();
+            for mode in [
+                ExecutionMode::Eager,
+                ExecutionMode::Streaming,
+                ExecutionMode::Auto,
+            ] {
+                let execution =
+                    query_execution(store.snapshot(), text, &opts, &pulls, mode).unwrap();
+                let result = execution.collect().unwrap();
+                assert_eq!(result.kind, expected.kind);
+                assert_eq!(result.boolean, expected.boolean);
+                assert_eq!(result.variables(), expected.variables());
+                assert_eq!(result.triples(), expected.triples());
+                assert_eq!(result.quads(), expected.quads());
+                assert_eq!(result.describe_truncated, expected.describe_truncated);
+                if result.kind == QueryKind::Select {
+                    assert_eq!(
+                        result.test_application_rows(),
+                        expected.test_application_rows()
+                    );
+                }
+            }
+        }
+        let mut execution =
+            query_cursor(store.snapshot(), "SELECT * WHERE {}", &opts, &pulls).unwrap();
+        let QueryExecution::Select(cursor) = &mut execution else {
+            panic!("expected SELECT")
+        };
+        assert!(cursor.next_batch().unwrap().is_some());
+        assert!(execution.collect().is_err());
+    }
+
+    #[test]
+    fn single_batch_leaf_moves_its_columns_and_split_leaf_serves_every_row() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = Arc::new(Ctx::new(store.snapshot()));
+        ctx.attach_owner();
+        let v = ctx.var("v");
+        for cap in [2, 3] {
+            let mut leaf = Materialization::new(Node::unit());
+            let mut buffer = Buffer::new(&ctx, &[v], 3).unwrap();
+            for i in 0..3 {
+                buffer.table.push_row(&[Id::from_i64(i).unwrap()]);
+            }
+            let ptr = buffer.table.cols[0].as_ptr();
+            leaf.loaded = Some(buffer);
+            let first = leaf.serve(&ctx, cap).unwrap().unwrap();
+            assert_eq!(first.table.len, cap);
+            if cap == 3 {
+                assert_eq!(first.table.cols[0].as_ptr(), ptr);
+                assert!(leaf.loaded.is_none());
+            } else {
+                assert!(!leaf.served());
+                let last = leaf.serve(&ctx, cap).unwrap().unwrap();
+                assert_eq!(last.table.cols[0], [Id::from_i64(2).unwrap()]);
+            }
+            assert!(leaf.served());
+        }
+    }
+
+    #[test]
+    fn appending_into_existing_capacity_needs_no_spare_credit() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = 1 << 20;
+        let ctx = Arc::new(ctx);
+        ctx.attach_owner();
+        let v = ctx.var("v");
+        let mut buffer = Buffer::new(&ctx, &[v], 8).unwrap();
+        let mut table = Table::new(vec![v]);
+        table.push_row(&[Id::from_i64(42).unwrap()]);
+        let _rest = ctx.charge(ctx.mem_limit - ctx.live_bytes()).unwrap();
+        merge::append(&ctx, &mut buffer, &table, 0..1).unwrap();
+        assert_eq!(buffer.table.cols[0], table.cols[0]);
+        assert_eq!(ctx.live_bytes(), ctx.mem_limit);
     }
 
     /// A pull whose sort into the planned order is refused after its operators ran
@@ -9311,7 +9569,6 @@ mod retained_variable_tests {
             .ctx
             .intern_term(&oxrdf::Literal::new_simple_literal(literal.as_str()).into());
         assert!(matches!(id.tag(), Tag::Vocab | Tag::Delta));
-        assert!(!prepared.ctx.streams());
         assert!(prepared.ctx.memory_remaining() < literal.len() as u64);
         let expr = Expr::SameTerm(
             Box::new(Expr::Var(prepared.ctx.var("o"))),

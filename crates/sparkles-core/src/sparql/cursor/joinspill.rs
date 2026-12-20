@@ -1666,7 +1666,7 @@ mod tests {
         // Use the first component as graph scope. The other component
         // establishes a shared domain, but only within the same graph.
         let minus = binary(Kind::Minus { scope: Some(0) }, left.clone(), right.clone());
-        let eager = exec::execute_materialized(&ctx, &minus).unwrap().0;
+        let eager = crate::sparql::cursor::collect_plan(&ctx, &minus).unwrap().0;
         assert_eq!(eager.table.cols[3], [value(1), value(3)]);
         let mut op = Operator::build(&ctx, minus, FallbackPolicy::RejectMaterialization).unwrap();
         let mut kept = Vec::new();
@@ -1706,7 +1706,7 @@ mod tests {
                 expected.push((value(3), Id::UNDEF));
             }
             assert_eq!(actual, expected);
-            let eager = exec::execute_materialized(&ctx, &node).unwrap().0;
+            let eager = crate::sparql::cursor::collect_plan(&ctx, &node).unwrap().0;
             let pairs = eager.table.cols[3]
                 .iter()
                 .copied()
@@ -1977,7 +1977,11 @@ mod tests {
                 .collect(),
         );
         let node = binary(Kind::LeftJoin { expr: None }, left, right);
-        let mut expected = rows(&exec::execute(&context(u64::MAX, None), &node).unwrap().0);
+        let mut expected = rows(
+            &crate::sparql::cursor::collect_table(&context(u64::MAX, None), &node)
+                .unwrap()
+                .0,
+        );
         expected.sort();
         let ctx = context(160 << 10, Some(&spill));
         let before = spill.written_bytes();
@@ -2060,7 +2064,12 @@ mod tests {
                 values(vec![RIGHT, KEY, SHARED], 16_000, 42, false, false),
             );
             let eager = context(u64::MAX, None);
-            let mut expected = rows(&exec::execute_materialized(&eager, &node).unwrap().0.table);
+            let mut expected = rows(
+                &crate::sparql::cursor::collect_plan(&eager, &node)
+                    .unwrap()
+                    .0
+                    .table,
+            );
             assert_eq!(expected.len(), count * 16_000);
             let ctx = context(512 << 10, Some(&spill));
             let mut op =
@@ -2159,7 +2168,12 @@ mod tests {
                 exec::values_leaf(right.clone()),
             );
             let eager = context(u64::MAX, None);
-            let mut expected = rows(&exec::execute_materialized(&eager, &node).unwrap().0.table);
+            let mut expected = rows(
+                &crate::sparql::cursor::collect_plan(&eager, &node)
+                    .unwrap()
+                    .0
+                    .table,
+            );
             expected.sort();
             {
                 let ctx = context(512 << 10, Some(&spill));
@@ -2243,7 +2257,12 @@ mod tests {
                 right,
             );
             let eager = context(u64::MAX, None);
-            let mut expected = rows(&exec::execute_materialized(&eager, &node).unwrap().0.table);
+            let mut expected = rows(
+                &crate::sparql::cursor::collect_plan(&eager, &node)
+                    .unwrap()
+                    .0
+                    .table,
+            );
             expected.sort();
             for place in [None, Some(&spill)] {
                 let ctx = context(352 << 10, place);
@@ -2511,8 +2530,11 @@ mod tests {
                         None,
                     );
                     let node = binary(kind.clone(), left, right);
-                    let expected =
-                        table_digest(&exec::execute(&context(u64::MAX, None), &node).unwrap().0);
+                    let expected = table_digest(
+                        &crate::sparql::cursor::collect_table(&context(u64::MAX, None), &node)
+                            .unwrap()
+                            .0,
+                    );
                     let ctx = context(limit, Some(&spill));
                     let mut op =
                         Operator::build(&ctx, node.clone(), FallbackPolicy::RejectMaterialization)
@@ -2710,8 +2732,12 @@ mod tests {
                             values(right.clone(), n, 2, heavy, false),
                         );
                         let eager = context(u64::MAX, None);
-                        let mut expected =
-                            rows(&exec::execute_materialized(&eager, &node).unwrap().0.table);
+                        let mut expected = rows(
+                            &crate::sparql::cursor::collect_plan(&eager, &node)
+                                .unwrap()
+                                .0
+                                .table,
+                        );
                         expected.sort();
                         let caps: &[usize] = if heavy { &[512] } else { &[1, 7, 512] };
                         for &cap in caps {

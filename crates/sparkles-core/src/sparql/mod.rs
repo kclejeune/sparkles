@@ -1969,7 +1969,9 @@ pub(crate) fn query_pattern(
         )?;
         let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
         depth::with_stack(prepared.plan_depth, || {
-            execute_prepared(&parsed, opts, 0.0, plan_ms, prepared).map_err(|failed| failed.error)
+            prepared
+                .collect(&parsed, opts, 0.0, plan_ms)
+                .map_err(|failed| failed.error)
         })
     })
 }
@@ -2116,7 +2118,8 @@ fn execute_retained_source(
         )?;
         let plan_ms = start.elapsed().as_secs_f64() * 1000.0;
         depth::with_stack(prepared.plan_depth, || {
-            execute_prepared(parsed, opts, parse_ms, plan_ms, prepared)
+            prepared
+                .collect(parsed, opts, parse_ms, plan_ms)
                 .map_err(|failed| failed.error)
         })
     })
@@ -2328,7 +2331,7 @@ pub fn execute_query_with_parent(
             prepare_query_input_policy(snap, parsed, opts, None, None, None, parent, None, None)?;
         let plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
         depth::with_stack(prepared.plan_depth, || {
-            execute_prepared(parsed, opts, parse_ms, plan_ms, prepared)
+            prepared.collect(parsed, opts, parse_ms, plan_ms)
         })
         .map_err(|f| f.error)
     })
@@ -2444,6 +2447,9 @@ fn prepare_query_input_policy(
         default_override,
         inherited,
     )?;
+    // A resumable reader can hand off several independently owned batches.
+    // Immediate collection keeps its output credit in the inline account
+    // until it actually needs a shared ledger.
     if let Some(started) = cursor_started {
         ctx.enable_cursor_accounting()?;
         ctx.deadline = opts.effective_deadline(started)?;
@@ -2567,10 +2573,26 @@ fn execute_parsed(
     let prepared = prepare_query(snap, parsed, opts, None)?;
     let plan_ms = t1.elapsed().as_secs_f64() * 1000.0;
     depth::with_stack(prepared.plan_depth, || {
-        execute_prepared(parsed, opts, parse_ms, plan_ms, prepared)
+        prepared.collect(parsed, opts, parse_ms, plan_ms)
     })
 }
 
+impl PreparedQuery {
+    /// Collect this fresh cursor before any rows have been handed to a reader.
+    fn collect(
+        self,
+        parsed: &Query,
+        opts: &QueryOptions,
+        parse_ms: f64,
+        plan_ms: f64,
+    ) -> std::result::Result<QueryResult, Box<Failed>> {
+        execute_prepared_parts(parsed, opts, parse_ms, plan_ms, self)?
+            .freeze()
+            .map_err(|error| Box::new(Failed { error, plan: None }))
+    }
+}
+
+#[cfg(test)]
 fn execute_prepared(
     parsed: &Query,
     opts: &QueryOptions,
@@ -2578,9 +2600,7 @@ fn execute_prepared(
     plan_ms: f64,
     prepared: PreparedQuery,
 ) -> std::result::Result<QueryResult, Box<Failed>> {
-    execute_prepared_parts(parsed, opts, parse_ms, plan_ms, prepared)?
-        .freeze()
-        .map_err(|error| Box::new(Failed { error, plan: None }))
+    prepared.collect(parsed, opts, parse_ms, plan_ms)
 }
 
 /// The variables and retained table of an eager SELECT result. The body stays out of
@@ -2665,7 +2685,7 @@ fn execute_prepared_parts(
         }
         Box::new(Failed { error, plan })
     };
-    let (materialized, mut plan) = match exec::execute_materialized(&ctx, &node) {
+    let (materialized, mut plan) = match cursor::collect_plan(&ctx, &node) {
         Ok(r) => r,
         Err(e) => return Err(failed(e, None, None)),
     };

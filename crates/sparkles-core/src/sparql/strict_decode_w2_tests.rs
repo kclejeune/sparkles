@@ -93,7 +93,6 @@ fn eager_decode_bypass_closed_across_vocab_delta_local() {
     // 1. Positive control in eager mode: 64-byte literals succeed under 16 KiB budget.
     let mut ctx_ok = Ctx::new(store.snapshot());
     ctx_ok.mem_limit = 16 * 1024;
-    assert!(!ctx_ok.streams());
     assert!(ctx_ok.term(short_id).is_some());
     assert!(ctx_ok.value(short_id).is_some());
     ctx_ok.check().expect("control decode fits in 16 KiB");
@@ -102,7 +101,6 @@ fn eager_decode_bypass_closed_across_vocab_delta_local() {
     //    without reconstructing a 64 KiB key before admission.
     let mut ctx = Ctx::new(store.snapshot());
     ctx.mem_limit = 16 * 1024;
-    assert!(!ctx.streams());
     let mut term_out = None;
     let largest = crate::test_alloc::record_largest(|| {
         term_out = ctx.term(v1_id);

@@ -32,6 +32,9 @@ pub(in crate::sparql) const LEDGER_MARK_BYTES: u64 = std::mem::size_of::<(u64, u
 
 /// [`RowOut`]'s open offset when no row or piece is open.
 const CLOSED: usize = usize::MAX;
+/// A piece that crossed a buffer boundary now starts at offset zero. No
+/// allocation can have this offset, so the open offset carries the flag too.
+const MOVED: usize = usize::MAX - 1;
 
 /// The rows of a result writer's output that reached the caller's writer whole, and
 /// optionally the transport's [`RowLedger`].
@@ -313,19 +316,10 @@ pub(crate) struct RowOut<'a> {
     /// an error that a [`Write`] call could report only as an I/O error, such as a
     /// refused memory charge, returned in its place
     refused: Option<Error>,
-    /// explicit mode: the offset in `buf` at which the open row or header starts, or
-    /// [`CLOSED`] between pieces and in the staged mode. One word, so that opening and
-    /// closing a row each cost one store.
+    /// The open piece's start, MOVED after a boundary, or CLOSED between pieces.
     open: usize,
-    /// explicit mode: the open row outgrew the buffer, and `buf` is the scratch that
-    /// collects it whole while the buffer waits in `spill`. It implies `moved`, so the end
-    /// of a row tests `moved` alone.
+    /// A piece larger than the buffer is collected whole in scratch until it ends.
     growing: bool,
-    /// explicit mode: the open piece moved to the front of the buffer because it did not
-    /// fit where it started, or started before the buffer existed. Such a piece of exactly
-    /// the buffer's size goes on in one write at its end, as a serializer's write of that
-    /// size would at once. Only the cold paths set it, and the end of the piece clears it.
-    moved: bool,
     /// the scratch for a row longer than the buffer, or the buffer while one grows, charged
     /// with the buffer and kept for the next long row
     spill: Vec<u8>,
@@ -355,7 +349,6 @@ impl<'a> RowOut<'a> {
             refused: None,
             open: CLOSED,
             growing: false,
-            moved: false,
             spill: Vec::new(),
             ctx,
             charge: None,
@@ -483,6 +476,7 @@ impl<'a> RowOut<'a> {
 
     /// Explicit mode: make room for the next row's mark, before any of its bytes, so that
     /// a refused growth fails before the row starts, and open the row.
+    #[inline]
     pub(crate) fn begin_row(&mut self) -> Result<()> {
         if self.marks.len() == self.marks.capacity() {
             self.grow_marks()
@@ -498,9 +492,9 @@ impl<'a> RowOut<'a> {
     /// fails.
     #[inline]
     pub(crate) fn end_row(&mut self, n: u64) -> std::io::Result<()> {
-        self.open = CLOSED;
-        debug_assert!(self.moved || !self.growing);
-        if self.moved {
+        let start = std::mem::replace(&mut self.open, CLOSED);
+        debug_assert!(start == MOVED || !self.growing);
+        if start == MOVED {
             return self.end_whole(Some(n));
         }
         self.push_mark(n);
@@ -512,7 +506,7 @@ impl<'a> RowOut<'a> {
     #[inline]
     pub(crate) fn begin_piece(&mut self) {
         debug_assert!(
-            !self.moved && !self.growing,
+            self.open == CLOSED && !self.growing,
             "a piece begins inside another"
         );
         self.open = self.buf.len();
@@ -520,9 +514,9 @@ impl<'a> RowOut<'a> {
 
     /// Explicit mode: close the piece [`RowOut::begin_piece`] opened.
     pub(crate) fn end_piece(&mut self) -> std::io::Result<()> {
-        self.open = CLOSED;
-        debug_assert!(self.moved || !self.growing);
-        if self.moved {
+        let start = std::mem::replace(&mut self.open, CLOSED);
+        debug_assert!(start == MOVED || !self.growing);
+        if start == MOVED {
             return self.end_whole(None);
         }
         Ok(())
@@ -534,7 +528,6 @@ impl<'a> RowOut<'a> {
     #[cold]
     #[inline(never)]
     fn end_whole(&mut self, rows: Option<u64>) -> std::io::Result<()> {
-        self.moved = false;
         if self.growing {
             return self.write_grown(rows);
         }
@@ -596,10 +589,10 @@ impl<'a> RowOut<'a> {
             std::mem::swap(&mut self.buf, &mut self.spill);
             self.spill.clear();
         } else if self.open != CLOSED {
-            self.buf.truncate(self.open);
+            self.buf
+                .truncate(if self.open == MOVED { 0 } else { self.open });
         }
         self.open = CLOSED;
-        self.moved = false;
     }
 
     /// Write on the row or piece collected whole in the scratch, as one write, as a
@@ -670,14 +663,16 @@ impl<'a> RowOut<'a> {
             }
             // a piece open before the buffer existed counts as moved, so that one of
             // exactly the buffer's size goes on at its end
-            self.moved = self.open != CLOSED;
+            if self.open != CLOSED {
+                self.open = MOVED;
+            }
             if b.len() < OUTPUT_BUFFER {
                 self.buf.extend_from_slice(b);
                 return Ok(b.len());
             }
         }
         if self.open != CLOSED {
-            return self.write_open(self.open, b);
+            return self.write_open(if self.open == MOVED { 0 } else { self.open }, b);
         }
         self.drain()?;
         if b.len() >= OUTPUT_BUFFER {
@@ -701,8 +696,7 @@ impl<'a> RowOut<'a> {
     #[inline(never)]
     fn write_open(&mut self, start: usize, b: &[u8]) -> std::io::Result<usize> {
         self.drain_to(start)?;
-        self.open = 0;
-        self.moved = true;
+        self.open = MOVED;
         if self.buf.len() + b.len() <= OUTPUT_BUFFER {
             self.buf.extend_from_slice(b);
             return Ok(b.len());

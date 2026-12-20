@@ -1013,7 +1013,19 @@ pub fn filter(
     exprs: &[Expr],
     report: &mut Report,
 ) -> Result<Option<(Vec<bool>, Vec<Expr>)>> {
+    // Evaluating a direct ID comparison once per distinct input still requires
+    // hashing or sorting every input. Leave these conjuncts to the ID kernel.
+    fn by_id(ctx: &Ctx, e: &Expr) -> bool {
+        match e {
+            Expr::Not(a) => by_id(ctx, a),
+            Expr::And(a, b) | Expr::Or(a, b) => by_id(ctx, a) && by_id(ctx, b),
+            _ => super::expr::id_predicate(e, ctx),
+        }
+    }
     if !ctx.opt.expr_cache || t.len() < MIN_ROWS {
+        return Ok(None);
+    }
+    if exprs.iter().all(|e| by_id(ctx, e)) {
         return Ok(None);
     }
     if t.len() <= super::exec::PAR_THRESHOLD && eligible(&exprs.iter().collect::<Vec<_>>()).is_ok()
@@ -3459,6 +3471,34 @@ mod tests {
             matches!(ctx.check_memory_failure(), Err(crate::Error::BudgetExceeded(b))
             if b.kind == crate::BudgetKind::Memory)
         );
+    }
+
+    #[test]
+    fn id_only_filters_bypass_both_distinct_passes() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let iri = ctx.intern_iri_checked("urn:value").unwrap();
+        for len in [4096, 32768] {
+            let (table, v) = column(&ctx, vec![iri; len]);
+            let eq = Expr::Eq(Box::new(Expr::Var(v)), Box::new(Expr::Const(iri)));
+            let ne = Expr::Not(Box::new(eq.clone()));
+            let mut report = Report::default();
+            for predicate in [eq, ne] {
+                assert!(
+                    filter(&ctx, &table, &[predicate], &mut report)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(report.counted(), None);
+            }
+            let lit = Expr::Eq(
+                Box::new(Expr::Var(v)),
+                Box::new(Expr::Const(Id::from_i64(1).unwrap())),
+            );
+            let mut vars = Vec::new();
+            super::super::expr::value_vars(&lit, &ctx, &mut vars);
+            assert_eq!(vars, [v]);
+        }
     }
 
     #[test]

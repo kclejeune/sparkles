@@ -211,19 +211,7 @@ impl ResultCache {
         self.get_planned(key, None, ctx)
     }
 
-    /// [`get`](Self::get) for the executor, which also passes the subtree `plan` the key
-    /// describes, so that an entry of another commit can answer when a proof shows that
-    /// no quad the subtree reads changed since.
-    pub(crate) fn get_with_plan(
-        &self,
-        key: &CacheKey,
-        plan: &KeyPlan<'_>,
-        ctx: &Ctx,
-    ) -> crate::error::Result<Option<Table>> {
-        self.get_planned(key, Some(plan), ctx)
-    }
-
-    /// [`get_with_plan`](Self::get_with_plan) for a cursor, which holds a hit under a
+    /// Look up a cursor subtree, holding a hit under a
     /// charge of its own. `admit` gets the shape of the copy a hit makes, as rows,
     /// columns and sort variables, and returns the copy's charge, or `None` when the
     /// query cannot hold it. The columns are copied only once the charge is taken, and
@@ -292,7 +280,7 @@ impl ResultCache {
         })
     }
 
-    /// Only algorithm-owned execution uses this private clone boundary. Entries stay
+    /// A whole-input cursor keeps credit for a cache hit. Entries stay
     /// plain data; the caller acquires its own capacity before copying any columns.
     pub(super) fn get_owned<'ctx>(
         &self,

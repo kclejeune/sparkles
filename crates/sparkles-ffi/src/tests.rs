@@ -1964,6 +1964,59 @@ mod boundaries {
     }
 
     #[test]
+    fn graph_delivery_keeps_payload_credit_after_query_release() {
+        let ds = dataset();
+        for text in [
+            "CONSTRUCT { <urn:s> <urn:p> 1 } WHERE {}",
+            "CONSTRUCT { GRAPH <urn:g> { <urn:s> <urn:p> 1 } } WHERE {}",
+        ] {
+            for auto in [false, true] {
+                let query = ds.prepare_query(text.into(), qopts()).unwrap();
+                let mut result = query.execute_with(8, auto).unwrap();
+                query.release();
+                let bytes = result.batch.capacity() as u64;
+                assert!(bytes > 12);
+                assert_eq!(result.credit.as_ref().unwrap().bytes(), bytes);
+                result.cover_copy(512).unwrap();
+                assert_eq!(result.credit.as_ref().unwrap().bytes(), bytes + 512);
+            }
+        }
+    }
+
+    #[test]
+    fn graph_dictionary_and_delivery_release_independently() {
+        let ds = dataset();
+        let result =
+            sparkles::sparql::query(ds.head(), "SELECT * WHERE {}", &Default::default()).unwrap();
+        let before = result.live_memory_bytes();
+        let mut table = encode::TermTable::new(64);
+        let mut writer = encode::GraphWriter::new(&mut table, 4);
+        writer.admit(result.output_budget()).unwrap();
+        let term = iri("graph");
+        for i in 0..32 {
+            let object = Term::Literal(Literal::from(i as i64));
+            writer
+                .row(
+                    [
+                        None,
+                        Some(term.as_ref()),
+                        Some(term.as_ref()),
+                        Some(object.as_ref()),
+                    ],
+                    &|_| None,
+                )
+                .unwrap();
+        }
+        let delivery = writer.finish().unwrap();
+        let bytes = delivery.payload.capacity() as u64;
+        assert!(result.live_memory_bytes() > before + bytes);
+        drop(table);
+        assert_eq!(result.live_memory_bytes(), before + bytes);
+        drop(delivery);
+        assert_eq!(result.live_memory_bytes(), before);
+    }
+
+    #[test]
     fn refused_select_buffer_restarts_the_dictionary_and_returns_all_credit() {
         let ds = dataset();
         let mut options = qopts();

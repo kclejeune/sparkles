@@ -32,7 +32,7 @@ use crate::id::{Id, Tag};
 use crate::sparql::charged::{Charged, Rows as GroupKeys};
 use crate::sparql::ctx::{Charge, Ctx, RetainedCharge};
 use crate::sparql::exec::{
-    AggState, DirectScratch, ScratchAdmit, SumAcc, SumAdmit, compute_column, stat_aggregate,
+    AggState, DirectScratch, ScratchAdmit, SumAcc, SumAdmit, stat_aggregate,
 };
 use crate::sparql::expr::Expr;
 use crate::sparql::exprcache::Report as ExprReport;
@@ -101,6 +101,43 @@ pub(crate) fn order_free(ctx: &Ctx, agg: &Agg) -> bool {
                 | AggregateFunction::Min
                 | AggregateFunction::Max
         )
+}
+
+/// Fill an aggregate's already admitted argument column directly for an
+/// inline integer scale. A non-inline result, promotion or unbound input
+/// discards the partial column before the ordinary evaluator takes over.
+/// Neither operand can have effects or intern terms on the direct path.
+pub(super) fn compute_column(
+    ctx: &Ctx,
+    table: &Table,
+    expr: &Expr,
+    report: &mut ExprReport,
+) -> Result<Vec<Id>> {
+    if let Expr::Arith(a, b, crate::sparql::expr::ArithOp::Mul) = expr
+        && let (Expr::Var(var), factor) | (factor, Expr::Var(var)) = (&**a, &**b)
+        && let Some(scale) = factor.const_id().filter(|id| id.tag() == Tag::Int)
+        && let Some(column) = table.vars.iter().rposition(|v| v == var)
+    {
+        let scale = scale.as_i64();
+        let mut out = Vec::with_capacity(table.len);
+        'input: for chunk in table.cols[column].chunks(4096) {
+            ctx.check()?;
+            for &id in chunk {
+                if id.tag() != Tag::Int {
+                    break 'input;
+                }
+                let Some(product) = id.as_i64().checked_mul(scale).and_then(Id::from_i64) else {
+                    break 'input;
+                };
+                out.push(product);
+            }
+        }
+        if out.len() == table.len {
+            ctx.check()?;
+            return Ok(out);
+        }
+    }
+    crate::sparql::exec::compute_column(ctx, table, expr, report)
 }
 
 /// Where an aggregate's argument comes from in an input batch.
@@ -2394,5 +2431,39 @@ mod tests {
             ),
         ];
         assert_sorted_matches_hash(&nan_ctx, &nan_t, &[0], &nan_aggs, true);
+    }
+
+    #[test]
+    fn scaled_aggregate_arguments_match_generic_on_promotions_and_overflow() {
+        let store = crate::store::Store::in_memory(Default::default());
+        let ctx = Ctx::new(store.snapshot());
+        let x = ctx.var("x");
+        let mut table = Table::new(vec![x]);
+        table.cols[0] = (-1024..1024).map(|n| Id::from_i64(n).unwrap()).collect();
+        table.len = table.cols[0].len();
+        let expr = Expr::Arith(
+            Box::new(Expr::Var(x)),
+            Box::new(Expr::Const(Id::from_i64(32).unwrap())),
+            crate::sparql::expr::ArithOp::Mul,
+        );
+        for last in [
+            Id::from_i64(123).unwrap(),
+            Id::UNDEF,
+            Id::from_i64(1 << 58).unwrap(),
+            ctx.intern_term(&oxrdf::Term::Literal(oxrdf::Literal::from(1.5f64))),
+        ] {
+            *table.cols[0].last_mut().unwrap() = last;
+            let expected = crate::sparql::exec::compute_column(
+                &ctx,
+                &table,
+                &expr,
+                &mut ExprReport::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                compute_column(&ctx, &table, &expr, &mut ExprReport::default()).unwrap(),
+                expected
+            );
+        }
     }
 }

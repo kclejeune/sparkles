@@ -21,7 +21,8 @@
 //! and joins its solutions with the group's rows.
 
 use super::ctx::Ctx;
-use super::exec::{execute_materialized, join_tables};
+use super::cursor::collect_plan;
+use super::exec::join_tables;
 use super::plan::{ActiveGraph, Kind, Node, Planner, collect_pattern_vars, join_est};
 use super::table::{Table, VarId};
 use crate::error::Result;
@@ -371,7 +372,7 @@ pub(super) fn run_group(
     };
     super::lateral_batch::note_lateral_plan();
     let node = p.plan(&spec.pattern, &graph, Vec::new())?;
-    let (input, _) = execute_materialized(ctx, &node)?;
+    let (input, _) = collect_plan(ctx, &node)?;
     let r = input.as_table();
     let solutions = r.len();
     let rows = l.take_rows(group_rows);

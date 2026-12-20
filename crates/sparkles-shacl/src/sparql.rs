@@ -19,8 +19,8 @@ use spargebra::Query;
 use spargebra::algebra::GraphPattern;
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::sparql::plan::{ActiveGraph, Planner};
-use sparkles_core::sparql::table::Table;
-use sparkles_core::sparql::{Ctx, depth, exec, parse_query};
+use sparkles_core::sparql::table::{RetainedTable, Table};
+use sparkles_core::sparql::{Ctx, cursor, depth, parse_query};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1394,12 +1394,16 @@ impl Engine<'_> {
     }
 
     /// Execute a parsed query with pre-bound variables.
-    pub(crate) fn run_query(&self, q: &Query, binds: &[(&str, Term)]) -> Result<(Table, Arc<Ctx>)> {
+    pub(crate) fn run_query(
+        &self,
+        q: &Query,
+        binds: &[(&str, Term)],
+    ) -> Result<(RetainedTable, Arc<Ctx>)> {
         let depth = depth::check_query(q)?;
         depth::with_stack(depth, || self.run_query_on(q, binds))
     }
 
-    fn run_query_on(&self, q: &Query, binds: &[(&str, Term)]) -> Result<(Table, Arc<Ctx>)> {
+    fn run_query_on(&self, q: &Query, binds: &[(&str, Term)]) -> Result<(RetainedTable, Arc<Ctx>)> {
         let ctx = self.build_query_ctx()?;
         let pattern = match q {
             Query::Ask { pattern, .. } => GraphPattern::Slice {
@@ -1424,7 +1428,7 @@ impl Engine<'_> {
         EMBEDDED_PLANS.with(|plans| plans.set(plans.get() + 1));
         // A shared context pulls an ASK, a LIMIT and an EXISTS only to the rows they need.
         let ctx = ctx.into_shared();
-        let (table, _) = exec::execute(&ctx, &node)?;
+        let (table, _) = cursor::collect_table(&ctx, &node)?;
         Ok((table, ctx))
     }
 
@@ -1733,7 +1737,7 @@ impl Engine<'_> {
                 // Chunk 0 — if batching itself hits a row/memory budget before emitting anything,
                 // drop the batch context/plan and fall back cleanly to scalar per-focus execution.
                 self.check_limits()?;
-                let table = match exec::execute(&ctx, &node) {
+                let table = match cursor::collect_table(&ctx, &node) {
                     Ok((table, _)) => table,
                     Err(e) if is_recoverable_core_budget(&e) => return Ok(false),
                     Err(e) => return Err(e.into()),
@@ -1763,7 +1767,7 @@ impl Engine<'_> {
                     let chunk = &sorted_focus[offset..end];
                     let next_table = Arc::new(self.build_this_table(&ctx, v_this, chunk)?);
                     node.replace_input_table(next_table);
-                    match exec::execute(&ctx, &node) {
+                    match cursor::collect_table(&ctx, &node) {
                         Ok((table, _)) => {
                             self.select_results_batch(
                                 si,
@@ -1937,7 +1941,7 @@ impl Engine<'_> {
             let ctx = ctx.into_shared();
 
             self.check_limits()?;
-            let table = match exec::execute(&ctx, &node) {
+            let table = match cursor::collect_table(&ctx, &node) {
                 Ok((table, _)) => table,
                 Err(e) if is_recoverable_core_budget(&e) => {
                     return Ok(ConstructBatchOutcome::FallbackFrom(0));
@@ -1956,7 +1960,7 @@ impl Engine<'_> {
                 let (next_table, next_local_map) =
                     self.build_this_table_with_map(&ctx, v_this, chunk)?;
                 node.replace_input_table(Arc::new(next_table));
-                match exec::execute(&ctx, &node) {
+                match cursor::collect_table(&ctx, &node) {
                     Ok((table, _)) => {
                         on_chunk(&table, &ctx, next_local_map.as_ref())?;
                     }
@@ -2320,11 +2324,11 @@ impl AskBatchSession<'_> {
         &mut self,
         engine: &Engine<'_>,
         input_table: Arc<Table>,
-    ) -> sparkles_core::Result<Table> {
+    ) -> sparkles_core::Result<RetainedTable> {
         if let Some((node, shared_ctx)) = &mut self.compiled {
             shared_ctx.reset_rows_produced();
             node.replace_input_table(input_table);
-            let (res, _) = exec::execute(shared_ctx, node)?;
+            let (res, _) = cursor::collect_table(shared_ctx, node)?;
             Ok(res)
         } else {
             let ctx_ref = self.ctx_slot.as_ref().expect("ctx available");
@@ -2342,7 +2346,7 @@ impl AskBatchSession<'_> {
             let shared_ctx = self.ctx_slot.take().expect("ctx available").into_shared();
             self.compiled = Some((node, shared_ctx));
             let (node, shared_ctx) = self.compiled.as_mut().expect("compiled");
-            let (res, _) = exec::execute(shared_ctx, node)?;
+            let (res, _) = cursor::collect_table(shared_ctx, node)?;
             Ok(res)
         }
     }

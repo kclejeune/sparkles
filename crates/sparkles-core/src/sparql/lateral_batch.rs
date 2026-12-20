@@ -29,7 +29,7 @@
 //! `Ctx::check_output`).
 
 use super::ctx::{Charge, Ctx};
-use super::exec::execute_materialized;
+use super::cursor::collect_plan;
 use super::expr::{ExistsSpec, Expr, Row, Val, ebv, eval, eval_charged};
 use super::lateral::LateralSpec;
 use super::plan::{ActiveGraph, Node, Planner};
@@ -1288,7 +1288,7 @@ pub(super) fn run_lateral(
 
                 let lease_mark = ctx.plan_lease_count();
                 let _lease_guard = LeaseGuard(ctx, lease_mark);
-                let input = match execute_materialized(ctx, reset_input.0) {
+                let input = match collect_plan(ctx, reset_input.0) {
                     Ok((input, _)) => input,
                     Err(Error::BudgetExceeded(b))
                         if b.kind == BudgetKind::Rows && shape.slice.is_some() =>
@@ -1930,7 +1930,7 @@ fn eval_exists_batch<'a>(
 
             let lease_mark = ctx.plan_lease_count();
             let _lease_guard = LeaseGuard(ctx, lease_mark);
-            let executed = super::depth::guard_exists(|| execute_materialized(ctx, reset_input.0));
+            let executed = super::depth::guard_exists(|| collect_plan(ctx, reset_input.0));
             let (input, _) = match executed {
                 Ok(v) => v,
                 Err(Error::BudgetExceeded(_)) => return Ok(None),

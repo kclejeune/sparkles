@@ -16,7 +16,8 @@
 
 use oxrdf::vocab::xsd;
 use oxrdf::{
-    BaseDirection, BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term, Triple,
+    BaseDirection, BlankNode, GraphName, GraphNameRef, Literal, NamedNode, NamedOrBlankNode,
+    NamedOrBlankNodeRef, Quad, QuadRef, Term, TermRef, Triple, TripleRef,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -1482,12 +1483,12 @@ impl<W: Write> TOut<W> {
     }
 
     /// An `RDF_Term` (a struct whose one field is the term's kind).
-    fn term(&mut self, t: &Term) -> io::Result<()> {
+    fn term(&mut self, t: TermRef<'_>) -> io::Result<()> {
         self.begin();
         match t {
-            Term::NamedNode(n) => self.wrapped_string(1, n.as_str())?,
-            Term::BlankNode(b) => self.wrapped_string(2, b.as_str())?,
-            Term::Literal(l) => {
+            TermRef::NamedNode(n) => self.wrapped_string(1, n.as_str())?,
+            TermRef::BlankNode(b) => self.wrapped_string(2, b.as_str())?,
+            TermRef::Literal(l) => {
                 self.field(3, ttype::STRUCT)?;
                 self.begin();
                 self.string_field(1, l.value())?;
@@ -1501,9 +1502,9 @@ impl<W: Write> TOut<W> {
                 }
                 self.end()?;
             }
-            Term::Triple(t) => {
+            TermRef::Triple(t) => {
                 self.field(9, ttype::STRUCT)?;
-                self.triple_body(t)?;
+                self.triple_body(t.as_ref())?;
             }
         }
         self.end()
@@ -1518,14 +1519,14 @@ impl<W: Write> TOut<W> {
     }
 
     /// The fields of an `RDF_Triple` (S, P, O) as a struct.
-    fn triple_body(&mut self, t: &Triple) -> io::Result<()> {
+    fn triple_body(&mut self, t: TripleRef<'_>) -> io::Result<()> {
         self.begin();
         self.field(1, ttype::STRUCT)?;
-        self.term(&t.subject.clone().into())?;
+        self.term(t.subject.into())?;
         self.field(2, ttype::STRUCT)?;
-        self.term(&t.predicate.clone().into())?;
+        self.term(t.predicate.into())?;
         self.field(3, ttype::STRUCT)?;
-        self.term(&t.object)?;
+        self.term(t.object)?;
         self.end()
     }
 }
@@ -1568,11 +1569,11 @@ impl PbOut {
         self.bytes(field, &inner.b);
     }
 
-    fn term(&mut self, field: u64, t: &Term) {
+    fn term(&mut self, field: u64, t: TermRef<'_>) {
         self.message(field, |m| match t {
-            Term::NamedNode(n) => m.message(1, |i| i.bytes(1, n.as_str().as_bytes())),
-            Term::BlankNode(b) => m.message(2, |i| i.bytes(1, b.as_str().as_bytes())),
-            Term::Literal(l) => m.message(3, |i| {
+            TermRef::NamedNode(n) => m.message(1, |i| i.bytes(1, n.as_str().as_bytes())),
+            TermRef::BlankNode(b) => m.message(2, |i| i.bytes(1, b.as_str().as_bytes())),
+            TermRef::Literal(l) => m.message(3, |i| {
                 i.bytes(1, l.value().as_bytes());
                 if let Some(lang) = l.language() {
                     match l.direction() {
@@ -1587,14 +1588,14 @@ impl PbOut {
                     i.varint(1);
                 }
             }),
-            Term::Triple(t) => m.message(6, |i| i.triple(t)),
+            TermRef::Triple(t) => m.message(6, |i| i.triple(t.as_ref())),
         });
     }
 
-    fn triple(&mut self, t: &Triple) {
-        self.term(1, &t.subject.clone().into());
-        self.term(2, &t.predicate.clone().into());
-        self.term(3, &t.object);
+    fn triple(&mut self, t: TripleRef<'_>) {
+        self.term(1, t.subject.into());
+        self.term(2, t.predicate.into());
+        self.term(3, t.object);
     }
 }
 
@@ -1618,6 +1619,10 @@ impl<W: Write> RdfWriter<W> {
     }
 
     pub fn triple(&mut self, t: &Triple) -> io::Result<()> {
+        self.triple_ref(t.as_ref())
+    }
+
+    fn triple_ref(&mut self, t: TripleRef<'_>) -> io::Result<()> {
         match self.fmt {
             JenaFormat::Thrift => {
                 let mut o = TOut::new(&mut self.w);
@@ -1631,11 +1636,11 @@ impl<W: Write> RdfWriter<W> {
                 self.delimited(&row.b)
             }
             JenaFormat::RdfJson => {
-                let s = match &t.subject {
-                    NamedOrBlankNode::NamedNode(n) => n.as_str().to_string(),
-                    NamedOrBlankNode::BlankNode(b) => format!("_:{}", b.as_str()),
+                let s = match t.subject {
+                    NamedOrBlankNodeRef::NamedNode(n) => n.as_str().to_string(),
+                    NamedOrBlankNodeRef::BlankNode(b) => format!("_:{}", b.as_str()),
                 };
-                let o = rdf_json_object(&t.object)?;
+                let o = rdf_json_object(t.object)?;
                 self.json
                     .entry(s)
                     .or_default()
@@ -1644,36 +1649,37 @@ impl<W: Write> RdfWriter<W> {
                     .push(o);
                 Ok(())
             }
-            JenaFormat::TriX => self.trix.triple(&mut self.w, t.as_ref()),
+            JenaFormat::TriX => self.trix.triple(&mut self.w, t),
         }
     }
 
     /// A quad. RDF/JSON holds one graph: the graph name is dropped.
     pub fn quad(&mut self, q: &Quad) -> io::Result<()> {
-        let t = Triple {
-            subject: q.subject.clone(),
-            predicate: q.predicate.clone(),
-            object: q.object.clone(),
-        };
-        let g: Option<Term> = match &q.graph_name {
-            GraphName::DefaultGraph => None,
-            GraphName::NamedNode(n) => Some(n.clone().into()),
-            GraphName::BlankNode(b) => Some(b.clone().into()),
+        self.quad_ref(q.as_ref())
+    }
+
+    /// Write a borrowed quad without copying the terms into a temporary triple.
+    pub fn quad_ref(&mut self, q: QuadRef<'_>) -> io::Result<()> {
+        let t = TripleRef::from(q);
+        let g: Option<TermRef<'_>> = match q.graph_name {
+            GraphNameRef::DefaultGraph => None,
+            GraphNameRef::NamedNode(n) => Some(n.into()),
+            GraphNameRef::BlankNode(b) => Some(b.into()),
         };
         match self.fmt {
-            JenaFormat::RdfJson => self.triple(&t),
-            JenaFormat::TriX => self.trix.quad(&mut self.w, q.as_ref()),
+            JenaFormat::RdfJson => self.triple_ref(t),
+            JenaFormat::TriX => self.trix.quad(&mut self.w, q),
             JenaFormat::Thrift => {
                 let mut o = TOut::new(&mut self.w);
                 o.field(3, ttype::STRUCT)?;
                 o.begin();
                 o.field(1, ttype::STRUCT)?;
-                o.term(&t.subject.into())?;
+                o.term(t.subject.into())?;
                 o.field(2, ttype::STRUCT)?;
-                o.term(&t.predicate.into())?;
+                o.term(t.predicate.into())?;
                 o.field(3, ttype::STRUCT)?;
-                o.term(&t.object)?;
-                if let Some(g) = &g {
+                o.term(t.object)?;
+                if let Some(g) = g {
                     o.field(4, ttype::STRUCT)?;
                     o.term(g)?;
                 }
@@ -1683,8 +1689,8 @@ impl<W: Write> RdfWriter<W> {
             JenaFormat::Protobuf => {
                 let mut row = PbOut::default();
                 row.message(3, |m| {
-                    m.triple(&t);
-                    if let Some(g) = &g {
+                    m.triple(t);
+                    if let Some(g) = g {
                         m.term(4, g);
                     }
                 });
@@ -1731,12 +1737,12 @@ impl<W: Write> RdfWriter<W> {
     }
 }
 
-fn rdf_json_object(t: &Term) -> io::Result<serde_json::Value> {
+fn rdf_json_object(t: TermRef<'_>) -> io::Result<serde_json::Value> {
     use serde_json::json;
     Ok(match t {
-        Term::NamedNode(n) => json!({ "type": "uri", "value": n.as_str() }),
-        Term::BlankNode(b) => json!({ "type": "bnode", "value": format!("_:{}", b.as_str()) }),
-        Term::Literal(l) => {
+        TermRef::NamedNode(n) => json!({ "type": "uri", "value": n.as_str() }),
+        TermRef::BlankNode(b) => json!({ "type": "bnode", "value": format!("_:{}", b.as_str()) }),
+        TermRef::Literal(l) => {
             let mut o = serde_json::Map::new();
             o.insert("type".into(), "literal".into());
             o.insert("value".into(), l.value().into());
@@ -1750,7 +1756,7 @@ fn rdf_json_object(t: &Term) -> io::Result<serde_json::Value> {
             }
             serde_json::Value::Object(o)
         }
-        Term::Triple(_) => {
+        TermRef::Triple(_) => {
             return Err(io::Error::other("RDF/JSON cannot hold a triple term"));
         }
     })
@@ -1801,7 +1807,7 @@ impl<W: Write> ThriftResults<W> {
         list_header(&mut self.out, width, ttype::STRUCT)?;
         for t in cells {
             match t {
-                Some(t) => self.out.term(t)?,
+                Some(t) => self.out.term(t.as_ref())?,
                 None => self.out.undef()?,
             }
         }

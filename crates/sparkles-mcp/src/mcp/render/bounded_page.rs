@@ -53,7 +53,7 @@ impl<T> Workspace<T> {
 
 fn width(page: &QueryPage<'_>) -> usize {
     match &page.rows {
-        RowSource::Solutions(rows) => rows.width(),
+        RowSource::Solutions(result, _) => result.variables().len(),
         RowSource::Triples(_) => 3,
     }
 }
@@ -63,14 +63,15 @@ fn subject(term: NamedOrBlankNodeRef<'_>) -> TermRef<'_> {
         NamedOrBlankNodeRef::BlankNode(node) => TermRef::BlankNode(node),
     }
 }
-fn visit_row<'a>(
-    page: &'a QueryPage<'_>,
+fn visit_row(
+    page: &QueryPage<'_>,
     index: usize,
-    mut visit: impl FnMut(Option<TermRef<'a>>) -> Result<()>,
+    mut visit: impl FnMut(Option<TermRef<'_>>) -> Result<()>,
 ) -> Result<()> {
     match &page.rows {
-        RowSource::Solutions(rows) => {
-            for cell in rows.row(index)?.iter() {
+        RowSource::Solutions(result, range) => {
+            let row = result.row(range.start + index)?;
+            for cell in row.as_row().iter() {
                 visit(cell)?;
             }
         }
@@ -88,9 +89,15 @@ fn cells(
     index: usize,
     prefixes: &Prefixes,
     budget: &NativeBudget,
+    mut stats: Option<(&mut [u8], &mut usize)>,
 ) -> Result<Workspace<Option<OwnedText>>> {
     let mut row = Workspace::new(width(page), budget)?;
     visit_row(page, index, |term| {
+        if let (Some(term), Some((flags, shortened))) = (term, &mut stats) {
+            **shortened = shortened
+                .checked_add(term_stats(term, page.max_chars, prefixes, flags, budget)?)
+                .ok_or_else(|| Error::invalid("compact shortened count overflow"))?;
+        }
         row.values.push(
             term.map(|term| term_text(term, prefixes, page.max_chars, budget))
                 .transpose()?,
@@ -344,10 +351,11 @@ impl Serialize for Rows<'_> {
     ) -> std::result::Result<S::Ok, S::Error> {
         let mut rows = serializer.serialize_seq(Some(self.count))?;
         for index in 0..self.count {
-            let row = cells(self.page, index, self.prefixes, self.budget).map_err(|error| {
-                failed(self.first, error);
-                S::Error::custom("compact row admission failed")
-            })?;
+            let row =
+                cells(self.page, index, self.prefixes, self.budget, None).map_err(|error| {
+                    failed(self.first, error);
+                    S::Error::custom("compact row admission failed")
+                })?;
             rows.serialize_element(&row.values)?;
         }
         rows.end()
@@ -504,10 +512,11 @@ impl Table<'_> {
         }
         if !self.empty {
             for index in 0..self.count {
-                let row = cells(page, index, self.prefixes, self.budget).map_err(|error| {
-                    failed(self.first, error);
-                    fmt::Error
-                })?;
+                let row =
+                    cells(page, index, self.prefixes, self.budget, None).map_err(|error| {
+                        failed(self.first, error);
+                        fmt::Error
+                    })?;
                 out.write_char('\n')?;
                 write_row(out, &row.values, page.vars.is_some())?;
             }
@@ -584,10 +593,13 @@ pub(in crate::mcp) fn owned_page(
     let mut truncated = state(0);
     for index in 0..n {
         budget.check()?;
-        shortened = shortened
-            .checked_add(observe(page, index, prefixes, &mut flags.values, budget)?)
-            .ok_or_else(|| Error::invalid("compact shortened count overflow"))?;
-        let row = cells(page, index, prefixes, budget)?;
+        let row = cells(
+            page,
+            index,
+            prefixes,
+            budget,
+            Some((&mut flags.values, &mut shortened)),
+        )?;
         let bytes = if json {
             json_size(&row.values, budget, &first)?
         } else {

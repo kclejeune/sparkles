@@ -1665,8 +1665,7 @@ impl Tools<'_> {
                     render::Paging::Cursor(uuid::Uuid::new_v4())
                 };
                 let (vars, rows) = if kind == QueryKind::Select {
-                    let rows = r.rows_range(start..end).map_err(|e| ctx.engine(e))?;
-                    (Some(r.variables()), RowSource::Solutions(rows))
+                    (Some(r.variables()), RowSource::Solutions(&r, start..end))
                 } else {
                     (None, RowSource::Triples(&r.triples()[start..end]))
                 };

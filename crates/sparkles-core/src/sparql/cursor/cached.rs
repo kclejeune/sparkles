@@ -43,7 +43,7 @@ pub(super) enum Lookup {
 }
 
 /// Look up the result of `node`, the root of a cursor's plan, as
-/// `exec::execute_owned_with_diagnostics` looks up a node it runs. `bound` says
+/// `cursor::collect_plan` looks up a node it runs. `bound` says
 /// whether the cursor fills columns with initial bindings after its plan runs, which
 /// the plan's key does not describe.
 pub(super) fn open(ctx: &Arc<Ctx>, node: &Node, bound: bool) -> Result<Lookup> {

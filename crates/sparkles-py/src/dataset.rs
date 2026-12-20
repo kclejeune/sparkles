@@ -277,13 +277,8 @@ pub fn result_to_py<'py>(
         QueryKind::Ask => pyo3::types::PyBool::new(py, r.boolean)
             .to_owned()
             .into_any(),
-        // The binding takes the result's graph, copying it only when the result is
-        // shared.
         QueryKind::Construct | QueryKind::Describe => {
-            let (triples, quads) = r.into_graph();
-            PyQueryTriples::new(triples, quads)
-                .into_pyobject(py)?
-                .into_any()
+            PyQueryTriples::new(r).into_pyobject(py)?.into_any()
         }
     })
 }

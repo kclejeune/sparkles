@@ -587,7 +587,9 @@ fn parallel_eager_grouping_hands_off_cleanly_to_spill() {
              SELECT ?k (COUNT(*) AS ?n) (SUM(?v) AS ?sum) { ?s <urn:p> ?v BIND(?s AS ?k) } GROUP BY ?k }";
     let expected = eager(&s, q);
     let opts = QueryOptions {
-        max_memory_bytes: Some(MEMORY),
+        // A whole input with exact column credit can fit at 4 MiB.
+        // Exercise the partitioner with less room for the group table.
+        max_memory_bytes: Some(3 << 20),
         spill: Some(sp.clone()),
         no_cache: true,
         ..Default::default()
@@ -638,7 +640,7 @@ fn parallel_eager_grouping_hands_off_cleanly_to_spill() {
                  SELECT ?k (AVG(?v) AS ?avg) { ?s <urn:v> ?v BIND(?s AS ?k) } GROUP BY ?k }";
     let expected_avg = eager(&ds, q_avg);
     let opts_avg = QueryOptions {
-        max_memory_bytes: Some(5 << 20),
+        max_memory_bytes: Some(4 << 20),
         spill: Some(sp.clone()),
         no_cache: true,
         ..Default::default()

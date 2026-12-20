@@ -775,6 +775,41 @@ fn a_limit_below_an_order_free_grouping_keeps_its_input_order() {
     assert!(leftovers(tmp.path()).is_empty());
 }
 
+/// UNION leaves neither input ordered on ?v. The inputs fit together, but
+/// building the fused anti-join's key set alongside them exceeds the limit.
+#[test]
+fn count_minus_spills_when_the_fused_key_set_does_not_fit() {
+    let s = store(30_000, false);
+    let q = "SELECT (COUNT(*) AS ?n) WHERE {
+        { { ?a <urn:x1> ?v } UNION { ?a <urn:x2> ?v } }
+        MINUS { { ?b <urn:x2> ?v } UNION { ?b <urn:x3> ?v } }
+    }";
+    let reference = query(s.snapshot(), q, &Default::default()).unwrap();
+    let plan = serde_json::to_string(reference.plan()).unwrap();
+    assert!(
+        plan.contains("CountAntiJoin") && plan.contains("key set"),
+        "{plan}"
+    );
+    let options = |spill| QueryOptions {
+        max_memory_bytes: Some(2900 << 10),
+        spill,
+        no_cache: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        query(s.snapshot(), q, &options(None)),
+        Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory
+    ));
+    let tmp = tempfile::tempdir().unwrap();
+    let spill = spill(tmp.path());
+    let result = query(s.snapshot(), q, &options(Some(spill.clone()))).unwrap();
+    assert_eq!(decoded(&result), decoded(&reference));
+    let plan = serde_json::to_string(result.plan()).unwrap();
+    assert!(plan.contains("partitioned to disk"), "{plan}");
+    assert_eq!(spill.reserved_bytes(), 0);
+    assert!(leftovers(tmp.path()).is_empty());
+}
+
 /// An eager join whose build does not fit the memory budget of a query that may spill
 /// partitions its inputs to disk through the cursor's join and gives the eager answer,
 /// where without spill the same budget fails it. The output's table fits the budget,

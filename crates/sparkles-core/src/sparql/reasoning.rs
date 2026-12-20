@@ -16,9 +16,9 @@
 //! `Reason` node with a `Derive` node per derived pattern above the query's plan.
 
 use super::ctx::Ctx;
-use super::exec::{self, PlanInfo};
 use super::plan::{ActiveGraph, Planner};
 use super::{QueryOptions, make_ctx};
+use super::{cursor, exec::PlanInfo};
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::Perm;
@@ -1693,7 +1693,7 @@ fn seed_values(
     sub.attach_owner();
     let mut planner = Planner::new(&sub);
     let node = planner.plan(&gp, &ActiveGraph::Default, Vec::new())?;
-    let (input, _) = exec::execute_materialized(&sub, &node)?;
+    let (input, _) = cursor::collect_plan(&sub, &node)?;
     let table = &input.table;
     let v = sub.var(var.as_str());
     let Some(c) = table.col_of(v) else {

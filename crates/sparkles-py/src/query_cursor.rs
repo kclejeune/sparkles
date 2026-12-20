@@ -2,11 +2,12 @@
 use crate::admin;
 use crate::errors::{EngineResult, invalid};
 use crate::interrupt;
-use crate::io::{Output, output_from_py, write_checked};
+use crate::io::{Output, output_from_py, write_query};
 use crate::results::{PyQuerySolution, Vars};
 use crate::terms::PyVariable;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
+use sparkles::sparql::output::{OutputBudget, OwnedBytes, OwnedRow};
 use sparkles::sparql::results::{SolutionsFormat, write_cursor_solutions};
 use sparkles::sparql::{
     CursorStats, CursorStatus, GraphBatch, GraphCursor, QueryBatch, QueryCursor,
@@ -18,8 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError, atomic::AtomicBool};
 /// batch, so that iteration leaves the caller's thread once per so many rows.
 const AHEAD_ROWS: usize = 256;
 /// The bytes of term text at which a refill stops decoding ahead. The rows decoded ahead
-/// are held outside the query's memory budget until they are handed out, so this bounds
-/// what a cursor holds there at about this much and one row.
+/// retain their query credit until handoff. This also limits speculative decoding.
 const AHEAD_BYTES: usize = 1 << 20;
 
 /// The bytes a decoded term owns, for [`AHEAD_BYTES`]: its own storage and every text it
@@ -70,7 +70,7 @@ struct State {
     /// the next row of `batch` to decode
     row: usize,
     /// rows of `batch` before `row` that are decoded and not yet handed out
-    ahead: VecDeque<Vec<Option<oxrdf::Term>>>,
+    ahead: VecDeque<OwnedRow>,
     emitted: u64,
     stats: CursorStats,
     plan: String,
@@ -107,7 +107,7 @@ impl State {
     /// into `ahead`. Decoding ahead stops at [`AHEAD_BYTES`] of text and at a row that
     /// fails. That row is decoded again when it is asked for, so its error is raised and
     /// recorded for the row it belongs to, after the rows before it were handed out.
-    fn refill(&mut self, rows: usize) -> sparkles::Result<Option<Vec<Option<oxrdf::Term>>>> {
+    fn refill(&mut self, rows: usize) -> sparkles::Result<Option<OwnedRow>> {
         let Some(first) = self.next_row()? else {
             return Ok(None);
         };
@@ -116,10 +116,8 @@ impl State {
             let Some(Ok(row)) = self.batch.as_ref().map(|batch| batch.row(self.row)) else {
                 break;
             };
-            // The row kept ahead owns its terms, as the Python solution will.
-            let row = row.values().to_vec();
             // an unbound cell still takes its place in the row
-            bytes += row_bytes(&row);
+            bytes += row_bytes(row.values());
             self.row += 1;
             self.ahead.push_back(row);
         }
@@ -127,7 +125,7 @@ impl State {
     }
 
     /// The next row, from the batch already fetched or from the cursor's next batch.
-    fn next_row(&mut self) -> sparkles::Result<Option<Vec<Option<oxrdf::Term>>>> {
+    fn next_row(&mut self) -> sparkles::Result<Option<OwnedRow>> {
         if self.serializing {
             return Err(sparkles::Error::invalid("the cursor is being serialized"));
         }
@@ -138,7 +136,7 @@ impl State {
             return Ok(None);
         };
         let mut fetched = false;
-        let result: sparkles::Result<Option<Vec<Option<oxrdf::Term>>>> = (|| {
+        let result: sparkles::Result<Option<OwnedRow>> = (|| {
             if self
                 .batch
                 .as_ref()
@@ -152,8 +150,7 @@ impl State {
             let Some(batch) = &self.batch else {
                 return Ok(None);
             };
-            // The Python solution keeps its own terms.
-            let values = batch.row(self.row)?.values().to_vec();
+            let values = batch.row(self.row)?;
             self.row += 1;
             self.emitted += 1;
             Ok(Some(values))
@@ -188,12 +185,16 @@ impl State {
 
 /// The engine cursor operations that both Python wrappers share.
 trait EngineCursor: Send + 'static {
+    fn budget(&self) -> OutputBudget;
     fn stats(&self) -> CursorStats;
     fn plan_json(&self) -> sparkles::Result<String>;
     fn close(&mut self);
 }
 
 impl EngineCursor for QueryCursor {
+    fn budget(&self) -> OutputBudget {
+        self.output_budget()
+    }
     fn stats(&self) -> CursorStats {
         QueryCursor::stats(self)
     }
@@ -206,6 +207,9 @@ impl EngineCursor for QueryCursor {
 }
 
 impl EngineCursor for GraphCursor {
+    fn budget(&self) -> OutputBudget {
+        self.output_budget()
+    }
     fn stats(&self) -> CursorStats {
         GraphCursor::stats(self)
     }
@@ -271,19 +275,13 @@ impl<S: Slot> Serializing<S> {
         out: Output,
         flag: Arc<AtomicBool>,
         write: impl FnOnce(&mut S::Cursor, &mut dyn std::io::Write) -> sparkles::Result<u64>,
-    ) -> sparkles::Result<Option<Vec<u8>>> {
+    ) -> sparkles::Result<Option<OwnedBytes>> {
         let cursor = self
             .cursor
             .as_mut()
             .expect("cursor taken for serialization");
         let ctl = sparkles::task::Control::with_cancel(flag);
-        let result = write_checked(
-            out,
-            None,
-            crate::export::DEFAULT_LIMIT,
-            &|| ctl.check(),
-            |w| write(cursor, w),
-        );
+        let result = write_query(out, &cursor.budget(), &|| ctl.check(), |w| write(cursor, w));
         self.error = result.as_ref().err().map(ToString::to_string);
         result
     }
@@ -439,7 +437,7 @@ impl PyQueryCursor {
                 })?
             }
         };
-        Ok(values.map(|values| PyQuerySolution::new(self.vars.clone(), values)))
+        Ok(values.map(|values| PyQuerySolution::new(self.vars.clone(), values.values().to_vec())))
     }
 
     /// Internal, for the tests of the read-ahead limit: the rows that are decoded and
@@ -466,7 +464,7 @@ impl PyQueryCursor {
                 };
                 rows.push(first);
             }
-            let mut bytes: usize = rows.iter().map(|item| row_bytes(item)).sum();
+            let mut bytes: usize = rows.iter().map(|item| row_bytes(item.values())).sum();
             while rows.len() < 1024 && bytes < limit && state.buffered() {
                 // Defer a decoding failure to its own fetch, after the valid prefix.
                 let Some(Ok(row)) = state.batch.as_ref().map(|b| b.row(state.row)) else {
@@ -476,7 +474,7 @@ impl PyQueryCursor {
                 if bytes > limit {
                     break;
                 }
-                rows.push(row.values().to_vec());
+                rows.push(row);
                 state.row += 1;
                 state.emitted += 1;
             }
@@ -489,7 +487,12 @@ impl PyQueryCursor {
         })?;
         rows.map(|rows| {
             rows.into_iter()
-                .map(|values| Py::new(py, PyQuerySolution::new(self.vars.clone(), values)))
+                .map(|values| {
+                    Py::new(
+                        py,
+                        PyQuerySolution::new(self.vars.clone(), values.values().to_vec()),
+                    )
+                })
                 .collect()
         })
         .transpose()
@@ -567,42 +570,45 @@ impl PyQueryCursor {
                 let mut state = state
                     .try_lock()
                     .map_err(|_| sparkles::Error::invalid("cursor busy"))?;
+                let budget = state
+                    .cursor
+                    .as_ref()
+                    .ok_or_else(|| sparkles::Error::invalid("closed cursor"))?
+                    .output_budget();
                 let names: Vec<_> = vars
                     .names()
                     .iter()
                     .map(oxrdf::Variable::new_unchecked)
                     .collect();
-                write_checked(
-                    out,
-                    None,
-                    crate::export::DEFAULT_LIMIT,
-                    &|| ctl.check(),
-                    |w| {
-                        let mut writer = QueryResultsSerializer::from_format(fmt)
-                            .serialize_solutions_to_writer(w, names.clone())?;
-                        let mut write = |row: &[Option<oxrdf::Term>]| -> sparkles::Result<()> {
-                            ctl.check()?;
-                            writer.serialize(
-                                names
-                                    .iter()
-                                    .zip(row)
-                                    .filter_map(|(v, t)| t.as_ref().map(|t| (v, t))),
-                            )?;
-                            Ok(())
-                        };
-                        for row in &pending {
-                            write(row.get().cursor_terms()?)?;
-                        }
-                        while let Some(row) = state.next_row()? {
-                            write(&row)?;
-                        }
-                        writer.finish()?;
-                        Ok(0)
-                    },
-                )
+                write_query(out, &budget, &|| ctl.check(), |w| {
+                    let mut writer = QueryResultsSerializer::from_format(fmt)
+                        .serialize_solutions_to_writer(w, names.clone())?;
+                    let mut write = |row: &[Option<oxrdf::Term>]| -> sparkles::Result<()> {
+                        ctl.check()?;
+                        writer.serialize(
+                            names
+                                .iter()
+                                .zip(row)
+                                .filter_map(|(v, t)| t.as_ref().map(|t| (v, t))),
+                        )?;
+                        Ok(())
+                    };
+                    for row in &pending {
+                        write(row.get().cursor_terms()?)?;
+                    }
+                    while let Some(row) = state.ahead.pop_front() {
+                        write(row.values())?;
+                        state.emitted += 1;
+                    }
+                    while let Some(row) = state.next_row()? {
+                        write(row.values())?;
+                    }
+                    writer.finish()?;
+                    Ok(0)
+                })
             })
             .py(py)?;
-        Ok(buf.map(|buf| PyBytes::new(py, &buf)))
+        Ok(buf.map(|buf| PyBytes::new(py, buf.as_ref())))
     }
 
     #[pyo3(signature = (output = None, format = "json"))]
@@ -639,17 +645,28 @@ impl PyQueryCursor {
                 write_cursor_solutions(cursor, fmt, writer, None).map(|_| 0)
             })
         })?;
-        Ok(buf.map(|buf| PyBytes::new(py, &buf)))
+        Ok(buf.map(|buf| PyBytes::new(py, buf.as_ref())))
+    }
+}
+
+struct GraphRow {
+    batch: Arc<GraphBatch>,
+    index: usize,
+}
+
+impl GraphRow {
+    fn quad(&self) -> &oxrdf::Quad {
+        &self.batch.quads()[self.index]
     }
 }
 
 struct GraphState {
     cursor: Option<GraphCursor>,
-    batch: Option<GraphBatch>,
-    /// the next quad of `batch` to hand out or copy ahead
+    batch: Option<Arc<GraphBatch>>,
+    /// the next quad of `batch` to hand out or queue
     row: usize,
-    /// quads of `batch` before `row` that are copied and not yet handed out
-    ahead: VecDeque<oxrdf::Quad>,
+    /// references into the charged batch queued for later handoff
+    ahead: VecDeque<GraphRow>,
     emitted: u64,
     stats: CursorStats,
     plan: String,
@@ -657,6 +674,48 @@ struct GraphState {
 }
 
 impl GraphState {
+    fn write_remaining<'a>(
+        &mut self,
+        out: Output,
+        fmt: crate::io::Fmt,
+        pending: impl Iterator<Item = &'a oxrdf::Quad>,
+        ctl: &sparkles::task::Control,
+    ) -> sparkles::Result<Option<OwnedBytes>> {
+        let budget = self
+            .cursor
+            .as_ref()
+            .ok_or_else(|| sparkles::Error::invalid("closed cursor"))?
+            .output_budget();
+        write_query(out, &budget, &|| ctl.check(), |w| {
+            crate::io::serialize_quads(w, fmt, Default::default(), true, |emit| {
+                self.visit_remaining(pending, ctl, emit)
+            })
+        })
+    }
+
+    fn visit_remaining<'a>(
+        &mut self,
+        pending: impl Iterator<Item = &'a oxrdf::Quad>,
+        ctl: &sparkles::task::Control,
+        emit: &mut dyn FnMut(oxrdf::QuadRef<'_>) -> sparkles::Result<()>,
+    ) -> sparkles::Result<()> {
+        for q in pending {
+            ctl.check()?;
+            emit(q.as_ref())?;
+        }
+        while let Some(row) = self.ahead.front() {
+            ctl.check()?;
+            emit(row.quad().as_ref())?;
+            self.ahead.pop_front();
+            self.emitted += 1;
+        }
+        while let Some(row) = self.next_quad()? {
+            ctl.check()?;
+            emit(row.quad().as_ref())?;
+        }
+        Ok(())
+    }
+
     fn status(&self) -> CursorStatus {
         let status = self
             .cursor
@@ -682,22 +741,21 @@ impl GraphState {
             && self.batch.as_ref().is_some_and(|b| self.row < b.len())
     }
 
-    /// The next quad, with up to `quads - 1` of the quads after it in the batch copied
+    /// The next quad, with up to `quads - 1` of the quads after it in the batch queued
     /// into `ahead`, up to [`AHEAD_BYTES`] of text.
-    fn refill(&mut self, quads: usize) -> sparkles::Result<Option<oxrdf::Quad>> {
+    fn refill(&mut self, quads: usize) -> sparkles::Result<Option<GraphRow>> {
         let Some(first) = self.next_quad()? else {
             return Ok(None);
         };
         let mut bytes = 0;
         while self.ahead.len() + 1 < quads && bytes < AHEAD_BYTES && self.buffered() {
-            let Some(quad) = self
-                .batch
-                .as_ref()
-                .map(|batch| batch.quads()[self.row].clone())
-            else {
+            let Some(quad) = self.batch.as_ref().map(|batch| GraphRow {
+                batch: batch.clone(),
+                index: self.row,
+            }) else {
                 break;
             };
-            bytes += quad_bytes(&quad);
+            bytes += quad_bytes(quad.quad());
             self.row += 1;
             self.ahead.push_back(quad);
         }
@@ -705,7 +763,7 @@ impl GraphState {
     }
 
     /// The next quad, from the batch already fetched or from the cursor's next batch.
-    fn next_quad(&mut self) -> sparkles::Result<Option<oxrdf::Quad>> {
+    fn next_quad(&mut self) -> sparkles::Result<Option<GraphRow>> {
         if self.serializing {
             return Err(sparkles::Error::invalid("the cursor is being serialized"));
         }
@@ -716,7 +774,7 @@ impl GraphState {
             return Ok(None);
         };
         let mut fetched = false;
-        let result: sparkles::Result<Option<oxrdf::Quad>> = (|| {
+        let result: sparkles::Result<Option<GraphRow>> = (|| {
             if self
                 .batch
                 .as_ref()
@@ -725,12 +783,15 @@ impl GraphState {
                 self.batch = None;
                 self.row = 0;
                 fetched = true;
-                self.batch = cursor.next_batch()?;
+                self.batch = cursor.next_batch()?.map(Arc::new);
             }
             let Some(batch) = &self.batch else {
                 return Ok(None);
             };
-            let values = batch.quads()[self.row].clone();
+            let values = GraphRow {
+                batch: batch.clone(),
+                index: self.row,
+            };
             self.row += 1;
             self.emitted += 1;
             Ok(Some(values))
@@ -854,7 +915,7 @@ impl PyGraphCursor {
     }
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        // As for a SELECT cursor: a quad copied ahead is handed out here, and a fetch or
+        // As for a SELECT cursor: a queued quad is handed out here, and a fetch or
         // a refill runs detached.
         let ready = self.state.try_lock().ok().and_then(|mut state| {
             let quad = state.ahead.pop_front()?;
@@ -874,11 +935,11 @@ impl PyGraphCursor {
             }
         };
         values
-            .map(|quad| crate::terms::quad_to_py(py, quad))
+            .map(|quad| crate::terms::quad_to_py(py, quad.quad().clone()))
             .transpose()
     }
 
-    /// Internal, for the tests of the read-ahead limit: the quads that are copied ahead
+    /// Internal, for the tests of the read-ahead limit: the quads that are queued
     /// and not yet handed out, or `None` while another operation holds the cursor.
     fn _rows_ahead(&self) -> Option<usize> {
         self.state.try_lock().ok().map(|state| state.ahead.len())
@@ -901,16 +962,19 @@ impl PyGraphCursor {
                 };
                 quads.push(first);
             }
-            let mut bytes: usize = quads.iter().map(quad_bytes).sum();
+            let mut bytes: usize = quads.iter().map(|row| quad_bytes(row.quad())).sum();
             while quads.len() < 1024 && bytes < limit && state.buffered() {
-                let Some(quad) = state.batch.as_ref().map(|b| &b.quads()[state.row]) else {
+                let Some(batch) = state.batch.as_ref() else {
                     break;
                 };
-                bytes = bytes.saturating_add(quad_bytes(quad));
+                bytes = bytes.saturating_add(quad_bytes(&batch.quads()[state.row]));
                 if bytes > limit {
                     break;
                 }
-                quads.push(quad.clone());
+                quads.push(GraphRow {
+                    batch: batch.clone(),
+                    index: state.row,
+                });
                 state.row += 1;
                 state.emitted += 1;
             }
@@ -925,7 +989,9 @@ impl PyGraphCursor {
             .map(|quads| {
                 quads
                     .into_iter()
-                    .map(|quad| crate::terms::quad_to_py(py, quad).map(Bound::unbind))
+                    .map(|quad| {
+                        crate::terms::quad_to_py(py, quad.quad().clone()).map(Bound::unbind)
+                    })
                     .collect()
             })
             .transpose()
@@ -994,22 +1060,10 @@ impl PyGraphCursor {
                 let mut state = state
                     .try_lock()
                     .map_err(|_| sparkles::Error::invalid("cursor busy"))?;
-                let buffered = pending.iter().map(|q| Ok(q.get().inner.clone()));
-                let rest = std::iter::from_fn(|| state.next_quad().transpose());
-                let quads = buffered.chain(rest).map(|q| {
-                    ctl.check()?;
-                    q
-                });
-                write_checked(
-                    out,
-                    None,
-                    crate::export::DEFAULT_LIMIT,
-                    &|| ctl.check(),
-                    |w| crate::io::serialize_quads(w, fmt, Default::default(), quads, true),
-                )
+                state.write_remaining(out, fmt, pending.iter().map(|q| &q.get().inner), &ctl)
             })
             .py(py)?;
-        Ok(buf.map(|buf| PyBytes::new(py, &buf)))
+        Ok(buf.map(|buf| PyBytes::new(py, buf.as_ref())))
     }
 
     #[pyo3(signature = (output = None, format = "turtle"))]
@@ -1070,11 +1124,107 @@ impl PyGraphCursor {
                 .map(|_| 0)
             })
         })?;
-        Ok(buf.map(|buf| PyBytes::new(py, &buf)))
+        Ok(buf.map(|buf| PyBytes::new(py, buf.as_ref())))
     }
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyQueryCursor>()?;
     module.add_class::<PyGraphCursor>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkles::io::Source;
+    use sparkles::sparql::{QueryOptions, graph_cursor};
+    use sparkles::store::Store;
+
+    #[test]
+    fn graph_suffix_borrows_pending_and_buffered_large_quads() {
+        const LIMIT: u64 = 8 << 20;
+        let value = "x".repeat(200_000);
+        let store = Store::in_memory(Default::default());
+        let turtle = format!(
+            "<urn:a> <urn:p> \"{value}\" . <urn:b> <urn:p> \"{value}\" . \
+             <urn:c> <urn:p> \"{value}\" ."
+        );
+        store
+            .load(&[Source::from_bytes(
+                turtle.into_bytes(),
+                oxrdfio::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suffix.nq");
+        for file in [false, true] {
+            let cursor = graph_cursor(
+                store.snapshot(),
+                "CONSTRUCT { GRAPH <urn:g> { ?s ?p ?o } } WHERE { ?s ?p ?o }",
+                &QueryOptions {
+                    max_memory_bytes: Some(LIMIT),
+                    ..Default::default()
+                },
+                &Default::default(),
+            )
+            .unwrap();
+            let budget = cursor.output_budget();
+            let meter = cursor.memory_meter();
+            let graph = PyGraphCursor::new(cursor, Arc::default(), AHEAD_BYTES).unwrap();
+            let mut state = graph.state.lock().unwrap();
+            let first = state.refill(2).unwrap().unwrap();
+            assert_eq!(state.ahead.len(), 1);
+            assert!(state.buffered());
+            // A memory limit alone cannot detect an uncharged clone. Check the
+            // literal backing at the writer boundary before retrying the suffix.
+            let ctl = sparkles::task::Control::none();
+            let mut sources = first.batch.quads().iter();
+            let error = state.visit_remaining(std::iter::once(first.quad()), &ctl, &mut |q| {
+                let source = &sources.next().unwrap().object;
+                let (oxrdf::TermRef::Literal(actual), oxrdf::Term::Literal(expected)) =
+                    (q.object, source)
+                else {
+                    panic!("expected literal objects");
+                };
+                assert!(std::ptr::eq(actual.value(), expected.value()));
+                if q.subject == first.quad().subject.as_ref() {
+                    Ok(())
+                } else {
+                    Err(sparkles::Error::Timeout)
+                }
+            });
+            assert!(matches!(error, Err(sparkles::Error::Timeout)));
+            assert_eq!(state.ahead.len(), 1);
+            let room = if file { 64 << 10 } else { 2 << 20 };
+            let _held = budget.reserve(LIMIT - meter.live_bytes() - room).unwrap();
+            let out = if file {
+                Output::Path(path.clone())
+            } else {
+                Output::Bytes
+            };
+            let frame = state
+                .write_remaining(
+                    out,
+                    crate::io::Fmt::Rdf(oxrdfio::RdfFormat::NQuads),
+                    std::iter::once(first.quad()),
+                    &ctl,
+                )
+                .unwrap();
+            assert_eq!(state.emitted, 3);
+            let text = if file {
+                assert!(frame.is_none());
+                std::fs::read_to_string(&path).unwrap()
+            } else {
+                std::str::from_utf8(frame.unwrap().as_ref())
+                    .unwrap()
+                    .to_owned()
+            };
+            assert_eq!(text.lines().count(), 3);
+            assert_eq!(text.matches(&value).count(), 3);
+            for subject in ["<urn:a>", "<urn:b>", "<urn:c>"] {
+                assert_eq!(text.matches(subject).count(), 1);
+            }
+        }
+    }
 }

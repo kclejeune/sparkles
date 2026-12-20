@@ -458,3 +458,31 @@ fn path_bridges_and_bounded_sources_avoid_unrelated_products() {
         );
     }
 }
+
+#[test]
+fn wide_pure_star_has_bounded_depth_and_keeps_multiplicity() {
+    fn height(node: &Node) -> usize {
+        1 + node.children.iter().map(height).max().unwrap_or_default()
+    }
+    let mut data = String::from("<urn:a> <urn:p0> 2 . ");
+    let mut query = String::from("SELECT ?s ?x0 ?x128 WHERE { ");
+    for i in 0..129 {
+        data.push_str(&format!("<urn:a> <urn:p{i}> 1 . "));
+        query.push_str(&format!("?s <urn:p{i}> ?x{i} . "));
+    }
+    query.push('}');
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let snap = store.snapshot();
+    let tree = plan(&snap, &query, Optimizations::ALL);
+    assert!(height(&tree) <= 12, "height {}", height(&tree));
+    let rows = answer(&snap, &query, Optimizations::ALL);
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0], rows[1]);
+}
