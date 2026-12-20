@@ -262,7 +262,11 @@ pub(super) fn term_budgeted<'a>(
         Tag::Vocab => snap
             .generation
             .vocab
-            .get_with_checked(i.payload(), |bytes| scratch.try_set(bytes as u64), decode)?
+            .get_with_checked(
+                snap.generation.vocab.rank_or_end(i),
+                |bytes| scratch.try_set(bytes as u64),
+                decode,
+            )?
             .transpose(),
         _ => {
             lease.try_reserve(id::inline_decode_peak_bytes(i.tag()) as u64)?;
@@ -674,7 +678,11 @@ impl Terms {
             Tag::Vocab => snap
                 .generation
                 .vocab
-                .get_with_checked(id.payload(), |bytes| scratch.try_set(bytes as u64), copy)?
+                .get_with_checked(
+                    snap.generation.vocab.rank_or_end(id),
+                    |bytes| scratch.try_set(bytes as u64),
+                    copy,
+                )?
                 .transpose(),
             _ => Ok(self.key(snap, id)),
         }

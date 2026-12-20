@@ -926,7 +926,7 @@ pub(crate) mod tests {
         assert!(vocab.numeric().is_none());
         for (id, key) in keys.iter().enumerate() {
             assert_eq!(vocab.find(key), Ok(id as u64));
-            let stored = vocab.get(id as u64).unwrap();
+            let stored = vocab.get(crate::vocab::VocabRank(id as u64)).unwrap();
             assert_eq!(&stored, key);
             assert!(same(&Value::from_key(&stored), &Value::from_key(key)));
         }

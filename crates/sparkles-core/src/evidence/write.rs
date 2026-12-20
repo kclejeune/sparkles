@@ -408,8 +408,7 @@ impl<'a> Reads<'a> {
 
     fn is_iri_id(&self, id: Id) -> Result<bool> {
         match id.tag() {
-            Tag::Vocab => Ok(id.payload() < self.snap.generation.vocab.len()
-                && self.snap.generation.vocab.is_iri(id.payload())),
+            Tag::Vocab => Ok(self.snap.generation.vocab.is_iri(id)),
             Tag::Delta => self
                 .snap
                 .generation

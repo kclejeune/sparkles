@@ -736,9 +736,7 @@ fn object_infos(
         prev = Some(o);
         let id = Id(o);
         match id.tag() {
-            Tag::Vocab if !v.is_iri(id.payload()) && !v.is_triple(id.payload()) => {
-                base.push(id.payload())
-            }
+            Tag::Vocab if !v.is_iri(id) && !v.is_triple(id) => base.push(v.rank_or_end(id).0),
             Tag::Delta => delta.push(o),
             _ => {}
         }
@@ -749,7 +747,7 @@ fn object_infos(
         budget.check()?;
         v.get_sorted(chunk, |payload, key| {
             out.insert(
-                Id::new(Tag::Vocab, payload).0,
+                v.id_for_rank(sparkles_core::vocab::VocabRank(payload)).0,
                 literal_info(key, dts, langs, pat),
             );
         });
@@ -820,9 +818,9 @@ fn info_of(
         Tag::BNode => ObjInfo::of(K_BLANK),
         Tag::Vocab => {
             let v = &snap.generation.vocab;
-            if v.is_iri(id.payload()) {
+            if v.is_iri(id) {
                 ObjInfo::of(K_IRI)
-            } else if v.is_triple(id.payload()) {
+            } else if v.is_triple(id) {
                 ObjInfo::of(K_TRIPLE)
             } else {
                 infos.get(&o).copied().unwrap_or(ObjInfo::of(0))

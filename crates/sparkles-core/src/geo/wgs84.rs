@@ -220,6 +220,10 @@ mod tests {
         assert!(point(90.0, 180.0).is_some());
         assert!(point(90.5, 0.0).is_none() && point(0.0, -181.0).is_none());
         assert_eq!(point(48.0, 2.0).unwrap().bbox84(), [2.0, 48.0, 2.0, 48.0]);
-        assert!(is_pair(pair_id(7)) && !is_pair(Id::vocab(7).0) && !is_pair(Id::delta(7).0));
+        assert!(
+            is_pair(pair_id(7))
+                && !is_pair(Id::new(crate::id::Tag::Vocab, 7).0)
+                && !is_pair(Id::delta(7).0)
+        );
     }
 }

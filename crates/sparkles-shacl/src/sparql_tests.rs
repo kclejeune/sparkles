@@ -776,7 +776,11 @@ fn bound_query_ids_must_decode_before_validation() {
     let query = sparkles_core::sparql::parse_query("SELECT ?x WHERE {}", None, &[]).unwrap();
     let (_, ctx) = engine.run_query(&query, &[]).unwrap();
     assert_eq!(Engine::result_term(&ctx, Id::UNDEF).unwrap(), None);
-    for missing in [Id::delta(999), Id::local(999), Id::vocab(999)] {
+    for missing in [
+        Id::delta(999),
+        Id::local(999),
+        Id::new(sparkles_core::id::Tag::Vocab, 999),
+    ] {
         assert!(Engine::result_term(&ctx, missing).is_err());
         assert!(Engine::fresh_result_term(&ctx, missing, "q").is_err());
     }

@@ -2244,7 +2244,7 @@ fn projection_number(ctx: &Ctx, id: Id, ctl: &Control) -> Result<Option<f64>> {
 fn resource(ctx: &Ctx, id: Id, ctl: &Control) -> Result<bool> {
     match id.tag() {
         Tag::BNode => Ok(true),
-        Tag::Vocab => Ok(ctx.snap.generation.vocab.is_iri(id.payload())),
+        Tag::Vocab => Ok(ctx.snap.generation.vocab.is_iri(id)),
         Tag::Delta | Tag::Local => Ok(ctx
             .with_algo_key(id, ctl, |key| Ok(key.first() == Some(&b'<')))?
             .unwrap_or(false)),
@@ -2297,7 +2297,12 @@ fn triple_id(ctx: &Ctx, s: u64, p: u64, o: u64, ctl: &Control) -> Result<Option<
             .ok_or_else(|| bad("lookup scratch overflows"))?;
         scratch.grow_to(bound)
     })? {
-        return Ok(Some(Id::vocab(id)));
+        return Ok(Some(
+            ctx.snap
+                .generation
+                .vocab
+                .id_for_rank(crate::vocab::VocabRank(id)),
+        ));
     }
     Ok(ctx
         .snap

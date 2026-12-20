@@ -539,8 +539,8 @@ impl GeoBase {
             }
             for (si, iri) in cfg.predicates.iter().enumerate() {
                 if slot_certs[si].is_clean_wgs84()
-                    && let Ok(v) = snap.generation.vocab.find(&crate::id::iri_key(iri))
-                    && skipped_preds.contains(&Id::vocab(v).0)
+                    && let Some(v) = snap.generation.vocab.find_id(&crate::id::iri_key(iri))
+                    && skipped_preds.contains(&v.0)
                 {
                     return Err(bad("damaged slot certificates"));
                 }
@@ -637,8 +637,8 @@ pub(crate) fn build_base(
     // the base vocabulary ids of the configured predicates
     let mut preds: Vec<(u64, u16)> = Vec::new();
     for (i, iri) in cfg.predicates.iter().enumerate() {
-        if let Ok(v) = snap.generation.vocab.find(&crate::id::iri_key(iri)) {
-            preds.push((Id::vocab(v).0, i as u16));
+        if let Some(v) = snap.generation.vocab.find_id(&crate::id::iri_key(iri)) {
+            preds.push((v.0, i as u16));
         }
     }
     let mut n = 0u64;
@@ -830,13 +830,13 @@ fn base_pairs(
     admit: &mut impl FnMut(u64) -> Result<()>,
 ) -> Result<(Vec<Row>, Vec<(u64, Pair, Option<Arc<ColumnEntry>>)>)> {
     let vocab = &snap.generation.vocab;
-    let (Ok(lat), Ok(long)) = (
-        vocab.find(&crate::id::iri_key(wgs84::LAT)),
-        vocab.find(&crate::id::iri_key(wgs84::LONG)),
+    let (Some(lat), Some(long)) = (
+        vocab.find_id(&crate::id::iri_key(wgs84::LAT)),
+        vocab.find_id(&crate::id::iri_key(wgs84::LONG)),
     ) else {
         return Ok((Vec::new(), Vec::new()));
     };
-    let (lat_p, long_p) = (Id::vocab(lat).0, Id::vocab(long).0);
+    let (lat_p, long_p) = (lat.0, long.0);
     let perm = snap.perm(Perm::Pso);
     // Coordinate rows, sorted ids and the numeric lookup table.
     let coordinates = perm
@@ -870,11 +870,11 @@ fn base_pairs(
     let payloads: Vec<u64> = objs
         .iter()
         .filter(|&&o| Id(o).tag() == Tag::Vocab)
-        .map(|&o| Id(o).payload())
+        .map(|&o| vocab.rank_or_end(Id(o)).0)
         .collect();
     vocab.get_sorted(&payloads, |pl, key| {
         if let Some(x) = wgs84::number_of_key(key) {
-            values.insert(Id::vocab(pl).0, x);
+            values.insert(vocab.id_for_rank(crate::vocab::VocabRank(pl)).0, x);
         }
     });
     for &o in objs.iter().filter(|&&o| Id(o).tag() != Tag::Vocab) {

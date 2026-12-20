@@ -185,10 +185,11 @@ fn new_terms(
                     return Ok(refusal());
                 }
                 if last.is_none() {
-                    last =
-                        Some(g.vocab.get(g.vocab.len() - 1).ok_or_else(|| {
-                            Error::Corrupt("invalid final vocabulary key".into())
-                        })?);
+                    last = Some(
+                        g.vocab
+                            .get(crate::vocab::VocabRank(g.vocab.len() - 1))
+                            .ok_or_else(|| Error::Corrupt("invalid final vocabulary key".into()))?,
+                    );
                 }
                 let term = g
                     .dvocab
@@ -216,9 +217,9 @@ fn new_terms(
             .vocab
             .len()
             .checked_add(i as u64)
-            .filter(|n| *n <= id::PAYLOAD_MASK)
+            .and_then(|n| crate::vocab::VocabRank(n).format5_id())
             .ok_or_else(|| Error::invalid("vocabulary ID overflow"))?;
-        ids.insert(id, Id::vocab(index));
+        ids.insert(id, index);
         keys.push(key);
     }
     let mut translated = Box::new(snap.clone());
@@ -611,10 +612,7 @@ pub(crate) fn write(
             stats.value.quads
         )));
     }
-    let rdf_reifies = vocabulary
-        .find(crate::reifiers::RDF_REIFIES_KEY)
-        .ok()
-        .map(Id::vocab);
+    let rdf_reifies = vocabulary.find_id(crate::reifiers::RDF_REIFIES_KEY);
     let reifiers = if rdf_reifies.is_some() {
         let pos = crate::index::PermIndex::open(dir, Perm::Pos)?;
         crate::reifiers::build(dir, vocabulary, &pos, rdf_reifies, &|| interrupt())?
@@ -826,9 +824,8 @@ fn update_stats(snap: &Snapshot, vocabulary: &Vocab, pool: &ParentHandle) -> Res
     graphs.retain(|&(_, n)| n > 0);
     // classes: distinct instances by rdf:type
     let rdf_type = vocabulary
-        .find(&id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
-        .ok()
-        .map(|i| Id::vocab(i).0);
+        .find_id(&id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
+        .map(|id| id.0);
     if let Some(t) = rdf_type {
         let classes = &mut st.classes;
         let original = classes.len();
@@ -1299,7 +1296,7 @@ mod tests {
     #[test]
     fn degree_scratch_is_bounded_by_items_including_type_classes() {
         let mut tally = NodeTally::default();
-        let p = Id::vocab(1).0;
+        let p = Id::new(crate::id::Tag::Vocab, 1).0;
         let mut widths = Vec::new();
         for i in 0..1_000_000 {
             tally
@@ -1310,12 +1307,14 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(widths, [1]);
-        let t = Id::vocab(2).0;
+        let t = Id::new(crate::id::Tag::Vocab, 2).0;
         let mut admit = |width| {
             widths.push(width);
             admit_width(width)
         };
-        tally.out(t, Id::vocab(3).0, Some(t), &mut admit).unwrap();
+        tally
+            .out(t, Id::new(crate::id::Tag::Vocab, 3).0, Some(t), &mut admit)
+            .unwrap();
         tally.inn(t, 1_000_000, &mut admit).unwrap();
         assert_eq!(widths, [1, 2, 3, 4]);
         assert!(admit_width(HUB_BYTES / 256).is_ok());

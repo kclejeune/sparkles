@@ -827,7 +827,7 @@ impl RowBatch for CursorRows<'_> {
                     let mut key_need = self.key_reserved;
                     let mut grow_needed: Option<usize> = None;
                     let found = ctx.snap.generation.vocab.get_with_checked_in(
-                        id.payload(),
+                        ctx.snap.generation.vocab.rank_or_end(id).0,
                         &mut self.key,
                         |need| -> Result<()> {
                             let k = (need as u64).saturating_mul(2);

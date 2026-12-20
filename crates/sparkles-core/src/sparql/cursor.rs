@@ -1049,7 +1049,10 @@ impl WireBatchCache {
                 }
                 let id = batch.id(row, column);
                 if id.tag() == crate::id::Tag::Vocab {
-                    pairs.push((id.payload(), (column * batch.len() + row) as u32));
+                    pairs.push((
+                        ctx.snap.generation.vocab.rank_or_end(id).0,
+                        (column * batch.len() + row) as u32,
+                    ));
                 }
             }
         }
@@ -1399,7 +1402,10 @@ impl TermCache {
                 }
                 let id = batch.id(row, column);
                 if id.tag() == crate::id::Tag::Vocab {
-                    pairs.push((id.payload(), (column * batch.len() + row) as u32));
+                    pairs.push((
+                        ctx.snap.generation.vocab.rank_or_end(id).0,
+                        (column * batch.len() + row) as u32,
+                    ));
                 }
             }
         }

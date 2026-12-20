@@ -1054,13 +1054,9 @@ impl Builder {
         let fsst = self.opts.vocab_codec.unwrap_or_default() == VocabCodec::Fsst;
         let vocab = Vocab::open_codec(&self.dir, fsst)?;
         let rdf_type = vocab
-            .find(&id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
-            .ok()
-            .map(|i| Id::vocab(i).0);
-        let rdf_reifies = vocab
-            .find(crate::reifiers::RDF_REIFIES_KEY)
-            .ok()
-            .map(Id::vocab);
+            .find_id(&id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
+            .map(|id| id.0);
+        let rdf_reifies = vocab.find_id(crate::reifiers::RDF_REIFIES_KEY);
         drop(vocab);
         let plan = Plan::new(self.named_graphs.load(Ordering::Relaxed));
         let mut built = if total_in
@@ -1272,7 +1268,7 @@ impl Builder {
                             for (v, &x) in q.iter_mut().zip(k) {
                                 *v = if Id(x).tag() == Tag::Local {
                                     let g = map.get(Id(x).payload() as usize).ok_or_else(bad)?;
-                                    Id::vocab(*g).0
+                                    crate::vocab::VocabRank(*g).format5_id().ok_or_else(bad)?.0
                                 } else {
                                     x
                                 };
@@ -2733,7 +2729,7 @@ mod tests {
                         let k = b.key(i);
                         // compare by term keys (ids may differ only if vocab differs)
                         keys.push(k.map(|x| match Id(x).tag() {
-                            Tag::Vocab => v.get(Id(x).payload()).unwrap(),
+                            Tag::Vocab => v.get(v.rank(Id(x)).unwrap()).unwrap(),
                             _ => x.to_le_bytes().to_vec(),
                         }));
                     }
@@ -2939,7 +2935,7 @@ _:b1 ex:p ex:a .
         assert_eq!(stats.classes[0].1, 2);
         assert_eq!(stats.distinct_predicates, 3);
         let pstat = stats
-            .predicate(Id::vocab(v.find(&id::iri_key("http://ex.org/p")).unwrap()).0)
+            .predicate(v.find_id(&id::iri_key("http://ex.org/p")).unwrap().0)
             .unwrap();
         assert_eq!(pstat.count, 5);
         assert_eq!(pstat.distinct_subjects, 3);

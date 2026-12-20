@@ -1404,8 +1404,7 @@ fn all_stored_iris(ctx: &Ctx, keys: &[Id]) -> bool {
         return false;
     }
     let vocab = &ctx.snap.generation.vocab;
-    keys.iter()
-        .all(|id| id.tag() == Tag::Vocab && vocab.is_iri(id.payload()))
+    keys.iter().all(|id| vocab.is_iri(*id))
 }
 
 /// Push onto `v` while keeping `v.capacity() <= cap`, so hit-heavy batches allocate only
@@ -3147,7 +3146,7 @@ mod tests {
                 .lookup_term(&Term::NamedNode(oxrdf::NamedNode::new(uri).unwrap()))
                 .unwrap();
             assert_eq!(id.tag(), Tag::Vocab);
-            assert!(ctx.snap.generation.vocab.is_iri(id.payload()));
+            assert!(ctx.snap.generation.vocab.is_iri(id));
             id
         };
         let lookup_lit = |ctx: &Ctx, val: &str| -> Id {
@@ -3156,7 +3155,7 @@ mod tests {
                 .lookup_term(&Term::Literal(Literal::new_simple_literal(val)))
                 .unwrap();
             assert_eq!(id.tag(), Tag::Vocab);
-            assert!(!ctx.snap.generation.vocab.is_iri(id.payload()));
+            assert!(!ctx.snap.generation.vocab.is_iri(id));
             id
         };
 
@@ -3466,7 +3465,7 @@ mod tests {
                     ))
                     .unwrap();
                 assert_eq!(id.tag(), Tag::Vocab);
-                assert!(ctx.snap.generation.vocab.is_iri(id.payload()));
+                assert!(ctx.snap.generation.vocab.is_iri(id));
                 id
             })
             .collect();

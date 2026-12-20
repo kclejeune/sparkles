@@ -567,7 +567,7 @@ fn undecodable_shapes_row(snapshot: &Snapshot) -> Snapshot {
         .lookup_iri(crate::vocab::sh::NODE_SHAPE.as_str())
         .unwrap();
     bad.delta.ins[Perm::Gspo.index()].insert(Perm::Gspo.to_key(&[
-        Id::vocab(1 << 40),
+        Id::new(sparkles_core::id::Tag::Vocab, 1 << 40),
         pred,
         object,
         graph,

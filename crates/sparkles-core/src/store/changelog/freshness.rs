@@ -512,7 +512,7 @@ fn different(from: &Snapshot, to: &Snapshot, name: &str, limit: ReadLimit<'_>) -
 fn translate(from: &Snapshot, to: &Snapshot, id: Id, limit: ReadLimit<'_>) -> Result<Option<Id>> {
     let key = match id.tag() {
         Tag::Vocab => from.generation.vocab.get_owned_with_controlled(
-            id.payload(),
+            from.generation.vocab.rank_or_end(id).0,
             |old, new| limit.check((old as u64).saturating_add(new as u64)),
             |n| limit.check(n as u64),
             |_| limit.check(0),

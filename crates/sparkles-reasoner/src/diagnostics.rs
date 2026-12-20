@@ -1263,7 +1263,7 @@ fn ill_typed_key(key: &[u8]) -> Option<Literal> {
 /// datatype (see [`ill_typed_key`]).
 struct IllTyped {
     /// those of the base vocabulary, in id order, as the generation remembers them
-    base: Arc<[u64]>,
+    base: Arc<[sparkles_core::id::Id]>,
     /// the positions of those of the delta vocabulary
     delta: Vec<u64>,
 }
@@ -1271,7 +1271,7 @@ struct IllTyped {
 impl IllTyped {
     /// The ids, those of the base vocabulary first.
     fn ids(&self) -> impl Iterator<Item = sparkles_core::id::Id> + '_ {
-        let base = self.base.iter().map(|&i| sparkles_core::id::Id::vocab(i));
+        let base = self.base.iter().copied();
         base.chain(self.delta.iter().map(|&i| sparkles_core::id::Id::delta(i)))
     }
     fn len(&self) -> usize {
@@ -1325,7 +1325,7 @@ fn ill_typed_controlled(
             Some((ids, complete)) if *complete || ids.len() > max => ids.clone(),
             _ => {
                 let (ids, complete) = scan_base(generation, max + 1, deadline, cancel)?;
-                let ids: Arc<[u64]> = ids.into();
+                let ids: Arc<[sparkles_core::id::Id]> = ids.into();
                 *slot = Some((ids.clone(), complete));
                 ids
             }
@@ -1362,12 +1362,12 @@ fn scan_base(
     max: usize,
     deadline: Option<Instant>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> sparkles_core::Result<(Vec<u64>, bool)> {
+) -> sparkles_core::Result<(Vec<sparkles_core::id::Id>, bool)> {
     #[cfg(test)]
     scan_seam(generation);
     let vocab = &generation.vocab;
     let (lo, hi) = vocab.prefix_range(b"\"");
-    let mut found: Vec<u64> = Vec::new();
+    let mut found = Vec::new();
     let mut ids: Vec<u64> = Vec::new();
     let mut at = lo;
     while at < hi {
@@ -1377,7 +1377,7 @@ fn scan_base(
         ids.extend(at..end);
         vocab.get_sorted(&ids, |id, key| {
             if found.len() < max && ill_typed_key(key).is_some() {
-                found.push(id);
+                found.push(vocab.id_for_rank(sparkles_core::vocab::VocabRank(id)));
             }
         });
         if found.len() >= max {
@@ -1396,7 +1396,7 @@ fn ill_typed_literals(snap: &Snapshot, ids: &[sparkles_core::id::Id]) -> Vec<Lit
     let base: Vec<u64> = ids
         .iter()
         .filter(|i| i.tag() == Tag::Vocab)
-        .map(|i| i.payload())
+        .map(|i| snap.generation.vocab.rank_or_end(*i).0)
         .collect();
     snap.generation
         .vocab

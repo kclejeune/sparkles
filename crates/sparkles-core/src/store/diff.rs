@@ -237,9 +237,7 @@ fn graph_id(g: &Generation, name: &GraphName) -> Option<Id> {
         GraphName::NamedNode(_) => {
             let key = graph_key(name);
             g.vocab
-                .find(&key)
-                .ok()
-                .map(Id::vocab)
+                .find_id(&key)
                 .or_else(|| g.dvocab.find(&key).map(Id::delta))
         }
     }
@@ -304,7 +302,7 @@ impl<'a> Keys<'a> {
                 let mut old = self.scratch.capacity();
                 g.vocab
                     .get_with_checked_in(
-                        id.payload(),
+                        g.vocab.rank_or_end(id).0,
                         &mut self.scratch,
                         |new| {
                             let peak = old.checked_add(new).ok_or_else(memory_overflow)?;
@@ -335,7 +333,10 @@ impl<'a> Keys<'a> {
                 admit(key.len() as u64 * 2)?;
                 Ok::<_, Error>(key.to_vec())
             })?,
-            (Tag::Vocab, None, _) => g.vocab.get(id.payload()).ok_or_else(|| dangling(id))?,
+            (Tag::Vocab, None, _) => g
+                .vocab
+                .get(g.vocab.rank_or_end(id))
+                .ok_or_else(|| dangling(id))?,
             (Tag::Delta, None, Some(opts)) => {
                 let control = DiffCursorControl::new(opts, None, &|_| {});
                 g.dvocab.with_control(&control, 0, |v| {
@@ -1294,7 +1295,7 @@ impl<'a> ReverseTranslator<'a> {
                 let mut admitted = self.admitted_key_buf;
                 let opts = self.opts;
                 let found: Result<Option<()>> = self.b.generation.vocab.get_with_checked_in(
-                    id.payload(),
+                    self.b.generation.vocab.rank_or_end(id).0,
                     &mut self.key_buf,
                     |need| {
                         opts.check()?;
@@ -1425,14 +1426,14 @@ impl DeltaBitset {
 /// small batch of front-coded blocks per refill with admitted reusable buffers.
 struct VocabChunkCursor<'a> {
     vocab: &'a crate::vocab::Vocab,
-    next_id: u64,
+    next_rank: u64,
     len: u64,
     chunk_size: usize,
-    ids: Vec<u64>,
+    ranks: Vec<u64>,
     buf: Vec<u8>,
     admitted_buf_cap: usize,
     offsets: Vec<usize>,
-    base_id: u64,
+    base_rank: u64,
     pos: usize,
     admitted_decode_scratch: usize,
 }
@@ -1460,14 +1461,14 @@ impl<'a> VocabChunkCursor<'a> {
         }
         Ok(Self {
             vocab,
-            next_id: 0,
+            next_rank: 0,
             len,
             chunk_size: chunk.max(1),
-            ids: Vec::with_capacity(chunk),
+            ranks: Vec::with_capacity(chunk),
             buf: Vec::new(),
             admitted_buf_cap: 0,
             offsets: Vec::with_capacity(chunk + 1),
-            base_id: 0,
+            base_rank: 0,
             pos: 0,
             admitted_decode_scratch: 0,
         })
@@ -1483,13 +1484,14 @@ impl<'a> VocabChunkCursor<'a> {
             return Ok(true);
         }
         opts.check()?;
-        if self.next_id >= self.len {
+        if self.next_rank >= self.len {
             return Ok(false);
         }
-        let count = ((self.len - self.next_id) as usize).min(self.chunk_size);
-        self.base_id = self.next_id;
-        self.ids.clear();
-        self.ids.extend(self.base_id..self.base_id + count as u64);
+        let count = ((self.len - self.next_rank) as usize).min(self.chunk_size);
+        self.base_rank = self.next_rank;
+        self.ranks.clear();
+        self.ranks
+            .extend(self.base_rank..self.base_rank + count as u64);
         self.buf.clear();
         self.offsets.clear();
         self.offsets.push(0);
@@ -1500,7 +1502,7 @@ impl<'a> VocabChunkCursor<'a> {
         let offsets = &mut self.offsets;
 
         let res = self.vocab.get_sorted_owned_with_ahead(
-            &self.ids,
+            &self.ranks,
             |scratch_cap| {
                 opts.check()?;
                 if scratch_cap > admitted_scratch {
@@ -1526,16 +1528,19 @@ impl<'a> VocabChunkCursor<'a> {
         self.admitted_buf_cap = admitted_buf;
         res?;
 
-        self.next_id += count as u64;
+        self.next_rank += count as u64;
         self.pos = 0;
         Ok(self.chunk_len() > 0)
     }
 
     #[inline]
-    fn current(&self) -> (u64, &[u8]) {
+    fn current(&self) -> (crate::vocab::VocabRank, &[u8]) {
         let start = self.offsets[self.pos];
         let end = self.offsets[self.pos + 1];
-        (self.base_id + self.pos as u64, &self.buf[start..end])
+        (
+            crate::vocab::VocabRank(self.base_rank + self.pos as u64),
+            &self.buf[start..end],
+        )
     }
 
     #[inline]
@@ -1546,20 +1551,17 @@ impl<'a> VocabChunkCursor<'a> {
 
 /// Cross-generation translation table for source base-vocabulary IDs into target IDs.
 struct BaseVocabMap {
-    /// Indexed by source `Tag::Vocab` payload; `Id::UNDEF` means absent in target.
+    /// Indexed by source vocabulary rank; `Id::UNDEF` means absent in target.
     /// Empty when `a_vocab_len == 0` or when target has neither base nor visible delta vocab.
     base_a_to_b: Vec<Id>,
-    a_vocab_len: u64,
+    source: crate::vocab::VocabIds,
     b_delta_reachable: DeltaBitset,
 }
 
 impl BaseVocabMap {
     #[inline]
     fn lookup(&self, id: Id) -> Result<Id> {
-        let idx = id.payload();
-        if idx >= self.a_vocab_len {
-            return Err(dangling(id));
-        }
+        let idx = self.source.rank(id).ok_or_else(|| dangling(id))?.0;
         if self.base_a_to_b.is_empty() {
             return Ok(Id::UNDEF);
         }
@@ -1582,7 +1584,7 @@ fn build_base_vocab_map(a: &Snapshot, b: &Snapshot, net: &Net<'_>) -> Result<Bas
     if na == 0 || (nb == 0 && b.dvocab_len == 0) {
         return Ok(BaseVocabMap {
             base_a_to_b: Vec::new(),
-            a_vocab_len: na,
+            source: va.ids(),
             b_delta_reachable,
         });
     }
@@ -1610,7 +1612,7 @@ fn build_base_vocab_map(a: &Snapshot, b: &Snapshot, net: &Net<'_>) -> Result<Bas
                 let (id_b, key_b) = cb.current();
                 match key_a.cmp(key_b) {
                     std::cmp::Ordering::Equal => {
-                        base_a_to_b[id_a as usize] = Id::vocab(id_b);
+                        base_a_to_b[id_a.0 as usize] = vb.id_for_rank(id_b);
                         ca.advance();
                         cb.advance();
                     }
@@ -1621,7 +1623,7 @@ fn build_base_vocab_map(a: &Snapshot, b: &Snapshot, net: &Net<'_>) -> Result<Bas
                                     .dvocab
                                     .find_prepared(key_a, b.dvocab_len, || opts.check())?
                         {
-                            base_a_to_b[id_a as usize] = Id::delta(d);
+                            base_a_to_b[id_a.0 as usize] = Id::delta(d);
                             b_delta_reachable.set(d, b.dvocab_len, net)?;
                         }
                         ca.advance();
@@ -1636,7 +1638,7 @@ fn build_base_vocab_map(a: &Snapshot, b: &Snapshot, net: &Net<'_>) -> Result<Bas
                     .dvocab
                     .find_prepared(key_a, b.dvocab_len, || opts.check())?
                 {
-                    base_a_to_b[id_a as usize] = Id::delta(d);
+                    base_a_to_b[id_a.0 as usize] = Id::delta(d);
                     b_delta_reachable.set(d, b.dvocab_len, net)?;
                 }
                 ca.advance();
@@ -1679,7 +1681,7 @@ fn build_base_vocab_map(a: &Snapshot, b: &Snapshot, net: &Net<'_>) -> Result<Bas
 
     Ok(BaseVocabMap {
         base_a_to_b,
-        a_vocab_len: na,
+        source: va.ids(),
         b_delta_reachable,
     })
 }
@@ -7074,21 +7076,24 @@ mod tests {
         let mut map: MeteredIdMap<u64> = MeteredIdMap::new(cap_3);
         // Insert 1..=3 -> first bucket table (cap 3) charged once.
         for i in 0..3u64 {
-            map.insert(i, Id::vocab(i), &net).unwrap();
+            map.insert(i, Id::new(crate::id::Tag::Vocab, i), &net)
+                .unwrap();
         }
         assert_eq!(used.get(), b1);
         assert_eq!(map.table_capacity, cap_1);
 
         // Insert 4..=7 -> grows to cap 7; peak during rehash is b1 + b2.
         for i in 3..7u64 {
-            map.insert(i, Id::vocab(i), &net).unwrap();
+            map.insert(i, Id::new(crate::id::Tag::Vocab, i), &net)
+                .unwrap();
         }
         assert_eq!(used.get(), b1 + b2);
         assert_eq!(map.table_capacity, cap_2);
 
         // Insert 8..=14 -> grows to cap 14; peak during rehash is b2 + b3.
         for i in 7..14u64 {
-            map.insert(i, Id::vocab(i), &net).unwrap();
+            map.insert(i, Id::new(crate::id::Tag::Vocab, i), &net)
+                .unwrap();
         }
         let expected_peak = b2 + b3;
         assert_eq!(used.get(), expected_peak);
@@ -7098,7 +7103,8 @@ mod tests {
         for cycle in 1..=3u64 {
             for j in 0..14u64 {
                 let k = cycle * 100 + j;
-                map.insert(k, Id::vocab(k), &net).unwrap();
+                map.insert(k, Id::new(crate::id::Tag::Vocab, k), &net)
+                    .unwrap();
             }
         }
         assert_eq!(
@@ -7130,7 +7136,7 @@ mod tests {
         };
         let mut tight_map: MeteredIdMap<u64> = MeteredIdMap::new(cap_3);
         let err = tight_map
-            .insert(1, Id::vocab(1), &tight_net)
+            .insert(1, Id::new(crate::id::Tag::Vocab, 1), &tight_net)
             .expect_err("cap below initial bucket size must refuse");
         assert!(matches!(
             err,

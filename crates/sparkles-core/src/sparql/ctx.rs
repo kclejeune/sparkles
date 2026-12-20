@@ -667,7 +667,7 @@ impl FloorMap<'_> {
     /// fall back to [`Ctx::simple_literal_cmp_in`] using [`FloorMap::scratch_mut`].
     #[inline]
     pub(super) fn try_floor(&mut self, id: Id) -> FloorLookup {
-        let p = id.payload();
+        let p = self.ctx.snap.generation.vocab.rank_or_end(id).0;
         if id.tag() != Tag::Vocab || p >= self.first_triple {
             return FloorLookup::NotSimple;
         }
@@ -721,7 +721,7 @@ impl FloorMap<'_> {
     /// identically to [`FloorMap::try_floor`] without recomputing the floor.
     #[inline]
     pub(super) fn record_floor(&mut self, id: Id, floor: u64, computed: bool) {
-        let p = id.payload();
+        let p = self.ctx.snap.generation.vocab.rank_or_end(id).0;
         debug_assert!(id.tag() == Tag::Vocab && p < self.first_triple);
         #[cfg(test)]
         if computed {
@@ -3242,7 +3242,7 @@ impl Ctx {
             return None;
         }
         match self.snap.generation.vocab.get_with_checked(
-            id,
+            crate::vocab::VocabRank(id),
             |need| self.reserve_decode_checked(need),
             decode,
         ) {
@@ -3983,7 +3983,12 @@ impl Ctx {
                     .vocab
                     .find_exact_controlled(key, |_| self.check())?
             {
-                return Ok(Some(Id::vocab(i)));
+                return Ok(Some(
+                    self.snap
+                        .generation
+                        .vocab
+                        .id_for_rank(crate::vocab::VocabRank(i)),
+                ));
             }
             if check_delta {
                 debug_assert!(key.len() <= crate::vocab::PREPARED_PROBE_BYTES);
@@ -4114,7 +4119,7 @@ impl Ctx {
                 })
             }
             Tag::Vocab => self
-                .with_controlled_vocab_key(id.payload(), |key| {
+                .with_controlled_vocab_key(self.snap.generation.vocab.rank_or_end(id).0, |key| {
                     if key.first() == Some(&b'<') {
                         f(&key[1..]).map(Some)
                     } else {
@@ -4172,7 +4177,11 @@ impl Ctx {
                 .ok_or_else(|| self.memory_exceeded(u64::MAX))?;
             vocab_scratch.resize(bytes)
         })? {
-            return Ok(Id::vocab(i));
+            return Ok(self
+                .snap
+                .generation
+                .vocab
+                .id_for_rank(crate::vocab::VocabRank(i)));
         }
         drop(vocab_scratch);
         if let Some(i) = self
@@ -4285,7 +4294,11 @@ impl Ctx {
                     .ok_or_else(|| self.memory_exceeded(u64::MAX))?,
             )
         })? {
-            return Ok(Id::vocab(i));
+            return Ok(self
+                .snap
+                .generation
+                .vocab
+                .id_for_rank(crate::vocab::VocabRank(i)));
         }
         if let Some(i) = self
             .snap
@@ -4550,7 +4563,10 @@ impl Ctx {
     pub fn term(&self, id: Id) -> Option<Term> {
         match id.tag() {
             Tag::Local => self.decode_local_infallible(id.payload(), copied_output_key),
-            Tag::Vocab => self.with_vocab_key(id.payload(), copied_output_key),
+            Tag::Vocab => self.with_vocab_key(
+                self.snap.generation.vocab.rank_or_end(id).0,
+                copied_output_key,
+            ),
             Tag::Delta => self.decode_delta_infallible(id.payload(), copied_output_key),
             Tag::BNode => Some(Term::BlankNode(bnode_for(id))),
             _ => self.snap.term(id),
@@ -4599,12 +4615,15 @@ impl Ctx {
                 self.check()?;
                 Ok(self.local.read().get(id.payload()).map(copied_output_key))
             }
-            Tag::Vocab => self.with_controlled_vocab_key(id.payload(), |key| {
-                id::validate_key_framing(key)?;
-                credit.add(Self::checked_decode_bytes(key.len()))?;
-                self.check()?;
-                Ok(copied_output_key(key))
-            }),
+            Tag::Vocab => self.with_controlled_vocab_key(
+                self.snap.generation.vocab.rank_or_end(id).0,
+                |key| {
+                    id::validate_key_framing(key)?;
+                    credit.add(Self::checked_decode_bytes(key.len()))?;
+                    self.check()?;
+                    Ok(copied_output_key(key))
+                },
+            ),
             Tag::Delta => {
                 if id.payload() >= self.snap.dvocab_len {
                     return Ok(None);
@@ -4689,7 +4708,7 @@ impl Ctx {
             }
             _ => {
                 if id.tag() == Tag::Vocab
-                    && let Some(v) = self.column_value(id.payload())
+                    && let Some(v) = self.column_value(self.snap.generation.vocab.rank_or_end(id).0)
                 {
                     return Ok(Some(v));
                 }
@@ -4697,12 +4716,15 @@ impl Ctx {
                     return Ok(Some(v));
                 }
                 let v = match id.tag() {
-                    Tag::Vocab => self.with_controlled_vocab_key(id.payload(), |key| {
-                        id::validate_key_framing(key)?;
-                        admit(Self::checked_decode_bytes(key.len()))?;
-                        self.check()?;
-                        Ok(decode_value_key(key))
-                    })?,
+                    Tag::Vocab => self.with_controlled_vocab_key(
+                        self.snap.generation.vocab.rank_or_end(id).0,
+                        |key| {
+                            id::validate_key_framing(key)?;
+                            admit(Self::checked_decode_bytes(key.len()))?;
+                            self.check()?;
+                            Ok(decode_value_key(key))
+                        },
+                    )?,
                     Tag::Delta => {
                         if id.payload() >= self.snap.dvocab_len {
                             return Ok(None);
@@ -4816,7 +4838,9 @@ impl Ctx {
                     }
                 }
             }
-            Tag::Vocab => self.output_vocab_term(id.payload(), row)?,
+            Tag::Vocab => {
+                self.output_vocab_term(self.snap.generation.vocab.rank_or_end(id).0, row)?
+            }
             // Inline numbers/calendar values and blank-node labels have bounded
             // formatted text. This covers their strings and construction overlap.
             _ => {
@@ -4929,7 +4953,7 @@ impl Ctx {
             Tag::Vocab => {
                 let mut push = Some(push);
                 let found = self.snap.generation.vocab.get_with_checked_in(
-                    id.payload(),
+                    self.snap.generation.vocab.rank_or_end(id).0,
                     key,
                     |need| keys.reserve((need as u64).saturating_mul(2)),
                     |key| -> Result<()> {
@@ -5072,7 +5096,7 @@ impl Ctx {
         let scratch = self.charge(0)?;
         let mut reserved = 0;
         self.snap.generation.vocab.get_with_checked(
-            id,
+            crate::vocab::VocabRank(id),
             |need| {
                 let bytes = (need as u64).saturating_mul(2);
                 scratch.add(bytes.saturating_sub(reserved))?;
@@ -5122,7 +5146,9 @@ impl Ctx {
     ) -> Result<Option<T>> {
         self.check()?;
         match id.tag() {
-            Tag::Vocab => self.with_controlled_vocab_key(id.payload(), f),
+            Tag::Vocab => {
+                self.with_controlled_vocab_key(self.snap.generation.vocab.rank_or_end(id).0, f)
+            }
             Tag::Delta => self.snap.generation.dvocab.with(|v| {
                 if id.payload() >= self.snap.dvocab_len {
                     return Ok(None);
@@ -5150,7 +5176,7 @@ impl Ctx {
                     .generation
                     .vocab
                     .get_with_fallible(
-                        id.payload(),
+                        self.snap.generation.vocab.rank_or_end(id).0,
                         |need| {
                             let bound = bytes::<u8>(need)?
                                 .checked_mul(2)
@@ -5191,7 +5217,9 @@ impl Ctx {
         let decode = |key: &[u8]| Some(id::key_to_term(key));
         Ok(match id.tag() {
             Tag::Local => self.local.read().get(id.payload()).and_then(decode),
-            Tag::Vocab => self.with_cursor_vocab_key(id.payload(), decode)?.flatten(),
+            Tag::Vocab => self
+                .with_cursor_vocab_key(self.snap.generation.vocab.rank_or_end(id).0, decode)?
+                .flatten(),
             Tag::Delta => self
                 .snap
                 .generation
@@ -5217,7 +5245,7 @@ impl Ctx {
         match id.tag() {
             Tag::Local => self.local.read().get(id.payload()).map_or(Ok(None), decode),
             Tag::Vocab => self
-                .with_cursor_vocab_key(id.payload(), decode)?
+                .with_cursor_vocab_key(self.snap.generation.vocab.rank_or_end(id).0, decode)?
                 .unwrap_or(Ok(None)),
             Tag::Delta => self
                 .snap
@@ -5266,7 +5294,10 @@ impl Ctx {
         let size = |key: &[u8]| self.batch_key_decode_bytes(key);
         let bytes = match id.tag() {
             Tag::Local => self.local.read().get(id.payload()).map(size),
-            Tag::Vocab => self.with_controlled_vocab_key(id.payload(), |key| Ok(size(key)))?,
+            Tag::Vocab => self
+                .with_controlled_vocab_key(self.snap.generation.vocab.rank_or_end(id).0, |key| {
+                    Ok(size(key))
+                })?,
             Tag::Delta => {
                 if id.payload() >= self.snap.dvocab_len {
                     None
@@ -5329,15 +5360,19 @@ impl Ctx {
             }
             Tag::BNode => Ok(Some(Value::BNode(bnode_for(id).as_str().into()))),
             Tag::Vocab => {
-                if let Some(value) = self.column_value(id.payload()) {
+                if let Some(value) = self.column_value(self.snap.generation.vocab.rank_or_end(id).0)
+                {
                     return Ok(Some(value));
                 }
-                self.with_controlled_vocab_key(id.payload(), |key| {
-                    id::validate_key_framing(key)?;
-                    self.reserve_decode_checked(key.len())?;
-                    self.check()?;
-                    Ok(decode_value_key(key))
-                })
+                self.with_controlled_vocab_key(
+                    self.snap.generation.vocab.rank_or_end(id).0,
+                    |key| {
+                        id::validate_key_framing(key)?;
+                        self.reserve_decode_checked(key.len())?;
+                        self.check()?;
+                        Ok(decode_value_key(key))
+                    },
+                )
             }
             Tag::Delta => {
                 if id.payload() >= self.snap.dvocab_len {
@@ -5394,7 +5429,7 @@ impl Ctx {
                 // a number of the base vocabulary from its numeric column, without
                 // decoding the key (the same value, see `crate::vocab::numeric`)
                 if id.tag() == Tag::Vocab
-                    && let Some(v) = self.column_value(id.payload())
+                    && let Some(v) = self.column_value(self.snap.generation.vocab.rank_or_end(id).0)
                 {
                     return Some(v);
                 }
@@ -5402,7 +5437,10 @@ impl Ctx {
                     return Some(v);
                 }
                 let v = match id.tag() {
-                    Tag::Vocab => self.with_vocab_key(id.payload(), decode_value_key),
+                    Tag::Vocab => self.with_vocab_key(
+                        self.snap.generation.vocab.rank_or_end(id).0,
+                        decode_value_key,
+                    ),
                     Tag::Delta => self.decode_delta_infallible(id.payload(), decode_value_key),
                     Tag::Local => self.decode_local_infallible(id.payload(), decode_value_key),
                     _ => unreachable!("dictionary value tag"),
@@ -5527,12 +5565,11 @@ impl Ctx {
             Tag::BNode => TermKind::BNode,
             Tag::Vocab => {
                 let v = &self.snap.generation.vocab;
-                if v.is_iri(id.payload()) {
-                    TermKind::Iri
-                } else if v.is_triple(id.payload()) {
-                    TermKind::Triple
-                } else {
-                    TermKind::Literal
+                match v.rank(id) {
+                    None => TermKind::None,
+                    Some(rank) if rank.0 >= v.first_iri() => TermKind::Iri,
+                    Some(rank) if rank.0 >= v.first_triple() => TermKind::Triple,
+                    Some(_) => TermKind::Literal,
                 }
             }
             Tag::Delta => self
@@ -5571,7 +5608,7 @@ impl Ctx {
         }
         let v = &self.snap.generation.vocab;
         let first_triple = v.first_triple();
-        let x = a.payload();
+        let x = v.rank_or_end(a).0;
         // the literals come before the triple terms and the IRIs
         if x >= first_triple {
             return None;
@@ -5588,7 +5625,7 @@ impl Ctx {
             if b.tag() != Tag::Vocab {
                 return None;
             }
-            let y = b.payload();
+            let y = v.rank_or_end(b).0;
             if y >= first_triple {
                 return None;
             }
@@ -5634,7 +5671,7 @@ impl Ctx {
             return Ok(None);
         }
         let v = &self.snap.generation.vocab;
-        let p = id.payload();
+        let p = self.snap.generation.vocab.rank_or_end(id).0;
         if p >= v.first_triple() {
             return Ok(None);
         }
@@ -5731,7 +5768,9 @@ impl Ctx {
     /// may be a simple literal with a cached string floor.
     #[inline]
     pub(super) fn may_be_base_literal(&self, id: Id) -> bool {
-        id.tag() == Tag::Vocab && id.payload() < self.snap.generation.vocab.first_triple()
+        id.tag() == Tag::Vocab
+            && self.snap.generation.vocab.rank_or_end(id).0
+                < self.snap.generation.vocab.first_triple()
     }
 
     /// Whether the floor cache has not yet attempted to allocate its first table.
@@ -8329,14 +8368,16 @@ mod charge_tests {
         let expected: Vec<Option<u64>> = ids
             .iter()
             .map(|&p| {
-                let key = v.get(p).unwrap();
+                let key = v.get(crate::vocab::VocabRank(p)).unwrap();
                 if key.len() < 2 || key[0] != b'"' || key[key.len() - 1] != id::KEY_SEP {
                     return None;
                 }
                 let prefix = &key[..key.len() - 1];
-                ids.iter()
-                    .copied()
-                    .find(|&q| v.get(q).unwrap().starts_with(prefix))
+                ids.iter().copied().find(|&q| {
+                    v.get(crate::vocab::VocabRank(q))
+                        .unwrap()
+                        .starts_with(prefix)
+                })
             })
             .collect();
         assert!(
@@ -8354,7 +8395,7 @@ mod charge_tests {
             }
             let floors: Vec<Option<u64>> = ids
                 .iter()
-                .map(|&p| ctx.string_floor(Id::vocab(p)))
+                .map(|&p| ctx.string_floor(v.id_for_rank(crate::vocab::VocabRank(p))))
                 .collect();
             assert_eq!(floors, expected, "cursor {cursor}");
             assert!(ctx.check().is_ok(), "cursor {cursor}");
@@ -8362,7 +8403,7 @@ mod charge_tests {
         let long_id = ids
             .iter()
             .copied()
-            .find(|&p| v.get(p).unwrap().len() > 1000)
+            .find(|&p| v.get(crate::vocab::VocabRank(p)).unwrap().len() > 1000)
             .unwrap();
         for cursor in [false, true] {
             let mut ctx = Ctx::new(store.snapshot());
@@ -8371,7 +8412,7 @@ mod charge_tests {
                 ctx.enable_cursor_accounting().unwrap();
             }
             let held = ctx.charge(MIB - ctx.live_bytes() - 100).unwrap();
-            let floor = ctx.string_floor(Id::vocab(long_id));
+            let floor = ctx.string_floor(v.id_for_rank(crate::vocab::VocabRank(long_id)));
             assert_eq!(floor, None, "cursor {cursor}");
             assert!(
                 matches!(ctx.check(), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),
@@ -8418,15 +8459,17 @@ mod charge_tests {
             let [huge, long] = literals
                 .each_ref()
                 .map(|term| snap.lookup_term(term).unwrap());
-            assert_eq!(long.payload(), huge.payload() + 1);
-            assert!(!(long.payload() as usize).is_multiple_of(crate::vocab::FC_BLOCK));
+            let long_rank = snap.generation.vocab.rank(long).unwrap().0;
+            let huge_rank = snap.generation.vocab.rank(huge).unwrap().0;
+            assert_eq!(long_rank, huge_rank + 1);
+            assert!(!(long_rank as usize).is_multiple_of(crate::vocab::FC_BLOCK));
 
             let mut ctx = Ctx::new(snap);
             ctx.mem_limit = 2 * MIB;
             ctx.enable_cursor_accounting().unwrap();
-            assert_eq!(ctx.string_floor(long), Some(long.payload()), "{codec:?}");
+            assert_eq!(ctx.string_floor(long), Some(long_rank), "{codec:?}");
             assert!(ctx.check().is_ok());
-            assert_eq!(ctx.with_vocab_key(huge.payload(), |_| ()), None);
+            assert_eq!(ctx.with_vocab_key(huge_rank, |_| ()), None);
             assert!(
                 matches!(ctx.check(), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory)
             );
@@ -8457,9 +8500,10 @@ mod charge_tests {
             let ids = literals
                 .each_ref()
                 .map(|term| snap.lookup_term(term).unwrap());
+            let rank = |id| snap.generation.vocab.rank(id).unwrap().0;
             for pair in ids.as_chunks::<2>().0 {
-                assert_eq!(pair[1].payload(), pair[0].payload() + 1);
-                assert!(!(pair[1].payload() as usize).is_multiple_of(crate::vocab::FC_BLOCK));
+                assert_eq!(rank(pair[1]), rank(pair[0]) + 1);
+                assert!(!(rank(pair[1]) as usize).is_multiple_of(crate::vocab::FC_BLOCK));
             }
             for cursor in [false, true] {
                 let mut ctx = Ctx::new(snap.clone());
@@ -8468,13 +8512,13 @@ mod charge_tests {
                 }
                 for pair in ids[..6].as_chunks::<2>().0 {
                     assert_eq!(ctx.string_floor(pair[0]), None);
-                    assert_eq!(ctx.string_floor(pair[1]), Some(pair[0].payload()));
+                    assert_eq!(ctx.string_floor(pair[1]), Some(rank(pair[0])));
                 }
                 // These keys share the first byte of è and é, but neither extends the other.
-                assert_eq!(ctx.string_floor(ids[6]), Some(ids[6].payload()));
-                assert_eq!(ctx.string_floor(ids[7]), Some(ids[7].payload()));
+                assert_eq!(ctx.string_floor(ids[6]), Some(rank(ids[6])));
+                assert_eq!(ctx.string_floor(ids[7]), Some(rank(ids[7])));
                 assert_eq!(
-                    ctx.string_floor(Id::vocab(snap.generation.vocab.len())),
+                    ctx.string_floor(Id::new(crate::id::Tag::Vocab, snap.generation.vocab.len())),
                     None
                 );
                 assert!(ctx.check().is_ok(), "{codec:?} cursor {cursor}");
@@ -8616,8 +8660,8 @@ mod charge_tests {
             .iter()
             .find_map(|term| {
                 let id = snap.lookup_term(term).unwrap();
-                let p = id.payload();
-                let key = snap.generation.vocab.get(p).unwrap();
+                let p = snap.generation.vocab.rank(id).unwrap().0;
+                let key = snap.generation.vocab.get(crate::vocab::VocabRank(p)).unwrap();
                 (key.len() > 128
                     && key.len() <= 192
                     && !(p as usize).is_multiple_of(crate::vocab::FC_BLOCK)
@@ -8637,8 +8681,8 @@ mod charge_tests {
             .iter()
             .find_map(|term| {
                 let id = snap.lookup_term(term).unwrap();
-                let p = id.payload();
-                let key = snap.generation.vocab.get(p).unwrap();
+                let p = snap.generation.vocab.rank(id).unwrap().0;
+                let key = snap.generation.vocab.get(crate::vocab::VocabRank(p)).unwrap();
                 (key.len() > 192
                     && !(p as usize).is_multiple_of(crate::vocab::FC_BLOCK)
                     && snap
@@ -8665,7 +8709,7 @@ mod charge_tests {
             let mut scratch = FloorScratch::default();
             assert_eq!(
                 ctx.string_floor_in(target_id, &mut scratch),
-                Some(target_id.payload()),
+                Some(snap.generation.vocab.rank(target_id).unwrap().0),
                 "string_floor_in must succeed when 192-byte scratch fits and extra FSST headroom is refused"
             );
             assert!(

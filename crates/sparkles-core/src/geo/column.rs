@@ -976,7 +976,8 @@ impl Column {
         let blocks: Vec<Vec<(u64, Slot)>> = ids
             .par_chunks(BLOCK)
             .map(|chunk| {
-                let payloads: Vec<u64> = chunk.iter().map(|&o| Id(o).payload()).collect();
+                let payloads: Vec<u64> =
+                    chunk.iter().map(|&o| vocab.rank_or_end(Id(o)).0).collect();
                 let mut out = Vec::with_capacity(chunk.len());
                 let mut n = 0;
                 let mut result = Ok(());
@@ -996,7 +997,7 @@ impl Column {
                         };
                     result = step(1, bytes);
                     if result.is_ok() {
-                        out.push((Id::vocab(pl).0, slot));
+                        out.push((vocab.id_for_rank(crate::vocab::VocabRank(pl)).0, slot));
                     }
                 });
                 result?;

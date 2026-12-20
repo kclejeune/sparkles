@@ -1240,13 +1240,11 @@ impl GraphAccess {
                     .is_some_and(|iri| self.read.allows_named_iri(iri))
             })),
             Tag::Vocab => {
-                if g.payload() >= snap.generation.vocab.len()
-                    || !snap.generation.vocab.is_iri(g.payload())
-                {
+                if !snap.generation.vocab.is_iri(g) {
                     return Ok(false);
                 }
                 let allowed = snap.generation.vocab.get_with_controlled_capacity_checked(
-                    g.payload(),
+                    snap.generation.vocab.rank_or_end(g),
                     &mut grow,
                     &mut settled,
                     |_| check(),

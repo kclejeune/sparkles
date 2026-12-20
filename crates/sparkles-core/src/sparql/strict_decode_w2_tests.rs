@@ -1499,7 +1499,7 @@ fn filter_trial_admits_setup_before_copying() {
     let mut ctx = Ctx::new(store.snapshot());
     const SETUP: usize = 128 * 1024;
     ctx.dataset.default = Some(vec![Id::DEFAULT_GRAPH; SETUP / 8]);
-    ctx.dataset.named = Some(vec![Id::vocab(1); SETUP / 8]);
+    ctx.dataset.named = Some(vec![Id::new(crate::id::Tag::Vocab, 1); SETUP / 8]);
     ctx.base_iri = Some(oxiri::Iri::parse(format!("urn:base:{}", "x".repeat(SETUP))).unwrap());
     let v = ctx.var(&"v".repeat(SETUP));
     let local = ctx.intern_term(&Term::Literal(Literal::new_simple_literal("local")));

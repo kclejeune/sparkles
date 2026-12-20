@@ -842,9 +842,9 @@ fn quick_kind(snap: &Snapshot, id: u64) -> Option<Kind<'static>> {
         Tag::BNode => Some(Kind::Blank),
         Tag::Vocab => {
             let v = &snap.generation.vocab;
-            if v.is_iri(id.payload()) {
+            if v.is_iri(id) {
                 Some(Kind::Iri)
-            } else if v.is_triple(id.payload()) {
+            } else if v.is_triple(id) {
                 Some(Kind::Triple)
             } else {
                 None
@@ -1336,7 +1336,7 @@ fn object_pass(
                 acc.object(kind, n as i64, 1);
             }
             None => {
-                pending.ids.push(Id(o).payload());
+                pending.ids.push(src.generation.vocab.rank_or_end(Id(o)).0);
                 pending.counts.push(n);
                 if pending.ids.len() >= PendingLiterals::BATCH {
                     pending.flush(src, acc);

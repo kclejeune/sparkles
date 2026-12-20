@@ -333,8 +333,12 @@ impl Unread {
                         }
                         let o = Id(k[3]);
                         match o.tag() {
-                            Tag::Vocab if o.payload() < first_triple => out.literals += 1,
-                            Tag::Vocab if o.payload() < first_iri => out.triple_terms += 1,
+                            Tag::Vocab if snap.generation.vocab.rank_or_end(o).0 < first_triple => {
+                                out.literals += 1
+                            }
+                            Tag::Vocab if snap.generation.vocab.rank_or_end(o).0 < first_iri => {
+                                out.triple_terms += 1
+                            }
                             Tag::Vocab => out.iris += 1,
                             t => out.tags[t as usize] += 1,
                         }
@@ -376,8 +380,12 @@ fn sampled(
         snap.count_between(Perm::Pos, a, b)
     };
     let (first_triple, first_iri) = (vocab.first_triple(), vocab.first_iri());
-    let vocab_id = |i: u64| Id::new(Tag::Vocab, i);
-    let literal_range = (vocab_id(0), vocab_id(first_triple.wrapping_sub(1)));
+    let vocab_id = |i: u64| {
+        vocab
+            .id_at(sparkles_core::vocab::VocabRank(i))
+            .unwrap_or_else(|| Id::delta(0))
+    };
+    let literal_range = (vocab_id(0), vocab_id(first_triple.saturating_sub(1)));
     let literals = if first_triple == 0 {
         0
     } else {
@@ -389,7 +397,8 @@ fn sampled(
     } else {
         0
     };
-    let iris = count((vocab_id(first_iri), vocab_id(PAYLOAD_MASK)))?.saturating_sub(unread.iris);
+    let iris = count((vocab_id(first_iri), Id::new(Tag::Vocab, PAYLOAD_MASK)))?
+        .saturating_sub(unread.iris);
     let in_tag = |t: Tag| -> sparkles_core::Result<u64> {
         Ok(count(tag_range(t))?.saturating_sub(unread.tags[t as usize]))
     };
@@ -583,8 +592,10 @@ fn literal_sample(
                     read += 1;
                     done = Some(*k);
                     match ids.last_mut() {
-                        Some((o, n)) if *o == Id(k[1]).payload() => *n += 1,
-                        _ => ids.push((Id(k[1]).payload(), 1)),
+                        Some((o, n)) if *o == snap.generation.vocab.rank_or_end(Id(k[1])).0 => {
+                            *n += 1
+                        }
+                        _ => ids.push((snap.generation.vocab.rank_or_end(Id(k[1])).0, 1)),
                     }
                     read < per_window
                 })

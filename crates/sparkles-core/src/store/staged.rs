@@ -164,7 +164,7 @@ pub(crate) enum StagedTerm {
     Id(Id),
     /// A vocabulary key, with its id in the base vocabulary of the generation the
     /// preparation read when the key is there.
-    Key { key: Vec<u8>, base: Option<u64> },
+    Key { key: Vec<u8>, base: Option<Id> },
     /// A term interned under the lock with the write's blank node labels.
     Scoped(Term),
     /// A term interned under the lock without labels ([`WriteTxn::intern`]).
@@ -283,7 +283,7 @@ impl StagedQuads {
     }
 
     fn key(&self, key: Vec<u8>) -> StagedTerm {
-        let base = self.generation.vocab.find(&key).ok();
+        let base = self.generation.vocab.find_id(&key);
         StagedTerm::Key { key, base }
     }
 
@@ -314,7 +314,7 @@ impl WriteTxn<'_> {
                         if self.guard.poisoned {
                             return Err(crate::error::Error::Poisoned);
                         }
-                        Id::vocab(*i)
+                        *i
                     }
                     _ => self.intern_key(key)?,
                 },

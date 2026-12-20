@@ -734,12 +734,14 @@ fn id_problem(
         return Some(format!("{what} id of kind {tag:?} cannot occur there"));
     }
     match tag {
-        Tag::Vocab => vocab_len.filter(|&n| id.payload() >= n).map(|n| {
-            format!(
-                "{what} vocabulary id {} is beyond the vocabulary ({n} terms)",
-                id.payload()
-            )
-        }),
+        Tag::Vocab => vocab_len
+            .filter(|&n| crate::vocab::VocabIds::format5(n).rank(id).is_none())
+            .map(|n| {
+                format!(
+                    "{what} vocabulary id {} is beyond the vocabulary ({n} terms)",
+                    id.payload()
+                )
+            }),
         Tag::Delta => match delta_len {
             None => Some(format!(
                 "{what} is a delta-vocabulary id, which the base index never holds"

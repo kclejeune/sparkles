@@ -261,7 +261,7 @@ pub struct Generation {
     /// complete. The diagnostics fill it on first use and bound its length, and it lives
     /// as long as the generation. The lock is held while the list is built, so a second
     /// first use waits for the first instead of reading the vocabulary again.
-    pub ill_typed_literals: Mutex<Option<(Arc<[u64]>, bool)>>,
+    pub ill_typed_literals: Mutex<Option<(Arc<[Id]>, bool)>>,
     /// where commits end in this generation's write-ahead log (`None` until built)
     pub(crate) wal_index: Mutex<Option<wal::WalIndex>>,
     /// a branch's linked generation: the upstream files it reads and its base delta
@@ -396,7 +396,7 @@ impl Generation {
         held: u64,
     ) -> Result<bool> {
         match id.tag() {
-            Tag::Vocab => Ok(self.vocab.is_triple(id.payload())),
+            Tag::Vocab => Ok(self.vocab.is_triple(id)),
             Tag::Delta => self.dvocab.with_control(limit, held, |d| {
                 Ok(d.get(id.payload())
                     .is_some_and(|key| key.first() == Some(&b'(')))
@@ -417,7 +417,7 @@ impl Generation {
                 .vocab
                 .find_exact_controlled(crate::reifiers::RDF_REIFIES_KEY, |_| limit.check(held))?
             {
-                Id::vocab(id)
+                self.vocab.id_for_rank(crate::vocab::VocabRank(id))
             } else {
                 self.dvocab
                     .with_control(limit, held, |d| {
@@ -432,9 +432,7 @@ impl Generation {
             }
         } else {
             self.vocab
-                .find(crate::reifiers::RDF_REIFIES_KEY)
-                .ok()
-                .map(Id::vocab)
+                .find_id(crate::reifiers::RDF_REIFIES_KEY)
                 .or_else(|| {
                     self.dvocab
                         .find(crate::reifiers::RDF_REIFIES_KEY)
@@ -496,7 +494,7 @@ impl Generation {
         let mut cached = self.rdf_reifies.load(Ordering::Acquire);
         if cached == RDF_REIFIES_UNRESOLVED {
             let is_triple = match obj.tag() {
-                Tag::Vocab => self.vocab.is_triple(obj.payload()),
+                Tag::Vocab => self.vocab.is_triple(obj),
                 Tag::Delta => self.dvocab.with_prepared(preparation, |d| {
                     Ok(d.get(obj.payload())
                         .is_some_and(|key| key.first() == Some(&b'(')))
@@ -511,7 +509,7 @@ impl Generation {
                 .find_exact_controlled(crate::reifiers::RDF_REIFIES_KEY, |phase| {
                     preparation.checkpoint(phase)
                 })? {
-                Id::vocab(id)
+                self.vocab.id_for_rank(crate::vocab::VocabRank(id))
             } else {
                 self.dvocab
                     .with_prepared(preparation, |d| {
@@ -531,12 +529,12 @@ impl Generation {
             return Ok(None);
         }
         match obj.tag() {
-            Tag::Vocab if self.vocab.is_triple(obj.payload()) => {
+            Tag::Vocab if self.vocab.is_triple(obj) => {
                 let mut workspace = preparation.reserve(0)?;
                 Ok(self
                     .vocab
                     .get_with_controlled(
-                        obj.payload(),
+                        self.vocab.rank_or_end(obj).0,
                         |bytes| {
                             workspace.grow_to((bytes as u64).saturating_mul(2).saturating_add(256))
                         },
@@ -567,7 +565,7 @@ impl Generation {
             .vocab
             .find_exact_controlled(key, |_| Ok::<_, Error>(()))?
             .ok()
-            .map(Id::vocab))
+            .map(|i| self.vocab.id_for_rank(crate::vocab::VocabRank(i))))
     }
 
     fn intern_key(&self, key: &[u8]) -> Result<Id> {
@@ -608,13 +606,13 @@ impl Generation {
         held: u64,
     ) -> Result<Option<crate::reifiers::TermHashes>> {
         match id.tag() {
-            Tag::Vocab if self.vocab.is_triple(id.payload()) => {
+            Tag::Vocab if self.vocab.is_triple(id) => {
                 if C::CHECKS {
                     let scratch = std::cell::Cell::new(0u64);
                     Ok(self
                         .vocab
                         .get_with_controlled_capacity_checked(
-                            id.payload(),
+                            self.vocab.rank_or_end(id),
                             |old, new| {
                                 let peak = (old as u64).saturating_add(new as u64);
                                 limit.check(held.saturating_add(peak))
@@ -635,7 +633,7 @@ impl Generation {
                     Ok(self
                         .vocab
                         .get_with_checked(
-                            id.payload(),
+                            self.vocab.rank_or_end(id),
                             |_| Ok::<(), ()>(()),
                             crate::reifiers::triple_key_term_hashes,
                         )
@@ -1710,7 +1708,11 @@ impl Snapshot {
             .vocab
             .find_exact_controlled(key, |_| check())?
         {
-            Ok(i) => Some(Id::vocab(i)),
+            Ok(i) => Some(
+                self.generation
+                    .vocab
+                    .id_for_rank(crate::vocab::VocabRank(i)),
+            ),
             Err(_) => self
                 .generation
                 .dvocab
@@ -1726,8 +1728,8 @@ impl Snapshot {
     }
 
     pub fn lookup_key(&self, key: &[u8]) -> Option<Id> {
-        if let Ok(i) = self.generation.vocab.find(key) {
-            return Some(Id::vocab(i));
+        if let Some(id) = self.generation.vocab.find_id(key) {
+            return Some(id);
         }
         self.generation
             .dvocab
@@ -1739,7 +1741,11 @@ impl Snapshot {
     /// Vocabulary key of a non-inline id.
     pub fn key(&self, id: Id) -> Option<Cow<'_, [u8]>> {
         match id.tag() {
-            Tag::Vocab => self.generation.vocab.get(id.payload()).map(Cow::Owned),
+            Tag::Vocab => self
+                .generation
+                .vocab
+                .get(self.generation.vocab.rank_or_end(id))
+                .map(Cow::Owned),
             Tag::Delta => self.generation.dvocab.get(id.payload()).map(Cow::Owned),
             _ => None,
         }
@@ -1755,7 +1761,7 @@ impl Snapshot {
             Tag::Vocab => self
                 .generation
                 .vocab
-                .get_with(id.payload(), id::key_to_term),
+                .get_with(self.generation.vocab.rank_or_end(id).0, id::key_to_term),
             Tag::Delta => self.key(id).map(|k| id::key_to_term(&k)),
             _ => None,
         }
@@ -1776,7 +1782,7 @@ impl Snapshot {
             }
             Tag::BNode => Ok(Some(Term::BlankNode(bnode_for(id)))),
             Tag::Vocab => self.generation.vocab.get_with_controlled(
-                id.payload(),
+                self.generation.vocab.rank_or_end(id).0,
                 reserve,
                 |_| check(),
                 id::key_to_term,
@@ -1824,7 +1830,7 @@ impl Snapshot {
             }
             Tag::Vocab => {
                 let key = self.generation.vocab.get_owned_with_controlled(
-                    id.payload(),
+                    self.generation.vocab.rank_or_end(id).0,
                     grow,
                     &mut *settled,
                     |_| check(),
@@ -1881,10 +1887,10 @@ impl Snapshot {
             Tag::BNode => TermKind::BNode,
             Tag::Vocab => {
                 let v = &self.generation.vocab;
-                match id.payload() {
-                    i if i >= v.len() => TermKind::Other,
-                    i if v.is_iri(i) => TermKind::Iri,
-                    i if v.is_triple(i) => TermKind::Triple,
+                match v.rank(id) {
+                    None => TermKind::Other,
+                    Some(rank) if rank.0 >= v.first_iri() => TermKind::Iri,
+                    Some(rank) if rank.0 >= v.first_triple() => TermKind::Triple,
                     _ => TermKind::Literal,
                 }
             }
@@ -1902,7 +1908,10 @@ impl Snapshot {
     /// their string.
     pub fn iri_prefix_range(&self, prefix: &str) -> (Id, Id) {
         let (lo, hi) = self.generation.vocab.prefix_range(&id::iri_key(prefix));
-        (Id::vocab(lo), Id::vocab(hi))
+        (
+            self.generation.vocab.bound(crate::vocab::VocabRank(lo)),
+            self.generation.vocab.bound(crate::vocab::VocabRank(hi)),
+        )
     }
 
     // ---------------------------------------------------------------- scans ------
@@ -12735,8 +12744,8 @@ impl WriteTxn<'_> {
 
     /// The id of a term key the store or this transaction has, without adding it.
     pub fn lookup_key(&self, key: &[u8]) -> Option<Id> {
-        if let Ok(i) = self.base.generation.vocab.find(key) {
-            return Some(Id::vocab(i));
+        if let Some(id) = self.base.generation.vocab.find_id(key) {
+            return Some(id);
         }
         self.base.generation.dvocab.find(key).map(Id::delta)
     }
@@ -15998,8 +16007,19 @@ mod tests {
         let id = (95 * FC_BLOCK) as u64;
         let (key, path) = {
             let snap = store.snapshot();
-            let key = snap.generation.vocab.get(id).unwrap();
-            assert_eq!(snap.lookup_key(&key), Some(Id::vocab(id)));
+            let key = snap
+                .generation
+                .vocab
+                .get(crate::vocab::VocabRank(id))
+                .unwrap();
+            assert_eq!(
+                snap.lookup_key(&key),
+                Some(
+                    snap.generation
+                        .vocab
+                        .id_for_rank(crate::vocab::VocabRank(id))
+                )
+            );
             (
                 key,
                 dir.path().join(&snap.generation.name).join("vocab.off"),
@@ -16014,7 +16034,14 @@ mod tests {
         std::fs::write(path, offsets).unwrap();
         let reopened = Store::open(dir.path(), StoreOptions::default()).unwrap();
         let mut w = reopened.write();
-        assert_eq!(w.base.generation.vocab.get(id).as_ref(), Some(&key));
+        assert_eq!(
+            w.base
+                .generation
+                .vocab
+                .get(crate::vocab::VocabRank(id))
+                .as_ref(),
+            Some(&key)
+        );
         let before = w.mutation_mark();
         assert!(matches!(w.intern_key(&key), Err(Error::Corrupt(_))));
         assert!(!w.mutated_since(before));
@@ -16840,7 +16867,12 @@ mod tests {
         let mut spooler = SortedQuadSpooler::new(QuadRunOptions::default());
         for i in 0..32 {
             spooler
-                .push([Id::bnode(i), Id::vocab(1), Id::vocab(2), Id::DEFAULT_GRAPH])
+                .push([
+                    Id::bnode(i),
+                    Id::new(crate::id::Tag::Vocab, 1),
+                    Id::new(crate::id::Tag::Vocab, 2),
+                    Id::DEFAULT_GRAPH,
+                ])
                 .unwrap();
         }
         let runs = spooler.finish().unwrap();
@@ -16865,7 +16897,12 @@ mod tests {
         for _ in 0..2 {
             for i in 0..16 {
                 spooler
-                    .push([Id::bnode(i), Id::vocab(1), Id::vocab(2), Id::DEFAULT_GRAPH])
+                    .push([
+                        Id::bnode(i),
+                        Id::new(crate::id::Tag::Vocab, 1),
+                        Id::new(crate::id::Tag::Vocab, 2),
+                        Id::DEFAULT_GRAPH,
+                    ])
                     .unwrap();
             }
         }
@@ -16873,8 +16910,13 @@ mod tests {
         assert_eq!(runs.run_count(), 2);
         assert_eq!(runs.exact_len(), None);
         let mut old = SortedQuadSpooler::new(QuadRunOptions::default());
-        old.push([Id::bnode(0), Id::vocab(1), Id::vocab(2), Id::DEFAULT_GRAPH])
-            .unwrap();
+        old.push([
+            Id::bnode(0),
+            Id::new(crate::id::Tag::Vocab, 1),
+            Id::new(crate::id::Tag::Vocab, 2),
+            Id::DEFAULT_GRAPH,
+        ])
+        .unwrap();
         let old = old.finish().unwrap();
         for old in [None, Some(&old)] {
             let started = std::cell::Cell::new(false);

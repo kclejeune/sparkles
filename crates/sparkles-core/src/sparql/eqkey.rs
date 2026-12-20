@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn literal_keys() {
-        let id = Id::vocab(7);
+        let id = Id::new(crate::id::Tag::Vocab, 7);
         assert_eq!(literal_key(id, &key("a", "")), EqKey::Key(id));
         assert_eq!(
             literal_key(id, &key("1", "^http://www.w3.org/2001/XMLSchema#int")),
@@ -122,10 +122,16 @@ mod tests {
             EqKey::Loose
         );
         // tags that differ in case get the same key, whatever the id
-        let lower = literal_key(Id::vocab(1), &key("chat", "@en-gb"));
-        let upper = literal_key(Id::vocab(2), &key("chat", "@EN-GB"));
+        let lower = literal_key(Id::new(crate::id::Tag::Vocab, 1), &key("chat", "@en-gb"));
+        let upper = literal_key(Id::new(crate::id::Tag::Vocab, 2), &key("chat", "@EN-GB"));
         assert_eq!(lower, upper);
-        assert_ne!(lower, literal_key(Id::vocab(1), &key("chat", "@fr")));
-        assert_ne!(lower, literal_key(Id::vocab(1), &key("chats", "@en-gb")));
+        assert_ne!(
+            lower,
+            literal_key(Id::new(crate::id::Tag::Vocab, 1), &key("chat", "@fr"))
+        );
+        assert_ne!(
+            lower,
+            literal_key(Id::new(crate::id::Tag::Vocab, 1), &key("chats", "@en-gb"))
+        );
     }
 }

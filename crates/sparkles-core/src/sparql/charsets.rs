@@ -248,9 +248,8 @@ impl CharIndex {
         let stats = &generation.stats;
         let rdf_type = generation
             .vocab
-            .find(&crate::id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
-            .ok()
-            .map(|i| crate::id::Id::vocab(i).0);
+            .find_id(&crate::id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
+            .map(|id| id.0);
         CharIndex {
             rdf_type,
             subject: Family::new(&stats.charsets),

@@ -82,8 +82,20 @@ fn stats_snapshot(s: &Store) -> serde_json::Value {
     let st = &snap.generation.stats;
     let term_str = |id: u64| {
         let (kind, id) = match Id(id).tag() as u8 {
-            0xF => ("class", Id::vocab(id & sparkles_core::id::PAYLOAD_MASK)),
-            0xE => ("incoming", Id::vocab(id & sparkles_core::id::PAYLOAD_MASK)),
+            0xF => (
+                "class",
+                Id::new(
+                    sparkles_core::id::Tag::Vocab,
+                    id & sparkles_core::id::PAYLOAD_MASK,
+                ),
+            ),
+            0xE => (
+                "incoming",
+                Id::new(
+                    sparkles_core::id::Tag::Vocab,
+                    id & sparkles_core::id::PAYLOAD_MASK,
+                ),
+            ),
             _ => ("term", Id(id)),
         };
         snap.term(id)

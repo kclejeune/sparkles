@@ -7399,14 +7399,14 @@ mod tests {
             &prep_charge,
             &mut prep_charged,
             (o_a, &geom_a, !entry_a.has_query_lease()),
-            (Id::vocab(998), &pt_a, true),
+            (Id::new(crate::id::Tag::Vocab, 998), &pt_a, true),
         );
         let (ok_b, _) = exact.holds_cached_opts(
             &mut cache,
             &prep_charge,
             &mut prep_charged,
             (o_a, &geom_a, !entry_a.has_query_lease()),
-            (Id::vocab(999), &pt_b, true),
+            (Id::new(crate::id::Tag::Vocab, 999), &pt_b, true),
         );
         assert!(ok_a ^ ok_b);
         assert_eq!(

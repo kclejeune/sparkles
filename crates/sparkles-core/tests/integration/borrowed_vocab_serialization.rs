@@ -31,10 +31,13 @@ fn borrowed_base_terms_preserve_json_tsv_and_other_id_branches() {
     ];
     for term in &terms {
         let key = sparkles_core::id::term_key(term);
-        let id = Id::vocab(snap.generation.vocab.find(&key).unwrap());
+        let id = snap.generation.vocab.find_id(&key).unwrap();
         assert_eq!(snap.term(id), Some(term.clone()));
     }
-    assert_eq!(snap.term(Id::vocab(u64::MAX >> 4)), None);
+    assert_eq!(
+        snap.term(Id::new(sparkles_core::id::Tag::Vocab, u64::MAX >> 4)),
+        None
+    );
     assert_eq!(
         snap.term(Id::from_i64(42).unwrap()),
         Some(Term::Literal(Literal::from(42)))

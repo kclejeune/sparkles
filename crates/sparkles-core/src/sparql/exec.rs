@@ -2848,14 +2848,16 @@ pub(super) fn key_ranges(
         k
     };
     // ids sort by tag first: the base vocabulary is one block of ids
-    let mut ranges = vec![(at(0, 0), at(Id::vocab(0).0 - 1, u64::MAX))];
+    let mut ranges = vec![(
+        at(0, 0),
+        at(Id::new(crate::id::Tag::Vocab, 0).0 - 1, u64::MAX),
+    )];
     for p in prefixes {
-        let (a, b) = vocab.prefix_range(&p);
-        if a < b {
-            ranges.push((at(Id::vocab(a).0, 0), at(Id::vocab(b - 1).0, u64::MAX)));
+        if let Some((a, b)) = vocab.prefix_ids(&p) {
+            ranges.push((at(a.0, 0), at(b.0, u64::MAX)));
         }
     }
-    ranges.push((at(Id::vocab(vocab.len()).0, 0), at(u64::MAX, u64::MAX)));
+    ranges.push((at(Id::delta(0).0, 0), at(u64::MAX, u64::MAX)));
     ranges
 }
 
@@ -2920,7 +2922,7 @@ fn par_count_on_keys(
                 let (mut ids, mut counts): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
                 block_runs(spec, b, s, e, |k, n| {
                     if Id(k).tag() == crate::id::Tag::Vocab {
-                        ids.push(Id(k).payload());
+                        ids.push(vocab.rank_or_end(Id(k)).0);
                         counts.push(n);
                     } else {
                         out.other.push((Id(k), n));
@@ -2941,7 +2943,7 @@ fn par_count_on_keys(
                     }
                 }
                 out.tested = ids.len() as u64;
-                let raw = |i: usize| Id::vocab(ids[i]).0;
+                let raw = |i: usize| vocab.bound(crate::vocab::VocabRank(ids[i])).0;
                 if !ids.is_empty() {
                     out.first = Some((raw(0), pass[0]));
                     out.last = Some((raw(ids.len() - 1), pass[ids.len() - 1]));
@@ -3238,7 +3240,10 @@ pub(super) fn filter_scan_morsel(
                 }
                 let lo = values.partition_point(|&v| Id(v).tag() < Tag::Vocab);
                 let hi = lo + values[lo..].partition_point(|&v| Id(v).tag() == Tag::Vocab);
-                let payloads: Vec<u64> = values[lo..hi].iter().map(|&v| Id(v).payload()).collect();
+                let payloads: Vec<u64> = values[lo..hi]
+                    .iter()
+                    .map(|&v| vocab.rank_or_end(Id(v)).0)
+                    .collect();
                 let mut pass = vec![false; values.len()];
                 // A copy of the filter per task: tasks sharing a regular expression contend
                 // for its match caches. The copies are kept for later tasks, whose regular
@@ -4240,7 +4245,7 @@ pub(super) fn apply_range_filter(
             vocab.extend(
                 ids.iter()
                     .filter(|x| x.tag() == Tag::Vocab)
-                    .map(|x| x.payload()),
+                    .map(|x| ctx.snap.generation.vocab.rank_or_end(*x).0),
             );
             // already sorted when the column is the scan's sorted column
             if !vocab.is_sorted() {
@@ -4260,7 +4265,7 @@ pub(super) fn apply_range_filter(
                 Some((l, d)) if l == x => d,
                 _ => {
                     let n = if x.tag() == Tag::Vocab {
-                        let p = x.payload();
+                        let p = ctx.snap.generation.vocab.rank_or_end(x).0;
                         if vocab.get(at) != Some(&p) {
                             at = if vocab.get(at + 1) == Some(&p) {
                                 at + 1
@@ -4402,10 +4407,12 @@ fn lexical_check(
         Some(_) => return Ok(Lexical::Generic),
     };
     let vocab = &ctx.snap.generation.vocab;
+    // The lexical cursor stores the exclusive raw bound immediately after
+    // the last row. Undo that increment to recover the exact stored label.
     let last = run.lo - 1;
     // Reconstruct the last key with controlled scratch admission and live controls,
     // copying only the bounded prefix needed for prefix lookups.
-    let prefix = match ctx.with_controlled_vocab_key(Id(last).payload(), |key| {
+    let prefix = match ctx.with_controlled_vocab_key(vocab.rank_or_end(Id(last)).0, |key| {
         let lex = match key.split_first() {
             Some((b'"', rest)) => match rest.iter().position(|&b| b == crate::id::KEY_SEP) {
                 Some(end) => &rest[..end],
@@ -4460,7 +4467,7 @@ fn lexical_check(
         let Ok(at) = found else {
             continue;
         };
-        let id = Id::vocab(at).0;
+        let id = vocab.id_for_rank(crate::vocab::VocabRank(at)).0;
         if id <= last || id > run.hi || run.extra.contains(&id) {
             continue;
         }
@@ -4743,11 +4750,30 @@ fn topk_step(
         topk_append(ctx, &mut run.kept, part)?;
         return Ok(scanned);
     }
-    if run.best_high {
-        run.done |= a == run.lo;
+    // The best remaining bound is decoded for pruning. A numeric neighbour
+    // of a vocabulary label need not be an occupied identifier.
+    let far_end = if run.best_high { run.lo } else { run.hi };
+    if edge == far_end {
+        run.done = true;
+    } else if Id(edge).tag() == crate::id::Tag::Vocab {
+        let v = &ctx.snap.generation.vocab;
+        let rank = v
+            .rank(Id(edge))
+            .ok_or_else(|| Error::Corrupt("unknown top-k vocabulary id".into()))?;
+        let next = if run.best_high {
+            rank.0.checked_sub(1)
+        } else {
+            rank.0.checked_add(1)
+        };
+        match next.and_then(|i| v.id_at(crate::vocab::VocabRank(i))) {
+            Some(id) if run.best_high => run.hi = id.0,
+            Some(id) => run.lo = id.0,
+            None => run.done = true,
+        }
+        run.done |= run.lo > run.hi;
+    } else if run.best_high {
         run.hi = a.saturating_sub(1);
     } else {
-        run.done |= b == run.hi;
         run.lo = b.saturating_add(1);
     }
     run.want = run.want.saturating_mul(4);
@@ -6961,7 +6987,7 @@ fn string_lexical_boxed(
     ctx.check()?;
     match id.tag() {
         Tag::Vocab => ctx
-            .with_controlled_vocab_key(id.payload(), |key| {
+            .with_controlled_vocab_key(ctx.snap.generation.vocab.rank_or_end(id).0, |key| {
                 let Some(s) = string_lexical_key(key) else {
                     return Ok(None);
                 };
@@ -8067,7 +8093,7 @@ fn prefetch_column_terms(ctx: &Ctx, t: &Table, vars: &[VarId]) {
             .filter_map(|&v| t.col_of(v))
             .flat_map(|c| t.cols[c].iter())
             .filter(|id| id.tag() == crate::id::Tag::Vocab)
-            .map(|id| id.payload())
+            .map(|id| ctx.snap.generation.vocab.rank_or_end(*id).0)
     };
     if !vocab.has_unhinted_value_pages(ids_iter()) {
         return;
@@ -8552,7 +8578,7 @@ fn probe_initial_floor_sample(
     // every key checked or inserted passes `may_be_base_literal` and is never `Id::UNDEF`.
     let mut seen = [(Id::UNDEF.0, 0u64); SEEN_SLOTS];
     let insert_known = |seen: &mut [(u64, u64); SEEN_SLOTS], id: Id, floor: u64| {
-        let mut slot = (id.payload() as usize) & (SEEN_SLOTS - 1);
+        let mut slot = (ctx.snap.generation.vocab.rank_or_end(id).0 as usize) & (SEEN_SLOTS - 1);
         while seen[slot].0 != Id::UNDEF.0 && seen[slot].0 != id.0 {
             slot = (slot + 1) & (SEEN_SLOTS - 1);
         }
@@ -8566,7 +8592,7 @@ fn probe_initial_floor_sample(
         if !ctx.may_be_base_literal(id) {
             return ProbeFloor::NotSimple;
         }
-        let mut slot = (id.payload() as usize) & (SEEN_SLOTS - 1);
+        let mut slot = (ctx.snap.generation.vocab.rank_or_end(id).0 as usize) & (SEEN_SLOTS - 1);
         loop {
             let (k, v) = seen[slot];
             if k == id.0 {
@@ -8631,12 +8657,13 @@ fn try_sample_floors(
     let mut seen: Option<[(u64, u64); SEEN_SLOTS]> = None;
     let mut lookup = |id: Id| -> Result<Option<(u64, bool)>> {
         if let Some(cur) = table_ref
-            && let Some(cached) = cur.get_cached(id.payload())
+            && let Some(cached) = cur.get_cached(ctx.snap.generation.vocab.rank_or_end(id).0)
         {
             return Ok(cached.map(|floor| (floor, false)));
         }
         if let Some(seen_table) = seen.as_mut() {
-            let mut slot = (id.payload() as usize) & (SEEN_SLOTS - 1);
+            let mut slot =
+                (ctx.snap.generation.vocab.rank_or_end(id).0 as usize) & (SEEN_SLOTS - 1);
             loop {
                 let (k, v) = seen_table[slot];
                 if k == id.0 {
@@ -8656,7 +8683,8 @@ fn try_sample_floors(
             return Ok(None);
         };
         let mut seen_table = [(Id::UNDEF.0, 0u64); SEEN_SLOTS];
-        seen_table[(id.payload() as usize) & (SEEN_SLOTS - 1)] = (id.0, floor);
+        seen_table[(ctx.snap.generation.vocab.rank_or_end(id).0 as usize) & (SEEN_SLOTS - 1)] =
+            (id.0, floor);
         seen = Some(seen_table);
         Ok(Some((floor, true)))
     };
@@ -8723,7 +8751,10 @@ fn string_order_mask(
         CmpOp::Ge => ord != Ordering::Less,
     };
     let order = |a: Id, b: Id, fa: u64, fb: u64| -> bool {
-        let (pa, pb) = (a.payload(), b.payload());
+        let (pa, pb) = (
+            ctx.snap.generation.vocab.rank_or_end(a).0,
+            ctx.snap.generation.vocab.rank_or_end(b).0,
+        );
         let ord = match pa.cmp(&pb) {
             Ordering::Equal => Ordering::Equal,
             Ordering::Less if pa < fb => Ordering::Less,
@@ -8788,7 +8819,8 @@ fn string_order_mask(
                         return SampleFloor::NotSimple;
                     }
                     if let Some(cur) = table_ref
-                        && let Some(cached) = cur.get_cached(id.payload())
+                        && let Some(cached) =
+                            cur.get_cached(ctx.snap.generation.vocab.rank_or_end(id).0)
                     {
                         return match cached {
                             Some(floor) => SampleFloor::Floor(floor, false),
@@ -8796,7 +8828,8 @@ fn string_order_mask(
                         };
                     }
                     if let Some(seen_table) = seen.as_mut() {
-                        let mut slot = (id.payload() as usize) & (SEEN_SLOTS - 1);
+                        let mut slot = (ctx.snap.generation.vocab.rank_or_end(id).0 as usize)
+                            & (SEEN_SLOTS - 1);
                         loop {
                             let (k, v) = seen_table[slot];
                             if k == id.0 {
@@ -8818,7 +8851,8 @@ fn string_order_mask(
                     match ctx.try_string_floor_in(id, &mut scratch) {
                         Ok(Some(floor)) => {
                             let mut seen_table = [(Id::UNDEF.0, 0u64); SEEN_SLOTS];
-                            seen_table[(id.payload() as usize) & (SEEN_SLOTS - 1)] = (id.0, floor);
+                            seen_table[(ctx.snap.generation.vocab.rank_or_end(id).0 as usize)
+                                & (SEEN_SLOTS - 1)] = (id.0, floor);
                             seen = Some(seen_table);
                             SampleFloor::Floor(floor, true)
                         }
@@ -9513,7 +9547,7 @@ fn prefetch_order_keys(ctx: &Ctx, t: &Table, keys: &[(Expr, bool)]) -> Result<()
         cols.iter()
             .flat_map(|&c| &t.cols[c])
             .filter(|id| id.tag() == crate::id::Tag::Vocab)
-            .map(|id| id.payload())
+            .map(|id| ctx.snap.generation.vocab.rank_or_end(*id).0)
     };
     let vocab = &ctx.snap.generation.vocab;
     if !vocab.has_unhinted_value_pages(values()) {
@@ -9866,8 +9900,9 @@ pub(super) fn offer_rows<P>(
         // keys. Mixed vocabularies compare decoded values through the ordinary heap.
         let base_iri = secondary_iris.as_ref().and_then(|(col, range)| {
             let id = col[i];
-            (id.tag() == crate::id::Tag::Vocab && range.contains(&id.payload()))
-                .then(|| id.payload())
+            (id.tag() == crate::id::Tag::Vocab
+                && range.contains(&ctx.snap.generation.vocab.rank_or_end(id).0))
+            .then(|| ctx.snap.generation.vocab.rank_or_end(id).0)
         });
         if let Some(id) = base_iri
             && heap.rejects_base_iri_tie(&first, id)
@@ -13170,28 +13205,28 @@ const REACH_DENSE_MIN_SEEN: usize = 4_096;
 struct ReachSeen {
     sparse: PathVisited,
     dense: Vec<u64>,
-    /// The base ids below this are in `dense`, none before the bitmap is made.
+    /// Number of ranks covered by `dense`, zero before the bitmap is made.
     dense_ids: u64,
-    vocab_ids: u64,
+    vocab_ids: crate::vocab::VocabIds,
     /// Whether the bitmap was tried, made or refused.
     tried: bool,
     len: usize,
 }
 
 impl ReachSeen {
-    fn new(vocab_ids: u64) -> Self {
+    fn new(vocab_ids: crate::vocab::VocabIds) -> Self {
         Self {
             sparse: PathVisited::default(),
             dense: Vec::new(),
             dense_ids: 0,
             vocab_ids,
-            tried: vocab_ids == 0 || vocab_ids > REACH_DENSE_MAX_IDS,
+            tried: vocab_ids.len == 0 || vocab_ids.len > REACH_DENSE_MAX_IDS,
             len: 0,
         }
     }
 
     /// A set that keeps every visited node in its hash set and never tries the bitmap.
-    fn sparse(vocab_ids: u64) -> Self {
+    fn sparse(vocab_ids: crate::vocab::VocabIds) -> Self {
         Self {
             tried: true,
             ..Self::new(vocab_ids)
@@ -13213,8 +13248,10 @@ impl ReachSeen {
         other: u64,
     ) -> Result<bool> {
         let id = Id(y);
-        if id.tag() == crate::id::Tag::Vocab && id.payload() < self.dense_ids {
-            let i = id.payload() as usize;
+        if self.dense_ids != 0
+            && let Some(rank) = self.vocab_ids.rank(id)
+        {
+            let i = rank.0 as usize;
             let (word, bit) = (&mut self.dense[i / 64], 1u64 << (i % 64));
             if *word & bit != 0 {
                 return Ok(false);
@@ -13230,7 +13267,7 @@ impl ReachSeen {
         self.len += 1;
         if !self.tried
             && self.sparse.len() >= REACH_DENSE_MIN_SEEN
-            && self.sparse.allocation_size() as u64 >= self.vocab_ids.div_ceil(64) * 8
+            && self.sparse.allocation_size() as u64 >= self.vocab_ids.len.div_ceil(64) * 8
         {
             self.tried = true;
             self.make_dense(ctx, held, other)?;
@@ -13249,17 +13286,17 @@ impl ReachSeen {
         if REACH_DENSE_OFF.with(std::cell::Cell::get) {
             return Ok(());
         }
-        let words = self.vocab_ids.div_ceil(64) as usize;
+        let words = self.vocab_ids.len.div_ceil(64) as usize;
         let dense_bytes = (words as u64).saturating_mul(8);
         let sparse = self.sparse.allocation_size() as u64;
         let vocab_ids = self.vocab_ids;
-        let covered = |y: u64| Id(y).tag() == crate::id::Tag::Vocab && Id(y).payload() < vocab_ids;
+        let rank = |y: u64| vocab_ids.rank(Id(y));
         let mut rest = 0usize;
         for (i, &y) in self.sparse.iter().enumerate() {
             if i.is_multiple_of(WALK_POLL) {
                 ctx.check()?;
             }
-            rest += usize::from(!covered(y));
+            rest += usize::from(rank(y).is_none());
         }
         ctx.check()?;
         let rest_bytes = if rest == 0 { 0 } else { path_set_bytes(rest) };
@@ -13290,8 +13327,8 @@ impl ReachSeen {
             if i.is_multiple_of(WALK_POLL) {
                 ctx.check()?;
             }
-            if covered(y) {
-                let p = Id(y).payload() as usize;
+            if let Some(rank) = rank(y) {
+                let p = rank.0 as usize;
                 dense[p / 64] |= 1u64 << (p % 64);
             } else {
                 others.insert(y);
@@ -13300,7 +13337,7 @@ impl ReachSeen {
         ctx.check()?;
         self.sparse = others;
         self.dense = dense;
-        self.dense_ids = self.vocab_ids;
+        self.dense_ids = self.vocab_ids.len;
         held.resize(other.saturating_add(self.bytes()))
     }
 }
@@ -13861,7 +13898,7 @@ impl Graph<'_> {
     /// admitted to the query's memory budget before it grows, and a refused bitmap leaves
     /// the walk on its hash set.
     fn reach_count(&self, start: u64, forward: bool) -> Result<u64> {
-        self.reach_count_over(start, forward, self.ctx.snap.generation.vocab.len())
+        self.reach_count_over(start, forward, self.ctx.snap.generation.vocab.ids())
     }
 
     /// [`Self::reach_count`] with a bitmap over `vocab_ids` base vocabulary ids. Once the
@@ -13870,7 +13907,12 @@ impl Graph<'_> {
     /// budget refuses after the bitmap was made therefore starts again on its hash set
     /// alone, so that every walk that fits without the bitmap also fits with it, at the
     /// cost of reading the walk's rows again under that budget.
-    fn reach_count_over(&self, start: u64, forward: bool, vocab_ids: u64) -> Result<u64> {
+    fn reach_count_over(
+        &self,
+        start: u64,
+        forward: bool,
+        vocab_ids: crate::vocab::VocabIds,
+    ) -> Result<u64> {
         {
             // Declared first so the buffers drop before the charge is released.
             let held = self.ctx.charge(64)?;
@@ -17730,10 +17772,7 @@ mod string_cross_tests {
         let snapshot = store.snapshot();
         let stored = |s: &str| {
             let key = crate::id::term_key(&oxrdf::Literal::new_simple_literal(s).into());
-            Id::new(
-                crate::id::Tag::Vocab,
-                snapshot.generation.vocab.find(&key).unwrap(),
-            )
+            snapshot.generation.vocab.find_id(&key).unwrap()
         };
         let same = stored("a");
         let large = stored(&huge);
@@ -18388,7 +18427,9 @@ mod paid_eager_producer_tests {
         assert_eq!(neg_sample.tag(), crate::id::Tag::Vocab);
         assert_eq!(pos_sample.tag(), crate::id::Tag::Vocab);
         assert_eq!(
-            num.get_many(&[neg_sample.payload(), pos_sample.payload()]),
+            num.get_many(
+                &[neg_sample, pos_sample].map(|id| snap.generation.vocab.rank(id).unwrap().0)
+            ),
             vec![Numeric::Unknown, Numeric::Unknown]
         );
 
@@ -19495,25 +19536,28 @@ mod string_order_tests {
         let expected: Vec<Option<u64>> = ids
             .iter()
             .map(|id| {
-                if id.tag() != Tag::Vocab || id.payload() >= v.first_triple() {
+                if id.tag() != Tag::Vocab || v.rank_or_end(*id).0 >= v.first_triple() {
                     return None;
                 }
-                let key = v.get(id.payload()).unwrap();
+                let key = v.get(v.rank(*id).unwrap()).unwrap();
                 if key.len() < 2 || key[0] != b'"' || key[key.len() - 1] != crate::id::KEY_SEP {
                     return None;
                 }
                 let prefix = &key[..key.len() - 1];
-                all.iter()
-                    .copied()
-                    .find(|&q| v.get(q).unwrap().starts_with(prefix))
+                all.iter().copied().find(|&q| {
+                    v.get(crate::vocab::VocabRank(q))
+                        .unwrap()
+                        .starts_with(prefix)
+                })
             })
             .collect();
         assert!(
             expected
                 .iter()
                 .zip(&ids)
-                .filter(|(f, id)| f.is_some_and(|f| f < id.payload()))
-                .any(|(_, id)| (id.payload() as usize).is_multiple_of(crate::vocab::FC_BLOCK)),
+                .filter(|(f, id)| f.is_some_and(|f| f < v.rank_or_end(**id).0))
+                .any(|(_, id)| (v.rank_or_end(*id).0 as usize)
+                    .is_multiple_of(crate::vocab::FC_BLOCK)),
             "a block's first string extends another"
         );
         for cursor in [false, true] {
@@ -19573,7 +19617,7 @@ mod string_order_tests {
             let v = &ctx.snap.generation.vocab;
             let literals = ids
                 .iter()
-                .filter(|id| id.tag() == Tag::Vocab && id.payload() < v.first_triple())
+                .filter(|id| id.tag() == Tag::Vocab && v.rank_or_end(**id).0 < v.first_triple())
                 .count();
             assert!(literals > 0, "cursor {cursor}");
             assert!(computed[0] >= literals, "cursor {cursor}: {computed:?}");
@@ -20057,8 +20101,14 @@ mod string_order_tests {
                 .lookup_term(&oxrdf::Literal::new_simple_literal(&long).into())
                 .unwrap();
             // the long string is the key before "b"@en, in the same block
-            assert_eq!(first.payload() + 1, b.payload());
-            assert!(!(b.payload() as usize).is_multiple_of(crate::vocab::FC_BLOCK));
+            assert_eq!(
+                snap.generation.vocab.rank(first).unwrap().0 + 1,
+                snap.generation.vocab.rank(b).unwrap().0
+            );
+            assert!(
+                !(snap.generation.vocab.rank(b).unwrap().0 as usize)
+                    .is_multiple_of(crate::vocab::FC_BLOCK)
+            );
             for cursor in [false, true] {
                 let mut ctx = Ctx::new(s.snapshot());
                 ctx.mem_limit = 4 << 20;
@@ -20108,7 +20158,10 @@ mod string_order_tests {
                 .unwrap()
         };
         let (b, c) = (id("b"), id("c"));
-        assert!(!(b.payload() as usize).is_multiple_of(crate::vocab::FC_BLOCK));
+        assert!(
+            !(snap.generation.vocab.rank(b).unwrap().0 as usize)
+                .is_multiple_of(crate::vocab::FC_BLOCK)
+        );
         let mut ctx = Ctx::new(snap);
         ctx.mem_limit = 64 << 20;
         ctx.enable_cursor_accounting().unwrap();
@@ -20863,7 +20916,7 @@ mod string_order_tests {
         let (s, ids) = word_store(512);
         let mut by_slot: Vec<Vec<Id>> = vec![Vec::new(); 64];
         for &id in &ids {
-            by_slot[(id.payload() as usize) & 63].push(id);
+            by_slot[(s.snapshot().generation.vocab.rank(id).unwrap().0 as usize) & 63].push(id);
         }
         let preserved: Vec<Id> = by_slot[..32]
             .iter()
@@ -21610,9 +21663,12 @@ mod string_order_tests {
             .collect();
         let huge_id = snap.lookup_term(&huge_term).unwrap();
         let m_id = snap.lookup_term(&m_term).unwrap();
-        assert_eq!(huge_id.payload(), 15);
-        assert_eq!(m_id.payload(), 16);
-        assert!((m_id.payload() as usize).is_multiple_of(crate::vocab::FC_BLOCK));
+        assert_eq!(snap.generation.vocab.rank(huge_id).unwrap().0, 15);
+        assert_eq!(snap.generation.vocab.rank(m_id).unwrap().0, 16);
+        assert!(
+            (snap.generation.vocab.rank(m_id).unwrap().0 as usize)
+                .is_multiple_of(crate::vocab::FC_BLOCK)
+        );
         let z_ids: Vec<Id> = (0..distinct_count)
             .map(|i| {
                 snap.lookup_term(&Literal::new_simple_literal(format!("z{i:06}")).into())
@@ -21859,9 +21915,12 @@ mod string_order_tests {
             .map(|t| snap.lookup_term(t).unwrap())
             .collect();
         let medium_id = snap.lookup_term(&medium_term).unwrap();
-        assert_eq!(huge_id.payload(), 15);
-        assert_eq!(m_id.payload(), 16);
-        assert!((m_id.payload() as usize).is_multiple_of(crate::vocab::FC_BLOCK));
+        assert_eq!(snap.generation.vocab.rank(huge_id).unwrap().0, 15);
+        assert_eq!(snap.generation.vocab.rank(m_id).unwrap().0, 16);
+        assert!(
+            (snap.generation.vocab.rank(m_id).unwrap().0 as usize)
+                .is_multiple_of(crate::vocab::FC_BLOCK)
+        );
         let z_ids: Vec<Id> = (0..distinct_count)
             .map(|i| {
                 snap.lookup_term(&Literal::new_simple_literal(format!("z{i:06}")).into())
@@ -22246,9 +22305,12 @@ mod string_order_tests {
             .iter()
             .map(|t| snap.lookup_term(t).unwrap())
             .collect();
-        assert_eq!(pred_id.payload(), 15);
-        assert_eq!(m_id.payload(), 16);
-        assert!((m_id.payload() as usize).is_multiple_of(crate::vocab::FC_BLOCK));
+        assert_eq!(snap.generation.vocab.rank(pred_id).unwrap().0, 15);
+        assert_eq!(snap.generation.vocab.rank(m_id).unwrap().0, 16);
+        assert!(
+            (snap.generation.vocab.rank(m_id).unwrap().0 as usize)
+                .is_multiple_of(crate::vocab::FC_BLOCK)
+        );
         let z_ids: Vec<Id> = (0..distinct_count)
             .map(|i| {
                 snap.lookup_term(&Literal::new_simple_literal(format!("z{i:06}")).into())
@@ -22272,7 +22334,7 @@ mod string_order_tests {
                 probe.mem_limit = 4 << 20;
                 probe.enable_cursor_accounting().unwrap();
                 let _hold = probe.charge(probe.memory_room() - initial_room).unwrap();
-                assert_eq!(probe.string_floor(m_id), Some(m_id.payload()));
+                assert_eq!(probe.string_floor(m_id), Some(probe.snap.generation.vocab.rank(m_id).unwrap().0));
                 assert!(probe.check().is_ok());
                 assert!(
                     probe.memory_room() < (2 * growth_step),
@@ -23944,24 +24006,34 @@ mod reach_seen_tests {
         let vocab = 1u64 << 16;
         {
             let held = ctx.charge(64).unwrap();
-            let mut seen = ReachSeen::new(vocab);
+            let mut seen = ReachSeen::new(crate::vocab::VocabIds::format5(vocab));
             let others = [
                 Id::delta(7).0,
                 Id::bnode(3).0,
                 Id::from_i64(-5).unwrap().0,
-                Id::vocab(vocab + 9).0,
+                Id::new(crate::id::Tag::Vocab, vocab + 9).0,
             ];
             for &y in &others {
                 assert!(seen.insert(&ctx, y, &held, 0).unwrap());
             }
             for i in 0..5_000u64 {
                 assert!(
-                    seen.insert(&ctx, Id::vocab(i * 13 % vocab).0, &held, 0)
-                        .unwrap()
+                    seen.insert(
+                        &ctx,
+                        Id::new(crate::id::Tag::Vocab, i * 13 % vocab).0,
+                        &held,
+                        0
+                    )
+                    .unwrap()
                 );
                 assert!(
                     !seen
-                        .insert(&ctx, Id::vocab(i * 13 % vocab).0, &held, 0)
+                        .insert(
+                            &ctx,
+                            Id::new(crate::id::Tag::Vocab, i * 13 % vocab).0,
+                            &held,
+                            0
+                        )
                         .unwrap()
                 );
             }
@@ -23975,7 +24047,10 @@ mod reach_seen_tests {
             for &y in &others {
                 assert!(!seen.insert(&ctx, y, &held, 0).unwrap());
             }
-            assert!(seen.insert(&ctx, Id::vocab(1).0, &held, 0).unwrap());
+            assert!(
+                seen.insert(&ctx, Id::new(crate::id::Tag::Vocab, 1).0, &held, 0)
+                    .unwrap()
+            );
             assert!(ctx.live_bytes() >= before + seen.bytes());
         }
         assert_eq!(ctx.live_bytes(), before);
@@ -23990,9 +24065,12 @@ mod reach_seen_tests {
         ctx.mem_limit = ctx.live_bytes() + (1 << 20);
         let held = ctx.charge(64).unwrap();
         // a 128 MiB bitmap
-        let mut seen = ReachSeen::new(1 << 30);
+        let mut seen = ReachSeen::new(crate::vocab::VocabIds::format5(1 << 30));
         for i in 0..100u64 {
-            assert!(seen.insert(&ctx, Id::vocab(i).0, &held, 0).unwrap());
+            assert!(
+                seen.insert(&ctx, Id::new(crate::id::Tag::Vocab, i).0, &held, 0)
+                    .unwrap()
+            );
         }
         let charged = ctx.live_bytes();
         seen.tried = true;
@@ -24001,9 +24079,16 @@ mod reach_seen_tests {
         assert!(seen.dense.is_empty());
         assert_eq!(ctx.live_bytes(), charged);
         for i in 0..100u64 {
-            assert!(!seen.insert(&ctx, Id::vocab(i).0, &held, 0).unwrap());
+            assert!(
+                !seen
+                    .insert(&ctx, Id::new(crate::id::Tag::Vocab, i).0, &held, 0)
+                    .unwrap()
+            );
         }
-        assert!(seen.insert(&ctx, Id::vocab(100).0, &held, 0).unwrap());
+        assert!(
+            seen.insert(&ctx, Id::new(crate::id::Tag::Vocab, 100).0, &held, 0)
+                .unwrap()
+        );
         assert_eq!(seen.len, 101);
     }
 
@@ -24362,15 +24447,22 @@ mod reach_seen_tests {
         let count = |limit: Option<u64>| {
             let ctx = ctx_under(limit);
             let g = chain_graph(&ctx, &spec, &sweeps);
-            g.reach_count_over(start, true, VOCAB)
+            g.reach_count_over(start, true, crate::vocab::VocabIds::format5(VOCAB))
         };
         let total = (BASE + DELTA) as u64;
         // unbounded, the bitmap is made, and the delta ids' set grows beside it
-        let (r, dense, rest) = walk(None, ReachSeen::new(VOCAB));
+        let (r, dense, rest) = walk(None, ReachSeen::new(crate::vocab::VocabIds::format5(VOCAB)));
         assert_eq!(r, Ok(total));
         assert_eq!(dense, VOCAB);
         assert_eq!(rest, DELTA);
-        let fits = |limit| walk(Some(limit), ReachSeen::sparse(VOCAB)).0.is_ok();
+        let fits = |limit| {
+            walk(
+                Some(limit),
+                ReachSeen::sparse(crate::vocab::VocabIds::format5(VOCAB)),
+            )
+            .0
+            .is_ok()
+        };
         assert!(fits(4 << 20));
         let (mut lo, mut hi) = (16u64 << 10, 4u64 << 20);
         while hi - lo > 256 {
@@ -24381,7 +24473,10 @@ mod reach_seen_tests {
                 lo = mid;
             }
         }
-        let (r, dense, _) = walk(Some(hi), ReachSeen::new(VOCAB));
+        let (r, dense, _) = walk(
+            Some(hi),
+            ReachSeen::new(crate::vocab::VocabIds::format5(VOCAB)),
+        );
         assert_eq!(
             (r, dense),
             (Err(true), VOCAB),

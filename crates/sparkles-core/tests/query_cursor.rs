@@ -9267,7 +9267,6 @@ ex:r_lines ex:txt "first\rline\nsecond" .
 #[test]
 fn legacy_spkvnum2_column_falls_back_cleanly_on_reopen() {
     use sparkles_core::check::{CheckOptions, Status, check};
-    use sparkles_core::id::Id;
     use sparkles_core::vocab::numeric::{DOUBLE, FILE, FLOAT, NOT_NUMERIC};
 
     let dir = tempfile::tempdir().unwrap();
@@ -9300,7 +9299,11 @@ ex:d_num ex:v "1.50"^^xsd:double .
         let mut kinds = Vec::new();
         let mut values = Vec::new();
         for id in 0..vocab_len {
-            let Some(Term::Literal(lit)) = snap.term(Id::vocab(id)) else {
+            let Some(Term::Literal(lit)) = snap.term(
+                snap.generation
+                    .vocab
+                    .id_for_rank(sparkles_core::vocab::VocabRank(id)),
+            ) else {
                 break;
             };
             covered += 1;
@@ -9482,7 +9485,6 @@ ex:d_num ex:v "1.50"^^xsd:double .
 #[test]
 fn legacy_spkvnum2_invalid_only_column_removed_on_upgrade() {
     use sparkles_core::check::{CheckOptions, Status, check};
-    use sparkles_core::id::Id;
     use sparkles_core::vocab::numeric::{DOUBLE, FILE, FLOAT, NOT_NUMERIC};
 
     let dir = tempfile::tempdir().unwrap();
@@ -9512,7 +9514,11 @@ ex:f_ninf_lower ex:v "-inf"^^xsd:float .
         let mut kinds = Vec::new();
         let mut values = Vec::new();
         for id in 0..vocab_len {
-            let Some(Term::Literal(lit)) = snap.term(Id::vocab(id)) else {
+            let Some(Term::Literal(lit)) = snap.term(
+                snap.generation
+                    .vocab
+                    .id_for_rank(sparkles_core::vocab::VocabRank(id)),
+            ) else {
                 break;
             };
             covered += 1;

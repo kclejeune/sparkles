@@ -22,6 +22,7 @@ pub(crate) use sync::{LazySync, PendingSync};
 use crate::budgeted::{BudgetControl, Control, Unlimited};
 use crate::disk::WritebackFile;
 use crate::error::Result;
+use crate::id::{Id, PAYLOAD_MASK, Tag};
 use crate::ioacct::{self, IoFile, Phase};
 use memmap2::Mmap;
 use rustc_hash::FxHashMap;
@@ -32,6 +33,57 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 pub const FC_BLOCK: usize = 16;
+
+/// Zero-based position in key order, independent of the stored identifier.
+///
+/// ```compile_fail
+/// use sparkles_core::{id::Id, vocab::Vocab};
+/// let vocab = Vocab::empty();
+/// vocab.id_at(Id::delta(0).payload());
+/// ```
+///
+/// ```compile_fail
+/// use sparkles_core::{id::Id, vocab::Vocab};
+/// Vocab::empty().get(Id::delta(0).payload());
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(transparent)]
+pub struct VocabRank(pub u64);
+
+impl VocabRank {
+    /// A Format 5 writer assigns consecutive labels. Never truncate a high bit
+    /// into a different label, even at an exclusive scan boundary.
+    #[inline]
+    pub(crate) fn format5_id(self) -> Option<Id> {
+        (self.0 <= PAYLOAD_MASK).then(|| Id::new(Tag::Vocab, self.0))
+    }
+}
+
+/// The rank map belongs to one immutable vocabulary. Format 5 needs only its
+/// cardinality, including during verification before the vocabulary is open.
+#[derive(Clone, Copy)]
+pub(crate) struct VocabIds {
+    pub(crate) len: u64,
+}
+
+impl VocabIds {
+    pub(crate) fn format5(len: u64) -> Self {
+        Self { len }
+    }
+
+    #[inline]
+    pub(crate) fn rank(self, id: Id) -> Option<VocabRank> {
+        (id.tag() == Tag::Vocab && id.payload() < self.len).then(|| VocabRank(id.payload()))
+    }
+
+    #[inline]
+    fn id(self, rank: VocabRank) -> Option<Id> {
+        if rank.0 >= self.len {
+            return None;
+        }
+        rank.format5_id()
+    }
+}
 
 /// The room past a key that a checked decode reserves for an FSST suffix.
 const FSST_ROOM: usize = 64;
@@ -837,7 +889,7 @@ impl Vocab {
         }
         let mut pos = self.data.as_slice().len() as u64;
         let last = self
-            .get(self.len - 1)
+            .get(VocabRank(self.len - 1))
             .ok_or_else(|| crate::Error::Corrupt("invalid final vocabulary key".into()))?;
         let mut previous = last.as_slice();
         let mut header = Vec::with_capacity(20);
@@ -1132,25 +1184,68 @@ impl Vocab {
     pub fn len(&self) -> u64 {
         self.len
     }
-    /// Is base id `id` an IRI (as opposed to a literal)? O(1) thanks to the sort order.
-    #[inline]
-    pub fn is_iri(&self, id: u64) -> bool {
-        id >= self.first_iri
+    pub(crate) fn ids(&self) -> VocabIds {
+        VocabIds::format5(self.len)
     }
-    /// The first base id of an RDF 1.2 triple term: the literals come before it.
+
+    /// Translate a stored identifier to a position in this vocabulary.
+    #[inline]
+    pub fn rank(&self, id: Id) -> Option<VocabRank> {
+        self.ids().rank(id)
+    }
+
+    /// Missing identifiers must fail a point read, including a batched read.
+    /// The exclusive end is outside every key and numeric column.
+    #[inline]
+    pub fn rank_or_end(&self, id: Id) -> VocabRank {
+        self.rank(id).unwrap_or(VocabRank(self.len))
+    }
+
+    /// Translate a position to its stored identifier. The exclusive end has no id.
+    #[inline]
+    pub fn id_at(&self, rank: VocabRank) -> Option<Id> {
+        self.ids().id(rank)
+    }
+
+    /// Resolve an occupied rank returned by this vocabulary's own search or scan.
+    #[inline]
+    pub fn id_for_rank(&self, rank: VocabRank) -> Id {
+        self.id_at(rank).expect("occupied vocabulary rank")
+    }
+
+    /// End-of-vocabulary sorts before all delta identifiers. Do not encode
+    /// an exclusive rank as though it named a key.
+    pub(crate) fn bound(&self, rank: VocabRank) -> Id {
+        self.id_at(rank).unwrap_or_else(|| Id::delta(0))
+    }
+
+    /// Look up an identifier without exposing its position in key order.
+    pub fn find_id(&self, key: &[u8]) -> Option<Id> {
+        self.find(key)
+            .ok()
+            .and_then(|rank| self.id_at(VocabRank(rank)))
+    }
+
+    /// Is this an occupied base-vocabulary IRI?
+    #[inline]
+    pub fn is_iri(&self, id: Id) -> bool {
+        self.rank(id).is_some_and(|rank| rank.0 >= self.first_iri)
+    }
+    /// The first rank of an RDF 1.2 triple term: the literals come before it.
     #[inline]
     pub fn first_triple(&self) -> u64 {
         self.first_triple
     }
-    /// The first base id of an IRI: the triple terms come before it.
+    /// The first rank of an IRI: the triple terms come before it.
     #[inline]
     pub fn first_iri(&self) -> u64 {
         self.first_iri
     }
     /// Is base id `id` an RDF 1.2 triple term?
     #[inline]
-    pub fn is_triple(&self, id: u64) -> bool {
-        id >= self.first_triple && id < self.first_iri
+    pub fn is_triple(&self, id: Id) -> bool {
+        self.rank(id)
+            .is_some_and(|rank| rank.0 >= self.first_triple && rank.0 < self.first_iri)
     }
     pub(crate) fn has_triples(&self) -> bool {
         self.first_triple < self.first_iri
@@ -1687,7 +1782,7 @@ impl Vocab {
         }
     }
 
-    pub fn get(&self, id: u64) -> Option<Vec<u8>> {
+    pub fn get(&self, VocabRank(id): VocabRank) -> Option<Vec<u8>> {
         self.get_with(id, |key| key.to_vec())
     }
 
@@ -1847,7 +1942,7 @@ impl Vocab {
         res.map(|shared| (want != 0).then_some(shared))
     }
 
-    /// Decode many ids (sorted ascending, deduplicated), touching each front-coded
+    /// Decode dense ranks (sorted ascending, deduplicated), touching each front-coded
     /// block once: `f(id, key)`.
     pub fn get_sorted(&self, ids: &[u64], f: impl FnMut(u64, &[u8])) {
         self.get_sorted_with_ahead(ids, f, true);
@@ -2086,7 +2181,7 @@ impl Vocab {
     /// Callers may admit decoded output separately before allocating it.
     pub fn get_with_checked<T, E>(
         &self,
-        id: u64,
+        VocabRank(id): VocabRank,
         reserve: impl FnMut(usize) -> std::result::Result<(), E>,
         mut f: impl FnMut(&[u8]) -> T,
     ) -> std::result::Result<Option<T>, E> {
@@ -2135,7 +2230,7 @@ impl Vocab {
         mut f: impl FnMut(&[u8]) -> T,
     ) -> crate::error::Result<Option<T>> {
         self.get_with_controlled_capacity_checked(
-            id,
+            VocabRank(id),
             |_, new| reserve(new),
             |_| Ok(()),
             checkpoint,
@@ -2147,7 +2242,7 @@ impl Vocab {
     /// then only the settled allocation. The callback runs while the scratch is live.
     pub fn get_with_controlled_capacity<T, E: From<crate::error::Error>>(
         &self,
-        id: u64,
+        VocabRank(id): VocabRank,
         grow: impl FnMut(usize, usize) -> Result<(), E>,
         settled: impl FnMut(usize) -> Result<(), E>,
         mut read: impl FnMut(&[u8]) -> Result<T, E>,
@@ -2181,7 +2276,7 @@ impl Vocab {
     /// and suffix decoding. The callback runs while the scratch is live.
     pub fn get_with_controlled_capacity_checked<T, E: From<crate::error::Error>>(
         &self,
-        id: u64,
+        VocabRank(id): VocabRank,
         grow: impl FnMut(usize, usize) -> Result<(), E>,
         settled: impl FnMut(usize) -> Result<(), E>,
         checkpoint: impl FnMut(&'static str) -> Result<(), E>,
@@ -2767,7 +2862,8 @@ impl Vocab {
         })
     }
 
-    /// Binary search: `Ok(id)` if present, `Err(insertion point)` otherwise.
+    /// Binary search returns the dense rank or the insertion position. Use
+    /// [`Self::find_id`] for the identifier stored in permutations.
     pub fn find(&self, key: &[u8]) -> std::result::Result<u64, u64> {
         // one check for a profile, rather than one in each step of the search
         if ioacct::profiling() {
@@ -2979,7 +3075,18 @@ impl Vocab {
         self.find_exact_controlled(key, |_| reserve(0))
     }
 
-    /// Id range `[lo, hi)` of keys with the given byte prefix.
+    /// Inclusive stored identifier bounds of a nonempty prefix scan.
+    pub(crate) fn prefix_ids(&self, prefix: &[u8]) -> Option<(Id, Id)> {
+        let (lo, hi) = self.prefix_range(prefix);
+        (lo < hi).then(|| {
+            (
+                self.id_for_rank(VocabRank(lo)),
+                self.id_for_rank(VocabRank(hi - 1)),
+            )
+        })
+    }
+
+    /// Dense rank range `[lo, hi)` of keys with the given byte prefix.
     pub fn prefix_range(&self, prefix: &[u8]) -> (u64, u64) {
         let lo = match self.find(prefix) {
             Ok(i) | Err(i) => i,
@@ -3942,6 +4049,56 @@ impl KeyPrefetch<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn vocab_rank_round_trip_rejects_other_tags_and_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = VocabWriter::create(dir.path()).unwrap();
+        let keys = [b"\"a\xff".as_slice(), b"<urn:a", b"<urn:b"];
+        for key in keys {
+            writer.push(key).unwrap();
+        }
+        writer.finish().unwrap();
+        let v = Vocab::open(dir.path()).unwrap();
+        for (index, key) in keys.into_iter().enumerate() {
+            let rank = VocabRank(index as u64);
+            let id = v.id_at(rank).unwrap();
+            assert_eq!(id, Id::new(Tag::Vocab, index as u64));
+            assert_eq!(v.rank(id), Some(rank));
+            assert_eq!(v.find_id(key), Some(id));
+            assert_eq!(v.get(rank).as_deref(), Some(key));
+            assert_eq!(v.is_iri(id), index != 0);
+        }
+        assert_eq!(
+            v.prefix_ids(b"<urn:"),
+            Some((v.id_for_rank(VocabRank(1)), v.id_for_rank(VocabRank(2))))
+        );
+        assert_eq!(v.prefix_ids(b"<urn:z"), None);
+        let end = VocabRank(v.len());
+        assert_eq!(v.id_at(end), None);
+        assert_eq!(v.bound(end), Id::delta(0));
+        for id in [
+            Id::local(1),
+            Id::delta(1),
+            Id::bnode(1),
+            Id::new(Tag::Vocab, v.len()),
+        ] {
+            assert_eq!(v.rank(id), None);
+            assert!(!v.is_iri(id));
+            assert_eq!(v.get(v.rank_or_end(id)), None);
+        }
+        assert_eq!(Vocab::empty().bound(VocabRank(0)), Id::delta(0));
+    }
+
+    #[test]
+    fn vocab_rank_never_wraps_the_payload() {
+        let full = VocabIds::format5(PAYLOAD_MASK + 1);
+        let last = VocabRank(PAYLOAD_MASK);
+        assert_eq!(full.rank(full.id(last).unwrap()), Some(last));
+        assert_eq!(full.id(VocabRank(PAYLOAD_MASK + 1)), None);
+        assert_eq!(VocabRank(PAYLOAD_MASK + 1).format5_id(), None);
+        assert_eq!(VocabRank(u64::MAX).format5_id(), None);
+    }
+
     /// Profiles are process-wide. Run each exact counter case without other tests.
     fn isolated_vocab_profile(test: &str) -> bool {
         if std::env::var_os("SPARKLES_VOCAB_PROFILE_CHILD").is_some() {
@@ -4210,7 +4367,7 @@ mod tests {
             return;
         }
         let profile = ioacct::Profile::start();
-        assert_eq!(vocab.get(id), Some(keys[id as usize].clone()));
+        assert_eq!(vocab.get(VocabRank(id)), Some(keys[id as usize].clone()));
         let after = resident();
         let report = profile.report();
         eprintln!("independent resident after lookup={after}; {report:?}");
@@ -4286,7 +4443,7 @@ mod tests {
             let v = Vocab::open(dir.path()).unwrap();
             let mut called = false;
             let blocked = v.get_with_checked(
-                0,
+                VocabRank(0),
                 |need| if need > 1024 { Err(need) } else { Ok(()) },
                 |_| called = true,
             );
@@ -4297,7 +4454,7 @@ mod tests {
             // takes the unchecked decoder's first size.
             let mut most = 0;
             let got = v.get_with_checked(
-                1,
+                VocabRank(1),
                 |need| {
                     most = most.max(need);
                     if need > 1024 { Err(need) } else { Ok(()) }
@@ -4318,7 +4475,11 @@ mod tests {
             .unwrap();
             assert_eq!(got, vec![(0, keys[0].clone()), (1, keys[1].clone())]);
             assert_eq!(
-                v.get_with_checked(u64::MAX, |_| Err::<(), _>(()), |_| panic!("invalid key")),
+                v.get_with_checked(
+                    VocabRank(u64::MAX),
+                    |_| Err::<(), _>(()),
+                    |_| panic!("invalid key")
+                ),
                 Ok(None)
             );
         }
@@ -4461,7 +4622,7 @@ mod tests {
             for id in [1u64, 3] {
                 let want = Some(keys[id as usize].clone());
                 assert_eq!(
-                    v.get_with_checked(id, small, |k| k.to_vec()),
+                    v.get_with_checked(VocabRank(id), small, |k| k.to_vec()),
                     Ok(want.clone()),
                     "fsst {fsst}: checked {id}"
                 );
@@ -4538,7 +4699,7 @@ mod tests {
             assert_eq!(got, vec![(1, keys[1].clone()), (3, keys[3].clone())]);
             assert!(most.get() <= SMALL, "fsst {fsst}: reserved {}", most.get());
             // a long key itself is still reserved whole
-            assert!(v.get_with_checked(2, small, |_| ()).unwrap_err() > LONG);
+            assert!(v.get_with_checked(VocabRank(2), small, |_| ()).unwrap_err() > LONG);
         }
     }
 
@@ -4613,14 +4774,18 @@ mod tests {
         let v = Vocab::open(dir.path()).unwrap();
         for (i, key) in keys.iter().enumerate() {
             assert_eq!(
-                v.get_with_checked(i as u64, |_| Ok::<_, ()>(()), crate::id::key_to_term),
+                v.get_with_checked(
+                    VocabRank(i as u64),
+                    |_| Ok::<_, ()>(()),
+                    crate::id::key_to_term
+                ),
                 Ok(Some(crate::id::key_to_term(key)))
             );
             assert_eq!(
                 v.get_with(i as u64, crate::id::key_to_term),
                 Some(crate::id::key_to_term(key))
             );
-            assert_eq!(v.get(i as u64).as_ref(), Some(key));
+            assert_eq!(v.get(VocabRank(i as u64)).as_ref(), Some(key));
         }
         for term in terms {
             let id = v.find(&crate::id::term_key(&term)).unwrap();
@@ -4648,7 +4813,9 @@ mod tests {
             assert_eq!(v.get_with(i as u64, |k| k.to_vec()), Some(keys[i].clone()));
             assert_eq!(
                 v.get_with(i as u64, crate::id::key_to_term),
-                v.get(i as u64).as_deref().map(crate::id::key_to_term)
+                v.get(VocabRank(i as u64))
+                    .as_deref()
+                    .map(crate::id::key_to_term)
             );
         }
         for id in [v.len(), v.len() + 1, u64::MAX] {
@@ -4656,7 +4823,7 @@ mod tests {
                 v.get_with(id, |_| panic!("out-of-range callback")),
                 None::<Vec<u8>>
             );
-            assert_eq!(v.get(id), None);
+            assert_eq!(v.get(VocabRank(id)), None);
         }
     }
 
@@ -4706,7 +4873,7 @@ mod tests {
                     .collect();
                 assert_eq!(got, expected);
                 for (id, key) in got {
-                    assert_eq!(v.get(id), Some(key));
+                    assert_eq!(v.get(VocabRank(id)), Some(key));
                 }
             }
         }
@@ -4789,7 +4956,7 @@ mod tests {
         v.get_sorted(&ids, |i, k| got.push((i, k.to_vec())));
         assert_eq!(got.len(), ids.len());
         for (i, k) in got {
-            assert_eq!(v.get(i).unwrap(), k);
+            assert_eq!(v.get(VocabRank(i)).unwrap(), k);
         }
     }
 
@@ -4870,7 +5037,7 @@ mod tests {
         let v = Vocab::open(dir.path()).unwrap();
         assert_eq!(v.len(), keys.len() as u64);
         for (i, k) in keys.iter().enumerate() {
-            assert_eq!(v.get(i as u64).unwrap(), *k);
+            assert_eq!(v.get(VocabRank(i as u64)).unwrap(), *k);
             assert_eq!(v.find(k), Ok(i as u64));
         }
         assert!(v.find(b"<http://example.org/resource/00010x").is_err());
@@ -5093,7 +5260,10 @@ mod tests {
             assert_eq!(loaded.value.first_triple(), normal.first_triple());
             assert_eq!(budget.used(), loaded.charge);
             for (index, key) in keys.iter().enumerate().step_by(127) {
-                assert_eq!(loaded.value.get(index as u64).as_ref(), Some(key));
+                assert_eq!(
+                    loaded.value.get(VocabRank(index as u64)).as_ref(),
+                    Some(key)
+                );
                 assert_eq!(loaded.value.find(key), normal.find(key));
             }
             drop(loaded.value);
@@ -5232,7 +5402,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(got, want, "checked, fsst {fsst} block {b} mask {mask:x}");
                 for &(i, ref k) in &want {
-                    assert_eq!(v.get(i).as_ref(), Some(k));
+                    assert_eq!(v.get(VocabRank(i)).as_ref(), Some(k));
                     assert_eq!(
                         v.get_with_fallible(i, |_| Ok(()), |k| k.to_vec())
                             .unwrap()
@@ -5730,7 +5900,7 @@ mod tests {
             let v = Vocab::open(d.path()).unwrap();
             let most = std::cell::Cell::new(0usize);
             let got = v.get_with_checked(
-                1,
+                VocabRank(1),
                 |need| {
                     most.set(most.get().max(need));
                     if need > 1 << 20 { Err(need) } else { Ok(()) }
@@ -5746,7 +5916,7 @@ mod tests {
             let got = v.get_with_fallible(1, |_| Ok(()), |k| k.len());
             assert!(got.is_ok(), "fsst {fsst}");
             // the unchecked decoders do not panic either
-            v.get(1);
+            v.get(VocabRank(1));
             v.get_sorted(&[0, 1], |_, _| {});
         }
     }
@@ -5773,7 +5943,7 @@ mod tests {
         let v = Vocab::open(d.path()).unwrap();
         assert_eq!(v.len(), keys.len() as u64);
         for (i, k) in keys.iter().enumerate() {
-            assert_eq!(v.get(i as u64).as_ref(), Some(k), "{i}");
+            assert_eq!(v.get(VocabRank(i as u64)).as_ref(), Some(k), "{i}");
             assert_eq!(v.find(k), Ok(i as u64));
         }
     }
@@ -5826,7 +5996,7 @@ mod tests {
             assert_eq!(a, c, "{ids:?}");
             assert_eq!(a, d, "{ids:?}");
             let last = *ids.last().unwrap();
-            assert_eq!(s.get(last).as_ref(), Some(&keys[last as usize]));
+            assert_eq!(s.get(VocabRank(last)).as_ref(), Some(&keys[last as usize]));
             assert_eq!(
                 s.get_with_fallible(last, |_| Ok(()), |k| k.to_vec())
                     .unwrap()
@@ -6160,7 +6330,7 @@ mod tests {
 
         let mut fresh_refused = Vec::new();
         let got_fresh = v.get_with_checked(
-            fit_id,
+            VocabRank(fit_id),
             |need| {
                 if need <= cap {
                     Ok(())
@@ -6284,7 +6454,7 @@ mod tests {
         assert!(ssize < fsize * 3 / 4, "{ssize} against {fsize}");
         for (i, k) in keys.iter().enumerate() {
             let id = i as u64;
-            assert_eq!(s.get(id).as_ref(), Some(k), "{i}");
+            assert_eq!(s.get(VocabRank(id)).as_ref(), Some(k), "{i}");
             assert_eq!(s.find(k), Ok(id));
             assert_eq!(s.find_with_checked(k, |_| Ok(())).unwrap(), Ok(id));
             let mut absent = k.clone();
@@ -6637,9 +6807,9 @@ mod tests {
             bad[block * 8..block * 8 + 8].copy_from_slice(&offset.to_le_bytes());
             std::fs::write(&path, bad).unwrap();
             let normal = Vocab::open(dir.path()).unwrap();
-            assert_eq!(normal.get(0).as_ref(), Some(&keys[0]));
-            assert_eq!(normal.get(id as u64), None);
-            assert_eq!(normal.get((id - 1) as u64), None);
+            assert_eq!(normal.get(VocabRank(0)).as_ref(), Some(&keys[0]));
+            assert_eq!(normal.get(VocabRank(id as u64)), None);
+            assert_eq!(normal.get(VocabRank((id - 1) as u64)), None);
             assert!(matches!(
                 normal.find_exact_controlled(&keys[id], |_| Ok::<_, crate::Error>(())),
                 Err(crate::Error::Corrupt(_))

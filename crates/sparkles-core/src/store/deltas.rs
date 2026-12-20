@@ -200,7 +200,7 @@ fn net(log: &[(u8, [Id; 4])], o: &ChangesOptions) -> Result<FxHashMap<[Id; 4], b
 /// in every generation: inline values and blank nodes).
 fn gen_key(generation: &Generation, id: Id) -> Option<Vec<u8>> {
     match id.tag() {
-        Tag::Vocab => generation.vocab.get(id.payload()),
+        Tag::Vocab => generation.vocab.get(generation.vocab.rank_or_end(id)),
         Tag::Delta => generation.dvocab.get(id.payload()),
         _ => None,
     }

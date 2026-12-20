@@ -1806,7 +1806,7 @@ fn p2_2_zset_verifier_rejects_opposing_duplicates_missing_deletion_and_undecodab
     assert!(del.as_deref().is_some_and(|m| m.contains("absent")));
 
     // Undecodable term ID must fail closed with Err.
-    let bogus = Id::vocab(9_999_999);
+    let bogus = Id::new(sparkles_core::id::Tag::Vocab, 9_999_999);
     assert!(verify_zset_transition(&snap, &empty, &empty, &[([bogus, p, o], 1)]).is_err());
 }
 

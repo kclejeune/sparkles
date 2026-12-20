@@ -460,14 +460,18 @@ fn collect_pos_runs(
             let o = Id(k[1]);
             let s = Id(k[2]);
             let g = Id(k[3]);
-            if o.tag() != Tag::Vocab || !vocab.is_triple(o.payload()) {
+            if o.tag() != Tag::Vocab || !vocab.is_triple(o) {
                 continue;
             }
             let hashes = if last_o == Some(o) {
                 last_hashes
             } else {
                 let h = vocab
-                    .get_with_checked(o.payload(), |_| Ok::<(), ()>(()), triple_key_term_hashes)
+                    .get_with_checked(
+                        vocab.rank_or_end(o),
+                        |_| Ok::<(), ()>(()),
+                        triple_key_term_hashes,
+                    )
                     .ok()
                     .flatten()
                     .flatten()
@@ -992,7 +996,7 @@ fn verify_with_limits(
     }
     let vocab = Vocab::open_codec(dir, fsst)?;
     let pos = PermIndex::open(dir, Perm::Pos)?;
-    let reifies = vocab.find(RDF_REIFIES_KEY).ok().map(Id::vocab);
+    let reifies = vocab.find_id(RDF_REIFIES_KEY);
     let mut expected_count = 0u64;
     let mut diff_noted = false;
     let mut compare_key = |want: Key| -> Result<()> {
@@ -1199,7 +1203,7 @@ mod tests {
         )
         .unwrap();
         let pos = PermIndex::open(gen_dir.path(), Perm::Pos).unwrap();
-        let reifies = Some(Id::vocab(vocab.find(RDF_REIFIES_KEY).unwrap()));
+        let reifies = Some(vocab.find_id(RDF_REIFIES_KEY).unwrap());
 
         // Build in memory into dir_mem and with multi-level spill (chunk=7, fanin=2) into dir_spill.
         let dir_mem = tempfile::tempdir().unwrap();

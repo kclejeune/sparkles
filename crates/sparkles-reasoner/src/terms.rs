@@ -247,7 +247,7 @@ pub(crate) fn decode_store_term_controlled(
             snap.generation
                 .vocab
                 .get_with_checked(
-                    id.payload(),
+                    snap.generation.vocab.rank_or_end(id),
                     |capacity| reconstruction.try_set(capacity.saturating_mul(2)),
                     decode,
                 )?
@@ -1271,13 +1271,13 @@ impl Terms {
         match i.tag() {
             Tag::BNode => Kind::BNode,
             Tag::Vocab => {
-                let p = i.payload();
+                let p = self.snap.generation.vocab.rank_or_end(i).0;
                 let v = &self.snap.generation.vocab;
                 if p >= self.lit_range.0 && p < self.lit_range.1 {
                     Kind::Literal
-                } else if v.is_triple(p) {
+                } else if v.is_triple(i) {
                     Kind::Triple
-                } else if v.is_iri(p) {
+                } else if v.is_iri(i) {
                     Kind::Iri
                 } else {
                     Kind::Other
@@ -1349,7 +1349,7 @@ impl Terms {
                     .generation
                     .vocab
                     .get_with_controlled_capacity_checked(
-                        i.payload(),
+                        self.snap.generation.vocab.rank_or_end(i),
                         |old, new| -> anyhow::Result<()> {
                             if let Err(err) = scratch.borrow_mut().try_set(old.saturating_add(new))
                             {
@@ -1409,7 +1409,7 @@ impl Terms {
             Tag::Vocab => {
                 let scratch = std::cell::RefCell::new(Held::new(budget));
                 self.snap.generation.vocab.get_with_controlled_capacity(
-                    id.payload(),
+                    self.snap.generation.vocab.rank_or_end(id),
                     |old, new| -> anyhow::Result<()> {
                         Ok(scratch.borrow_mut().try_set(old.saturating_add(new))?)
                     },
@@ -1463,7 +1463,7 @@ impl Terms {
                 let scratch = std::cell::RefCell::new(Held::new(budget));
                 let peak_scratch = std::cell::Cell::new(0usize);
                 self.snap.generation.vocab.get_with_controlled_capacity(
-                    id.payload(),
+                    self.snap.generation.vocab.rank_or_end(id),
                     |old, new| -> anyhow::Result<()> {
                         let need = old.saturating_add(new);
                         peak_scratch.set(peak_scratch.get().max(need));

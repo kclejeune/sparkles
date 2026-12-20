@@ -1783,7 +1783,7 @@ pub(crate) fn decode_snapshot_term_admitted(
         Tag::Vocab => {
             let scratch = std::cell::RefCell::new(Held::new(budget));
             snap.generation.vocab.get_with_controlled_capacity(
-                id.payload(),
+                snap.generation.vocab.rank_or_end(id),
                 |old, new| -> anyhow::Result<()> {
                     Ok(scratch.borrow_mut().try_set(old.saturating_add(new))?)
                 },
@@ -2423,7 +2423,7 @@ fn collect_encoded_id_bnodes(
         Tag::Vocab => {
             let scratch = budget.map(|b| std::cell::RefCell::new(Held::new(b)));
             snap.generation.vocab.get_with_controlled_capacity(
-                id.payload(),
+                snap.generation.vocab.rank_or_end(id),
                 |old, new| -> anyhow::Result<()> {
                     if let Some(s) = &scratch {
                         s.borrow_mut().try_set(old.saturating_add(new))?;

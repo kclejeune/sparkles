@@ -736,9 +736,7 @@ impl super::Generation {
             crate::store::RDF_REIFIES_UNRESOLVED
         } else {
             vocab
-                .find(crate::reifiers::RDF_REIFIES_KEY)
-                .ok()
-                .map(crate::id::Id::vocab)
+                .find_id(crate::reifiers::RDF_REIFIES_KEY)
                 .or_else(|| {
                     dvocab
                         .value
@@ -1275,7 +1273,10 @@ mod tests {
                 assert_eq!(loaded.value.perm(perm).rows, normal.perm(perm).rows);
             }
             for id in 0..normal.vocab.len() {
-                assert_eq!(loaded.value.vocab.get(id), normal.vocab.get(id));
+                assert_eq!(
+                    loaded.value.vocab.get(crate::vocab::VocabRank(id)),
+                    normal.vocab.get(crate::vocab::VocabRank(id))
+                );
             }
             drop(loaded.value);
             budget.release(loaded.charge);
@@ -1374,12 +1375,15 @@ mod tests {
 
         // Encountering a non-rdf:reifies triple term resolves the sentinel once instead of
         // leaving it unresolved and re-decoding on every subsequent triple-term quad.
-        let expected_pred =
-            crate::id::Id::vocab(loaded.value.vocab.find(b"<urn:ev:expectedTriple").unwrap());
-        let tt_id = (0..loaded.value.vocab.len())
-            .find(|&id| loaded.value.vocab.is_triple(id))
-            .map(crate::id::Id::vocab)
+        let expected_pred = loaded
+            .value
+            .vocab
+            .find_id(b"<urn:ev:expectedTriple")
             .unwrap();
+        let tt_id = loaded
+            .value
+            .vocab
+            .id_for_rank(crate::vocab::VocabRank(loaded.value.vocab.first_triple()));
         let limit = budget.owned_limit().unwrap();
         assert!(
             loaded

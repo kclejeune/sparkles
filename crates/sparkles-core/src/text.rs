@@ -2013,10 +2013,9 @@ mod imp {
         mut f: impl FnMut(&[Id; 4]) -> Result<()>,
     ) -> Result<()> {
         use crate::index::Perm;
-        let (lo, hi) = snap.generation.vocab.prefix_range(b"\"");
         let mut ranges = Vec::with_capacity(2);
-        if lo < hi {
-            ranges.push((Id::vocab(lo).0, Id::vocab(hi - 1).0));
+        if let Some((lo, hi)) = snap.generation.vocab.prefix_ids(b"\"") {
+            ranges.push((lo.0, hi.0));
         }
         ranges.push((Id::delta(0).0, Id::local(0).0 - 1));
         for (a, b) in ranges {

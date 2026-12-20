@@ -321,7 +321,7 @@ impl Store {
                             view.generation
                                 .vocab
                                 .get_with_controlled_capacity_checked(
-                                    id.payload(),
+                                    view.generation.vocab.rank_or_end(id),
                                     |old, new| {
                                         if copied.opts.max_memory_bytes.is_some()
                                             || copied.private_memory.is_some()

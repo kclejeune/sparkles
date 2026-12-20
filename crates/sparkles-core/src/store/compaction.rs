@@ -2794,11 +2794,17 @@ mod streaming_full {
         /// Translate one id from a surviving base quad; returns `None` for any unmapped
         /// or non-monotonic tag.
         #[inline]
-        pub(super) fn remap_base_id(&self, raw: u64) -> Option<u64> {
+        pub(super) fn remap_base_id(
+            &self,
+            source: crate::vocab::VocabIds,
+            raw: u64,
+        ) -> Option<u64> {
             let tag_bits = raw >> crate::id::PAYLOAD_BITS;
             if tag_bits == Tag::Vocab as u64 {
-                let new_payload = self.get((raw & crate::id::PAYLOAD_MASK) as usize)?;
-                (new_payload <= crate::id::PAYLOAD_MASK).then(|| Id::vocab(new_payload).0)
+                let new_payload = self.get(source.rank(Id(raw))?.0 as usize)?;
+                crate::vocab::VocabRank(new_payload)
+                    .format5_id()
+                    .map(|id| id.0)
             } else if is_unchanged_base_tag(tag_bits) {
                 Some(raw)
             } else {
@@ -2807,24 +2813,33 @@ mod streaming_full {
         }
 
         #[inline]
-        pub(super) fn remap_base_key(&self, k: Key) -> Option<Key> {
+        pub(super) fn remap_base_key(&self, source: crate::vocab::VocabIds, k: Key) -> Option<Key> {
             Some([
-                self.remap_base_id(k[0])?,
-                self.remap_base_id(k[1])?,
-                self.remap_base_id(k[2])?,
-                self.remap_base_id(k[3])?,
+                self.remap_base_id(source, k[0])?,
+                self.remap_base_id(source, k[1])?,
+                self.remap_base_id(source, k[2])?,
+                self.remap_base_id(source, k[3])?,
             ])
         }
 
         #[inline]
-        fn remap_delta_id(&self, delta_remap: &FxHashMap<u64, u64>, raw: u64) -> Option<u64> {
+        fn remap_delta_id(
+            &self,
+            source: crate::vocab::VocabIds,
+            delta_remap: &FxHashMap<u64, u64>,
+            raw: u64,
+        ) -> Option<u64> {
             let tag_bits = raw >> crate::id::PAYLOAD_BITS;
             if tag_bits == Tag::Vocab as u64 {
-                let new_payload = self.get((raw & crate::id::PAYLOAD_MASK) as usize)?;
-                (new_payload <= crate::id::PAYLOAD_MASK).then(|| Id::vocab(new_payload).0)
+                let new_payload = self.get(source.rank(Id(raw))?.0 as usize)?;
+                crate::vocab::VocabRank(new_payload)
+                    .format5_id()
+                    .map(|id| id.0)
             } else if tag_bits == Tag::Delta as u64 {
                 let new_payload = *delta_remap.get(&(raw & crate::id::PAYLOAD_MASK))?;
-                (new_payload <= crate::id::PAYLOAD_MASK).then(|| Id::vocab(new_payload).0)
+                crate::vocab::VocabRank(new_payload)
+                    .format5_id()
+                    .map(|id| id.0)
             } else if is_unchanged_base_tag(tag_bits) {
                 Some(raw)
             } else {
@@ -3466,7 +3481,7 @@ mod streaming_full {
             if !has_dels_in_block {
                 for i in 0..n {
                     let old_k = [c0[i], c1[i], c2[i], c3[i]];
-                    let Some(new_k) = base_remap.remap_base_key(old_k) else {
+                    let Some(new_k) = base_remap.remap_base_key(g.vocab.ids(), old_k) else {
                         peer_stop.store(true, Ordering::Release);
                         return Ok(PermStreamResult::Fallback(
                             "base permutation holds an unmapped or non-monotonic id",
@@ -3508,7 +3523,7 @@ mod streaming_full {
                             continue;
                         }
                     }
-                    let Some(new_k) = base_remap.remap_base_key(old_k) else {
+                    let Some(new_k) = base_remap.remap_base_key(g.vocab.ids(), old_k) else {
                         peer_stop.store(true, Ordering::Release);
                         return Ok(PermStreamResult::Fallback(
                             "base permutation holds an unmapped or non-monotonic id",
@@ -3676,11 +3691,10 @@ mod streaming_full {
                     for raw in k {
                         let tag_bits = raw >> crate::id::PAYLOAD_BITS;
                         if tag_bits == Tag::Vocab as u64 {
-                            let payload = (raw & crate::id::PAYLOAD_MASK) as usize;
-                            if payload >= base_vocab_len {
-                                return Err(Error::Corrupt(format!("dangling id {:?}", Id(raw))));
-                            }
-                            set_bit(&mut live_base, payload);
+                            let rank = g.vocab.rank(Id(raw)).ok_or_else(|| {
+                                Error::Corrupt(format!("dangling id {:?}", Id(raw)))
+                            })?;
+                            set_bit(&mut live_base, rank.0 as usize);
                         } else if !is_unchanged_base_tag(tag_bits) {
                             return Ok(Outcome::Fallback(
                                 "base permutation contains a non-monotonic or unsupported tag",
@@ -3715,11 +3729,11 @@ mod streaming_full {
             for &raw in k {
                 let tag_bits = raw >> crate::id::PAYLOAD_BITS;
                 if tag_bits == Tag::Vocab as u64 {
-                    let payload = (raw & crate::id::PAYLOAD_MASK) as usize;
-                    if payload >= base_vocab_len {
-                        return Err(Error::Corrupt(format!("dangling id {:?}", Id(raw))));
-                    }
-                    set_bit(&mut live_base, payload);
+                    let rank = g
+                        .vocab
+                        .rank(Id(raw))
+                        .ok_or_else(|| Error::Corrupt(format!("dangling id {:?}", Id(raw))))?;
+                    set_bit(&mut live_base, rank.0 as usize);
                 } else if tag_bits == Tag::Delta as u64 {
                     let payload = raw & crate::id::PAYLOAD_MASK;
                     if payload >= snap.dvocab_len {
@@ -4496,16 +4510,16 @@ mod streaming_full {
             if i.is_multiple_of(4096) {
                 interrupt()?;
             }
-            let Some(s) = base_remap.remap_delta_id(&delta_remap, k[0]) else {
+            let Some(s) = base_remap.remap_delta_id(g.vocab.ids(), &delta_remap, k[0]) else {
                 return Ok(Outcome::Fallback("unmapped delta insert subject"));
             };
-            let Some(p) = base_remap.remap_delta_id(&delta_remap, k[1]) else {
+            let Some(p) = base_remap.remap_delta_id(g.vocab.ids(), &delta_remap, k[1]) else {
                 return Ok(Outcome::Fallback("unmapped delta insert predicate"));
             };
-            let Some(obj) = base_remap.remap_delta_id(&delta_remap, k[2]) else {
+            let Some(obj) = base_remap.remap_delta_id(g.vocab.ids(), &delta_remap, k[2]) else {
                 return Ok(Outcome::Fallback("unmapped delta insert object"));
             };
-            let Some(gr) = base_remap.remap_delta_id(&delta_remap, k[3]) else {
+            let Some(gr) = base_remap.remap_delta_id(g.vocab.ids(), &delta_remap, k[3]) else {
                 return Ok(Outcome::Fallback("unmapped delta insert graph"));
             };
             delta_ins_quads.push([s, p, obj, gr]);
@@ -4550,13 +4564,9 @@ mod streaming_full {
             v
         };
         let rdf_type = new_vocab
-            .find(&crate::id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
-            .ok()
-            .map(|i| Id::vocab(i).0);
-        let rdf_reifies = new_vocab
-            .find(crate::reifiers::RDF_REIFIES_KEY)
-            .ok()
-            .map(Id::vocab);
+            .find_id(&crate::id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
+            .map(|id| id.0);
+        let rdf_reifies = new_vocab.find_id(crate::reifiers::RDF_REIFIES_KEY);
 
         // ---- 4. Stream-remap and merge all 7 permutations ----
         if let Some(p) = &o.progress {
@@ -5144,29 +5154,54 @@ mod tests {
                 Id::from_i64(0).unwrap().0,
                 Id::from_i64(42).unwrap().0,
                 Id::bnode(7).0,
-                Id::vocab(0).0,
-                Id::vocab(2).0,
-                Id::vocab(4).0,
-                Id::vocab(5).0,
-                Id::vocab(7).0,
+                Id::new(crate::id::Tag::Vocab, 0).0,
+                Id::new(crate::id::Tag::Vocab, 2).0,
+                Id::new(crate::id::Tag::Vocab, 4).0,
+                Id::new(crate::id::Tag::Vocab, 5).0,
+                Id::new(crate::id::Tag::Vocab, 7).0,
                 Id::new(Tag::Decimal, 1).0,
                 Id::new(Tag::DateTime, 2).0,
                 Id::new(Tag::Date, 3).0,
             ];
             let remapped: Vec<u64> = sample
                 .iter()
-                .map(|&raw| remap.remap_base_id(raw).expect("valid surviving base id"))
+                .map(|&raw| {
+                    remap
+                        .remap_base_id(crate::vocab::VocabIds::format5(8), raw)
+                        .expect("valid surviving base id")
+                })
                 .collect();
             for pair in remapped.windows(2) {
                 assert!(pair[0] < pair[1], "order broke: {} >= {}", pair[0], pair[1]);
             }
 
             // Dead vocab id, Delta, Local, Undef, and unknown tags are rejected.
-            assert_eq!(remap.remap_base_id(Id::vocab(1).0), None);
-            assert_eq!(remap.remap_base_id(Id::delta(0).0), None);
-            assert_eq!(remap.remap_base_id(Id::local(0).0), None);
-            assert_eq!(remap.remap_base_id(Id::UNDEF.0), None);
-            assert_eq!(remap.remap_base_id(0xFu64 << crate::id::PAYLOAD_BITS), None);
+            assert_eq!(
+                remap.remap_base_id(
+                    crate::vocab::VocabIds::format5(8),
+                    Id::new(crate::id::Tag::Vocab, 1).0
+                ),
+                None
+            );
+            assert_eq!(
+                remap.remap_base_id(crate::vocab::VocabIds::format5(8), Id::delta(0).0),
+                None
+            );
+            assert_eq!(
+                remap.remap_base_id(crate::vocab::VocabIds::format5(8), Id::local(0).0),
+                None
+            );
+            assert_eq!(
+                remap.remap_base_id(crate::vocab::VocabIds::format5(8), Id::UNDEF.0),
+                None
+            );
+            assert_eq!(
+                remap.remap_base_id(
+                    crate::vocab::VocabIds::format5(8),
+                    0xFu64 << crate::id::PAYLOAD_BITS
+                ),
+                None
+            );
 
             // Equal target id breaks strict monotonicity.
             let mut equal = streaming_full::RemapTable::new(8, use_u32);

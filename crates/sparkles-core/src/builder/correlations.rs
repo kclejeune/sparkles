@@ -1180,7 +1180,11 @@ mod tests {
         let mut population = 0;
         let exact: Vec<_> = (1..=4096u64)
             .map(|i| {
-                let hash = sig_hash(&[1, i + 1, in_item(Id::vocab(i).0).unwrap()]);
+                let hash = sig_hash(&[
+                    1,
+                    i + 1,
+                    in_item(Id::new(crate::id::Tag::Vocab, i).0).unwrap(),
+                ]);
                 let count = 10000 / i;
                 population += count;
                 for _ in 0..count {

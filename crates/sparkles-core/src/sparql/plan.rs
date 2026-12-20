@@ -8470,14 +8470,13 @@ fn prefix_rows(n: &Node, exprs: &[Expr], ctx: &Ctx) -> Option<(f64, usize)> {
     #[cfg(test)]
     REACHED.with(|r| r.set((r.get().0, r.get().1.max(key_filters))));
     let vocab = &ctx.snap.generation.vocab;
-    let mut ids = vec![(0, Id::vocab(0).0 - 1)];
+    let mut ids = vec![(0, Id::new(crate::id::Tag::Vocab, 0).0 - 1)];
     for p in prefixes {
-        let (a, b) = vocab.prefix_range(&p);
-        if a < b {
-            ids.push((Id::vocab(a).0, Id::vocab(b - 1).0));
+        if let Some((a, b)) = vocab.prefix_ids(&p) {
+            ids.push((a.0, b.0));
         }
     }
-    ids.push((Id::vocab(vocab.len()).0, u64::MAX));
+    ids.push((Id::delta(0).0, u64::MAX));
     let bound = |v: u64, fill: u64| {
         let mut k = crate::index::pad(&spec.prefix, fill);
         k[col] = v;
@@ -9040,7 +9039,7 @@ pub(super) fn plain_strings_first(ctx: &Ctx, scan: &ScanSpec, lo: u64, hi: u64) 
             return Ok(false);
         }
         let plain = ctx
-            .with_controlled_vocab_key(Id(id).payload(), |k| {
+            .with_controlled_vocab_key(ctx.snap.generation.vocab.rank_or_end(Id(id)).0, |k| {
                 Ok(k.first() == Some(&b'"') && k.last() == Some(&crate::id::KEY_SEP))
             })?
             .unwrap_or(false);
@@ -9152,9 +9151,8 @@ fn ordered_topk(n: Node, ctx: &Ctx) -> Result<Node> {
     let vocab = &ctx.snap.generation.vocab;
     let mut terms = Vec::new();
     for (key, order) in [(&b"\""[..], None), (&b"<"[..], Some(true))] {
-        let (lo, hi) = vocab.prefix_range(key);
-        if lo < hi {
-            terms.push((Id::vocab(lo).0, Id::vocab(hi - 1).0, order));
+        if let Some((lo, hi)) = vocab.prefix_ids(key) {
+            terms.push((lo.0, hi.0, order));
         }
     }
     let literals = terms.first().filter(|t| t.2.is_none()).map(|t| (t.0, t.1));

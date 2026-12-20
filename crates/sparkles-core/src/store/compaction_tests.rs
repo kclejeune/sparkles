@@ -1132,8 +1132,14 @@ fn stats_terms(s: &Store) -> serde_json::Value {
     let st = &snap.generation.stats;
     let t = |id: u64| {
         let (kind, id) = match Id(id).tag() as u8 {
-            0xF => ("class", Id::vocab(id & crate::id::PAYLOAD_MASK)),
-            0xE => ("incoming", Id::vocab(id & crate::id::PAYLOAD_MASK)),
+            0xF => (
+                "class",
+                Id::new(crate::id::Tag::Vocab, id & crate::id::PAYLOAD_MASK),
+            ),
+            0xE => (
+                "incoming",
+                Id::new(crate::id::Tag::Vocab, id & crate::id::PAYLOAD_MASK),
+            ),
             _ => ("term", Id(id)),
         };
         snap.term(id)
@@ -2184,12 +2190,11 @@ fn skewed_hub_and_type_edges_match_a_fresh_build() {
 
     let snap = fresh.snapshot();
     let g = &snap.generation;
-    let rdf_type = Id::vocab(
-        g.vocab
-            .find(&crate::id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
-            .unwrap(),
-    )
-    .0;
+    let rdf_type = g
+        .vocab
+        .find_id(&crate::id::iri_key(oxrdf::vocab::rdf::TYPE.as_str()))
+        .unwrap()
+        .0;
     let full = g.stats.correlations.get().unwrap();
     assert_eq!(full.node_rest.n, 0);
     let mut expected = RestTally::default();
@@ -2504,7 +2509,7 @@ fn partial_compaction_extends_sorted_iris_and_keeps_the_encoded_prefix() {
         for i in 0..4 {
             assert_eq!(
                 after.lookup_iri(&format!("urn:zz{i}")),
-                Some(Id::vocab(terms + i))
+                Some(Id::new(crate::id::Tag::Vocab, terms + i))
             );
         }
         let bytes =
