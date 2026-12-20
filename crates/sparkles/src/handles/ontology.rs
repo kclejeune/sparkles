@@ -8,8 +8,8 @@
 //! assertions whose class is a class expression. The other assertions stay in the store
 //! and are mapped one triple at a time when [`Opened::assertions`] streams them, so a
 //! large data graph costs no memory to open. The dataset keeps the last few open
-//! ontologies of callers who read every graph, keyed by commit; any commit makes them
-//! stale.
+//! ontologies of callers who read every graph, keyed by request, storage generation
+//! and commit.
 //!
 //! ```
 //! use sparkles::Dataset;
@@ -141,9 +141,11 @@ impl OntologyRequest {
         out
     }
 
-    fn req_key(&self, inferred: bool) -> String {
+    // Both exact hits and assertion-only reuse share Inner's physical IDs.
+    // Compaction can remap those IDs without advancing the commit.
+    fn req_key(&self, inferred: bool, generation_uid: u64) -> String {
         format!(
-            "{:?}|{:?}|{}|{inferred}|{:016x}",
+            "{generation_uid}|{:?}|{:?}|{}|{inferred}|{:016x}",
             self.graphs(),
             self.imports,
             self.mode.as_str(),
@@ -1248,9 +1250,8 @@ impl Ontologies {
     }
 
     /// The pinned snapshot, once it is known to be a state of this handle's own branch in
-    /// its open dataset family, whose caches key their entries by commit alone. A
-    /// snapshot of a separately opened copy is refused even when its persisted UUIDs and
-    /// commit number are the same.
+    /// its open dataset family. A snapshot of a separately opened copy is refused
+    /// even when its persisted UUIDs and commit number are the same.
     pub(crate) fn pin(&self) -> Result<Option<&Arc<Snapshot>>> {
         let Some(snap) = &self.pinned else {
             return Ok(None);
@@ -1886,9 +1887,7 @@ impl Ontologies {
         allow_warm_after_stop: bool,
     ) -> Result<Opened> {
         req.validate()?;
-        // the dataset's caches key an open ontology by commit alone, so a state of
-        // another dataset, branch or separately opened copy, which can have the same
-        // commit number, is refused before they are read
+        // Reject foreign snapshots before consulting this branch's caches.
         if !self.ds.store().holds_state(snap) {
             return Err(Error::invalid(
                 "an ontology opens only at a state of its own open dataset and branch",
@@ -1909,7 +1908,7 @@ impl Ontologies {
         } else {
             None
         };
-        let req_key = req.req_key(record.is_some());
+        let req_key = req.req_key(record.is_some(), view.generation.uid);
         let key = format!("{}|{req_key}", snap.commit);
         if keep {
             let mut cache = if allow_warm_after_stop {
