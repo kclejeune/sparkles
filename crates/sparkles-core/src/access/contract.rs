@@ -505,6 +505,7 @@ pub fn intersect_graphs(a: &Graphs, b: &Graphs) -> Result<Graphs> {
         (Graphs::All, other) | (other, Graphs::All) => Ok(other.clone()),
         (Graphs::Only(ra), Graphs::Only(rb)) => {
             let mut out = GraphRule {
+                supported_inferences: ra.supported_inferences || rb.supported_inferences,
                 default_graph: ra.default_graph && rb.default_graph,
                 blank_nodes: ra.blank_nodes && rb.blank_nodes,
                 ..Default::default()

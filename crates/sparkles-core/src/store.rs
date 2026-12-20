@@ -3152,6 +3152,10 @@ impl<'a> ArmedCommitHook<'a> {
     }
 }
 
+/// Observer of published snapshots for the configured query-time ontology.
+#[doc(hidden)]
+pub struct TerminologyCheck(pub Box<dyn Fn(Arc<Snapshot>) + Send + Sync>);
+
 impl Store {
     /// Persist a commit hook's intent for `seq` BEFORE acquiring `publish_fence` or
     /// `metadata_publish_gate`, keeping the writer poisoned while the intent is live.
@@ -3841,9 +3845,12 @@ pub struct Store {
     /// write transactions waiting for the writer lock
     writers_waiting: AtomicUsize,
     reasoning_writer_ns: AtomicU64,
+    /// Latest successful proof publication, including runs with no retained proofs.
+    pub(crate) proof_publication: AtomicU64,
     reasoning_sample: Mutex<Option<Arc<AtomicU64>>>,
     /// the newest published commit, for waiters on new commits (change feeds)
     commits: tokio::sync::watch::Sender<u64>,
+    terminology_check: arc_swap::ArcSwapOption<TerminologyCheck>,
     /// the storage quota and the measured size of the directory (a branch store shares
     /// its dataset's)
     quota: Arc<quota::Quota>,
@@ -4532,9 +4539,11 @@ impl Store {
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
             reasoning_writer_ns: AtomicU64::new(0),
+            proof_publication: AtomicU64::new(0),
             reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(0),
+            terminology_check: Default::default(),
             commits: tokio::sync::watch::Sender::new(root.seq),
             quota: Arc::new(quota::Quota::open(None, None).expect("no file to read in memory")),
             branching: Default::default(),
@@ -5312,9 +5321,11 @@ impl Store {
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
             reasoning_writer_ns: AtomicU64::new(0),
+            proof_publication: AtomicU64::new(0),
             reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(wal_len),
+            terminology_check: Default::default(),
             commits: tokio::sync::watch::Sender::new(head.seq),
             quota,
             branching,
@@ -7175,6 +7186,14 @@ impl Store {
             o.check()?;
         }
         Ok(w.head)
+    }
+
+    /// Install the dataset's optional QL profile check. Publication is
+    /// serialized. The check may read the supplied snapshot only and must
+    /// never wait on a writer or change the result of an already durable write.
+    #[doc(hidden)]
+    pub fn set_terminology_check(&self, check: Option<TerminologyCheck>) {
+        self.terminology_check.store(check.map(Arc::new));
     }
 
     /// A receiver that sees each newly published commit's number (the newest only, as
@@ -12247,6 +12266,14 @@ impl Drop for OrdinarySyncObservation<'_> {
             self.store.commit_stats.synced(path, took);
             ordinary_sync_probe::published(self.store, path);
         }
+    }
+}
+
+impl<'s> WriteTxn<'s> {
+    /// Reserve proof publication order while this transaction owns the writer.
+    /// Only publish the reservation after a successful commit, including a no-op.
+    pub fn reserve_proof_publication(&self) -> crate::access::triples::support::Reservation<'s> {
+        crate::access::triples::support::Reservation::new(self.store)
     }
 }
 

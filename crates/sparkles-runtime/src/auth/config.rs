@@ -46,6 +46,14 @@ pub struct GrantCfg {
     pub server_models: bool,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Inferences {
+    Hide,
+    Show,
+    Supported,
+}
+
 /// `[[protections]]`: triples of a dataset that only grants lifting the protection
 /// read or write.
 #[derive(Clone, Debug, Deserialize)]
@@ -77,6 +85,9 @@ pub struct ProtectionCfg {
     /// hide the graph of materialized inferences from a caller it applies to
     #[serde(default = "yes")]
     pub hide_inferences: bool,
+    /// Explicit inference policy takes precedence over the legacy boolean.
+    #[serde(default)]
+    pub inferences: Option<Inferences>,
 }
 
 fn yes() -> bool {
@@ -119,15 +130,24 @@ impl ProtectionCfg {
             predicates: self.predicates.clone(),
             classes: self.classes.clone(),
             subclasses: self.subclasses,
-            graphs: self.graphs.as_ref().map(|g| {
-                sparkles::access::Graphs::Only(sparkles::access::GraphRule::new(
-                    g,
-                    &[super::INFERRED_GRAPH],
-                ))
-            }),
+            graphs: {
+                let graphs = self.graphs.as_ref().map(|g| {
+                    sparkles::access::Graphs::Only(sparkles::access::GraphRule::new(
+                        g,
+                        &[super::INFERRED_GRAPH],
+                    ))
+                });
+                if matches!(self.inferences, Some(Inferences::Supported)) {
+                    Some(graphs.unwrap_or(sparkles::access::Graphs::All).supported())
+                } else {
+                    graphs
+                }
+            },
             pattern: self.pattern.clone(),
             prefixes: self.prefixes.clone(),
-            hide_inferences: self.hide_inferences,
+            hide_inferences: self.inferences.map_or(self.hide_inferences, |mode| {
+                matches!(mode, Inferences::Hide)
+            }),
         }
     }
 
@@ -1247,6 +1267,28 @@ mod tests {
     use super::*;
 
     const HASH: &str = "sha256:6b3a55e0261b0304143f805a24924d0c1c44524821305f31d9277843b8a10f4e";
+
+    #[test]
+    fn inference_modes_keep_the_safe_legacy_default() {
+        for (value, hide, supported) in [
+            ("", true, false),
+            ("hide_inferences = false", false, false),
+            ("inferences = 'hide'", true, false),
+            ("inferences = 'show'", false, false),
+            ("inferences = 'supported'", false, true),
+        ] {
+            let text = format!(
+                "version = 1\n[[protections]]\nname = 'private'\ndataset = 'ds'\npredicates = ['urn:p']\n{value}"
+            );
+            let cfg = FileConfig::parse(&text).unwrap();
+            let p = cfg.protections[0].protection();
+            assert_eq!(p.hide_inferences, hide);
+            assert_eq!(
+                matches!(p.graphs, Some(sparkles::access::Graphs::Only(g)) if g.supported_inferences),
+                supported
+            );
+        }
+    }
 
     #[test]
     fn parses_the_example() {

@@ -1697,10 +1697,9 @@ impl<'a> Program for TierProgram<'a> {
             } else {
                 None
             };
-            let plans = Plans::new_without(&mut c.graph, rules, |ri| {
+            let (plans, plans_held) = Plans::charged(&mut c.graph, rules, budget, |ri| {
                 ops.as_ref().is_some_and(|o| o.replaces(ri))
             })?;
-            let plans_held = Held::try_new(budget, plans.bytes)?;
             // F16 §7.3 cost estimate against item 798's visit bound (replaces
             // LARGE_DELETION): estimate non-operator join visits from removed predicates
             // and closure fan-out before running backward searches, while `plans_held`
@@ -2106,8 +2105,7 @@ fn repair_records(
     let complete;
     let _plans_held;
     let plans = if d.ops.is_some() {
-        complete = Plans::new(&mut c.graph, rules)?;
-        _plans_held = Held::try_new(&limits.budget, complete.bytes)?;
+        (complete, _plans_held) = Plans::charged(&mut c.graph, rules, &limits.budget, |_| false)?;
         bound.add(0)?;
         &complete
     } else {
@@ -2230,7 +2228,7 @@ pub(crate) fn dred_overdeletion(
         .copied()
         .collect();
     c.graph.add_batch(back);
-    let plans = Plans::new(&mut c.graph, rules)?;
+    let (plans, _held) = Plans::charged(&mut c.graph, rules, &limits.budget, |_| false)?;
     let bodies = BodyIndex::new(rules, &plans, limits)?;
     let mut gone: FxHashSet<Triple> = FxHashSet::default();
     let mut frontier: Vec<Triple> = removed
@@ -2272,16 +2270,35 @@ pub(crate) struct Plans {
 }
 
 impl Plans {
+    #[cfg(test)]
     pub(crate) fn new(g: &mut Graph, rules: &[CRule]) -> Result<Plans, BudgetFailure> {
         Self::new_without(g, rules, |_| false)
     }
 
     /// Build forward and backward plans for every rule for which `skip(ri)` is false.
+    #[cfg(test)]
     pub(crate) fn new_without(
         g: &mut Graph,
         rules: &[CRule],
         skip: impl Fn(usize) -> bool,
     ) -> Result<Plans, BudgetFailure> {
+        Self::charged(g, rules, &Budget::new(None), skip).map(|(p, _)| p)
+    }
+
+    /// A rule has one forward plan per atom, each as long as its entire body.
+    /// Admit each vector before allocation, including the planner's linear scratch.
+    pub(crate) fn charged(
+        g: &mut Graph,
+        rules: &[CRule],
+        budget: &Arc<Budget>,
+        skip: impl Fn(usize) -> bool,
+    ) -> Result<(Plans, Held), BudgetFailure> {
+        let mut held = Held::try_new(
+            budget,
+            rules.len().saturating_mul(
+                size_of::<Vec<Option<BackPlan>>>() + size_of::<Vec<Option<Vec<Step>>>>(),
+            ),
+        )?;
         let mut p = Plans {
             back: Vec::with_capacity(rules.len()),
             by_pred: FxHashMap::default(),
@@ -2296,6 +2313,18 @@ impl Plans {
                 p.forward.push(Vec::new());
                 continue;
             }
+            let body = r.atoms.len() + r.builtins.len();
+            let steps = body.saturating_mul(size_of::<Step>());
+            let _scratch = Held::try_new(
+                budget,
+                r.atoms
+                    .len()
+                    .saturating_mul(size_of::<(u32, u32)>())
+                    .saturating_add(2 * r.nvars)
+                    .saturating_add(body.saturating_mul(2 * size_of::<usize>())),
+            )?;
+            held.try_grow(r.head.len().saturating_mul(size_of::<Option<BackPlan>>()))?;
+            held.try_grow(r.atoms.len().saturating_mul(size_of::<Option<Vec<Step>>>()))?;
             let ranges = all(r);
             let mut in_atoms = vec![false; r.nvars];
             for a in &r.atoms {
@@ -2305,40 +2334,57 @@ impl Plans {
                     }
                 }
             }
-            let mut heads = Vec::new();
+            let mut heads = Vec::with_capacity(r.head.len());
             for (hi, h) in r.head.iter().enumerate() {
                 let CHead::Triple(s, pr, o) = h else {
                     heads.push(None);
                     continue;
                 };
-                let mut pre: Vec<usize> = [s, pr, o]
-                    .into_iter()
-                    .filter_map(|x| match x {
-                        Slot::Var(v) if in_atoms[*v] => Some(*v),
-                        _ => None,
-                    })
-                    .collect();
-                pre.sort_unstable();
-                pre.dedup();
-                let plan = engine::plan_with(r, &ranges, Some(g), None, &pre);
-                if plan.is_some() {
-                    match pr {
-                        Slot::Const(c) => p.by_pred.entry(*c).or_default().push((ri, hi)),
-                        _ => p.any_pred.push((ri, hi)),
+                let mut vars = [0; 3];
+                let mut n = 0;
+                for slot in [s, pr, o] {
+                    if let Slot::Var(v) = slot
+                        && in_atoms[*v]
+                        && !vars[..n].contains(v)
+                    {
+                        vars[n] = *v;
+                        n += 1;
                     }
                 }
-                heads.push(plan.map(|s| (s, pre)));
+                let pre = &mut vars[..n];
+                pre.sort_unstable();
+                held.try_grow(steps)?;
+                if let Some(plan) = engine::plan_with(r, &ranges, Some(g), None, pre) {
+                    held.try_grow(std::mem::size_of_val(pre))?;
+                    match pr {
+                        Slot::Const(c) => {
+                            reserve_map_charged(&mut p.by_pred, c, &mut held)?;
+                            push_charged(p.by_pred.entry(*c).or_default(), (ri, hi), &mut held)?;
+                        }
+                        _ => push_charged(&mut p.any_pred, (ri, hi), &mut held)?,
+                    }
+                    heads.push(Some((plan, pre.to_vec())));
+                } else {
+                    held.shrink(steps);
+                    heads.push(None);
+                }
             }
             p.back.push(heads);
-            p.forward.push(
-                (0..r.atoms.len())
-                    .map(|d| engine::plan_with(r, &ranges, Some(g), Some(d), &[]))
-                    .collect(),
-            );
+            let mut forward = Vec::with_capacity(r.atoms.len());
+            for d in 0..r.atoms.len() {
+                held.try_grow(steps)?;
+                let plan = engine::plan_with(r, &ranges, Some(g), Some(d), &[]);
+                if plan.is_none() {
+                    held.shrink(steps);
+                }
+                forward.push(plan);
+            }
+            p.forward.push(forward);
         }
         // the indexes the plans use
         let (mut need_s, mut need_o) = (false, false);
         for (ri, r) in rules.iter().enumerate() {
+            let _scratch = Held::try_new(budget, if r.nvars > 16 { r.nvars } else { 0 })?;
             let plans = p.back[ri]
                 .iter()
                 .flatten()
@@ -2350,29 +2396,14 @@ impl Plans {
                 need_o |= o;
             }
         }
-        // the plans' own heap: their steps and bound variables, a small part of a run
-        p.bytes = p
-            .back
-            .iter()
-            .flatten()
-            .flatten()
-            .map(|(s, pre)| s.len() * size_of::<Step>() + pre.len() * 8 + 64)
-            .chain(
-                p.forward
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .map(|s| s.len() * size_of::<Step>() + 32),
-            )
-            .sum::<usize>()
-            + table_bytes(p.by_pred.capacity(), 32);
+        p.bytes = held.bytes();
         if need_s {
             g.ensure_index(true, true)?;
         }
         if need_o {
             g.ensure_index(false, true)?;
         }
-        Ok(p)
+        Ok((p, held))
     }
 
     pub(crate) fn heads(&self, p: u64) -> impl Iterator<Item = (usize, usize)> + '_ {

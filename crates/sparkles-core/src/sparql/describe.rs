@@ -386,6 +386,38 @@ struct Setup {
     statement: Option<[Id; 3]>,
 }
 
+/// (incoming, predicate) for every kind of scan the selected traversal uses.
+pub(super) fn scans(opts: &DescribeOptions) -> Vec<(bool, Option<&'static str>)> {
+    let mut scans = vec![(false, None)];
+    if opts.mode == DescribeMode::Scbd {
+        scans.push((true, None));
+    }
+    if opts.reifiers && opts.mode != DescribeMode::Outgoing {
+        scans.extend([
+            (
+                true,
+                Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies"),
+            ),
+            (
+                true,
+                Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#subject"),
+            ),
+            (
+                false,
+                Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#predicate"),
+            ),
+            (
+                false,
+                Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#object"),
+            ),
+        ]);
+    }
+    if opts.labels {
+        scans.extend([(false, Some(RDFS_LABEL)), (false, Some(SKOS_PREF_LABEL))]);
+    }
+    scans
+}
+
 fn setup(ctx: &Ctx, opts: &DescribeOptions, explicit: bool) -> Result<Setup> {
     let ds = &ctx.dataset;
     let set_of = |set: &[Id]| {
@@ -412,9 +444,12 @@ fn setup(ctx: &Ctx, opts: &DescribeOptions, explicit: bool) -> Result<Setup> {
         Some(set) => Some(set_of(set)),
     };
     let snap = &ctx.snap;
-    let iri = |s: &str| snap.lookup_iri(s);
+    let iri = |s: &str| ctx.lookup_existing_iri_checked(s, true, true, ctx.description.is_some());
     let used = |p: Option<Id>| -> Result<Option<Id>> {
         let Some(p) = p else { return Ok(None) };
+        if ctx.description.is_some() {
+            return Ok(Some(p));
+        }
         let mut any = false;
         snap.scan(Perm::Pso, &[p.0], |_| {
             any = true;
@@ -424,11 +459,11 @@ fn setup(ctx: &Ctx, opts: &DescribeOptions, explicit: bool) -> Result<Setup> {
     };
     let follow = opts.reifiers && opts.mode != DescribeMode::Outgoing;
     let (reifies, statement) = if follow {
-        let reifies = used(iri(&format!("{RDF}reifies")))?;
+        let reifies = used(iri(&format!("{RDF}reifies"))?)?;
         let statement = match (
-            used(iri(&format!("{RDF}subject")))?,
-            iri(&format!("{RDF}predicate")),
-            iri(&format!("{RDF}object")),
+            used(iri(&format!("{RDF}subject"))?)?,
+            iri(&format!("{RDF}predicate"))?,
+            iri(&format!("{RDF}object"))?,
         ) {
             (Some(s), Some(p), Some(o)) => Some([s, p, o]),
             _ => None,
@@ -440,7 +475,7 @@ fn setup(ctx: &Ctx, opts: &DescribeOptions, explicit: bool) -> Result<Setup> {
     Ok(Setup {
         default,
         named,
-        inferred: iri(INFERRED_GRAPH).map(|g| g.0),
+        inferred: iri(INFERRED_GRAPH)?.map(|g| g.0),
         reifies,
         statement,
     })
@@ -453,7 +488,7 @@ fn resources(ctx: &Ctx, t: &Table, seen: &mut FxHashSet<Id>) -> Vec<Id> {
     for col in &t.cols {
         for id in col {
             if !id.is_undef()
-                && id.tag() != Tag::Local
+                && (ctx.description.is_some() || id.tag() != Tag::Local)
                 && matches!(ctx.kind(*id), TermKind::Iri | TermKind::BNode)
                 && seen.insert(*id)
             {
@@ -634,6 +669,11 @@ pub(super) fn describe_batch(
         drop(d.out_charge);
         return Err(err);
     }
+    if (last || d.truncated)
+        && let Some(session) = &ctx.description
+    {
+        session.finish(ctx);
+    }
     Ok(DescribedBatch {
         triples: d.out,
         charge: d.out_charge.expect("streamed DESCRIBE batch charge"),
@@ -679,6 +719,9 @@ pub(super) fn describe<'a>(
         hoist_evicted: false,
     };
     d.describe_all(resources, true)?;
+    if let Some(session) = &ctx.description {
+        session.finish(ctx);
+    }
     if d.truncated {
         d.warn_truncated();
     }
@@ -866,7 +909,14 @@ impl<'a> Describer<'a> {
     fn quads(&self, perm: Perm, prefix: &[u64]) -> Result<Quads<'a>> {
         let mut keys = Vec::new();
         let mut charge = DescriptionCharge::new(self.ctx, 1024)?;
-        self.ctx.snap.scan(perm, prefix, |c| {
+        let derived;
+        let snapshot = if let Some(session) = &self.ctx.description {
+            derived = session.scan(self.ctx, perm, prefix)?;
+            &derived
+        } else {
+            &self.ctx.snap
+        };
+        snapshot.scan(perm, prefix, |c| {
             let added = match &c {
                 Chunk::Block(_, s, e) => e - s,
                 Chunk::Row(_) => 1,
@@ -1358,10 +1408,17 @@ impl<'a> Describer<'a> {
 
     /// The labels of the IRIs of the description, from the graphs they were found in.
     fn labels(&mut self) -> Result<()> {
-        let preds: Vec<Id> = [RDFS_LABEL, SKOS_PREF_LABEL]
-            .iter()
-            .filter_map(|p| self.ctx.snap.lookup_iri(p))
-            .collect();
+        let mut preds = Vec::new();
+        for p in [RDFS_LABEL, SKOS_PREF_LABEL] {
+            if let Some(id) = self.ctx.lookup_existing_iri_checked(
+                p,
+                true,
+                true,
+                self.ctx.description.is_some(),
+            )? {
+                preds.push(id);
+            }
+        }
         let _linked_charge = DescriptionCharge::new(self.ctx, self.linked.len() as u64 * 64 + 256)?;
         let mut linked: Vec<(Id, Source)> = self.linked.iter().copied().collect();
         linked.sort_unstable_by_key(|(x, s)| {

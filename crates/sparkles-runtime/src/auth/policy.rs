@@ -396,6 +396,14 @@ impl Policy {
         })
     }
 
+    #[cfg(feature = "reasoning")]
+    pub fn requires_witnesses(&self, dataset: &str) -> bool {
+        self.protections.as_ref().is_some_and(|ps| ps.list.iter().any(|(pattern, p)| {
+            sparkles::access::glob(pattern, super::split_branch(dataset).0)
+                && matches!(&p.graphs, Some(sparkles::access::Graphs::Only(g)) if g.supported_inferences)
+        }))
+    }
+
     pub fn has_users(&self) -> bool {
         !self.users.is_empty()
     }

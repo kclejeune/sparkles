@@ -44,25 +44,26 @@ pub(crate) fn program_in_update(
     )?)
 }
 
-pub(crate) fn read_rules(
+/// Both compilation and protected reads walk this exact RDF projection.
+/// An RDF list cell, atom argument or variable declaration may live in a
+/// different input graph from its Imp. Stop at the first invisible source.
+pub(crate) fn visit_sources(
     base: &Base,
     terms: &Terms,
     budget: &Arc<Budget>,
     check: &dyn Fn() -> Result<()>,
-) -> Result<(Vec<Rule>, Held)> {
+    mut visit: impl FnMut([u64; 3], &str, Term, &mut Held) -> Result<bool>,
+) -> Result<bool> {
     check()?;
-    let mut held = Held::new(budget);
-    let mut rules = Vec::new();
     let Some(imp) = base.snap.lookup_iri(v::SWRL_IMP) else {
-        return Ok((rules, held));
+        return Ok(true);
     };
     let Some(ty) = base.snap.lookup_iri(v::RDF_TYPE) else {
-        return Ok((rules, held));
+        return Ok(true);
     };
     let mut scratch = Held::new(budget);
     let mut seen = FxHashSet::default();
     let mut pending = Vec::new();
-    let mut triples = Vec::new();
     let mut memo = Memo::default();
     let mut batch = [[0; 3]; 32];
     let mut roots = base.cursor(None, Some(ty.0), Some(imp.0));
@@ -81,7 +82,7 @@ pub(crate) fn read_rules(
         }
     }
     if pending.is_empty() {
-        return Ok((rules, held));
+        return Ok(true);
     }
     // Follow structural arcs only. In particular a variable or individual
     // argument needs only its Variable declaration, never its ABox.
@@ -120,35 +121,21 @@ pub(crate) fn read_rules(
             }
             for &[subject, predicate, object] in &batch[..n] {
                 check()?;
-                let mut decode = |x| -> Result<Term> {
-                    let (term, mut credit) = terms.term_admitted(x, budget)?;
-                    scratch.try_merge(&mut credit)?;
-                    term.context("missing SWRL term")
-                };
                 let p = predicates
                     .iter()
                     .find(|(id, _)| *id == Some(predicate))
                     .unwrap()
                     .1;
-                let o = decode(object)?;
+                let (o, mut credit) = terms.term_admitted(object, budget)?;
+                let o = o.context("missing SWRL term")?;
                 if p == v::RDF_TYPE
                     && !matches!(&o, Term::NamedNode(n) if n.as_str().starts_with(v::SWRL))
                 {
                     continue;
                 }
-                let subject = decode(subject)?
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("invalid SWRL subject"))?;
-                scratch.try_grow(p.len())?;
-                push_charged(
-                    &mut triples,
-                    Triple {
-                        subject,
-                        predicate: NamedNode::new_unchecked(p),
-                        object: o,
-                    },
-                    &mut scratch,
-                )?;
+                if !visit([subject, predicate, object], p, o, &mut credit)? {
+                    return Ok(false);
+                }
                 let follow = match p {
                     v::SWRL_BODY | v::SWRL_HEAD | v::RDF_REST | v::SWRL_ARGUMENTS => true,
                     v::RDF_FIRST => matches!(terms.kind(object), Kind::Iri | Kind::BNode),
@@ -178,24 +165,61 @@ pub(crate) fn read_rules(
             && !base
                 .for_each_metered(Some(id), Some(ty.0), Some(var), &mut |_| check(), |_| false)?
         {
-            let (name, mut credit) = terms.term_admitted(id, budget)?;
-            scratch.try_merge(&mut credit)?;
-            scratch.try_grow(v::RDF_TYPE.len() + v::SWRL_VARIABLE.len())?;
-            let Some(Term::NamedNode(name)) = name else {
-                bail!("invalid SWRL variable")
-            };
-            push_charged(
-                &mut triples,
-                Triple::new(
-                    name,
-                    NamedNode::new_unchecked(v::RDF_TYPE),
-                    NamedNode::new_unchecked(v::SWRL_VARIABLE),
-                ),
-                &mut scratch,
-            )?;
+            let mut credit = Held::try_new_exact(budget, v::SWRL_VARIABLE.len())?;
+            if !visit(
+                [id, ty.0, var],
+                v::RDF_TYPE,
+                Term::NamedNode(NamedNode::new_unchecked(v::SWRL_VARIABLE)),
+                &mut credit,
+            )? {
+                return Ok(false);
+            }
         }
     }
     base.add_scans(memo.scans);
+    Ok(true)
+}
+
+pub(crate) fn read_rules(
+    base: &Base,
+    terms: &Terms,
+    budget: &Arc<Budget>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<(Vec<Rule>, Held)> {
+    check()?;
+    let mut held = Held::new(budget);
+    let mut rules = Vec::new();
+    let mut scratch = Held::new(budget);
+    let mut triples = Vec::new();
+    visit_sources(
+        base,
+        terms,
+        budget,
+        check,
+        |[s, _, _], p, object, credit| {
+            let (subject, mut subject_credit) = terms.term_admitted(s, budget)?;
+            let subject = subject
+                .context("missing SWRL subject")?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid SWRL subject"))?;
+            scratch.try_merge(credit)?;
+            scratch.try_merge(&mut subject_credit)?;
+            scratch.try_grow(p.len())?;
+            push_charged(
+                &mut triples,
+                Triple {
+                    subject,
+                    predicate: NamedNode::new_unchecked(p),
+                    object,
+                },
+                &mut scratch,
+            )?;
+            Ok(true)
+        },
+    )?;
+    if triples.is_empty() {
+        return Ok((rules, held));
+    }
     let failure = RefCell::new(None);
     let scratch = RefCell::new(scratch);
     let parsed = read::swrl_admitted(&triples, &|bytes| {
@@ -269,6 +293,8 @@ fn representative<'a>(
     }
     Ok(arg)
 }
+
+pub(crate) const RULE_PREFIX: &str = "swrl-";
 
 fn translate(
     rule: &DlSafeRule,
@@ -449,7 +475,7 @@ fn translate(
         "SWRL rule exceeds the forward join limit"
     );
     Ok(Rule {
-        name: Some(format!("swrl-{index}")),
+        name: Some(format!("{RULE_PREFIX}{index}")),
         body,
         head,
         direction: Direction::Forward,

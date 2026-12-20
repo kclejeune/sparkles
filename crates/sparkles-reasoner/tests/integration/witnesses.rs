@@ -834,3 +834,358 @@ fn moving_a_blank_premise_updates_provenance_and_splitting_a_cycle_matches_fresh
         want.iter().map(ToString::to_string).collect()
     );
 }
+
+#[test]
+fn supported_visibility_checks_records_and_alternative_witnesses() {
+    use sparkles_core::access::{GraphAccess, Graphs, Preparation};
+    use sparkles_core::id::Id;
+    use sparkles_core::task::Control;
+
+    for witnesses in [None, Some(8)] {
+        let store = Store::in_memory(StoreOptions::default());
+        change(
+            &store,
+            Some("reviewed"),
+            &[
+                t("public", &ty(), "A"),
+                t("A", &sub(), "B"),
+                t("B", &sub(), "C"),
+                t("other", &ty(), "A"),
+            ],
+            &[],
+        );
+        change(
+            &store,
+            Some("agent"),
+            &[t("private", &ty(), "A"), t("other", &ty(), "B")],
+            &[],
+        );
+        let cache = Cache::default();
+        let opts = ReasonOptions {
+            witnesses,
+            inputs: Inputs {
+                data_graphs: ["reviewed", "agent"]
+                    .map(|g| GraphRef::Named(iri(g).into_string()))
+                    .to_vec(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        run(&store, None, &cache, &opts);
+        let snap = store.snapshot();
+        let policy = GraphAccess::graphs(
+            Graphs::All.without_iri(iri("agent").as_str()).supported(),
+            Graphs::none(),
+        );
+        let id = |name: &str| snap.lookup_iri(iri(name).as_str()).unwrap();
+        let graph = snap.lookup_iri(sparkles_reasoner::INFERRED_GRAPH).unwrap();
+        let inferred = |name: &str| -> [Id; 4] { [id(name), id(&ty()), id("C"), graph] };
+        let masked = policy.masked(&snap).unwrap();
+        let prep = Preparation::new(Control::none(), 32 << 20).unwrap();
+        let checked = policy.masked_controlled_read_only(&snap, &prep).unwrap();
+        for subject in ["public", "private", "other"] {
+            let q = inferred(subject);
+            assert!(snap.contains(&q).unwrap());
+            if subject != "other" || witnesses.is_some() {
+                let expected = subject != "private";
+                assert_eq!(
+                    masked.contains(&q).unwrap(),
+                    expected,
+                    "{subject} {witnesses:?}"
+                );
+                let mut found = false;
+                checked
+                    .for_each_visible_quad(|quad| {
+                        found |= quad == q;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(found, expected);
+            }
+        }
+        // Protect the schema edge, leaving both the data graph and the
+        // inferred predicate readable. No physical C membership may survive.
+        use sparkles_core::access::{Protection, Rule, TripleRules};
+        let protected = GraphAccess::with_triples(
+            Graphs::All,
+            Graphs::none(),
+            TripleRules {
+                rules: vec![Rule {
+                    protection: std::sync::Arc::new(Protection {
+                        name: "schema".into(),
+                        predicates: Some(vec![sub()]),
+                        classes: None,
+                        subclasses: false,
+                        graphs: Some(Graphs::All.supported()),
+                        pattern: None,
+                        prefixes: Default::default(),
+                        hide_inferences: false,
+                    }),
+                    read: Graphs::none(),
+                    write: Graphs::All,
+                }],
+                caller: Default::default(),
+                limits: Default::default(),
+            },
+        );
+        assert!(protected.masked(&masked).is_err());
+        let restricted = protected.masked(&snap).unwrap();
+        assert!(!restricted.contains(&inferred("public")).unwrap());
+        assert!(!restricted.contains(&inferred("other")).unwrap());
+        let checked = protected.masked_controlled_read_only(&snap, &prep).unwrap();
+        checked
+            .for_each_visible_quad(|q| {
+                assert_ne!(q, inferred("public"));
+                assert_ne!(q, inferred("other"));
+                Ok(())
+            })
+            .unwrap();
+        change(&store, Some("agent"), &[t("new", &ty(), "A")], &[]);
+        assert!(
+            !policy
+                .masked(&store.snapshot())
+                .unwrap()
+                .contains(&inferred("public"))
+                .unwrap()
+        );
+    }
+}
+
+fn check_hidden_swrl(witnesses: Option<usize>, ground: bool) {
+    use sparkles_core::access::{GraphAccess, Graphs};
+    use sparkles_core::io::{RdfFormat, Source};
+    let store = Store::in_memory(StoreOptions::default());
+    let body = if ground {
+        ""
+    } else {
+        "[ a swrl:ClassAtom ; swrl:classPredicate :A ; swrl:argument1 :a ]"
+    };
+    let data = format!(
+        r#"
+        @prefix : <http://ex.org/> .
+        @prefix swrl: <http://www.w3.org/2003/11/swrl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :a a :A . :B rdfs:subClassOf :C . :A rdfs:subClassOf :Public .
+        :agent {{
+            :rule a swrl:Imp ; swrl:body ( {body} ) ;
+                swrl:head ( [ a swrl:ClassAtom ; swrl:classPredicate :B ; swrl:argument1 :a ] ) .
+        }}
+    "#
+    );
+    store
+        .load(&[Source::from_bytes(data.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+    let cache = Cache::default();
+    let opts = ReasonOptions {
+        witnesses,
+        inputs: Inputs {
+            data_graphs: vec![
+                GraphRef::Default,
+                GraphRef::Named(iri("agent").into_string()),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    materialize_incremental(
+        &store,
+        &Profile::OwlRl,
+        &Extras::default(),
+        Incremental {
+            since: None,
+            cache: Some(&cache),
+        },
+        &opts,
+    )
+    .unwrap();
+    let snap = store.snapshot();
+    let policy = |graphs: Graphs| {
+        GraphAccess::graphs(graphs.supported(), Graphs::none())
+            .masked(&snap)
+            .unwrap()
+    };
+    let restricted = policy(Graphs::All.without_iri(iri("agent").as_str()));
+    let visible = policy(Graphs::All);
+    let id = |name: &str| snap.lookup_iri(iri(name).as_str()).unwrap();
+    let graph = snap.lookup_iri(sparkles_reasoner::INFERRED_GRAPH).unwrap();
+    let seen = |s: &sparkles_core::store::Snapshot| {
+        ["B", "C", "Public"]
+            .map(|class| s.contains(&[id("a"), id(&ty()), id(class), graph]).unwrap())
+    };
+    assert_eq!(seen(&snap), [true, true, true]);
+    assert_eq!(seen(&visible), [true, true, true]);
+    assert_eq!(seen(&restricted), [false, false, true]);
+
+    // The Imp itself remains visible. Hiding just a list cell also
+    // prevents the rule from authorizing its own conclusions.
+    use sparkles_core::access::{Protection, Rule, TripleRules};
+    let protected = GraphAccess::with_triples(
+        Graphs::All,
+        Graphs::none(),
+        TripleRules {
+            rules: vec![Rule {
+                protection: std::sync::Arc::new(Protection {
+                    name: "rule-list".into(),
+                    predicates: Some(vec![format!("{RDF}first")]),
+                    classes: None,
+                    subclasses: false,
+                    graphs: Some(Graphs::All.supported()),
+                    pattern: None,
+                    prefixes: Default::default(),
+                    hide_inferences: false,
+                }),
+                read: Graphs::none(),
+                write: Graphs::All,
+            }],
+            caller: Default::default(),
+            limits: Default::default(),
+        },
+    );
+    assert_eq!(
+        seen(&protected.masked(&snap).unwrap()),
+        [false, false, true]
+    );
+}
+
+#[test]
+fn review_swrl_compact() {
+    check_hidden_swrl(None, false);
+}
+#[test]
+fn review_swrl_witnesses() {
+    check_hidden_swrl(Some(8), false);
+}
+#[test]
+fn review_swrl_ground_compact() {
+    check_hidden_swrl(None, true);
+}
+#[test]
+fn review_swrl_ground_witnesses() {
+    check_hidden_swrl(Some(8), true);
+}
+
+fn replace_rule(store: &Store, predicate: &str, cache: Option<&Cache>) {
+    let profile = Profile::Rules(format!(
+        "@prefix ex: <http://ex.org/>. [r: (?x ex:{predicate} ?y) -> (?x ex:result ?y)]"
+    ));
+    let opts = ReasonOptions {
+        inputs: Inputs {
+            data_graphs: vec![
+                GraphRef::Default,
+                GraphRef::Named(iri("agent").into_string()),
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    materialize_incremental(
+        store,
+        &profile,
+        &Extras::default(),
+        Incremental { since: None, cache },
+        &opts,
+    )
+    .unwrap();
+}
+
+#[test]
+fn review_mask_follows_proof_replacement_at_the_same_commit() {
+    check_proof_replacement(false);
+}
+
+#[test]
+fn older_cached_publication_cannot_overtake_an_uncached_writer() {
+    check_proof_replacement(true);
+}
+
+fn check_proof_replacement(delay_public_writer: bool) {
+    use sparkles_core::access::{GraphAccess, Graphs, Preparation};
+    use sparkles_core::task::Control;
+    use std::sync::Arc;
+    let store = Arc::new(Store::in_memory(StoreOptions::default()));
+    change(&store, None, &[t("a", "public", "b")], &[]);
+    change(&store, Some("agent"), &[t("a", "hidden", "b")], &[]);
+    let cache = Cache::default();
+    let replace = |predicate: &str, cache: Option<&Cache>| replace_rule(&store, predicate, cache);
+    replace("public", Some(&cache));
+    let snap = store.snapshot();
+    let id = |name: &str| snap.lookup_iri(iri(name).as_str()).unwrap();
+    let q = [
+        id("a"),
+        id("result"),
+        id("b"),
+        snap.lookup_iri(sparkles_reasoner::INFERRED_GRAPH).unwrap(),
+    ];
+    let policy = GraphAccess::graphs(
+        Graphs::All.without_iri(iri("agent").as_str()).supported(),
+        Graphs::none(),
+    );
+    let prep = Preparation::new(Control::none(), 32 << 20).unwrap();
+    let masks = || {
+        (
+            policy.masked(&snap).unwrap(),
+            policy.masked_controlled_read_only(&snap, &prep).unwrap(),
+        )
+    };
+    let seen = |view: &sparkles_core::access::PreparedView| {
+        let mut found = false;
+        view.for_each_visible_quad(|row| {
+            found |= row == q;
+            Ok(())
+        })
+        .unwrap();
+        found
+    };
+    let (old, old_checked) = masks();
+    assert!(old.contains(&q).unwrap() && seen(&old_checked));
+    replace("hidden", Some(&cache));
+    assert_eq!(snap.commit, store.snapshot().commit);
+    let (new, new_checked) = masks();
+    assert_eq!(
+        (new.contains(&q).unwrap(), seen(&new_checked)),
+        (false, false)
+    );
+    assert!(policy.masked(&old).is_err());
+    assert!(policy.masked_controlled_read_only(&old, &prep).is_err());
+    replace("public", Some(&cache));
+    let (live, live_checked) = masks();
+    assert!(live.contains(&q).unwrap() && seen(&live_checked));
+    // A second materializer need not own the old cache. Its no-op RDF
+    // commit still replaces the rule program that justified this result.
+    let delayed_cache = Cache::default();
+    if delay_public_writer {
+        // Park the older writer between releasing the lock and publishing
+        // its proofs until the newer uncached writer has fully returned.
+        let other = store.clone();
+        let ran = Arc::new(std::sync::OnceLock::new());
+        let finished = ran.clone();
+        sparkles_reasoner::test_set_post_commit_hook(Some(Arc::new(move || {
+            let other = other.clone();
+            std::thread::spawn(move || replace_rule(&other, "hidden", None))
+                .join()
+                .unwrap();
+            finished.set(()).unwrap();
+        })));
+        replace("public", Some(&delayed_cache));
+        sparkles_reasoner::test_set_post_commit_hook(None);
+        assert!(ran.get().is_some());
+    } else {
+        replace("hidden", None);
+    }
+    assert_eq!(snap.commit, store.snapshot().commit);
+    assert!(cache.kept().is_some());
+    let (uncached, uncached_checked) = masks();
+    assert_eq!(
+        (uncached.contains(&q).unwrap(), seen(&uncached_checked)),
+        (false, false)
+    );
+    assert!(policy.masked(&live).is_err());
+    assert!(policy.masked_controlled_read_only(&live, &prep).is_err());
+
+    replace("public", Some(&cache));
+    let (restored, restored_checked) = masks();
+    assert!(restored.contains(&q).unwrap() && seen(&restored_checked));
+    cache.clear();
+    let (cleared, cleared_checked) = masks();
+    assert!(!cleared.contains(&q).unwrap() && !seen(&cleared_checked));
+}

@@ -125,6 +125,19 @@ pub fn run_guarded(
     ctl: &Control,
     current: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<ReasonOutcome> {
+    run_guarded_with_support(ds, req, ctl, current, false)
+}
+
+/// Serve a protection that needs alternative witnesses in addition to the
+/// compact first derivation. Other materializations pay no antichain cost.
+#[doc(hidden)]
+pub fn run_guarded_with_support(
+    ds: &Dataset,
+    req: &ReasonRequest,
+    ctl: &Control,
+    current: impl Fn() -> bool + Send + Sync + 'static,
+    supported: bool,
+) -> Result<ReasonOutcome> {
     ctl.check()?;
     let current = Arc::new(current);
     let conflict = || {
@@ -239,6 +252,8 @@ pub fn run_guarded(
     });
     let effective_req = req.effective_profile_request();
     let mut opts = sparkles_reasoner::ReasonOptions {
+        witnesses: (supported && !matches!(effective_req.explicit(), Some(Profile::ShaclAf(_))))
+            .then_some(sparkles_reasoner::DEFAULT_MAX_WITNESSES),
         progress: Some(progress),
         cancel: Some(cancel),
         inputs: req.inputs.clone(),

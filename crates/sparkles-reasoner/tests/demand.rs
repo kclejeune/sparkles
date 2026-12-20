@@ -744,16 +744,48 @@ fn negative_type_demands_keep_the_class() {
     );
 }
 
-/// Codex review F17-P1 #8: DESCRIBE reads facts outside its pattern, which no demand
-/// asks for, so it is refused under demand reasoning.
 #[test]
-fn describe_is_refused_under_demand() {
-    let s = store("ex:a ex:p ex:b .");
-    let qr = reasoner(&Profile::Rdfs);
-    match query(s.snapshot(), "DESCRIBE ex:a", &demand(&qr)) {
-        Err(sparkles_core::Error::Unsupported(m)) => assert!(m.contains("DESCRIBE"), "{m}"),
-        Err(e) => panic!("{e}"),
-        Ok(_) => panic!("DESCRIBE should be refused"),
+fn describe_demands_follow_the_selected_traversal() {
+    use sparkles_core::sparql::describe::DescribeMode;
+    let s = store("ex:a ex:p [ ex:p ex:b ] . ex:c ex:p ex:a . ex:b ex:name 'Bob' .");
+    let qr = reasoner(&Profile::Rules(
+        "@prefix ex: <http://ex.org/>.
+         [edge: (?x ex:p ?y) -> (?x ex:q ?y)]
+         [label: (?x ex:name ?y) -> (?x rdfs:label ?y)]"
+            .into(),
+    ));
+    for mode in [
+        DescribeMode::Outgoing,
+        DescribeMode::Cbd,
+        DescribeMode::Scbd,
+    ] {
+        let mut opts = demand(&qr);
+        opts.describe.mode = mode;
+        opts.describe.labels = true;
+        for q in ["DESCRIBE ex:a", "DESCRIBE ?x WHERE { ex:c ex:q ?x }"] {
+            let result = run(&s, q, &opts);
+            assert!(result.reasoning().unwrap().report.tables > 0);
+            let triples = result.triples();
+            let edges = triples
+                .iter()
+                .filter(|t| t.predicate.as_str() == "http://ex.org/q")
+                .count();
+            assert_eq!(
+                edges,
+                match mode {
+                    DescribeMode::Outgoing => 1,
+                    DescribeMode::Cbd => 2,
+                    DescribeMode::Scbd => 3,
+                },
+                "{mode:?} {q} {triples:?}"
+            );
+            assert_eq!(
+                triples
+                    .iter()
+                    .any(|t| t.predicate == oxrdf::vocab::rdfs::LABEL),
+                mode != DescribeMode::Outgoing
+            );
+        }
     }
 }
 
@@ -1826,4 +1858,38 @@ fn only_explain_estimates_a_demand() {
     assert_eq!(plan.children[0].operator, "Derive");
     let c = plan.children[0].counters.as_ref().unwrap();
     assert!(c.contains_key("estimatedDerived"), "{c:?}");
+}
+
+#[test]
+fn review_streamed_describe_reports_the_completed_traversal() {
+    use sparkles_core::sparql::{CursorOptions, QueryExecution, query_cursor};
+    let s = store("ex:a a ex:A . ex:A rdfs:subClassOf ex:B .");
+    let mut opts = demand(&reasoner(&Profile::RdfsSimple));
+    let query = "DESCRIBE ex:a";
+    for no_cache in [true, false] {
+        opts.no_cache = no_cache;
+        let eager = run(&s, query, &opts);
+        let QueryExecution::Graph(mut cursor) =
+            query_cursor(s.snapshot(), query, &opts, &CursorOptions::default()).unwrap()
+        else {
+            panic!("expected graph cursor")
+        };
+        while cursor.next_batch().unwrap().is_some() {}
+        let completed = cursor.reasoning().unwrap();
+        let expected = &eager.reasoning().unwrap().report;
+        assert!(expected.tables > 0);
+        assert_eq!(completed.report.tables, expected.tables);
+        assert!(
+            completed
+                .nodes
+                .iter()
+                .any(|n| n.description == "DESCRIBE outgoing")
+        );
+        // The second execution can read a warm table instead of deriving
+        // its rows again. Compare fresh work under identical cache conditions.
+        if no_cache {
+            assert!(expected.derived > 0);
+            assert_eq!(&completed.report, expected);
+        }
+    }
 }

@@ -1319,6 +1319,8 @@ pub struct Ctx {
     pub extensions: Option<Arc<super::extensions::ExtensionRegistry>>,
     /// what query-time reasoning derived for this query (see [`super::reasoning`])
     pub reasoning: Option<Arc<super::reasoning::Applied>>,
+    /// DESCRIBE continues the WHERE session as its graph walk reaches new resources.
+    pub(super) description: Option<Box<super::reasoning::Description>>,
     /// The warning seen by this query, even if its dataset changes before delivery.
     pub(super) read_warning: Option<super::reasoning::ReadWarning>,
     /// The snapshot holds facts with query-local terms, which query-time reasoning
@@ -2018,6 +2020,7 @@ impl Ctx {
         let aggregate_errors = snap.aggregate_errors;
         Ctx {
             reasoning: None,
+            description: None,
             read_warning: None,
             local_facts: false,
             reasoning_memory: Vec::new(),

@@ -63,6 +63,10 @@ pub(super) fn contains(
     binds: bool,
     search: &mut Search<'_>,
 ) -> Result<(), Gap> {
+    // The exact graph-language fallback cannot prove a triple-level policy.
+    if caller.read.requires_support() && !view.read.requires_support() {
+        return Err(Gap::Protections);
+    }
     if caller.read_contains_binding(view, binds).is_ok() {
         return Ok(());
     }
@@ -325,6 +329,20 @@ fn iri_subset<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_caller_cannot_read_unrestricted_inferences() {
+        use std::sync::Arc;
+        let graphs = Graphs::All.without_iri("urn:agent");
+        let unrestricted = Arc::new(GraphAccess::graphs(graphs.clone(), Graphs::none()));
+        let supported = Arc::new(GraphAccess::graphs(graphs.supported(), Graphs::none()));
+        let compare = |a: &Arc<GraphAccess>, b: &Arc<GraphAccess>| {
+            contains(a, b, false, &mut Search::new(&|| true))
+        };
+        assert_eq!(compare(&supported, &unrestricted), Err(Gap::Protections));
+        assert_eq!(compare(&supported, &supported), Ok(()));
+        assert_eq!(compare(&unrestricted, &supported), Ok(()));
+    }
 
     #[test]
     fn overlapping_infix_patterns_exhaust_a_bounded_search() {

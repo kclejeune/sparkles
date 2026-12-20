@@ -226,6 +226,10 @@ pub struct DatasetState {
     pub graphql: sparkles_graphql::Catalog,
     /// the record of the last materialization (`reasoning.json`)
     reasoning: RwLock<Arc<RecordedReasoning>>,
+    // The RDF writer must never wait for record persistence or the import
+    // journal. This weak handle changes only at record publication.
+    #[cfg(feature = "reasoning")]
+    published_reasoning: Mutex<std::sync::Weak<RecordedReasoning>>,
     pub(crate) pending_imports: Mutex<crate::reasoning::imports::ImportJournal>,
     /// the closure of the last materialization, for the next incremental run
     #[cfg(feature = "reasoning")]
@@ -446,6 +450,10 @@ impl DatasetState {
         let retired = {
             let mut current = self.reasoning.write();
             let retired = std::mem::replace(&mut *current, record);
+            #[cfg(feature = "reasoning")]
+            {
+                *self.published_reasoning.lock() = Arc::downgrade(&current);
+            }
             self.bump_query_config_revision();
             retired
         };
@@ -578,6 +586,10 @@ impl DatasetState {
             }
             let published = publish(record);
             let retired = std::mem::replace(&mut *current, published);
+            #[cfg(feature = "reasoning")]
+            {
+                *self.published_reasoning.lock() = Arc::downgrade(&current);
+            }
             self.bump_query_config_revision();
             retired
         };
@@ -826,6 +838,7 @@ impl Dataset {
         let open_id = NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "reasoning")]
         let retained_parent = opts.pool.as_ref().map(|pool| pool.retained_parent());
+        let reasoning = Arc::new(reasoning);
         let inner = Arc::new_cyclic(|weak| DatasetState {
             open_id,
             reference: StateReference {
@@ -844,7 +857,9 @@ impl Dataset {
             algo,
             #[cfg(feature = "graphql")]
             graphql,
-            reasoning: RwLock::new(Arc::new(reasoning)),
+            #[cfg(feature = "reasoning")]
+            published_reasoning: Mutex::new(Arc::downgrade(&reasoning)),
+            reasoning: RwLock::new(reasoning),
             pending_imports: Mutex::new(pending.into()),
             #[cfg(feature = "reasoning")]
             closure: sparkles_reasoner::Cache::new(opts.closure_cache_triples)
@@ -872,6 +887,8 @@ impl Dataset {
             jobs: Default::default(),
             store,
         });
+        #[cfg(feature = "reasoning")]
+        Self::configure_ql_check(&inner, inner.query_reasoning.read().as_ref());
         Dataset {
             _lifetime: Arc::new(DatasetLifetime(inner.reference.clone())),
             inner,
@@ -1055,9 +1072,84 @@ impl Dataset {
         if let Some(root) = self.inner.store.root() {
             crate::reasoning::setting::write(root, setting.as_ref())?;
         }
+        #[cfg(feature = "reasoning")]
+        Self::configure_ql_check(&self.inner, setting.as_ref());
         *current = setting;
         self.inner.bump_query_config_revision();
         Ok(())
+    }
+
+    #[cfg(feature = "reasoning")]
+    fn configure_ql_check(
+        state: &Arc<DatasetState>,
+        setting: Option<&crate::reasoning::QuerySetting>,
+    ) {
+        use sparkles_reasoner::{Profile, ProfileRequest, query::QueryReasoner};
+        let Some(setting) = setting.filter(|s| {
+            matches!(
+                s.profile_request(),
+                Ok(Some(ProfileRequest::Explicit(Profile::OwlQl)))
+            )
+        }) else {
+            state.store.set_terminology_check(None);
+            return;
+        };
+        let explicit = setting.run_inputs().ok().flatten();
+        // The publisher holds the writer. Bound even a cold check on an
+        // unpooled dataset. Queries can retry a refused build independently.
+        const DEFAULT_CHECK_MILLIS: u64 = 1_000;
+        const DEFAULT_CHECK_BYTES: u64 = 64 << 20;
+        let timeout = std::time::Duration::from_millis(
+            setting.budget.max_millis.unwrap_or(DEFAULT_CHECK_MILLIS),
+        );
+        let weak = Arc::downgrade(state);
+        let check = move |snap: Arc<crate::store::Snapshot>| {
+            let Some(state) = weak.upgrade() else { return };
+            let commit = snap.commit;
+            let run = || -> Result<()> {
+                let start = std::time::Instant::now();
+                let inputs = match &explicit {
+                    Some(inputs) => inputs.clone(),
+                    None => {
+                        let record = state
+                            .published_reasoning
+                            .lock()
+                            .upgrade()
+                            .expect("the open dataset owns its published record");
+                        record
+                            .value
+                            .as_ref()
+                            .map(|r| r.run_inputs())
+                            .transpose()?
+                            .unwrap_or_default()
+                    }
+                };
+                let req = crate::sparql::reasoning::SessionRequest {
+                    snap,
+                    readable: None,
+                    stop: Arc::new(move || {
+                        if start.elapsed() >= timeout {
+                            Err(Error::Timeout)
+                        } else {
+                            Ok(())
+                        }
+                    }),
+                    no_cache: false,
+                    max_memory: state.pool.is_none().then_some(DEFAULT_CHECK_BYTES),
+                    memory_parent: state.pool.as_ref().map(|pool| pool.work_parent()),
+                };
+                let reasoner = QueryReasoner::new(Profile::OwlQl, &Default::default(), inputs)
+                    .map_err(crate::handles::from_anyhow)?;
+                reasoner.owl_ql_tbox_guarded(&req)?;
+                Ok(())
+            };
+            if let Err(error) = run() {
+                tracing::warn!(commit, %error, "OWL QL check failed after publication");
+            }
+        };
+        state
+            .store
+            .set_terminology_check(Some(crate::store::TerminologyCheck(Box::new(check))));
     }
 
     /// Monotonic revision that advances on every change to dataset-level query settings
@@ -1464,7 +1556,12 @@ impl Dataset {
         };
         let record = RecordedReasoning::admit(raw_record, self.inner.pool.as_ref())?;
         *self.inner.rdfs.write() = rdfs;
-        *self.inner.query_reasoning.write() = query_reasoning;
+        {
+            let mut current = self.inner.query_reasoning.write();
+            #[cfg(feature = "reasoning")]
+            Self::configure_ql_check(&self.inner, query_reasoning.as_ref());
+            *current = query_reasoning;
+        }
         self.inner.replace_reasoning(Arc::new(record));
         match crate::write_guard::install(&self.inner.store) {
             Ok(g) => {

@@ -808,13 +808,12 @@ fn the_search_before_a_deletion_is_charged() {
         .unwrap();
     assert!(!prep.region.is_empty());
     let reached = prep.held.as_ref().map_or(0, Held::bytes);
-    // every fact of the region was visited, those it started from included (sixth
-    // review)
-    assert!(
-        reached >= prep.region.len() * (REACHED_BYTES + VISITED_BYTES),
-        "{reached} {}",
-        prep.region.len()
+    assert_eq!(
+        reached,
+        table_bytes(prep.dead.capacity(), size_of::<FactKey>())
+            + (prep.region.capacity() + prep.rekeyed.capacity()) * size_of::<u32>()
     );
+    assert!(budget.peak() > reached);
     assert!(budget.used() >= reached);
     drop(prep);
     assert_eq!(budget.used(), 0);
@@ -875,7 +874,7 @@ fn a_large_deletion_is_refused_as_it_is_collected() {
     let rules = compiled(text, &c.terms);
     let mut w = Witnesses::build(&mut c, &rules, 8, &limits()).unwrap();
     let removed: Vec<Triple> = base.iter().copied().collect();
-    let one = REACHED_BYTES + VISITED_BYTES + size_of::<FactKey>() + 8 + 4;
+    let one = size_of::<Triple>() + size_of::<FactKey>();
     let budget = Budget::new(Some(4 * one));
     let l = Limits {
         budget: budget.clone(),
@@ -986,4 +985,25 @@ fn repeated_record_premises_are_admitted_before_deduplication() {
     assert_eq!(lim.budget.used(), 0);
     c.graph.kill(&premise).unwrap();
     assert!(resolve(&c, &lim).unwrap().bodies.is_empty());
+}
+
+#[test]
+fn long_rule_plans_cannot_cross_the_budget_while_being_built() {
+    let v = Vocab::new();
+    let body = (0..32)
+        .map(|i| format!("(?x{i} <urn:p> ?x{})", i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let text = format!("[chain: {body} -> (?x0 <urn:q> ?x32)]");
+    let mut c = full(&v, &text, &FxHashSet::default());
+    let rules = compiled(&text, &c.terms);
+    let budget = Budget::new(None);
+    let (plans, held) = Plans::charged(&mut c.graph, &rules, &budget, |_| false).unwrap();
+    let limit = held.bytes() / 2;
+    drop((plans, held));
+    assert_eq!(budget.used(), 0);
+    let small = Budget::new(Some(limit));
+    assert!(Plans::charged(&mut c.graph, &rules, &small, |_| false).is_err());
+    assert!(small.peak() > 0 && small.peak() <= limit);
+    assert_eq!(small.used(), 0);
 }

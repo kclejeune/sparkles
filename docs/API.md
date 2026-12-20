@@ -10685,9 +10685,9 @@ beyond the schema, where a materialization derives 10.9 million.
   says so.
 * `reasoning=auto` chooses per pattern between the inferred graph and derivation
   ([Automatic choice](#automatic-choice)).
-* A DESCRIBE with `reasoning=demand` fails with `501` and the code `unsupported`, since
-  the description reads facts that no pattern asks for. CONSTRUCT with the description's
-  patterns gives the derived facts.
+* With `reasoning=demand`, DESCRIBE derives facts as it follows the dataset's
+  description mode. OWL 2 QL rewrites the WHERE clause that selects the resources
+  before the description follows their edges.
 * The facts copied into a query's view are charged to its memory budget, also when they
   come from cached tables.
 

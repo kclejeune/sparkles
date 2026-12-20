@@ -184,8 +184,9 @@ fn prepare_input(
         Some(cfg) => cfg.has_readable_policy_output(&access, preparation)?,
         None => false,
     };
+    let generation = super::support::generation(&access, snap);
     if let Some(mask) = snap.mask.as_ref() {
-        if rules.is_none() && !ev_policy_applicable {
+        if rules.is_none() && !ev_policy_applicable && !access.read.requires_support() {
             // A policy that hides no triples keeps an existing mask, which only hides more.
             preparation.check()?;
             return finish(access, snap.clone(), held, preparation, input);
@@ -193,14 +194,20 @@ fn prepare_input(
         let ev_fp = ev_policy_applicable
             .then(|| ev_cfg.map(|c| c.fingerprint.as_str()))
             .flatten();
-        let (key, key_held) =
-            cache_key_with_evidence(&access, rules.map(Arc::as_ref), ev_fp, preparation)?;
+        let (key, key_held) = key::serialize_with_evidence(
+            &access,
+            rules.map(Arc::as_ref),
+            ev_fp,
+            generation,
+            preparation,
+        )?;
         // A mask left by another policy could show triples this policy hides, so only
         // this exact policy's own mask can be returned as its prepared view.
         if !preparation.compare(&mask.key, &key)?.is_eq() {
             return Err(already_masked());
         }
         drop(key_held);
+        super::support::validate(&access, snap, generation)?;
         preparation.check()?;
         return finish(access, snap.clone(), held, preparation, input);
     }
@@ -210,15 +217,20 @@ fn prepare_input(
         }
         _ => false,
     };
-    if rules.is_none() && !ev_active {
+    if rules.is_none() && !ev_active && !access.read.requires_support() {
         preparation.check()?;
         return finish(access, snap.clone(), held, preparation, input);
     }
     let ev_fp = ev_policy_applicable
         .then(|| ev_cfg.map(|c| c.fingerprint.as_str()))
         .flatten();
-    let (key, key_held) =
-        cache_key_with_evidence(&access, rules.map(Arc::as_ref), ev_fp, preparation)?;
+    let (key, key_held) = key::serialize_with_evidence(
+        &access,
+        rules.map(Arc::as_ref),
+        ev_fp,
+        generation,
+        preparation,
+    )?;
     let text = crate::text::MaskTextIdentity::of(snap);
     let existing = if use_controlled_cache {
         snap.counts.prepared_mask_slot(&key, text, preparation)?
@@ -235,6 +247,7 @@ fn prepare_input(
         // The slot lock is already released, so an error during reservation or finish
         // can drop `cached` and evict a dead slot immediately without contention.
         // The view may outlive any other live holder, so it owns the mask's own storage.
+        super::support::validate(&access, snap, generation)?;
         held.merge(preparation.reserve(mask_storage(&cached))?);
         preparation.check()?;
         return finish(access, cached, held, preparation, input);
@@ -282,6 +295,8 @@ fn prepare_input(
             hidden.truncate(kept);
         }
     }
+    super::support::filter(&access, snap, preparation, &mut hidden, generation)?;
+    super::support::validate(&access, snap, generation)?;
     let (mut snapshot, derived) = apply_controlled(snap, hidden, &key, preparation)?;
     if matches!(&input, Input::Session { .. }) {
         // Still unpublished. The fixed snapshot admission covers the Arc
@@ -351,7 +366,7 @@ pub(super) fn prepare_stored_fact_snapshot(
         Some(cfg) => cfg.has_applicable_output(access, snap, preparation)?,
         None => false,
     };
-    if rules.is_none() && !ev_active {
+    if rules.is_none() && !ev_active && !access.read.requires_support() {
         return Ok((snap.clone(), preparation.reserve(0)?));
     }
     let mut hid = match rules {
@@ -395,6 +410,9 @@ pub(super) fn prepare_stored_fact_snapshot(
             hid.truncate(kept);
         }
     }
+    let generation = super::support::generation(access, snap);
+    super::support::filter(access, snap, preparation, &mut hid, generation)?;
+    super::support::validate(access, snap, generation)?;
     apply_controlled(snap, hid, "", preparation)
 }
 
@@ -762,6 +780,7 @@ fn bind_graphs(
     held.merge(charge);
     let mut rule = GraphRule {
         default_graph: rule.default_graph,
+        supported_inferences: rule.supported_inferences,
         blank_nodes: rule.blank_nodes,
         iris,
         patterns,
@@ -783,13 +802,14 @@ fn bind_graphs(
     Ok((Graphs::Only(rule), held))
 }
 
+#[cfg(test)]
 fn cache_key_with_evidence(
     access: &GraphAccess,
     rules: Option<&TripleRules>,
     evidence_fingerprint: Option<&str>,
     preparation: &Preparation,
 ) -> Result<(String, Reservation)> {
-    key::serialize_with_evidence(access, rules, evidence_fingerprint, preparation)
+    key::serialize_with_evidence(access, rules, evidence_fingerprint, None, preparation)
 }
 
 fn closure(
