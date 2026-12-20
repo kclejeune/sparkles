@@ -2199,9 +2199,11 @@ impl Snapshot {
                 }
             }
         }
+        let local = tier::LocalOnly::active();
         visits
             .into_par_iter()
             .map(|v| {
+                let _local = local.then(tier::LocalOnly::enter);
                 let (lo, hi) = &ranges[v.r];
                 if v.ins.is_empty() && v.del.is_empty() {
                     let m = &base.blocks[v.b];
@@ -2218,7 +2220,10 @@ impl Snapshot {
                     let starts: Vec<usize> = (s..e.max(s + 1)).step_by(piece).collect();
                     return starts
                         .into_par_iter()
-                        .map(|a| f(&blk, a.min(e), (a + piece).min(e)))
+                        .map(|a| {
+                            let _local = local.then(tier::LocalOnly::enter);
+                            f(&blk, a.min(e), (a + piece).min(e))
+                        })
                         .collect::<Result<Vec<T>>>();
                 }
                 // The merge compares full keys, so a changed block has every column. The
@@ -2281,7 +2286,10 @@ impl Snapshot {
                     .step_by(piece)
                     .collect::<Vec<usize>>()
                     .into_par_iter()
-                    .map(|a| f(&merged, a, (a + piece).min(merged.len())))
+                    .map(|a| {
+                        let _local = local.then(tier::LocalOnly::enter);
+                        f(&merged, a, (a + piece).min(merged.len()))
+                    })
                     .collect::<Result<Vec<T>>>()
             })
             .collect::<Result<Vec<Vec<T>>>>()
@@ -9590,6 +9598,7 @@ impl Store {
             mark,
             start_bnode,
             guard: TxnGuard(Some(guard)),
+            range_pins: Vec::new(),
             idle_group,
             log: Vec::new(),
             bulk: Vec::new(),
@@ -12416,6 +12425,8 @@ pub struct WriteTxn<'s> {
     base: Arc<Snapshot>,
     delta: Delta,
     guard: TxnGuard<'s>,
+    // Preserve pre-admitted range mappings until the writer releases its lock.
+    range_pins: Vec<Arc<memmap2::Mmap>>,
     /// No predecessor can be queued or fenced while this transaction holds the writer.
     idle_group: bool,
     log: Vec<(u8, [Id; 4])>,

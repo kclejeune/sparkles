@@ -481,3 +481,114 @@ fn geo_recovery_rebuilds_from_resident_spo() {
     assert_eq!(status.rows.base, 1);
     assert_eq!(backend.gets.load(SeqCst), 0);
 }
+
+#[test]
+fn pattern_writes_and_clear_pin_cold_ranges_before_the_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 1 << 20).unwrap();
+    drop(seed(&root, &tier));
+    for (request, count) in [
+        (
+            "DELETE { ?s <urn:p> ?o } INSERT { ?s <urn:r> ?o } WHERE { ?s <urn:p> ?o }",
+            3,
+        ),
+        ("CLEAR NAMED", 2),
+    ] {
+        tier.evict().unwrap();
+        let store = Arc::new(Store::open(&root, opts(&tier)).unwrap());
+        *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
+        backend.gets.store(0, SeqCst);
+        update(&store, request, &Default::default()).unwrap();
+        assert!(backend.gets.load(SeqCst) > 0);
+        assert_eq!(store.snapshot().len(), count);
+        assert_eq!(
+            query(
+                store.snapshot(),
+                "SELECT * WHERE { ?s <urn:r> ?o }",
+                &Default::default()
+            )
+            .unwrap()
+            .rows()
+            .unwrap()
+            .len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn parallel_scan_and_index_join_updates_never_fetch_under_the_writer() {
+    use sparkles_core::io::{RdfFormat, Source};
+    use std::fmt::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let backend = Backend::new(&root);
+    let tier = SegmentTier::open(&tmp.path().join("cache"), backend.clone(), 32 << 20).unwrap();
+    let mut options = opts(&tier);
+    options.cache_bytes = 64 << 20;
+    let store = Store::open(&root, options.clone()).unwrap();
+    let mut data = String::new();
+    // One lookup per segment, above the 32-segment warm threshold.
+    for i in 0..(64 * sparkles_core::index::SEG_ROWS) {
+        writeln!(data, "<urn:s{i:06}> <urn:p> <urn:o> .").unwrap();
+        if i % sparkles_core::index::SEG_ROWS == 0 {
+            writeln!(data, "<urn:s{i:06}> <urn:select> <urn:yes> .").unwrap();
+        }
+    }
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    store.compact_with(&compact()).unwrap();
+    drop(store);
+    {
+        // Exercise both worker paths on a true miss, without pre-pinning.
+        // The warming pass ignores advisory errors. The scan must refuse.
+        tier.evict().unwrap();
+        let store = Arc::new(Store::open(&root, options.clone()).unwrap());
+        *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
+        let snap = store.snapshot();
+        backend.gets.store(0, SeqCst);
+        let _txn = store.write();
+        let blocks: Vec<_> = (0..snap.perm(Perm::Pso).blocks.len()).collect();
+        assert!(blocks.len() >= 4);
+        snap.cache
+            .warm(snap.perm(Perm::Pso), &blocks, 15, &|| Ok(()))
+            .unwrap();
+        assert!(
+            snap.par_blocks_in_ranges(
+                Perm::Pso,
+                &[([0; 4], [u64::MAX; 4])],
+                15,
+                2048,
+                |_, _, _| Ok(())
+            )
+            .is_err()
+        );
+        assert_eq!(backend.gets.load(SeqCst), 0);
+    }
+    for (request, added) in [
+        (
+            "INSERT { ?s <urn:joined> ?o } WHERE { ?s <urn:select> <urn:yes> . ?s <urn:p> ?o }",
+            64,
+        ),
+        (
+            "INSERT { ?s <urn:scanned> ?o } WHERE { ?s <urn:p> ?o FILTER(?s = <urn:s000001>) }",
+            1,
+        ),
+    ] {
+        tier.evict().unwrap();
+        let store = Arc::new(Store::open(&root, options.clone()).unwrap());
+        *backend.writer_probe.lock().unwrap() = Arc::downgrade(&store);
+        backend.gets.store(0, SeqCst);
+        let before = store.snapshot().len();
+        update(&store, request, &Default::default()).unwrap();
+        assert_eq!(store.snapshot().len(), before + added);
+        assert!(backend.gets.load(SeqCst) > 0);
+    }
+}

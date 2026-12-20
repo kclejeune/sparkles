@@ -143,7 +143,6 @@ impl SegmentTier {
         receipt: &Receipt,
         use_file: impl FnOnce(&Path) -> Result<T>,
     ) -> Result<T> {
-        allow_remote()?;
         let dat = &receipt.dat;
         if dat.bytes > self.capacity {
             return Err(Error::invalid("segment cache capacity exceeded"));
@@ -162,7 +161,14 @@ impl SegmentTier {
                 lock
             })
         };
-        let _fill = gate.lock();
+        // A local-only operation must not wait behind a network fill,
+        // which may itself be waiting for this writer.
+        let _fill = if LocalOnly::active() {
+            gate.try_lock()
+                .ok_or_else(|| Error::invalid("cold range fill in progress"))?
+        } else {
+            gate.lock()
+        };
         match path.symlink_metadata() {
             Ok(md) => {
                 if !md.is_file() {
@@ -178,6 +184,7 @@ impl SegmentTier {
         }
         {
             let mut cache = self.cache.lock();
+            allow_remote()?;
             self.make_room(&cache, dat.bytes)?;
             cache.reserved += dat.bytes;
         }
@@ -313,6 +320,13 @@ mod tests {
         fs::write(root.path().join(name), vec![0; DATA.len()]).unwrap();
         let cache = open(128).unwrap();
         assert!(!orphan.exists());
+        {
+            let _local = LocalOnly::enter();
+            assert!(cache.with_file(&proof, |_| Ok(())).is_err());
+            assert_eq!(backend.1.load(SeqCst), 0);
+        }
+        assert_eq!(cache.with_file(&proof, |p| Ok(fs::read(p)?)).unwrap(), DATA);
+        let _local = LocalOnly::enter();
         assert_eq!(cache.with_file(&proof, |p| Ok(fs::read(p)?)).unwrap(), DATA);
         assert_eq!(backend.1.load(SeqCst), 1);
     }

@@ -419,7 +419,11 @@ fn run_update(
     let staged = stage_insert_data(store, parsed, &req)?;
     // only a store that groups commits drains on a refusal, so only it needs a copy
     let after = store.groups_commits().then(|| wopts.clone());
-    let mut txn = store.try_write_with(kind, wopts)?;
+    let mut txn = if is_data_only(parsed) {
+        store.try_write_with(kind, wopts)?
+    } else {
+        store.pattern_writer(kind, wopts)?
+    };
     let run = (|| -> Result<()> {
         let last = parsed.operations.len().saturating_sub(1);
         for (i, op) in parsed.operations.iter().enumerate() {

@@ -94,6 +94,14 @@ before cleanup. An eviction unlinks the cache name. Existing mappings retain the
 inode until their last reader releases it, so disk usage can temporarily exceed
 the cache's limit on named files.
 
+SPARQL pattern updates and dataset transactions pin the non-SPO range
+mappings before taking the writer lock. They repeat admission if compaction
+changes the base. This can fetch more data than a single pattern reads and
+hold the mapped inodes beyond cache eviction. Data-only SPARQL updates use
+local SPO directly. A low-level writer and its parallel scan and decode
+workers can use live mappings and verified cache entries. A cache miss
+fails locally. Spatial index recovery scans SPO when PSO is cold.
+
 The server keeps eager startup and disables idle unload by default. With
 `--lazy-open`, startup checks local metadata and leaves eligible registrations
 idle. The first authorized dataset request shares recovery with other callers.
@@ -106,12 +114,16 @@ With `--idle-unload`, the server releases idle branches before their parents.
 Requests hold leases through response streaming. Library handles, query cursors,
 history captures and active workers can veto close. Query contexts hold an
 extra shared reference so that a cursor over a previous head still pins its
-store. Readers of tiered snapshots retain the cache and mapped files.
+store. Quad iterators hold the same lease. Before a catalog rename,
+replacement or deletion moves the storage root, independently retained
+snapshots pin their remaining local ranges. Cold ranges retain the
+verified receipts and cache they need for later reads.
 
 There is no durable transfer of deadlines to a separate scheduler. Startup
 opens owners of scheduled work and the idle sweep leaves them resident. This
 includes recurring jobs, C27 outbox deliveries and retries, expiring history
-pins and retention. Even an inactive configuration can keep a store resident.
+pins and Ask history retention. Even an inactive configuration can keep
+a store resident.
 
 [Item 455](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)
 still covers the production S3 adapter, server backend configuration and transfer

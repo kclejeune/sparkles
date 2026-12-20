@@ -2069,7 +2069,7 @@ impl Dataset {
         f: impl FnOnce(&mut Transaction<'_>) -> Result<R>,
     ) -> Result<(R, Receipt)> {
         let mut tx = Transaction {
-            txn: self.inner.store.try_write_with(kind, opts)?,
+            txn: self.inner.store.pattern_writer(kind, opts)?,
             labels: HashMap::new(),
             ds: self,
         };

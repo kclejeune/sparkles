@@ -105,9 +105,6 @@ impl Ranges {
             return Ok(map.clone());
         }
         let member = &self.members[i];
-        if member.slot.cold() {
-            crate::store::tier::allow_remote()?;
-        }
         // Never hold the member mutex across a fill. A local-only reader
         // could have checked the slot just before eviction. The cache gate
         // serializes downloads and the mapping pool shares the resulting inode.
@@ -123,6 +120,20 @@ impl Ranges {
 }
 
 impl PermIndex {
+    pub(crate) fn pin_for_update(
+        &self,
+        pins: &mut Vec<Arc<Mmap>>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        if let Some(ranges) = &self.ranges {
+            for member in &ranges.members {
+                check()?;
+                pins.push(ranges.acquire(member.start)?);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_cold_ranges(&self) -> bool {
         self.ranges
             .as_ref()

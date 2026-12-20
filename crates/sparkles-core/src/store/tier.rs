@@ -287,7 +287,6 @@ impl Slot {
             return use_file(path);
         };
         drop(guard);
-        allow_remote()?;
         e.tier.with_file(&e.receipt, use_file)
     }
 }
@@ -299,6 +298,10 @@ thread_local! {
 /// Scoped to a thread-affine writer guard or a synchronous planning call.
 pub(crate) struct LocalOnly;
 impl LocalOnly {
+    pub(crate) fn active() -> bool {
+        LOCAL_ONLY.with(|n| n.get() != 0)
+    }
+
     pub(crate) fn enter() -> Self {
         LOCAL_ONLY.with(|n| n.set(n.get() + 1));
         Self
@@ -310,7 +313,7 @@ impl Drop for LocalOnly {
     }
 }
 pub(crate) fn allow_remote() -> Result<()> {
-    if LOCAL_ONLY.with(|n| n.get() != 0) {
+    if LocalOnly::active() {
         return Err(Error::invalid(
             "cold range unavailable in local-only operation",
         ));
@@ -545,6 +548,40 @@ impl Target<'_> {
 }
 
 impl super::Store {
+    /// A multi-operation request can select any permutation, including
+    /// after an earlier operation changes its inputs. Hold maps across the
+    /// transaction, even if another writer tiers a linked base in the meantime.
+    #[doc(hidden)]
+    pub fn pattern_writer(
+        &self,
+        kind: commit::CommitKind,
+        opts: crate::guard::WriteOptions,
+    ) -> Result<super::WriteTxn<'_>> {
+        if self.tier_binding.is_none() {
+            return self.try_write_with(kind, opts);
+        }
+        self.check_writable_role()?;
+        self.check_branch_writable()?;
+        loop {
+            opts.check()?;
+            let snap = self.snapshot();
+            let mut pins = Vec::new();
+            for perm in Perm::ALL {
+                if perm != Perm::Spo {
+                    snap.perm(perm)
+                        .pin_for_update(&mut pins, &|| opts.check())?;
+                }
+            }
+            let mut txn = self.try_write_with(kind, opts.clone())?;
+            if Arc::ptr_eq(&snap.generation, &txn.base().generation) {
+                txn.range_pins = pins;
+                return Ok(txn);
+            }
+            // A compaction won admission. No operation has run yet.
+            drop(txn);
+        }
+    }
+
     pub(super) fn require_tier(&self) -> Result<()> {
         let family = self
             .managed_root()
