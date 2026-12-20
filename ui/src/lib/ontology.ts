@@ -208,6 +208,7 @@ export type ClassificationSource = {
 
 export type Classification = {
   commit: number;
+  resultId?: string;
   tier?: 'el' | 'horn' | 'disjunctive';
   partial?: boolean;
   classificationSource?: ClassificationSource;

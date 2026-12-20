@@ -2276,12 +2276,13 @@ expression other than a class is an object with its `type` and members such as
   "annotations": [{ "property": "http://www.w3.org/2000/01/rdf-schema#comment", "value": { "@value": "every professor teaches" } }] }
 ```
 
-`GET /$/ontology/{ds}` and `POST /$/ontology/{ds}/check` also take `imports=fetch`. The
+The ontology summary, profile check and the `axioms`, `entities`, `entity`, `search`,
+`hierarchy`, `individuals`, `term` and `classification` reads accept `imports=fetch`. The
 read then first fetches each import of its closure that resolves to no graph, as
 `POST /$/ontology/{ds}/imports/fetch` does, through the outbound policy into a graph and
 an import-map entry in its own commit, and answers `fetchedImports` and `fetchWarnings`.
 It needs a writable server, admin access to the dataset, an unprotected branch and the
-head, and has no entity tag. With authentication on, the summary passes the origin and
+head, and has no entity tag. With authentication on, each fetching read passes the origin and
 CSRF token checks as a write does, and `HEAD` with `imports=fetch` is refused with `400`.
 All of a read's fetches draw on one outbound request budget and stop at the read's
 deadline or cancellation. A cancellation is checked between the steps of a download, so
@@ -2289,8 +2290,17 @@ a stalled download ends at the policy's time for one request or the deadline. A 
 `outbound-time-budget`), the deadline, a cancellation or a refused write fails the read,
 and a document that cannot be retrieved, because of an error status, a failed
 connection or its own request's timeout, or that does not parse, is a warning. A fetch
-writes nothing into a graph that another write filled meanwhile. The other ontology
-routes refuse `imports=fetch`.
+writes nothing into a graph that another write filled meanwhile. For a multi-page read, fetch on
+the first request and continue with `imports=dataset` and the returned commit where
+the route supports revisions. A new commit can leave the classification unavailable.
+A fetching read never classifies the new input automatically.
+
+The Rust handle accepts `ImportMode::Fetch` on live reads and the scope builder offers
+`fetch_imports()`. Python and Node accept `imports="fetch"` and JVM callers set
+`OntologyRead.fetchImports`. Native loads use the query's outbound policy, refuse
+local files, custom import targets and restricted views, and store each document
+in the graph named by its import IRI. Native handles do not update a server import map.
+Historical and transaction reads cannot fetch.
 
 `POST /$/ontology/{ds}/check` takes `graph`, `imports`, `mode`, `profiles` (`el`, `ql`,
 `rl`, `dl` or `all`, with `dl` by default), `assertions` and `maxViolations`, and answers
@@ -2390,8 +2400,8 @@ These facts do not establish classifier completeness or provide entailment proof
 ### Reading a kept classification
 
 `GET /$/ontology/{ds}/classification` reads an existing classification without running
-one. It never maps an ontology on a miss, reserves classifier workers, materializes
-inferences or writes. `graph`, `imports`, `mode`, `branch`, `at`, `assertions` and
+one. Only an explicit `justify` request starts private classifier trials. Only an
+explicit `imports=fetch` request can write to the dataset. `graph`, `imports`, `mode`, `branch`, `at`, `assertions` and
 `elOnly` select the asserted source and whether to read the terminology-only or
 assertion-inclusive, default or EL-only kept classification (`assertions` and `elOnly`
 default to `false`). Each of the four slots can reload lazily from a matching
@@ -2403,7 +2413,15 @@ axiom routes read the terminology-only kept result with `classification=kept`, a
 `GET /$/ontology/{ds}/axioms?classification=kept` refuses `assertions=true`. A result
 also keeps the named object and data property hierarchies of its run and, from an
 assertion-inclusive classification, the direct named types of its named individuals.
-Classification justifications remain separate work.
+With `justify=IRI`, the read checks the target IRI at the requested page offset in
+`parents`, `equivalents`, their object and data property forms or `types`. For an
+unsatisfiable class, use `part=status` with the full IRI of `owl:Nothing` as the target.
+The request requires `about`, `resultId`, `at=commit:N` and the original input and slot
+selectors. It refuses restricted views, mismatched clauses and results, and fetches.
+The response adds `justification`, a list of functional-style axioms. The classifier
+checks one sufficient support by deleting axioms and rerunning the selected rules
+under the read's budget. It accepts up to 256 logical axioms and 1 MiB of estimated
+axiom storage and limits the rendered support to 1 MiB. It publishes no trial result.
 
 The response has `commit`, `status`, nullable `reason`, `result`, `outcome`, `entity`,
 `activity`, `page` and `staleCommit`. `available` describes an immutable completed result
@@ -2419,16 +2437,16 @@ bypasses commit-only conditional 304, since availability can change at the same 
 An available `result` carries `resultId`, `classifiedCommit`, store and family identities,
 input, content and source fingerprints, normalized imports and mode, the actual producer's
 assertions, EL-only, partial-request and expansion options, source counts, finite
-capabilities and `justifications: "unavailable"`. `entailments` reports
+capabilities and `justifications`, either `partial` for bounded clause checks or
+`unavailable` for inconsistent results. `entailments` reports
 `objectProperties`, `dataProperties` and `individuals` as `available`, `unavailable`,
 `tooLarge` or `notRequested`, with `propertyBasis: "roleClosure"` and their counts, and
 the capabilities add `objectPropertyHierarchy`, `dataPropertyHierarchy` and
-`namedIndividualTypes` when the result holds them. The property hierarchies close the
-told subproperty, equivalence and inverse axioms, so every edge is entailed, while a
-subsumption that only a property's emptiness or a chain through a reflexive property
-entails can be missing. A result reloaded from its sidecar after a restart keeps the
-class taxonomy and reports the entailments `unavailable`, and a classification of the same
-commit reuses it, so the entailments return with the result of a later commit. Producer-only partial/expansion choices
+`namedIndividualTypes` when the result holds them. The role closure includes
+subproperty, equivalence and inverse axioms and consequences of chains with reflexive
+links. It can miss subsumptions from unsatisfiable domains or ranges. Version 2
+sidecars restore the retained property and individual pages with the class taxonomy.
+A version 1 file restores only the class taxonomy. Producer-only partial/expansion choices
 are reported as originally used, rather than replaced by a later compatible caller's
 options. A DL query may advance the mutable saturation without relabeling a previously
 published result. `outcome` gives the actual tier, consistency, partial and completeness flags
@@ -2446,10 +2464,11 @@ equivalents, optional for status and refused for roots, sources or excluded. The
 parts `objectRoots`, `objectParents`, `objectChildren` and `objectEquivalents`, and the
 same four with `data`, page the property hierarchies in the same form, with `about` a
 property IRI for all but the roots and an `empty` flag on each row whose property is
-under the bottom property. With `assertions=true`, `types` lists the direct named types
+under the bottom property. With `assertions=true`, `typeRoots` lists the distinct classes with direct members,
+`types` lists the direct named types
 of the individual `about`, and `members` lists the named individuals whose direct types
 include the class `about`. These parts answer no class `entity`, and a part the result
-does not hold, as after a reload from its sidecar, is refused with `422`
+does not hold, as after a version 1 reload, is refused with `422`
 `entailments-unavailable` instead of an empty page. Roots omit
 a trivial top group and include a nontrivial unsatisfiable group. Hierarchy rows report
 child and parent counts and one representative per equivalence group. `offset` defaults to zero and `limit`

@@ -32,6 +32,7 @@ impl FfiDataset {
         operation.control.check()?;
         let args = sparkles::handles::ontology::wire::decode_arguments(&op, &args)?;
         let write = matches!(op.as_str(), "edit" | "removeEntity")
+            || (args.get("imports").and_then(|v| v.as_str()) == Some("fetch"))
             || (op == "classify" && args.get("target").is_some_and(|t| !t.is_null()));
         if write {
             self.inner.check_writable()?;

@@ -938,6 +938,8 @@ test('the ontology handle reads, checks, edits and diffs axioms', async (t) => {
   const onto = ds.ontology;
   const summary = await onto.summary();
   assert.equal(summary.header.iri, 'http://ex.org/o');
+  assert.deepEqual((await onto.summary({ imports: 'fetch' })).fetchedImports, []);
+  await assert.rejects(onto.summary({ imports: 'fetch', at: summary.commit }));
   assert.equal(Number(summary.axioms.SubClassOf), 1);
   const page = await onto.axiomPage({ type: ['SubClassOf'] });
   assert.equal(Number(page.total), 1);
@@ -947,7 +949,8 @@ test('the ontology handle reads, checks, edits and diffs axioms', async (t) => {
   assert.equal(entry.axiom.superClass.type, 'ObjectSomeValuesFrom');
   // the listing is an async iterable in batches
   const listed = [];
-  for await (const a of onto.axioms({ assertions: true, batch: 2 })) listed.push(a.type);
+  for await (const a of onto.axioms({ assertions: true, batch: 2, imports: 'fetch' }))
+    listed.push(a.type);
   assert.ok(listed.includes('ClassAssertion'), listed.join());
   assert.equal(listed.length, Number((await onto.axiomPage({ assertions: true })).total));
   const check = await onto.check({ profiles: ['el', 'rl'] });
@@ -1721,4 +1724,21 @@ test('manual branch transactions refuse dependent administration before mutation
   }
   assert.equal((await ds.branches.get('child')).note ?? null, null);
   assert.equal((await ds.branches.get('peer')).note, 'allowed');
+});
+
+test('fetching ontology reads refuse a manual transaction before writer admission', async (t) => {
+  const ds = t.resource(Dataset.memory());
+  const opts = { imports: 'fetch', timeout: 1000 };
+  await ds.transaction(async () => {
+    await assert.rejects(ds.ontology.summary(opts), ConflictError);
+  });
+  const tx = await ds.beginTransaction();
+  try {
+    await assert.rejects(ds.ontology.summary(opts), ConflictError);
+    await assert.rejects(ds.ontology.axioms(opts)[Symbol.asyncIterator]().next(), ConflictError);
+    await assert.rejects(ds.ontology.keptClassification(opts), ConflictError);
+    await ds.ontology.summary({ imports: true });
+  } finally {
+    await tx.rollback();
+  }
 });

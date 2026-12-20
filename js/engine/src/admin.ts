@@ -248,7 +248,7 @@ export interface OntologySelection {
   /** the graphs read, the default graph when absent; the first takes edits */
   graph?: OntologyGraph | OntologyGraph[];
   /** follow `owl:imports` to graphs of the dataset (true by default) */
-  imports?: boolean;
+  imports?: boolean | 'fetch';
   mode?: 'lenient' | 'strict';
 }
 /** A read of an ontology at a state, with or without its materialized inferences. */
@@ -309,6 +309,8 @@ export interface OntologyInferences {
 }
 /** What every ontology answer says about the read. */
 export interface OntologyState {
+  fetchedImports?: string[];
+  fetchWarnings?: string[];
   dataset: string;
   commit: bigint;
   mode: string;
@@ -632,7 +634,7 @@ export interface ClassificationResult {
     warnings: number;
   };
   capabilities: string[];
-  justifications: 'unavailable';
+  justifications: 'unavailable' | 'partial';
 }
 export interface ClassificationOutcome {
   tier: string;
@@ -655,7 +657,11 @@ export type ClassificationPart =
   | 'children'
   | 'equivalents'
   | 'sources'
-  | 'excluded';
+  | 'excluded'
+  | `${'object' | 'data'}${'Roots' | 'Parents' | 'Children' | 'Equivalents'}`
+  | 'typeRoots'
+  | 'types'
+  | 'members';
 export type ClassificationName = Pick<OntologyName, 'iri' | 'label' | 'labelLang'>;
 export interface KeptClassification {
   dataset: string;
@@ -1258,6 +1264,10 @@ export class Administration {
         inferences,
       };
     };
+    // A fetching read takes the writer permit. Derive this from the wire
+    // arguments, since only the first batch of an iterator may fetch.
+    const readOntology = <T>(op: string, args: Configuration, options: OperationOptions) =>
+      call<T>(op, args, options, args.imports === 'fetch');
     this.ontology = {
       /** Read kept state only. A miss never starts classification. Continuations
        * require the returned resultId and exact commit as at. Pass assertions: true
@@ -1278,7 +1288,7 @@ export class Administration {
         if ((o as OntologyRead).inferences)
           throw new TypeError('Kept classification reads asserted inputs.');
         const { inferences: _inferences, ...selection } = readSelection(o);
-        return call<KeptClassification>(
+        return readOntology<KeptClassification>(
           'ontology.keptClassification',
           {
             ...selection,
@@ -1292,16 +1302,15 @@ export class Administration {
             elOnly: o.elOnly,
           },
           o,
-          false,
         );
       },
       /** The header, the counts of entities and axioms, the graphs read and the diagnostics. */
       summary: (o: OntologyRead & OperationOptions = {}) =>
-        call<OntologySummary>('ontology.summary', ontologyArgs(o), o, false),
+        readOntology<OntologySummary>('ontology.summary', ontologyArgs(o), o),
       /** One page of the axioms (`limit` and `offset`), as `GET /$/ontology/{ds}/axioms` lists them. */
       axiomPage: (
         o: OntologyAxiomQuery & OperationOptions & { limit?: number; offset?: number } = {},
-      ) => call<OntologyAxiomPage>('ontology.axioms', ontologyArgs(o), o, false),
+      ) => readOntology<OntologyAxiomPage>('ontology.axioms', ontologyArgs(o), o),
       /**
        * The axioms, read in batches of `batch` (1,000 by default) from the commit of the first
        * batch, so that a commit made meanwhile does not mix into the listing. `timeout`
@@ -1315,18 +1324,19 @@ export class Administration {
           [Symbol.asyncIterator]: async function* () {
             let offset = 0;
             let at = rest.at;
+            let imports = rest.imports;
             const end = timeout === undefined ? undefined : Date.now() + timeout;
             for (;;) {
               const left = end === undefined ? undefined : end - Date.now();
               if (left !== undefined && left <= 0) throw new QueryTimeoutError();
-              const page = await call<OntologyAxiomPage>(
+              const page = await readOntology<OntologyAxiomPage>(
                 'ontology.axioms',
-                ontologyArgs({ ...rest, at, limit: batch, offset }),
+                ontologyArgs({ ...rest, imports, at, limit: batch, offset }),
                 { ...rest, timeout: left },
-                false,
               );
               // the later batches read the commit the first one read, whatever `at` named
               at = 'commit:' + page.commit.toString();
+              if (imports === 'fetch') imports = true;
               yield* page.axioms;
               if (page.next === null || page.next === undefined) return;
               offset = Number(page.next);
@@ -1339,7 +1349,7 @@ export class Administration {
         o: OntologyRead &
           OperationOptions & { kind?: string | string[]; limit?: number; offset?: number } = {},
       ) =>
-        call<OntologyEntityPage>(
+        readOntology<OntologyEntityPage>(
           'ontology.entities',
           {
             ...readSelection(o),
@@ -1348,7 +1358,6 @@ export class Administration {
             offset: o.offset,
           },
           o,
-          false,
         ),
       /**
        * What the ontology says about the entity `iri`: its kinds, labels and annotations,
@@ -1362,7 +1371,7 @@ export class Administration {
         o: OntologyRead &
           OperationOptions & { kind?: string; assertions?: boolean; limit?: number } = {},
       ) =>
-        call<OntologyEntity>(
+        readOntology<OntologyEntity>(
           'ontology.entity',
           {
             ...readSelection(o),
@@ -1372,7 +1381,6 @@ export class Administration {
             limit: o.limit,
           },
           o,
-          false,
         ),
       /**
        * Search the entities by label, synonym, short form and definition, with typos
@@ -1391,7 +1399,7 @@ export class Administration {
             definitions?: boolean;
           } = {},
       ) =>
-        call<OntologySearchPage>(
+        readOntology<OntologySearchPage>(
           'ontology.search',
           {
             graph: o.graph,
@@ -1406,7 +1414,6 @@ export class Administration {
             definitions: o.definitions,
           },
           o,
-          false,
         ),
       /**
        * One level of the class, property or concept hierarchy, read from the store's
@@ -1427,7 +1434,7 @@ export class Administration {
             after?: string;
           } = {},
       ) =>
-        call<OntologyHierarchy>(
+        readOntology<OntologyHierarchy>(
           'ontology.hierarchy',
           {
             ...readSelection(o),
@@ -1444,7 +1451,6 @@ export class Administration {
             after: o.after,
           },
           o,
-          false,
         ),
       /** Page type buckets, members of a type, Untyped members, or locate one individual. */
       individuals: (
@@ -1458,7 +1464,7 @@ export class Administration {
             lang?: string | string[];
           } = {},
       ) =>
-        call<OntologyIndividuals>(
+        readOntology<OntologyIndividuals>(
           'ontology.individuals',
           {
             ...readSelection(o),
@@ -1471,7 +1477,6 @@ export class Administration {
             lang: Array.isArray(o.lang) ? o.lang.join(',') : o.lang,
           },
           o,
-          false,
         ),
       /**
        * What the graphs say about the entity `iri`, read without reading the whole
@@ -1487,7 +1492,7 @@ export class Administration {
             lang?: string | string[];
           } = {},
       ) =>
-        call<OntologyTerm>(
+        readOntology<OntologyTerm>(
           'ontology.term',
           {
             ...readSelection(o),
@@ -1498,7 +1503,6 @@ export class Administration {
             lang: Array.isArray(o.lang) ? o.lang.join(',') : o.lang,
           },
           o,
-          false,
         ),
       /** One report per profile (`el`, `ql`, `rl`, `dl`; `dl` by default). */
       check: (
@@ -1508,7 +1512,7 @@ export class Administration {
             assertions?: boolean;
             maxViolations?: number;
           } = {},
-      ) => call<OntologyCheck>('ontology.check', ontologyArgs(o), o, false),
+      ) => readOntology<OntologyCheck>('ontology.check', ontologyArgs(o), o),
       /** Add and remove axioms in one commit. */
       edit: (
         change: {

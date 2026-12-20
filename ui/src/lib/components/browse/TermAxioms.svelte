@@ -13,6 +13,7 @@
   import Icon from '$components/Icon.svelte';
   import ClassificationFrame from '$components/ClassificationFrame.svelte';
   import MaterializedFrame from '$components/MaterializedFrame.svelte';
+  import type { WhyDrawerTarget } from '$components/WhyDrawer.svelte';
   import type { InferredPins } from '$lib/inferred-read';
   import type { Snippet } from 'svelte';
 
@@ -27,6 +28,7 @@
     commit = null,
     imports = true,
     pins,
+    onwhy,
     editor,
   }: {
     kind: EntityKind;
@@ -40,6 +42,7 @@
     commit?: number | null;
     imports?: boolean;
     pins?: InferredPins;
+    onwhy?: (target: WhyDrawerTarget) => void;
     /** Edit mode's frame, which takes the card's body in place of the read-only one. */
     editor?: Snippet;
   } = $props();
@@ -120,6 +123,7 @@
       {/if}
       {#if isClass}
         <ClassificationFrame
+          {onwhy}
           {target}
           {graph}
           {iri}

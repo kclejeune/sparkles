@@ -2302,7 +2302,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Read an existing immutable classification
-         * @description Reads kept state only. A miss never maps or classifies an ontology, reserves classifier workers or writes. Status is available, running, mismatch or unavailable. Restricted graph/triple views and synthetic snapshots return unavailable without observing the shared slot. A kept result names its exact store/branch, source commit, input/content/source fingerprints and original producer options. Named-class roots, direct children/parents, equivalents and unsatisfiability are available, with the named object and data property hierarchies and, for a result with assertions, the direct named types of individuals; justifications are not. A property or individual part answers no class `entity`, and one whose entailments the result does not hold, as after a reload from disk, is refused with 422 `entailments-unavailable` instead of an empty page. Outcome distinguishes partial, exclusions and consistency. Nonzero offsets require resultId and at=commit:N. Replacement or eviction refuses a pin instead of switching results. Sources pages include every typed requested graph, resolved graph, import and warning row in digest order. Page output and name buffers are bounded; counts and ordering can scan retained vectors. Historical names use the pinned authorized snapshot and full IRI fallback. Every response is Cache-Control: no-store and bypasses commit-only conditional 304. Unknown selectors, duplicate singleton selectors, inferences (even false), computing options and invalid pins are refused.
+         * @description Reads kept state. Only explicit fetch writes. Only explicit justify runs private classifier trials. Status is available, running, mismatch or unavailable. Restricted graph/triple views and synthetic snapshots return unavailable without observing the shared slot. A kept result names its exact store/branch, source commit, input/content/source fingerprints and original producer options. Named-class roots, direct children/parents, equivalents and unsatisfiability are available, with the named object and data property hierarchies and, for a result with assertions, the direct named types of individuals. A property or individual part answers no class `entity`, and one whose entailments the result does not hold, as after a version 1 reload, is refused with 422 `entailments-unavailable` instead of an empty page. Outcome distinguishes partial, exclusions and consistency. Nonzero offsets require resultId and at=commit:N. Replacement or eviction refuses a pin instead of switching results. Sources pages include every typed requested graph, resolved graph, import and warning row in digest order. Page output and name buffers are bounded; counts and ordering can scan retained vectors. Historical names use the pinned authorized snapshot and full IRI fallback. Every response is Cache-Control: no-store and bypasses commit-only conditional 304. Unknown selectors, duplicate singleton selectors, inferences (even false), computing options and invalid pins are refused.
          */
         get: operations["keptClassification"];
         put?: never;
@@ -6640,8 +6640,8 @@ export interface components {
             /** @enum {string} */
             imports: "dataset" | "none";
             inputFingerprint: string;
-            /** @constant */
-            justifications: "unavailable";
+            /** @enum {string} */
+            justifications: "unavailable" | "partial";
             /** @enum {string} */
             mode: "lenient" | "strict";
             partialRequested: boolean;
@@ -10340,6 +10340,9 @@ export interface components {
                 representative?: string | null;
                 unsatisfiable: boolean | null;
             };
+            fetchWarnings?: string[];
+            fetchedImports?: string[];
+            justification?: string[];
             outcome: components["schemas"]["ClassificationOutcome"] | null;
             page: null | {
                 about: string | null;
@@ -10348,7 +10351,7 @@ export interface components {
                 nextOffset: number | null;
                 offset: number;
                 /** @enum {string} */
-                part: "status" | "roots" | "parents" | "children" | "equivalents" | "sources" | "excluded" | "objectRoots" | "objectParents" | "objectChildren" | "objectEquivalents" | "dataRoots" | "dataParents" | "dataChildren" | "dataEquivalents" | "types" | "members";
+                part: "status" | "roots" | "parents" | "children" | "equivalents" | "sources" | "excluded" | "objectRoots" | "objectParents" | "objectChildren" | "objectEquivalents" | "dataRoots" | "dataParents" | "dataChildren" | "dataEquivalents" | "typeRoots" | "types" | "members";
                 total: number;
             };
             reason: string | null;
@@ -23703,10 +23706,10 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
                 graph?: string;
-                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
-                imports?: boolean;
                 /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
                 mode?: "lenient" | "strict";
+                /** @description Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it. */
+                imports?: boolean | ("true" | "false" | "dataset" | "none" | "fetch");
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Also read the materialized inferences while the dataset has them, so that the axioms include the materialized closure. The answer's `inferences` says whether they were read and whether they are stale. */
@@ -23999,14 +24002,16 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
                 graph?: string;
-                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
-                imports?: boolean;
                 /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
                 mode?: "lenient" | "strict";
+                /** @description Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it. */
+                imports?: boolean | ("true" | "false" | "dataset" | "none" | "fetch");
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description The bounded portion to read, status by default. The `object` and `data` parts page the property hierarchies, `types` the direct named types of an individual and `members` the individuals of a class, both with `assertions=true`. */
-                part?: "status" | "roots" | "parents" | "children" | "equivalents" | "sources" | "excluded" | "objectRoots" | "objectParents" | "objectChildren" | "objectEquivalents" | "dataRoots" | "dataParents" | "dataChildren" | "dataEquivalents" | "types" | "members";
+                part?: "status" | "roots" | "parents" | "children" | "equivalents" | "sources" | "excluded" | "objectRoots" | "objectParents" | "objectChildren" | "objectEquivalents" | "dataRoots" | "dataParents" | "dataChildren" | "dataEquivalents" | "typeRoots" | "types" | "members";
+                /** @description The target IRI at the page offset of a parent, equivalence or direct type, or owl:Nothing for unsatisfiable status. Requires about, resultId and at=commit:N. Rechecks a bounded support from the same authorized input. */
+                justify?: string;
                 /** @description An absolute named-class IRI, required for parents/equivalents and optional for status, a property IRI for the property parts other than the roots, an individual IRI for `types` and a class IRI for `members`. */
                 about?: string;
                 /** @description The immutable result to read, required for continuation. */
@@ -24537,10 +24542,10 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
                 graph?: string;
-                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
-                imports?: boolean;
                 /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
                 mode?: "lenient" | "strict";
+                /** @description Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it. */
+                imports?: boolean | ("true" | "false" | "dataset" | "none" | "fetch");
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Also read the materialized inferences while the dataset has them. */
@@ -24585,10 +24590,10 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
                 graph?: string;
-                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
-                imports?: boolean;
                 /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
                 mode?: "lenient" | "strict";
+                /** @description Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it. */
+                imports?: boolean | ("true" | "false" | "dataset" | "none" | "fetch");
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Also read the materialized inferences while the dataset has them, so that the superclasses include the materialized closure. */
@@ -24737,10 +24742,10 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
                 graph?: string;
-                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
-                imports?: boolean;
                 /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
                 mode?: "lenient" | "strict";
+                /** @description Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it. */
+                imports?: boolean | ("true" | "false" | "dataset" | "none" | "fetch");
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
@@ -25239,10 +25244,10 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
                 graph?: string;
-                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
-                imports?: boolean;
                 /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
                 mode?: "lenient" | "strict";
+                /** @description Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it. */
+                imports?: boolean | ("true" | "false" | "dataset" | "none" | "fetch");
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
                 /** @description Strict fresh recorded materialization browsing. Requires an exact at=commit:N and a complete authorized producer input scope. Never computes on a miss. Source replacement, stale/unknown evidence and hidden inputs are refused. */
@@ -25855,10 +25860,10 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
                 graph?: string;
-                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
-                imports?: boolean;
                 /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
                 mode?: "lenient" | "strict";
+                /** @description Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it. */
+                imports?: boolean | ("true" | "false" | "dataset" | "none" | "fetch");
                 /** @description The text searched for. */
                 q?: string;
                 /** @description Entity kinds, comma separated: `class`, `property` (every kind of property), `objectProperty`, `dataProperty`, `annotationProperty`, `individual`, `datatype`, `concept`, `conceptScheme` or `collection` (all kinds by default). */
@@ -25948,10 +25953,10 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
                 graph?: string;
-                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
-                imports?: boolean;
                 /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
                 mode?: "lenient" | "strict";
+                /** @description Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it. */
+                imports?: boolean | ("true" | "false" | "dataset" | "none" | "fetch");
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
                 at?: components["parameters"]["at"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */

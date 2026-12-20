@@ -74,7 +74,9 @@ pub const CACHE_ENTRIES: usize = 4;
 
 /// The most triples of an open ontology the dataset keeps; a larger terminology is read
 /// again by each request.
-pub const CACHE_MAX_TRIPLES: usize = 2_000_000;
+pub const CACHE_MAX_TRIPLES: usize = 5_000_000;
+/// Aggregate retained mapping budget per dataset, in addition to pool admission.
+pub const CACHE_MAX_BYTES: u64 = 4 << 30;
 
 /// The label prefix of the blank nodes an edit writes, which no stored node has.
 const FRESH: &str = "owl-new-";
@@ -84,10 +86,10 @@ const FRESH: &str = "owl-new-";
 pub struct OntologyRequest {
     /// the graphs read (the default graph when empty); the first one takes edits
     pub graphs: Vec<GraphRef>,
-    /// follow `owl:imports` to graphs of the dataset ([`ImportMode::Dataset`], the
-    /// default) or not ([`ImportMode::None`]); the handle refuses
-    /// [`ImportMode::Fetch`], which the server's summary and check reads take by fetching
-    /// the missing imports into graphs before they read (roadmap item 559)
+    /// Follow `owl:imports` to graphs of the dataset by default with
+    /// [`ImportMode::Dataset`]. [`ImportMode::None`] skips imports.
+    /// [`ImportMode::Fetch`] loads unresolved HTTP(S) imports before a live
+    /// read. Historical snapshots and restricted views cannot fetch.
     pub imports: ImportMode,
     pub mode: Mode,
     /// the state read (`None`: the head); edits always start from the head
@@ -119,7 +121,7 @@ impl OntologyRequest {
     fn validate(&self) -> Result<()> {
         if self.imports == ImportMode::Fetch {
             return Err(Error::invalid(
-                "an ontology reads the imports that resolve to graphs of the dataset; the server's summary and check reads take imports=fetch and fetch the missing imports first",
+                "imports=fetch requires a live ontology read",
             ));
         }
         Ok(())
@@ -307,6 +309,7 @@ pub use crate::reasoning::INFERRED_GRAPH;
 
 /// What the dataset keeps of an open ontology besides the axioms.
 struct Inner {
+    retained_bytes: u64,
     // Keep the read guard decisions, physical mask and pool reservation alive together.
     prepared: Option<crate::access::PreparedView>,
     /// the stored quad of each triple of the ontology
@@ -331,6 +334,7 @@ struct Inner {
 
 /// One kept ontology.
 pub struct CacheEntry {
+    individuals: Option<Arc<browse::individuals::Memberships>>,
     key: String,
     req_key: String,
     commit: u64,
@@ -342,6 +346,33 @@ pub struct CacheEntry {
     closure: Vec<ImportEdge>,
     warnings: Vec<String>,
     inner: Arc<Inner>,
+}
+
+impl CacheEntry {
+    // Retire outside the cache lock. An assertion-only commit can share its
+    // predecessor's mapping, which counts once even across several revisions.
+    fn reserve(cache: &mut Vec<Self>, key: &str, inner: &Arc<Inner>) -> Vec<Self> {
+        let mut retired = Vec::new();
+        if let Some(i) = cache.iter().position(|entry| entry.key == key) {
+            retired.push(cache.remove(i));
+        }
+        while cache.len() >= CACHE_ENTRIES
+            || cache
+                .iter()
+                .enumerate()
+                .filter(|(i, e)| {
+                    !Arc::ptr_eq(&e.inner, inner)
+                        && !cache[..*i].iter().any(|x| Arc::ptr_eq(&x.inner, &e.inner))
+                })
+                .map(|(_, e)| e.inner.retained_bytes)
+                .sum::<u64>()
+                + inner.retained_bytes
+                > CACHE_MAX_BYTES
+        {
+            retired.push(cache.remove(0));
+        }
+        retired
+    }
 }
 
 /// The counts that describe an open ontology.
@@ -1393,6 +1424,13 @@ impl OntologyScope {
         self
     }
 
+    /// Fetch unresolved HTTP(S) imports before a live read, under the
+    /// outbound policy in [`Self::options`]. Each LOAD commits independently.
+    pub fn fetch_imports(mut self) -> Self {
+        self.req.imports = ImportMode::Fetch;
+        self
+    }
+
     /// Read leniently (the default) or strictly.
     pub fn mode(mut self, mode: Mode) -> Self {
         self.req.mode = mode;
@@ -1654,8 +1692,117 @@ impl Ontologies {
         Ok(crate::overview::one_deadline(&defaults)?.into_owned())
     }
 
+    /// Resolve imports once for a live read. Keep the report's parent
+    /// credit until the caller has finished building its response.
+    fn with_fetched<T>(
+        &self,
+        req: &OntologyRequest,
+        opts: &QueryOptions,
+        read: impl FnOnce(
+            &OntologyRequest,
+            &QueryOptions,
+            sparkles_reasoner::inputs::Fetched,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        if self.pinned.is_some() || req.at.is_some() {
+            return Err(Error::invalid(
+                "imports=fetch writes the head and cannot read a pinned revision",
+            ));
+        }
+        let mut opts = self.anchored(opts)?;
+        if opts.graphs.is_some()
+            || opts.write.graphs.is_some()
+            || self.ds.store().branch_protected()
+        {
+            return Err(Error::NotPermitted(
+                "fetching imports requires an unrestricted writable dataset".into(),
+            ));
+        }
+        if !req.import_targets.is_empty() {
+            return Err(Error::invalid(
+                "a custom import map requires its owner's fetch policy",
+            ));
+        }
+        check(&opts)?;
+        self.ds.store().check_writable_role()?;
+        let mut pending = opts.write.precondition.take();
+        if let Some(pre) = &pending {
+            pre.check(&self.ds.snapshot())?;
+        }
+        opts.forbid_file_load = true;
+        opts.deadline = opts.deadline.into_iter().chain(opts.write.deadline).min();
+        opts.write.deadline = opts.deadline;
+        let mut attempts = 0;
+        let (report, credit) = sparkles_reasoner::inputs::fetch_imports_classified(
+            self.ds.store(),
+            &req.inputs(),
+            std::iter::empty::<&str>(),
+            &opts,
+            |iri, update, load| {
+                check(&opts)?;
+                attempts += 1;
+                if attempts > sparkles_reasoner::inputs::MAX_IMPORTS {
+                    return Err(Error::invalid("too many import fetch attempts").into());
+                }
+                let mut load = load.clone();
+                let prior = pending.clone();
+                if let Some(pre) = &prior {
+                    pre.check(&self.ds.snapshot())?;
+                }
+                let graph = GraphRef::Named(iri.to_owned());
+                load.write.precondition = Some(crate::guard::Precondition::new(move |snap| {
+                    if let Some(pre) = &prior {
+                        pre.check(snap)?;
+                    }
+                    if let Some(g) = graph.id(snap) {
+                        let mut filled = false;
+                        snap.scan(crate::index::Perm::Gspo, &[g.0], |_| {
+                            filled = true;
+                            Ok(false)
+                        })?;
+                        if filled {
+                            return Err(Error::PreconditionFailed(
+                                "import graph is no longer empty".into(),
+                            ));
+                        }
+                    }
+                    Ok(())
+                }));
+                let receipt =
+                    crate::sparql::update::load_import(self.ds.store(), update, &load, None)?;
+                // Follow only our own independent commits. Reading the current
+                // head here could silently bless an intervening writer.
+                if pending.is_some() {
+                    let expected = receipt.commit.seq;
+                    pending = Some(crate::guard::Precondition::new(move |head| {
+                        if head.commit != expected {
+                            return Err(Error::PreconditionFailed(format!(
+                                "import expected commit {expected}, found {}",
+                                head.commit
+                            )));
+                        }
+                        Ok(())
+                    }));
+                }
+                Ok(())
+            },
+        )
+        .map_err(crate::handles::from_anyhow)?;
+        opts.max_memory_bytes = opts
+            .max_memory_bytes
+            .map(|b| b.saturating_sub(credit.bytes() as u64));
+        let mut effective = req.clone();
+        effective.imports = ImportMode::Dataset;
+        read(&effective, &opts, report)
+    }
+
     /// Open the ontology `req` names, as the caller of `opts` may read it.
     pub fn open(&self, req: &OntologyRequest, opts: &QueryOptions) -> Result<Opened> {
+        if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
+            return self.with_fetched(req, opts, |effective, controls, _| {
+                self.open(effective, controls)
+            });
+        }
         req.validate()?;
         let (snap, opts) = self.state(req, opts)?;
         self.open_at(&snap, req, &opts)
@@ -1863,12 +2010,9 @@ impl Ontologies {
                 check_size(opts, prev_ontology.triples.len())?;
                 drop(memory);
                 let mut cache = self.lock_cache(opts)?;
-                let retired = cache
-                    .iter()
-                    .position(|entry| entry.key == key)
-                    .map(|index| cache.remove(index))
-                    .or_else(|| (cache.len() >= CACHE_ENTRIES).then(|| cache.remove(0)));
+                let retired = CacheEntry::reserve(&mut cache, &key, &prev_inner);
                 cache.push(CacheEntry {
+                    individuals: None,
                     key,
                     req_key,
                     commit: view.commit,
@@ -1917,7 +2061,10 @@ impl Ontologies {
         // the triples of SWRL rules that a classification finds and keeps with the
         // ontology ([`SharedOntology::rule_triples`]), which are bounded
         memory.grow(classify::RuleTriples::BYTES)?;
-        let mut keep = keep && ontology.triples.len() <= CACHE_MAX_TRIPLES;
+        inner.retained_bytes = memory.bytes();
+        let mut keep = keep
+            && ontology.triples.len() <= CACHE_MAX_TRIPLES
+            && inner.retained_bytes <= CACHE_MAX_BYTES;
         if keep && let Some(pool) = self.ds.pool() {
             keep = kept::admit_cached_memory(opts, pool, &mut memory);
         }
@@ -1938,12 +2085,9 @@ impl Ontologies {
         let inner = Arc::new(inner);
         if keep {
             let mut cache = self.lock_cache(opts)?;
-            let retired = cache
-                .iter()
-                .position(|entry| entry.key == key)
-                .map(|index| cache.remove(index))
-                .or_else(|| (cache.len() >= CACHE_ENTRIES).then(|| cache.remove(0)));
+            let retired = CacheEntry::reserve(&mut cache, &key, &inner);
             cache.push(CacheEntry {
+                individuals: None,
                 key,
                 req_key,
                 commit: view.commit,
@@ -3276,28 +3420,31 @@ impl Collect<'_> {
     ) -> Result<(read::Ontology, Inner)> {
         let Self {
             snap,
-            quads,
+            mut quads,
+            seen,
             graphs: graph_of_id,
             opts,
             mut memory,
             ..
         } = self;
+        drop(seen);
         let mut triples = Vec::with_capacity(quads.len());
         let mut graph_of = Vec::with_capacity(quads.len());
-        let mut kept = Vec::with_capacity(quads.len());
-        for q in quads {
+        for i in 0..quads.len() {
+            let q = quads[i];
             let triple = match &mut memory {
                 None => triple_of(snap, &q),
                 Some(memory) => triple_of_admitted(snap, &q, opts, memory)?,
             };
             if let Some(t) = triple {
+                quads[triples.len()] = q;
                 triples.push(t);
                 graph_of.push(graph_of_id[&q[3]]);
-                kept.push(q);
             } else if terminology_check {
                 return Err(Error::invalid("a terminology triple cannot be decoded"));
             }
         }
+        quads.truncate(triples.len());
         let primary: Vec<u32> = (0..requested.min(graph_count) as u32).collect();
         let read_opts = ReadOptions {
             mode,
@@ -3342,8 +3489,9 @@ impl Collect<'_> {
         Ok((
             o,
             Inner {
+                retained_bytes: 0,
                 prepared: None,
-                quads: kept,
+                quads,
                 graph_ids,
                 terminological,
                 mains,

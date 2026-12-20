@@ -273,7 +273,7 @@ it.
 The import resolution of [U12](U12-ontology-workbench/SPEC.md#import-resolution) adds two
 sources of dataset graphs before and after the graph named by an import's IRI. The
 dataset's import map comes first, and a C30 vocabulary resource whose namespace matches
-the import comes last. Reads fetch nothing unless the summary or the check asks for
+the import comes last. Reads fetch nothing unless a live ontology read asks for
 `imports=fetch`, as the [decisions below](#decisions-and-departures-from-the-design)
 describe.
 
@@ -698,8 +698,11 @@ Responses hold at most 1,000 buckets or individuals, with 100 by default. Root d
 and Untyped reads scan the authorized scope, and typed reads scan that type's membership.
 The route uses F21's existing terminology mapper to preserve declarations, complex
 assertions and signature semantics. It does not bound server work by the response size.
-Item 749 covers repeated discovery, lexical-page selection and exact-total scans,
-independently of item 736's cold mapping.
+Item 749 retains lexical membership indexes with the exact mapping and revision.
+A typed read indexes its POS range. Discovery collects up to 65,536 distinct object
+IRIs during its subject scan and falls back to an OSP scan on overflow. A complete
+index also answers Untyped and exact totals. An index has a 64 MiB ceiling and uses
+the dataset pool. Restricted and uncached views keep their own streaming reads.
 Root discovery refuses more than 100,000 type buckets. A typed member page reads complete
 type lists only for returned rows and refuses a returned individual with more than
 1,000 named types. An individual before the cursor or outside that page does not trigger
@@ -1094,7 +1097,8 @@ vocabularies as sources of those graphs, as U12's
 [import resolution](U12-ontology-workbench/SPEC.md#import-resolution) describes, and the
 summary lists the closure. The editor's explicit fetch stores a remote import as a graph.
 
-Item 559 lets `GET /$/ontology/{ds}` and `POST /$/ontology/{ds}/check` take
+Item 559 lets the ontology summary, check, entities, entity, search, axioms, hierarchy,
+individuals, term and kept classification reads take
 `imports=fetch`. Such a read first fetches the imports of its closure that resolve to no
 graph, as the explicit fetch does, through the dataset's outbound policy with its
 destination, redirect, timeout and size rules. Only the imports the closure admits are
@@ -1125,14 +1129,20 @@ the read with their own answer.
 
 Since the fetch writes, the read needs a writable server, admin access to the dataset
 as the explicit fetch does, an unprotected branch and the head, and it answers without
-an entity tag. With authentication on, the summary with `imports=fetch` passes the
+an entity tag. With authentication on, each fetching GET passes the
 origin check and, for a session or proxy caller, the CSRF token check of
 [C09 §5.3](C09-dataset-access-control.md#53-csrf), as a write does, although it is a
 `GET`, and a `HEAD` with `imports=fetch` is refused with `400` instead of fetching. The
-check is a `POST` and passes both gates anyway. The library handle and the other reads
-keep refusing `imports=fetch`, and roadmap item 559 tracks them.
+check is a `POST` and passes both gates anyway. Native live handles and the Python, Node and JVM adapters
+use the guarded LOAD path. Pinned reads and restricted views refuse fetching before
+network access. The native loader uses the import IRI as the graph name and leaves
+the server's resolution catalog alone.
 
-**Caching.** The handle keeps the last four reads of up to two million triples each. An
+**Caching.** Item 736 bounds four cached mappings by five million triples per mapping
+and 4 GiB of aggregate retained mapping estimates per dataset, subject to pool
+admission. Assertion-only revisions can share a mapping and count it once. Cold
+mapping compacts duplicate rows in place, borrows triples for duplicate detection
+and skips the OWL 1 restriction index when there are no restrictions. An
 entry is keyed by commit, graphs, imports and mode, so any commit replaces it, and only
 callers who can read every graph share it. The size budget of §4.5 and its `507` answer
 are not enforced, and reads are bounded by the query deadline. Roadmap item 539

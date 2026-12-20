@@ -34,7 +34,10 @@ The **Unsatisfiability debugger** separates root conflicts from inheriting subcl
 
 ## Ontology browser
 
-**Browse** shows definitions, synonyms, mappings, and hierarchy using kept classification for classes and fresh materialized RDFS/OWL RL facts for properties and individuals. Press `E` to edit on the current branch (start a **Session** branch to isolate edits; required on protected `main`), and use **Preview change** to inspect triple diffs before committing.
+**Browse** shows definitions, synonyms, mappings, and hierarchy using kept classifications for classes, properties and direct individual types.
+Individuals require an assertion-inclusive result. The Why drawer checks one bounded
+support against the selected classification at the displayed revision. Fresh materialized
+RDFS and OWL RL facts appear separately. Press `E` to edit on the current branch (start a **Session** branch to isolate edits; required on protected `main`), and use **Preview change** to inspect triple diffs before committing.
 
 ![Browse edit preview showing six removed and six added triples](../images/browse-edit-preview.png)
 

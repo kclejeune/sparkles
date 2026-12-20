@@ -4216,20 +4216,21 @@ impl RoleBox {
     }
 }
 
+/// Look up the mirror without interning a new role.
+pub(super) fn inverse(it: &Interner, name: &RoleName) -> Option<Role> {
+    match name {
+        RoleName::Object(p) => it.role_id(&RoleName::Inverse(p.clone())),
+        RoleName::Inverse(p) => it.role_id(&RoleName::Object(p.clone())),
+        _ => None,
+    }
+}
+
 /// The inverse of each role of the interner, [`NO_ROLE`] for a role without one.
 pub fn inverses(it: &Interner) -> Vec<Role> {
-    let mut inv = vec![NO_ROLE; it.roles.len()];
-    for (r, name) in it.roles.iter().enumerate() {
-        let other = match name {
-            RoleName::Object(p) => it.role_id(&RoleName::Inverse(p.clone())),
-            RoleName::Inverse(p) => it.role_id(&RoleName::Object(p.clone())),
-            _ => None,
-        };
-        if let Some(o) = other {
-            inv[r] = o;
-        }
-    }
-    inv
+    it.roles
+        .iter()
+        .map(|name| inverse(it, name).unwrap_or(NO_ROLE))
+        .collect()
 }
 
 /// Why an axiom stays left out.

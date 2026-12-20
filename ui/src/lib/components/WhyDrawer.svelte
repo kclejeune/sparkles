@@ -2,7 +2,9 @@
   import type { MaterializationPin, WhyTriple } from '$lib/why';
   import type { DiagnosticFinding, JustificationInputs } from '$lib/api';
 
+  import type { KeptClause } from '$lib/classification-read';
   type ProofTarget =
+    | { kind: 'ontology'; clause: KeptClause }
     | {
         kind: 'triple';
         triple: WhyTriple;
@@ -47,6 +49,7 @@
   import SupportRemovalPreview from './SupportRemovalPreview.svelte';
   import Icon from './Icon.svelte';
   import JustificationPanel from './JustificationPanel.svelte';
+  import KeptSupport from './KeptSupport.svelte';
   import WhyPanel from './WhyPanel.svelte';
 
   let {
@@ -193,6 +196,8 @@
             <Icon name="info" size={15} /> Why is this inferred?
           {:else if target.kind === 'class'}
             <Icon name="alert" size={15} /> {target.title ?? 'Class justification'}
+          {:else if target.kind === 'ontology'}
+            <Icon name="info" size={15} /> Why is this inferred?
           {:else}
             <Icon name="merge" size={15} /> Why are these owl:sameAs?
           {/if}
@@ -284,6 +289,12 @@
           {prefixes}
           onclose={() => (removal = null)}
         />
+      {/if}
+    {:else if target.kind === 'ontology'}
+      {#if ds === target.clause.view.target}
+        <KeptSupport clause={target.clause} />
+      {:else}
+        <p>The selected dataset changed.</p>
       {/if}
     {:else}
       {#if target.cluster && target.cluster.length > 2}

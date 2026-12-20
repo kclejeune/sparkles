@@ -193,15 +193,30 @@ fn profiles_json(ob: Option<&Bound<'_, PyAny>>) -> PyResult<J> {
 }
 
 /// The members that name the ontology.
+#[derive(FromPyObject)]
+enum ReadImports {
+    Follow(bool),
+    Mode(String),
+}
+
+impl From<ReadImports> for J {
+    fn from(value: ReadImports) -> Self {
+        match value {
+            ReadImports::Follow(b) => J::Bool(b),
+            ReadImports::Mode(mode) => J::String(mode),
+        }
+    }
+}
+
 fn base(
     graph: Option<&Bound<'_, PyAny>>,
-    imports: bool,
+    imports: impl Into<J>,
     mode: &str,
     inferences: bool,
 ) -> PyResult<Map<String, J>> {
     let mut a = Map::new();
     a.insert("graph".into(), graph_json(graph)?);
-    a.insert("imports".into(), json!(imports));
+    a.insert("imports".into(), imports.into());
     a.insert("mode".into(), json!(mode));
     a.insert("inferences".into(), json!(inferences));
     Ok(a)
@@ -239,6 +254,7 @@ impl PyOntologies {
         timeout: Option<f64>,
         write: bool,
     ) -> PyResult<J> {
+        let write = write || args.get("imports").and_then(J::as_str) == Some("fetch");
         let ds = if write { self.write(py)? } else { self.ds(py)? };
         // A partial classification answers with what it proved when its deadline or the
         // caller's token stops it, so both go to the classifier alone and not to the
@@ -289,13 +305,13 @@ impl PyOntologies {
     /// graphs read and the diagnostics of the read. `view="head"` answers the header, the
     /// entity counts, the graphs and the imports alone, from bounded reads, without
     /// mapping the whole graph into axioms.
-    #[pyo3(signature=(graph=None, *, imports=true, mode="lenient", at=None, inferences=false, view="full", cancel=None, timeout=None))]
+    #[pyo3(signature=(graph=None, *, imports=ReadImports::Follow(true), mode="lenient", at=None, inferences=false, view="full", cancel=None, timeout=None), text_signature="($self, /, graph=None, *, imports=True, mode='lenient', at=None, inferences=False, view='full', cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn summary<'py>(
         &self,
         py: Python<'py>,
         graph: Option<&Bound<'py, PyAny>>,
-        imports: bool,
+        imports: ReadImports,
         mode: &str,
         at: Option<&Bound<'py, PyAny>>,
         inferences: bool,
@@ -313,7 +329,7 @@ impl PyOntologies {
     /// One page of the axioms with a type in `type` and mentioning `about`, with the
     /// assertions the store holds when `assertions` is true. Each entry's `axiom` is an
     /// `Axiom`, and `next` is the offset of the next page.
-    #[pyo3(signature=(graph=None, *, r#type=None, about=None, assertions=false, limit=100, offset=0, imports=true, mode="lenient", at=None, inferences=false, cancel=None, timeout=None))]
+    #[pyo3(signature=(graph=None, *, r#type=None, about=None, assertions=false, limit=100, offset=0, imports=ReadImports::Follow(true), mode="lenient", at=None, inferences=false, cancel=None, timeout=None), text_signature="($self, /, graph=None, *, type=None, about=None, assertions=False, limit=100, offset=0, imports=True, mode='lenient', at=None, inferences=False, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn axioms<'py>(
         &self,
@@ -324,7 +340,7 @@ impl PyOntologies {
         assertions: bool,
         limit: usize,
         offset: usize,
-        imports: bool,
+        imports: ReadImports,
         mode: &str,
         at: Option<&Bound<'py, PyAny>>,
         inferences: bool,
@@ -359,7 +375,7 @@ impl PyOntologies {
 
     /// One page of the entities of the kinds in `kind` (all kinds by default), each a
     /// dict with its `kind` and `iri`, as `GET /$/ontology/{ds}/entities` lists them.
-    #[pyo3(signature=(graph=None, *, kind=None, limit=100, offset=0, imports=true, mode="lenient", at=None, inferences=false, cancel=None, timeout=None))]
+    #[pyo3(signature=(graph=None, *, kind=None, limit=100, offset=0, imports=ReadImports::Follow(true), mode="lenient", at=None, inferences=false, cancel=None, timeout=None), text_signature="($self, /, graph=None, *, kind=None, limit=100, offset=0, imports=True, mode='lenient', at=None, inferences=False, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn entities<'py>(
         &self,
@@ -368,7 +384,7 @@ impl PyOntologies {
         kind: Option<&Bound<'py, PyAny>>,
         limit: usize,
         offset: usize,
-        imports: bool,
+        imports: ReadImports,
         mode: &str,
         at: Option<&Bound<'py, PyAny>>,
         inferences: bool,
@@ -390,7 +406,7 @@ impl PyOntologies {
     /// `shortForm`, `deprecated` and the `match` with its field, text and highlight, and
     /// whose `more` says whether more follow. `kind` keeps some kinds, such as `class` or
     /// `property`, and `lang` names the caller's languages, most preferred first.
-    #[pyo3(signature=(q, graph=None, *, kind=None, lang=None, limit=10, offset=0, fuzzy=true, definitions=true, imports=true, cancel=None, timeout=None))]
+    #[pyo3(signature=(q, graph=None, *, kind=None, lang=None, limit=10, offset=0, fuzzy=true, definitions=true, imports=ReadImports::Follow(true), cancel=None, timeout=None), text_signature="($self, /, q, graph=None, *, kind=None, lang=None, limit=10, offset=0, fuzzy=True, definitions=True, imports=True, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn search<'py>(
         &self,
@@ -403,7 +419,7 @@ impl PyOntologies {
         offset: usize,
         fuzzy: bool,
         definitions: bool,
-        imports: bool,
+        imports: ReadImports,
         cancel: Option<&Bound<'py, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -425,7 +441,7 @@ impl PyOntologies {
     /// of the roots when `iri` is None), each with its own numbers of `children` and
     /// `parents`, and its `ancestors` with `ancestors=True`. `kind` is `class`,
     /// `objectProperty`, `dataProperty`, `annotationProperty` or `concept`.
-    #[pyo3(signature=(iri=None, graph=None, *, kind="class", ancestors=false, scheme=None, deprecated=true, lang=None, limit=100, offset=0, imports=true, at=None, inferences=false, source_id=None, after=None, cancel=None, timeout=None))]
+    #[pyo3(signature=(iri=None, graph=None, *, kind="class", ancestors=false, scheme=None, deprecated=true, lang=None, limit=100, offset=0, imports=ReadImports::Follow(true), at=None, inferences=false, source_id=None, after=None, cancel=None, timeout=None), text_signature="($self, /, iri=None, graph=None, *, kind='class', ancestors=False, scheme=None, deprecated=True, lang=None, limit=100, offset=0, imports=True, at=None, inferences=False, source_id=None, after=None, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn hierarchy<'py>(
         &self,
@@ -439,7 +455,7 @@ impl PyOntologies {
         lang: Option<&Bound<'py, PyAny>>,
         limit: usize,
         offset: usize,
-        imports: bool,
+        imports: ReadImports,
         at: Option<&Bound<'py, PyAny>>,
         inferences: bool,
         source_id: Option<&str>,
@@ -465,7 +481,7 @@ impl PyOntologies {
 
     /// A lexical page of asserted named individuals, their type buckets, or one
     /// individual's memberships. Continue with `after` and the returned `commit` as `at`.
-    #[pyo3(signature=(graph=None, *, r#type=None, untyped=false, iri=None, after=None, limit=100, lang=None, imports=true, at=None, inferences=false, source_id=None, cancel=None, timeout=None))]
+    #[pyo3(signature=(graph=None, *, r#type=None, untyped=false, iri=None, after=None, limit=100, lang=None, imports=ReadImports::Follow(true), at=None, inferences=false, source_id=None, cancel=None, timeout=None), text_signature="($self, /, graph=None, *, type=None, untyped=False, iri=None, after=None, limit=100, lang=None, imports=True, at=None, inferences=False, source_id=None, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn individuals<'py>(
         &self,
@@ -477,7 +493,7 @@ impl PyOntologies {
         after: Option<&str>,
         limit: usize,
         lang: Option<&Bound<'py, PyAny>>,
-        imports: bool,
+        imports: ReadImports,
         at: Option<&Bound<'py, PyAny>>,
         inferences: bool,
         source_id: Option<&str>,
@@ -502,7 +518,7 @@ impl PyOntologies {
     /// Pass `assertions=True` to read the result of classification with assertions.
     /// With `el_only=True`, reads the kept EL-only (ELK) classification instead of
     /// the default classification.
-    #[pyo3(signature=(graph=None, *, part="status", about=None, offset=0, limit=100, result_id=None, lang=None, assertions=false, el_only=false, imports=true, mode="lenient", at=None, cancel=None, timeout=None))]
+    #[pyo3(signature=(graph=None, *, part="status", about=None, offset=0, limit=100, result_id=None, lang=None, assertions=false, el_only=false, imports=ReadImports::Follow(true), mode="lenient", at=None, cancel=None, timeout=None), text_signature="($self, /, graph=None, *, part='status', about=None, offset=0, limit=100, result_id=None, lang=None, assertions=False, el_only=False, imports=True, mode='lenient', at=None, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn kept_classification<'py>(
         &self,
@@ -516,7 +532,7 @@ impl PyOntologies {
         lang: Option<&Bound<'py, PyAny>>,
         assertions: bool,
         el_only: bool,
-        imports: bool,
+        imports: ReadImports,
         mode: &str,
         at: Option<&Bound<'py, PyAny>>,
         cancel: Option<&Bound<'py, PyAny>>,
@@ -542,7 +558,7 @@ impl PyOntologies {
     /// their annotations, the `axioms` they map to, the axioms of other entities that
     /// mention it (`mentions`), the statements that point at it (`incoming`), and the
     /// label, short form and kinds of every IRI used (`names`).
-    #[pyo3(signature=(iri, graph=None, *, mentions=200, incoming=20, lang=None, imports=true, at=None, inferences=false, source_id=None, cancel=None, timeout=None))]
+    #[pyo3(signature=(iri, graph=None, *, mentions=200, incoming=20, lang=None, imports=ReadImports::Follow(true), at=None, inferences=false, source_id=None, cancel=None, timeout=None), text_signature="($self, /, iri, graph=None, *, mentions=200, incoming=20, lang=None, imports=True, at=None, inferences=False, source_id=None, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn term<'py>(
         &self,
@@ -552,7 +568,7 @@ impl PyOntologies {
         mentions: usize,
         incoming: usize,
         lang: Option<&Bound<'py, PyAny>>,
-        imports: bool,
+        imports: ReadImports,
         at: Option<&Bound<'py, PyAny>>,
         inferences: bool,
         source_id: Option<&str>,
@@ -577,7 +593,7 @@ impl PyOntologies {
     /// the instances of a class and the types and property assertions of an individual
     /// also come from the store, at most `limit` of each. An IRI the ontology does not
     /// have as an entity, or as `kind`, raises `NotFoundError`.
-    #[pyo3(signature=(iri, graph=None, *, kind=None, assertions=false, limit=100, imports=true, mode="lenient", at=None, inferences=false, cancel=None, timeout=None))]
+    #[pyo3(signature=(iri, graph=None, *, kind=None, assertions=false, limit=100, imports=ReadImports::Follow(true), mode="lenient", at=None, inferences=false, cancel=None, timeout=None), text_signature="($self, /, iri, graph=None, *, kind=None, assertions=False, limit=100, imports=True, mode='lenient', at=None, inferences=False, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn entity<'py>(
         &self,
@@ -587,7 +603,7 @@ impl PyOntologies {
         kind: Option<String>,
         assertions: bool,
         limit: usize,
-        imports: bool,
+        imports: ReadImports,
         mode: &str,
         at: Option<&Bound<'py, PyAny>>,
         inferences: bool,
@@ -622,7 +638,7 @@ impl PyOntologies {
 
     /// One report per profile (`el`, `ql`, `rl`, `dl`; `dl` by default), over the
     /// terminology and, unless `assertions` is false, the assertions.
-    #[pyo3(signature=(graph=None, *, profiles=None, assertions=true, max_violations=None, imports=true, mode="lenient", at=None, inferences=false, cancel=None, timeout=None))]
+    #[pyo3(signature=(graph=None, *, profiles=None, assertions=true, max_violations=None, imports=ReadImports::Follow(true), mode="lenient", at=None, inferences=false, cancel=None, timeout=None), text_signature="($self, /, graph=None, *, profiles=None, assertions=True, max_violations=None, imports=True, mode='lenient', at=None, inferences=False, cancel=None, timeout=None)")]
     #[allow(clippy::too_many_arguments)]
     fn check<'py>(
         &self,
@@ -631,7 +647,7 @@ impl PyOntologies {
         profiles: Option<&Bound<'py, PyAny>>,
         assertions: bool,
         max_violations: Option<usize>,
-        imports: bool,
+        imports: ReadImports,
         mode: &str,
         at: Option<&Bound<'py, PyAny>>,
         inferences: bool,

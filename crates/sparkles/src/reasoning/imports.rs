@@ -524,7 +524,7 @@ impl crate::Dataset {
         update: &str,
         opts: &crate::sparql::QueryOptions,
         check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<()> {
+    ) -> Result<(), crate::store::SparqlLoadError> {
         check()?;
         let state = self.state();
         // A replacement LOAD needs its own publication intent. Share an existing
@@ -582,8 +582,7 @@ impl crate::Dataset {
             retire,
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::sparql::update::update_with_commit_hook(self.store(), update, opts, &hooks)
-                .map(|_| ())
+            crate::sparql::update::load_import(self.store(), update, opts, Some(&hooks)).map(|_| ())
         }));
         QueryPool::with_deferred_release_wakes(|| {
             let mut journal = state.pending_imports.lock();

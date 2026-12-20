@@ -1065,7 +1065,7 @@ pub async fn preview(
             "graph", "imports", "mode", "table", "spec", "declare", "target", "limit",
         ],
     )?;
-    let req = request_body(&o, request_params(&params)?)?;
+    let req = super::dataset_only(request_body(&o, request_params(&params)?)?)?;
     if req.inferences {
         return Err(bad(
             "pattern preview reads the asserted axioms: leave out 'inferences'",
@@ -1310,7 +1310,7 @@ pub async fn apply(
             "graph", "imports", "mode", "table", "spec", "declare", "target", "message", "onError",
         ],
     )?;
-    let req = request_body(&o, request_params(&params)?)?;
+    let req = super::dataset_only(request_body(&o, request_params(&params)?)?)?;
     if req.inferences {
         return Err(bad(
             "a pattern commit changes the asserted axioms: leave out 'inferences'",

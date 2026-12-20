@@ -1182,11 +1182,15 @@ fn large_class_hierarchy_update(graph: Option<&str>, count: usize) -> String {
 }
 
 fn wrap_spkclsf_v1(body: &[u8]) -> Vec<u8> {
+    wrap_spkclsf(1, body)
+}
+
+fn wrap_spkclsf(version: u32, body: &[u8]) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     let digest: [u8; 32] = Sha256::digest(body).into();
     let mut out = Vec::with_capacity(52 + body.len());
     out.extend_from_slice(&persist::MAGIC);
-    out.extend_from_slice(&persist::VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&(body.len() as u64).to_le_bytes());
     out.extend_from_slice(&digest);
     out.extend_from_slice(body);
@@ -2449,7 +2453,7 @@ fn r1_neon_p2_1_classify_kept_enforces_snapshot_pin_uniformly() {
     let quad_count_off = 56 + 1 + gen_len;
     let old_qc = u64::from_le_bytes(body[quad_count_off..quad_count_off + 8].try_into().unwrap());
     body[quad_count_off..quad_count_off + 8].copy_from_slice(&(old_qc + 99).to_le_bytes());
-    std::fs::write(&slot_path, wrap_spkclsf_v1(&body)).unwrap();
+    std::fs::write(&slot_path, wrap_spkclsf(persist::VERSION, &body)).unwrap();
 
     // Reopen at head (commit 2): head read loads the commit-1 file (skipping quad_count check
     // because commit 1 != head). Then `classify` at `At::Commit(commit1)` MUST reject the
@@ -3067,94 +3071,76 @@ fn r4_kept_order_polls_within_long_iri_prefixes() {
     assert_eq!(classes, [small, large]);
 }
 
-fn st_result_id(h: &Ontologies, req: &OntologyRequest) -> uuid::Uuid {
-    h.kept_classification(req, &KeptQuery::default(), &QueryOptions::default())
-        .unwrap()
-        .result
-        .unwrap()
-        .result_id
-}
-
-/// The persisted format keeps the class taxonomy alone, so a reloaded result reports its
-/// property hierarchies unavailable and refuses their pages, a classification of the same commit
-/// reuses it, and a later commit's result holds them again (item 1380).
 #[test]
-fn reloaded_result_reports_entailments_unavailable_until_a_later_commit() {
+fn reloaded_result_preserves_browsing_parts_and_pin() {
     let dir = tempfile::tempdir().unwrap();
     let req = OntologyRequest::default();
-    let roots = KeptQuery {
-        part: Part::ObjectRoots,
-        ..Default::default()
-    };
-    {
+    let opts = QueryOptions::default();
+    let (id, parts) = {
         let ds = Dataset::open(dir.path()).unwrap();
         ds.update(&sample_ontology_update()).unwrap();
-        let h = ds.ontology();
-        h.classify(&req, &terminology_request(), &QueryOptions::default())
+        ds.update(&format!(
+            "{PREFIXES} INSERT DATA {{
+            :a a owl:ObjectProperty ; rdfs:subPropertyOf :b . :b a owl:ObjectProperty .
+            :x a owl:DatatypeProperty ; rdfs:subPropertyOf :y . :y a owl:DatatypeProperty .
+            :fido a owl:NamedIndividual, :Dog .
+        }}"
+        ))
+        .unwrap();
+        let c = ds
+            .ontology()
+            .classify(
+                &req,
+                &ClassifyRequest {
+                    assertions: true,
+                    ..terminology_request()
+                },
+                &opts,
+            )
             .unwrap();
-        let st = h
-            .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
-            .unwrap();
-        let meta = st.result.unwrap();
-        assert_eq!(meta.entailments.object_properties, "available");
-        let page = h
-            .kept_classification(&req, &roots, &QueryOptions::default())
-            .unwrap()
-            .page
-            .unwrap();
-        assert!(page.total > 0, "{page:?}");
-    }
+        (c.publication.id, c.publication.entailments.clone())
+    };
+    assert!(
+        parts
+            .individuals
+            .as_ref()
+            .is_some_and(|i| !i.members.is_empty())
+    );
     let ds = Dataset::open(dir.path()).unwrap();
     let h = ds.ontology();
-    let st = h
-        .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
-        .unwrap();
-    assert_eq!(st.status, Status::Available);
-    assert_eq!(
-        st.result.unwrap().entailments.object_properties,
-        "unavailable"
-    );
-    // a part the result lost is refused rather than read as an empty page, on the first
-    // page and on a continuation pinned to the reloaded result
-    let refused = |q: &KeptQuery| match h.kept_classification(&req, q, &QueryOptions::default()) {
-        Err(Error::Component(c)) => assert_eq!(c.code, "entailments-unavailable", "{}", c.message),
-        other => panic!("expected the entailments refused, got {other:?}"),
-    };
-    refused(&roots);
-    refused(&KeptQuery {
-        part: Part::ObjectParents,
-        about: Some("http://example.org/p".into()),
-        result_id: Some(st_result_id(&h, &req)),
-        ..Default::default()
-    });
-    // the same commit reuses the reloaded result
+    for (part, about) in [
+        (Part::ObjectParents, "a"),
+        (Part::DataParents, "x"),
+        (Part::Types, "fido"),
+        (Part::Members, "Dog"),
+    ] {
+        let result = h
+            .kept_classification(
+                &req,
+                &KeptQuery {
+                    assertions: true,
+                    part,
+                    about: Some(format!("http://ex.org/{about}")),
+                    result_id: Some(id),
+                    ..Default::default()
+                },
+                &opts,
+            )
+            .unwrap();
+        assert!(result.page.unwrap().total > 0, "{part:?}");
+    }
     let c = h
-        .classify(&req, &terminology_request(), &QueryOptions::default())
+        .classify(
+            &req,
+            &ClassifyRequest {
+                assertions: true,
+                ..terminology_request()
+            },
+            &opts,
+        )
         .unwrap();
     assert!(c.reused);
-    let st = h
-        .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
-        .unwrap();
-    assert_eq!(
-        st.result.unwrap().entailments.object_properties,
-        "unavailable"
-    );
-    // a later commit's result holds them again
-    ds.update(&format!(
-        "{PREFIXES} INSERT DATA {{ :Cat a owl:Class ; rdfs:subClassOf :Mammal }}"
-    ))
-    .unwrap();
-    let c = h
-        .classify(&req, &terminology_request(), &QueryOptions::default())
-        .unwrap();
-    assert!(!c.reused);
-    let st = h
-        .kept_classification(&req, &KeptQuery::default(), &QueryOptions::default())
-        .unwrap();
-    assert_eq!(
-        st.result.unwrap().entailments.object_properties,
-        "available"
-    );
+    assert_eq!(c.publication.entailments, parts);
 }
 
 #[test]
@@ -3199,4 +3185,40 @@ fn edited_el_coverage_preserves_dirty_and_clean_classes_across_restart() {
         assert_eq!(kept.result.unwrap().result_id, id);
         assert_eq!(kept.entity.unwrap().incomplete, Some(dirty), "{name}");
     }
+}
+
+#[test]
+fn invalid_v2_browsing_status_is_refused_even_with_a_valid_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    let opts = QueryOptions::default();
+    let slot = persist::SlotKey::terminology(false);
+    let path = slot.path_in(dir.path());
+    {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&sample_ontology_update()).unwrap();
+        ds.ontology()
+            .classify(&req, &terminology_request(), &opts)
+            .unwrap();
+    }
+    let raw = std::fs::read(&path).unwrap();
+    assert_eq!(&raw[8..12], &2u32.to_le_bytes());
+    let mut body = raw[52..].to_vec();
+    assert_eq!(body.pop(), Some(3));
+    body.push(255);
+    std::fs::write(&path, wrap_spkclsf(2, &body)).unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let snap = ds.store().snapshot();
+    let expected = InputKey::of(&ds.ontology(), &req, &snap);
+    let result = persist::read_slot(persist::ReadSlotRequest {
+        root: dir.path(),
+        slot,
+        bound_store_id: ds.store().branch_id(),
+        snap: &snap,
+        head_commit: snap.commit,
+        expected_input: &expected,
+        opts: &opts,
+        pool: None,
+    });
+    assert!(matches!(result, Err(Error::Corrupt(_))));
 }

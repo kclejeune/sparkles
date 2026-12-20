@@ -83,12 +83,18 @@ export class InferredPins {
   constructor(readonly context: string) {}
   materializationId: string | undefined;
   classificationId: string | undefined;
+  assertionsId: string | undefined;
   acceptMaterialization(source: MaterializationSource) {
     if (this.materializationId && this.materializationId !== source.sourceId) return false;
     this.materializationId = source.sourceId;
     return true;
   }
-  acceptClassification(resultId: string) {
+  acceptClassification(resultId: string, assertions = false) {
+    if (assertions) {
+      if (this.assertionsId && this.assertionsId !== resultId) return false;
+      this.assertionsId = resultId;
+      return true;
+    }
     if (this.classificationId && this.classificationId !== resultId) return false;
     this.classificationId = resultId;
     return true;

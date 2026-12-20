@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { comparisonProof } from '$lib/classification-read';
   import { iriForm } from '$lib/iri-form.svelte';
   // The ontology editor (docs/specs/U12-ontology-workbench/SPEC.md, "Ontology editor UI"):
   // the class, property and individual trees of a graph's ontology, an entity's frame and
@@ -29,7 +30,6 @@
     edgeKey,
     parentsFromChildrenMap,
     mergeHierarchyDiff,
-    RDFS_SUBCLASS_OF,
     type HierarchyViewMode,
   } from '$lib/reasoning-ux';
   import { ExplicitClassification } from '$lib/explicit-classification.svelte';
@@ -875,6 +875,7 @@
   // --- the inferred tree ---------------------------------------------------------------
   const explicit = new ExplicitClassification();
   const classification = $derived(explicit.classification);
+  const comparisonWhy = $derived(comparisonProof(target, sel, summary?.commit, classification));
   const classifyError = $derived(explicit.error);
   const classifying = $derived(explicit.classifying);
   const parsedDeadline = $derived(explicit.parsedDeadline);
@@ -2116,33 +2117,11 @@
                       nameOf={inferredIriName}
                       compact
                       onopen={(iri) => nav({ iri })}
-                      onjustify={(iri, role, opener) => {
-                        whyTarget = {
-                          opener,
-                          kind: 'class',
-                          classIri: iri,
-                          commit: summary!.commit,
-                          profile: 'owl-rl',
-                          inputs: buildClassJustificationInputs(sel.graph, sel.imports),
-                          scopeNotice: classJustificationScopeNotice(
-                            classification?.tier,
-                            sel.graph,
-                            sel.imports,
-                          ),
-                          title:
-                            mergedDiff?.unsatReport.clustered === false
-                              ? 'Unsatisfiable class justification'
-                              : role === 'root'
-                                ? 'Root unsatisfiable class justification'
-                                : 'Propagated unsatisfiable class justification',
-                          subtitle:
-                            mergedDiff?.unsatReport.clustered === false
-                              ? 'Minimal asserted support axioms'
-                              : role === 'root'
-                                ? 'Hierarchy root. Review the asserted supports to establish a cause.'
-                                : 'Downstream in the asserted hierarchy',
-                        };
-                      }}
+                      onjustify={comparisonWhy
+                        ? (i, _role, opener) => {
+                            if (comparisonWhy) whyTarget = comparisonWhy(opener, i);
+                          }
+                        : undefined}
                     />
                   </div>
                 {/if}
@@ -2353,33 +2332,11 @@
                               nameOf={inferredIriName}
                               compact
                               onopen={(iri) => nav({ iri })}
-                              onjustify={(iri, role, opener) => {
-                                whyTarget = {
-                                  opener,
-                                  kind: 'class',
-                                  classIri: iri,
-                                  commit: summary!.commit,
-                                  profile: 'owl-rl',
-                                  inputs: buildClassJustificationInputs(sel.graph, sel.imports),
-                                  scopeNotice: classJustificationScopeNotice(
-                                    classification?.tier,
-                                    sel.graph,
-                                    sel.imports,
-                                  ),
-                                  title:
-                                    mergedDiff?.unsatReport.clustered === false
-                                      ? 'Unsatisfiable class justification'
-                                      : role === 'root'
-                                        ? 'Root unsatisfiable class justification'
-                                        : 'Propagated unsatisfiable class justification',
-                                  subtitle:
-                                    mergedDiff?.unsatReport.clustered === false
-                                      ? 'Minimal asserted support axioms'
-                                      : role === 'root'
-                                        ? 'Hierarchy root. Review the asserted supports to establish a cause.'
-                                        : 'Downstream in the asserted hierarchy',
-                                };
-                              }}
+                              onjustify={comparisonWhy
+                                ? (i, _role, opener) => {
+                                    if (comparisonWhy) whyTarget = comparisonWhy(opener, i);
+                                  }
+                                : undefined}
                             />
                           {/if}
                           <div class="classify-status" role="status">
@@ -2600,23 +2557,14 @@
                     {#each sup as c, i (c)}{#if i},
                       {/if}<button class="link" onclick={() => nav({ iri: c })}
                         >{inferredIriName(c)}</button
-                      ><button
-                        type="button"
-                        class="btn xs ghost why-inline"
-                        title="Explain why {inferredIriName(c)} is an inferred superclass"
-                        onclick={(e) => {
-                          whyTarget = {
-                            opener: e.currentTarget,
-                            kind: 'triple',
-                            badge: 'Inferred SubClassOf',
-                            triple: {
-                              s: { type: 'uri', value: selected! },
-                              p: { type: 'uri', value: RDFS_SUBCLASS_OF },
-                              o: { type: 'uri', value: c },
-                            },
-                          };
-                        }}>Why?</button
-                      >{/each}
+                      >{#if comparisonWhy}<button
+                          type="button"
+                          class="btn xs ghost why-inline"
+                          onclick={(e) => {
+                            if (comparisonWhy && selected)
+                              whyTarget = comparisonWhy(e.currentTarget, selected, 'parents', c);
+                          }}>Why?</button
+                        >{/if}{/each}
                   </p>
                 {/if}
               {/if}

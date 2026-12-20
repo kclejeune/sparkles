@@ -9,11 +9,10 @@
 //! afterwards, so every page of one result reads the same answer as the class taxonomy
 //! does under the same result pin.
 //!
-//! Every property subsumption listed is entailed, since the role table closes the told
-//! subproperty, equivalence and inverse axioms. The table is that told closure, so a
-//! subsumption that only a property's emptiness through an unsatisfiable domain or range,
-//! or a chain through a reflexive property, entails can be missing, and the result says
-//! so with its `basis`. An individual's types are those of the realization of the same
+//! The classifier closes subproperty, equivalence and inverse axioms and
+//! derives inclusions from chains with reflexive operands. It can miss
+//! inclusions implied by unsatisfiable domains or ranges.
+//! An individual's types are those of the realization of the same
 //! run, reduced to the most specific named classes, with each class named by its
 //! equivalence group's representative in the class taxonomy.
 //!
@@ -54,7 +53,7 @@ pub enum Kept {
     /// the part is kept
     Available,
     /// the run gave no answer for it, as for a run without saturated state, a result
-    /// reloaded from disk, or a capture that its memory or controls stopped
+    /// reloaded from a version 1 file, or a capture that its memory or controls stopped
     Unavailable,
     /// the part passed the bounds of this module and was left out
     TooLarge,

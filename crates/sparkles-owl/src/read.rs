@@ -955,12 +955,17 @@ fn read_inner(
     let (triples, graph_of) = if scope == Scope::Terminology {
         // a triple and its copy in another graph are one statement of the terminology,
         // and two copies of a structure's triple would make it unreadable
-        let mut seen: FxHashSet<Triple> = FxHashSet::default();
-        triples
-            .into_iter()
-            .zip(graph_of)
-            .filter(|(t, _)| seen.insert(t.clone()))
-            .unzip()
+        // Borrow the input while identifying duplicates. Keep the first graph
+        // and compact both vectors in place once the borrowed keys are gone.
+        let mut seen = FxHashSet::default();
+        let unique: Vec<bool> = triples.iter().map(|t| seen.insert(t)).collect();
+        drop(seen);
+        let (mut triples, mut graph_of) = (triples, graph_of);
+        let mut keep = unique.iter();
+        triples.retain(|_| *keep.next().unwrap());
+        let mut keep = unique.iter();
+        graph_of.retain(|_| *keep.next().unwrap());
+        (triples, graph_of)
     } else {
         (triples, graph_of)
     };
@@ -1690,6 +1695,11 @@ impl<'a> Parser<'a> {
 
     /// Tables 5 and 6: the triples removed and the declarations added for OWL 1.
     fn compat(&mut self) {
+        // Do not build postings for every subject just to prove the absence
+        // of restrictions on a flat class taxonomy.
+        let restrictions = self.idx.pred(v::RDF_TYPE).iter().any(|&i| {
+            matches!(&self.idx.t[i].object, Term::NamedNode(n) if n.as_str() == v::OWL_RESTRICTION)
+        });
         for &i in self.idx.pred(v::RDF_TYPE) {
             let tr = &self.idx.t[i];
             let Term::NamedNode(o) = &tr.object else {
@@ -1705,7 +1715,7 @@ impl<'a> Parser<'a> {
                 ]
                 .iter()
                 .any(|t| self.idx.has_type(s, t).is_some()),
-                v::OWL_CLASS => self.idx.has_type(s, v::OWL_RESTRICTION).is_some(),
+                v::OWL_CLASS => restrictions && self.idx.has_type(s, v::OWL_RESTRICTION).is_some(),
                 v::RDF_PROPERTY => [
                     v::OWL_OBJECT_PROPERTY,
                     v::OWL_FUNCTIONAL_PROPERTY,
@@ -3378,7 +3388,12 @@ impl<'a> Parser<'a> {
             return;
         }
         self.commits += 1;
-        self.axioms.entry(ax).or_default().push(origin);
+        // Most axioms have one origin. Vec::push on an empty vector
+        // would retain room for four on every such axiom.
+        self.axioms
+            .entry(ax)
+            .or_insert_with(|| Vec::with_capacity(1))
+            .push(origin);
     }
 
     fn commit(
@@ -3420,6 +3435,9 @@ impl<'a> Parser<'a> {
         let s = term_ref_of(tr.subject.as_ref());
         let o = tr.object.as_ref();
         let p = tr.predicate.as_str();
+        if p == v::RDF_TYPE {
+            return self.type_axiom(i);
+        }
         let mut ts = vec![i];
         let ce2 =
             |this: &mut Self, ts: &mut Vec<usize>| -> Option<(ClassExpression, ClassExpression)> {
@@ -3430,7 +3448,6 @@ impl<'a> Parser<'a> {
                 Some((a.value, b.value))
             };
         let kind = match p {
-            v::RDF_TYPE => return self.type_axiom(i),
             v::RDFS_SUB_CLASS_OF => {
                 let (a, b) = ce2(self, &mut ts)?;
                 AxiomKind::SubClassOf(a, b)
