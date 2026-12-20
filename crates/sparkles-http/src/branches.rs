@@ -799,11 +799,29 @@ async fn create_inner(
     // Failure ownership transfers from the authorized handler to its worker.
     *pending_failure = None;
     let info = blocking(move || {
-        let result: ApiResult<_> = {
-            // names change only under the lock the scratch-branch expiry deletes under
+        let result: ApiResult<_> = (|| {
+            // Keep the source name and review mark stable through the fork.
             let _marks = sparkles_runtime::assist::SCRATCH_MARKS.lock();
+            if o.from != MAIN {
+                let source = ds.store.branch_info(&o.from)?;
+                sparkles_runtime::assist::check_review_transfer(
+                    &st,
+                    &ds,
+                    &p,
+                    &o.from,
+                    source.scratch.as_ref(),
+                    false,
+                )
+                .map_err(|(status, code, msg)| {
+                    err_code(
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN),
+                        code,
+                        msg,
+                    )
+                })?;
+            }
             ds.store.create_branch(&new, &o).map_err(Into::into)
-        };
+        })();
         match &result {
             Ok(info) => sparkles_runtime::audit::dataset(
                 "branch_created",
@@ -1914,15 +1932,21 @@ pub async fn execute(
     // C33 approval queue (P1-1 / r2 P1.1): bind the live source branch (failing closed on
     // any source lookup error), enforce reviewer eligibility upfront, and re-verify live
     // source identity, name, review-queue mark, and policy right before publication.
-    if matches!(op, Op::Merge { .. } | Op::CherryPick { .. }) && op.target() == MAIN {
+    if matches!(op, Op::Merge { .. } | Op::CherryPick { .. }) {
+        let check_main = op.target() == MAIN;
         let source_name = op.source().to_string();
         let source_info = match ds.store.branch_info(&source_name) {
             Ok(info) => info,
             Err(e) => return Err(refused_override(name, &op, &o, dry_run, e.into())),
         };
-        if let Err((status, code, msg)) =
-            sparkles_runtime::assist::check_publish_to_main(st, &ds, p, Some(&source_info))
-        {
+        if let Err((status, code, msg)) = sparkles_runtime::assist::check_review_transfer(
+            st,
+            &ds,
+            p,
+            &source_name,
+            source_info.scratch.as_ref(),
+            check_main,
+        ) {
             let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
             let e = err_code(sc, code, msg);
             return Err(refused_override(name, &op, &o, dry_run, e));
@@ -1946,32 +1970,21 @@ pub async fn execute(
                     "source branch was renamed before publication".into(),
                 ));
             }
-            let settings = sparkles_runtime::assist::try_memory_settings(&check_st, &check_ds)
-                .map_err(|msg| {
-                    Error::invalid(format!("cannot enforce sparqlUpdates policy: {msg}"))
-                })?;
-            if sparkles_runtime::assist::matched_agent_policy(&check_p, &settings, |a| {
-                a.sparql_updates == sparkles_runtime::assist::ConversationFacts::Review
-            })
-            .is_some()
-            {
-                return Err(Error::NotPermitted(
-                    "sparqlUpdates review policy requires another reviewer to merge into main"
-                        .into(),
-                ));
-            }
-            if let Some(s) = &live_scratch
-                && let Some(q) = &s.review_queue
-                && q.kind == "sparqlUpdates"
-                && q.target == MAIN
-                && !check_p.is_local()
-                && (s.creator == check_p.id()
-                    || sparkles_runtime::assist::principal_matches_agent_key(&check_p, &q.agent))
-            {
-                return Err(Error::NotPermitted(
-                    "another reviewer must approve and merge this review queue into main".into(),
-                ));
-            }
+            sparkles_runtime::assist::check_review_transfer(
+                &check_st,
+                &check_ds,
+                &check_p,
+                &live_name,
+                live_scratch.as_ref(),
+                check_main,
+            )
+            .map_err(|(status, _, msg)| {
+                if status == 403 {
+                    Error::NotPermitted(msg)
+                } else {
+                    Error::invalid(msg)
+                }
+            })?;
             Ok(())
         });
         o.write.before_publish = Some(match prev {

@@ -149,6 +149,22 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
         "fde5813263f6562481f680936d1d2ab64a7e088739a529c47d50fee76b37ade1",
     ),
     (
+        "impact_analysis",
+        "31bb2aa4ee2fd643721228ab9fc89f3a89de604f7aada0065fddd94423677b03",
+    ),
+    (
+        "recommend",
+        "c87cc4a16c079258fae28d729763672a6665d5ccf55a2c891eadf8b9d7f0f860",
+    ),
+    (
+        "explain_path",
+        "03f9030c0a809e26e235d263a832ead423d2bc09307fcf2274438221dda4e65d",
+    ),
+    (
+        "shape_template",
+        "2b10c44203b875556ba17dd42294c65ffa437ea38d0160326e6479362ee15c9a",
+    ),
+    (
         "propose_claims",
         "76c1a01995890f34effd8aeb851e2fc79370ee0a42af4f3cea91f6059a094cdd",
     ),
@@ -313,6 +329,7 @@ fn feature_enabled(name: &str) -> bool {
         ("search_text", cfg!(feature = "text")),
         ("explain_inference", cfg!(feature = "reasoning")),
         ("entailment_diff", cfg!(feature = "reasoning")),
+        ("shape_template", cfg!(feature = "shacl")),
         ("validate_shacl", cfg!(feature = "shacl")),
         ("validate_shex", cfg!(feature = "shex")),
         ("format", cfg!(feature = "fmt")),
@@ -354,7 +371,7 @@ fn expected_tools(allow_update: bool, allow_service: bool) -> Vec<(&'static str,
 
 #[test]
 fn all_tool_schemas_match_canonical_baseline() {
-    assert_eq!(READ_WRITE_TOOL_DIGESTS.len(), 61);
+    assert_eq!(READ_WRITE_TOOL_DIGESTS.len(), 65);
     let unique_baseline: BTreeSet<&str> = READ_WRITE_TOOL_DIGESTS.iter().map(|(n, _)| *n).collect();
     assert_eq!(unique_baseline.len(), READ_WRITE_TOOL_DIGESTS.len());
 
@@ -374,10 +391,10 @@ fn all_tool_schemas_match_canonical_baseline() {
         feature = "ontology"
     ))]
     {
-        assert_eq!(expected_tools(false, false).len(), 47);
-        assert_eq!(expected_tools(false, true).len(), 47);
-        assert_eq!(expected_tools(true, false).len(), 61);
-        assert_eq!(expected_tools(true, true).len(), 61);
+        assert_eq!(expected_tools(false, false).len(), 51);
+        assert_eq!(expected_tools(false, true).len(), 51);
+        assert_eq!(expected_tools(true, false).len(), 65);
+        assert_eq!(expected_tools(true, true).len(), 65);
     }
 
     for (allow_update, allow_service) in

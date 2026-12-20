@@ -19043,6 +19043,184 @@
         },
         "type": "object"
       },
+      "LinkEntitiesRequest": {
+        "additionalProperties": false,
+        "description": "Arguments of link_entities on this dataset.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
+        },
+        "properties": {
+          "at": {
+            "description": "A commit number, `commit:N`, `time:<RFC 3339>`, `snapshot:<name>` or `head`.",
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "atCommit": {
+            "description": "Read the snapshot of this commit.",
+            "type": "integer"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "boolean"
+          },
+          "graphs": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "k": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "labelPredicates": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "mentions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "context": {
+                  "maxLength": 500,
+                  "type": "string"
+                },
+                "text": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "types": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 5,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "text"
+              ],
+              "type": "object"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "popularity": {
+            "type": "boolean"
+          },
+          "reasoning": {
+            "description": "Include materialized inferences (default: true when the dataset has them).",
+            "type": "boolean"
+          },
+          "timeoutSeconds": {
+            "description": "At most the server's query timeout. 30 by default.",
+            "type": "number"
+          },
+          "vectors": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "mentions"
+        ],
+        "type": "object"
+      },
+      "LinkEntitiesResult": {
+        "description": "Ranked visible candidates for each mention.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
+        },
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "commit": {
+            "type": "integer"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "mentions": {
+            "items": {
+              "properties": {
+                "candidates": {
+                  "items": {
+                    "additionalProperties": true,
+                    "description": "A ranked entity, its IRI, types, score and matching methods.",
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "evidence": {
+                  "additionalProperties": true,
+                  "description": "Versioned search completeness evidence.",
+                  "type": "object"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "verdict": {
+                  "enum": [
+                    "exact",
+                    "ambiguous",
+                    "candidates",
+                    "none"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "text",
+                "verdict",
+                "candidates"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "prefixes": {
+            "additionalProperties": true,
+            "description": "Prefixes of compact terms.",
+            "type": "object"
+          },
+          "search": {
+            "properties": {
+              "text": {
+                "type": "boolean"
+              },
+              "vector": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "text",
+              "vector"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "dataset",
+          "commit",
+          "mentions",
+          "search",
+          "prefixes"
+        ],
+        "type": "object"
+      },
       "Lit": {
         "properties": {
           "lang": {
@@ -26585,6 +26763,9 @@
             "description": "Read the snapshot of this commit.",
             "type": "integer"
           },
+          "branch": {
+            "type": "string"
+          },
           "communities": {
             "description": "Add the GraphRAG community report of each seed's community.",
             "type": "boolean"
@@ -30952,6 +31133,92 @@
           "kinds",
           "serverKinds",
           "models"
+        ],
+        "type": "object"
+      },
+      "ShapeTemplateRequest": {
+        "additionalProperties": false,
+        "description": "Omit class for the catalog. Supply subject, graph and values for a draft.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
+        },
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "class": {
+            "type": "string"
+          },
+          "graph": {
+            "type": "string"
+          },
+          "shapesGraph": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "timeoutSeconds": {
+            "type": "number"
+          },
+          "values": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 500,
+              "type": "array"
+            },
+            "description": "Predicate IRIs mapped to arrays of RDF term strings.",
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "ShapeTemplateResult": {
+        "description": "A visible class catalog or an assertion template.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
+        },
+        "properties": {
+          "assertion": {
+            "$ref": "#/components/schemas/AssertFactsRequest"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "class": {
+            "type": "string"
+          },
+          "classes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "commit": {
+            "type": "integer"
+          },
+          "constraints": {
+            "additionalProperties": true,
+            "description": "SHACL class constraints.",
+            "type": "object"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "example": {
+            "$ref": "#/components/schemas/AssertFactsRequest"
+          },
+          "schema": {
+            "additionalProperties": true,
+            "description": "JSON Schema for assert_facts.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "dataset",
+          "commit"
         ],
         "type": "object"
       },
@@ -77752,6 +78019,162 @@
           }
         ],
         "summary": "Brief what the graph knows",
+        "tags": [
+          "SPARQL"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/{ds}/memory/link": {
+      "post": {
+        "description": "Runs link_entities with the caller's graph and triple permissions before ranking.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
+        },
+        "operationId": "linkEntities",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkEntitiesRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkEntitiesResult"
+                }
+              }
+            },
+            "description": "The result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Link mentions to visible entities",
+        "tags": [
+          "SPARQL"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/{ds}/memory/template": {
+      "post": {
+        "description": "Lists target classes or returns a schema and an example or filled draft for assert_facts. This operation writes nothing.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#checking-and-explaining-queries"
+        },
+        "operationId": "shapeTemplate",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShapeTemplateRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShapeTemplateResult"
+                }
+              }
+            },
+            "description": "The result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Prepare an assertion from SHACL shapes",
         "tags": [
           "SPARQL"
         ],

@@ -1,6 +1,6 @@
 # C33: Agent platform controls
 
-> **Status:** implemented in part. Tool profiles, the `ask` MCP tool, the `sparql_update` approval queue, branch handoff between principals, MCP data-change resources and Demo 2.1 live cross-surface integration are built.
+> **Status:** implemented in part. Tool profiles, the `ask` MCP tool, the `sparql_update` approval queue, branch handoff between principals, MCP data-change resources, templates, composite tools, Python and Node memory handles and deterministic Demo 2.1 replay are built.
 >
 > **Roadmap:** [item 462](../../ROADMAP-DETAILS.md#workstreams) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -120,7 +120,7 @@ records the implementation and offline test coverage.
 
 ### Approval queue, branch handoff, MCP data-change resources and Demo 2.1 live integration (item 462, 2026-12-02)
 
-Three platform-control phases and live cross-surface integration for Demo 2.1 (Agent Memory & Reviewed Ontology Evolution) are built, while shape templates, composite tools, framework adapters, in-process memory APIs and A2A skills remain open under item 462.
+Three platform-control phases and live cross-surface integration for Demo 2.1 (Agent Memory & Reviewed Ontology Evolution) are built, with templates, composite tools and embedded memory covered in the next phase.
 
 * **Approval queue for `sparql_update`.** `memory.json` adds per-agent `sparqlUpdates` (`"immediate"` or `"review"`, stamped lazily as `memory.json` format 5 only when an agent enables `"review"`). Under `"review"`, MCP `sparql_update` writes (SPARQL Update or RDF Patch) on `main` validate arguments, cancellation, SPARQL/RDF Patch syntax, and queue-branch grants before redirecting to a `Scratch.reviewQueue`-bound review branch (`proposals.{agent}.updates` for user-matched policies, or `proposals.{role}.{principal}-{hash}.updates` with a stable full-principal-ID hash suffix for role-matched policies). Verified queue UUIDs are carried into branch resolution and `before_publish` hooks across both `sparql_update` and `assert_facts`, failed first submissions clean up newly created empty branches atomically under the queue writer lock (`delete_empty_branch_with_id`), first dry runs preview against `main`'s snapshot under the eventual review branch's access view without creating a branch or touching the inbox, occupied non-queue branches are refused, unreadable policy files fail closed, and publication to `main` across MCP `merge_branch` and HTTP merge or cherry-pick routes propagates source lookup failures, binds the live source UUID and name, and rechecks reviewer eligibility right before publication and dry-run previews.
 * **Branch handoff between principals.** `Scratch` gains `sharedWith` (at most 16 canonical `Principal::id` strings, trimmed, deduplicated, sorted, and bounded to 200 UTF-8 bytes with no C0/C1 control characters or leading/trailing whitespace in `<identity>`) and `reviewQueue`, stamped lazily as `branches.json` format 7 when either field is present, and cleared when a branch is retired under reparenting deletion. The `handoff_branch` MCP tool (in the `admin` profile) and `PATCH /$/branches/{ds}/{name}` authorize creator or branch-admin callers against the live branch UUID under the scratch-marks lock, update recipients, note, or `keep` without combining `sharedWith` with `scratch: false`, and reject replacement races. Recipients with read access to any branch of the dataset list, read, and watch `sparkles://{ds}/branches` (`handedOff: true`) even without `create_branch` access. Merges enforce both source-branch read visibility (`MergeOptions::source_graphs`, preflighted across the full replay range before mutation, with excluded inference counts suppressed for restricted callers) and target write grants over every transferred change, bind the authorized source UUID and live name, and serialize `before_publish` and commit publication against concurrent handoff revocations, renames, and deletions via `BranchSet::metadata_publish_gate` on both commits and dry-run previews.
@@ -144,3 +144,37 @@ Local memory setup diagnoses absent, unreadable and invalid settings distinctly,
 named and project-scoped MCP database owners, and exposes caller-specific limits
 (`0d1d9a0bd`, `8fe5629ea`, `e21e1ffb8`, `7dbc9a7f3`). `SELECT` previews default to
 bounded pages with cursors pinned to ordered snapshot reads (`29b1875fc`, `8fe5629ea`).
+
+### Agent platform core (item 462, 2026-12-20)
+
+The SHACL build offers `shape_template` in the memory profile. The catalog
+reads a visible shapes graph or the dataset guard. The class form returns a
+JSON Schema and an example. The application form checks supplied RDF terms
+against direct property constraints and prepares a dry run for `assert_facts`.
+The normal assertion path retains responsibility for write permission,
+provenance, full guard validation and approval. Catalog discovery skips
+property expansion. The selected class's paths and constraints are read
+under the caller's cancellation, deadline and memory allowance. Optional
+properties without a valid ground example are omitted.
+
+The transfer checks apply both to a queue's recorded owner on any target
+and to a reviewed principal publishing an intermediate branch to `main`.
+HTTP and MCP repeat the checks immediately before publication.
+
+The explore profile adds `impact_analysis`, `recommend` and `explain_path`.
+The component reads share a snapshot, grant, cancellation flag, deadline and
+result budget. Query authorization precedes history resolution. A path
+visit limit marks just that component and preserves completed results with
+`status` set to `partial`. Recommendations use stored vectors and retain
+full identifiers when searching for connections. The
+[agent memory guide](../../ai/README.md#agent-memory) maps the CLI, Python,
+Node and HTTP operations. Python and Node use the existing dataset handle,
+including its transaction and close checks.
+
+The [shared request fixture](../../../testsuite/memory/demo21-core.json)
+replays entity resolution, a template, preview, retry and cited recall.
+Authenticated tests also exercise hidden data, queue handoff and approval,
+discarded scratch changes and historical reads. The release replay covers 200
+episodes across 12 releases, 30 property additions, 20 corrections and a
+withdrawal. It uses no model provider. Framework adapters and A2A skills belong
+to item 468. The JVM binding is outside this core phase.

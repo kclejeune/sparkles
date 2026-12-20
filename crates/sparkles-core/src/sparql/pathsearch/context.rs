@@ -16,7 +16,7 @@ use super::dijkstra::{
 use super::{
     Bans, BidiWeightedAllJob, BoundedTreeOutcome, ChargedPatternEdges, ChargedTree, Cost,
     DegreeCount, Direction, Edge, Found, HbMap, HbSet, PathSearchSpec, PrefixCost, Side, Step,
-    TreePathIter, bad, degree_count, hb_growth_for_one, insert_hb_map, map_bytes, push_vec,
+    TreePathIter, degree_count, hb_growth_for_one, insert_hb_map, map_bytes, push_vec,
     scan_lane_charged, vec_bytes,
 };
 use crate::error::Result;
@@ -26,6 +26,7 @@ use sparkles_budget::sizes::vec_grown;
 
 /// Owned, `Send` graph-reading engine shared across all streaming path-search jobs.
 pub(super) struct SearchContext {
+    typed_path_limits: bool,
     dedup: bool,
     succ: Vec<Side>,
     pred: Vec<Side>,
@@ -194,6 +195,7 @@ impl SearchContext {
             Some(_) => degree_count(ctx, &spec.graph)?,
         };
         let search = Self {
+            typed_path_limits: ctx.typed_path_limits,
             dedup: spec.graph.multi(),
             succ,
             pred,
@@ -243,10 +245,7 @@ impl SearchContext {
         self.visited = v;
         self.visited_total += n;
         if v > spec.max_visited {
-            return Err(bad(format!(
-                "a search visited more than {} nodes; raise path:maxVisited, lower path:maxLength or add predicates",
-                spec.max_visited
-            )));
+            return Err(super::visit_limit(spec.max_visited, self.typed_path_limits));
         }
         Ok(())
     }

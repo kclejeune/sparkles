@@ -18,7 +18,7 @@ pub use assert::{date_time, now_ms, principal_iri};
 mod brief;
 pub mod check;
 mod diagnose;
-mod evidence_budget;
+pub(super) mod evidence_budget;
 pub mod inbox;
 pub mod ingest;
 pub mod link;
@@ -131,7 +131,11 @@ impl Reader {
         Ok(opts)
     }
 
-    fn execute(&self, q: &str, mut opts: QueryOptions) -> Result<sparql::QueryResult, Error> {
+    pub(super) fn execute(
+        &self,
+        q: &str,
+        mut opts: QueryOptions,
+    ) -> Result<sparql::QueryResult, Error> {
         match &self.source {
             ReaderSource::Snapshot(snap) => sparql::query(snap.clone(), q, &opts),
             ReaderSource::Evidence { view, ds } => {

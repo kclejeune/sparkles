@@ -360,6 +360,10 @@ pub fn all_tools() -> Vec<&'static str> {
         v.push("ontology_dl_query");
         v.push("ontology_parse");
     }
+    v.extend(super::composite::NAMES);
+    if cfg!(feature = "shacl") {
+        v.push("shape_template");
+    }
     v.extend(super::evidence::NAMES);
     v.extend(super::catalog::READ);
     v.extend(super::catalog::WRITE);
@@ -1326,6 +1330,7 @@ pub fn tools(cfg: &McpConfig) -> Vec<ToolDef> {
         ),
     ]
     .into_iter()
+    .chain(super::composite::definitions(cfg))
     .chain(super::evidence::tool_defs(cfg))
     .chain(ontology_tools(cfg))
     .chain(super::memory::assert_tool(cfg))

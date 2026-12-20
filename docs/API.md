@@ -13479,7 +13479,7 @@ sparkles mcp --url URL [--token TOKEN] [--insecure-http]
 | `--query-memory-mb N` | `2048` | Memory budget of every call's queries. `0` means unlimited. |
 | `--max-rows N` | `200000000` | Rows of any intermediate result. |
 | `--max-rows-produced N` | `0` | Rows that all the operators of a call's query produce together. `0` means unlimited. |
-| `--mcp-max-rows N` / `--mcp-max-bytes N` | `1000` / `1048576` | Largest `maxRows` / `maxBytes` of `sparql_query`. `--mcp-max-bytes` also bounds compact structured content for `link_entities` with evidence. |
+| `--mcp-max-rows N` / `--mcp-max-bytes N` | `1000` / `1048576` | Largest `maxRows` / `maxBytes` of `sparql_query`. `--mcp-max-bytes` also bounds structured content for templates, composite tools and `link_entities` with evidence. |
 | `--max-concurrent N` | `4` | Tool calls running at once. Further calls wait, and their timeout runs while they wait. |
 | `--allow-update` | off | Offers `sparql_update` and opens the databases for writing. Without it the process never writes. |
 | `--no-scratch-expiry` | off | With `--allow-update`, the session otherwise deletes the idle scratch branches of every dataset whose `memory.scratchBranches.ttl` is set, once when it opens the databases and every ten minutes after that (see [Memory writes](#memory-writes)). The flag turns that off for the session. |
@@ -13596,8 +13596,8 @@ profiles are defined in one table of the server.
 | Profile | Tools |
 |---|---|
 | `all` | Every tool. |
-| `explore` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `describe_resource`, `find_paths`, `graph_algorithm`, `list_commits`, `list_changes`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `community_reports`, `why_empty`, `ask`, `share_query`, `explain_inference`, `graphql_query`, `ontology_entities`, `ontology_entity`, `ontology_dl_query` and `ontology_parse`. |
-| `memory` | `list_datasets`, `describe_schema`, `sparql_query`, `describe_resource`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `link_entities`, `recall`, `community_reports`, `read_chunks`, `list_sources`, `ingest_profile`, `assert_facts`, `register_source`, `propose_claims`, `withdraw_claims`, `resolve_evidence` and `find_evidence_dependents`. |
+| `explore` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `describe_resource`, `impact_analysis`, `recommend`, `explain_path`, `find_paths`, `graph_algorithm`, `list_commits`, `list_changes`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `community_reports`, `why_empty`, `ask`, `share_query`, `explain_inference`, `graphql_query`, `ontology_entities`, `ontology_entity`, `ontology_dl_query` and `ontology_parse`. |
+| `memory` | `list_datasets`, `describe_schema`, `sparql_query`, `describe_resource`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `shape_template`, `link_entities`, `recall`, `community_reports`, `read_chunks`, `list_sources`, `ingest_profile`, `assert_facts`, `register_source`, `propose_claims`, `withdraw_claims`, `resolve_evidence` and `find_evidence_dependents`. |
 | `admin` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `list_commits`, `list_changes`, `validate_shacl`, `validate_shex`, `format`, `lint`, `ontology_axioms`, `ontology_entities`, `ontology_entity`, `ontology_classify`, `ontology_dl_query`, `ontology_parse`, `entailment_diff`, `review_claims`, `resolve_identities`, `sparql_update`, the branch tools and the resource catalog tools. |
 
 The resource catalog tools are `catalog_sources`, `catalog_plan`, `catalog_harvest`,
@@ -13668,6 +13668,9 @@ configured model providers. The common arguments are:
 | `sparql_query` | `query` (required), `format` (`table`\|`json`), `maxRows` (100), `maxBytes` (65536), `maxTermChars` (500), `offset`, `cursor`, `exactTotal` (false), `timeoutSeconds` (30), `reasoningProfile`, `maxDerived` | One text block: a table or a JSON document (below). No `structuredContent`. `reasoning` also takes the [query-time reasoning](#query-time-reasoning) modes, as the next paragraph explains. |
 | `explain_query` | `query` (required), `includeAlgebra`, `profile`, `notes`, `timeoutSeconds`, `useServerModel`, `reasoningProfile`, `maxDerived` | `{dataset, commit, queryType, estimatedRows, plan, planTruncated?, algebra?, warnings: [{code, message}]}`. `plan` has one line per operator, `<operator> <description> est=<rows> [<columns>]`, indented by depth. With `profile: "run"`, the query runs read-only under `timeoutSeconds` (30 by default), its rows are counted in `rows` without being returned, and a run that a budget stopped is explained from its partial plan with the budget in `error`. With `notes: true`, each line starts with the node id and adds `act=` and `ms=` after a run, and the result adds `nodes`, `notes` and `asks` as `POST /{ds}/sparql/explain` defines them, with `source: "template"`. The tool never calls the server's model providers unless `useServerModel` is `true`, which needs the `serverModels` permission and fails with `server-model-not-allowed` otherwise. Its prose then replaces `asks` and the notes' text with `source: "model"`, and its tokens are charged to the caller. The warnings are `unknown-term` (a constant IRI or literal of a triple pattern that the dataset does not contain), `no-limit` (no top-level LIMIT, and over 10,000 rows estimated), `large-estimate` (an intermediate result over 50M rows) and `service-disabled`. For a caller whose graph grants or triple protections hide data, `unknown-term` looks terms up in the caller's view, so a term that occurs only in hidden data is reported as an absent one is. Such a caller sees no estimates, so `estimatedRows` is `null`, the plan shows `est=?`, there is no `large-estimate`, and `no-limit` applies to every query without a LIMIT. |
 | `describe_resource` | `iri` (required), `direction` (`both`\|`outgoing`\|`incoming`), `maxTriples` (50 per direction, ≤ 500), `lang` (`en`), `mode` (`cbd`\|`scbd`\|`outgoing`) | `{dataset, commit, iri, exists, label?, types, outgoing?, incoming?, description?, prefixes}`. Each side is `{total, predicates: [{p, count}], predicatesTotal, triples: [{p, o, oLabel?}` or `{s, sLabel?, p}], truncated}`. Triples are sampled round-robin by predicate, so a hub's largest predicate does not hide the others. With `mode`, `description` is `{mode, triples: ["s p o"], truncated}`: the resource's [DESCRIBE](#describe) in that mode, at most `maxTriples` triples. |
+| `impact_analysis` | `source`, optional `predicates` and `limit` | The result combines breadth-first reachability with supporting shortest paths in the default graph. |
+| `recommend` | `source`, `vectorPredicate`, optional `predicates` and `limit` | Each recommendation pairs a cosine similarity hit with a path search in either direction. |
+| `explain_path` | `source`, `target`, optional `graph`, `predicates` and `limit` | The result gives shortest paths and their ordered edges in each direction. |
 | `find_paths` | `source` and `target` (IRIs; at least one), `predicates` (≤ 20 IRIs; default all), `algorithm` (`shortest`\|`allShortest`\|`kShortest`\|`all`), `direction` (`forward`\|`backward`\|`both`), `minLength`, `maxLength`, `k`, `limit` (10, ≤ 100), `maxVisited`, `excludePredicates` (≤ 20 IRIs, not with `predicates`), `maxDegree`, `weight` (an IRI), `defaultWeight`, `graph` (`default` or a named graph IRI), `timeoutSeconds` (30) | `{dataset, commit, algorithm, paths: [{source, target, length, cost, edges: ["s p o"]}], limited, edgesTruncated, prefixes}`: a [path search](#path-search) as `SERVICE path:search` runs it. With one end, the paths to or from every node it connects to, at most `limit`. At most 2000 edges are returned in all. A malformed search is `syntax`, with the `path:search` message. |
 | `graph_algorithm` | `algorithm` (required), `projection` (a stored projection) or `predicates` (≤ 20), `direction`, `nodeClasses` and `weight`, `params` (the algorithm's parameters by name), `limit` (20, ≤ 100), `timeoutSeconds` (30) | `{dataset, commit, algorithm, columns, rows: [[…]], limited, summary, prefixes}`: a [graph algorithm](#graph-algorithms) as `SERVICE algo:<name>` runs it, with the best `limit` rows by the algorithm's main measure and the statistics of the run. Numbers are numbers and other terms are compact strings. The tool never writes results back. |
 | `list_commits` | `limit` (10, ≤ 100), `before` | `{dataset, head, firstRetained, complete, commits: [{seq, timestamp, kind, inserted, deleted, quads}], next: {before} \| null, readable: [{from, to}], snapshots: [{name, commit}]}`. `readable` lists the commits whose state `at` and `atCommit` can read, and `snapshots` the 20 newest named snapshots. |
@@ -13677,6 +13680,7 @@ configured model providers. The common arguments are:
 | `similar_entities` | `predicate` (required), exactly one of `entity` (an IRI with one stored vector under `predicate`) and `vector` (1–16384 numbers), `k` (10, ≤ 100), `metric` (`cosine`\|`dot`\|`euclidean`), `excludeSelf` (true), `withLabels` (true) | `{dataset, commit, metric, higherIsBetter, hits: [{iri, score, label?}], prefixes}`: an exact `spk:vectorSearch` over the stored `spk:vector` literals. The tool never computes embeddings. `no-vectors` when the predicate has none, the dimensions differ, or the entity has no vector. |
 | `check_query` | `query` (required, ≤ 65536 characters), `explain` (false), `maxSuggestions` (3, ≤ 10), `terms` (false), `timeoutSeconds` (30) | `{dataset, commit, ok, issues: [{code, severity, message, term?, line?, column?, suggestions?: [{term, label?, count, why}]}], estimatedRows?, terms?, prefixes}`. With `terms`, `terms` lists every constant IRI of the query as `{term, iri, kind, label?, count?, types?, occurs}`, where `kind` is `class`, `property` or `entity` and `occurs` is `null` when the check did not look the term up. The query is parsed and compared with the caller's view without running it. The errors are `syntax` (with line and column), `not-a-query` (an update), `unknown-predicate` and `unknown-class`. The warnings are `unknown-term`, `class-mismatch`, `datatype-mismatch`, `language-tag` and `unbound-projection`, and with `explain` also `no-limit` and `large-estimate` and the plan's `estimatedRows`, which is left out when the caller's view hides the estimates. `ok` is false only when an issue is an error. A suggestion's `why` is `same-local-name`, `edit-distance` or `label` for an unknown term, `class-profile`, `datatype` or `language-tag` for a mismatch, and `same-name`, `namespace` or `edit-distance` for an undefined prefix. |
 | `similar_queries` | `question` (required, ≤ 2000 characters), `k` (5, ≤ 20), `withText` (true), `embeddingIndex` (a vector index name), `timeoutSeconds` (30) | `{dataset, queries: [{name, tool?, description?, score, matchedBy, parameters: [{name, type, required, description?}], questions?, query?}], ranking, prefixes}`. The [stored queries](#stored-queries) the caller may run whose `mcp` is not `false`, ranked by BM25 over their description, parameters, the words of their IRIs and their `questions`. When the dataset has one vector index whose provider embeds query text, or `embeddingIndex` names one, the cosine similarity of embeddings is fused with BM25 by reciprocal rank (k = 60) and `ranking` is `hybrid`. If the provider fails, the ranking falls back to `text`. `tool` is the query's MCP tool name. |
+| `shape_template` | Optional `shapesGraph`, `class`, `subject`, `graph` and `values` | The result lists visible classes, describes an assertion template or fills a dry-run assertion. |
 | `link_entities` | `mentions` (required, 1–20 of `{text (≤ 200 characters), types? (≤ 5 class IRIs), context? (≤ 500 characters)}`), `k` (5, ≤ 20), `labelPredicates` (≤ 20 IRIs, by default the label predicates of `describe_resource` and `skos:altLabel`), `graphs` (≤ 20 IRIs or `default`), `vectors` (true; false leaves the vector index out, so nothing is embedded), `evidence` (false), `popularity` (false), `timeoutSeconds` (30) | `{dataset, commit, mentions: [{text, verdict, candidates: [{iri, label?, altLabels?, types, score, typeMatch, matchedBy, sameAs?, triples, uses?}]}], search: {text, vector}, prefixes}`. Candidates come from exact label matches, labels equal after case folding and collapsing white space, `text:query` over the label predicates the full-text index covers, and `spk:vectorSearch` with the mention and its context on a vector index that embeds labels. `verdict` is `exact`, `ambiguous`, `candidates` or `none`, and it is advice. Candidates of a type in `types`, or of a subclass, come first. `triples` holds up to 5 sampled outgoing triples, and `sameAs` the other candidates linked by `owl:sameAs` or `skos:exactMatch`. With `popularity: true`, label matches of the same kind are ordered by how many triples of the caller's view name each one as their object, counted up to 2000, and each label match reports that count as `uses`. The verdict does not change. `search` says which indexes took part. With `evidence: true`, each mention adds version 1 evidence with `observedCandidates`, `poolTruncated`, `displayTruncated`, `exactStringLabelsComplete`, `typeHintLookupComplete`, `normalizedLabelsComplete` and `candidateUniverseComplete`. Each displayed candidate adds version 1 evidence with its full `iri`, up to 20 retained named `types`, `typesComplete`, up to 20 retained non-vector literal `labels` as `{predicate, term}`, and `labelsComplete`. Evidence type and predicate IRIs and escaped literal terms are unabridged. Completeness concerns the same snapshot and caller's query view, within the requested label predicates and graph selection. A cap, RDFS-on-read expansion or an unproven language/view scope gives incomplete evidence. Evidence-enabled structured content over `--mcp-max-bytes` is refused with `budget-result-bytes`, before MCP adds mirrored text and its envelope. The normalized and complete-universe flags are always false for the bounded searches, so this evidence never establishes unique intent. |
 | `recall` | `query` (≤ 2000 characters) or `seeds` (≤ 20 IRIs) or both, `types` (≤ 5 class IRIs), `graphs` (≤ 20 IRIs or `default`), `hops` (1, ≤ 2), `seedLimit` (10, ≤ 50), `maxTriples` (150, ≤ 1000), `maxBytes` (32768, ≤ `--mcp-max-bytes`), `includeSuperseded` (false), `statuses` (both), `unreviewedWeight` (0.7), `recency` (a half-life such as `90d`), `communities` (false), `communityLevel` (the finest), `format` (`text`\|`json`), `timeoutSeconds` (30) | One text block: the facts around the seeds with their citations, described below. No `structuredContent`. |
 | `community_reports` | `query` (≤ 2000 characters), `level` (the finest level with at most 100 reports), `reviewedOnly` (false), `limit` (10, ≤ 100), `findings` (true), `reviewPolicy` (a review policy name), `matchingPolicy` (a matching policy name), `timeoutSeconds` (30) | `{dataset, available, reason?, message?, reportsGraph, level, levels: [{level, reports}], ranking, stale, reviewPolicy?, resolution?, reports: [{iri, community, level, title, summary, status, rating, memberCount, score?, reviewPolicy?, identities?, findings: [{iri, text, cites, about?, claims?, decisions?}]}]}`, described below. |
@@ -13710,6 +13714,57 @@ configured model providers. The common arguments are:
 Every tool except `sparql_query`, `graphql_query` and `recall` declares an
 `outputSchema` and returns `structuredContent` plus the same object as one compact JSON
 text block. `tools/list` has the complete JSON Schemas.
+
+**Composite reads.** The three exploration tools share one snapshot, caller view and
+deadline across their component reads. Each accepts `branch`, `atCommit` or `at`,
+`reasoning` and `timeoutSeconds`. The default `limit` is 5 and the maximum is 20,
+subject to the server's row limit. Up to 20 predicate IRIs select edges to follow.
+The result gives the dataset, commit and a `status` of `complete` or `partial`.
+Query authorization on the selected branch precedes historical lookup.
+A hit or path limit can make the answer partial. Each path search visits at
+most 100,000 nodes. A search that reaches this bound returns an empty path
+list with `limited` and `visitLimitReached` set to true and `maxVisited`
+set to the bound. Other components and ranked hits remain in the result.
+Cancellation, timeout and memory exhaustion fail the entire call.
+An empty connection means the
+search found no visible path within its bounds. `recommend` uses stored vectors
+and calls no model. Disabling a component tool also disables its compositions.
+
+**Shape templates.** The SHACL build reads the configured write guard by default.
+An explicit `shapesGraph` selects a named graph IRI or `default` with at most
+4096 triples. The caller needs both query and information access to the shapes.
+A hidden graph and a missing graph both give `template-unavailable`. A view that
+filters individual triples cannot supply a complete shape. Discovery reads
+only class targets. An explicit graph supplies the selected class's static
+template constraints without compiling executable rules or validators.
+Path expansion and constraint extraction share the request's memory and
+time limits. Examples omit optional properties without a valid ground value.
+
+Omit `class` to list target classes. Supply a class to get `constraints`, a JSON
+Schema for the assertion envelope and predicate counts, and an `example`.
+To fill the template, also supply the subject IRI, destination graph IRI and a
+map from predicate IRIs to arrays of RDF terms. For example, the following
+request uses the [Demo 2.1 fixture](../testsuite/memory/demo21-core.json).
+
+```json
+{
+  "shapesGraph": "urn:x-sparkles:demo:agent-memory:graph:entities",
+  "class": "urn:e4:Project",
+  "subject": "urn:e4:ledger",
+  "graph": "urn:e4:session",
+  "values": { "urn:e4:instruction": ["\"Review deployment\""] }
+}
+```
+
+The tool checks simple predicate paths, counts, datatypes and node kinds and
+returns `assertion` with `dryRun: true`. It adds the class membership itself.
+The draft holds at most 500 facts. Complex paths appear in `otherPaths`.
+Each property's `other` list names additional constraint components by IRI.
+The template reports these components without running their validators.
+A template does not install a guard or certify full SHACL conformance.
+Add an `idempotencyKey`, preview through `assert_facts` and submit again with
+`dryRun: false` and the preview's `head` as `ifHead`. The usual write grants,
+guards and review policy apply at that step.
 
 **Recall.** `recall` takes its seeds from `seeds`, in the order given, and then from a
 search for `query`. The search fuses the best hits of `text:query` over the full-text
@@ -14266,7 +14321,7 @@ five-second attempt.
 | `--mcp-scratch-branch-ttl DURATION` | off | Deletes scratch branches idle for longer than the duration, in every dataset whose `memory.scratchBranches.ttl` does not say otherwise (see [Memory writes](#memory-writes)). |
 | `--mcp-allow-service` | off | Allows `SERVICE` in MCP queries. `--no-service` still wins, and with auth the caller needs `federate`. |
 | `--mcp-dataset PATTERN` | all | The datasets MCP may show, by name or `*` pattern (repeatable). Permissions still apply within them. |
-| `--mcp-max-rows N` / `--mcp-max-bytes N` | `1000` / `1048576` | Largest `maxRows` / `maxBytes` of `sparql_query`. `--mcp-max-bytes` also bounds compact structured content for `link_entities` with evidence. |
+| `--mcp-max-rows N` / `--mcp-max-bytes N` | `1000` / `1048576` | Largest `maxRows` / `maxBytes` of `sparql_query`. `--mcp-max-bytes` also bounds structured content for templates, composite tools and `link_entities` with evidence. |
 | `--mcp-query-memory-mb N` | `2048` | Memory budget of a call's queries. `--query-memory-mb` caps it. |
 | `--mcp-max-concurrent N` | `4` | Tool calls running at once. Further calls wait, and their timeout runs while they wait. |
 | `--mcp-disable-tool NAME` | | Does not offer the tool (repeatable). |
@@ -14542,6 +14597,11 @@ in the view, because the data then has no answer. It is `unknown` otherwise.
   "prefixes": { "ex": "http://example.org/ontology#", "foaf": "http://xmlns.com/foaf/0.1/" }
 }
 ```
+
+**`POST /{ds}/memory/link`** and **`POST /{ds}/memory/template`** run
+`link_entities` and `shape_template` with the dataset from the path. The JSON
+body accepts the same arguments as the tool except `dataset`. An optional
+`branch` in the body selects a branch. Both routes return structured JSON.
 
 **`POST /{ds}/recall`** runs `recall` in its JSON format, for the memory browser of the
 UI. `format` may be left out or set to `json`. The answer is the JSON form described
@@ -15057,7 +15117,13 @@ With `conversationFacts: "review"` for an agent in the memory settings, an
 `assert_facts` call of that agent on `main` runs on its branch `proposals.{agent}.inbox`
 instead, which is created when needed. The result names the branch and carries a
 `notice`, and `main` is unchanged. The agent is matched by the caller's user name or
-one of its roles.
+one of its roles. The queue creator and principals matching its recorded agent
+cannot fork the queue or merge or cherry-pick it into another branch, even
+after the review policy is removed. A principal subject
+to either conversation or SPARQL review cannot publish changes into `main`,
+including changes staged on an ordinary scratch branch, or transfer a queue
+to another branch. A separate reviewer with the appropriate grants previews
+and publishes the change.
 
 When every error of an `assert_facts` call is `possible-duplicate` and the client uses
 the protocol revision `2026-07-28` and declares elicitation, the call answers

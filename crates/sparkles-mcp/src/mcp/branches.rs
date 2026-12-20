@@ -232,8 +232,7 @@ impl McpServer {
     /// The datasets `p` may read on some branch, in name order.
     pub(super) fn visible_any_branch(&self, p: &Principal) -> Vec<Arc<Dataset>> {
         let unbranched = p.clone().on_branch(None);
-        self.state
-            .datasets()
+        self.tool_datasets()
             .values()
             .filter(|ds| {
                 let patterns = &self.shared.cfg.datasets;
@@ -279,6 +278,13 @@ impl McpServer {
         let main = self.main_dataset(p, name)?;
         if p.level(&main.name).is_none() {
             return Err(no_such_branch(b));
+        }
+        if self.embedded.is_some() {
+            return main
+                .dataset
+                .branch(b)
+                .map(|ds| super::embedded::wrap(ds, Some(&main)))
+                .map_err(|e| store_error(e, "branch"));
         }
         self.state
             .branch_dataset(&main, b)
@@ -653,6 +659,26 @@ impl Tools<'_> {
         }
         // names and marks change only under the lock the expiry deletes under
         let _marks = crate::assist::SCRATCH_MARKS.lock();
+        // Forking exports the source history just like a merge. Check the
+        // live mark while the source name and ownership are stable.
+        if o.from != MAIN {
+            let source = ds.store.branch_info(&o.from).map_err(|e| {
+                actor.failed_branch("branch_created", Some(&ds.name), &name, e.code());
+                store_error(e, rid)
+            })?;
+            crate::assist::check_review_transfer(
+                &self.server.state,
+                &ds,
+                &p,
+                &o.from,
+                source.scratch.as_ref(),
+                false,
+            )
+            .map_err(|(status, code, msg)| {
+                actor.failed_branch("branch_created", Some(&ds.name), &name, code);
+                ToolError::new(code, status, msg)
+            })?;
+        }
         ds.store.create_branch(&name, &o).map_err(|e| {
             actor.failed_branch("branch_created", Some(&ds.name), &name, e.code());
             store_error(e, rid)
@@ -752,12 +778,15 @@ impl Tools<'_> {
             .store
             .branch_info(&source)
             .map_err(|e| store_error(e, rid))?;
-        // C33 approval queue (P1-1): enforce reviewer eligibility before publishing to main
-        // so a reviewed principal cannot self-approve its own queued update.
-        if target == MAIN {
-            crate::assist::check_publish_to_main(&self.server.state, &ds, &p, Some(&source_info))
-                .map_err(|(status, code, msg)| ToolError::new(code, status, msg))?;
-        }
+        crate::assist::check_review_transfer(
+            &self.server.state,
+            &ds,
+            &p,
+            &source,
+            source_info.scratch.as_ref(),
+            target == MAIN,
+        )
+        .map_err(|(status, code, msg)| ToolError::new(code, status, msg))?;
         let restricted = p.restricted(&sq) || p.restricted(&tq);
         let deadline = self.call.arrived + timeout;
         let mut o = MergeOptions {
@@ -809,7 +838,7 @@ impl Tools<'_> {
         // (preventing rename to an unreadable name), scratch handoff membership, and
         // reviewer eligibility on main under `metadata_publish_gate.read()` right before
         // publication (and before returning dry-run previews).
-        if restricted || target == MAIN {
+        {
             let check_ds = ds.clone();
             let check_st = self.server.state.clone();
             let check_principal = p.clone();
@@ -840,38 +869,21 @@ impl Tools<'_> {
                         "scratch branch authorization was revoked before merge publication".into(),
                     ));
                 }
-                if check_main {
-                    let settings = crate::assist::try_memory_settings(&check_st, &check_ds)
-                        .map_err(|msg| {
-                            Error::invalid(format!("cannot enforce sparqlUpdates policy: {msg}"))
-                        })?;
-                    if crate::assist::matched_agent_policy(&check_principal, &settings, |a| {
-                        a.sparql_updates == crate::assist::ConversationFacts::Review
-                    })
-                    .is_some()
-                    {
-                        return Err(Error::NotPermitted(
-                            "sparqlUpdates review policy requires another reviewer to merge into main"
-                                .into(),
-                        ));
+                crate::assist::check_review_transfer(
+                    &check_st,
+                    &check_ds,
+                    &check_principal,
+                    &live_name,
+                    scratch.as_ref(),
+                    check_main,
+                )
+                .map_err(|(status, _, msg)| {
+                    if status == 403 {
+                        Error::NotPermitted(msg)
+                    } else {
+                        Error::invalid(msg)
                     }
-                    if let Some(s) = &scratch
-                        && let Some(q) = &s.review_queue
-                        && q.kind == "sparqlUpdates"
-                        && q.target == MAIN
-                        && !check_principal.is_local()
-                        && (s.creator == check_principal.id()
-                            || crate::assist::principal_matches_agent_key(
-                                &check_principal,
-                                &q.agent,
-                            ))
-                    {
-                        return Err(Error::NotPermitted(
-                            "another reviewer must approve and merge this review queue into main"
-                                .into(),
-                        ));
-                    }
-                }
+                })?;
                 #[cfg(test)]
                 {
                     let hook = BEFORE_MERGE_PUBLISH

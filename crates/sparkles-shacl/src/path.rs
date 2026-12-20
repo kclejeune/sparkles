@@ -35,16 +35,26 @@ impl PropertyPath {
         node: &Term,
         deadline: Option<Instant>,
     ) -> Result<PropertyPath> {
-        Self::parse(g, node, 0, deadline)
+        Self::parse(g, node, 0, deadline, &|_| Ok(()))
     }
 
-    fn parse(
+    pub(crate) fn parse(
         g: &G<'_>,
         node: &Term,
         depth: usize,
         deadline: Option<Instant>,
+        charge: &crate::constraints::Charge<'_>,
     ) -> Result<PropertyPath> {
         crate::data::check_deadline(deadline)?;
+        // Repeated references in a small RDF graph can expand exponentially.
+        // Charge each occurrence before allocating the expanded path.
+        charge(
+            2 * size_of::<PropertyPath>() as u64
+                + match node {
+                    Term::NamedNode(n) => n.as_str().len() as u64,
+                    _ => 0,
+                },
+        )?;
         if depth > 64 {
             bail!("property path nested too deeply at {node}");
         }
@@ -55,20 +65,26 @@ impl PropertyPath {
             Term::BlankNode(_) => {}
         }
         if g.has(node, rdf::FIRST) {
-            let items = g.list(node, deadline)?;
+            let items = g.list_controlled(node, deadline, charge)?;
             if items.len() < 2 {
                 bail!("a sequence path needs at least two members: {node}");
             }
             return Ok(PropertyPath::Sequence(
                 items
                     .iter()
-                    .map(|i| Self::parse(g, i, depth + 1, deadline))
+                    .map(|i| Self::parse(g, i, depth + 1, deadline, charge))
                     .collect::<Result<_>>()?,
             ));
         }
         let one = |p| -> Result<Option<Box<PropertyPath>>> {
             match g.object(node, p) {
-                Some(t) => Ok(Some(Box::new(Self::parse(g, &t, depth + 1, deadline)?))),
+                Some(t) => Ok(Some(Box::new(Self::parse(
+                    g,
+                    &t,
+                    depth + 1,
+                    deadline,
+                    charge,
+                )?))),
                 None => Ok(None),
             }
         };
@@ -76,14 +92,14 @@ impl PropertyPath {
             return Ok(PropertyPath::Inverse(p));
         }
         if let Some(l) = g.object(node, sh::ALTERNATIVE_PATH) {
-            let items = g.list(&l, deadline)?;
+            let items = g.list_controlled(&l, deadline, charge)?;
             if items.len() < 2 {
                 bail!("an alternative path needs at least two members: {node}");
             }
             return Ok(PropertyPath::Alternative(
                 items
                     .iter()
-                    .map(|i| Self::parse(g, i, depth + 1, deadline))
+                    .map(|i| Self::parse(g, i, depth + 1, deadline, charge))
                     .collect::<Result<_>>()?,
             ));
         }

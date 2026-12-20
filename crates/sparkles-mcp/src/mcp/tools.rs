@@ -60,13 +60,14 @@ pub fn run(
     }
     // the tools that change a review inbox count it again when they succeed (never on dryRun)
     let dry_run = args.get("dryRun") == Some(&Value::Bool(true));
-    let inbox = (!dry_run && INBOX_TOOLS.contains(&name)).then(|| {
+    let inbox = (server.embedded.is_none() && !dry_run && INBOX_TOOLS.contains(&name)).then(|| {
         args.get("dataset")
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    let bound_evidence =
-        name == "link_entities" && args.get("evidence") == Some(&Value::Bool(true));
+    let bound_evidence = super::composite::NAMES.contains(&name)
+        || name == "shape_template"
+        || name == "link_entities" && args.get("evidence") == Some(&Value::Bool(true));
     let out = if name == "assert_facts" {
         t.assert_facts_with_binding(args, held.as_ref().map(|r| &r.binding))
     } else {
@@ -172,6 +173,9 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
         "sparql_query" => t.sparql_query(args),
         "explain_query" => t.explain_query(args),
         "describe_resource" => t.describe_resource(args),
+        #[cfg(feature = "shacl")]
+        "shape_template" => t.shape_template(args),
+        "impact_analysis" | "recommend" | "explain_path" => t.composite(name, args),
         "find_paths" => t.find_paths(args),
         "graph_algorithm" => t.graph_algorithm(args),
         "list_commits" => t.list_commits(args),
@@ -698,17 +702,25 @@ impl Tools<'_> {
 
     /// [`ToolError`] 403 unless the caller's grants reach the `info` endpoint of `ds`.
     pub(super) fn info_endpoint(&self, ds: &str) -> Result<(), ToolError> {
+        self.read_endpoint(ds, crate::auth::Endpoint::Info)
+    }
+
+    pub(super) fn read_endpoint(
+        &self,
+        ds: &str,
+        endpoint: crate::auth::Endpoint,
+    ) -> Result<(), ToolError> {
         if self
             .call
             .principal
-            .can_at(ds, crate::auth::Endpoint::Info, crate::auth::Level::Read)
+            .can_at(ds, endpoint, crate::auth::Level::Read)
         {
             Ok(())
         } else {
             Err(ToolError::new(
                 "forbidden",
                 403,
-                format!("the info endpoint of /{ds} is not allowed"),
+                format!("the {} endpoint of /{ds} is not allowed", endpoint.as_str()),
             ))
         }
     }
@@ -728,10 +740,47 @@ impl Tools<'_> {
         at: Option<&Value>,
         deadline: Instant,
     ) -> Result<Arc<Snapshot>, ToolError> {
+        // Embedded calls have no server pin table. Resolve directly under
+        // the request controls, including the wait for a concurrent writer.
+        if self.server.embedded.is_some()
+            && let Some(at) = selector(at_commit, at)?
+        {
+            let ctx = self.ctx(
+                &[],
+                deadline
+                    .saturating_duration_since(self.call.arrived)
+                    .as_secs_f64(),
+            );
+            let opts = self
+                .query_options(
+                    &ds.name,
+                    crate::auth::Endpoint::Query,
+                    false,
+                    deadline,
+                    &BTreeMap::new(),
+                )
+                .map_err(|e| ctx.engine(e))?;
+            let controlled = self
+                .call
+                .preparation
+                .as_ref()
+                .ok_or_else(|| ToolError::internal(&self.call.request_id))?
+                .checked_for_query(&opts)
+                .map_err(|e| ctx.engine(e))?;
+            return ds
+                .store
+                .snapshot_at_controlled(&at, &controlled)
+                .map_err(|e| match e {
+                    Error::NotFound(_) | Error::HistoryGone(_) | Error::HistoryUnsupported(_) => {
+                        ToolError::new("unknown-commit", 404, e.to_string())
+                    }
+                    _ => ctx.engine(e),
+                });
+        }
         Ok(self.read_pin(ds, at_commit, at, deadline)?.snap)
     }
 
-    fn read_pin(
+    pub(super) fn read_pin(
         &self,
         ds: &Arc<Dataset>,
         at_commit: Option<u64>,
@@ -877,7 +926,7 @@ impl Tools<'_> {
         }
         // the dataset's query defaults (RDFS on read, the inferred overlay and DESCRIBE),
         // as over HTTP
-        let dataset = self.server.state.datasets().get(ds).cloned();
+        let dataset = self.server.tool_datasets().get(ds).cloned();
         let mut defaults = dataset
             .as_ref()
             .map(|d| d.dataset.query_options())

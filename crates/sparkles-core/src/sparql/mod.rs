@@ -123,6 +123,10 @@ pub use walk::visit_graph_patterns;
 
 #[derive(Clone, Debug, Default)]
 pub struct QueryOptions {
+    /// Return a distinguishable path visit limit to callers composing bounded reads.
+    /// Ordinary SPARQL keeps the invalid-query error for path:maxVisited.
+    #[doc(hidden)]
+    pub typed_path_limits: bool,
     /// Immutable application scalar and aggregate callbacks resolved for this query only.
     pub extensions: Option<Arc<extensions::ExtensionRegistry>>,
     pub timeout: Option<Duration>,
@@ -1309,6 +1313,7 @@ fn make_ctx_input_policy(
     ctx.algo_projections = opts.algo_projections.clone();
     ctx.views = opts.views.clone();
     ctx.extensions = opts.extensions.clone();
+    ctx.typed_path_limits = opts.typed_path_limits;
     if let Some(s) = &opts.service_scope {
         ctx.service_scope = s.clone();
     }

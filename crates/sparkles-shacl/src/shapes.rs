@@ -327,6 +327,8 @@ pub struct Shapes {
     pub(crate) tindex: FxHashMap<Term, Tid>,
     pub(crate) shapes: Vec<Shape>,
     pub(crate) by_node: FxHashMap<Term, ShapeId>,
+    /// Components reported by a draft projection without parsing their validators.
+    pub(crate) template_other: FxHashMap<ShapeId, Vec<NamedNode>>,
     /// blank nodes of this shapes graph are store blank nodes (read via
     /// [`Shapes::from_store`]) and may be matched against data nodes
     pub(crate) bnodes_in_store: bool,
@@ -767,6 +769,15 @@ impl<'g> G<'g> {
 
     /// Elements of an RDF list.
     pub fn list(&self, head: &Term, deadline: Option<Instant>) -> Result<Vec<Term>> {
+        self.list_controlled(head, deadline, &|_| Ok(()))
+    }
+
+    pub(crate) fn list_controlled(
+        &self,
+        head: &Term,
+        deadline: Option<Instant>,
+        charge: &crate::constraints::Charge<'_>,
+    ) -> Result<Vec<Term>> {
         let mut out = Vec::new();
         let mut cur = head.clone();
         let mut seen = FxHashSet::default();
@@ -780,6 +791,7 @@ impl<'g> G<'g> {
             #[cfg(test)]
             compile_control_tests::observe(compile_control_tests::Phase::ReadList);
             crate::data::check_deadline(deadline)?;
+            charge(4 * size_of::<Term>() as u64)?;
             if !seen.insert(cur.clone()) {
                 bail!("cyclic RDF list at {head}");
             }
@@ -913,6 +925,9 @@ const SHAPE_PARAMS: &[NamedNodeRef<'static>] = &[
 ];
 
 pub(crate) struct Parser<'g> {
+    template: Option<&'g crate::constraints::Charge<'g>>,
+    /// Component IRI and required parameter predicates, without validator plans.
+    template_components: Vec<(NamedNode, Vec<NamedNode>)>,
     pub(crate) g: G<'g>,
     pub(crate) out: Shapes,
     pub(crate) gate: bool,
@@ -929,6 +944,8 @@ impl<'g> Parser<'g> {
     pub(crate) fn new(graph: &'g Graph) -> Parser<'g> {
         Parser {
             g: G { g: graph },
+            template: None,
+            template_components: Vec::new(),
             out: Shapes::default(),
             gate: false,
             deadline: None,
@@ -947,6 +964,9 @@ impl<'g> Parser<'g> {
     }
 
     pub(crate) fn check_deadline(&self) -> Result<()> {
+        if let Some(charge) = self.template {
+            charge(0)?;
+        }
         crate::data::check_deadline(self.deadline).map_err(Into::into)
     }
 
@@ -1050,6 +1070,67 @@ impl<'g> Parser<'g> {
         Ok((self.out, expr))
     }
 
+    /// Compile only the class targets and constraints used for drafts. This
+    /// projection never compiles validators, rules or executable expressions,
+    /// and must never be installed as a validation guard.
+    pub(crate) fn template_shapes(
+        graph: &'g Graph,
+        class: Option<&str>,
+        deadline: Instant,
+        charge: &'g crate::constraints::Charge<'g>,
+    ) -> Result<Shapes> {
+        let mut parser = Self::new(graph);
+        parser.deadline = Some(deadline);
+        parser.template = Some(charge);
+        if class.is_some() {
+            parser.read_template_components(charge)?;
+        }
+        let mut seen = FxHashSet::default();
+        for predicate in [sh::TARGET_CLASS, rdf::TYPE] {
+            for t in graph.triples_for_predicate(predicate) {
+                parser.check_deadline()?;
+                let node = Term::from(t.subject.into_owned());
+                if !seen.insert(node.clone()) {
+                    continue;
+                }
+                let mut targets = Vec::new();
+                parser.class_targets(&node, &mut targets)?;
+                if targets.is_empty()
+                    || parser
+                        .g
+                        .is_true_until(&node, sh::DEACTIVATED, parser.deadline)?
+                {
+                    continue;
+                }
+                if let Some(class) = class {
+                    if !targets.iter().any(|t| matches!(t, Target::Class(c) if matches!(parser.out.term(*c), Term::NamedNode(n) if n.as_str() == class))) {
+                        continue;
+                    }
+                    let id = parser.shape(&node)?;
+                    parser.out.shapes[id].targets = targets;
+                } else {
+                    // Catalog discovery needs no property constraints or paths.
+                    charge(size_of::<Shape>() as u64)?;
+                    parser.out.shapes.push(Shape {
+                        node,
+                        path: None,
+                        targets,
+                        deactivated: false,
+                        deactivated_expr: None,
+                        values: None,
+                        default_value: None,
+                        severity: sh::VIOLATION.into_owned(),
+                        messages: Vec::new(),
+                        constraints: Vec::new(),
+                        info: None,
+                    });
+                }
+            }
+        }
+        parser.check_deadline()?;
+        Ok(parser.out)
+    }
+
     pub(crate) fn shape(&mut self, node: &Term) -> Result<ShapeId> {
         self.check_deadline()?;
         if let Some(&i) = self.out.by_node.get(node) {
@@ -1065,12 +1146,21 @@ impl<'g> Parser<'g> {
         if as_subject(node).is_none() {
             bail!("a literal cannot be a shape: {node}");
         }
+        if let Some(charge) = self.template {
+            charge((2 * size_of::<Shape>() + 2 * size_of::<Term>()) as u64)?;
+        }
         let id = self.out.shapes.len();
         let g = self.g;
         let path = match g.object(node, sh::PATH) {
             Some(p) => Some(
-                PropertyPath::from_graph(&g, &p, self.deadline)
-                    .with_context(|| format!("sh:path of shape {node}"))?,
+                PropertyPath::parse(
+                    &g,
+                    &p,
+                    0,
+                    self.deadline,
+                    self.template.unwrap_or(&|_| Ok(())),
+                )
+                .with_context(|| format!("sh:path of shape {node}"))?,
             ),
             None => None,
         };
@@ -1079,7 +1169,11 @@ impl<'g> Parser<'g> {
             Some(Term::NamedNode(n)) => n,
             _ => sh::VIOLATION.into_owned(),
         };
-        let messages = g.literals_until(node, sh::MESSAGE, self.deadline)?;
+        let messages = if self.template.is_some() {
+            Vec::new()
+        } else {
+            g.literals_until(node, sh::MESSAGE, self.deadline)?
+        };
         self.out.shapes.push(Shape {
             node: node.clone(),
             path,
@@ -1094,6 +1188,10 @@ impl<'g> Parser<'g> {
             info: None,
         });
         self.out.by_node.insert(node.clone(), id);
+        if self.template.is_some() {
+            self.out.shapes[id].constraints = self.constraints(node, id)?;
+            return Ok(id);
+        }
         let info = self.info(node)?;
         if !info.is_empty() {
             self.out.shapes[id].info = Some(Box::new(info));
@@ -1174,6 +1272,30 @@ impl<'g> Parser<'g> {
         Ok(info)
     }
 
+    fn class_targets(&mut self, node: &Term, out: &mut Vec<Target>) -> Result<()> {
+        let g = self.g;
+        for t in g.values_until(node, sh::TARGET_CLASS, self.deadline) {
+            self.check_deadline()?;
+            out.push(Target::Class(self.target_iri(
+                node,
+                sh::TARGET_CLASS,
+                t?,
+            )?));
+        }
+        // Implicit class targets can traverse an entire subclass hierarchy.
+        let instance = |class| g.is_instance_with(node, class, || self.check_deadline());
+        if matches!(node, Term::NamedNode(_))
+            && instance(rdfs::CLASS)?
+            && (instance(sh::NODE_SHAPE)? || instance(sh::PROPERTY_SHAPE)?)
+        {
+            let t = self.out.intern(node.clone());
+            if !out.contains(&Target::Class(t)) {
+                out.push(Target::Class(t));
+            }
+        }
+        Ok(())
+    }
+
     fn targets(&mut self, node: &Term) -> Result<Vec<Target>> {
         let mut out = Vec::new();
         let g = self.g;
@@ -1197,28 +1319,7 @@ impl<'g> Parser<'g> {
             }
             out.push(Target::Node(self.out.intern(t)));
         }
-        for t in g.values_until(node, sh::TARGET_CLASS, self.deadline) {
-            out.push(Target::Class(self.target_iri(
-                node,
-                sh::TARGET_CLASS,
-                t?,
-            )?));
-        }
-        // implicit class target: the shape is also an rdfs:Class
-        if matches!(node, Term::NamedNode(_))
-            && self.g.is_instance_until(node, rdfs::CLASS, self.deadline)?
-            && (self
-                .g
-                .is_instance_until(node, sh::NODE_SHAPE, self.deadline)?
-                || self
-                    .g
-                    .is_instance_until(node, sh::PROPERTY_SHAPE, self.deadline)?)
-        {
-            let t = self.out.intern(node.clone());
-            if !out.contains(&Target::Class(t)) {
-                out.push(Target::Class(t));
-            }
-        }
+        self.class_targets(node, &mut out)?;
         for t in g.values_until(node, sh::TARGET_SUBJECTS_OF, self.deadline) {
             out.push(Target::SubjectsOf(self.target_iri(
                 node,
@@ -1251,7 +1352,9 @@ impl<'g> Parser<'g> {
     }
 
     fn shape_list(&mut self, head: &Term) -> Result<Vec<ShapeId>> {
-        let items = self.g.list(head, self.deadline)?;
+        let items =
+            self.g
+                .list_controlled(head, self.deadline, self.template.unwrap_or(&|_| Ok(())))?;
         items.iter().map(|t| self.shape(t)).collect()
     }
 
@@ -1262,14 +1365,132 @@ impl<'g> Parser<'g> {
         }
     }
 
+    /// Identify declared property validators by their parameters only. Do
+    /// not expand the Cartesian product of values or compile their queries.
+    fn read_template_components(&mut self, charge: &crate::constraints::Charge<'_>) -> Result<()> {
+        let g = self.g;
+        let mut seen = FxHashSet::default();
+        for t in g.g.triples_for_predicate(sh::PARAMETER) {
+            self.check_deadline()?;
+            if !seen.insert(t.subject) {
+                continue;
+            }
+            let term = Term::from(t.subject.into_owned());
+            let Term::NamedNode(iri) = &term else {
+                continue;
+            };
+            if iri.as_str().starts_with(crate::vocab::SH_NS)
+                || !g.is_instance_with(&term, sh::CONSTRAINT_COMPONENT, || self.check_deadline())?
+                || ![sh::PROPERTY_VALIDATOR, sh::VALIDATOR].iter().any(|&p| {
+                    g.object(&term, p)
+                        .is_some_and(|v| g.has(&v, sh::ASK) || g.has(&v, sh::SELECT))
+                })
+            {
+                continue;
+            }
+            let mut required = Vec::new();
+            for parameter in g.values_until(&term, sh::PARAMETER, self.deadline) {
+                self.check_deadline()?;
+                let parameter = parameter?;
+                if !g.is_true_until(&parameter, sh::OPTIONAL, self.deadline)? {
+                    let Some(Term::NamedNode(path)) = g.object(&parameter, sh::PATH) else {
+                        bail!("parameter {parameter} of {term} has no IRI sh:path");
+                    };
+                    charge(64 + path.as_str().len() as u64)?;
+                    required.push(path);
+                }
+            }
+            self.template_components.push((iri.clone(), required));
+        }
+        Ok(())
+    }
+
+    /// Keep the same component IRIs as a compiled guard, without building
+    /// regular expressions, value lists, nested validators or executable plans.
+    fn template_other(
+        &self,
+        node: &Term,
+        charge: &crate::constraints::Charge<'_>,
+    ) -> Result<Vec<NamedNode>> {
+        let g = self.g;
+        let mut other = Vec::new();
+        let mut add = |component: NamedNodeRef<'_>| -> Result<()> {
+            charge(128 + component.as_str().len() as u64)?;
+            other.push(component.into_owned());
+            Ok(())
+        };
+        for (predicate, component) in [
+            (sh::MIN_EXCLUSIVE, sh::MIN_EXCLUSIVE_CC),
+            (sh::MIN_INCLUSIVE, sh::MIN_INCLUSIVE_CC),
+            (sh::MAX_EXCLUSIVE, sh::MAX_EXCLUSIVE_CC),
+            (sh::MAX_INCLUSIVE, sh::MAX_INCLUSIVE_CC),
+            (sh::MIN_LENGTH, sh::MIN_LENGTH_CC),
+            (sh::MAX_LENGTH, sh::MAX_LENGTH_CC),
+            (sh::PATTERN, sh::PATTERN_CC),
+            (sh::LANGUAGE_IN, sh::LANGUAGE_IN_CC),
+            (sh::EQUALS, sh::EQUALS_CC),
+            (sh::DISJOINT, sh::DISJOINT_CC),
+            (sh::LESS_THAN, sh::LESS_THAN_CC),
+            (sh::LESS_THAN_OR_EQUALS, sh::LESS_THAN_OR_EQUALS_CC),
+            (sh::NOT, sh::NOT_CC),
+            (sh::NODE, sh::NODE_CC),
+            (sh::AND, sh::AND_CC),
+            (sh::PROPERTY, sh::PROPERTY_CC),
+            (sh::OR, sh::OR_CC),
+            (sh::XONE, sh::XONE_CC),
+            (sh::HAS_VALUE, sh::HAS_VALUE_CC),
+            (sh::IN, sh::IN_CC),
+            (sh::MEMBER_SHAPE, sh::MEMBER_SHAPE_CC),
+            (sh::MIN_LIST_LENGTH, sh::MIN_LIST_LENGTH_CC),
+            (sh::MAX_LIST_LENGTH, sh::MAX_LIST_LENGTH_CC),
+            (sh::UNIQUE_MEMBERS, sh::UNIQUE_MEMBERS_CC),
+            (sh::EXPRESSION, sh::EXPRESSION_CC),
+            (sh::NODE_BY_EXPRESSION, sh::NODE_BY_EXPRESSION_CC),
+        ] {
+            if g.has(node, predicate) {
+                add(component)?;
+            }
+        }
+        if g.is_true_until(node, sh::CLOSED, self.deadline)? {
+            add(sh::CLOSED_CC)?;
+        }
+        if g.is_true_until(node, sh::UNIQUE_LANG, self.deadline)? {
+            add(sh::UNIQUE_LANG_CC)?;
+        }
+        if g.has(node, sh::QUALIFIED_VALUE_SHAPE) {
+            if g.has(node, sh::QUALIFIED_MIN_COUNT) {
+                add(sh::QUALIFIED_MIN_COUNT_CC)?;
+            }
+            if g.has(node, sh::QUALIFIED_MAX_COUNT) {
+                add(sh::QUALIFIED_MAX_COUNT_CC)?;
+            }
+        }
+        for value in g.values_until(node, sh::SPARQL, self.deadline) {
+            self.check_deadline()?;
+            if !g.is_true_until(&value?, sh::DEACTIVATED, self.deadline)? {
+                add(sh::SPARQL_CC)?;
+                break;
+            }
+        }
+        for (component, required) in &self.template_components {
+            self.check_deadline()?;
+            if required.iter().all(|p| g.has(node, p.as_ref())) {
+                add(component.as_ref())?;
+            }
+        }
+        Ok(other)
+    }
+
     fn constraints(&mut self, node: &Term, id: ShapeId) -> Result<Vec<Constraint>> {
         let mut cs = Vec::new();
         let g = G { g: self.g.g };
         for t in g.values_until(node, sh::CLASS, self.deadline) {
+            self.check_deadline()?;
             let t = t?;
             cs.push(Constraint::Class(self.out.intern(t)));
         }
         for t in g.values_until(node, sh::DATATYPE, self.deadline) {
+            self.check_deadline()?;
             let t = t?;
             match t {
                 Term::NamedNode(n) => cs.push(Constraint::Datatype(n)),
@@ -1277,6 +1498,7 @@ impl<'g> Parser<'g> {
             }
         }
         for t in g.values_until(node, sh::NODE_KIND, self.deadline) {
+            self.check_deadline()?;
             let t = t?;
             let k = match &t {
                 Term::NamedNode(n) => NodeKind::from_iri(n.as_str()),
@@ -1287,12 +1509,41 @@ impl<'g> Parser<'g> {
             ));
         }
         for t in g.values_until(node, sh::MIN_COUNT, self.deadline) {
+            self.check_deadline()?;
             let t = t?;
             cs.push(Constraint::MinCount(literal_u64(&t, "sh:minCount")?));
         }
         for t in g.values_until(node, sh::MAX_COUNT, self.deadline) {
+            self.check_deadline()?;
             let t = t?;
             cs.push(Constraint::MaxCount(literal_u64(&t, "sh:maxCount")?));
+        }
+        if let Some(charge) = self.template {
+            if self.out.shapes[id].is_property_shape() {
+                let other = self.template_other(node, charge)?;
+                if !other.is_empty() {
+                    self.out.template_other.insert(id, other);
+                }
+                // Nested constraints on a property govern its values, not
+                // the focus node whose assertion is being drafted.
+                return Ok(cs);
+            }
+            for t in g.values_until(node, sh::AND, self.deadline) {
+                cs.push(Constraint::And(self.shape_list(&t?)?));
+            }
+            for t in g.values_until(node, sh::NODE, self.deadline) {
+                cs.push(Constraint::Node(self.shape(&t?)?));
+            }
+            for t in g.values_until(node, sh::PROPERTY, self.deadline) {
+                cs.push(Constraint::Property(self.shape(&t?)?));
+            }
+            if g.is_true_until(node, sh::CLOSED, self.deadline)? {
+                cs.push(Constraint::Closed {
+                    allowed: Vec::new(),
+                    ignored: Vec::new(),
+                });
+            }
+            return Ok(cs);
         }
         type Mk = fn(Term, Value) -> Constraint;
         let ranges: [(NamedNodeRef<'_>, Mk); 4] = [

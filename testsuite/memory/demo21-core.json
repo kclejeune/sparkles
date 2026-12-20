@@ -1,0 +1,39 @@
+{
+  "setup": "PREFIX sh: <http://www.w3.org/ns/shacl#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\nINSERT DATA {\n GRAPH <urn:x-sparkles:demo:agent-memory:graph:entities> {\n  <urn:e4:ledger> a <urn:e4:Project> ; rdfs:label \"Ledger rollout\" ; <urn:e4:instruction> \"initial\" .\n  <urn:e4:Project> a rdfs:Class .\n  <urn:e4:Shape> a sh:NodeShape ; sh:targetClass <urn:e4:Project> ; sh:property [\n   sh:path <urn:e4:instruction> ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ] .\n }\n}",
+  "link": {
+    "mentions": [
+      {
+        "text": "Ledger rollout"
+      }
+    ],
+    "vectors": false,
+    "evidence": true,
+    "k": 1
+  },
+  "template": {
+    "shapesGraph": "urn:x-sparkles:demo:agent-memory:graph:entities",
+    "class": "urn:e4:Project",
+    "subject": "urn:e4:ledger",
+    "graph": "urn:e4:session",
+    "values": {
+      "urn:e4:instruction": [
+        "\"Review deployment\""
+      ]
+    }
+  },
+  "recall": {
+    "seeds": [
+      "urn:e4:ledger"
+    ],
+    "graphs": [
+      "urn:e4:session"
+    ],
+    "hops": 0
+  },
+  "key": "demo21-release-01-episode-001",
+  "expected": {
+    "s": "<urn:e4:ledger>",
+    "p": "<urn:e4:instruction>",
+    "o": "\"Review deployment\""
+  }
+}

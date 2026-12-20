@@ -32,6 +32,8 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/{ds}/check", post(check))
         .route("/{ds}/recall", post(recall))
+        .route("/{ds}/memory/link", post(link))
+        .route("/{ds}/memory/template", post(template))
         .route("/{ds}/sparql/diagnose", post(diagnose))
         .route("/{ds}/facts", post(facts))
         .route("/{ds}/memory/brief", post(brief))
@@ -233,6 +235,54 @@ async fn brief(
             tool: "memory_brief",
             fixed: None,
             mode: Mode::Internal,
+        },
+        RestRequest {
+            state,
+            ds,
+            principal,
+            headers,
+            body,
+        },
+    )
+    .await
+}
+
+async fn link(
+    State(state): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: AdminBody,
+) -> ApiResult<Response> {
+    run(
+        RestToolSpec {
+            tool: "link_entities",
+            fixed: None,
+            mode: Mode::Read,
+        },
+        RestRequest {
+            state,
+            ds,
+            principal,
+            headers,
+            body,
+        },
+    )
+    .await
+}
+
+async fn template(
+    State(state): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: AdminBody,
+) -> ApiResult<Response> {
+    run(
+        RestToolSpec {
+            tool: "shape_template",
+            fixed: None,
+            mode: Mode::Read,
         },
         RestRequest {
             state,

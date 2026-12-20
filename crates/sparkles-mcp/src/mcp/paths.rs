@@ -99,6 +99,14 @@ struct Path<'a> {
 
 impl Tools<'_> {
     pub(super) fn find_paths(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
+        self.search_paths(args, false)
+    }
+
+    pub(super) fn search_paths(
+        &self,
+        args: Map<String, Value>,
+        bounded_component: bool,
+    ) -> Result<Outcome, ToolError> {
         let a: PathArgs = parse(args)?;
         let limit = bounded("limit", a.limit, 10, 1, MAX_PATHS)?;
         let timeout = self.timeout(a.timeout_seconds)?;
@@ -187,10 +195,10 @@ impl Tools<'_> {
         let query = format!(
             "PREFIX path: <urn:x-sparkles:path#>\nSELECT ?path ?edge ?s ?p ?o ?length ?cost ?source ?target WHERE {{ {pattern} }} ORDER BY ?path ?edge"
         );
-        let deadline = self.call.arrived + timeout;
+        let deadline = self.deadline(timeout);
         let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let reasoning = Self::reasoning(&ds, a.reasoning);
-        let opts = self
+        let mut opts = self
             .query_options(
                 &ds.name,
                 crate::auth::Endpoint::Query,
@@ -199,10 +207,19 @@ impl Tools<'_> {
                 &BTreeMap::new(),
             )
             .map_err(|e| ctx.engine(e))?;
-        let rows = sparql::query(snap.clone(), &query, &opts)
-            .map_err(|e| ctx.engine(e))?
-            .rows()
-            .map_err(|e| ctx.engine(e))?;
+        opts.typed_path_limits = bounded_component;
+        let rows = match sparql::query(snap.clone(), &query, &opts).and_then(|result| result.rows())
+        {
+            Ok(rows) => rows,
+            Err(e) if bounded_component && sparql::pathsearch::is_visit_limit(&e) => {
+                return Ok(Outcome::Structured(json!({
+                    "dataset":ds.name, "commit":snap.commit, "algorithm":algorithm.name(),
+                    "paths":[], "limited":true, "visitLimitReached":true, "maxVisited":a.max_visited,
+                    "edgesTruncated":false, "prefixes":{}
+                })));
+            }
+            Err(e) => return Err(ctx.engine(e)),
+        };
         // rows come per edge, in path order; a path of length 0 has one row without edges
         let source_term = |s: &Option<String>| {
             s.as_ref().and_then(|s| {

@@ -1317,6 +1317,7 @@ struct BNodeMemo {
 
 pub struct Ctx {
     _reader_lease: Option<Arc<()>>,
+    pub(super) typed_path_limits: bool,
     pub extensions: Option<Arc<super::extensions::ExtensionRegistry>>,
     /// what query-time reasoning derived for this query (see [`super::reasoning`])
     pub reasoning: Option<Arc<super::reasoning::Applied>>,
@@ -2032,6 +2033,7 @@ impl Ctx {
             extension_families: Vec::new(),
             extension_writers: Vec::new(),
             extension_ancestors: Vec::new(),
+            typed_path_limits: false,
             extensions: None,
             extension_failure: Default::default(),
             calls_extensions: false,

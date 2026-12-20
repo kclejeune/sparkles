@@ -429,6 +429,9 @@ fn writes(op: &str) -> bool {
             | "ontology.classify"
             | "ontology.parse"
             | "ontology.dlQuery"
+            | "memory.recall"
+            | "memory.linkEntities"
+            | "memory.shapeTemplate"
             | "evidence.settings"
             | "evidence.holds"
             | "evidence.resolve"
@@ -593,9 +596,17 @@ impl NativeDataset {
         if let Some(limit) = evidence_raw_limit(&op) {
             sparkles::evidence::binding::check_raw_bytes(args.as_bytes(), limit).map_err(err)?;
         }
+        use sparkles_mcp::mcp::embedded::Operation;
+        let memory = match op.as_str() {
+            "memory.recall" => Some(Operation::Recall),
+            "memory.linkEntities" => Some(Operation::Link),
+            "memory.shapeTemplate" => Some(Operation::Template),
+            "memory.assertFacts" => Some(Operation::Assert),
+            _ => None,
+        };
         let is_evidence = op.starts_with("evidence.");
         #[cfg(feature = "ontology")]
-        let a = if is_evidence {
+        let a = if is_evidence || memory.is_some() {
             Value::Null
         } else if let Some(ontology_op) = op.strip_prefix("ontology.") {
             sparkles::handles::ontology::wire::decode_arguments(ontology_op, args.as_bytes())
@@ -604,7 +615,7 @@ impl NativeDataset {
             parse(&args)?
         };
         #[cfg(not(feature = "ontology"))]
-        let a = if is_evidence {
+        let a = if is_evidence || memory.is_some() {
             Value::Null
         } else {
             parse(&args)?
@@ -613,6 +624,15 @@ impl NativeDataset {
         let write = writes(&op)
             || (op == "ontology.classify" && a.get("target").is_some_and(|t| !t.is_null()));
         let shared = self.get(write)?;
+        if let Some(operation) = memory
+            && operation.needs_writer_check(&args).map_err(err)?
+        {
+            shared
+                .ds
+                .store()
+                .check_transaction_caller(None)
+                .map_err(err)?;
+        }
         if op.starts_with("branches.") {
             let store = shared.ds.store();
             // Capture logical ownership on the JS thread, before dispatch
@@ -642,7 +662,7 @@ impl NativeDataset {
                 None
             };
             // the overview runs a number of queries, so it waits for a reader's turn like one
-            let _reader = if matches!(op.as_str(), "graph.groups" | "explain") {
+            let _reader = if memory.is_some() || matches!(op.as_str(), "graph.groups" | "explain") {
                 Some(query_permit(&v, &flag, deadline).await?)
             } else {
                 None
@@ -654,7 +674,9 @@ impl NativeDataset {
                     ..sparkles::task::Control::with_cancel(flag.clone())
                 };
                 ctl.check()?;
-                let result = if is_evidence {
+                let result = if let Some(operation) = memory {
+                    operation.run(&shared.ds, &args, &ctl)?
+                } else if is_evidence {
                     run_evidence(&shared.ds, &op, &args, &ctl)?
                 } else {
                     run_admin(&shared.ds, &op, &a, &v, flag, &ctl)?

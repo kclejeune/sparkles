@@ -1840,6 +1840,11 @@ impl PyDataset {
     }
 
     #[getter]
+    fn agent_memory(slf: Py<Self>) -> crate::memory::PyAgentMemory {
+        crate::memory::PyAgentMemory { owner: slf }
+    }
+
+    #[getter]
     fn evidence(slf: Py<Self>) -> crate::evidence::PyEvidence {
         crate::evidence::PyEvidence { owner: slf }
     }

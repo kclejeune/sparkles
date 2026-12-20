@@ -1054,6 +1054,31 @@ export interface EvidenceDependentsResult {
   dependents: EvidenceDependent[];
 }
 
+export type MemoryRead = Configuration & {
+  branch?: string;
+  graphs?: string[];
+  atCommit?: number | bigint;
+  timeoutSeconds?: number;
+};
+export type MemoryResult = Configuration & { dataset: string; branch?: string; commit: bigint };
+export type MemoryAssertion = Configuration & {
+  graph?: string;
+  branch?: string;
+  facts?: (Configuration & { s: string; p: string; o: string })[];
+  dryRun?: boolean;
+  ifHead?: number | bigint;
+  idempotencyKey?: string;
+};
+export type ShapeTemplateRequest = {
+  branch?: string;
+  shapesGraph?: string;
+  class?: string;
+  graph?: string;
+  subject?: string;
+  values?: Record<string, string[]>;
+  timeoutSeconds?: number;
+};
+
 export class Administration {
   readonly snapshots;
   readonly history;
@@ -1069,6 +1094,7 @@ export class Administration {
   readonly reasoning;
   readonly validation;
   readonly evidence;
+  readonly agentMemory;
   constructor(
     private call: AdminCall,
     getBranch: (name: string) => Promise<Dataset>,
@@ -2028,6 +2054,45 @@ export class Administration {
           call<GuardOutcome>('validation.guard.setShex', config, o, true),
         reset: (o?: UpdateOptions) => call<void>('validation.guard.reset', {}, o, true),
       },
+    };
+    const memoryArgs = (request: Configuration) => {
+      const args = { ...request };
+      for (const key of ['ifHead', 'atCommit']) {
+        if (key in args) args[key] = evOptU64(args[key], key);
+      }
+      return args;
+    };
+    this.agentMemory = {
+      recall: (request: MemoryRead & { query?: string; seeds?: string[] }, o?: OperationOptions) =>
+        call<
+          MemoryResult & {
+            entities: (Configuration & { facts: Configuration[] })[];
+            citations: Configuration[];
+            truncated: boolean;
+          }
+        >('memory.recall', memoryArgs(request), o, false),
+      linkEntities: (
+        request: MemoryRead & { mentions: { text: string; types?: string[]; context?: string }[] },
+        o?: OperationOptions,
+      ) =>
+        call<
+          MemoryResult & {
+            mentions: { text: string; verdict: string; candidates: Configuration[] }[];
+          }
+        >('memory.linkEntities', memoryArgs(request), o, false),
+      shapeTemplate: (request: ShapeTemplateRequest = {}, o?: OperationOptions) =>
+        call<
+          MemoryResult & {
+            classes?: string[];
+            schema?: Configuration;
+            assertion?: MemoryAssertion;
+            example?: MemoryAssertion;
+          }
+        >('memory.shapeTemplate', request, o, false),
+      assertFacts: (request: MemoryAssertion, o?: OperationOptions) =>
+        call<
+          Configuration & { committed: boolean; head: bigint; commit?: bigint; activity: string }
+        >('memory.assertFacts', memoryArgs(request), o, true),
     };
     this.evidence = {
       settings: () => call<EvidenceSettingsStatus>('evidence.settings', {}, undefined, false),

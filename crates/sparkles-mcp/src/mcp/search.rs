@@ -146,9 +146,9 @@ impl Tools<'_> {
         let names = prefixes.names();
         let timeout = self.cfg().default_timeout();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), self.call.arrived + timeout)?;
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), self.deadline(timeout))?;
         let reasoning = Self::reasoning(&ds, a.reasoning);
-        let deadline = self.call.arrived + timeout;
+        let deadline = self.deadline(timeout);
         let opts = self
             .query_options(
                 &ds.name,
@@ -224,6 +224,15 @@ impl Tools<'_> {
     }
 
     pub(super) fn similar_entities(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
+        self.similar_entities_with_timeout(args, self.cfg().default_timeout(), false)
+    }
+
+    pub(super) fn similar_entities_with_timeout(
+        &self,
+        args: Map<String, Value>,
+        timeout: std::time::Duration,
+        full_iris: bool,
+    ) -> Result<Outcome, ToolError> {
         let a: SimilarArgs = parse(args)?;
         let k = bounded("k", a.k, 10, 1, 100)? as usize;
         let metric = a.metric.unwrap_or(Metric::Cosine);
@@ -268,15 +277,14 @@ impl Tools<'_> {
         let exclude_self = a.exclude_self.unwrap_or(true) && entity.is_some();
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
-        let timeout = self.cfg().default_timeout();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let no_vectors = |m: String| {
             ToolError::new("no-vectors", 400, m)
                 .hint("list embedding predicates with describe_schema (vector=true)")
         };
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), self.call.arrived + timeout)?;
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), self.deadline(timeout))?;
         let reasoning = Self::reasoning(&ds, a.reasoning);
-        let deadline = self.call.arrived + timeout;
+        let deadline = self.deadline(timeout);
         let opts = self
             .query_options(
                 &ds.name,
@@ -364,7 +372,13 @@ impl Tools<'_> {
         let hits: Vec<Value> = hits
             .iter()
             .map(|(s, score)| {
-                let mut h = json!({ "iri": terms.term(s), "score": score_json(*score) });
+                // A component consumes the actual RDF identifier, never the clipped display term.
+                let iri = if full_iris {
+                    s.to_string()
+                } else {
+                    terms.term(s)
+                };
+                let mut h = json!({ "iri": iri, "score": score_json(*score) });
                 if let Some(l) = label_of(&labels, s, "en") {
                     h["label"] = l.into();
                 }

@@ -6,13 +6,13 @@ use serde_json::Value;
 use sparkles::error::{Budget, BudgetKind, Error};
 use std::{fmt, io};
 
-pub(super) struct EvidenceBudget {
+pub(in crate::mcp) struct EvidenceBudget {
     limit: usize,
     used: usize,
 }
 
 impl EvidenceBudget {
-    pub(super) fn new(limit: usize) -> Self {
+    pub(in crate::mcp) fn new(limit: usize) -> Self {
         Self { limit, used: 0 }
     }
 
@@ -25,7 +25,7 @@ impl EvidenceBudget {
         }
     }
 
-    pub(super) fn charge(&mut self, value: &Value) -> Result<(), Error> {
+    pub(in crate::mcp) fn charge(&mut self, value: &Value) -> Result<(), Error> {
         let remaining = self.limit - self.used;
         let mut count = Count { remaining };
         serde_json::to_writer(&mut count, value).map_err(|_| exceeded(self.limit))?;

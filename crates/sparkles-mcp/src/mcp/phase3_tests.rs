@@ -1182,3 +1182,158 @@ async fn the_reasoning_line_fits_max_bytes() {
         assert!(t.contains("demand; derived="), "{t}");
     }
 }
+
+#[test]
+fn demo21_e4_profile_cancellation_and_result_budget() {
+    let disabled = server_with(
+        &[],
+        McpConfig {
+            disabled: ["find_paths".to_string()].into(),
+            ..Default::default()
+        },
+    );
+    for name in crate::mcp::composite::NAMES {
+        assert!(!disabled.offers(name));
+    }
+    let server = server_with(
+        &[("t", &[CHAIN])],
+        McpConfig {
+            only: Some(["explain_path".to_owned()].into()),
+            max_bytes: 100,
+            ..Default::default()
+        },
+    );
+    assert!(server.offers("explain_path"));
+    assert!(!server.offers("recommend"));
+    assert!(!server.offers("shape_template"));
+    let rejected = |cancelled| {
+        let mut call = Call {
+            arrived: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(cancelled)),
+            request_id: "demo21".into(),
+            principal: Principal::local(),
+            headers: None,
+            held: None,
+            grant: None,
+            preparation: None,
+            stored_writes: None,
+        };
+        server
+            .run_now(
+                "explain_path",
+                json!({"source":"ex:a","target":"ex:c"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &mut call,
+            )
+            .err()
+            .unwrap()
+    };
+    assert_eq!(rejected(true).code.as_ref(), "cancelled");
+    assert_eq!(rejected(false).code.as_ref(), "budget-result-bytes");
+}
+
+#[test]
+fn demo21_e4_bounded_paths_keep_other_components_and_full_iris() {
+    let long = format!("urn:e4:{}", "b".repeat(510));
+    let mut graph = format!(
+        r#"
+        <urn:e4:a> <urn:e4:next> <{long}> ; <urn:e4:vec> "[1,0]"^^<urn:x-sparkles:vector> .
+        <{long}> <urn:e4:next> <urn:e4:0> ; <urn:e4:vec> "[0.9,0.1]"^^<urn:x-sparkles:vector> .
+        <urn:e4:6> <urn:e4:vec> "[0.7,0.3]"^^<urn:x-sparkles:vector> .
+        <urn:e4:12> <urn:e4:next> <urn:e4:a> .
+    "#
+    );
+    for i in 0..12 {
+        graph.push_str(&format!(
+            "<urn:e4:{i}> <urn:e4:next> <urn:e4:{}> .\n",
+            i + 1
+        ));
+    }
+    let server = server_with(&[("t", &[&graph])], McpConfig::default());
+    let run = |tool: &str, mut args: Value| {
+        let mut call = Call {
+            arrived: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            request_id: "bounded".into(),
+            principal: Principal::local(),
+            headers: None,
+            held: None,
+            grant: None,
+            preparation: None,
+            stored_writes: None,
+        };
+        server.prepare_call(&mut call).unwrap();
+        args["source"] = json!("urn:e4:a");
+        args["predicates"] = json!(["urn:e4:next"]);
+        args["limit"] = json!(20);
+        let value = crate::mcp::tools::Tools {
+            server: &server,
+            call: &call,
+        }
+        .composite_with_limit(tool, args.as_object().unwrap().clone(), 4)
+        .unwrap()
+        .into_json_value();
+        assert_eq!(value["status"], "partial", "{value}");
+        value
+    };
+    let impact = run("impact_analysis", json!({}));
+    assert_eq!(impact["paths"]["visitLimitReached"], true, "{impact}");
+    assert!(
+        !impact["reachability"]["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let explain = run("explain_path", json!({"target":long}));
+    assert_eq!(explain["forward"]["paths"][0]["length"], 1, "{explain}");
+    assert_eq!(explain["reverse"]["visitLimitReached"], true, "{explain}");
+    let rec = run("recommend", json!({"vectorPredicate":"urn:e4:vec"}));
+    let hits = &rec["recommendations"];
+    assert_eq!(hits[0]["iri"], format!("<{long}>"));
+    assert_eq!(hits[0]["connection"]["paths"][0]["length"], 1, "{hits}");
+    assert_eq!(hits[1]["connection"]["visitLimitReached"], true, "{hits}");
+}
+
+#[test]
+fn demo21_e4_memory_and_deadline_fail_the_whole_composition() {
+    for expired in [false, true] {
+        let server = server_with(
+            &[("t", &[CHAIN])],
+            McpConfig {
+                query_memory_bytes: Some(if expired { 1 << 24 } else { 1 }),
+                ..Default::default()
+            },
+        );
+        let mut call = Call {
+            arrived: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            request_id: "fatal".into(),
+            principal: Principal::local(),
+            headers: None,
+            held: None,
+            grant: None,
+            preparation: None,
+            stored_writes: None,
+        };
+        if expired {
+            call.arrived -= std::time::Duration::from_secs(65);
+        }
+        let err = server
+            .run_now(
+                "explain_path",
+                json!({"source":"ex:a","target":"ex:c"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &mut call,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.code.as_ref(),
+            if expired { "timeout" } else { "budget-memory" }
+        );
+    }
+}

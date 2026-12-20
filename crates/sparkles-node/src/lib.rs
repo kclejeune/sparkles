@@ -41,6 +41,9 @@ use wire::{TermTable, WireBatch};
 
 fn err(e: EngineError) -> napi::Error {
     let kind = match &e {
+        EngineError::Component(c) if c.component == "memory" => {
+            sparkles_mcp::mcp::embedded::error_class(c)
+        }
         EngineError::SparqlSyntax(_) => "SparqlSyntaxError",
         EngineError::RdfParse(_) => "RdfSyntaxError",
         EngineError::Invalid(_) => "InvalidInputError",
