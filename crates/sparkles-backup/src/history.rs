@@ -64,10 +64,12 @@ impl Retained {
         })?;
         let mut retained = Vec::new();
         let mut files = Vec::new();
+        let mut pending = Vec::new();
         let capture = store.backup_capture_with_metadata(label, control, &mut || {
             // CURRENT may have switched after the previous attempt. Resample
             // the complete inventory and discard all descriptors from that cut.
             files.clear();
+            pending.clear();
             retained = inventory(store);
             let snapshot = store.snapshot();
             let current = &snapshot.generation.name;
@@ -105,11 +107,21 @@ impl Retained {
                         "invalid retained directory".into(),
                     ));
                 }
-                if let Some(names) =
-                    BackupCapture::partitioned_files(&dir, None, || control.check())?
-                {
+                let mut cold = std::collections::HashSet::new();
+                if let Some(names) = BackupCapture::partitioned_members(
+                    &dir,
+                    None,
+                    || control.check(),
+                    |name, pin| {
+                        cold.insert(name.to_owned());
+                        pending.push((format!("{}/{name}", g.name), pin));
+                        Ok(())
+                    },
+                )? {
                     for name in names {
-                        open(format!("{}/{name}", g.name), FileKind::Immutable)?;
+                        if !cold.contains(&name) {
+                            open(format!("{}/{name}", g.name), FileKind::Immutable)?;
+                        }
                     }
                     continue;
                 }
@@ -127,6 +139,18 @@ impl Retained {
             }
             metadata()
         })?;
+        // The cut and all local descriptors are fixed. A failed GET now
+        // abandons the entire capture without publishing a partial inventory.
+        for (path, pin) in pending {
+            control.check()?;
+            let file = pin.open()?;
+            files.push(CapturedFile {
+                path,
+                kind: FileKind::Immutable,
+                len: file.metadata()?.len(),
+                src: FileSource::File(file),
+            });
+        }
         Ok((
             capture,
             Self {

@@ -395,11 +395,21 @@ impl Directory {
         }
         files
     }
-    pub fn verify(
+    pub fn verify(&self, dir: &Path, full: bool, check: impl FnMut() -> Result<()>) -> Result<()> {
+        self.verify_with(dir, full, check, |_, pin| {
+            if full {
+                pin.open()?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn verify_with(
         &self,
         dir: &Path,
         full: bool,
         mut check: impl FnMut() -> Result<()>,
+        mut cold: impl FnMut(&str, crate::store::tier::PinnedRange) -> Result<()>,
     ) -> Result<()> {
         let files = self.files();
         let names: HashSet<_> = files.iter().map(|(name, _)| name.as_str()).collect();
@@ -437,15 +447,10 @@ impl Directory {
                         && name.ends_with(".dat")
                         && !name.starts_with("v-") =>
                 {
-                    crate::store::tier::verify_evidence(self, dir, &name)?;
-                    if full {
-                        crate::store::tier::with_member(self, dir, &name, |path| {
-                            if *f != File::read(path, &mut check)? {
-                                return Err(bad("cold member digest"));
-                            }
-                            Ok(())
-                        })?;
-                    }
+                    cold(
+                        &name,
+                        crate::store::tier::verify_evidence(self, dir, &name)?,
+                    )?;
                     continue;
                 }
                 Err(e) => return Err(bad(&format!("{name}: {e}"))),

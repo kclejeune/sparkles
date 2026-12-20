@@ -329,10 +329,25 @@ fn range<'a>(d: &'a format6::Directory, name: &str) -> Option<(Perm, &'a Range)>
         .map(|r| (perm, r))
 }
 
-pub(crate) fn verify_evidence(d: &format6::Directory, dir: &Path, name: &str) -> Result<()> {
+/// A verified physical reference held across the writer cut. The backend
+/// retains the immutable version even if the generation is collected.
+#[doc(hidden)]
+pub struct PinnedRange(Evidence);
+impl PinnedRange {
+    pub fn open(&self) -> Result<File> {
+        self.0
+            .tier
+            .with_file(&self.0.receipt, |path| Ok(File::open(path)?))
+    }
+}
+
+pub(crate) fn verify_evidence(
+    d: &format6::Directory,
+    dir: &Path,
+    name: &str,
+) -> Result<PinnedRange> {
     let (perm, r) = range(d, name).ok_or_else(|| bad("undeclared tier receipt"))?;
-    Evidence::local(&dir.join(name), perm, r)?;
-    Ok(())
+    Evidence::local(&dir.join(name), perm, r).map(PinnedRange)
 }
 
 /// Resolve a declared cold member for a checked copy or capture. A caller

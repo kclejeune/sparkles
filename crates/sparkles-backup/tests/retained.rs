@@ -225,3 +225,113 @@ fn retained_capture_omits_temporary_and_quarantined_files() {
         assert!(src.file(path).is_none(), "{path}");
     }
 }
+
+#[tokio::test]
+async fn format6_retained_cold_ranges_restore_without_backend() {
+    use sparkles_core::store::{
+        CompactOptions, StoreOptions,
+        tier::{SegmentBackend, SegmentTier},
+    };
+    use std::{
+        collections::HashMap,
+        io::Read,
+        sync::{Arc, Mutex},
+    };
+    use uuid::Uuid;
+    struct Remote(Uuid, Mutex<HashMap<String, Vec<u8>>>);
+    impl SegmentBackend for Remote {
+        fn id(&self) -> Uuid {
+            self.0
+        }
+        fn create(
+            &self,
+            key: &str,
+            len: u64,
+            body: &mut dyn Read,
+        ) -> sparkles_core::Result<String> {
+            let mut data = Vec::new();
+            body.read_to_end(&mut data)?;
+            assert_eq!(data.len() as u64, len);
+            self.1
+                .lock()
+                .unwrap()
+                .entry(key.to_string())
+                .or_insert(data);
+            Ok("first".into())
+        }
+        fn get(&self, key: &str, version: &str) -> sparkles_core::Result<Box<dyn Read + Send>> {
+            assert_eq!(version, "first");
+            Ok(Box::new(std::io::Cursor::new(
+                self.1.lock().unwrap()[key].clone(),
+            )))
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("db");
+    let src = {
+        let tier = SegmentTier::open(
+            &tmp.path().join("cache"),
+            Arc::new(Remote(Uuid::new_v4(), Mutex::default())),
+            1 << 20,
+        )
+        .unwrap();
+        let db = Store::open(
+            &root,
+            StoreOptions {
+                segment_tier: Some(tier),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let compact = CompactOptions {
+            format6: true,
+            ..Default::default()
+        };
+        common::upd(&db, "INSERT DATA { <urn:a> <urn:p> 1 }");
+        db.compact_with(&compact).unwrap();
+        let first = db.snapshot().generation.dir.clone().unwrap();
+        assert!(
+            std::fs::read_dir(&first).unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "tier"))
+        );
+        db.create_snapshot("first", &At::Commit(1), None).unwrap();
+        common::upd(&db, "INSERT DATA { <urn:b> <urn:p> 2 }");
+        db.compact_with(&compact).unwrap();
+        let src = Source::with_history(&db, "saved", &Default::default()).unwrap();
+        assert!(src.retained.iter().any(|g| root.join(&g.name) == first));
+        assert!(src.files.iter().all(|f| !f.path.ends_with(".tier")));
+        db.delete_snapshot("first").unwrap();
+        db.try_collect_history();
+        db.options().segment_tier.as_ref().unwrap().evict().unwrap();
+        src
+    };
+    let (repo, _) = memory_repo().await;
+    repo.create(
+        src,
+        &CreateOptions {
+            name: "saved".into(),
+            dataset_name: "db".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let out = tmp.path().join("out");
+    repo.restore("saved", &out, &RestoreOptions::default())
+        .await
+        .unwrap();
+    let db = Store::open(&out, Default::default()).unwrap();
+    assert_eq!(db.snapshot().len(), 2);
+    let (snap, _) = db.snapshot_at(&At::Commit(1), &Default::default()).unwrap();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(
+        snap.perm(sparkles_core::index::Perm::Pos)
+            .decode_block(0)
+            .unwrap()
+            .len(),
+        1
+    );
+}

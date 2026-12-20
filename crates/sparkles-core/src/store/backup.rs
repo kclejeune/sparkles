@@ -1262,6 +1262,21 @@ impl BackupCapture {
         expected: Option<&crate::builder::IndexMeta>,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<Option<Vec<String>>> {
+        Self::partitioned_members(dir, expected, &mut check, |_, pin| {
+            pin.open()?;
+            Ok(())
+        })
+    }
+
+    /// Pin remote versions while the retained inventory is protected. The
+    /// callback must defer opening them until after the writer is released.
+    #[doc(hidden)]
+    pub fn partitioned_members(
+        dir: &Path,
+        expected: Option<&crate::builder::IndexMeta>,
+        mut check: impl FnMut() -> Result<()>,
+        cold: impl FnMut(&str, super::tier::PinnedRange) -> Result<()>,
+    ) -> Result<Option<Vec<String>>> {
         if expected.is_some_and(|m| m.directory.is_none()) {
             return Ok(None);
         }
@@ -1274,7 +1289,7 @@ impl BackupCapture {
         let Some(d) = m.directory else {
             return Ok(None);
         };
-        d.verify(dir, true, &mut check)?;
+        d.verify_with(dir, true, &mut check, cold)?;
         let mut names = d
             .files()
             .into_iter()
