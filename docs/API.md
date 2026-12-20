@@ -6049,7 +6049,7 @@ individual request.
 
 | Method | Suffix | Action |
 | --- | --- | --- |
-| PATCH | The request itself | The author sets `status` to `draft`, `review` or `rejected`. |
+| PATCH | The request itself | The author sets `status` to `draft`, `review` or `rejected`. A dataset administrator can also reject an abandoned request. |
 | POST | `/reviews` | A target writer submits `verdict` and optional `body`. The verdict is `approve`, `changes`, `reject` or `comment`. A comment requires text. |
 | POST | `/merge` | A target writer merges an approved revision. The body also accepts `timeout` and an administrator's `gateOverride`. |
 
@@ -6063,16 +6063,24 @@ the approval again, runs the current gate and applies ordinary merge permissions
 If the source advances during the gate, only the reviewed commit can land.
 A governed vocabulary still requires its own [change request](#change-requests).
 
+A request merge records `sparkles:merge-request:{id}:{revision}` as its commit
+message. Ordinary writes cannot use that prefix. Recovery checks the approved
+revision, target commit slot and source parent together. If a request update
+meets a busy non-main target writer, the server can return `503 writer-busy`.
+Read the current request before retrying.
+
 The dataset stores up to 4,096 requests in 16 MiB, with a 1 MiB limit per request
 including its reviews and verdict. The registry reserves space for approval and
-closure. When space runs short it removes the oldest merged, rejected or archived
+closure. Before pruning, it records completed merges whose final request update
+was interrupted. When space runs short it removes the oldest merged, rejected or archived
 requests first. If open requests alone fill the registry, creation fails until a
 request closes.
 
 Repository backups and clones preserve the format 1 files under
 `merge-requests/{id}/merge-request.json`. An HTTP clone copies only revisions the
-caller could read on the source dataset when starting the clone. New or changed
-revisions during capture are omitted. A new lineage or a missing branch identity
+caller could read on the source dataset when starting the clone. A clone of a
+non-main branch contains no merge requests. New or changed revisions during
+capture are omitted. A new lineage or a missing branch identity
 archives a request. Only dataset-wide administrators can read archived requests.
 Their approvals cannot authorize a merge there.
 
@@ -10643,7 +10651,8 @@ Merge, revert and cherry-pick JSON dry-run bodies accept `entailments: true` wit
 program and controls. `GET /$/merge/{ds}?source=feature&entailments=true` compares the
 actual merged target candidate against the pinned target state, preserving the target's
 independent changes. Unresolved merge conflicts leave the candidate unavailable.
-Heads that move between inspection and simulation refuse the stale preview.
+A change to either head or branch identity between inspection and simulation
+invalidates the preview.
 
 The library exposes `Dataset::reasoning().diff` and `.diff_preview`. Python uses
 `ds.reasoning.diff(from_state, to_state, options=options)`. Node uses

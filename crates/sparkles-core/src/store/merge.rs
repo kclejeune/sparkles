@@ -882,6 +882,12 @@ impl Store {
                 report.target.branch.as_deref().unwrap_or("the target"),
             ));
         }
+        if let Some((id, revision)) = o.merge_request {
+            if !matches!(w.kind, CommitKind::Merge) || w.record.is_none() {
+                return Err(Error::invalid("a merge request requires a direct merge"));
+            }
+            self.bind_merge_request(&mut txn, id, revision, &report, o)?;
+        }
         txn.force = w.force;
         txn.merge = w.record.map(|r| MergeRec {
             resolved: plan.resolved,

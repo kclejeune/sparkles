@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use uuid::Uuid;
 
+pub(crate) const ANNOTATION: &str = "sparkles:merge-request:";
+
 pub(super) const KIND: &str = "merge-request";
 const MAX_BYTES: usize = 16 << 20;
 const MAX_REQUESTS: usize = 4096;
@@ -92,14 +94,19 @@ impl MergeRequest {
             || store.branch_id_of(&self.target).ok() != Some(self.target_id)
     }
 
+    fn marker(&self) -> String {
+        format!("{ANNOTATION}{}:{}", self.id, self.revision)
+    }
+
     /// Identify the exact merge slot even after either branch advances. The
     /// message alone cannot prove which source commit the merge incorporated.
     pub fn merged_commit(&self, store: &Store, target: &Store) -> Result<Option<u64>> {
         let seq = self.target_head + 1;
-        if target.branch_id() != self.target_id
+        if self.status != Status::Approved
+            || self.dataset_id != store.dataset_id()
+            || target.branch_id() != self.target_id
             || target.snapshot().commit < seq
-            || target.annotation(seq).and_then(|a| a.message).as_deref()
-                != Some(&format!("merge request {}", self.id))
+            || target.annotation(seq).and_then(|a| a.message).as_deref() != Some(&self.marker())
         {
             return Ok(None);
         }
@@ -107,10 +114,11 @@ impl MergeRequest {
             branch_id: self.source_id,
             seq: self.source_head,
         };
-        Ok(store
-            .merge_commits_of(self.target_id, seq, source, Some(self.target_head), true)?
-            .into_iter()
-            .next())
+        let parent = store.owned_set()?.normalize(source);
+        Ok(target
+            .merge_record(seq)
+            .filter(|m| m.source == parent)
+            .map(|_| seq))
     }
 
     // Allow an open request a short approval and every approved request its
@@ -241,6 +249,62 @@ pub(super) fn files(root: &Path) -> Result<Vec<DefinitionFile>> {
 }
 
 impl Store {
+    /// Only a direct merge of the reviewed candidate can produce the reserved
+    /// annotation. No public write option carries a trusted commit message.
+    pub(super) fn bind_merge_request(
+        &self,
+        txn: &mut super::WriteTxn<'_>,
+        id: Uuid,
+        revision: u64,
+        report: &crate::branch::MergeReport,
+        options: &crate::branch::MergeOptions,
+    ) -> Result<()> {
+        use crate::guard::PublishHook;
+        let changed = || Error::PreconditionFailed("merge request changed during merge".into());
+        let r = self.merge_request(id)?.ok_or_else(changed)?;
+        if r.status != Status::Approved
+            || r.revision != revision
+            || r.dataset_id != self.dataset_id()
+            || r.source_id != report.source.branch_id
+            || r.source_head != report.source.seq
+            || r.target_id != report.target.branch_id
+            || r.target_head != report.target.seq
+            || options.reviewed_suites.as_ref() != Some(&r.suites)
+            || options.squash
+            || options.replay
+            || options.base.is_some()
+            || options.include_inferences
+            || options.scope != crate::branch::ConflictScope::Cell
+            || !options.exempt.is_empty()
+            || options.on_conflict.is_some()
+            || !options.resolutions.is_empty()
+            || options.write.message.is_some()
+        {
+            return Err(changed());
+        }
+        txn.request_marker = Some(r.marker().into());
+        let set = self.owned_set()?.clone();
+        let hook = PublishHook::branch_metadata(move || {
+            if set.name_of(r.source_id).as_ref() != Some(&r.source)
+                || set.name_of(r.target_id).as_ref() != Some(&r.target)
+                || !set
+                    .requests
+                    .lock()
+                    .entries
+                    .get(&id)
+                    .is_some_and(|(live, _)| Arc::ptr_eq(live, &r))
+            {
+                return Err(changed());
+            }
+            Ok(())
+        });
+        txn.opts.before_publish = Some(match txn.opts.before_publish.take() {
+            Some(prev) => PublishHook::compose(prev, hook),
+            None => hook,
+        });
+        Ok(())
+    }
+
     /// A snapshot of proposals. Callers authorize both branch identities before disclosure.
     pub fn merge_requests(&self) -> Result<Vec<Arc<MergeRequest>>> {
         Ok(self
@@ -263,6 +327,37 @@ impl Store {
             .map(|(r, _)| r.clone()))
     }
 
+    // A crash or disconnect can leave an approved definition behind a
+    // committed merge. Open targets outside the registry and writer locks.
+    // Each repair uses the normal revision check and durable replacement.
+    fn recover_completed_requests(&self, options: &crate::guard::WriteOptions) -> Result<()> {
+        for r in self.merge_requests()? {
+            options.check()?;
+            if r.status != Status::Approved || r.archived(self) {
+                continue;
+            }
+            let target = self.branch_until(&r.target, options)?;
+            let Some(seq) = r.merged_commit(self, &target)? else {
+                continue;
+            };
+            let mut done = (*r).clone();
+            done.status = Status::Merged;
+            done.commit = Some(seq);
+            done.revision += 1;
+            if let Err(e) = self.save_merge_request(done, options) {
+                if matches!(e, Error::PreconditionFailed(_))
+                    && self
+                        .merge_request(r.id)?
+                        .is_none_or(|now| now.revision != r.revision)
+                {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     /// Compare and replace under the same metadata fence held by the merge's
     /// publication hook. Capture takes the main writer before reading definitions.
     pub fn save_merge_request(
@@ -275,6 +370,17 @@ impl Store {
         let bytes = serde_json::to_vec(&request).map_err(|e| Error::invalid(e.to_string()))?;
         decode(&path, &bytes)?;
         let terminal = request.status == Status::Merged;
+        if !terminal {
+            let pressure = {
+                let requests = set.requests.lock();
+                let count = requests.entries.len();
+                count >= MAX_REQUESTS
+                    || requests.bytes + bytes.len() + (count + 1) * 1024 > MAX_BYTES
+            };
+            if pressure {
+                self.recover_completed_requests(options)?;
+            }
+        }
         let branches = if terminal {
             None
         } else {
@@ -284,8 +390,27 @@ impl Store {
             ))
         };
         let _writer = self.lock_writer_writable(options)?;
+        // Publication releases the metadata gate before installing the
+        // snapshot. Main is already drained. Never wait for a second writer
+        // or its group while holding main, since callbacks may need main.
+        let _target_writer = if let Some((_, target)) = &branches
+            && target.is_branch()
+        {
+            let writer = target.try_lock_writer_mutex().ok_or(Error::WriterBusy)?;
+            if writer.poisoned {
+                return Err(Error::Poisoned);
+            }
+            if target.group.as_ref().is_some_and(|g| !g.try_idle()) {
+                return Err(Error::WriterBusy);
+            }
+            Some(writer)
+        } else {
+            None
+        };
         let _gate = set.metadata_publish_gate.write();
-        if let Some((source, target)) = branches
+        let mut requests = set.requests.lock();
+        let old = requests.entries.get(&request.id);
+        if let Some((source, target)) = &branches
             && (source.branch_id() != request.source_id
                 || target.branch_id() != request.target_id
                 || self.branch_id_of(&request.source)? != request.source_id
@@ -293,7 +418,10 @@ impl Store {
                 || if request.status == Status::Rejected {
                     // A stale proposal can still be closed, but a concurrent
                     // rejection must not overwrite a just-published merge.
-                    request.merged_commit(self, &target)?.is_some()
+                    match old {
+                        Some((live, _)) => live.merged_commit(self, target)?.is_some(),
+                        None => false,
+                    }
                 } else {
                     !target.branch_protected()
                         || source.snapshot().commit != request.source_head
@@ -303,8 +431,6 @@ impl Store {
         {
             return Err(Error::PreconditionFailed("merge proposal changed".into()));
         }
-        let mut requests = set.requests.lock();
-        let old = requests.entries.get(&request.id);
         if request.dataset_id != self.dataset_id()
             || old.map_or(0, |(r, _)| r.revision).checked_add(1) != Some(request.revision)
         {
@@ -318,7 +444,9 @@ impl Store {
         options.check()?;
         if let Some(root) = self.root() {
             let file = definitions::stage_file(root, &path)?;
-            super::write_atomic(&file, &bytes)?;
+            // Rename is the visibility boundary. Even if the directory sync
+            // fails, an earlier approval must no longer authorize a merge.
+            crate::fsutil::replace_via(&file, &file.with_extension("tmp"), &bytes)?;
             requests.insert(request, bytes.len());
             self.quota.invalidate();
             super::sync_dir(file.parent().unwrap())?;
@@ -434,5 +562,207 @@ mod tests {
             reopened.merge_request(id).unwrap().unwrap().status,
             Status::Approved
         );
+    }
+
+    fn approved_release(s: &Store, bytes: usize) -> MergeRequest {
+        use super::super::branch_tests::apply;
+        apply(s, "+<urn:base> <urn:p> <urn:o> .");
+        for name in ["dev", "release"] {
+            s.create_branch(name, &Default::default()).unwrap();
+        }
+        s.set_branch_protected("main", true).unwrap();
+        s.set_branch_protected("release", true).unwrap();
+        apply(
+            &s.branch("dev").unwrap(),
+            "+<urn:reviewed> <urn:p> <urn:o> .",
+        );
+        let mut r = proposal(s, 0);
+        r.target = "release".into();
+        r.target_id = s.branch_id_of("release").unwrap();
+        r.target_head = s.branch("release").unwrap().snapshot().commit;
+        r.description = "x".repeat(bytes);
+        s.save_merge_request(r.clone(), &Default::default())
+            .unwrap();
+        let id = r.id;
+        approve(s, r);
+        (*s.merge_request(id).unwrap().unwrap()).clone()
+    }
+
+    fn publish(s: &Store, r: &MergeRequest) -> Result<crate::branch::MergeOutcome> {
+        s.merge(
+            &r.source,
+            &r.target,
+            &crate::branch::MergeOptions {
+                expect_source_id: Some(r.source_id),
+                expect_target_id: Some(r.target_id),
+                expect_source: Some(r.source_head),
+                expect_target: Some(r.target_head),
+                reviewed_suites: Some(r.suites.clone()),
+                merge_request: Some((r.id, r.revision)),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn reject(s: &Store, r: &MergeRequest) -> Result<()> {
+        let mut closed = r.clone();
+        closed.revision += 1;
+        closed.status = Status::Rejected;
+        s.save_merge_request(closed, &Default::default())
+    }
+
+    fn rejection_during_publication(s: &Store) {
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+        let r = approved_release(s, 0);
+        let target = s.branch("release").unwrap();
+        let (entered, paused) = sync_channel(1);
+        let (resume, release) = sync_channel(1);
+        let release = parking_lot::Mutex::new(release);
+        let timeout = Duration::from_secs(15);
+        target.set_failpoint(
+            "commit-before-snapshot",
+            Some(Arc::new(move |_| {
+                entered.send(()).unwrap();
+                release.lock().recv_timeout(timeout).unwrap();
+            })),
+        );
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| publish(s, &r));
+            paused.recv_timeout(timeout).unwrap();
+            assert_eq!(target.snapshot().commit, r.target_head);
+            let result = reject(s, &r);
+            resume.send(()).unwrap();
+            assert!(matches!(result, Err(Error::WriterBusy)), "{result:?}");
+            worker.join().unwrap().unwrap();
+        });
+        target.set_failpoint("commit-before-snapshot", None);
+        assert!(matches!(reject(s, &r), Err(Error::PreconditionFailed(_))));
+        assert_eq!(
+            r.merged_commit(s, &target).unwrap(),
+            Some(r.target_head + 1)
+        );
+        let mut another_revision = r.clone();
+        another_revision.revision += 1;
+        assert_eq!(another_revision.merged_commit(s, &target).unwrap(), None);
+        s.recover_completed_requests(&Default::default()).unwrap();
+        assert_eq!(
+            s.merge_request(r.id).unwrap().unwrap().status,
+            Status::Merged
+        );
+    }
+
+    #[test]
+    fn merge_request_rejection_cannot_cross_memory_publication() {
+        rejection_during_publication(&Store::in_memory(Default::default()));
+    }
+
+    #[test]
+    fn merge_request_rejection_cannot_cross_persistent_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ds");
+        rejection_during_publication(&Store::open(&path, Default::default()).unwrap());
+        let reopened = Store::open(&path, Default::default()).unwrap();
+        assert_eq!(reopened.merge_requests().unwrap()[0].status, Status::Merged);
+    }
+
+    #[test]
+    fn merge_request_reserved_marker_is_refused_for_ordinary_writers_and_merges() {
+        let s = Store::in_memory(Default::default());
+        let r = approved_release(&s, 0);
+        let message = format!("  {} ", r.marker());
+        assert!(crate::annotations::validate_user_message(&message).is_err());
+        let mut options = crate::branch::MergeOptions::default();
+        options.write.message = Some(message.into());
+        assert!(matches!(
+            s.merge("dev", "release", &options),
+            Err(Error::Invalid(_))
+        ));
+        let dev = s.branch("dev").unwrap();
+        let mut txn = dev.write_with(super::super::CommitKind::Transaction, options.write);
+        txn.force = true;
+        assert!(matches!(txn.commit(), Err(Error::Invalid(_))));
+        assert_eq!(dev.snapshot().commit, r.source_head);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_request_sync_failure_after_rename_invalidates_approval() {
+        use crate::fsutil::FAIL_DIR_SYNC;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ds");
+        let s = Store::open(&path, Default::default()).unwrap();
+        let r = approved_release(&s, 0);
+        let file = path.join(kind().path(&r.id.to_string()));
+        FAIL_DIR_SYNC.with(|flag| *flag.borrow_mut() = Some(file.parent().unwrap().to_owned()));
+        let result = reject(&s, &r);
+        FAIL_DIR_SYNC.with(|flag| *flag.borrow_mut() = None);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("injected directory sync failure")
+        );
+        assert_eq!(
+            s.merge_request(r.id).unwrap().unwrap().status,
+            Status::Rejected
+        );
+        assert!(matches!(publish(&s, &r), Err(Error::PreconditionFailed(_))));
+        assert_eq!(
+            s.branch("release").unwrap().snapshot().commit,
+            r.target_head
+        );
+        drop(s);
+        let reopened = Store::open(&path, Default::default()).unwrap();
+        assert_eq!(
+            reopened.merge_request(r.id).unwrap().unwrap().status,
+            Status::Rejected
+        );
+    }
+
+    #[test]
+    fn merge_request_lost_completion_is_prunable_at_count_limit() {
+        let s = Store::in_memory(Default::default());
+        let r = approved_release(&s, 0);
+        for i in 1..MAX_REQUESTS {
+            s.save_merge_request(proposal(&s, i), &Default::default())
+                .unwrap();
+        }
+        assert!(
+            s.save_merge_request(proposal(&s, MAX_REQUESTS), &Default::default())
+                .is_err()
+        );
+        publish(&s, &r).unwrap();
+        s.save_merge_request(proposal(&s, MAX_REQUESTS), &Default::default())
+            .unwrap();
+        assert!(s.merge_request(r.id).unwrap().is_none());
+        assert_eq!(s.merge_requests().unwrap().len(), MAX_REQUESTS);
+    }
+
+    #[test]
+    fn merge_request_lost_completion_is_prunable_at_byte_limit_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ds");
+        let s = Store::open(&path, Default::default()).unwrap();
+        let r = approved_release(&s, 700_000);
+        for i in 1..16 {
+            let mut other = proposal(&s, i);
+            other.description = "x".repeat((1 << 20) - 2048);
+            s.save_merge_request(other, &Default::default()).unwrap();
+        }
+        let mut next = proposal(&s, 16);
+        next.description = "x".repeat(700_000);
+        assert!(
+            s.save_merge_request(next.clone(), &Default::default())
+                .is_err()
+        );
+        publish(&s, &r).unwrap();
+        drop(s);
+        let reopened = Store::open(&path, Default::default()).unwrap();
+        reopened
+            .save_merge_request(next, &Default::default())
+            .unwrap();
+        assert!(reopened.merge_request(r.id).unwrap().is_none());
+        assert_eq!(reopened.merge_requests().unwrap().len(), 16);
     }
 }

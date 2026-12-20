@@ -10,7 +10,7 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sparkles::branch::MAIN;
-use sparkles::guard::{PublishHook, WriteOptions};
+use sparkles::guard::WriteOptions;
 use sparkles::store::merge_requests::{MergeRequest, Review, Status};
 use sparkles_runtime::auth::{Endpoint, Level, Principal};
 use sparkles_runtime::governance::{configured_user, identity, now};
@@ -263,10 +263,11 @@ async fn patch(
     Extension(p): Extension<Principal>,
     Json(body): Json<Patch>,
 ) -> ApiResult {
+    let admin_close = body.status == Status::Rejected && p.admin_everywhere(&name);
     change(st, name, id, p, body.revision, move |r, by| {
-        if r.author != by {
+        if r.author != by && !admin_close {
             return Err(branches::forbidden(
-                "only the author may change the proposal",
+                "only the author may edit the proposal, and a dataset administrator may close it",
             ));
         }
         match body.status {
@@ -400,7 +401,7 @@ async fn merge(
         access(&reviewer, &name, &r.source, &r.target, true)?;
     }
     let mut value = json!({
-        "source": r.source, "target": r.target, "message": format!("merge request {id}"),
+        "source": r.source, "target": r.target,
         "expect": {
             "sourceId": r.source_id, "targetId": r.target_id,
             "source": r.source_head, "target": r.target_head
@@ -415,21 +416,7 @@ async fn merge(
     let ask = branches::merge_options(&st, &value, false)?;
     let mut o = ask.o;
     o.reviewed_suites = Some(r.suites.clone());
-    let check_ds = ds.clone();
-    let revision = r.revision;
-    o.write.before_publish = Some(PublishHook::branch_metadata(move || {
-        if check_ds.store.merge_request(id)?.is_none_or(|live| {
-            live.revision != revision
-                || live.status != Status::Approved
-                || check_ds.store.branch_id_of(&live.source).ok() != Some(live.source_id)
-                || check_ds.store.branch_id_of(&live.target).ok() != Some(live.target_id)
-        }) {
-            return Err(sparkles::Error::PreconditionFailed(
-                "merge request changed during merge".into(),
-            ));
-        }
-        Ok(())
-    }));
+    o.merge_request = Some((r.id, r.revision));
     headers.remove("prefer");
     let op = Op::Merge {
         source: ask.source,

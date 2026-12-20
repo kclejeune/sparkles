@@ -9451,6 +9451,7 @@ impl Store {
             managed: None,
             configuration: crate::history::ConfigurationBinding::LegacyUnbound,
             gate_records_start: None,
+            request_marker: None,
             managed_admission: None,
             configuration_expected: matches!(self.family.managed.load().state.as_deref(),
                 Some(crate::managed::ManagedState::Installed(i)) if i.configuration_history.is_some()),
@@ -12243,6 +12244,9 @@ pub struct WriteTxn<'s> {
     managed: Option<crate::managed::ManagedWrite>,
     /// Only the merge implementation may append a validated gate record suffix.
     gate_records_start: Option<usize>,
+    // Set only after binding a reviewed merge. Ordinary messages cannot use
+    // this prefix, including writes made with the infallible write_with API.
+    request_marker: Option<Arc<str>>,
     /// The immutable generation returned by the one actual managed admission.
     configuration: crate::history::ConfigurationBinding,
     managed_admission: Option<managed::AdmittedManaged>,
@@ -14105,6 +14109,16 @@ impl WriteTxn<'_> {
         armed.retire(&mut self.guard, cleaned);
     }
 
+    fn publication_message(&self) -> Result<Option<Arc<str>>> {
+        if let Some(marker) = &self.request_marker {
+            return Ok(Some(marker.clone()));
+        }
+        match &self.opts.message {
+            Some(m) => crate::annotations::validate_message(m),
+            None => Ok(None),
+        }
+    }
+
     /// Publish a commit of an in-memory store, which has no write-ahead log (X16 Phase 6).
     fn publish_memory(
         &mut self,
@@ -14114,15 +14128,12 @@ impl WriteTxn<'_> {
         staged: Option<StagedCommitPrefixes<'_>>,
     ) -> Result<(Receipt, Arc<Snapshot>)> {
         let gen_ = &self.base.generation;
-        let message = match &self.opts.message {
-            Some(m) => match crate::annotations::validate_message(m) {
-                Ok(msg) => msg,
-                Err(e) => {
-                    self.abort_pre_durable(staged, fences, armed, true);
-                    return Err(e);
-                }
-            },
-            None => None,
+        let message = match self.publication_message() {
+            Ok(msg) => msg,
+            Err(e) => {
+                self.abort_pre_durable(staged, fences, armed, true);
+                return Err(e);
+            }
         };
         if let Err(e) = self.check_storage() {
             self.abort_pre_durable(staged, fences, armed, true);

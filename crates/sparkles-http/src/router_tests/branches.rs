@@ -759,3 +759,36 @@ async fn a_run_history_page_prepared_past_its_stop_is_an_error() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.content_type, "application/json");
 }
+
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn merge_entailment_preview_refuses_a_replaced_source_at_the_same_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let (st, app) = setup(dir.path()).await;
+    let ds = st.get("ds").unwrap();
+    for name in ["dev", "replacement"] {
+        ds.store.create_branch(name, &Default::default()).unwrap();
+        let (r, _) = update(
+            &app,
+            &format!("ds@{name}"),
+            &format!("INSERT DATA {{ <urn:{name}> <urn:p> 1 }}"),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    ds.store.set_failpoint(
+        "entailment-preview-planned",
+        Some(Arc::new(|store| {
+            store.rename_branch("dev", "previous").unwrap();
+            store.rename_branch("replacement", "dev").unwrap();
+        })),
+    );
+    let (r, _) = get(
+        &app,
+        "/$/merge/ds?source=dev&target=main&entailments=true&profile=rdfs-simple",
+    )
+    .await;
+    ds.store.set_failpoint("entailment-preview-planned", None);
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    assert_eq!(ds.store.snapshot().commit, 2);
+}

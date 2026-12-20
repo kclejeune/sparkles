@@ -173,7 +173,8 @@ The run history reads a page of the branch's records by their IRIs without decod
 rest of the graph, so it stays available past the gate's graph read cap. Reverts and cherry-picks never reach a gated branch,
 since a protected branch refuses them. Item 1375 runs the gate on complete preview candidates and
 returns even a failing verdict without publishing. The preview rolls back interned
-terms and blank node allocations on every exit. A dry run also judges the candidate.
+terms and blank node allocations on every exit. Entailment previews pin both named
+branch identities across planning and simulation. A dry run also judges the candidate.
 On other surfaces the CLI, MCP and bindings run the gate on their
 merges but cannot require suites or override ([item 1376](../../ROADMAP-DETAILS.md#tier-3-big-bets)). Commits of
 the embedding worker, which a protected branch accepts beside merges, are not gated.
@@ -189,11 +190,19 @@ verdict and a revisioned review history. A target writer reviews the proposal.
 Publication verifies approval and runs the ordinary merge checks again. An OIDC
 or proxy approver must perform the merge. The candidate and second parent use
 the reviewed source commit even when the branch advances during the gate. Recovery
-checks the request marker, target slot and source parent. The registry reserves
-space for closure and prunes the oldest merged, rejected or archived requests
-under count or byte pressure. Format 1 definitions travel with repository backups
-and clones. HTTP clones include only authorized source revisions. A new dataset
-lineage keeps them as read-only history. Unknown versions prevent opening the dataset.
+checks the reserved request ID and revision marker, target slot and source parent.
+Ordinary writes cannot supply the marker. Mutations check the target writer and
+pending publication before changing a request. A file rename replaces the live
+registry entry before the directory sync, so a sync failure cannot revive an
+earlier approval.
+
+Dataset administrators can close abandoned drafts. The registry reserves space
+for closure and repairs missed completion writes under count or byte pressure
+before pruning the oldest merged, rejected or archived requests. Format 1
+definitions travel with repository backups and main-store clones. HTTP clones
+include only authorized source revisions. A non-main branch carries no proposals.
+A new dataset lineage keeps copied definitions as read-only history. Unknown
+versions prevent opening the dataset.
 
 The Rust gate runner evaluates standalone queries and supported SHACL and ShEx checks
 against the candidate. These checks refuse `SERVICE` even inside an expression. SHACL

@@ -163,6 +163,8 @@ impl Store {
         // publish_fence`. The commit is already durable and recorded in the catalog,
         // and the writer/group drain still protects storage cleanup.
         drop(c.release_fences);
+        #[cfg(test)]
+        self.failpoint("commit-before-snapshot");
         // The guard learns of the commit before anyone can see it published, so a writer
         // that waited for the publication checks against the state this commit left.
         if c.validated {

@@ -1326,8 +1326,8 @@ async fn merge_requests_hidden_on_the_source_are_absent_from_a_clone() {
 }
 
 #[tokio::test]
-async fn merge_request_recovery_requires_the_reviewed_source_even_with_a_matching_marker() {
-    for moved_first in [false, true] {
+async fn merge_request_recovery_requires_a_trusted_marker_and_the_reviewed_source() {
+    for (moved_first, reviewed) in [(false, true), (false, false), (true, false)] {
         let s = server();
         s.edit("ed", "dev", "urn:Reviewed").await;
         let (_, r) = s
@@ -1352,21 +1352,50 @@ async fn merge_request_recovery_requires_the_reviewed_source_even_with_a_matchin
         if moved_first {
             s.edit("ed", "dev", "urn:Newer").await;
         }
-        // Simulate loss of the definition write after an ordinary merge in the
-        // expected slot. A matching annotation alone cannot reconcile a proposal.
-        let mut o = sparkles::branch::MergeOptions::default();
-        o.write.message = Some(format!("merge request {id}").into());
-        s.st.get("ds")
-            .unwrap()
-            .store
-            .merge("dev", "main", &o)
-            .unwrap();
+        // Neither an ordinary merge at the reviewed slot nor a matching
+        // human-readable message establishes request publication.
+        let (code, _) = s
+            .call(
+                "POST",
+                "/$/merge/ds",
+                "rev",
+                json!({
+                    "source":"dev","message":format!("sparkles:merge-request:{id}:2")
+                }),
+            )
+            .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        if reviewed {
+            // Simulate loss of the final definition write after publication.
+            let o = sparkles::branch::MergeOptions {
+                merge_request: Some((id.parse().unwrap(), 2)),
+                reviewed_suites: Some(vec![]),
+                ..Default::default()
+            };
+            s.st.get("ds")
+                .unwrap()
+                .store
+                .merge("dev", "main", &o)
+                .unwrap();
+        } else {
+            let (code, r) = s
+                .call(
+                    "POST",
+                    "/$/merge/ds",
+                    "rev",
+                    json!({
+                        "source":"dev","message":format!("merge request {id}")
+                    }),
+                )
+                .await;
+            assert_eq!(code, StatusCode::OK, "{r}");
+        }
         if !moved_first {
             s.edit("ed", "dev", "urn:Newer").await;
         }
         let (code, r) = s.call("GET", &path, "rev", J::Null).await;
         assert_eq!(code, StatusCode::OK, "{r}");
-        if moved_first {
+        if !reviewed {
             assert_eq!(r["status"], "approved", "{r}");
             assert_eq!(r["stale"], true);
             assert!(r["commit"].is_null());
@@ -1375,4 +1404,39 @@ async fn merge_request_recovery_requires_the_reviewed_source_even_with_a_matchin
             assert_eq!(r["commit"], s.head("main"));
         }
     }
+}
+
+#[tokio::test]
+async fn merge_request_abandoned_draft_can_be_closed_by_dataset_admin_only() {
+    let s = server();
+    s.edit("ed", "dev", "urn:Draft").await;
+    let (code, r) = s
+        .call(
+            "POST",
+            "/$/merge-requests/ds",
+            "ed",
+            json!({"title":"Draft","source":"dev"}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{r}");
+    let path = format!("/$/merge-requests/ds/{}", r["id"].as_str().unwrap());
+    let close = json!({"revision":1,"status":"rejected"});
+    assert_eq!(
+        s.call("PATCH", &path, "rev", close.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        s.call(
+            "PATCH",
+            &path,
+            "alice",
+            json!({"revision":1,"status":"review"})
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (code, r) = s.call("PATCH", &path, "alice", close).await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    assert_eq!(r["status"], "rejected");
 }

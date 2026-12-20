@@ -1036,15 +1036,12 @@ impl WriteTxn<'_> {
             .group
             .as_ref()
             .expect("persistent store has a commit coordinator");
-        let message = match &self.opts.message {
-            Some(m) => match crate::annotations::validate_message(m) {
-                Ok(msg) => msg,
-                Err(e) => {
-                    self.abort_pre_durable(staged_prefixes, fences, armed, true);
-                    return Err(e);
-                }
-            },
-            None => None,
+        let message = match self.publication_message() {
+            Ok(msg) => msg,
+            Err(e) => {
+                self.abort_pre_durable(staged_prefixes, fences, armed, true);
+                return Err(e);
+            }
         };
         let bytes = self.wal_bytes();
         // The fence also writes terms left in memory by abandoned writers.

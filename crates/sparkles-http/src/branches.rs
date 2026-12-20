@@ -1687,6 +1687,11 @@ async fn preview_entailments(
     options.write.dry_run = Some(dry);
     let op2 = op.clone();
     blocking(move || {
+        // Pin the named source for both passes. For inherited picks and
+        // reverts the report's source can be an ancestor of this branch.
+        if options.expect_source_id.is_none() {
+            options.expect_source_id = Some(ds.store.branch_id_of(op2.source())?);
+        }
         options.preview_plan_only = true;
         let report = op2.preview(&ds.store, &options)?;
         if report.target.branch_id != target.store.branch_id() {
@@ -1707,6 +1712,8 @@ async fn preview_entailments(
             ));
         }
         options.expect_source = Some(report.source.seq);
+        #[cfg(test)]
+        ds.store.failpoint("entailment-preview-planned");
         options.expect_target = Some(report.target.seq);
         options.expect_target_id = Some(report.target.branch_id);
         match op2.run(&ds.store, &options) {

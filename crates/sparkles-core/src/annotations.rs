@@ -89,6 +89,11 @@ impl Annotation {
 /// message that is empty after trimming is no message (`Ok(None)`).
 pub fn validate_message(m: &str) -> Result<Option<Arc<str>>> {
     let m = m.trim();
+    if m.starts_with(crate::store::merge_requests::ANNOTATION) {
+        return Err(Error::invalid(
+            "the merge request commit message prefix is reserved",
+        ));
+    }
     if m.is_empty() {
         return Ok(None);
     }
