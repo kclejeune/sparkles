@@ -5808,6 +5808,7 @@ impl<'a> Planner<'a> {
                 );
             }
             super::charsets::register(self.ctx, &stars);
+            super::charsets::register_pairs(self.ctx, &leaves)?;
         }
         // searches that read the rest of the group are attached to it at the end
         let mut dependent = self.planning_vec()?;
@@ -5868,7 +5869,7 @@ impl<'a> Planner<'a> {
                 (settled, late, list_credit(credit))
             };
         if self.ctx.opt.probed_keys && leaves.len() > 1 && !self.ctx.snap.has_cold_ranges() {
-            super::keyprobe::prepare(self.ctx, &leaves);
+            super::keyprobe::prepare(self.ctx, &leaves)?;
         }
         let mut result = if leaves.is_empty() {
             drop(leaves);
@@ -6021,8 +6022,13 @@ impl<'a> Planner<'a> {
         let Kind::Scan(spec) = &scan.kind else {
             return Ok(None);
         };
-        // an estimate of a few rows comes before the read, which costs a seek
-        if !scan.est.is_finite() || scan.est > POINT_ROWS || !spec.eqs.is_empty() {
+        // Substitution needs the exact binding. A directory estimate cannot
+        // establish uniqueness and LocalOnly cannot open a cold block.
+        if !scan.est.is_finite()
+            || scan.est > POINT_ROWS
+            || !spec.eqs.is_empty()
+            || self.ctx.snap.perm(spec.perm).has_cold_ranges()
+        {
             return Ok(None);
         }
         let (rows, _) =
@@ -7153,16 +7159,74 @@ pub(super) fn join_est_dom(a: &Node, b: &Node, keys: &[VarId], backoff: bool, ct
     let cap = (backoff && keys.len() > 1 && one_input_binds(a, keys) && one_input_binds(b, keys))
         .then_some((a.est, b.est));
     let denom = keys_denom(
-        keys.iter().map(|v| {
-            (
-                a.d(*v).max(domain(ctx, a, *v)),
-                b.d(*v).max(domain(ctx, b, *v)),
-            )
-        }),
+        keys.iter()
+            .map(|v| domain(ctx, a, *v).denominators(domain(ctx, b, *v), a.d(*v), b.d(*v))),
         backoff,
         cap,
     );
     join_est_from(a.est, b.est, denom)
+}
+
+/// The largest restricted domain and its exact identity. Incoming and outgoing
+/// restrictions have different items even when their fixed term is the same.
+/// Degree is valid only on a single scan and never survives a join.
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct Domain {
+    size: u64,
+    item: u64,
+    fixed: u64,
+    degree: u64,
+}
+
+impl Domain {
+    pub(super) fn merge(self, other: Self) -> Self {
+        // A stable tie break keeps the choice independent of join order.
+        let rank = |x: Self| (x.size, x.item, x.fixed);
+        let best = if rank(self) >= rank(other) {
+            self
+        } else {
+            other
+        };
+        Self { degree: 0, ..best }
+    }
+
+    pub(super) fn denominators(self, other: Self, a: f64, b: f64) -> (f64, f64) {
+        if self.size != 0 && self.item == other.item && self.fixed == other.fixed {
+            (a, b)
+        } else {
+            (a.max(self.size as f64), b.max(other.size as f64))
+        }
+    }
+
+    pub(super) fn cap(self, input: f64, estimate: f64) -> f64 {
+        if self.degree == 0 {
+            estimate
+        } else {
+            estimate.min(input * self.degree as f64)
+        }
+    }
+}
+
+/// A maximum across all graphs bounds even a graph-filtered or deduplicated scan.
+/// It stops bounding a snapshot as soon as writes enter the delta.
+pub(super) fn degree(ctx: &Ctx, spec: &ScanSpec, v: VarId) -> Option<u64> {
+    let order = spec.perm.order();
+    let p = *spec.prefix.get(order.iter().position(|&c| c == P)?)?;
+    let col = spec.cols.iter().find(|x| x.1 == v)?.0;
+    super::stats::max_degree(ctx, p, order[col])
+}
+
+fn scan_degree(ctx: &Ctx, mut n: &Node, v: VarId) -> u64 {
+    while matches!(
+        n.kind,
+        Kind::Filter(_) | Kind::Sort(_) | Kind::Project(_) | Kind::Extend(..)
+    ) {
+        n = &n.children[0];
+    }
+    match &n.kind {
+        Kind::Scan(s) | Kind::RangeScan(s, _) => degree(ctx, s, v).unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// The domain of `v` in plan `n`: the distinct subjects or objects of a predicate whose
@@ -7177,27 +7241,29 @@ pub(super) fn join_est_dom(a: &Node, b: &Node, keys: &[VarId], backoff: bool, ct
 /// so that the plan builder, the join-order DP and the greedy path, which carry an
 /// input's domain up through the joins by maximum, see the same domains. It is unbounded,
 /// since a bound would let a deep subtree hide a scan that a summary remembers.
-pub(super) fn domain(ctx: &Ctx, n: &Node, v: VarId) -> f64 {
-    if !ctx.opt.domain_estimates || !ctx.snap.delta.is_empty() || !n.vars.contains(&v) {
-        return 0.0;
+pub(super) fn domain(ctx: &Ctx, n: &Node, v: VarId) -> Domain {
+    let mut best = Domain::default();
+    if !ctx.snap.delta.is_empty() || !n.vars.contains(&v) {
+        return best;
     }
-    let rdf_type = super::charsets::rdf_type(ctx);
-    let mut best = 0.0f64;
-    domain_walk(ctx, n, v, rdf_type, &mut best);
+    if ctx.opt.domain_estimates {
+        domain_walk(ctx, n, v, super::charsets::rdf_type(ctx), &mut best);
+    }
+    best.degree = scan_degree(ctx, n, v);
     best
 }
 
-fn domain_walk(ctx: &Ctx, n: &Node, v: VarId, rdf_type: Option<u64>, best: &mut f64) {
+fn domain_walk(ctx: &Ctx, n: &Node, v: VarId, rdf_type: Option<u64>, best: &mut Domain) {
     if !n.vars.contains(&v) {
         return;
     }
     match &n.kind {
         Kind::Scan(spec) | Kind::RangeScan(spec, _) => {
-            *best = best.max(scan_domain(ctx, spec, v, rdf_type));
+            *best = best.merge(scan_domain(ctx, spec, v, rdf_type));
         }
         Kind::IndexJoin(j) => {
             for p in &j.probes {
-                *best = best.max(scan_domain(ctx, &p.scan, v, rdf_type));
+                *best = best.merge(scan_domain(ctx, &p.scan, v, rdf_type));
             }
             domain_walk(ctx, &n.children[0], v, rdf_type, best);
         }
@@ -7216,27 +7282,36 @@ fn domain_walk(ctx: &Ctx, n: &Node, v: VarId, rdf_type: Option<u64>, best: &mut 
 
 /// [`domain`] of `v` in the scan `spec`: the predicate's distinct values of the first
 /// free column when the prefix fixes the predicate and one of the subject and the object.
-fn scan_domain(ctx: &Ctx, spec: &ScanSpec, v: VarId, rdf_type: Option<u64>) -> f64 {
+fn scan_domain(ctx: &Ctx, spec: &ScanSpec, v: VarId, rdf_type: Option<u64>) -> Domain {
     if spec.prefix.len() != 2 || spec.cols.first() != Some(&(2, v)) || spec.graph_col == 2 {
-        return 0.0;
+        return Domain::default();
     }
     let order = spec.perm.order();
     let Some(pcol) = order[..2].iter().position(|c| *c == P) else {
-        return 0.0;
+        return Domain::default();
     };
     let p = spec.prefix[pcol];
     if Some(p) == rdf_type {
-        return 0.0;
+        return Domain::default();
     }
     let Some(stat) = ctx.snap.generation.stats.predicate(p) else {
-        return 0.0;
+        return Domain::default();
     };
     let d = match order[2] {
         S => stat.distinct_subjects,
         O => stat.distinct_objects,
         _ => 0,
     };
-    d as f64
+    Domain {
+        size: d,
+        item: if order[2] == O {
+            crate::builder::correlations::in_item(p).unwrap_or(p)
+        } else {
+            p
+        },
+        fixed: spec.prefix[1 - pcol],
+        degree: 0,
+    }
 }
 
 /// [`join_est`], with the keys combined by [`keys_denom`]'s back-off when `backoff`.
@@ -7361,6 +7436,25 @@ pub(super) fn join_est_with(
     keys: &[VarId],
     ctx: &Ctx,
 ) -> (f64, Option<(VarId, JoinModel)>) {
+    let (mut est, model) = join_model(a, b, keys, ctx);
+    if ctx.opt.node_sets {
+        for &v in keys {
+            if a.certain.contains(&v) && b.certain.contains(&v) {
+                let da = scan_degree(ctx, a, v);
+                let db = scan_degree(ctx, b, v);
+                if da > 0 {
+                    est = est.min(b.est * da as f64);
+                }
+                if db > 0 {
+                    est = est.min(a.est * db as f64);
+                }
+            }
+        }
+    }
+    (est, model)
+}
+
+fn join_model(a: &Node, b: &Node, keys: &[VarId], ctx: &Ctx) -> (f64, Option<(VarId, JoinModel)>) {
     let [v] = keys else {
         return (join_est_dom(a, b, keys, ctx.opt.key_backoff, ctx), None);
     };
@@ -7378,11 +7472,7 @@ pub(super) fn join_est_with(
         if !ctx.opt.characteristic_sets {
             return None;
         }
-        let (qa, qb) = (
-            super::charsets::mask_in(ctx, a, *v),
-            super::charsets::mask_in(ctx, b, *v),
-        );
-        super::charsets::factor(ctx, *v, qa, qb).map(|(rr, rd)| JoinModel::Star { rr, rd })
+        super::charsets::node_factor(ctx, *v, a, b).map(|(rr, rd)| JoinModel::Star { rr, rd })
     };
     let model = if ctx.opt.probed_keys && super::keyprobe::first(ctx, *v) {
         probe().or_else(star)

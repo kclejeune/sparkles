@@ -305,6 +305,7 @@ pub(super) struct StarVar {
     rest: Option<(f64, Vec<(f64, f64)>)>,
     /// mask → (rows, holders) of its star
     memo: FxHashMap<u64, (f64, f64)>,
+    pairs: Vec<PairRule>,
     /// for a node-family variable, its outgoing items over the subject sets and the bit
     /// there of each of its bits (`u8::MAX` for an incoming item); made when a restricted
     /// join first needs it
@@ -399,22 +400,33 @@ pub(super) fn items_of(
     incoming: bool,
     out: &mut Vec<(VarId, u64)>,
 ) {
+    visit_items(s, p, o, rdf_type, incoming, |x| out.push(x));
+}
+
+fn visit_items(
+    s: Term,
+    p: Term,
+    o: Term,
+    rdf_type: Option<u64>,
+    incoming: bool,
+    mut push: impl FnMut((VarId, u64)),
+) {
     let Term::C(p) = p else { return };
     match (s, o) {
         (Term::V(s), Term::V(o)) if s != o => {
-            out.push((s, p));
+            push((s, p));
             // the classes of `?x a ?c` are few nodes whose incoming triples depend
             // almost wholly on what `?x` is, which the node sets do not tell
             if incoming
                 && Some(p) != rdf_type
                 && let Some(i) = in_item(p)
             {
-                out.push((o, i));
+                push((o, i));
             }
         }
         (Term::V(s), Term::C(o)) => {
             if let Some(i) = item(p, Some(o), rdf_type) {
-                out.push((s, i));
+                push((s, i));
             }
         }
         _ => {}
@@ -599,12 +611,12 @@ fn star_of(spec: &ScanSpec, rdf_type: Option<u64>, incoming: bool) -> ([(VarId, 
     if !spec.eqs.is_empty() {
         return (out, 0);
     }
-    let mut v: Vec<(VarId, u64)> = Vec::with_capacity(2);
-    items_of(s, p, o, rdf_type, incoming, &mut v);
-    for (i, x) in v.iter().enumerate() {
-        out[i] = *x;
-    }
-    (out, v.len())
+    let mut n = 0;
+    visit_items(s, p, o, rdf_type, incoming, |x| {
+        out[n] = x;
+        n += 1;
+    });
+    (out, n)
 }
 
 /// Whether the scan `spec` is a subject star pattern on `v` the sets could count.
@@ -691,7 +703,17 @@ fn walk(
     add: &mut dyn FnMut(VarId, u64),
 ) {
     let mut scan = |spec: &ScanSpec| {
-        let (items, n) = star_of(spec, rdf_type, true);
+        let (mut items, mut n) = star_of(spec, rdf_type, true);
+        // The object of rdf:type is normally a restriction. Only a
+        // measured pair can register an incoming bit for this class.
+        if n == 1 && Some(items[0].1) == rdf_type {
+            let (all, len) = star_of(spec, None, true);
+            let (v, item) = all[1];
+            if len == 2 && reg.get(&v).is_some_and(|sv| sv.preds.contains(&item)) {
+                items = all;
+                n = len;
+            }
+        }
         for &(v, p) in &items[..n] {
             if only.is_some_and(|o| o != v) {
                 continue;
@@ -753,19 +775,194 @@ fn walk(
     }
 }
 
+/// One extra spoke on each endpoint of a link. The ordinary star estimates
+/// already apply both marginals, so correct their product only at the split
+/// that first has both spokes. Keep the factors with the registered masks.
+struct PairRule {
+    link: u64,
+    spoke: u64,
+    far: VarId,
+    far_mask: u64,
+    ratio: f64,
+}
+
+pub(super) fn register_pairs(ctx: &Ctx, leaves: &[Vec<Node>]) -> crate::Result<()> {
+    if leaves.len() < 3 || !ctx.opt.node_sets || !ctx.snap.delta.is_empty() {
+        return Ok(());
+    }
+    let stats = &ctx.snap.generation.stats;
+    let Some(c) = stats.correlations.get() else {
+        return Ok(());
+    };
+    let Some(links) = &c.links else { return Ok(()) };
+    if links.pairs.is_empty() {
+        return Ok(());
+    }
+    let mut reg = ctx.stars.lock();
+    // Bound preparation independently of the number of possible DP splits.
+    let mut work = 65536usize;
+    let mut rules = 32;
+    for leaf in leaves {
+        ctx.check()?;
+        let Kind::Scan(scan) = &leaf[0].kind else {
+            continue;
+        };
+        let (items, n) = star_of(scan, None, true);
+        if n != 2 {
+            continue;
+        }
+        let [(s, p), (o, ip)] = items;
+        let (Some(a), Some(b)) = (reg.get(&s), reg.get(&o)) else {
+            continue;
+        };
+        // A discarded endpoint of this predicate would bias the sample.
+        // Unrelated signatures in the remainder do not affect the link.
+        if a.preds.len() < 2
+            || b.preds.is_empty()
+            || c.node_rest.item(p).is_some()
+            || c.node_rest.item(ip).is_some()
+        {
+            continue;
+        }
+        let Some(si) = a.preds.iter().position(|&x| x == p) else {
+            continue;
+        };
+        let oi = match b.preds.iter().position(|&x| x == ip) {
+            Some(i) if b.preds.len() >= 2 => i,
+            None if Some(p) == rdf_type(ctx) && b.preds.len() < MAX_PREDS => b.preds.len(),
+            _ => continue,
+        };
+        let lo = links.pairs.partition_point(|x| x.0 < p);
+        let hi = links.pairs.partition_point(|x| x.0 <= p);
+        if lo == hi {
+            continue;
+        }
+        for i in 0..reg[&s].preds.len() {
+            if i == si {
+                continue;
+            }
+            for j in 0..reg[&o].preds.len() {
+                if j == oi {
+                    continue;
+                }
+                if rules == 0 || work < hi - lo {
+                    return Ok(());
+                }
+                work -= hi - lo;
+                let (left, right) = (reg[&s].preds[i], reg[&o].preds[j]);
+                let weight = |idx: u32, item: u64| {
+                    let set = c.node_sets.get(idx as usize)?;
+                    let Ok(k) = set.preds.binary_search(&item) else {
+                        return Some(0.0);
+                    };
+                    Some(*set.triples.get(k)? as f64 / set.subjects.max(1) as f64)
+                };
+                let (mut total, mut x, mut y, mut xy) = (0.0, 0.0, 0.0, 0.0);
+                for (k, &(_, from, to, count)) in links.pairs[lo..hi].iter().enumerate() {
+                    if k.is_multiple_of(256) {
+                        ctx.check()?;
+                    }
+                    let (Some(a), Some(b)) = (weight(from, left), weight(to, right)) else {
+                        return Ok(());
+                    };
+                    let n = f64::from(count);
+                    total += n;
+                    x += n * a;
+                    y += n * b;
+                    xy += n * a * b;
+                }
+                // An empty stratum in a partial sample is weak evidence.
+                if x == 0.0
+                    || y == 0.0
+                    || (u64::from(links.sampled) < stats.quads && (total < 32.0 || xy == 0.0))
+                {
+                    continue;
+                }
+                let ratio = xy * total / (x * y);
+                if (ratio - 1.0).abs() < 1e-9 {
+                    continue;
+                }
+                if oi == reg[&o].preds.len() {
+                    // Promote the class end of rdf:type only after finding
+                    // evidence for its dependence on the other endpoint.
+                    let sv = reg.get_mut(&o).unwrap();
+                    sv.preds.push(ip);
+                    sv.kin = Kin::Node;
+                    let idx = ctx.snap.generation.charsets.get().unwrap();
+                    fill(sv, stats, idx, ctx.opt.set_remainders);
+                }
+                for (v, link, spoke, far, far_mask) in [
+                    (s, si, i, o, (1u64 << oi) | (1u64 << j)),
+                    (o, oi, j, s, (1u64 << si) | (1u64 << i)),
+                ] {
+                    let sv = reg.get_mut(&v).unwrap();
+                    if sv.pairs.len() >= 32 {
+                        continue;
+                    }
+                    if ctx.try_retain_bytes(size_of::<PairRule>() as u64).is_err() {
+                        return ctx.check();
+                    }
+                    sv.pairs.reserve_exact(1);
+                    sv.pairs.push(PairRule {
+                        link: 1 << link,
+                        spoke: 1 << spoke,
+                        far,
+                        far_mask,
+                        ratio,
+                    });
+                }
+                rules -= 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn node_factor(ctx: &Ctx, v: VarId, a: &Node, b: &Node) -> Option<(f64, f64)> {
+    let (qa, qb) = (mask_in(ctx, a, v), mask_in(ctx, b, v));
+    factor(ctx, v, qa, qb, |reg, far, left| {
+        let mut mask = 0;
+        walk(
+            reg,
+            if left { a } else { b },
+            rdf_type(ctx),
+            Some(far),
+            &mut |_, bit| mask = merge(mask, bit),
+        );
+        mask
+    })
+}
+
 /// For a join on `v` of inputs with the star predicates `qa` and `qb`: the share of the
 /// product of their rows that it keeps and the share of the product of their distinct
 /// values of `v`. `None` when the sets cannot tell.
-pub(super) fn factor(ctx: &Ctx, v: VarId, qa: u64, qb: u64) -> Option<(f64, f64)> {
+pub(super) fn factor(
+    ctx: &Ctx,
+    v: VarId,
+    qa: u64,
+    qb: u64,
+    far_mask: impl Fn(&FxHashMap<VarId, StarVar>, VarId, bool) -> u64,
+) -> Option<(f64, f64)> {
     let (pa, pb) = (qa & !RESTRICTED, qb & !RESTRICTED);
     if pa == 0 || pb == 0 || (qa | qb) & BAD != 0 || pa & pb != 0 {
         return None;
     }
     let mut reg = ctx.stars.lock();
-    let sv = reg.get_mut(&v)?;
     if (qa | qb) & RESTRICTED == 0 {
-        return star_factor(sv, pa, pb);
+        let (rr, rd) = star_factor(reg.get_mut(&v)?, pa, pb)?;
+        for pair in &reg[&v].pairs {
+            let left = pa & pair.link != 0;
+            let opposite = if left { pb } else { pa };
+            if (pa | pb) & pair.link != 0 && opposite & pair.spoke != 0 {
+                let mask = far_mask(&reg, pair.far, left);
+                if mask & (BAD | RESTRICTED) == 0 && mask & pair.far_mask == pair.far_mask {
+                    return Some(((rr * pair.ratio).min(1.0), rd));
+                }
+            }
+        }
+        return Some((rr, rd));
     }
+    let sv = reg.get_mut(&v)?;
     // a restricted node-family variable: its outgoing items over the subject sets
     if sv.kin != Kin::Node {
         return None;

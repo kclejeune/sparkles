@@ -1183,6 +1183,8 @@ fn update_charsets(
     st.charsets = kept;
     st.charset_others = others;
     if let (Some(c), Some(r), Some(place)) = (st.correlations.get_mut(), rest, node_sets) {
+        // Set indices and maxima can both change, even for an untouched link.
+        c.links = None;
         c.subject_rest = r;
         let (kept, rest, _) = place.finish(correlations::MAX_NODE_SETS, retained)?;
         c.node_sets = kept;

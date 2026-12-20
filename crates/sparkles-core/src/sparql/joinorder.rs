@@ -34,7 +34,7 @@ use super::ctx::{Charge, Ctx};
 use super::expr::Expr;
 use super::indexjoin::{self, ProbeSide};
 use super::keyprobe::Side;
-use super::plan::{self, JoinModel, Node, Planner};
+use super::plan::{self, Domain, JoinModel, Node, Planner};
 use super::table::VarId;
 use crate::access::{PreparationText, Reservation};
 use crate::error::{Error, Result};
@@ -123,8 +123,8 @@ struct Shared {
     da: f64,
     db: f64,
     /// each side's domain of the variable (see [`plan::domain`]), 0 when none
-    doma: f64,
-    domb: f64,
+    doma: Domain,
+    domb: Domain,
     ca: bool,
     cb: bool,
 }
@@ -149,16 +149,25 @@ fn pair_est(
     backoff: bool,
     capped: bool,
 ) -> f64 {
-    if let Some(m) = model {
-        return m.est(a.est, b.est);
+    let mut est = if let Some(m) = model {
+        m.est(a.est, b.est)
+    } else {
+        let cap = capped.then_some((a.est, b.est));
+        let denom = plan::keys_denom(
+            shared
+                .iter()
+                .map(|s| s.doma.denominators(s.domb, s.da, s.db)),
+            backoff,
+            cap,
+        );
+        plan::join_est_from(a.est, b.est, denom)
+    };
+    for s in shared {
+        if s.ca && s.cb {
+            est = s.doma.cap(b.est, s.domb.cap(a.est, est));
+        }
     }
-    let cap = capped.then_some((a.est, b.est));
-    let denom = plan::keys_denom(
-        shared.iter().map(|s| (s.da.max(s.doma), s.db.max(s.domb))),
-        backoff,
-        cap,
-    );
-    plan::join_est_from(a.est, b.est, denom)
+    est
 }
 
 /// A bound below the cost of every way of joining `a` and `b` into `est` rows, given
@@ -631,12 +640,23 @@ impl Models {
         j: u32,
         a: I,
         b: I,
+        far: impl Fn(VarId, bool) -> u64,
     ) -> Option<JoinModel> {
-        self.of_held(ctx, v, self.held(j, a), self.held(j, b))
+        if !self.starred && !self.probed {
+            return None;
+        }
+        self.of_held(ctx, v, self.held(j, a), self.held(j, b), far)
     }
 
     /// [`Models::of`] for sides that hold `a` and `b` on the variable.
-    fn of_held(&self, ctx: &Ctx, v: VarId, a: Held, b: Held) -> Option<JoinModel> {
+    fn of_held(
+        &self,
+        ctx: &Ctx,
+        v: VarId,
+        a: Held,
+        b: Held,
+        far: impl Fn(VarId, bool) -> u64,
+    ) -> Option<JoinModel> {
         let probe = || {
             if !self.probed {
                 return None;
@@ -644,14 +664,16 @@ impl Models {
             super::keyprobe::applies(ctx, v, a.side, b.side)
                 .map(|(m, a_src)| JoinModel::Probe { m, a_src })
         };
-        let first = self.probed && super::keyprobe::first(ctx, v);
+        let first =
+            self.probed && (a.side.source ^ b.side.source) && super::keyprobe::first(ctx, v);
         if first && let Some(m) = probe() {
             return Some(m);
         }
         if self.starred
             && a.star != 0
             && b.star != 0
-            && let Some((rr, rd)) = super::charsets::factor(ctx, v, a.star, b.star)
+            && let Some((rr, rd)) =
+                super::charsets::factor(ctx, v, a.star, b.star, |_, f, left| far(f, left))
         {
             return Some(JoinModel::Star { rr, rd });
         }
@@ -664,26 +686,26 @@ impl Models {
 
 /// The merge of two lists of domains by join variable, each sorted by it: the larger
 /// where both have the variable.
-fn merge_dom(a: &[(u32, f64)], b: &[(u32, f64)]) -> Vec<(u32, f64)> {
+fn merge_dom(a: &[(u32, Domain)], b: &[(u32, Domain)]) -> Vec<(u32, Domain)> {
     let mut out = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut k) = (0, 0);
     while i < a.len() || k < b.len() {
         match (a.get(i), b.get(k)) {
             (Some(&(ja, x)), Some(&(jb, y))) if ja == jb => {
-                out.push((ja, x.max(y)));
+                out.push((ja, x.merge(y)));
                 i += 1;
                 k += 1;
             }
             (Some(&(ja, x)), Some(&(jb, _))) if ja < jb => {
-                out.push((ja, x));
+                out.push((ja, x.merge(Domain::default())));
                 i += 1;
             }
             (Some(&(ja, x)), None) => {
-                out.push((ja, x));
+                out.push((ja, x.merge(Domain::default())));
                 i += 1;
             }
             (_, Some(&(jb, y))) => {
-                out.push((jb, y));
+                out.push((jb, y.merge(Domain::default())));
                 k += 1;
             }
             (None, None) => unreachable!(),
@@ -1337,7 +1359,7 @@ struct Unit {
     /// distinct-value estimates of the join variables, by join variable index
     d: Vec<(u32, f64)>,
     /// the domains of the join variables (see [`plan::domain`]), by join variable index
-    dom: Vec<(u32, f64)>,
+    dom: Vec<(u32, Domain)>,
     probe: Option<ProbeSide>,
     from: From,
     /// the filters placed on top, by index
@@ -1353,10 +1375,10 @@ impl Unit {
         self.d[i].1
     }
 
-    fn dom(&self, j: u32) -> f64 {
+    fn dom(&self, j: u32) -> Domain {
         self.dom
             .binary_search_by_key(&j, |x| x.0)
-            .map_or(0.0, |i| self.dom[i].1)
+            .map_or(Domain::default(), |i| self.dom[i].1)
     }
 
     fn held_on(&self, j: u32) -> Held {
@@ -1510,7 +1532,7 @@ impl<'a> Greedy<'a> {
                 // the plan's variables, estimates, domains and what it holds, with the
                 // filters it places while they are listed
                 let mut bytes = best.vars.len() * std::mem::size_of::<u32>();
-                bytes += 2 * keys * std::mem::size_of::<(u32, f64)>();
+                bytes += keys * (size_of::<(u32, f64)>() + size_of::<(u32, Domain)>());
                 bytes += placing * std::mem::size_of::<usize>();
                 if starred {
                     bytes += g.models.held_by_bound(i)
@@ -1739,7 +1761,8 @@ impl<'a> Greedy<'a> {
                     + bits(&u.has)
                     + bits(&u.certain)
                     + u.vars.capacity() * size_of::<u32>()
-                    + (u.d.capacity() + u.dom.capacity()) * size_of::<(u32, f64)>()
+                    + u.d.capacity() * size_of::<(u32, f64)>()
+                    + u.dom.capacity() * size_of::<(u32, Domain)>()
                     + u.filters.capacity() * size_of::<usize>()
                     + u.held.capacity() * size_of::<(u32, Held)>()
             })
@@ -1790,7 +1813,12 @@ impl<'a> Greedy<'a> {
                 let _stage = crate::test_alloc::Stage::enter(8);
                 let j = g.join[g.idx[&s.v] as usize];
                 g.models
-                    .of_held(ctx, s.v, ua.held_on(j), ub.held_on(j))
+                    .of_held(ctx, s.v, ua.held_on(j), ub.held_on(j), |f, left| {
+                        let Some(&l) = g.idx.get(&f) else { return 0 };
+                        (if left { ua } else { ub })
+                            .held_on(g.join[l as usize])
+                            .star
+                    })
                     .map(|m| (j, m))
             }
             _ => None,
@@ -1877,8 +1905,8 @@ impl<'a> Greedy<'a> {
         if let Some(credit) = self.held.as_mut() {
             let mut bytes = width * std::mem::size_of::<u32>();
             bytes += (2 * a.has.0.len() + a.inputs.0.len()) * std::mem::size_of::<u64>();
-            bytes += (a.d.len() + b.d.len() + a.dom.len() + b.dom.len())
-                * std::mem::size_of::<(u32, f64)>();
+            bytes += (a.dom.len() + b.dom.len()) * size_of::<(u32, Domain)>();
+            bytes += (a.d.len() + b.d.len()) * std::mem::size_of::<(u32, f64)>();
             bytes += placing * std::mem::size_of::<usize>();
             bytes += (a.held.len() + b.held.len()) * std::mem::size_of::<(u32, Held)>();
             first_storage(|| bytes);
@@ -2125,6 +2153,8 @@ struct Dp {
     jvar: Vec<VarId>,
     /// variable → join variable index
     jidx: FxHashMap<VarId, u32>,
+    /// Reuse preparation's incidence masks to skip unrelated inputs at each split.
+    holders: Vec<u32>,
     /// filter (the first 64) → the variable an expression cache reads and the inputs
     /// binding it
     cached: Vec<Option<(VarId, u32)>>,
@@ -2136,7 +2166,7 @@ struct Dp {
     dval: Vec<f64>,
     /// beside `dval`, each entry's domain of each join variable it binds (see
     /// [`plan::domain`]), the larger of its inputs'
-    ddom: Vec<f64>,
+    ddom: Vec<Domain>,
     /// the checked route's credit for the tables over the subsets and the storage of
     /// `ents`, `dval` and `ddom`, dropped after them
     held: Option<Reservation>,
@@ -2255,6 +2285,12 @@ impl Dp {
             .map(|(j, &v)| (v, j as u32))
             .collect();
         let fsel = fl.iter().map(|fi| fi.sel).collect();
+        // Join indices follow local order, so compaction never overwrites a later source.
+        for (j, &l) in g.jvars.iter().enumerate() {
+            debug_assert!(j <= l as usize);
+            var_items[j] = var_items[l as usize];
+        }
+        var_items.truncate(g.jvars.len());
         Ok(Some(Dp {
             n,
             jm,
@@ -2262,6 +2298,7 @@ impl Dp {
             fcov,
             jvar,
             jidx,
+            holders: var_items,
             cached,
             fsel,
             models: g.models.clone(),
@@ -2669,7 +2706,22 @@ impl Dp {
             #[cfg(test)]
             let _stage = crate::test_alloc::Stage::enter(8);
             self.models
-                .of(ctx, self.jvar[j as usize], j, bits_of(ia), bits_of(ib))
+                .of(
+                    ctx,
+                    self.jvar[j as usize],
+                    j,
+                    bits_of(ia & self.holders[j as usize]),
+                    bits_of(ib & self.holders[j as usize]),
+                    |f, left| {
+                        let Some(&k) = self.jidx.get(&f) else {
+                            return 0;
+                        };
+                        let ins = if left { ia } else { ib };
+                        self.models
+                            .held(k, bits_of(ins & self.holders[k as usize]))
+                            .star
+                    },
+                )
                 .map(|m| (j, m))
         } else {
             None
@@ -2686,8 +2738,8 @@ impl Dp {
                 v: self.jvar[j as usize],
                 j,
                 da: 0.0,
-                doma: 0.0,
-                domb: 0.0,
+                doma: Domain::default(),
+                domb: Domain::default(),
                 db: 0.0,
                 ca: ca >> j & 1 == 1,
                 cb: cb >> j & 1 == 1,
@@ -2845,7 +2897,8 @@ impl Dp {
                 self.dval.push(x);
                 let doma = (ja >> j & 1 == 1).then(|| self.ddom[(ea.d + rank(ba, j)) as usize]);
                 let domb = (jbm >> j & 1 == 1).then(|| self.ddom[(eb.d + rank(bb, j)) as usize]);
-                self.ddom.push(doma.unwrap_or(0.0).max(domb.unwrap_or(0.0)));
+                self.ddom
+                    .push(doma.unwrap_or_default().merge(domb.unwrap_or_default()));
             }
             self.ents.push(Ent {
                 sum: Sum {
@@ -4440,6 +4493,11 @@ fn estimate_wcoj_cost(
             }
         }
         depths[..n_depths].sort_unstable();
+        use super::join::leapfrog::AtomSlot;
+        use crate::index::{O, P, S};
+        // Once a subject or object has been bound at an earlier trie
+        // level, its degree also bounds each remaining branch of this atom.
+        let mut fanout = f64::INFINITY;
         let mut bound_denom = 1.0f64;
         for &depth in &depths[..n_depths] {
             let d = depth as usize;
@@ -4450,6 +4508,16 @@ fn estimate_wcoj_cost(
             } else {
                 (a.est / bound_denom).max(1.0)
             };
+            let branch = branch.min(fanout);
+            if let Some(AtomSlot::Const(p)) = a.slots[P] {
+                for col in [S, O] {
+                    if a.slots[col] == Some(AtomSlot::Var(v))
+                        && let Some(n) = super::stats::max_degree(pl.ctx, p, col)
+                    {
+                        fanout = fanout.min(n as f64);
+                    }
+                }
+            }
             min_branch[d] = min_branch[d].min(branch);
             max_branch[d] = max_branch[d].max(branch);
             bound_denom *= dom.get(&v).copied().unwrap_or(1.0).max(1.0);
@@ -4857,7 +4925,7 @@ struct DpCcp<'a> {
     models: Models,
     ents: Vec<CcpEnt>,
     dval: Vec<f64>,
-    ddom: Vec<f64>,
+    ddom: Vec<Domain>,
     /// Declared last so every table above drops before its reservation is released.
     credit: PlanCredit<'a>,
 }
@@ -5276,7 +5344,8 @@ impl<'a> DpCcp<'a> {
                             (ea.jm >> j & 1 == 1).then(|| self.ddom[(ea.d + rank(ba, j)) as usize]);
                         let domb =
                             (eb.jm >> j & 1 == 1).then(|| self.ddom[(eb.d + rank(bb, j)) as usize]);
-                        self.ddom.push(doma.unwrap_or(0.0).max(domb.unwrap_or(0.0)));
+                        self.ddom
+                            .push(doma.unwrap_or_default().merge(domb.unwrap_or_default()));
                     }
                     ids.push(self.ents.len() as u32);
                     self.ents.push(CcpEnt {
@@ -5461,6 +5530,14 @@ impl<'a> DpCcp<'a> {
                     j,
                     bits_of_u64(s1),
                     bits_of_u64(s2),
+                    |f, left| {
+                        let Some(k) = self.jvar.iter().position(|&v| v == f) else {
+                            return 0;
+                        };
+                        self.models
+                            .held(k as u32, bits_of_u64(if left { s1 } else { s2 }))
+                            .star
+                    },
                 )
                 .map(|m| (j, m))
         } else {
@@ -5477,8 +5554,8 @@ impl<'a> DpCcp<'a> {
                 v: self.jvar[j as usize],
                 j,
                 da: 0.0,
-                doma: 0.0,
-                domb: 0.0,
+                doma: Domain::default(),
+                domb: Domain::default(),
                 db: 0.0,
                 ca: ea0.cm >> j & 1 == 1,
                 cb: eb0.cm >> j & 1 == 1,

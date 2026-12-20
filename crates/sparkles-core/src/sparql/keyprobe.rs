@@ -1,4 +1,4 @@
-//! Join estimates from probing a sample of the keys of a small input.
+//! Join estimates from bounded local samples of scan, VALUES and subplan keys.
 //!
 //! When one input of a group is small, a VALUES table or a triple pattern of few rows,
 //! the values its join variable takes can be read at planning time. A sample of them is
@@ -23,22 +23,17 @@
 //! small input's values are a subset the sets know nothing of, and the probes come
 //! first. Other joins keep the estimate from distinct values.
 //!
-//! The values are counted in order, so each block of a pattern is read at most once, and
-//! blocks wholly inside one value's range are counted from their metadata. The blocks to
-//! read that the block cache does not hold count against a budget of [`DECODES`] per
-//! group, so that planning decodes few blocks; a pattern that would exceed it is not
-//! probed. A small pattern whose blocks the cache does not hold is not read for its
-//! values at all: the query that plans with the other estimates reads them, and later
-//! queries probe. Measurements are kept with the snapshot, so later queries at the same
-//! commit reuse them.
+//! The measurements are kept with the snapshot. A group shares a budget for
+//! block decodes, metadata visits and rows inspected across sources and targets.
+//! Unsupported subplans and incomplete target counts keep the fallback estimate.
 
 use super::ctx::Ctx;
 use super::plan::{Kind, Node, ScanSpec};
 use super::table::{Table, VarId};
 use crate::error::Result;
 use crate::id::Id;
-use crate::index::{Key, Perm, bound_cols, pad};
-use crate::store::{Chunk, Delta, Snapshot};
+use crate::index::{Key, bound_cols, pad};
+use crate::store::{Chunk, Delta};
 use std::hash::{Hash, Hasher};
 
 /// A triple pattern of at most this many rows is a small input.
@@ -96,14 +91,28 @@ impl Measure {
 enum Sig {
     /// a scan of a triple pattern, by its access paths
     Scan(Vec<ScanSig>),
+    Subplan(ScanSig, Option<ScanSig>, bool),
     /// a VALUES table: its rows and three values of the variable's column
     Values(usize, [u64; 3]),
 }
 
-type ScanSig = (Perm, Vec<u64>, Vec<(usize, VarId)>);
+// Used only for estimate lookup. Include the row-acceptance rules and avoid
+// cloning the prefix and column vectors at every visit to a scan.
+type ScanSig = u64;
 
 fn scan_sig(s: &ScanSpec) -> ScanSig {
-    (s.perm, s.prefix.clone(), s.cols.clone())
+    let mut h = rustc_hash::FxHasher::default();
+    (
+        s.perm,
+        &s.prefix,
+        &s.cols,
+        &s.eqs,
+        &s.graph,
+        s.graph_col,
+        s.dedup,
+    )
+        .hash(&mut h);
+    h.finish()
 }
 
 fn values_sig(t: &Table, v: VarId) -> Option<(usize, [u64; 3])> {
@@ -126,6 +135,9 @@ pub(super) struct VarProbe {
     first: bool,
     /// the probed patterns, by their access paths
     targets: Vec<(Vec<ScanSig>, Measure)>,
+    /// One multiplicity per sampled object and spoke of a fixed-subject star.
+    /// Counts stay aligned, including repeated keys.
+    fanouts: Vec<Vec<u64>>,
 }
 
 /// How a plan holds the leaves on a probed variable.
@@ -134,7 +146,7 @@ pub(super) struct Side {
     /// it holds the small input
     pub source: bool,
     /// the probed pattern it holds, if one
-    pub target: Option<u32>,
+    targets: u32,
     /// it holds another leaf on the variable, or more than one probed pattern
     pub other: bool,
 }
@@ -143,25 +155,61 @@ impl Side {
     pub(super) fn merge(self, o: Side) -> Side {
         Side {
             source: self.source || o.source,
-            target: self.target.or(o.target),
-            other: self.other || o.other || (self.target.is_some() && o.target.is_some()),
+            targets: self.targets | o.targets,
+            other: self.other || o.other || self.targets & o.targets != 0,
         }
     }
 }
 
 /// Find the small input of each variable that several inputs of a group bind, and probe
 /// the group's other patterns on the variable with a sample of its values.
-pub(super) fn prepare(ctx: &Ctx, leaves: &[Vec<Node>]) {
-    let mut vars: Vec<VarId> = leaves.iter().flat_map(|l| l[0].vars.clone()).collect();
+pub(super) fn prepare(ctx: &Ctx, leaves: &[Vec<Node>]) -> Result<()> {
+    ctx.check()?;
+    if ctx.snap.has_cold_ranges() || ctx.snap.has_mask() {
+        return Ok(());
+    }
+    let _local = crate::store::tier::LocalOnly::enter();
+    let slots = leaves.iter().map(|l| l[0].vars.len()).sum::<usize>();
+    let Some(_var_credit) =
+        ctx.try_charge_optional((slots as u64).saturating_mul(size_of::<VarId>() as u64))
+    else {
+        return ctx.check();
+    };
+    let mut vars = Vec::with_capacity(slots);
+    for leaf in leaves {
+        vars.extend_from_slice(&leaf[0].vars);
+    }
     vars.sort_unstable();
-    let shared: Vec<VarId> = vars
+    let mut shared = vars
         .chunk_by(|a, b| a == b)
         .filter(|c| c.len() > 1)
         .map(|c| c[0])
-        .collect();
-    let mut budget = DECODES;
+        .peekable();
+    if shared.peek().is_none() {
+        return Ok(());
+    }
+    // Only a group with a shared key needs the two bounded sample buffers,
+    // key counts and target descriptors. Products never reserve them.
+    let Some(_scratch) = ctx.try_charge_optional(2 * MAX_ROWS as u64 * 8 + 8192) else {
+        return ctx.check();
+    };
+    let mut budget = Budget {
+        decodes: DECODES,
+        blocks: 512,
+        rows: 4 * MAX_ROWS,
+    };
     for v in shared {
-        if ctx.probes.lock().contains_key(&v) {
+        ctx.check()?;
+        if budget.rows == 0 {
+            break;
+        }
+        // A projected subquery may already have probed this variable
+        // inside its own group. Its outer sample has a different source.
+        if ctx.probes.lock().contains_key(&v)
+            && !leaves.iter().any(|l| {
+                matches!(l[0].kind, Kind::Project(_) | Kind::Distinct) && l[0].certain.contains(&v)
+            })
+        {
             continue;
         }
         match probe_var(ctx, leaves, v, &mut budget) {
@@ -170,85 +218,310 @@ pub(super) fn prepare(ctx: &Ctx, leaves: &[Vec<Node>]) {
             }
             Ok(None) => {}
             Err(e) => {
+                ctx.check()?;
                 tracing::debug!(target: "sparkles::sparql::keyprobe", "no key probes for ?{}: {e}", ctx.var_name(v))
             }
         }
     }
+    ctx.check()
 }
 
-/// The values of `v` in the small input `src`, with their rows: from a VALUES table or
-/// read from the pattern's scan, and whether they are all of its values. A scan stops
-/// reading at four times the rows of a small input, so a pattern estimated too small
-/// gives the values of its first rows only.
-fn source_values(ctx: &Ctx, src: &Node, v: VarId) -> Result<Option<(Vec<Id>, bool)>> {
-    let mut read_all = true;
-    let mut vals: Vec<Id> = match &src.kind {
-        Kind::Values(t) => {
-            let Some(c) = t.col_of(v) else {
-                return Ok(None);
-            };
-            t.cols[c]
-                .iter()
-                .copied()
-                .filter(|id| !id.is_undef())
-                .collect()
+/// The probe budget also bounds work on hot blocks and on a heavily filtered
+/// source. Metadata samples never claim to have exhausted a source.
+struct Budget {
+    decodes: usize,
+    blocks: usize,
+    rows: usize,
+}
+
+const MAX_ROWS: usize = 4096;
+
+/// Visit at most a bounded prefix with exactly the scan's equality, graph and
+/// projection rules. A count is usable only if this returns Some(true).
+fn prefix_rows(
+    ctx: &Ctx,
+    spec: &ScanSpec,
+    prefix: &[u64],
+    budget: &mut Budget,
+    mut visit: impl FnMut(Key) -> bool,
+) -> Result<Option<bool>> {
+    let (lo, hi) = (pad(prefix, 0), pad(prefix, u64::MAX));
+    let base = ctx.snap.perm(spec.perm);
+    let (b0, b1) = base.key_block_range(&lo, &hi);
+    if b1 - b0 > budget.blocks || budget.rows == 0 {
+        return Ok(None);
+    }
+    budget.blocks -= b1 - b0;
+    let mask = if ctx.snap.delta.is_empty() {
+        super::exec::scan_mask(spec)
+    } else {
+        crate::index::ALL_COLS
+    };
+    if !ctx.snap.delta.is_empty() {
+        // The merge owns its block reads. Reserve even cached blocks in
+        // case of eviction and account for discarded rows before merging.
+        let deleted = Delta::count_prefix(&ctx.snap.delta.del[spec.perm.index()], prefix);
+        if b1 - b0 > budget.decodes || deleted >= budget.rows as u64 {
+            return Ok(None);
         }
-        Kind::Scan(spec) => {
-            let Some(&(kc, _)) = spec.cols.iter().find(|(_, x)| *x == v) else {
-                return Ok(None);
+        budget.decodes -= b1 - b0;
+        budget.rows -= deleted as usize;
+    }
+    let mut last = None;
+    let mut complete = true;
+    let mut row = |key: Key| -> Result<bool> {
+        if budget.rows == 0 {
+            complete = false;
+            return Ok(false);
+        }
+        budget.rows -= 1;
+        if budget.rows.is_multiple_of(256) {
+            ctx.check()?;
+        }
+        if !super::exec::scan_row_accepts(spec, &key) {
+            return Ok(true);
+        }
+        if spec.dedup {
+            let mut projected = [0; 4];
+            for (i, &(c, _)) in spec.cols.iter().enumerate() {
+                projected[i] = key[c];
+            }
+            if last == Some(projected) {
+                return Ok(true);
+            }
+            last = Some(projected);
+        }
+        complete = visit(key);
+        Ok(complete)
+    };
+    if ctx.snap.delta.is_empty() {
+        // Pin the cache hit through the read. Checking residency separately
+        // would allow a concurrent eviction to bypass the decode budget.
+        for b in b0..b1 {
+            ctx.check()?;
+            let m = &base.blocks[b];
+            let whole = m.first >= lo && m.last <= hi;
+            let need = if whole {
+                mask
+            } else {
+                mask | bound_cols(&lo, &hi)
             };
-            let (lo, hi) = (pad(&spec.prefix, 0), pad(&spec.prefix, u64::MAX));
-            let mut mask = 1 << kc;
-            for &(a, b) in &spec.eqs {
-                mask |= 1 << a | 1 << b;
-            }
-            if spec.graph != super::plan::GraphFilter::All {
-                mask |= 1 << spec.graph_col;
-            }
-            // a pattern whose blocks are not cached yet is left to a later query, after
-            // this one has read them (the columns of the range are read only for the
-            // blocks at its ends)
-            let base = ctx.snap.perm(spec.perm);
-            let (b0, b1) = base.key_block_range(&lo, &hi);
-            let bounds = bound_cols(&lo, &hi);
-            if (b0..b1).any(|b| {
-                let m = &base.blocks[b];
-                let whole = m.first >= lo && m.last <= hi;
-                !ctx.snap
-                    .cache
-                    .has_cols(base, b, if whole { mask } else { mask | bounds })
-            }) {
-                return Ok(None);
-            }
-            let limit = 4 * SOURCE_ROWS as usize;
-            let mut out = Vec::new();
-            let keep = |k: &Key| {
-                spec.graph.accepts(k[spec.graph_col]) && spec.eqs.iter().all(|&(a, b)| k[a] == k[b])
+            let block = if let Some(hit) = ctx.snap.cache.get_cols_cached(base, b, need) {
+                hit
+            } else {
+                if budget.decodes == 0 {
+                    return Ok(None);
+                }
+                budget.decodes -= 1;
+                ctx.snap.cache.get_cols(base, b, need)?
             };
-            ctx.snap.scan_between_cols(spec.perm, lo, hi, mask, |c| {
-                match c {
-                    Chunk::Block(b, s, e) => {
-                        for i in s..e {
-                            let k = b.key(i);
-                            if keep(&k) {
-                                out.push(Id(k[kc]));
-                            }
-                        }
-                    }
-                    Chunk::Row(k) => {
-                        if keep(&k) {
-                            out.push(Id(k[kc]));
+            let (s, e) = if whole {
+                (0, m.rows as usize)
+            } else {
+                block.key_range(&lo, &hi)
+            };
+            for i in s..e {
+                if !row(block.key(i))? {
+                    return Ok(Some(false));
+                }
+            }
+        }
+        return Ok(Some(true));
+    }
+    ctx.snap.scan_between_cols_checked(
+        spec.perm,
+        lo,
+        hi,
+        mask,
+        || ctx.check(),
+        |chunk| {
+            match chunk {
+                Chunk::Block(b, s, e) => {
+                    for i in s..e {
+                        if !row(b.key(i))? {
+                            return Ok(false);
                         }
                     }
                 }
-                let more = out.len() < limit;
-                read_all &= more;
-                Ok(more)
-            })?;
-            out
+                Chunk::Row(key) => return row(key),
+            }
+            Ok(true)
+        },
+    )?;
+    Ok(Some(complete))
+}
+
+/// A projected scan or a two-input equijoin on the sampled variable. Simulate
+/// only the key and its multiplicity. No expressions, services or executor
+/// pipelines run while planning.
+struct Subplan<'a> {
+    scan: &'a ScanSpec,
+    probe: Option<&'a ScanSpec>,
+    distinct: bool,
+}
+
+impl<'a> Subplan<'a> {
+    fn of(n: &'a Node, v: VarId) -> Option<Self> {
+        let mut node = n;
+        let mut distinct = false;
+        for _ in 0..8 {
+            match &node.kind {
+                Kind::Project(_) | Kind::Sort(_) => (),
+                Kind::Distinct if node.vars == [v] => distinct = true,
+                _ => break,
+            }
+            node = node.children.first()?;
         }
-        _ => return Ok(None),
-    };
+        let scan = |n: &'a Node| match &n.kind {
+            Kind::Scan(s) => Some(s),
+            Kind::Sort(_) => match &n.children.first()?.kind {
+                Kind::Scan(s) => Some(s),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (driver, probe) = match &node.kind {
+            Kind::Scan(s) => (s, None),
+            Kind::Join { keys, .. } if keys == &[v] => {
+                let (a, b) = (scan(&node.children[0])?, scan(&node.children[1])?);
+                if sorted_on(b, v) {
+                    (a, Some(b))
+                } else if sorted_on(a, v) {
+                    (b, Some(a))
+                } else {
+                    return None;
+                }
+            }
+            Kind::IndexJoin(j)
+                if j.key == v && j.probes.len() == 1 && j.probes[0].filter.is_empty() =>
+            {
+                let driver = scan(node.children.first()?)?;
+                let target = &j.probes[0].scan;
+                if !sorted_on(target, v)
+                    || target
+                        .cols
+                        .iter()
+                        .any(|&(_, x)| x != v && driver.cols.iter().any(|&(_, y)| x == y))
+                {
+                    return None;
+                }
+                (driver, Some(target))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            scan: driver,
+            probe,
+            distinct,
+        })
+    }
+
+    fn signature(&self) -> Sig {
+        Sig::Subplan(scan_sig(self.scan), self.probe.map(scan_sig), self.distinct)
+    }
+}
+
+fn sorted_on(s: &ScanSpec, v: VarId) -> bool {
+    s.cols.first() == Some(&(s.prefix.len(), v)) && s.prefix.len() < 4
+}
+
+fn source_values(
+    ctx: &Ctx,
+    src: &Node,
+    v: VarId,
+    budget: &mut Budget,
+) -> Result<Option<(Vec<Id>, bool)>> {
+    let mut vals = Vec::new();
+    let mut read_all;
+    if let Kind::Values(t) = &src.kind {
+        let Some(c) = t.col_of(v) else {
+            return Ok(None);
+        };
+        let col = &t.cols[c];
+        let n = col.len().min(MAX_ROWS).min(budget.rows);
+        budget.rows -= n;
+        read_all = col.len() == n;
+        vals.extend(
+            (0..n)
+                .map(|i| col[(i as u128 * col.len() as u128 / n as u128) as usize])
+                .filter(|id| !id.is_undef()),
+        );
+    } else {
+        let Some(sub) = Subplan::of(src, v) else {
+            return Ok(None);
+        };
+        let spec = sub.scan;
+        let Some(&(kc, _)) = spec.cols.iter().find(|x| x.1 == v) else {
+            return Ok(None);
+        };
+        let (lo, hi) = (pad(&spec.prefix, 0), pad(&spec.prefix, u64::MAX));
+        let base = ctx.snap.perm(spec.perm);
+        let (b0, b1) = base.key_block_range(&lo, &hi);
+        // A short run of block boundaries poorly represents a large,
+        // unrestricted predicate. Leave those joins to the available
+        // correlation statistics. Restricted scans still need actual keys.
+        if matches!(src.kind, Kind::Scan(_))
+            && src.est > SOURCE_ROWS
+            && b1 - b0 < 4
+            && spec.prefix.len() == 1
+            && spec.perm.order()[0] == crate::index::P
+            && spec.eqs.is_empty()
+            && ctx.opt.characteristic_sets
+            && ctx.snap.delta.is_empty()
+            && ctx.snap.generation.stats.correlations.get().is_some()
+        {
+            return Ok(None);
+        }
+        if matches!(src.kind, Kind::Scan(_))
+            && src.est > SOURCE_ROWS
+            && b1 - b0 >= 4
+            && ctx.snap.delta.is_empty()
+            && !spec.dedup
+        {
+            let n = (b1 - b0).min(KEYS).min(budget.blocks).min(budget.rows);
+            budget.blocks -= n;
+            budget.rows -= n;
+            for i in 0..n {
+                let offset = (2 * i + 1) as u128 * (b1 - b0) as u128 / (2 * n) as u128;
+                let k = base.blocks[b0 + offset as usize].first;
+                if k >= lo && k <= hi && super::exec::scan_row_accepts(spec, &k) {
+                    vals.push(Id(k[kc]));
+                }
+            }
+            read_all = false;
+        } else {
+            let limit = if sub.probe.is_some() { KEYS } else { MAX_ROWS };
+            let Some(all) = prefix_rows(ctx, spec, &spec.prefix, budget, |key| {
+                vals.push(Id(key[kc]));
+                vals.len() < limit
+            })?
+            else {
+                return Ok(None);
+            };
+            read_all = all;
+        }
+        if let Some(target) = sub.probe {
+            vals.sort_unstable();
+            let Some(counts) = count_keys(ctx, target, &vals, budget)? else {
+                return Ok(None);
+            };
+            let mut joined = Vec::new();
+            for (id, n) in vals.into_iter().zip(counts) {
+                let n = if sub.distinct { u64::from(n > 0) } else { n };
+                let take = n.min((MAX_ROWS - joined.len()) as u64);
+                joined.extend(std::iter::repeat_n(id, take as usize));
+                if take < n {
+                    read_all = false;
+                    break;
+                }
+            }
+            vals = joined;
+        }
+        if sub.distinct {
+            vals.sort_unstable();
+            vals.dedup();
+        }
+    }
     if vals.is_empty() {
         return Ok(None);
     }
@@ -281,7 +554,7 @@ fn probe_var(
     ctx: &Ctx,
     leaves: &[Vec<Node>],
     v: VarId,
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> Result<Option<VarProbe>> {
     // the small input: the VALUES table or the pattern of fewest rows that always binds v
     let small = leaves
@@ -292,8 +565,8 @@ fn probe_var(
             n.certain.contains(&v)
                 && match &n.kind {
                     Kind::Values(_) => true,
-                    Kind::Scan(_) => n.est <= SOURCE_ROWS,
-                    _ => false,
+                    Kind::Scan(_) => true,
+                    _ => Subplan::of(n, v).is_some(),
                 }
         })
         .min_by(|a, b| a.1[0].est.total_cmp(&b.1[0].est));
@@ -315,9 +588,9 @@ fn probe_var(
                 })
                 .collect(),
         ),
-        _ => return Ok(None),
+        _ => Subplan::of(src, v).unwrap().signature(),
     };
-    let Some((vals, read_all)) = source_values(ctx, src, v)? else {
+    let Some((vals, read_all)) = source_values(ctx, src, v, budget)? else {
         return Ok(None);
     };
     // rows of the small input spread over its values in order
@@ -326,21 +599,42 @@ fn probe_var(
         .map(|i| vals[(2 * i + 1) * vals.len() / (2 * k)])
         .collect();
     let complete = covers_every_value(&vals, &keys, read_all);
+    let anchored = leaves.len() > 2
+        && matches!(&src.kind, Kind::Scan(s)
+        if s.prefix.len() == 2 && s.perm.order()[2] == crate::index::O && sorted_on(s,v));
+    let mut fanouts = Vec::new();
     let mut targets = Vec::new();
     for (i, opts) in leaves.iter().enumerate() {
+        if targets.len() == u32::BITS as usize {
+            break;
+        }
+        ctx.check()?;
         if i == si || !opts[0].vars.contains(&v) {
             continue;
         }
         // an access path sorted on v, read for one value of it by its key prefix
         let Some(spec) = opts.iter().find_map(|o| match &o.kind {
-            Kind::Scan(s) if s.cols.first().is_some_and(|c| c.1 == v) && s.eqs.is_empty() => {
-                Some(s)
-            }
+            Kind::Scan(s) if sorted_on(s, v) => Some(s),
             _ => None,
         }) else {
             continue;
         };
-        if let Some(m) = measure(ctx, spec, &keys, complete, budget)? {
+        let m = if anchored {
+            let Some(counts) = count_keys(ctx, spec, &keys, budget)? else {
+                continue;
+            };
+            let bytes = (counts.capacity() * size_of::<u64>() + 2 * size_of::<Vec<u64>>()) as u64;
+            if ctx.try_retain_bytes(bytes).is_err() {
+                break;
+            }
+            let m = measurement(&counts, complete);
+            fanouts.reserve_exact(1);
+            fanouts.push(counts);
+            Some(m)
+        } else {
+            measure(ctx, spec, &keys, complete, budget)?
+        };
+        if let Some(m) = m {
             let sigs = opts
                 .iter()
                 .filter_map(|o| match &o.kind {
@@ -367,6 +661,7 @@ fn probe_var(
         source,
         first,
         targets,
+        fanouts,
     }))
 }
 
@@ -377,16 +672,22 @@ fn measure(
     spec: &ScanSpec,
     keys: &[Id],
     complete: bool,
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> Result<Option<Measure>> {
+    // If the entire snapshot fits in a key sample, count directly. This
+    // avoids a formatted cache key per edge of a long chain and keeps the
+    // same budget and cancellation checkpoints on repeated planning.
+    if ctx.snap.len() <= KEYS as u64 {
+        return Ok(
+            count_keys(ctx, spec, keys, budget)?.map(|counts| measurement(&counts, complete))
+        );
+    }
     // the pattern's range and the values probed decide the measure
     let mut h = rustc_hash::FxHasher::default();
     keys.hash(&mut h);
     let key = format!(
-        "probe|{}|{:?}|{:?}|{}|{:x}|{}",
-        spec.perm.name(),
-        spec.prefix,
-        spec.graph,
+        "probe|{:x}|{}|{:x}|{}",
+        scan_sig(spec),
         keys.len(),
         h.finish(),
         complete
@@ -394,123 +695,107 @@ fn measure(
     if let Some(m) = ctx.snap.counts.probed(&key) {
         return Ok(m);
     }
-    let Some(counts) = count_keys(&ctx.snap, spec, keys, budget)? else {
+    let Some(counts) = count_keys(ctx, spec, keys, budget)? else {
         // too many blocks to decode now; they may be cached for a later query
         return Ok(None);
     };
+    let m = Some(measurement(&counts, complete));
+    ctx.snap.counts.set_probed(key, m);
+    Ok(m)
+}
+
+fn measurement(counts: &[u64], complete: bool) -> Measure {
     let n = counts.len() as f64;
-    let m = Some(Measure {
-        m: counts.iter().sum::<u64>() as f64 / n,
+    Measure {
+        m: counts.iter().map(|&c| c as f64).sum::<f64>() / n,
         f: counts.iter().filter(|&&c| c > 0).count() as f64 / n,
         rows: 0.0,
         d: 0.0,
         keys: counts.len() as u32,
         complete,
-    });
-    ctx.snap.counts.set_probed(key, m);
-    Ok(m)
+    }
 }
 
-/// The rows of the pattern `spec` (sorted on the probed variable) for each of the sorted
-/// `keys`, reading each block of the pattern at most once and counting the blocks wholly
-/// inside a key's range from their metadata. `None`, before anything is read, when the
-/// blocks to read that the cache does not hold are more than `budget`, which the ones
-/// read are taken from.
+/// Count the targets under the same budget as the source. Only an unfiltered
+/// prefix can count interior blocks without visiting their rows.
 fn count_keys(
-    snap: &Snapshot,
+    ctx: &Ctx,
     spec: &ScanSpec,
     keys: &[Id],
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> Result<Option<Vec<u64>>> {
+    use super::plan::GraphFilter;
+    let snap = &ctx.snap;
     let base = snap.perm(spec.perm);
     let pi = spec.perm.index();
     let mut prefix = spec.prefix.clone();
     prefix.push(0);
-    let delta = Delta::count_prefix(&snap.delta.ins[pi], &spec.prefix) > 0
-        || Delta::count_prefix(&snap.delta.del[pi], &spec.prefix) > 0;
-    // the key column, the one after the pattern's constants
-    let kc = spec.prefix.len();
-    let (plo, phi) = (pad(&spec.prefix, 0), pad(&spec.prefix, u64::MAX));
-    // the blocks to read for each key, with the columns to read: within the pattern's
-    // range the constants are the same in every row and only the key column is read,
-    // which the scans and joins of the pattern read too
-    let reads = |k: Id, prefix: &mut Vec<u64>| {
-        *prefix.last_mut().unwrap() = k.0;
-        let (lo, hi) = (pad(prefix, 0), pad(prefix, u64::MAX));
-        let (b0, b1) = base.key_block_range(&lo, &hi);
-        (b0..b1).filter_map(move |b| {
-            let m = &base.blocks[b];
-            if m.first >= lo && m.last <= hi {
-                return None;
-            }
-            let inside = m.first >= plo && m.last <= phi;
-            Some((
-                b,
-                inside,
-                if inside {
-                    1 << kc
-                } else {
-                    bound_cols(&lo, &hi)
-                },
-            ))
-        })
-    };
-    // first, from the metadata alone, whether the blocks outside the cache fit the budget
-    let mut cold: Vec<usize> = Vec::new();
-    for &k in keys {
-        for (b, _, mask) in reads(k, &mut prefix) {
-            if !cold.contains(&b) && !snap.cache.has_cols(base, b, mask) {
-                cold.push(b);
-            }
-        }
-    }
-    if cold.len() > *budget {
-        return Ok(None);
-    }
-    *budget -= cold.len();
-    let mut cur: Option<(usize, crate::index::Block)> = None;
+    let graphs = &snap.generation.stats.graphs;
+    let all = spec.eqs.is_empty()
+        && !spec.dedup
+        && (spec.graph == GraphFilter::All
+            || (snap.delta.is_empty()
+                && graphs.len() == 1
+                && graphs[0].1 == base.rows
+                && spec.graph.accepts(graphs[0].0)));
     let mut out = Vec::with_capacity(keys.len());
-    for &k in keys {
-        *prefix.last_mut().unwrap() = k.0;
-        let (lo, hi) = (pad(&prefix, 0), pad(&prefix, u64::MAX));
-        let (b0, b1) = base.key_block_range(&lo, &hi);
-        let mut c = 0u64;
-        for b in b0..b1 {
-            let m = &base.blocks[b];
-            if m.first >= lo && m.last <= hi {
-                c += m.rows as u64;
-                continue;
-            }
-            let inside = m.first >= plo && m.last <= phi;
-            let mask = if inside {
-                1 << kc
-            } else {
-                bound_cols(&lo, &hi)
-            };
-            if cur.as_ref().is_none_or(|x| x.0 != b) {
-                cur = Some((b, snap.cache.get_cols(base, b, mask)?));
-            }
-            let blk = &cur.as_ref().unwrap().1;
-            c += if inside {
-                let col = &blk.cols[kc];
-                let s = col.partition_point(|&x| x < k.0);
-                (col[s..].partition_point(|&x| x == k.0)) as u64
-            } else {
-                let (s, e) = blk.key_range(&lo, &hi);
-                (e - s) as u64
-            };
+    for (i, &key) in keys.iter().enumerate() {
+        ctx.check()?;
+        if i > 0 && keys[i - 1] == key {
+            out.push(out[i - 1]);
+            continue;
         }
-        if delta {
-            // the updates since the base was built, counted exactly
-            c = snap.count(spec.perm, &prefix)?;
+        *prefix.last_mut().unwrap() = key.0;
+        let mut count = 0u64;
+        if all {
+            let (lo, hi) = (pad(&prefix, 0), pad(&prefix, u64::MAX));
+            let (b0, b1) = base.key_block_range(&lo, &hi);
+            if b1 - b0 > budget.blocks {
+                return Ok(None);
+            }
+            budget.blocks -= b1 - b0;
+            for b in b0..b1 {
+                let m = &base.blocks[b];
+                if m.first >= lo && m.last <= hi {
+                    count += u64::from(m.rows);
+                } else {
+                    let mask = bound_cols(&lo, &hi);
+                    let blk = if let Some(cached) = snap.cache.get_cols_cached(base, b, mask) {
+                        cached
+                    } else {
+                        if budget.decodes == 0 {
+                            return Ok(None);
+                        }
+                        budget.decodes -= 1;
+                        snap.cache.get_cols(base, b, mask)?
+                    };
+                    let (s, e) = blk.key_range(&lo, &hi);
+                    count += (e - s) as u64;
+                }
+            }
+            count += Delta::count_prefix(&snap.delta.ins[pi], &prefix);
+            count = count.saturating_sub(Delta::count_prefix(&snap.delta.del[pi], &prefix));
+        } else if prefix_rows(ctx, spec, &prefix, budget, |_| {
+            count += 1;
+            true
+        })? != Some(true)
+        {
+            return Ok(None);
         }
-        out.push(c);
+        out.push(count);
     }
     Ok(Some(out))
 }
 
 /// How plan `n` holds the leaves on `v`, the variable of `p`.
 fn side_of(p: &VarProbe, n: &Node, v: VarId, out: &mut Side) {
+    if matches!(p.source, Sig::Subplan(..))
+        && let Some(sub) = Subplan::of(n, v)
+        && sub.signature() == p.source
+    {
+        out.source = true;
+        return;
+    }
     let leaf = |spec: &ScanSpec, out: &mut Side| {
         if !spec.cols.iter().any(|c| c.1 == v) {
             return;
@@ -520,7 +805,7 @@ fn side_of(p: &VarProbe, n: &Node, v: VarId, out: &mut Side) {
             out.source = true;
         } else if let Some(t) = p.targets.iter().position(|(s, _)| s.contains(&sig)) {
             *out = out.merge(Side {
-                target: Some(t as u32),
+                targets: 1 << t,
                 ..Default::default()
             });
         } else {
@@ -582,13 +867,41 @@ pub(super) fn applies(ctx: &Ctx, v: VarId, a: Side, b: Side) -> Option<(Measure,
         (false, true) => (b, a, false),
         _ => return None,
     };
-    let _ = src;
-    if tgt.other {
+    if tgt.other || !tgt.targets.is_power_of_two() {
         return None;
     }
-    let t = tgt.target?;
+    let t = tgt.targets.trailing_zeros() as usize;
     let probes = ctx.probes.lock();
-    Some((probes.get(&v)?.targets[t as usize].1, a_src))
+    let p = probes.get(&v)?;
+    let mut m = p.targets.get(t)?.1;
+    // A preceding spoke can select precisely the offered objects that have
+    // high fanout on this one. Condition the mean on those surviving rows.
+    if !src.other
+        && src.targets != 0
+        && let Some(counts) = p.fanouts.get(t)
+    {
+        let (mut rows, mut joined, mut hits, mut distinct) = (0.0, 0.0, 0.0, 0.0);
+        for (i, &count) in counts.iter().enumerate() {
+            let mut weight = 1.0;
+            let mut prior = src.targets;
+            while prior != 0 {
+                weight *= p.fanouts[prior.trailing_zeros() as usize][i] as f64;
+                prior &= prior - 1;
+            }
+            if weight > 0.0 {
+                rows += weight;
+                joined += weight * count as f64;
+                distinct += 1.0;
+                hits += f64::from(count != 0);
+            }
+        }
+        if rows > 0.0 && joined.is_finite() {
+            m.m = joined / rows;
+            m.f = hits / distinct;
+            m.keys = distinct as u32;
+        }
+    }
+    Some((m, a_src))
 }
 
 /// The estimated rows of a join of `s_est` rows holding the small input with `t_est`
@@ -605,4 +918,109 @@ pub(super) fn distinct(ds: f64, dt: f64, m: &Measure) -> f64 {
     (ds * m.share() * (dt / m.d.max(1.0)).min(1.0))
         .min(ds)
         .min(dt)
+}
+
+/// Exercise the metadata-only path on the multi-block characteristic-set fixture.
+#[cfg(test)]
+pub(super) fn check_block_sample(ctx: &Ctx) {
+    use crate::index::Perm;
+    let base = ctx.snap.perm(Perm::Spo);
+    assert!(base.blocks.len() >= 4);
+    let src = Node::leaf(
+        Kind::Scan(ScanSpec {
+            perm: Perm::Spo,
+            prefix: vec![],
+            cols: vec![(0, 0), (1, 1), (2, 2)],
+            eqs: vec![],
+            graph: super::plan::GraphFilter::Default,
+            graph_col: 3,
+            dedup: false,
+            src: None,
+        }),
+        vec![0, 1, 2],
+        base.rows as f64,
+        String::new(),
+    );
+    let mut budget = Budget {
+        decodes: 0,
+        blocks: 2,
+        rows: 2,
+    };
+    let (keys, complete) = source_values(ctx, &src, 0, &mut budget).unwrap().unwrap();
+    assert!(!complete);
+    let n = base.blocks.len();
+    assert_eq!(
+        keys,
+        [
+            Id(base.blocks[n / 4].first[0]),
+            Id(base.blocks[3 * n / 4].first[0])
+        ]
+    );
+    assert_eq!((budget.rows, budget.blocks, budget.decodes), (0, 0, 0));
+    assert!(source_values(ctx, &src, 0, &mut budget).unwrap().is_none());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::Perm;
+    use crate::io::{RdfFormat, Source};
+    use crate::sparql::plan::GraphFilter;
+    use crate::store::{Store, StoreOptions};
+
+    #[test]
+    fn samples_count_only_matching_projected_rows_and_reject_partial_counts() {
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load_base(&[Source::from_bytes(
+                b"<urn:g> { <urn:a> <urn:p> <urn:a>, <urn:b> }
+              <urn:h> { <urn:a> <urn:p> <urn:a>, <urn:c> }"
+                    .to_vec(),
+                RdfFormat::TriG,
+                None,
+            )])
+            .unwrap();
+        let ctx = Ctx::new(store.snapshot());
+        let id = |name| ctx.snap.lookup_iri(name).unwrap();
+        let mut scan = ScanSpec {
+            perm: Perm::Pso,
+            prefix: vec![id("urn:p").0],
+            cols: vec![(1, 0), (2, 1)],
+            eqs: vec![],
+            graph: GraphFilter::All,
+            graph_col: 3,
+            dedup: true,
+            src: None,
+        };
+        let keys = [id("urn:a"), id("urn:a")];
+        let mut budget = Budget {
+            decodes: DECODES,
+            blocks: 20,
+            rows: 100,
+        };
+        let mut count = |s: &ScanSpec| count_keys(&ctx, s, &keys, &mut budget).unwrap().unwrap();
+        assert_eq!(count(&scan), [3, 3]);
+        scan.graph = GraphFilter::One(id("urn:g").0);
+        assert_eq!(count(&scan), [2, 2]);
+        scan.eqs.push((1, 2));
+        scan.cols.pop();
+        assert_eq!(count(&scan), [1, 1]);
+        scan.graph = GraphFilter::All;
+        assert_eq!(count(&scan), [1, 1]);
+        scan.dedup = false;
+        assert_eq!(count(&scan), [2, 2]);
+        budget.rows = 1;
+        assert!(
+            count_keys(&ctx, &scan, &keys, &mut budget)
+                .unwrap()
+                .is_none()
+        );
+        budget.blocks = 0;
+        budget.rows = 100;
+        assert!(
+            count_keys(&ctx, &scan, &keys, &mut budget)
+                .unwrap()
+                .is_none()
+        );
+    }
 }

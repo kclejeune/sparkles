@@ -3385,12 +3385,24 @@ fn collected_count_join(
     Ok((total, lk.len(), rk.len()))
 }
 
+/// A run join can stream both arms directly. Avoid scheduling a handful of
+/// pieces and then stitching their boundary runs back together. The directory
+/// lookup is logarithmic even for a predicate with millions of blocks.
+fn parallel_run_scan(ctx: &Ctx, spec: &ScanSpec) -> bool {
+    if spec.dedup || rayon::current_num_threads() == 1 {
+        return false;
+    }
+    let (lo, hi) = whole_range(spec);
+    let (first, end) = ctx.snap.perm(spec.perm).key_block_range(&lo, &hi);
+    end - first >= 4
+}
+
 /// The runs of a scan's first free key column as [`par_key_runs`] reads them, in pieces
 /// in key order whose concatenation is the runs of [`key_runs`] (see [`RunParts`]). Each
 /// piece admits its buffers' growth to the query's memory budget before they grow, and
 /// that credit moves to `held`, which keeps it while the runs are read.
 fn key_run_parts(ctx: &Ctx, spec: &ScanSpec, held: &Charge<'_>) -> Result<RunParts> {
-    if !spec.dedup {
+    if parallel_run_scan(ctx, spec) {
         let parts = ctx.snap.par_blocks_in_ranges(
             spec.perm,
             &[whole_range(spec)],
@@ -3573,7 +3585,7 @@ impl<'a> RunCursor<'a> {
 fn dot_key_runs(ctx: &Ctx, spec: &ScanSpec, runs: &RunParts) -> Result<(u64, usize)> {
     // (rows of pairs, runs, first and last key) of one piece of the scan
     type Piece = (u64, usize, Option<u64>, Option<u64>);
-    if !spec.dedup {
+    if parallel_run_scan(ctx, spec) {
         let pieces = ctx.snap.par_blocks_in_ranges(
             spec.perm,
             &[whole_range(spec)],
@@ -5760,7 +5772,7 @@ fn probe_pieces<T: Send>(
     n: usize,
     piece: impl Fn(usize, usize) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
-    if n < 2 * PROBE_PIECE {
+    if n < 4 * PROBE_PIECE || rayon::current_num_threads() == 1 {
         return Ok(vec![piece(0, n)?]);
     }
     (0..n.div_ceil(PROBE_PIECE))

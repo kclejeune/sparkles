@@ -315,7 +315,7 @@ pub const PLANNER_STATISTICS: FileKind = FileKind {
     marker: "`version` of the member `correlations`; another version is not used and is rebuilt at the next full compaction",
     class: Class::Derived,
     writes: crate::builder::correlations::VERSION,
-    reads: &[1],
+    reads: &[1, 2],
 };
 
 /// The terms added since a generation was built. Version 1, the pre-release file of the

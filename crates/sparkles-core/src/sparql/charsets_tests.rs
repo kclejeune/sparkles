@@ -415,18 +415,18 @@ fn correlations_of_another_version_are_refused() {
     let with = root_est(&snap, q, sets());
     drop((snap, s));
     let s = with_stats(&root, |v| {
-        v["correlations"] = serde_json::json!({ "version": 2, "nodeSets": "a shape of later" });
+        v["correlations"] = serde_json::json!({ "version": 3, "nodeSets": "a shape of later" });
     });
     let snap = s.snapshot();
     let c = &snap.generation.stats.correlations;
     assert!(c.get().is_none());
     let why = c.refusal().expect("a reason");
-    assert!(why.contains("version 2"), "{why}");
+    assert!(why.contains("version 3"), "{why}");
     let refused = root_est(&snap, q, sets());
     assert_eq!(refused, root_est(&snap, q, subject_sets()));
     assert_ne!(refused, with);
     let rep = crate::check::check(&root, &Default::default()).unwrap();
-    assert!(rep.to_text().contains("version 2"), "{}", rep.to_text());
+    assert!(rep.to_text().contains("version 3"), "{}", rep.to_text());
     // the next write of the statistics leaves the refused member out
     let j = serde_json::to_value(&snap.generation.stats).unwrap();
     assert!(j.get("correlations").is_none(), "{j}");
@@ -456,6 +456,7 @@ fn node_sets_past_the_limit_keep_whole_signatures() {
     s.load_base(&[Source::from_bytes(t.into_bytes(), RdfFormat::Turtle, None)])
         .unwrap();
     assert!(s.snapshot().generation.stats.quads > 3 * 32_768);
+    super::keyprobe::check_block_sample(&super::ctx::Ctx::new(s.snapshot()));
     drop(s);
     // the data has no rdf:type, so no classes
     let rdf_type = None;
@@ -613,4 +614,47 @@ fn loads_at_every_thread_count_write_the_same_statistics() {
         }
         assert!(written.iter().all(|w| *w == written[0]), "seen {seen}");
     }
+}
+
+#[test]
+fn characteristic_pairs_condition_the_second_end_of_a_link() {
+    let mut data = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..600 {
+        data.push_str(&format!("ex:s{i} ex:link ex:o{i} ; a ex:o{i} .\n"));
+        if i % 3 == 0 {
+            data.push_str(&format!("ex:s{i} ex:left {i} . ex:o{i} ex:right {i} .\n"));
+        }
+    }
+    let s = load(data);
+    let snap = s.snapshot();
+    let stats = &snap.generation.stats;
+    let links = stats.correlations.get().unwrap().links.as_ref().unwrap();
+    assert_eq!(u64::from(links.sampled), stats.quads);
+    assert_eq!(links.pairs.iter().map(|x| x.3).sum::<u32>(), links.sampled);
+    for q in [
+        "SELECT * WHERE { ?s ex:left ?a ; ex:link ?o . ?o ex:right ?b }",
+        "SELECT * WHERE { ?o ex:right ?b . ?s ex:link ?o ; ex:left ?a }",
+        "SELECT * WHERE { ?s ex:left ?a ; a ?o . ?o ex:right ?b }",
+    ] {
+        let rows = answer(&snap, q, sets());
+        assert_eq!(rows.len(), 200);
+        assert_eq!(rows, answer(&snap, q, off()));
+        let estimate = root_est(&snap, q, sets());
+        assert!((estimate - 200.0).abs() < 0.1, "{q} estimated {estimate}");
+    }
+}
+
+#[test]
+fn v1_generations_keep_sets_without_link_statistics() {
+    let store = load(subjects(60));
+    let snap = store.snapshot();
+    let c = snap.generation.stats.correlations.get().unwrap();
+    let mut old = serde_json::to_value(c).unwrap();
+    old["version"] = 1.into();
+    old.as_object_mut().unwrap().remove("links");
+    let slot: crate::builder::correlations::CorrelationSlot = serde_json::from_value(old).unwrap();
+    let read = slot.get().unwrap();
+    assert_eq!(read.version, 1);
+    assert_eq!(read.node_sets, c.node_sets);
+    assert!(read.links.is_none());
 }

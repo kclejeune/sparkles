@@ -74,7 +74,8 @@ WHERE {
 
 ### Planning and execution
 
-The planner uses persisted subject and bidirectional characteristic sets, key probes, and rewrites (constant binding, BGP/`VALUES` pushdown into `UNION`, `LIMIT` pushdown into input-free `SERVICE`/text search, equality-linked `OPTIONAL`/`FILTER` joins, `EXISTS` key sets, block-prefix literal comparisons; [OPTIMIZATIONS.md](../internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations)).
+The planner estimates joins from characteristic sets, sampled links between
+sets, predicate degrees and bounded local key probes. It uses rewrites (constant binding, BGP/`VALUES` pushdown into `UNION`, `LIMIT` pushdown into input-free `SERVICE`/text search, equality-linked `OPTIONAL`/`FILTER` joins, `EXISTS` key sets, block-prefix literal comparisons; [OPTIMIZATIONS.md](../internals/OPTIMIZATIONS.md#further-scan-and-filter-optimizations)).
 
 Automatic mode streams with a cursor unless initial bindings are present. When no explicit mode is set, whole-answer consumers such as the local CLI text table also default to eager execution. Write transactions run eagerly and reject explicit automatic or streaming requests ([policy.rs](../../crates/sparkles-core/src/sparql/policy.rs)).
 

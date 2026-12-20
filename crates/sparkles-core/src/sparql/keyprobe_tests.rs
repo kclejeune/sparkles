@@ -248,3 +248,53 @@ fn keys_cover_a_source_only_when_it_was_read_whole() {
     assert!(!covers_every_value(&vals, &ids(&[1, 3]), true));
     assert!(!covers_every_value(&vals, &ids(&[1, 2, 3]), false));
 }
+
+#[test]
+fn large_sources_and_projected_subplans_use_bounded_key_samples() {
+    let mut data = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..2400 {
+        data.push_str(&format!("ex:s{i} ex:b {i} ; ex:c 1,2 .\n"));
+        if i < 1200 {
+            data.push_str(&format!("ex:s{i} ex:a {i} .\n"));
+        }
+    }
+    let s = load(data);
+    let snap = s.snapshot();
+    let probe = Optimizations {
+        characteristic_sets: false,
+        ..Optimizations::ALL
+    };
+    for q in [
+        "SELECT * WHERE { ?s ex:a ?x ; ex:c ?y }",
+        "SELECT * WHERE { { SELECT ?s WHERE { ?s ex:a ?x } } ?s ex:c ?y }",
+        "SELECT * WHERE { { SELECT ?s WHERE { ?s ex:a ?x ; ex:b ?z } } ?s ex:c ?y }",
+    ] {
+        let rows = answer(&snap, q, probe);
+        assert_eq!(rows.len(), 2400);
+        assert_eq!(rows, answer(&snap, q, off()));
+        let est = root_est(&snap, q, probe);
+        assert_eq!(est, root_est(&snap, q, probe));
+        assert!((est - 2400.0).abs() < 1.0, "{q}: {est}");
+    }
+}
+
+#[test]
+fn fixed_subject_conditions_each_spoke_on_the_previous_hits() {
+    let mut data = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..200 {
+        if i < 16 {
+            data.push_str(&format!("ex:shop ex:offers ex:s{i} .\n"));
+        }
+        if i % 2 == 0 {
+            data.push_str(&format!("ex:s{i} ex:tag 1,2 ; ex:name {i} .\n"));
+        }
+    }
+    let s = load(data);
+    let snap = s.snapshot();
+    let q = "SELECT * WHERE { ex:shop ex:offers ?s . ?s ex:name ?n ; ex:tag ?t }";
+    let rows = answer(&snap, q, Optimizations::ALL);
+    assert_eq!(rows.len(), 16);
+    assert_eq!(rows, answer(&snap, q, off()));
+    let est = root_est(&snap, q, Optimizations::ALL);
+    assert!((est - 16.0).abs() < 0.01, "estimated {est}");
+}
