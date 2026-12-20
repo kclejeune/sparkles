@@ -1,9 +1,10 @@
 # A01: Shared entity representation, convergence and evolution
 
-> **Status:** implemented in part
+> **Status:** implemented
 
-A01 defines roadmap item 396. Versioned profile resources, independent acceptance
-fixtures and bounded private offline replay are available; managed integration remains.
+A01 defines the shared entity representation profile (item 396, complete). Versioned
+profile resources, independent acceptance fixtures, bounded offline replay and managed
+integration over live C25, C27, C26 and F22 records are available.
 
 The application profile separates source descriptions from domain entities and makes
 identity resolution, qualified relationships and changes reproducible. It reuses C25

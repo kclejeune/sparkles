@@ -5863,7 +5863,10 @@ its own range, so labels never collide across branches.
 A protected branch can require gate suites on every merge into it. A protected branch
 refuses reverts and cherry-picks, so none reaches a gated branch. A gate suite is an RDF description of checks with severities, as the
 [reasoning and validation guide](reasoning/validation.md#gate-suite-validation) describes,
-stored in the named graph whose name is the suite's IRI. `PUT /$/gate/{ds}/{name}` with
+stored in the named graph whose name is the suite's IRI. Suites can combine SHACL,
+ShEx, SPARQL, and `chk:UnsatisfiableClassesCheck` checks; `chk:UnsatisfiableClassesCheck`
+runs over the fail-closed OWL terminology reader, refuses unmapped structural
+constructors, and normalizes repeated operands uniformly. `PUT /$/gate/{ds}/{name}` with
 `{"suites": [IRI, …]}` requires the suites and pins each one at the revision the branch
 holds now, together with the digest of each shapes graph the suite reads. The route
 waits for the branch's writer lock and reads the suites under it, so a merge in progress
@@ -7224,19 +7227,20 @@ it uses saved credentials and waits for the task unless `--no-wait` is set.
   digests
 * `CURRENT`, `dataset.json` and `prefixes.json`
 * the settings of the full-text, spatial and vector indexes (`text.json`, `geo.json`,
-  `vector.json`), `origin.json`, the write-time validation configuration
-  (`validation.json`, `validation-shapes.ttl` and the ShEx schema files), the stored
-  queries (`queries.json`) and the GraphQL configuration (`graphql.json`), when the
-  dataset has them
+  `vector.json`), dataset index policy overrides (`index-settings.json`), `origin.json`,
+  the write-time validation configuration (`validation.json`, `validation-shapes.ttl`
+  and the ShEx schema files), the stored queries (`queries.json`) and the GraphQL
+  configuration (`graphql.json`), when the dataset has them
 * `reasoning.json`, unless its inferences were made at a later commit than the captured
   one
 * the view definitions (`views/{name}/view.json`), read under the writer lock with the
   captured commit, so each backup holds the definitions that were current at that
   commit. Each entry names its kind and file version in `definition`, and the manifest
   then lists `definitions` in `requires`. Older releases refuse to restore or verify
-  such a backup, and keep its blobs during garbage collection. A definition that a
-  restore would refuse fails the backup with `400 invalid-request` before anything is
-  uploaded.
+  such a backup, and keep its blobs during garbage collection. A stored `view.json`
+  that fails validation is preserved byte for byte as a failed entry that restores
+  paused without blocking the backup, while unreadable or oversized files and symlinked
+  view directories are refused before upload.
 
 The full-text index is left out and rebuilt when the restored dataset opens
 (`derived.text.rebuildOnRestore`). View checkpoints are excluded. A restored view stays
@@ -10809,11 +10813,12 @@ curl -G localhost:3030/ds/sparql --data-urlencode 'query=ASK { ex:ann ex:teaches
   not read. The rewritten algebra reads a named input graph with a `GRAPH` name that
   starts with `urn:x-sparkles:reasoning-input:`, and the rewriting refuses a query that
   names a graph with that prefix. The axioms and their check are kept across commits that
-  change no terminology triple of the input graphs. A query or status read that finds
-  the terminology of the input graphs changed since the kept axioms were read checks the
-  axioms again, records its commit as `checkedAt` and logs the axioms outside the
-  profile. The comparison is between the two snapshots, so an edit that a later commit
-  undoes before the next read leaves `checkedAt` and the log as they were. EXPLAIN shows
+  change no terminology triple of the input graphs. When the dataset is explicitly
+  configured with `owl-ql`, each published commit that changes a terminology triple runs
+  the profile check at commit time, updating `checkedAt` and logging axioms outside the
+  profile even if a later commit reverts the edit. For read-time `owl-ql` checks without
+  that dataset configuration, a query or status read compares the two snapshots, so an
+  edit undone before the next read leaves `checkedAt` and the log unchanged. EXPLAIN shows
   a `Rewrite` node per basic graph pattern with its number of branches, and the
   rewritten algebra.
 * A materialization refuses `owl-ql`, so `auto` with it never reads a materialization and
@@ -12862,7 +12867,8 @@ lifts = ["patients"]
 | `graphs` | The graphs it applies in, written as in grants. Absent: every graph. |
 | `pattern` | A SPARQL group graph pattern that lets a matched triple through (see below). |
 | `prefixes` | Prefixes for the pattern. |
-| `hide_inferences` | Whether callers it hides triples from lose the inferred graph. Default `true`. |
+| `inferences` | How the protection treats `urn:x-sparkles:inferred`: `"hide"` hides materialized inferences, `"show"` leaves them readable, and `"supported"` exposes only derived triples with a complete proof from visible asserted premises (failing closed when proofs are absent or truncated, or when a SWRL rule triple is hidden). Takes precedence over `hide_inferences`. |
+| `hide_inferences` | Legacy boolean controlling whether callers it hides triples from lose the inferred graph when `inferences` is omitted. Default `true`. |
 
 A protection covers a triple when all of its fields match. A grant lifts the protections
 listed in its `lifts`, in the graphs it covers, through the endpoints it applies to, at
@@ -12916,9 +12922,14 @@ hidden counts as removed. The change feed `/{ds}/changes` filters each change wh
 protections match by predicate and graph only. With a protection by class or pattern it
 answers `403`, since it would need the caller's view of every commit.
 
-While a protection with `hide_inferences` is in force, the caller does not read the
-inferred graph `urn:x-sparkles:inferred`, whose materialized inferences can restate the
-hidden triples in other words.
+While a protection with `inferences = "hide"` (or the default `hide_inferences = true`
+when `inferences` is omitted) is in force, the caller does not read the inferred graph
+`urn:x-sparkles:inferred`, whose materialized inferences can restate hidden triples.
+With `inferences = "supported"`, materialized inferences remain visible only when a
+complete derivation or retained witness rests on asserted triples visible to the caller,
+failing closed when proofs are missing or truncated or when any SWRL rule triple is
+hidden. With `inferences = "show"` (or `hide_inferences = false`), materialized
+inferences remain readable.
 
 #### Writes of a protected caller
 
@@ -15683,15 +15694,19 @@ defines the [ordering of these records](specs/C26-durable-jobs-and-delivery.md#7
 relative to the write-ahead log and commit publication.
 
 The settings are kept in `<db>/jobs.json` as format 1. Profiles 1 and 2 register the
-definitions, each with a kind, the graphs its publications may change, the principals
-that may submit and claim it, and its retry and lease policy. The `quads` kind's typed
-result is bounded insert and delete quads in the definition's graphs with an opaque source
-checkpoint. The built-in `classify` kind classifies the dataset's OWL ontology on the
-server's own worker, as [automatic classification](#automatic-classification) describes. The first configuration raises the dataset reader
+definitions, each with a kind, the graphs its publications may change (or the input graphs
+declared by an `analysis` definition), the principals that may submit and claim it, and
+its retry and lease policy. The `quads` kind's typed result is bounded insert and delete
+quads in the definition's graphs with an opaque source checkpoint. The built-in `classify`
+kind classifies the dataset's OWL ontology on the server's own worker, as
+[automatic classification](#automatic-classification) describes. The `analysis` kind
+publishes private full-recomputation F22 maintained analyses with unchanged-input and
+freshness checks under the writer. The first configuration raises the dataset reader
 to 9 durably, enables the control keyspace and upgrades the write-ahead log to version 3,
 so a release that does not know the ledger refuses to open the dataset. The settings
 status reports `control: true` once the keyspace is enabled. Profile 2 settings and
-recurring job records require dataset reader 12.
+recurring job records require dataset reader 12, and `analysis` job records require
+dataset reader 13.
 
 ```json
 {
@@ -15787,16 +15802,22 @@ remaining horizon ends the run too.
 
 `POST /$/jobs/{ds}/{id}/cancel` durably ends a run and fences its active attempt. Work
 already committed stays committed, and the reason records that an external request
-already sent may still take effect. `POST /$/jobs/{ds}/{id}/retry` creates a new run from
-a failed or cancelled one under a new key and links it to the old run, which stays as
-evidence. `GET /$/jobs/{ds}` and `GET /$/jobs/{ds}/{id}` inspect the runs the caller may
-see, every run for an administrator and the runs another caller submitted or works on,
-with `state` and `definition` filters. The list returns the newest runs first and
-accepts a `limit` of 1 to 1000, defaulting to 100. Pass `nextCursor` as `cursor` with
-the same filters to continue below the last returned submission. Each page checks
-current visibility. The final page omits `nextCursor`. An unknown run and an invisible run share
-the same `404`. The claim response returns the token once, and no inspection response
-carries a token or its verifier.
+already sent may still take effect. An administrator who lacks inspection rights for a
+private `analysis` run may still cancel it by UUID; the response then returns a redacted
+receipt containing only the run `id` and `state: "cancelled"` while leaving other
+required fields empty, zero or the nil UUID and omitting optional fields such as
+`analysis`, `attempt`, `checkpoint`, `publication` and `reason`. `POST /$/jobs/{ds}/{id}/retry`
+creates a new run from a failed or cancelled one under a new key and links it to the old
+run, which stays as evidence. `GET /$/jobs/{ds}` and `GET /$/jobs/{ds}/{id}` inspect the
+runs the caller may see, every non-private run for an administrator and the runs another
+caller submitted or works on, with `state` and `definition` filters. Only the defining
+administrator with unrestricted input access receives the `analysis` object on
+`GET /$/jobs/{ds}/{id}` or sees private `analysis` runs in `GET /$/jobs/{ds}` lists. The
+list returns the newest runs first and accepts a `limit` of 1 to 1000, defaulting to 100.
+Pass `nextCursor` as `cursor` with the same filters to continue below the last returned
+submission. Each page checks current visibility. The final page omits `nextCursor`. An
+unknown run and an invisible run share the same `404`. The claim response returns the
+token once, and no inspection response carries a token or its verifier.
 
 A restart installs a new boot epoch before the process admits any claim, renewal or
 publication. Attempts of an earlier epoch are interrupted, their runs return to their

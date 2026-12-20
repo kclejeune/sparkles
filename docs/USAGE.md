@@ -477,6 +477,8 @@ Help omits the tuning flags `--default-execution`, `--request-cpus`,
 | Flag | Default | Meaning |
 |---|---|---|
 | `--query-memory-mb N` | `8192` (`small`: `1024`) | Budget for the estimated memory of a query's intermediate results; `0` means unlimited. |
+| `--classify-memory-mb N` | `--query-memory-mb` | Maximum memory in MiB for each durable `classify` job (`1..=17592186044415`), admitted through the shared query memory pool. |
+| `--max-ontology-triples N` | `5000000` | Maximum number of triples in an ontology terminology read; larger reads return `507` with code `ontology-size`, and `0` allows only an empty terminology. |
 | `--total-query-memory-mb N` | Half the memory left after caches, up to 2048 MiB on `small` | Set the shared [query and update pool](#memory-and-caches) in MiB. Zero disables admission against the pool. |
 | `--query-admission-wait S` | `2` | Seconds a request waits for its share of the pool before it answers `503` with `Retry-After: 1`. |
 | `--spill MODE` | `on` | Choose `on`, `encrypted` or `off` for [temporary query files](#memory-and-caches). |
@@ -1029,8 +1031,9 @@ the query needs from the rules of `--profile`, the last materialization's profil
 default, or of a Jena rule file given with `--rules`, whose backward rules answer this
 way, and leaves the inferred graph out. `--max-derived` caps the facts it derives, and
 `--explain` shows a `Derive` node for each pattern
-([Query-time reasoning](API.md#query-time-reasoning)). A DESCRIBE is refused with
-`--reasoning demand`. `--reasoning false` reads the
+([Query-time reasoning](API.md#query-time-reasoning)). With `--reasoning demand`,
+`DESCRIBE` derives facts as it follows the dataset's description mode, and OWL 2 QL
+rewrites the `WHERE` clause selecting described resources first. `--reasoning false` reads the
 asserted data alone.
 
 ```sh
@@ -6630,8 +6633,8 @@ as the server, the CLI and the bindings do.
 | [Jena](#jena-queries-and-updates) | SELECT normally streams batches. Write transactions run eagerly. | Close result sets and iterators early if needed. Reads after the transaction ends throw `JenaTransactionException`. |
 
 Python cursors expose stats and support `serialize()` with Ctrl-C handling.
-Iteration decodes up to 255 rows ahead, capped at about 1 MiB of text
-outside the query budget. A failed cursor reports `failed`.
+Iteration decodes up to 255 rows ahead, capped at about 1 MiB of text while retaining
+each row's originating query credit until handoff. A failed cursor reports `failed`.
 
 Node.js accepts `'auto'`, `'streaming'` and `'eager'` outside transactions.
 For Jena, set `Sparkles.STREAMING_EXECUTION` to `false` for eager results

@@ -1,12 +1,13 @@
 # F18: Explanations and entailment diffs
 
-> **Status:** implemented in part, Phases 1 and 2.
+> **Status:** implemented in part (Phases 1 and 2, and Phase 3 in part).
 >
 > **Phases:** Derivation trees, bounded why-not explanations, entailment diffs between
-> retained states and branch heads, write and merge previews, and minimal justifications
-> are available. The reasoner records witnesses with F13's provenance algebra when a run
-> asks for them. Phase 3's provenance-aware inferred visibility and reviewed-only
-> protections, which read those witnesses, remain planned.
+> retained states and branch heads, write and merge previews, minimal justifications,
+> `inferences = "supported"` triple protections and Ask `reviewedOnly` over derived
+> facts are available. The reasoner records witnesses with F13's provenance algebra when
+> a run asks for them. Phase 3's C25 evidence read-contract `reviewedOnly` integration
+> remains open under item 18.
 >
 > **User docs:** [Explanations](../API.md#explanations),
 > [entailment diffs](../API.md#entailment-diffs),
@@ -614,7 +615,7 @@ do not render blocker text when the candidate is not part of the response.
 The generated client types include candidates, blockers, missing-fact hypotheses and ref
 read contexts, with a compile check that consumes the explanation fields.
 
-Phase 3 remains below item 18. No on-disk format changes are needed.
+Core Phase 3 shipped, and the C25 evidence read-contract follow-up remains under item 18. No on-disk format changes are needed.
 
 ### Reasoner witnesses, item 416
 
@@ -784,37 +785,36 @@ route, and the tests compare the two on the same closures. U10 Phase 3 builds th
 before F17, as U10's open question 1 proposed.
 
 
-### Supported visibility and evidence review
+### Supported visibility and evidence review (Phase 3 in part, item 18)
 
-Roadmap item 18's remaining Phase 3 includes the shared evidence profile of
-[C25](C25-evidence-and-assessments.md) and maintained assessments of
-[F22](F22-analysis-lifecycle.md). These are planned contracts, not behavior shipped
-with the explanation and entailment comparison phases.
+Wave D11 (`0f2fe4f86`: `68ad4ef74`, `0232f2193`, `eb3e95c3d`, `31d318910`) delivered
+F18 Phase 3 in part (`inferences = "supported"` triple protections and Ask
+`reviewedOnly` over derived facts), while C25 evidence read-contract `reviewedOnly`
+support remains open under item 18:
 
-A derived triple is visible only when a kept complete derivation has asserted leaves
-visible to the caller. Under reviewed-only input selection, that same derivation must
-use only facts admitted by the selected review policy. Review decisions address exact
-claim and source revisions. A reviewed source label cannot admit a later unreviewed
-revision, and a reviewed hypothesis does not become an asserted premise without C25's
-separate admission step.
-
-Visibility uses the current principal and policy over the selected retained snapshot.
-Historical access rights do not grant present access. A cache key includes the dataset
-and branch identity, input commit, rule program, access fingerprint and review-policy
-revision. Revoking a grant or a review admission invalidates the applicable witnesses
-and caches before another result is served. A complete visible alternative may keep a
-fact readable after another support disappears. Truncated witness sets remain marked,
-and their failure to contain a visible derivation hides the result conservatively.
-
-The implementation must test negative answers, aggregates, path results, diagnostics,
-explanations, GraphRAG input and exports as well as individual triples. A hidden
-derivation must not leak through counts, missing-premise suggestions or status details.
-F22's application support lists do not replace a verified logical derivation. Until the
-provenance operator of F13 Phase 3 exists, explicit authorized projections and isolated
-datasets remain the way to publish results across different trust boundaries.
-
-Acceptance includes a fact with two independent derivations, one whose support is
-revoked and one that remains visible, and a fact whose only review-admitted support
-is withdrawn. Differential tests compare filtered answers with a fresh derivation over
-only the caller's admitted inputs. Unavailable witnesses must never make the supported
-mode silently fall back to showing the entire inferred graph.
+* **Supported-derivation filtering (`crates/sparkles-core/src/access/triples/support.rs`,
+  `crates/sparkles-reasoner/src/maintain/support.rs`).** `ProofSlot` checks compact
+  columnar derivation records and alternative F13 witnesses against the caller's current
+  `GraphAccess` and hidden quad keys without copying derivations into the caller's view.
+  A derived triple stays visible only when a complete derivation has visible asserted
+  leaves, and missing or truncated witnesses fail closed.
+* **Writer-ordered proof publication and invalidation.** Proof publication order is
+  reserved under the dataset writer lock (`31d318910`), and rematerialization without a
+  kept closure invalidates prior proof registration (`eb3e95c3d`) so stale proofs cannot
+  survive an update or policy change.
+* **Conservative SWRL over-hiding boundary.** Because SWRL clauses compile from asserted
+  RDF and flattened witnesses record only body facts rather than rule triples,
+  `with_proofs` checks `swrl::visit_sources` against the caller's visible inputs. When
+  any SWRL rule triple is hidden from the caller, provenance-aware visibility drops
+  flattened witnesses and conservatively hides all SWRL-derived facts, evaluating only
+  compact derivation proofs that traverse no data-sourced SWRL rule.
+* **Remaining C25 evidence read-contract `reviewedOnly` (item 18).** Ask `reviewedOnly`
+  and `inferences = "supported"` triple protections use provenance-aware filtering, while
+  `crates/sparkles/src/evidence/contract.rs` still applies `LegacyReviewedOnlyHideInferred`
+  and hides all materialized inferences on the C25 evidence read contract. Replacing that
+  conservative fallback with provenance-aware `reviewedOnly` visibility remains open
+  under item 18 (`D11`).
+* **Remaining witness accounting (item 558).** Rule plan construction (`Plans::charged`)
+  and deletion-search sets and queues admit growth via `push_charged` and
+  `insert_set_charged`. Charging spare capacity of the node and support lists and both
+  tables during table moves remains open under item 558.
