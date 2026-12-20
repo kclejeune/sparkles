@@ -771,3 +771,34 @@ fn nested_disclosure_decision_accounts_for_its_embedded_policy() {
     drop(owner);
     assert_eq!(ample.used(), before);
 }
+
+#[test]
+fn distinct_uncovered_disclosure_graphs_do_not_grow_the_controlled_index() {
+    use sparkles::{access::Preparation, task::Control};
+    let caller = caller("reports", &[]);
+    let fp = footprint(Some(&view(&[A], &[], caller.clone())), &[A], &caller);
+    let mut data = with_footprint(&fp);
+    for row in 0..4096 {
+        data.push_str(&format!(
+            "<urn:x-sparkles:graphrag:g{row}> {{ <urn:r{row}> <{}> <{}> . }}\n",
+            gr("disclosure"),
+            fp.iri()
+        ));
+    }
+    let s = store(&data);
+    let reader = reader(&[A, REPORTS]);
+    for compact in [false, true] {
+        if compact {
+            s.compact().unwrap();
+        }
+        let snapshot = s.snapshot();
+        let expected = Guard::new().index(&snapshot).proven(&reader);
+        assert_eq!(expected, [REPORTS]);
+        let prep = Preparation::new(Control::none(), 1 << 20).unwrap();
+        let before = prep.used();
+        let actual =
+            controlled_exemptions(&Arc::new(Guard::new()), &snapshot, &reader, &prep).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(prep.used(), before);
+    }
+}

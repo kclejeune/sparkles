@@ -135,6 +135,13 @@ implementation source is used.
 
 ## Outcome
 
+A cold controlled disclosure index joins the coverage and disclosure rows by
+dictionary ID within one pinned snapshot. Only a graph with a coverage record
+can qualify for an exemption. A disclosure in that graph must reference a
+validated footprint subject that covers it. Other graphs allocate no index
+entries. The local IDs never enter the shared cache. The distinct-graph test
+checks the legacy answer under a 1 MiB cap before and after compaction.
+
 Phase 1 provides `Store::snapshot_at_limited` and
 `Store::snapshot_at_with_branch_limited`, with matching trusted methods on
 `Dataset::history()`. A request cap covers retained delta state, replay and decoding,
