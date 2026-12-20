@@ -30,10 +30,12 @@ the branch and its latest commit to match the version that was reviewed.
 
 A [SPARQL query](querying/README.md#sparql-queries-and-updates) can read from
 another endpoint through `SERVICE`. An [incremental view](querying/incremental-views.md)
-tracks changes to a supported table query under exact IRI-pattern and snapshot
-grant containment, while the server enforces global live-query caps and streams
-Rust library reads in bounded chunks. A live query resumes from its last
-complete answer even when a replacement spans several pages.
+tracks changes to table queries across branches and inferred data with
+`view:witness` and `view:why` provenance, multi-threaded maintenance passes, and
+exact IRI-pattern grant containment and explicit `view:{name}` grants. The server streams live
+queries over SSE and WebSocket under global live-query caps and streams Rust
+library reads in bounded chunks. A live query resumes from its last complete
+answer even when a replacement spans several pages.
 Check [standards coverage](querying/README.md#standards-conformance)
 and [aggregate errors](querying/README.md#aggregate-errors) when porting a query.
 The [command-line tools](querying/formats-and-tooling.md#command-line) and
@@ -42,11 +44,14 @@ help check syntax before execution. The [native JSON format](API.md#applicationx
 returns a graph in `triples` or a dataset in `quads` in both execution modes.
 
 For joins on several variables, [query execution](querying/README.md#planning-and-execution)
-can count matching tuples without storing every pair of rows, and wide pure subject stars
-plan as balanced joins. Query operators, grouping, sort-key decoding, spill files, MCP
-compact pages and language-binding result buffers charge allocations to the originating
-query credit, and large sorts and deep offsets [spill sorted runs](querying/README.md#disk-spill)
-within the query’s memory budget.
+reads memory-mapped binary planner statistics (`stats.bin`), characteristic
+pairs, bounded key probes and single-pattern degree caps, counts matching
+tuples without storing every pair of rows, plans wide pure subject stars as
+balanced joins and costs factorized joins. Query operators, grouping, sort-key
+decoding, spill files, MCP compact pages and language-binding result buffers
+charge allocations to the originating query credit, and large sorts and deep
+offsets [spill sorted runs](querying/README.md#disk-spill) within the query’s
+memory budget.
 
 ## Storage and history
 
@@ -61,33 +66,47 @@ live integrity checks across compaction switches and history retirement.
 Compare the graphs before merging, follow the [change feed](storage/versioning.md#diffs-change-feeds-and-history-queries)
 or [export to Git](storage/versioning.md#git-serialization-and-export).
 Account for retained data when setting [storage quotas](storage/README.md#dataset-storage-quotas).
-The [storage guide](storage/README.md#storage-and-indexes) covers loading, per-block
-partial compaction with ordered IRI tail extension, sparse vocabulary digest checks and
-Node.js compaction progress hooks.
+The [storage guide](storage/README.md#storage-and-indexes) covers loading,
+partial compaction with ordered IRI tail extension, sparse vocabulary digest
+checks and Node.js compaction progress hooks. Opt-in
+[Format 6 partitioned vocabularies](specs/X16-storage-consolidation/README.md)
+and library-level [tiered hot and cold segments](specs/X17-tiered-segments/README.md)
+with lazy dataset opening and idle unloading extend the storage layer, while
+ordered small-write feeds with explicit backpressure are enabled via the
+`Sparkles-Write-Source` request header.
 
 ## Search and graph analysis
 
 Sparkles separates entity lookup from document and semantic retrieval. Use
 [entity search](search/README.md#entity-search) for incomplete or mistyped names
 at the branch head, and [full-text search](search/README.md#full-text-search)
-for words in indexed literals. A [vector search](search/README.md#vector-search-and-embeddings)
-ranks up to `k` hits per query. Duplicate input rows can produce more than `k` solutions.
-The [hybrid example](search/README.md#vector-search-and-embeddings)
-combines text and vector ranks using supplied vectors, without a model call.
+for BM25 and multi-field BM25F entity scoring with CJK, Thai and Fuseki
+analyzers under caller-visible partial-grant scoring. A
+[vector search](search/README.md#vector-search-and-embeddings) ranks up to `k`
+hits per query with configurable quantization, generation-scoped result caching,
+bounded live catch-up and query deadline propagation. Duplicate input rows can
+produce more than `k` solutions. The [hybrid example](search/README.md#vector-search-and-embeddings)
+combines text and vector ranks using supplied vectors without a model call, and
+memory searches exclude the inferred graph before applying the top-k limit when
+reasoning is disabled.
 
 [Path search](search/README.md#path-search) returns the edges connecting two
 resources. [Graph algorithms](search/README.md#graph-algorithms) find communities
-and rank nodes. [GeoSPARQL](search/README.md#geosparql) answers a different question,
-such as which galleries are nearest to a point.
+and rank nodes. [GeoSPARQL](search/README.md#geosparql) answers spatial joins
+and nearest-neighbour queries with operator-supplied datum shift grids loaded
+through `--geo-grids`.
 
 ## Reasoning, validation and schema
 
 When `Portrait` is a subclass of `Painting`, [RDFS inference](reasoning/README.md#reasoning)
 includes portraits in a query for paintings without duplicating asserted triples.
-An explanation traces a derived fact to the assertions and rules that support it,
-backed by compact columnar derivation records, `inferences = "supported"` triple
-protections, Ask `reviewedOnly` filtering and stratified maintenance over negative rule
-dependencies.
+Materialization supports an opt-in separate derived-fact layer alongside default
+graph storage, canonical `owl:sameAs` representatives across materialization and
+demand, and incremental equality maintenance. An explanation traces a derived
+fact to the assertions and rules that support it, backed by compact columnar
+derivation records, `inferences = "supported"` triple protections, Ask
+`reviewedOnly` filtering, F13-maintained query-time reasoning tables with `why`
+provenance and stratified maintenance over negative rule dependencies.
 The OWL RL profile runs [DL-safe SWRL rules](reasoning/README.md#dl-safe-swrl-rules)
 during materialization and on demand, and `DESCRIBE` derives facts under demand reasoning.
 Rules share equality and property chains with the rest of the profile. OWL 2 QL rewrites
@@ -96,20 +115,25 @@ The server can [lock a dataset's query defaults](API.md#automatic-choice) while
 allowing individual queries to request asserted data alone.
 
 [Classify an ontology](reasoning/owl-classification.md#owl-2-ontologies) to find
-class relationships under pre-allocation memory admission, configurable terminology triple
-budgets (`--max-ontology-triples`) and dedicated durable classification budgets
-(`--classify-memory-mb`) with off-writer publication and submitter rechecks. The
-[report](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)
+class, property and individual relationships under pre-allocation memory
+admission, configurable terminology triple budgets (`--max-ontology-triples`)
+and dedicated durable classification budgets (`--classify-memory-mb`) with
+off-writer publication, persisted kept property hierarchies and direct
+individual types across restarts, arbitrary-axiom justification links and
+submitter rechecks. The [report](reasoning/owl-classification.md#completeness-partial-results-and-benchmarks)
 distinguishes coverage of accepted axioms from coverage of the whole input.
 Strict mode rejects incomplete results, and merge gates run `chk:UnsatisfiableClassesCheck`
-over the fail-closed terminology reader. The ontology API also reads the OWL
-form of [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models).
+over the fail-closed terminology reader. Ontology reads support `imports=fetch`
+across summary, check, entity, axiom, hierarchy and kept routes, and also read
+the OWL form of [OML models](reasoning/owl-classification.md#oml-and-opencaesar-models).
 
 Use [SHACL](reasoning/validation.md#shacl) or [ShEx](reasoning/validation.md#shex)
-to check a proposed write against constraints. [Draft shapes](reasoning/validation.md#schema-discovery-and-drafted-shapes)
+to check a proposed write against constraints, including incremental validation
+for recursive SHACL shapes and non-local SHACL-SPARQL constraints.
+[Draft shapes](reasoning/validation.md#schema-discovery-and-drafted-shapes)
 from existing data and review the [limits](CAPABILITIES.md#compatibility-boundaries)
-before enforcing them. [SHACL rules](reasoning/validation.md#shacl-rules) derive
-additional triples.
+before enforcing them. Maintained [SHACL rules](reasoning/validation.md#shacl-rules)
+and SPIN rules derive and update additional triples.
 
 ## Server and security
 
@@ -119,26 +143,35 @@ the [Fuseki migration checklist](COMPARISON.md#fuseki-migration-checklist). The
 read-only GraphQL. Configure [access grants](server/README.md#access-control-and-security)
 before exposing a dataset beyond loopback.
 
-Register sources in the [resource catalog](server/README.md#resource-catalog).
-Protected branches can enforce [required gate suites](API.md#required-gate-suites)
-before merging changes. [Linked-data publishing](server/README.md#linked-data-publishing)
+Register sources in the [resource catalog](server/README.md#resource-catalog)
+with resumable authenticated downloads, persistent source manifests retained
+past commit pruning, redistribution licence gates on search and OLS4 discovery,
+and vocabulary lock-bump proposals. Protected branches enforce
+[required gate suites](API.md#required-gate-suites), general merge requests,
+merge preview verdicts, SPARQL and SHACL lint checks, managed runs-graph
+registration and configurable gate budgets before merging changes.
+[Linked-data publishing](server/README.md#linked-data-publishing)
 lets browsers and RDF clients request different representations of a resource.
 
 ## AI and agents
 
 Answers can carry source citations tied to specific commits. The
 [memory example](ai/README.md#agent-memory) records a fact with a citation and
-recalls it without a model. [Evidence and reviews](ai/graphrag-and-ingestion.md#evidence-profile)
+recalls it without a model, backed by C33 shape templates, composite agent tools
+and CLI, MCP, Python and TypeScript memory parity. [Evidence and reviews](ai/graphrag-and-ingestion.md#evidence-profile)
 manage commit-pinned claims, shared entity resolution over live protected records,
 deleted-origin foreign holds and scheduled hold reconciliation.
 [Validity dates](ai/graphrag-and-ingestion.md#valid-time-profile)
 record when a claim held, and [`POST /{ds}/temporal/select`](API.md#temporal-select)
 streams bounded validity projections at a pinned commit.
 
-[MCP](ai/README.md#mcp-server) exposes tools by profile. Writes require separate
-opt-in and permission. [Ask](ai/README.md#questions-in-plain-language) uses a
-configured model to propose SPARQL. Review the query and sources in the
-[payments team example](visualization/ui-tour.md#ask-graphrag-and-agent-memory).
+[MCP](ai/README.md#mcp-server) exposes tools by profile and emits
+`sparkles:admin` scope challenges when an operation requires administrative
+rights. Writes require separate opt-in and permission. [Ask](ai/README.md#questions-in-plain-language)
+uses a configured model to propose SPARQL, grounds entities through dataset
+redirects, aliases and structured page `about` context, pins stored disclosure
+footprints and reports prompt-cache billing and diagnostics. Review the query
+and sources in the [payments team example](visualization/ui-tour.md#ask-graphrag-and-agent-memory).
 [Stage diagnostics](ai/README.md#ask-stage-diagnostics) separate model calls from execution.
 
 [Document ingestion](ai/graphrag-and-ingestion.md#document-ingestion) extracts

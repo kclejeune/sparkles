@@ -213,7 +213,7 @@ a different cost from consuming a complete SPARQL answer.
 | Optional spatial index and query rewrite | Enabling the index leaves asserted-triple semantics in place. Set `"queryRewrite": true` separately to enable spatial rewriting. |
 | Accessor types | `geof:getSRID` returns `xsd:anyURI`. For empty geometries, `geof:dimension` uses the type dimension or `-1` for an empty collection. |
 | Concavity and angle | `concaveHull` scales `targetPercent / 25`. `spatialF:angle` measures clockwise from the positive y-axis. |
-| Additional coordinate systems | `--geo-crs` loads proj4 definitions. The geometry library accepts datum grids through `register_grid_dir`. The server CLI lacks `--geo-grids`. |
+| Additional coordinate systems | `--geo-crs` loads proj4 definitions. The geometry library accepts datum grids through `register_grid_dir`, and the server CLI loads them through `--geo-grids`. |
 | Geometry types | `infer --vocab geosparql` uses WKT and GML keywords to derive types such as `sf:Polygon`. |
 
 The [architecture](ARCHITECTURE.md#storage-immutable-indexes-with-transactional-overlays)

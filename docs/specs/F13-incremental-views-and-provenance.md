@@ -1,13 +1,14 @@
 # F13: Incremental views, live queries and fact provenance
 
-> **Status:** implemented in part, Phase 1.
+> **Status:** implemented in part (asynchronous table, branch and inferred views, SSE and WebSocket live queries, parallel passes and `view:witness`/`view:why` provenance).
 >
-> **Phases:** Phase 1 provides the incremental core over commits, table views, SSE live
-> queries, checkpoints, the library API, the CLI and recomputation fallbacks. Phase 2's
-> graph views, commit-time maintenance, additional transports and branch views remain
-> planned. Phase 3's per-fact provenance and recursive incremental execution remain
-> planned, and GraphQL subscriptions are deferred until a workload asks for them. The
-> remaining work is split into the lanes of roadmap items 414 to 429.
+> **Phases:** Asynchronous table views, branch views with `keepCommits`, inferred views,
+> SSE and WebSocket live queries, parallel passes, checkpoints, `view:witness`/`view:why`
+> provenance, the library API, the CLI and recomputation fallbacks are available.
+> Asynchronous graph views (`420`), commit-time maintenance (`421`, `422`), MCP/binding/UI
+> surfaces (`424`–`426`) and compiled C12b protections (`428`) remain open, and GraphQL
+> subscriptions are deferred until a workload asks for them. The remaining work is tracked
+> under roadmap item 17.
 >
 > **User docs:** [Incremental views](../API.md#incremental-views),
 > [live queries](../API.md#live-queries) and [usage](../USAGE.md#incremental-views).
@@ -914,9 +915,14 @@ correlated `EXISTS` of item 418 were delivered on 2026-11-10, and
 ordered windows of item 419 were delivered on 2026-11-21, and
 [Ordered windows](#ordered-windows) records them. The view access of item 222 was
 delivered on 2026-11-27, and
-[View access by grant containment](#view-access-by-grant-containment) records it. The rest
-of Phases 2 and 3 is not built, and [ROADMAP](../ROADMAP.md) item 17 tracks it as items
-416 and 420 to 429.
+[View access by grant containment](#view-access-by-grant-containment) records it.
+Wave E (`E7`) delivered WebSocket live queries (`423`), multi-threaded maintenance
+passes (`223`), branch views with `keepCommits` (`427`), inferred views (`221`),
+`view.json` format 3 and `view:witness`/`view:why` provenance (`429`). Remaining
+open work under [ROADMAP](../ROADMAP.md) item 17 covers MCP, binding and UI
+surfaces (`424`–`426`), write-screen verification (`226`), asynchronous graph
+views (`420`), commit-time maintenance (`421`, `422`) and compiled C12b
+protections (`428`).
 
 - `crates/sparkles-core/src/incr/` holds the core. `zset.rs` keeps rows of ids with
   `i64` weights. `compile.rs` compiles the spargebra algebra into a circuit of the

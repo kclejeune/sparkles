@@ -2,6 +2,146 @@
 
 ## Unreleased
 
+### Wave E
+
+All twelve Wave E implementation workstreams (`E1` Part 1 through `E12`) have
+landed on `main`. Quiet Intel timing confirmations for `E1` Part 2 (`700`,
+`996`, `40`, `88`, `91`, `1246`, `600`, `448`, `170` and core benchmark cells),
+`E5` (`1472`), `E9` Part 2 (`1605`, `1690`, `1621`, `736`), `E11` (`1490`,
+`847`, `1097` and Format 6 timing gates) and `E12` (X15 query screens) remain
+tracked in `docs/ROADMAP-DETAILS.md`.
+
+- **X15 join estimation, characteristic pairs, bounded key-probing, degree caps
+  and factorized join costing (E12: items 454, 697–699, 875–878).** Landed in
+  `be36876ba` (`02672f1cc`, `4814aa94b`, `59b885fa9`). Added version 2 JSON
+  correlations with characteristic pairs (`697`) and lazily indexed 32-bit
+  mapped node-record offsets over Reader 17 `stats.bin` (at most 128 KiB per
+  indexed family), bounded key-probing and sampled large-input/subplan estimates
+  with metadata preflight and a deterministic budget of two general reads plus
+  eight single-column interior reads per group (`698`), single-pattern degree
+  caps (`699`), constant-restriction domain identity (`875`), per-split DP
+  planning cost reductions (`876`), constant-subject star estimates (`877`),
+  short-query parallel split thresholds (`878`) and factorized join costing
+  (`454`). Quiet Intel X15 query screens (including large predicates over 8
+  blocks and short WatDiv `F`/`C` queries) remain open.
+- **F16 Phases 2–4 separate derived-fact layer, canonical `owl:sameAs`
+  representatives and incremental equality (E10: item 9 bounded implementation).**
+  Landed in `b540fc7a7` (`a3a2fa6f5`, `3779acd49`, `6340a0490`, `5d80e40ec`).
+  Added opt-in `storage=layer` publishing an immutable disposable `derived-<seq>.bin`
+  v1 (`SPKDRV1`) cache without writing derived quads into the WAL, delta or
+  backups, canonical `owl:sameAs` representatives across materialization and
+  demand (eliminating `eq-rep-*` blowups), incremental equality maintenance over
+  independent fragments, layer-aware scan/join/cache/statistics handling and
+  conservative fallback declining physical vector/spatial/pattern-plan rewrites
+  on layered snapshots. Durable block-file derived storage, generation remapping
+  and query presentation modes remain open under item 9.
+- **Versioned mmap binary planner statistics (Reader 17), small-write feed
+  hardening, cache/RSS alignment and bounded `q4` streaming (E1 Part 1: items
+  700, 996, 40, 88, 91 cores).** Landed in `4f0f9fa3d` (`07a6c32a4`–`4f0a1ef86`).
+  Replaced inline characteristic-set JSON arrays with version 1 memory-mapped
+  `stats.bin` protected by dataset reader floor 17 across Format 5 and Format 6
+  generations, backups, clones and replicas (`700`), added opt-in ordered
+  small-write ingestion via `Sparkles-Write-Source` with `503 write-backpressure`,
+  `Retry-After` and reserved initial query-pool reader headroom (`996`), aligned
+  result-cache weights, retained leases and RSS probes (`40`, `88`), and bounded
+  pending wire decodes and the HTTP streaming prefix for skewed SP²Bench `q4`
+  streaming (`91`). Quiet Intel benchmark cells (`1`, `452`, `1246`, `600`,
+  `448`, `170`) and corpus cold-open/RSS/10M `q4` profiles remain open in E1
+  Part 2.
+- **Persisted OWL property and individual entailments, frame justifications,
+  `imports=fetch`, narrower head fallbacks, cold OWL mapping and Individuals
+  paging (E9 Part 1: items 1380, 1381, 559, 736 implementation, 749, 1297).**
+  Landed in `22a89b66d` (`746328c75`, `9f310ce9a`, `8aa2f3672`). Persisted kept
+  object/data property hierarchies and direct individual types across restarts
+  (`1380`), wired arbitrary-axiom justification links in inferred ontology
+  frames (`1381`), extended `imports=fetch` across library, bindings and all
+  ontology read routes (`559`), narrowed `GET /$/ontology/{ds}?view=head`
+  fallbacks (`1297`), implemented cold OWL mapping optimizations and a 1M-class
+  cache (`736` implementation, awaiting release-build confirmation) and
+  reduced server scans behind Individuals paging (`749`). Quiet Intel default-route
+  confirmations (`1605`, `1690`, `1621`) and release-build cold-mapping
+  confirmation (`736`) remain open in E9 Part 2.
+- **C31 merge requests, preview verdicts, lint check, managed runs graph and
+  configurable gate bounds (E6: items 459 core, 1138, 1139, 1375, 1378, 1455).**
+  Landed in `b84dda69b` (`110ca75ae`–`d58dede57`). Delivered general merge
+  requests for protected branches with durable completion markers and recovery
+  pruning (`1139`), required gate verdicts in merge previews (`1375`), SPARQL
+  and SHACL lint checks (`1138`), managed `urn:x-sparkles:checks:runs` graph
+  registration and branch/parent indexing (`1378`) and configurable gate
+  budgets and timeouts with ShEx stage polling (`1455`). CLI/MCP/binding and UI
+  gate controls (`1376`, `1456`) remain in Wave F.
+- **C33 shape templates, composite agent tools, memory parity and Demo 2.1
+  replay (E4: item 462 core and Demo 2.1).** Landed in `c8e578559` (`d65372010`,
+  `8821df5a0`, `39f4aa457`). Delivered budgeted SHACL shape templates, composite
+  agent tools, CLI/MCP/Python/TypeScript memory parity and the deterministic
+  Demo 2.1 (Agent Memory & Reviewed Ontology Evolution) end-to-end replay suite
+  with query-before-pin authorization and partial visit-cap reporting.
+- **X16 Format 6 (Reader 15), partial compaction, X17 tiered hot/cold segments
+  (Reader 16), lazy open/idle unload and serial WAL/required-index/small-load
+  implementations (E11: items 455, 1490, 847, 1097 implementations).** Landed in
+  `1f2f6da42` (`75549aed2`–`6f74f000e`). Skipped extra disk preallocation
+  reservations for unannotated WAL fences fitting existing padding (`1490`),
+  made `Arc<Segments>` and `Sparse` required with empty-index directories and
+  validated budgeted offset lookups (`847`), routed small first loads into an
+  empty store through delta transactions up to `min(bulk_threshold, 8192)`
+  estimated quads (`1097`), delivered opt-in Format 6 generations (Reader 15)
+  with partitioned vocabularies, shared mapping leases and partial range reuse
+  while keeping Format 5 as the default writer (`455`), added X17 tiered
+  hot/cold permutation segments (Reader 16) with physical receipts and a
+  verified exclusive segment cache, and added opt-in `--lazy-open` and
+  `--idle-unload` dataset and branch lifecycle controls. Quiet Intel timing
+  gates for `1490`, `847`, `1097` and Format 6 remain open.
+- **Maintained SHACL-AF/SPIN rules, recursive incremental SHACL and F13 demand
+  table maintenance (E8: items 958, 78, 19 Phase 3).** Landed in `02b568143`
+  (`9ab8c8a95`, `79167436a`). Compiled and maintained SHACL-AF and SPIN rules
+  over F23 with graph-aware replay (`958`), extended incremental write-time
+  validation to recursive SHACL shapes and non-local SHACL-SPARQL constraints
+  (`78`), and maintained F17 query-time reasoning tables and `why` provenance
+  through F13's fixed-point operator (`19` Phase 3).
+- **C30 resource catalog resumable downloads, persistent manifests (Reader 14),
+  discovery licence gates and lock-bump proposals (E5: items 458 core, 1390,
+  1391, 1470).** Landed in `8a0bebb36` (`02b9801da`, `5f61d0462`, `aa9fa2bb5`).
+  Added resumable authenticated HTTP Range downloads verified by pinned digest
+  (`1390`), persistent `source-current.json` source manifests retained past
+  commit pruning under dataset reader floor 14 across branches, clones and
+  replicas (`1391`), redistribution licence gates on catalog search and OLS4
+  discovery (`1470`), and credentialed ingestion with vocabulary lock-bump
+  proposals (`458` core). Graph Store licence check Intel timing (`1472`)
+  remains open.
+- **BM25F multi-field search, CJK/Thai/Fuseki analyzers, vector quantization
+  and caching, GeoSPARQL datum grids and partial-grant disclosure (E2: items
+  24, 34, 35, 50, 75, 82, 250, 251, 1030, 1031).** Landed in `63ef9d3c9`
+  (`492f14719`, `cbe2a6dad`, `7711ddadd`). Excluded the inferred graph before
+  memory search top-k limits (`1031`), propagated query deadlines into
+  embedding requests (`1030`), exposed `--geo-grids DIR` (`24`) and
+  `--quantization`, generation-scoped vector result caching, bounded catch-up
+  and f16 recall checks (`34`, `82`), wired multi-field BM25F entity documents
+  (`35`), SmartCN/CJK user dictionary CLI and Thai/19-Lucene Fuseki analyzer
+  mapping (`250`, `251`), and enforced caller-visible partial-grant text
+  scoring and disclosure (`50`, `75`).
+- **F13 WebSocket live queries, parallel passes, branch and inferred views and
+  provenance (E7: items 423, 223, 427, 221, 429).** Landed in `d583f68b3`
+  (`c27ddc0ed`, `20ad452ef`, `90ccb4d0c`). Delivered `view.json` format 3 for
+  branch selection, `keepCommits` and provenance, WebSocket live-query
+  transport under global caps (`423`), multi-threaded view worker pool (`223`),
+  per-branch views and `keepCommits` (`427`), incremental views over inferred
+  data (`221`) and `view:witness`/`view:why` provenance (`429`). Asynchronous
+  graph views (`420`) remain open alongside MCP, Node, JVM and UI view surfaces
+  (`424`–`426`).
+- **Ask grounding through redirects and `about` context, prompt-cache billing,
+  GraphRAG global routing and MCP admin challenges (E3: items 263, 593, 503,
+  717, 718, 262, 270).** Landed in `50215fcd3` (`f46ccbea1`, `5b94b7246`).
+  Resolved dataset redirects and aliases during Ask grounding (`593`, `263`),
+  grounded directly from structured page `about` context (`717`), pinned stored
+  Ask disclosure footprints to resolved commits (`718`), wired provider
+  prompt-cache billing defaults and diagnostics (`503`), fixed global-versus-local
+  GraphRAG question routing (`262`) and emitted `sparkles:admin` scope
+  challenges in MCP tools (`270`).
+- **CI green-main maintenance (Rounds 2 and 3).** Landed in `d5750b3c3` and
+  `11d470e27`, aligning the API compatibility manifest, DESCRIBE binding tests,
+  FFI streaming credit, log targets, binding parity entries, prompt-caching
+  preset defaults and restricted source fixtures.
+
 ### Wave D
 
 - **F05 backup hardening, Object Lock recovery library, create-only probe and codec

@@ -2035,3 +2035,16 @@ percent between 1 and 2.5 ms, with at most 9.1 percent between, and device sampl
 processes and the slow state for the rest. Write-through fences are faster in both states,
 so fences keep writing through, and no choice between the two paths by measured cost was
 built.
+
+### Ordered small-write feeds and WAL fence preallocation skip (2026-12-20)
+
+Wave E1 Part 1 (`4f0f9fa3d`, commit `8e68bbd57`, item 996) added opt-in ordered
+small-write ingestion via the `Sparkles-Write-Source` SPARQL Update header, permitting
+one active observation at a time per principal, branch and source (up to 32 active
+sources), returning HTTP `503 write-backpressure` with `Retry-After` on overlap or
+saturation, and reserving half of the initial query-pool capacity for readers.
+
+Wave E11 (`1f2f6da42`, commit `75549aed2`, item 1490) skipped redundant preallocation
+promises and volume reservations for unannotated WAL fences whose WAL and delta
+dictionary fit within existing allocated padding while preserving durability ordering.
+Quiet Intel timing confirmations for items 1490, 996, 600, 448 and 170 remain open.

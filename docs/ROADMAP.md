@@ -24,9 +24,11 @@ in place of `ROADMAP.md`, while archived delivery-step sections live in the
 
 ## Delivery checks
 
-All Pre-Wave D delivery checks are complete, and Wave D is the next active
-priority. Completed checks are archived in the
-[changelog](../CHANGELOG.md#pre-wave-d-delivery-checks) and in the affected
+Pre-Wave D delivery checks are complete, and the Wave D core database and
+standards batches have landed while 34 remaining Wave D items stay open
+alongside the Wave E quiet Intel timing confirmations. Completed checks and
+landed waves are archived in the
+[changelog](../CHANGELOG.md#wave-d) and in the affected
 [specification outcomes](specs/README.md), and extension evaluations live in the
 [extension decision records](specs/EXTENSION-DECISIONS.md). Verified
 improvements ship as they are ready.
@@ -43,36 +45,55 @@ bisect and the closed directed-closure check archived in the
 
 ## Delivery priorities
 
-With the Pre-Wave D delivery checks complete, the following waves cover the
-remaining work. When an earlier check already proves a requirement, carry that
-evidence forward and test only the gaps.
+With the Wave D core batches and all twelve Wave E implementation workstreams
+landed, remaining Wave D implementation items and quiet Intel timing
+confirmations across Waves D and E complete before Wave F begins. When an
+earlier check already proves a requirement, carry that evidence forward and
+test only the gaps.
 
 ### Wave D. Core database and standards completeness
 
-Make a revision mean the same thing across queries, search, inference and
-history across the remaining workstreams (`D1`–`D4`, `D6`–`D11`). Finish
-valid-time UI, expiry integration and binding parity, control-log idle
-verification, adaptive compaction, Object Lock CLI recovery, the backup
-chunking and codec measurement gate, and the remaining unified executor
-mode-removal and Intel timing gates. Complete external performance confirmation
-for the shared reasoner maintenance core, derivation records, incremental view
-change-ring commits, ontology scale budgets, off-writer classification timing,
-C25 evidence read-contract `reviewedOnly` visibility, witness accounting and
-quiet-host test and write-screen qualifications.
+Core Wave D batches have landed, delivering C25 evidence closure, C27
+valid-time HTTP projections, C26 durable jobs scale and Git lease fencing, F05
+backup hardening and Object Lock recovery libraries, F23 stratified maintenance
+and columnar derivation records, F13 live-query caps and snapshot containment,
+F21/F24 OWL read and classification budgets, X19 charged buffers and X14
+physical kernel sharing, F18 supported-inference protections and F22 maintained
+analyses over C26. Thirty-four items remain open across `D1`–`D4` and
+`D6`–`D11`, including valid-time UI, expiry integration and binding parity
+(`341`), adaptive compaction (`14`), Object Lock CLI and HTTP commands
+(`1336`), X14 mode removal and remaining executor gates (`453`, `1144`, `854`,
+`1197`, `84`), C25 evidence read-contract `reviewedOnly` filtering (`18`), and
+quiet Intel timing confirmations.
 [Wave D workstreams](ROADMAP-DETAILS.md#wave-d-core-database-and-standards-completeness)
 
 ### Wave E. Competitive benchmarks and scale optimization
 
-Qualify the integrated engine under sustained reads and writes across twelve
-workstreams (`E1` through `E12`). Replace JSON planner statistics with a
-versioned memory-mapped binary format, run the core benchmark cells and verify
-authorized hybrid search against the best matches the caller may see. Deliver
-the agent memory reference workflow (Demo 2.1), resource catalog licence gates,
-merge requests and gate suites, asynchronous graph, branch and inferred views,
-maintained SHACL rules, default-route classification confirmations, the derived
-materialization layer with canonical `owl:sameAs` representatives, serial WAL
-latency recovery ahead of partitioned vocabularies and tiered hot/cold storage
-segments for 1B–100B+ scale (`E11`) and factorized join estimation (`E12`).
+All twelve implementation workstreams (`E1` through `E12`) have landed:
+memory-mapped binary planner statistics (`stats.bin`, Reader 17) and small-write
+feed hardening (`E1` Part 1), BM25F multi-field search, CJK/Thai/Fuseki
+analyzers, vector quantization and caching, GeoSPARQL datum grids and
+partial-grant disclosure (`E2`), Ask grounding, prompt-cache billing, GraphRAG
+global routing and MCP admin scope challenges (`E3`), C33 shape templates,
+composite agent tools, memory parity and Demo 2.1 replay (`E4`), C30 resource
+catalog resumable downloads, persistent manifests (Reader 14) and discovery
+licence gates (`E5`), C31 merge requests, preview verdicts, lint checks and
+gate suites (`E6`), F13 WebSocket live queries, parallel passes, branch and
+inferred views and provenance (`E7`), maintained SHACL-AF/SPIN rules, recursive
+incremental SHACL and F13 demand table maintenance (`E8`), persisted OWL
+property and individual entailments, frame justifications, `imports=fetch`,
+narrower head fallbacks, cold OWL mapping and Individuals paging (`E9` Part 1),
+F16 separate derived-fact layers and canonical `owl:sameAs` representatives
+(`E10`), X16 Format 6 (Reader 15), partial compaction, X17 library-level tiered
+hot/cold segments (Reader 16) and lazy open with idle unload (`E11`), and X15
+characteristic pairs, bounded key-probing, degree caps and factorized join
+estimation (`E12`).
+
+Remaining Wave E exit work consists of quiet Intel timing confirmations across
+`E1` Part 2 (`700`, `996`, `40`, `88`, `91`, `1246`, `600`, `448`, `170` and
+core benchmark cells), `E5` (`1472`), `E9` Part 2 (`1605`, `1690`, `1621`,
+`736`), `E11` (`1490`, `847`, `1097` and Format 6 timing gates) and `E12` (X15
+query screens including large predicates and short WatDiv `F`/`C` queries).
 [Wave E workstreams and targets](ROADMAP-DETAILS.md#wave-e-competitive-benchmarks-and-scale-optimization)
 
 ### Wave F. Bindings parity, web UI and operational completion
