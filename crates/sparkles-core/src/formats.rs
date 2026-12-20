@@ -628,8 +628,8 @@ pub const BACKUP_DEFINITION: FileKind = FileKind {
     files: "definition entries of backup manifests (`views/NAME/view.json`)",
     marker: "`definition.format` of the entry, the version of the definition file",
     class: Class::Archive,
-    writes: 1,
-    reads: &[1],
+    writes: 3,
+    reads: &[1, 3],
 };
 
 /// The features a backup manifest may require in `requires`, which this build reads.
@@ -655,7 +655,7 @@ pub struct DefinitionKind {
     pub dir: &'static str,
     /// The definition file inside each definition's directory.
     pub file: &'static str,
-    /// The version written for a definition that runs.
+    /// The newest version written for a definition that runs.
     pub writes: u32,
     /// The version of a paused definition: the file with a `paused` member, which
     /// releases that do not know pauses refuse.
@@ -663,6 +663,11 @@ pub struct DefinitionKind {
 }
 
 impl DefinitionKind {
+    /// Captures carry running definitions. The legacy pause version is never valid here.
+    pub fn running_format(&self, format: u32) -> bool {
+        format == self.writes || (self.id == "view" && format == crate::incr::views::FORMAT)
+    }
+
     /// The relative path of definition `name`.
     pub fn path(&self, name: &str) -> String {
         format!("{}/{name}/{}", self.dir, self.file)
@@ -688,7 +693,7 @@ pub const DEFINITIONS: &[DefinitionKind] = &[DefinitionKind {
     id: "view",
     dir: "views",
     file: "view.json",
-    writes: 1,
+    writes: 3,
     paused: 2,
 }];
 
@@ -940,8 +945,8 @@ pub const SETTINGS: &[SettingsFile] = &[
         crate::replication::REPLICATION_FILE,
         crate::replication::REPLICATION_FORMAT_MIXED_INTENT,
     ),
-    // a view's definition, `views/NAME/view.json`: format 2 is a paused one
-    ds("view.json", 2),
+    // Format 2 pauses legacy views. Format 3 carries its own optional pause.
+    ds("view.json", 3),
     named(ds("graphrag/state.json", 3), "version"),
     named(ds("graphrag/ledger.json", 1), "version"),
     // the data directory
@@ -1722,7 +1727,7 @@ mod tests {
             crate::incr::persist::INTERNAL_FORMATS
         );
         assert_eq!(
-            crate::incr::views::PAUSED_FORMAT,
+            crate::incr::views::EXTENDED_FORMAT,
             settings_file(crate::incr::views::FILE).unwrap().writes
         );
         assert_eq!(
@@ -1738,9 +1743,9 @@ mod tests {
             assert!(BACKUP_DEFINITION.reads(d.writes), "{}", d.id);
         }
         let v = definition_kind("view").unwrap();
-        assert_eq!(v.writes, crate::incr::views::FORMAT);
+        assert_eq!(v.writes, crate::incr::views::EXTENDED_FORMAT);
         assert_eq!(v.paused, crate::incr::views::PAUSED_FORMAT);
-        assert_eq!(v.format(), v.paused);
+        assert_eq!(v.format(), crate::incr::views::EXTENDED_FORMAT);
         let view = definition_kind("view").unwrap();
         assert_eq!(view.path("sizes"), "views/sizes/view.json");
         assert_eq!(view.name_of("views/sizes/view.json"), Some("sizes"));

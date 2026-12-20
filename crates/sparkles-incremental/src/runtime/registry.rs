@@ -194,7 +194,7 @@ impl Registry {
                 Ok(bytes) => files.push(DefinitionFile {
                     kind: "view",
                     path: views_path(name),
-                    format: views::FORMAT,
+                    format: views::running_format(&e.def),
                     bytes: bytes.into(),
                 }),
                 Err(err) => {

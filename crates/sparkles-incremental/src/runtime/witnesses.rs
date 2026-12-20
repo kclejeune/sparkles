@@ -43,11 +43,15 @@ impl Circuit {
             ));
         }
         let mut credit = self.scratch_lease();
-        let rows = self.annotated_rows_charged(&mut credit)?;
+        let Some(snap) = &self.snap else {
+            return Ok(());
+        };
         let mut keys = Vec::new();
-        for (_, _, a) in &rows {
+        for (row, _) in self.result.iter() {
             control.check()?;
-            for atom in atoms(a) {
+            let mut scratch = credit.sibling();
+            let a = self.annotation_charged(row, &mut scratch)?;
+            for atom in atoms(&a) {
                 if let Atom::Fact(k) = atom {
                     credit.try_reserve(64)?;
                     keys.push(*k);
@@ -56,19 +60,24 @@ impl Circuit {
         }
         keys.sort_unstable();
         keys.dedup();
-        credit.try_reserve(keys.len() as u64 * 1024)?;
+        let bucket = std::mem::size_of::<(FactKey, Fact)>() + 1;
+        credit.try_reserve((keys.len() as u64).saturating_mul(4 * bucket as u64))?;
         let mut facts = FxHashMap::default();
         if !keys.is_empty() {
-            for (key, fact) in self.resolve_facts(&keys, control)? {
+            facts.reserve(keys.len());
+            for (key, fact) in self.resolve_scan(&keys, control, &mut 0, &mut credit)? {
                 let fact = fact.ok_or_else(|| {
                     crate::error("view-failed", "support is unavailable at this snapshot")
                 })?;
                 facts.insert(key, fact);
             }
         }
-        for (row, weight, annotation) in rows {
+        for (row, weight) in self.result.iter() {
             control.check()?;
-            visit(&row, weight, &annotation, &facts)?;
+            let mut scratch = credit.sibling();
+            let annotation = self.annotation_charged(row, &mut scratch)?;
+            let terms = self.decode_row_budgeted(snap, None, row, &mut scratch)?;
+            visit(&terms, weight.unsigned_abs(), &annotation, &facts)?;
         }
         Ok(())
     }
@@ -86,7 +95,9 @@ impl Circuit {
                 "view:why requires a CONSTRUCT view",
             ));
         }
-        let mut columns = self.columns();
+        let mut output = self.scratch_lease();
+        output.try_reserve(1024)?;
+        let mut columns = self.columns_charged(&mut output)?;
         columns.extend(
             [
                 "@witness",
@@ -101,23 +112,32 @@ impl Circuit {
             .map(str::to_owned),
         );
         let mut rows = Vec::new();
-        let mut charged = 0u64;
+        admit(output.bytes())?;
         let mut witness = 0i64;
         self.visit_support(control, |row, _, a, facts| {
             check()?;
             if let Some(t) = triple
-                && row
-                    != [
-                        Some(t.subject.clone().into()),
-                        Some(t.predicate.clone().into()),
-                        Some(t.object.clone()),
-                    ]
+                && !matches!(row, [Some(s),Some(p),Some(o)] if s.as_ref() == t.subject.as_ref().into() && p.as_ref() == t.predicate.as_ref().into() && o == &t.object)
             {
                 return Ok(());
             }
+            // The named relation exposes positive quads only. Mark the
+            // report incomplete when an absence premise cannot be expressed.
+            let incomplete = a.truncated || atoms(a).any(|atom| matches!(atom,Atom::Absent(_)));
             let mut emit = |number: Option<i64>, fact: Option<&Fact>| -> Result<()> {
                 check()?;
-                let mut values = row.to_vec();
+                // The support triple owns a second copy of its three terms.
+                let mut bytes = crate::circuit::decoded_row_bytes(row)
+                    .saturating_add(8 * std::mem::size_of::<Option<Term>>() as u64 + 512);
+                if let Some((terms, graph)) = fact {
+                    for t in terms.iter().chain(graph) {
+                        bytes = bytes.saturating_add((sparkles_core::explain::term_bytes(t) as u64).saturating_mul(2));
+                    }
+                }
+                output.try_reserve(bytes)?;
+                admit(output.bytes())?;
+                let mut values = Vec::with_capacity(row.len()+8);
+                values.extend_from_slice(row);
                 values.push(number.map(|w| Literal::from(w).into()));
                 if let Some(([s, p, o], g)) = fact {
                     let t = Triple::new(
@@ -137,10 +157,8 @@ impl Circuit {
                 } else {
                     values.extend([None, None, None, None, None]);
                 }
-                values.push(Some(Literal::from(a.truncated).into()));
+                values.push(Some(Literal::from(incomplete).into()));
                 values.push(Some(Literal::from(a.count).into()));
-                charged = charged.saturating_add(row_retained_bytes(&values) + 96);
-                admit(charged)?;
                 rows.push((values, 1));
                 Ok(())
             };

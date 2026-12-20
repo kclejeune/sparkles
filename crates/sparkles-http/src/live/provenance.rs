@@ -4,6 +4,20 @@ use super::*;
 use sparkles::incr::{Atom, Circuit, Kind, Provenance};
 use sparkles::task::Control;
 
+// Include JSON maps, their temporary copies in json! and the escaped
+// encoding (up to six bytes per input byte, with Vec growth). Embedded
+// triple terms contain a separate JSON object for each component.
+fn term_scratch(mut term: &oxrdf::Term) -> u64 {
+    let mut bytes = (sparkles::explain::term_bytes(term) as u64)
+        .saturating_mul(20)
+        .saturating_add(4096);
+    while let oxrdf::Term::Triple(triple) = term {
+        bytes = bytes.saturating_add(4 * 4096);
+        term = &triple.object;
+    }
+    bytes
+}
+
 pub(crate) fn query(
     st: &AppState,
     ds: &Dataset,
@@ -70,11 +84,16 @@ pub(crate) fn query(
     circuit.max_memory_bytes = opts.max_memory_bytes;
     circuit.aggregate_errors = opts.aggregate_errors;
     circuit.set_provenance(Provenance::why())?;
-    let vars = circuit.columns();
+    circuit.build(snap, &control)?;
+    let mut response = circuit.scratch_lease();
+    let vars = circuit.columns_charged(&mut response)?;
+    let names = vars
+        .iter()
+        .fold(0u64, |n, v| n.saturating_add(v.len() as u64 + 64))
+        .saturating_mul(16);
     if vars.iter().any(|v| v == "provenance") {
         return Err(bad("provenance is reserved in annotated bindings"));
     }
-    circuit.build(snap, &control)?;
     let mut out = Vec::new();
     let mut credit = st
         .admission
@@ -92,16 +111,42 @@ pub(crate) fn query(
         }
         if size > credit.bytes() {
             let target = size.max(credit.bytes().saturating_mul(2)).max(1024);
-            credit.grow(target - credit.bytes())?;
+            // Reallocation can temporarily retain both buffers.
+            let old = credit.bytes();
+            response.try_reserve(target as u64)?;
+            credit.grow(target - old)?;
             out.reserve_exact(target - out.len());
+            response.release(old as u64);
         }
         out.extend_from_slice(bytes);
         Ok(())
     };
     append(br#"{"head":{"vars":"#)?;
-    append(json!(vars).to_string().as_bytes())?;
+    {
+        let mut header = circuit.scratch_lease();
+        header.try_reserve(names)?;
+        append(json!(vars).to_string().as_bytes())?;
+    }
     append(br#"},"results":{"bindings":["#)?;
     circuit.visit_support(&control, |row, weight, annotation, facts| {
+        let mut scratch = circuit.scratch_lease();
+        scratch.try_reserve(names.saturating_add(4096))?;
+        for term in row.iter().flatten() {
+            scratch.try_reserve(term_scratch(term))?;
+        }
+        for witness in &annotation.witnesses {
+            scratch.try_reserve(256)?;
+            for atom in witness.atoms() {
+                control.check()?;
+                scratch.try_reserve(4096)?;
+                if let Atom::Fact(key) = atom {
+                    let (terms, graph) = &facts[key];
+                    for term in terms.iter().chain(graph) {
+                        scratch.try_reserve(term_scratch(term))?;
+                    }
+                }
+            }
+        }
         let mut binding = serde_json::Map::new();
         for (var, term) in vars.iter().zip(row) {
             if let Some(term) = term {

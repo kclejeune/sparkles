@@ -33,6 +33,24 @@ pub(super) fn read_bounded_file(
     }
 }
 
+fn same_checkpoint(path: &std::path::Path, bytes: &[u8]) -> bool {
+    use std::io::Read;
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+    {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0; 8192];
+    bytes.chunks(buf.len()).all(|chunk| {
+        let block = &mut buf[..chunk.len()];
+        file.read_exact(block).is_ok() && block == chunk
+    })
+}
+
 impl Runtime {
     /// The cell of `q` read with `access`, created (and not built) when absent.
     pub(super) fn cell_for(
@@ -251,6 +269,7 @@ impl Runtime {
         // atomic rename and pruning on either branch diverge independently.
         // A missing file, incompatible grant, or cross-device fork rebuilds.
         let fork = store.branch_from().filter(|_| self.branch.get().is_some());
+        let mut fork_target = None;
         if files.is_empty()
             && let Some(from) = fork.as_ref()
             && let Some(root) = self.branch.get().and_then(|b| b.fork_root.as_deref())
@@ -258,11 +277,9 @@ impl Runtime {
             let file = persist::file_name(from.seq);
             let source = views::dir(root, name).join(BRANCH).join(&file);
             let target = dir.join(file);
-            if source.symlink_metadata().is_ok_and(|m| m.is_file())
-                && std::fs::create_dir_all(dir).is_ok()
-                && std::fs::hard_link(&source, &target).is_ok()
-            {
-                files.push((from.seq, target));
+            if source.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                fork_target = Some(target);
+                files.push((from.seq, source));
             }
         }
         if files.is_empty() {
@@ -369,7 +386,6 @@ impl Runtime {
                             let mut info = cell.info.lock();
                             info.status = Status::Ready;
                             if st.circuit.inferred_plan {
-                                info.plan = st.circuit.plan();
                                 info.whole = None;
                             }
                             info.applied = h.commit;
@@ -399,9 +415,21 @@ impl Runtime {
             // Drop the raw checkpoint buffer strictly before releasing `file_lease`.
             // Keep retired leases in `BudgetState::retired` across retry iterations so
             // subsequent checkpoints can recycle freed credit without hitting `QueryPool`.
-            drop(bytes);
-            drop(file_lease);
             if loaded {
+                // Validate the parent checkpoint, including its fingerprint
+                // and body, before creating any child files. Parent checkpoints
+                // are immutable, but a rebuild can replace the same path.
+                if let Some(target) = &fork_target {
+                    let _ = store.with_sidecar_write_fence(|_| {
+                        if std::fs::create_dir_all(dir).is_ok()
+                            && std::fs::hard_link(&path, target).is_ok()
+                            && !same_checkpoint(target, &bytes)
+                        {
+                            let _ = std::fs::remove_file(target);
+                        }
+                        Ok(())
+                    });
+                }
                 break;
             }
         }

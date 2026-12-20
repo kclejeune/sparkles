@@ -40,7 +40,9 @@ reset. If the replacement cannot fit, the stream ends with an error and the
 client reconnects from its last complete answer. The server counts each
 authenticated principal's open subscriptions across datasets, including
 paused streams. With authentication disabled, connections share the overall
-live query limit.
+live query limit. SSE and WebSocket connections bind to the authorized
+branch name and UUID. Renaming a branch ends those connections even when
+the original name is restored.
 
 ### WebSocket subscriptions
 
@@ -66,6 +68,13 @@ share the source's checkpoint at the fork commit for a matching unrestricted vie
 Otherwise it builds from its own snapshot. A rename updates which definitions apply, and a
 merge updates the target from the merge commit.
 
+Management requires admin access on every selected branch, including branches
+removed by an edit. Wildcard selectors require admin access on all branches.
+The server resolves the named principal or authenticated definer separately on
+each branch. A rebuild on `main` also resumes matching suspended branch views.
+The published plan describes the original query and excludes schema constants
+introduced by inference.
+
 `keepCommits` requests a number of recent diffs to retain in memory. A larger
 value consumes more of the circuit's budget. Memory pressure can evict old diffs,
 and a restart drops them all. For an older `?at=` read Sparkles can rerun the
@@ -74,7 +83,9 @@ query at the requested snapshot if that snapshot remains available. The
 read opens before response headers are sent.
 
 `serve --view-threads N` sets the size of the shared worker pool. The default
-uses the available parallelism. Each circuit applies commits in order. Ordinary
+uses the available parallelism. The pool dispatches one dataset round at a time.
+Workers process independent circuits in parallel and finish each pass before
+taking another. Each circuit applies commits in order. Ordinary
 join probes above 10,000 changed rows divide the work by join key and share read-only
 arrangements. Each partition charges its temporary output to the circuit budget.
 
@@ -120,7 +131,9 @@ SELECT ?team ?w ?triple ?graph WHERE {
 
 `view:supportSubject`, `view:supportPredicate` and `view:supportObject`
 bind the individual terms. `view:witnessesTruncated` indicates incomplete
-support. For a CONSTRUCT result, `SERVICE view:why` takes a `view:name` and
+support. The named relation reports positive quads and sets this flag when
+a witness also depends on a `MINUS` or unmatched `OPTIONAL` condition.
+For a CONSTRUCT result, `SERVICE view:why` takes a `view:name` and
 a ground triple term such as `view:triple <<( <urn:s> <urn:p> <urn:o> )>>`.
 Witnesses refer to the current result. A named read grant alone cannot reveal
 support. The caller needs access to the underlying data.
@@ -128,3 +141,6 @@ support. The caller needs access to the underlying data.
 `POST /{ds}/sparql?provenance=why` adds a `provenance` member to each
 SPARQL JSON binding for an unordered incremental SELECT over stored data.
 The request uses a private circuit and keeps no state after the response.
+The query memory budget covers decoded support terms, JSON encoding scratch
+space and the response buffer during construction. The transfer budget covers
+the encoded response until the client receives it.

@@ -2,7 +2,6 @@
 //! checkpoints.
 
 use super::*;
-use rayon::prelude::*;
 
 type Deltas = Mutex<FxHashMap<u64, Arc<DeltaSet>>>;
 
@@ -72,13 +71,8 @@ impl Runtime {
         let pool = self.opts.read().pass_pool.clone();
         let parallel =
             cells.len() > 1 || (cells.len() == 1 && self.worker_round.load(Ordering::Acquire));
-        let outcomes: Vec<_> = if parallel && let Some(pool) = pool.get() {
-            pool.install(|| {
-                cells
-                    .par_iter()
-                    .map(|cell| self.in_pass(|| run(cell)))
-                    .collect()
-            })
+        let outcomes: Vec<_> = if parallel && let Some(workers) = pool.get() {
+            pool.dispatch(workers, self, &cells, run)
         } else {
             cells.iter().map(run).collect()
         };
@@ -310,7 +304,8 @@ impl Runtime {
         info.published_bytes = published_bytes;
         if matches!(kind, PassKind::Build) {
             if st.circuit.inferred_query.is_some() {
-                info.plan = st.circuit.plan();
+                // The execution plan can contain protected schema constants.
+                // Publish only the original plan installed with the query.
                 info.whole = if st.circuit.inferred_plan {
                     None
                 } else {
@@ -462,11 +457,19 @@ impl Runtime {
         }
         // A net diff loses intermediate commits, including an insert followed
         // by a delete. Derive each snapshot only for explicit retention.
-        if head.commit > from + 1
-            && !ev_changed
-            && st.view_limits.values().any(|&(_, keep)| keep > 0)
-            && let Some(mut steps) = DeltaSet::steps(store, from, &self.control())
-        {
+        if st.view_limits.values().any(|&(_, keep)| keep > 0) {
+            // Another commit can arrive after sampling head, even if it
+            // originally appeared to be only one step away.
+            #[cfg(test)]
+            store.failpoint("view-retention-sampled");
+            let Some(mut steps) = (!ev_changed)
+                .then(|| DeltaSet::steps(store, from, &self.control()))
+                .flatten()
+            else {
+                st.clear_history();
+                self.build(store, cell, st, deferred);
+                return true;
+            };
             while let Some(step) = steps.next() {
                 let Ok(step) = step else {
                     self.build(store, cell, st, deferred);
@@ -1107,26 +1110,34 @@ impl Runtime {
             let credit = CheckpointCredit(&st.circuit);
             let kind = persist::view_kind(st.circuit.has_fixpoint());
             let r = st.circuit.encode_charged(&snap).and_then(|(body, _lease)| {
-                persist::write_as(
-                    kind,
-                    &views::dir(root, &name).join(BRANCH),
-                    &persist::Header {
-                        dataset: self.dataset,
-                        commit: applied,
-                        fingerprint: st.fingerprint(
-                            cell.key,
-                            snap.union_default_graph,
-                            circuit_ev.as_deref(),
-                        ),
-                    },
-                    &body,
-                    || store.failpoint("view-checkpoint-written"),
-                )
+                let write = || {
+                    persist::write_as(
+                        kind,
+                        &views::dir(root, &name).join(BRANCH),
+                        &persist::Header {
+                            dataset: self.dataset,
+                            commit: applied,
+                            fingerprint: st.fingerprint(
+                                cell.key,
+                                snap.union_default_graph,
+                                circuit_ev.as_deref(),
+                            ),
+                        },
+                        &body,
+                        || store.failpoint("view-checkpoint-written"),
+                    )
+                };
+                if self.branch.get().is_some() {
+                    store.with_sidecar_write_fence(|_| write())
+                } else {
+                    write().map(Some)
+                }
             });
             drop(credit);
             drop(st);
             match r {
-                Ok(()) => {
+                Ok(None) => continue,
+                Ok(Some(())) => {
                     self.counters.checkpoints.fetch_add(1, Ordering::Relaxed);
                     if let Some(e) = self.reg.lock().views.get_mut(&name) {
                         e.checkpointed = applied;

@@ -292,15 +292,11 @@ pub(crate) fn parse_value(
     path: &str,
     mut v: serde_json::Value,
 ) -> Result<(ViewDef, Option<Paused>)> {
-    let format = if v.get("format").and_then(|v| v.as_u64()) == Some(u64::from(EXTENDED_FORMAT)) {
-        EXTENDED_FORMAT
-    } else {
-        crate::formats::check_settings(FILE, &v).map_err(|e| match e {
-            Error::Unsupported(m) => Error::Unsupported(format!("{path}: {m}")),
-            Error::Corrupt(m) => Error::Corrupt(format!("{path}: {m}")),
-            e => e,
-        })?
-    };
+    let format = crate::formats::check_settings(FILE, &v).map_err(|e| match e {
+        Error::Unsupported(m) => Error::Unsupported(format!("{path}: {m}")),
+        Error::Corrupt(m) => Error::Corrupt(format!("{path}: {m}")),
+        e => e,
+    })?;
     let Some(o) = v.as_object_mut() else {
         return Err(Error::Corrupt(format!("{path}: not a JSON object")));
     };
@@ -328,10 +324,19 @@ pub(crate) fn parse_value(
     Ok((def, paused))
 }
 
+/// The lowest version that can represent this running definition.
+pub fn running_format(def: &ViewDef) -> u32 {
+    if def.extended() {
+        EXTENDED_FORMAT
+    } else {
+        FORMAT
+    }
+}
+
 /// The bytes of `def` as `view.json`, paused when `paused` is given.
 pub fn to_bytes(def: &ViewDef, paused: Option<&Paused>) -> Result<Vec<u8>> {
     let mut v = serde_json::to_value(def).map_err(|e| Error::Invalid(format!("{FILE}: {e}")))?;
-    let format = match (paused, v.as_object_mut()) {
+    let mut format = match (paused, v.as_object_mut()) {
         (Some(p), Some(o)) => {
             o.insert(
                 "paused".into(),
@@ -341,10 +346,7 @@ pub fn to_bytes(def: &ViewDef, paused: Option<&Paused>) -> Result<Vec<u8>> {
         }
         _ => FORMAT,
     };
-    if def.extended() {
-        v["format"] = EXTENDED_FORMAT.into();
-        return serde_json::to_vec_pretty(&v).map_err(|e| Error::Invalid(format!("{FILE}: {e}")));
-    }
+    format = format.max(running_format(def));
     crate::formats::settings_to_vec_at(FILE, &v, format)
 }
 

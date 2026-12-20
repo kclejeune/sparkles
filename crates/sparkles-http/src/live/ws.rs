@@ -47,7 +47,7 @@ async fn next_page(active: &mut Subscriptions) -> Bytes {
 struct Connection {
     st: Arc<AppState>,
     ds: Arc<Dataset>,
-    principal: Principal,
+    access: LiveAccess,
     // Only request metadata needed by the configured rate limiter.
     request: Request,
 }
@@ -66,7 +66,7 @@ impl Connection {
         let start = subscribe(
             self.st.clone(),
             self.ds.clone(),
-            self.principal.clone(),
+            self.access.clone(),
             query,
             after,
             coalesce,
@@ -136,17 +136,18 @@ impl Connection {
             let frame = tokio::select! {
                 _ = tick.tick() => {
                     if self.st.phase() == sparkles_runtime::obs::Phase::Draining
+                        || !self.access.current(&self.ds)
                         || !self.st.opening_current(&self.ds)
                         || self.ds.offline.load(std::sync::atomic::Ordering::Acquire) {
                         return;
                     }
-                    if self.st.access_current(&self.principal) {continue}
+                    if self.st.access_current(&self.access.principal) {continue}
                     if active.is_empty() {return}
                     continue
                 }
                 message = socket.recv() => match message {
                     Some(Ok(Message::Text(text))) => {
-                        if !self.st.access_current(&self.principal) {return}
+                        if !self.access.current(&self.ds) || !self.st.access_current(&self.access.principal) {return}
                         let Some(error) = self.command(&text, &mut active).await else {continue};
                         error
                     }
@@ -155,6 +156,9 @@ impl Connection {
                 },
                 page = next_page(&mut active) => page,
             };
+            if !self.access.current(&self.ds) {
+                return;
+            }
             let Ok(text) = frame.try_into() else { return };
             if !matches!(
                 tokio::time::timeout(
@@ -193,8 +197,8 @@ pub(crate) async fn websocket(
     }
     let conn = Connection {
         st,
+        access: LiveAccess::bind(&ds, principal)?,
         ds,
-        principal,
         request,
     };
     Ok(ws

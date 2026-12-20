@@ -543,6 +543,12 @@ impl Slot {
             .unwrap_or(0)
             .max(max);
         if rows.is_empty() {
+            // A net zero over several commits says nothing about an
+            // intermediate snapshot. Only coalesce proven single steps.
+            if to > from.saturating_add(1) {
+                self.clear_history();
+                return;
+            }
             let mut h = self.history.lock();
             if let Some(last) = h.entries.back_mut()
                 && last.rows.is_empty()

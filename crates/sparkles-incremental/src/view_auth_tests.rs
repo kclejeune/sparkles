@@ -1320,3 +1320,36 @@ fn view_grant_does_not_declassify_witnesses() {
     assert!(policy.events.lock().last().unwrap().contains("read deny"));
     assert!(support(reads(&["default"])).is_ok());
 }
+
+#[test]
+fn parallel_filter_passes_do_not_reenter_a_shared_policy_lock() {
+    let s = store();
+    let access = protected(
+        &["default"],
+        &protection("private", None),
+        Graphs::none(),
+        Caller::default(),
+    );
+    let policy = Policy::with(&[("reader", Some(access))]);
+    let rt = Runtime::open(
+        None,
+        s.dataset_id(),
+        RuntimeOptions {
+            pass_pool: super::ViewPool::new(2.try_into().unwrap()),
+            ..Default::default()
+        },
+    );
+    rt.set_host(policy);
+    for i in 0..8 {
+        let mut def = ViewDef::table(q(&format!(
+            "SELECT ?s WHERE {{ ?s org:memberOf ?team FILTER(?s != :other{i}) }}"
+        )));
+        def.principal = Some("reader".into());
+        rt.put(&s, &format!("v{i}"), def).unwrap();
+    }
+    rt.round(&s);
+    for i in 0..8 {
+        let v = rt.get(&s, &format!("v{i}")).unwrap();
+        assert_eq!(v.rows, 3, "{:?}", v.state);
+    }
+}

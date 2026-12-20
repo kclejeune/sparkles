@@ -616,3 +616,98 @@ fn branch_views_share_only_the_exact_fork_checkpoint() {
     child.state().views.checkpoint(child.store());
     assert_eq!(read(&main).len(), 2);
 }
+
+fn branch_with_moved_view(root: &std::path::Path) -> (Dataset, Dataset) {
+    let main = Dataset::open(root).unwrap();
+    main.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+    let mut def = ViewDef::table("SELECT ?s WHERE { ?s <urn:p> ?o }");
+    def.branches = vec!["*".into()];
+    main.views().put("moved", def).unwrap();
+    main.create_branch("child", &Default::default()).unwrap();
+    let child = main.branch("child").unwrap();
+    child.update("INSERT DATA { <urn:c> <urn:p> 2 }").unwrap();
+    assert_eq!(child.views().read("moved").unwrap().rows.len(), 2);
+    (main, child)
+}
+
+#[test]
+fn closing_moved_branch_views_cannot_recreate_a_deleted_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, child) = branch_with_moved_view(dir.path());
+    let root = child.store().root().unwrap().to_path_buf();
+    main.delete_branch("child", true).unwrap();
+    assert!(!root.exists());
+    child.state().views.close(child.store());
+    drop(child);
+    assert!(!root.exists());
+}
+
+#[test]
+fn branch_deletion_fences_inflight_view_checkpoints() {
+    use std::sync::{Mutex, mpsc};
+    let dir = tempfile::tempdir().unwrap();
+    let (main, child) = branch_with_moved_view(dir.path());
+    let root = child.store().root().unwrap().to_path_buf();
+    let (entered, writing) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let timeout = Duration::from_secs(10);
+    child.store().set_failpoint(
+        "view-checkpoint-written",
+        Some(Arc::new(move |_| {
+            entered.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(timeout).unwrap();
+        })),
+    );
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| child.state().views.checkpoint(child.store()));
+        writing.recv_timeout(timeout).unwrap();
+        let (done, deleted) = mpsc::channel();
+        let delete = scope.spawn(move || {
+            main.delete_branch("child", true).unwrap();
+            done.send(()).unwrap();
+        });
+        let blocked = deleted.recv_timeout(Duration::from_millis(100)).is_err();
+        resume.send(()).unwrap();
+        writer.join().unwrap();
+        delete.join().unwrap();
+        assert!(blocked);
+    });
+    child.store().set_failpoint("view-checkpoint-written", None);
+    drop(child);
+    assert!(!root.exists());
+}
+
+#[test]
+fn branch_views_do_not_link_a_rejected_fork_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = Dataset::open(dir.path()).unwrap();
+    main.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+    let mut def = ViewDef::table("SELECT ?s WHERE { ?s <urn:p> ?o }");
+    def.branches = vec!["*".into()];
+    main.views().put("forked", def).unwrap();
+    main.views().read("forked").unwrap();
+    main.state().views.checkpoint(main.store());
+    let source = std::fs::read_dir(dir.path().join("views/forked/main"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = std::fs::read(&source).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&source, bytes).unwrap();
+    main.create_branch("child", &Default::default()).unwrap();
+    let child = main.branch("child").unwrap();
+    assert_eq!(child.views().read("forked").unwrap().rows.len(), 1);
+    assert_eq!(child.state().views.stats(child.store()).loaded, 0);
+    assert!(
+        !child
+            .store()
+            .root()
+            .unwrap()
+            .join("views/forked/main")
+            .join(source.file_name().unwrap())
+            .exists()
+    );
+}

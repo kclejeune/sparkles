@@ -239,6 +239,42 @@ fn access_changed() -> QueuedEvent {
     )
 }
 
+// Opening identity alone survives rename. Pin the name used by the grant,
+// the immutable branch UUID and the rename epoch (including rename back).
+#[derive(Clone)]
+struct LiveAccess {
+    principal: Principal,
+    branch: uuid::Uuid,
+    identity: (String, u64),
+}
+
+impl LiveAccess {
+    fn bind(ds: &Dataset, principal: Principal) -> ApiResult<Self> {
+        let identity = ds
+            .store
+            .branch_identity()
+            .filter(|(name, _)| {
+                principal.is_local()
+                    || name
+                        == principal
+                            .branch
+                            .as_deref()
+                            .unwrap_or(sparkles::branch::MAIN)
+            })
+            .ok_or_else(|| err(StatusCode::FORBIDDEN, "live query branch changed"))?;
+        Ok(Self {
+            principal,
+            branch: ds.store.branch_id(),
+            identity,
+        })
+    }
+
+    fn current(&self, ds: &Dataset) -> bool {
+        self.branch == ds.store.branch_id()
+            && ds.store.branch_identity().as_ref() == Some(&self.identity)
+    }
+}
+
 struct Stream {
     id: Option<String>,
     st: Arc<AppState>,
@@ -252,7 +288,7 @@ struct Stream {
     sending: Option<(QueuedEvent, usize)>,
     /// the caller, whose views were decided under its authority: a policy change or
     /// the revocation of its own credential ends the stream
-    principal: Principal,
+    access: LiveAccess,
     /// whether `principal` is restricted on this dataset, so dataset evidence changes
     /// must invalidate queued events and end the stream
     restricted: bool,
@@ -267,7 +303,8 @@ struct Stream {
 
 impl Stream {
     fn access_current(&self) -> bool {
-        if !self.st.access_current(&self.principal)
+        if !self.access.current(&self.ds)
+            || !self.st.access_current(&self.access.principal)
             || !self.st.opening_current(&self.ds)
             || self.ds.offline.load(std::sync::atomic::Ordering::Acquire)
         {
@@ -458,7 +495,8 @@ pub(super) async fn live(
             Err(_) => return Err(bad("coalesceMs must be a number of milliseconds")),
         },
     };
-    let stream = subscribe(st, ds, p, query, after, coalesce, None).await?;
+    let access = LiveAccess::bind(&ds, p)?;
+    let stream = subscribe(st, ds, access, query, after, coalesce, None).await?;
     let events = futures_util::stream::unfold(stream, Stream::next);
     // Keep the pending receive future alive between keep-alives. Cancelling
     // it could lose a coalesced change or the remainder of a pinned snapshot.
@@ -484,12 +522,13 @@ pub(super) async fn live(
 async fn subscribe(
     st: Arc<AppState>,
     ds: Arc<Dataset>,
-    p: Principal,
+    bound: LiveAccess,
     query: String,
     after: Option<u64>,
     coalesce: Duration,
     id: Option<String>,
 ) -> ApiResult<Stream> {
+    let p = &bound.principal;
     let access = p.view(&ds.name, sparkles_runtime::auth::Endpoint::Query);
     let restricted = access.as_ref().is_some_and(|a| !a.reads_everything());
     let (managed_gen, evidence_key) = if restricted {
@@ -522,7 +561,7 @@ async fn subscribe(
         coalesce,
         checkpoint: after,
         sending: None,
-        principal: p,
+        access: bound,
         restricted,
         managed_gen,
         evidence_key,
@@ -569,13 +608,13 @@ async fn an_oversized_diff_does_not_discard_a_coalesced_terminal_error() {
             .admission
             .subscribe(principal.rate_key(), 1)
             .unwrap_or_else(|e| panic!("{}", e.1)),
+        access: LiveAccess::bind(&ds, principal).unwrap_or_else(|e| panic!("{}", e.1)),
         st,
         ds,
         live: Arc::new(live),
         coalesce: Duration::ZERO,
         checkpoint: Some(1),
         sending: Some((answer, 0)),
-        principal,
         restricted: false,
         managed_gen: 0,
         evidence_key: None,

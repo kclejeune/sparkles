@@ -544,3 +544,39 @@ fn persistent_clones_pause_every_view_and_retain_failed_bytes_with_and_without_a
         }
     }
 }
+
+#[test]
+fn extended_definition_captures_and_clones_keep_the_running_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("src");
+    let (s, rt) = open(&root);
+    let mut def = ViewDef::table(query(2));
+    def.keep_commits = 5;
+    rt.put(&s, "recent", def.clone()).unwrap();
+    rt.put(&s, "legacy", ViewDef::table(query(1))).unwrap();
+    let kind = sparkles_core::formats::definition_kind("view").unwrap();
+    let capture = s.backup_capture("b").unwrap();
+    let files = &capture.definitions;
+    assert_eq!(files.iter().map(|f| f.format).collect::<Vec<_>>(), [1, 3]);
+    assert_eq!(
+        definitions::read_dir(&root, kind).unwrap(),
+        files.as_slice()
+    );
+    definitions::check_all(files).unwrap();
+    let mut wrong = files.to_vec();
+    wrong[1].format = 1;
+    assert!(definitions::check_all(&wrong).is_err());
+    let cloned = tmp.path().join("dst");
+    s.clone_to(&cloned, &Default::default()).unwrap();
+    let bytes = std::fs::read(cloned.join("views/recent/view.json")).unwrap();
+    let (read, paused) = super::views::parse("view.json", &bytes).unwrap();
+    assert_eq!(read, def);
+    assert!(paused.is_some());
+    assert_eq!(
+        definitions::read_dir(&cloned, kind).unwrap(),
+        files.as_slice()
+    );
+    let mut wrong = files.to_vec();
+    wrong[1].bytes = bytes.into();
+    assert!(definitions::check_all(&wrong).is_err());
+}

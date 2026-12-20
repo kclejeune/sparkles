@@ -428,6 +428,7 @@ async fn views_and_live_queries_run_with_rdfs_on_read() {
     let r = send(&s.app, req("GET", "/$/views/ds/people", "")).await;
     let j = r.json();
     assert_eq!(j["evaluation"], "incremental", "{j}");
+    assert!(!j["plan"].to_string().contains("Student"), "{j}");
     assert!(j.get("evaluationReason").is_none());
     let r = send(&s.app, req("GET", "/$/views/ds", "")).await;
     assert_eq!(r.json()["views"][0]["evaluation"], "incremental");
@@ -476,6 +477,7 @@ async fn views_and_live_queries_run_with_rdfs_on_read() {
     let r = send(&s.app, req("GET", "/$/views/ds/people", "")).await;
     let j = r.json();
     assert_eq!(j["evaluation"], "incremental", "{j}");
+    assert!(!j["plan"].to_string().contains("Student"), "{j}");
     assert!(j.get("evaluationReason").is_none(), "{j}");
 }
 
@@ -852,4 +854,87 @@ async fn historical_view_reads_identify_snapshot_evaluation() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn live_branch_rename_invalidates_websocket_and_sse_even_after_rename_back() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+    let dir = tempfile::tempdir().unwrap();
+    let st =
+        Arc::new(AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap());
+    let main = st.create("ds", DbType::Mem).unwrap();
+    main.dataset
+        .create_branch("dev", &Default::default())
+        .unwrap();
+    let app = router(st.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/ds@dev/live?query={}", enc("ASK { ?s ?p ?o }")))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut buf = String::new();
+    assert_eq!(next(&mut body, &mut buf).await.0, "snapshot");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let (mut socket, _) = connect_async(format!("ws://{addr}/ds@dev/live/ws"))
+        .await
+        .unwrap();
+    for (old, new) in [("dev", "private"), ("private", "dev")] {
+        main.dataset.rename_branch(old, new).unwrap();
+        st.renamed_branch(&main, old, new);
+    }
+    let _ = socket
+        .send(Message::text(r#"{"id":"new","query":"ASK { ?s ?p ?o }"}"#))
+        .await;
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap();
+    assert!(
+        matches!(frame, None | Some(Err(_)) | Some(Ok(Message::Close(_)))),
+        "{frame:?}"
+    );
+    let (event, data, _) = next(&mut body, &mut buf).await;
+    assert_eq!(event, "error");
+    assert!(data.contains("access-changed"), "{data}");
+    assert!(body.next().await.is_none());
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn provenance_json_charges_large_support_before_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap();
+    st.limits.query_memory_bytes = Some(2 << 20);
+    let ds = st.create("ds", DbType::Mem).unwrap();
+    ds.dataset
+        .update(&format!(
+            r#"INSERT DATA {{ <urn:s> <urn:p> "{}" }}"#,
+            "x".repeat(256 << 10)
+        ))
+        .unwrap();
+    let app = router(Arc::new(st));
+    let resp = send(
+        &app,
+        Request::post("/ds/sparql?provenance=why")
+            .header("accept", "application/sparql-results+json")
+            .header("content-type", "application/sparql-query")
+            .body(Body::from("SELECT ?s WHERE { ?s <urn:p> ?hidden }"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        resp.status,
+        StatusCode::INSUFFICIENT_STORAGE,
+        "{}",
+        resp.status
+    );
 }

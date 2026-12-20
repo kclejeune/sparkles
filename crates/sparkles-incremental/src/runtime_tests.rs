@@ -1424,6 +1424,8 @@ fn inference_compiles_and_tracks_schema_changes() {
     );
     *host.0.lock() = rdfs.clone();
     check(&mut live, rdfs.as_ref());
+    let metadata = serde_json::to_string(&rt.get(&s, "people").unwrap().plan.unwrap()).unwrap();
+    assert!(!metadata.contains("Student"), "{metadata}");
     assert_eq!(live, ["a", "b"]);
     assert_eq!(mode("people"), (Some(super::Mode::Incremental), None));
     upd(&s, "INSERT DATA { :d a :Student }");
@@ -3176,4 +3178,95 @@ fn parallel_view_join_partitions_large_insertions_and_retractions() {
         assert_eq!(rows.len(), expected);
         assert_eq!(rows, read(&rt, &s, "right", None).unwrap());
     }
+}
+
+#[test]
+fn keep_commits_does_not_merge_a_cancellation_after_sampling_head() {
+    let s = Store::in_memory(StoreOptions::default());
+    load(&s);
+    let rt = runtime(&s, None);
+    let mut def = ViewDef::table(q(TEAM_SIZES));
+    def.keep_commits = 3;
+    rt.put(&s, "teams", def).unwrap();
+    rt.round(&s);
+    upd(&s, "INSERT DATA { :z org:memberOf :t1 }");
+    let at = s.snapshot().commit;
+    s.set_failpoint(
+        "view-retention-sampled",
+        Some(Arc::new(|s| {
+            s.set_failpoint("view-retention-sampled", None);
+            upd(s, "DELETE DATA { :z org:memberOf :t1 }");
+        })),
+    );
+    rt.round(&s);
+    assert_eq!(s.snapshot().commit, at + 1);
+    let rewind = rt
+        .read(&ViewRead {
+            name: "teams",
+            at,
+            snap: None,
+            allow_stale: false,
+            caller: None,
+            deadline: None,
+            aggregate_errors: None,
+            memory_parent: None,
+            memory_pool: None,
+            max_memory_bytes: None,
+        })
+        .unwrap();
+    assert_eq!(rows_of(&rewind.rows), ["t1 3", "t2 1"]);
+}
+
+#[test]
+fn named_witness_flags_omitted_absence_premises() {
+    let s = Store::in_memory(StoreOptions::default());
+    load(&s);
+    let rt = runtime(&s, None);
+    let opts = QueryOptions {
+        views: Some(rt.clone()),
+        ..Default::default()
+    };
+    for op in ["MINUS", "OPTIONAL"] {
+        let mut def = ViewDef::table(q(&format!(
+            "SELECT ?who WHERE {{ ?who org:memberOf :t1 {op} {{ ?who :missing ?x }} }}"
+        )));
+        def.provenance = super::views::Provenance::Why;
+        rt.put(&s, op, def).unwrap();
+        rt.round(&s);
+        let query = q(&format!(
+            r#"PREFIX view: <urn:x-sparkles:view#> SELECT ?incomplete WHERE {{ SERVICE view:read {{ [] view:name "{op}" ; view:bind ?who ; view:witness ?w ; view:witnessesTruncated ?incomplete }} }}"#
+        ));
+        let rows = sparql::query(s.snapshot(), &query, &opts)
+            .unwrap()
+            .test_application_rows();
+        assert_eq!(rows.len(), 2, "{op}");
+        assert!(rows.iter().all(|r| show(&r[0]) == "true"), "{op}: {rows:?}");
+    }
+}
+
+#[test]
+fn witness_expansion_charges_projected_out_large_literals() {
+    let s = Store::in_memory(StoreOptions::default());
+    upd(
+        &s,
+        &format!(r#"INSERT DATA {{ :s :p "{}" }}"#, "x".repeat(1 << 20)),
+    );
+    let query = sparql::parse_query(&q("SELECT ?s WHERE { ?s :p ?o }"), None, &[]).unwrap();
+    let mut c = super::Circuit::new(super::compile(&query, None).unwrap(), None);
+    c.set_provenance(super::Provenance::why()).unwrap();
+    let ctl = sparkles_core::task::Control::none();
+    c.build(s.snapshot(), &ctl).unwrap();
+    c.set_local_limit(Some(c.bytes() + 65536));
+    assert!(matches!(
+        c.visit_support(&ctl, |_, _, _, _| panic!("unadmitted literal")),
+        Err(sparkles_core::Error::BudgetExceeded(_))
+    ));
+    c.set_local_limit(None);
+    let mut visited = 0;
+    c.visit_support(&ctl, |_, _, _, facts| {
+        visited += facts.len();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(visited, 1);
 }

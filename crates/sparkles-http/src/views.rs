@@ -124,9 +124,33 @@ fn read_only(ds: &str, view: &str, p: &Principal) -> ApiError {
     err(StatusCode::FORBIDDEN, "server is read-only")
 }
 
-/// `PUT /$/views/{ds}/{name}`: the view's definition. Without `principal`, the view
-/// reads as its definer: nobody when the definer reads every quad of the dataset,
-/// else the definer, who must then be a configured user.
+// Selectors also govern branches created later. A wildcard requires a
+// dataset-wide grant, even if all currently open branches are covered.
+fn authorize_branches<'a>(
+    p: &'a Principal,
+    ds: &'a str,
+) -> impl Fn(&ViewDef) -> sparkles::Result<()> + 'a {
+    use sparkles_runtime::auth::{Level, on_branch};
+    move |def| {
+        if def.branches.iter().all(|branch| {
+            if branch.contains('*') {
+                p.admin_every_branch(ds)
+            } else {
+                p.can(&on_branch(ds, branch), Level::Admin)
+            }
+        }) {
+            Ok(())
+        } else {
+            Err(sparkles::incr::error(
+                "view-access",
+                "view management requires admin on every selected branch",
+            ))
+        }
+    }
+}
+
+/// `PUT /$/views/{ds}/{name}`. Branch views retain their definer so each
+/// branch resolves the user's own graph grants on that branch.
 pub(super) async fn put_view(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
@@ -165,11 +189,16 @@ pub(super) async fn put_view(
     }
     let mut def: ViewDef = serde_json::from_value(j)
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid view: {e}")))?;
-    if def.principal.is_none() && !p.is_local() && p.view(&ds.name, Endpoint::Query).is_some() {
+    authorize_branches(&p, &ds.name)(&def)?;
+    let propagates = def.branches.iter().any(|b| b != sparkles::branch::MAIN);
+    if def.principal.is_none()
+        && !p.is_local()
+        && (propagates || p.view(&ds.name, Endpoint::Query).is_some())
+    {
         if p.kind != sparkles_runtime::auth::Kind::User {
             return Err(err(
                 StatusCode::BAD_REQUEST,
-                "your grants do not cover every graph: name a user as the view's principal",
+                "name a configured user as the principal for a restricted or branch view",
             ));
         }
         def.principal = Some(p.name.to_string());
@@ -178,7 +207,15 @@ pub(super) async fn put_view(
     let who = p.id();
     let ds2 = ds.clone();
     let n2 = name.clone();
-    let info = blocking(move || Ok(ds2.dataset.views().put(&n2, def)?)).await?;
+    let info = blocking(move || {
+        Ok(ds2.dataset.inner_state().views.put_authorized(
+            &ds2.store,
+            &n2,
+            def,
+            authorize_branches(&p, &ds2.name),
+        )?)
+    })
+    .await?;
     tracing::info!(
         target: "sparkles::audit",
         event = "view_defined",
@@ -227,14 +264,15 @@ pub(super) async fn delete_view(
     let ds = dataset(&st, &ds_name)?;
     let ds2 = ds.clone();
     let n2 = name.clone();
-    let existed = blocking(move || Ok(ds2.dataset.views().delete(&n2)?)).await?;
-    if !existed {
-        return Err(sparkles::incr::error(
-            "view-not-found",
-            format!("no view '{name}' in /{}", ds.name),
-        )
-        .into());
-    }
+    let admin = p.clone();
+    blocking(move || {
+        Ok(ds2
+            .dataset
+            .inner_state()
+            .views
+            .delete_authorized(&n2, authorize_branches(&admin, &ds2.name))?)
+    })
+    .await?;
     tracing::info!(
         target: "sparkles::audit",
         event = "view_deleted",
@@ -258,7 +296,10 @@ pub(super) async fn rebuild(
         return Err(read_only(&ds_name, &name, &p));
     }
     let ds = dataset(&st, &ds_name)?;
-    ds.dataset.views().rebuild(&name)?;
+    ds.dataset
+        .inner_state()
+        .views
+        .rebuild_authorized(&name, authorize_branches(&p, &ds.name))?;
     tracing::info!(
         target: "sparkles::audit",
         event = "view_rebuilt",

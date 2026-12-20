@@ -741,3 +741,126 @@ fn anonymous_manage_refusal_is_audited() {
         assert_eq!(f["view"], "anon-v", "{f}");
     }
 }
+
+#[tokio::test]
+async fn branch_views_require_authority_on_old_and_new_selectors_and_keep_the_definer() {
+    let s = build(Fixture {
+        extra: format!(
+            r#"
+[[users]]
+name = "mainadmin"
+password = "{}"
+[[users.grants]]
+dataset = "graphs"
+level = "admin"
+branches = ["main"]
+[[users]]
+name = "both"
+password = "{}"
+[[users.grants]]
+dataset = "graphs"
+level = "admin"
+branches = ["main"]
+[[users.grants]]
+dataset = "graphs"
+level = "admin"
+branches = ["dev"]
+[[users]]
+name = "reader"
+password = "{}"
+[[users.grants]]
+dataset = "graphs"
+level = "read"
+branches = ["main"]
+[[users.grants]]
+dataset = "graphs"
+level = "read"
+branches = ["dev"]
+graphs = ["http://ex/a/*"]
+"#,
+            user_pw("mainadmin"),
+            user_pw("both"),
+            user_pw("reader")
+        ),
+        ..Default::default()
+    });
+    let ds = s.state.attach("graphs", DbType::Memory, None).unwrap();
+    ds.dataset
+        .create_branch("dev", &Default::default())
+        .unwrap();
+    let uri = "/$/views/graphs/scoped";
+    let definition = |branches: &[&str]| {
+        serde_json::json!({"query":"SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o } }","branches":branches})
+            .to_string()
+    };
+    for branches in [vec!["*"], vec!["dev"], vec!["main", "dev"]] {
+        let r = call(
+            &s.app,
+            "PUT",
+            uri,
+            &[
+                ("authorization", &b("mainadmin")),
+                ("content-type", "application/json"),
+            ],
+            &definition(&branches),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    }
+    let r = call(
+        &s.app,
+        "PUT",
+        uri,
+        &[
+            ("authorization", &b("both")),
+            ("content-type", "application/json"),
+        ],
+        &definition(&["main", "dev"]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert_eq!(
+        ds.dataset
+            .views()
+            .get("scoped")
+            .unwrap()
+            .definition
+            .principal
+            .as_deref(),
+        Some("both")
+    );
+    let mut restricted = ds.dataset.views().get("scoped").unwrap().definition;
+    restricted.principal = Some("reader".into());
+    ds.dataset.views().put("restricted", restricted).unwrap();
+    let branch = s.state.branch_dataset(&ds, "dev").unwrap();
+    branch.dataset.update("INSERT DATA { GRAPH <http://ex/a/1> { <urn:a> <urn:p> 1 } GRAPH <http://ex/b/1> { <urn:b> <urn:p> 2 } }").unwrap();
+    assert_eq!(branch.dataset.views().read("scoped").unwrap().rows.len(), 2);
+    assert_eq!(
+        branch
+            .dataset
+            .views()
+            .read("restricted")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    for (method, path, body) in [
+        ("PUT", uri, definition(&["main"])),
+        ("POST", "/$/views/graphs/scoped/rebuild", String::new()),
+        ("DELETE", uri, String::new()),
+    ] {
+        let r = call(
+            &s.app,
+            method,
+            path,
+            &[
+                ("authorization", &b("mainadmin")),
+                ("content-type", "application/json"),
+            ],
+            &body,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    }
+}
