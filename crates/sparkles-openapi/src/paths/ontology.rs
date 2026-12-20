@@ -876,7 +876,7 @@ pub(super) fn forms(p: &mut Paths) {
                             *"common": boolean(),
                             *"widget": string(),
                             "label": nullable("string"),
-                            *"constraints": any_obj(),
+                            *"constraints": any_object("The SHACL constraints for this option, including counts and datatype when present."),
                         }),
                     }),
                 }) => "Node choices refer to the model's fields by id. Common fields also apply outside the choice.",

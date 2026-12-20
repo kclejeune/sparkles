@@ -381,15 +381,12 @@ pub fn query_options_for_test(
     let mut options = query_options(st, ds, &params);
     let (cancel, guard) = cancel_on_drop();
     options.cancel = Some(cancel);
-    let guard = st
-        .running
-        .register(
-            &crate::auth::Principal::local(),
-            ds,
-            crate::obs::new_request_id(),
-            guard,
-        )
-        .expect("unique test query id");
+    let guard = st.running.register(
+        &crate::auth::Principal::local(),
+        ds,
+        crate::obs::new_request_id(),
+        guard,
+    );
     (options, guard)
 }
 

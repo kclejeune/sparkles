@@ -146,7 +146,8 @@ fn history(put: &mut dyn FnMut(&str, J)) {
 
 fn queries(put: &mut dyn FnMut(&str, J)) {
     put_obj! { put, "RunningQuery", "One active query.", "datasets-admin" => {
-        *"id": string() => "The X-Request-Id of the query.",
+        *"id": string() => "The query ID. The server assigns a fresh ID for anonymous requests and concurrent reuse of X-Request-Id in one access scope.",
+        *"registration": string() => "A server-issued identifier for this particular execution.",
         *"principal": string(),
         *"dataset": string(),
         *"branch": string(),

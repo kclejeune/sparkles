@@ -1164,3 +1164,38 @@ async fn node_alternatives_switch_in_one_guarded_save() {
     assert_eq!(after["commit"], before["commit"].as_u64().unwrap() + 1);
     assert_eq!(save(c.to_string()).await.status, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn repeated_shared_alternatives_cannot_escape_through_a_flat_retry() {
+    let (_dir, _st, app) = server().await;
+    let branches = "ex:Shared ".repeat(80);
+    let fields = (0..12)
+        .map(|n| format!("sh:property [ sh:path ex:p{n} ] ; "))
+        .collect::<String>();
+    let shapes = format!(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix ex: <http://example.org/> .
+        ex:Root sh:targetNode ex:alice ; sh:or ( {branches} ) .
+        ex:Shared {fields} a sh:NodeShape ."
+    );
+    let cfg = json!({"mode":"warn","shapes":{"inline":shapes}});
+    let r = send(
+        &app,
+        "PUT",
+        "/$/validation/people",
+        "application/json",
+        &cfg.to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    for nested in [false, true] {
+        let uri = format!("/$/forms/people?focus=http://example.org/alice&nested={nested}");
+        let r = send(&app, "GET", &uri, "", "").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert!(
+            r.json()["error"].as_str().unwrap().contains("allowance"),
+            "{}",
+            r.json()
+        );
+    }
+}

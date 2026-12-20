@@ -849,7 +849,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | PUT    | `/$/aggregate-errors/{ds}`   | *Extension.* Sets the dataset's reading from the JSON object's `mode`, which is `jena`, `sparkles` or `spec`. Needs `admin`. `400` for a malformed body, `403` on a read-only server. |
 | DELETE | `/$/aggregate-errors/{ds}`   | *Extension.* Removes the dataset's reading, so that it follows the server's default. Needs `admin`. |
 | GET    | `/$/running?dataset=NAME`     | Lists the caller’s active queries. The dataset filter is optional. Server administrators see all callers. |
-| GET    | `/$/running/{id}`             | Returns one active query by its `X-Request-Id`. An unknown or inaccessible query returns `404`. |
+| GET    | `/$/running/{id}`             | Returns one active query by its `Sparkles-Query-Id`. An unknown or inaccessible query returns `404`. |
 | DELETE | `/$/running/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
@@ -928,6 +928,7 @@ type DatasetQuota = {
 
 type RunningQuery = {
   id: string;
+  registration: string;
   principal: string;
   dataset: string;
   branch: string;
@@ -958,12 +959,18 @@ type Task = {
 };
 ```
 
-Running queries disappear when execution and response streaming finish. An authenticated
-owner needs current query access to the branch. Anonymous callers have no private
-query inventory. Two principals can use the same request ID. If an administrator
-sees more than one match, inspection and cancellation return `409` until the request
-includes `?principal=` with the identity from the list. A second active query with
-the same principal and ID returns `409`.
+A query response carries its cancellation ID in `Sparkles-Query-Id`. A unique
+`X-Request-Id` lets an authenticated caller request cancellation before response
+headers arrive. If the same caller reuses a request ID while the first query is
+active, the server assigns the new query a fresh ID and preserves `X-Request-Id`
+for tracing. Anonymous queries always receive server-assigned IDs.
+
+Running queries disappear when execution and response streaming finish. An owner
+needs current query access to the branch and the original token scope. Anonymous
+callers have no private inventory. Different principals and different token scopes
+can use the same ID independently. If an administrator sees several matches,
+inspection and cancellation return `409`. Include `?registration=` from the list
+to select one execution. The optional `?principal=` filter also narrows the matches.
 
 **Task slots.** At most `sparkles serve --max-tasks` background tasks run at once (default
 4, `0` for no limit). Background tasks are compaction, clones, reasoning, full-text and
@@ -11825,8 +11832,11 @@ The model admits at most 64 children, 512 field views, 512 anchors and a first-d
 depth of 16, and its preparation shares 65,536 units, as
 [the nested form model](specs/U02-shape-driven-forms/SPEC.md#231-nested-read-models-in-the-rust-library)
 describes. Source shape parsing and dataset prefix metadata share that allowance.
-If the model exceeds a limit or encounters a complex nested path, the answer is
-the flat model with `nested: {refused}` set to the reason. A template is the
+Flat and nested layouts admit at most 64 alternative options and 512 option
+fields per layout. Repeated references count each time. A refusal during source
+or root preparation fails the request. If child expansion alone exceeds its
+allowance or encounters a complex nested path, HTTP returns the already prepared
+root with `nested: {refused}` set to the reason. A template is the
 empty form of a new child under a field whose `constraints.node` is its `node`, one
 for each distinct set that the root, the children and the templates declare.
 

@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 fn snapshot(q: &Query) -> J {
     json!({
+        "registration": q.registration,
         "id": q.id, "dataset": q.dataset, "branch": q.branch, "principal": q.principal,
         "startedAt": q.started_at, "elapsedMs": q.started.elapsed().as_millis(),
         "state": if q.cancel.load(Ordering::Relaxed) { "cancelling" } else { "running" },
@@ -34,6 +35,9 @@ pub(super) async fn one(
     let mut matches = st.running.visible(&p).into_iter().filter(|q| {
         q.id == id
             && params
+                .get("registration")
+                .is_none_or(|key| q.registration == key)
+            && params
                 .get("principal")
                 .is_none_or(|owner| q.principal == owner)
     });
@@ -43,7 +47,7 @@ pub(super) async fn one(
     if matches.next().is_some() {
         return Err(err(
             StatusCode::CONFLICT,
-            "several callers use this id, specify principal",
+            "several active queries use this id, specify registration",
         ));
     }
     if method == Method::DELETE {

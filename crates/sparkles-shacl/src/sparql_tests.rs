@@ -127,7 +127,7 @@ fn gate_component_conversion_polls_after_expansion() {
         messages: vec![oxrdf::Literal::new_simple_literal("message")],
     });
     INSTANCE_CONVERSIONS_LEFT.set(Some(1));
-    let result = component.instances(&G { g: &graph }, &node.into(), None, None);
+    let result = component.instances(&G { g: &graph }, &node.into(), None, None, None);
     INSTANCE_CONVERSIONS_LEFT.set(None);
     crate::data::set_deadline_checks_left(None);
     assert!(matches!(

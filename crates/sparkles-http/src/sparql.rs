@@ -394,19 +394,6 @@ async fn run_query_text(
         ));
         flag
     });
-    let with_scope = |mut resp: Response| {
-        if evaluated
-            .as_ref()
-            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
-        {
-            resp.headers_mut().insert(
-                "sparkles-view",
-                header::HeaderValue::from_static("evaluated"),
-            );
-        }
-        resp.headers_mut().insert(SPARKLES_GRAPH_SCOPE, scope);
-        resp
-    };
     opts.aggregate_errors = aggregate_errors_param(&params)?.or(opts.aggregate_errors);
     // budgets the request asked for, never above the server's
     let asked = budgets::Overrides::parse(&params)?;
@@ -426,10 +413,23 @@ async fn run_query_text(
         .and_then(|h| h.to_str().ok())
         .map(str::to_owned)
         .unwrap_or_else(sparkles_runtime::obs::new_request_id);
-    let _cancel_on_drop = st
-        .running
-        .register(&p, &ds, id, _cancel_on_drop)
-        .ok_or_else(|| err(StatusCode::CONFLICT, "request id already running"))?;
+    let _cancel_on_drop = st.running.register(&p, &ds, id, _cancel_on_drop);
+    let query_id = header::HeaderValue::from_str(_cancel_on_drop.id())
+        .expect("validated request or server-generated query id");
+    let with_scope = |mut resp: Response| {
+        if evaluated
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+        {
+            resp.headers_mut().insert(
+                "sparkles-view",
+                header::HeaderValue::from_static("evaluated"),
+            );
+        }
+        resp.headers_mut().insert(SPARKLES_GRAPH_SCOPE, scope);
+        resp.headers_mut().insert("sparkles-query-id", query_id);
+        resp
+    };
     opts.cancel = Some(cancel);
     let limit = asked.result_limit(st.limits.max_result_bytes);
     let formats = negotiation::Formats::new(&params, &headers);

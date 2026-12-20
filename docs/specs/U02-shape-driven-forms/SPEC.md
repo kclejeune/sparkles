@@ -159,12 +159,21 @@ Raw scan work consumes units even when the caller's view filters out a row. Phys
 column and dictionary decoding, permission masks and historical selection share the
 [C29 preparation](../C29-bounded-view-preparation/README.md) with these units.
 The model charges stored shape triples, SHACL parsing and prefix metadata against
-the same allowance. It checks the size of each prefix before copying it. This allowance
-does not bound the entire model heap.
+the same allowance. It checks each prefix before copying it and each combination of
+custom component parameters before retaining its bindings. Instances of a component
+on one shape share the parsed validator and message templates. The allowance does
+not bound the entire model heap.
+
+The same preparation controls apply to source parsing and layout construction
+for flat forms and edits. Each layout admits at most 64 alternative options and
+512 option field views across all its choices, counting repeated shape references.
+The infallible SHACL layout helper keeps only the unconditional fields on refusal.
+Form requests propagate the refusal.
 
 `GET /$/forms/{ds}?nested=true` and Python's `ds.forms.model(…, nested=True)` return the
-same model. A refused nested model answers the flat model with `nested.refused` set to
-the reason, so the browser still edits the root's other fields. The nested model also
+same model on success. If the server admits the root but refuses a child expansion,
+HTTP returns that root with `nested.refused` set to the reason. A rejected source
+or root fails the request without retrying the build. The nested model also
 lists `templates`, the empty form of a new child for each distinct set of `sh:node`
 shapes that the root, its children and the templates declare. A read model or a
 request-local child id grants no write authority.

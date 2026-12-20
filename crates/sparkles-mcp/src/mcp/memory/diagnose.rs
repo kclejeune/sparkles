@@ -391,15 +391,8 @@ impl Tools<'_> {
         let deadline = self.deadline(timeout);
         let parsed = self.parse_query(&a.query, &prefix_map, &ctx)?;
         let mode = Self::reasoning_mode(&ds, a.reasoning.as_ref())?;
-        let mut reader: Reader = self.reader(
-            &ds,
-            a.at_commit,
-            a.at.as_ref(),
-            Some(mode.reads_inferences()),
-            deadline,
-            &ctx,
-        )?;
-        let reasoning = reader.reasoning;
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
+        let reasoning = Self::reasoning(&ds, Some(mode.reads_inferences()));
         let mut opts = self
             .query_options(
                 &ds.name,
@@ -416,10 +409,7 @@ impl Tools<'_> {
             a.max_derived,
             &mut opts,
         )?;
-        if opts.reasoning.is_some() {
-            reader.opts.reasoning = opts.reasoning.clone();
-            reader.reasoning = false;
-        }
+        let reader = Reader::for_probes(snap, opts.clone(), deadline, reasoning);
         let asker = Asker {
             snap: reader.snap(),
             opts,

@@ -1,4 +1,4 @@
-//! Layout-owned allocation admission. Shape parsing occurs before measurement.
+//! Admission of layout copies and component expansion during shape parsing.
 
 use oxrdf::NamedNode;
 use sparkles_core::io::RdfFormat;
@@ -13,6 +13,7 @@ thread_local! {
     static LARGEST: Cell<usize> = const { Cell::new(0) };
 }
 static OUTSIDE_LARGEST: AtomicUsize = AtomicUsize::new(0);
+static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static MEASURING: AtomicBool = AtomicBool::new(false);
 
 struct Allocator;
@@ -123,6 +124,7 @@ fn assert_copy_is_admitted(text: &str) {
 
 #[test]
 fn large_labels_and_custom_components_are_admitted_before_copy() {
+    let _window = WINDOW.lock().unwrap();
     let large = "x".repeat(1024 * 1024);
     assert_copy_is_admitted(&format!(
         "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
@@ -136,4 +138,41 @@ fn large_labels_and_custom_components_are_admitted_before_copy() {
            sh:validator [ a sh:SPARQLAskValidator ; sh:ask \"ASK {{ FILTER(true) }}\" ] .\n\
          ex:S sh:property [ sh:path ex:p ; ex:flag true ] ."
     ));
+}
+
+#[test]
+fn component_expansion_is_admitted_before_the_parameter_product_is_allocated() {
+    let _window = WINDOW.lock().unwrap();
+    let values = (0..20).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    let text = format!(
+        r#"
+        @prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix ex: <http://ex.org/> .
+        ex:Component a sh:ConstraintComponent ;
+            sh:parameter [ sh:path ex:first ], [ sh:path ex:second ], [ sh:path ex:third ] ;
+            sh:validator [ a sh:SPARQLAskValidator ; sh:ask "ASK {{ FILTER(true) }}" ] .
+        ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+            ex:first {values} ; ex:second {values} ; ex:third {values} .
+    "#
+    );
+    let graph = Shapes::read_graph(&text, RdfFormat::Turtle, None).unwrap();
+    let left = Cell::new(64 * 1024_u64);
+    let (result, largest, _) =
+        measured(|| {
+            Shapes::from_form_source(&graph, None, None, &|bytes| {
+                left.set(left.get().checked_sub(bytes).ok_or_else(|| {
+                    sparkles_core::Error::invalid("component allowance exhausted")
+                })?);
+                Ok(())
+            })
+        });
+    assert!(
+        largest < 128 * 1024,
+        "component expansion allocated {largest} bytes"
+    );
+    let err = result.expect_err("20 cubed instances must exceed 64 KiB");
+    assert!(
+        format!("{err:#}").contains("component allowance exhausted"),
+        "{err:#}"
+    );
 }

@@ -18,7 +18,9 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value as J, json};
 use sparkles_core::sparql::results::term_json;
-use sparkles_shacl::form::{FieldGroup, FieldPath, FormField, FormLayout, form_layout, pick_lang};
+use sparkles_shacl::form::{
+    FieldGroup, FieldPath, FormField, FormLayout, form_layout_with, pick_lang,
+};
 use sparkles_shacl::{Shapes, ValidateOptions, ValidationReport};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,7 +51,7 @@ pub const MAX_DEPENDENTS: usize = 500;
 mod nested;
 pub use nested::{
     MAX_NESTED_ANCHORS, MAX_NESTED_DEPTH, MAX_NESTED_FIELDS, MAX_NESTED_NODES, NestedAnchor,
-    NestedFormModel, NestedNode, NestedTemplate,
+    NestedFormModel, NestedNode, NestedRead, NestedTemplate,
 };
 
 #[path = "edit.rs"]
@@ -685,6 +687,13 @@ impl Forms {
         mut limits: Limits,
     ) -> Result<Built> {
         let (class, write) = scope;
+        // Flat reads and writes can expand the same shapes as nested reads.
+        // Keep the preparation through rendering whenever choices are present.
+        let flat = limits.preparation.is_none();
+        limits
+            .controls
+            .preparation
+            .get_or_insert_with(|| nested::Preparation::of(opts));
         limits.check()?;
         limits.lexical(focus)?;
         if let Some(class) = class {
@@ -792,31 +801,26 @@ impl Forms {
             sparkles_shacl::shapes_for_node(read.snap(), &shapes, &focus, &vopts)
                 .map_err(crate::handles::from_anyhow)?
         };
-        let layout = if limits.preparation.is_some() {
-            sparkles_shacl::form::form_layout_with(&shapes, &node_shapes, &mut || {
-                limits.unit().map_err(anyhow::Error::new)
-            })
-            .map_err(crate::handles::from_anyhow)?
-        } else {
-            form_layout(&shapes, &node_shapes)
-        };
+        let layout = form_layout_with(&shapes, &node_shapes, &mut || {
+            limits.unit().map_err(anyhow::Error::new)
+        })
+        .map_err(crate::handles::from_anyhow)?;
         let policy = self.graph.as_ref().unwrap_or(&settings.target_graph);
         let target = target_graph(&read, &focus, policy)?;
         limits.lexical(policy)?;
         let target_policy = policy.clone();
         let mut prefixes = crate::io::standard_prefixes();
-        if limits.preparation.is_some() {
-            let admit = |name: &str, iri: &str| {
-                limits.unit()?;
-                limits.lexical(name)?;
-                limits.lexical(iri)
-            };
-            for (name, iri) in &prefixes {
-                admit(name, iri)?;
-            }
-            prefixes.extend(self.ds.store().prefixes_with(&limits.read, admit)?);
-        } else {
-            prefixes.extend(self.ds.store().prefixes());
+        let admit = |name: &str, iri: &str| {
+            limits.unit()?;
+            limits.lexical(name)?;
+            limits.lexical(iri)
+        };
+        for (name, iri) in &prefixes {
+            admit(name, iri)?;
+        }
+        prefixes.extend(self.ds.store().prefixes_with(&limits.read, admit)?);
+        if flat && layout.choices.is_empty() {
+            limits.controls.preparation = None;
         }
         let (read_snap, masked) = (read.snap().clone(), read.masked);
         limits.view = read.limits.view.take();
@@ -901,7 +905,7 @@ impl Forms {
                 {
                     return Err(Error::NotFound(format!("no such shapes graph: <{g}>")));
                 }
-                let shapes = if limits.preparation.is_some() {
+                let shapes = {
                     // Scan the masked source independently of the form's data graph.
                     let mut graph = oxrdf::Graph::new();
                     for iri in &settings.graphs {
@@ -927,9 +931,6 @@ impl Forms {
                         })?;
                     }
                     parse(&graph, settings.graphs.first().map(String::as_str))?
-                } else {
-                    Shapes::from_store_graphs(snap, &settings.graphs)
-                        .map_err(crate::handles::from_anyhow)?
                 };
                 vopts.exclude_graphs = settings.graphs.clone();
                 vopts.exclude_graphs.push(INFERRED.into());
@@ -961,15 +962,12 @@ impl Forms {
                     Arc::make_mut(&mut data).union_default_graph = false;
                 }
                 let draft = crate::schema::draft::draft_shapes(&data, &d).map_err(schema_error)?;
-                let shapes = if limits.preparation.is_some() {
+                let shapes = {
                     limits.lexical(&draft.shacl)?;
                     let graph =
                         Shapes::read_graph(&draft.shacl, crate::io::RdfFormat::Turtle, None)
                             .map_err(crate::handles::from_anyhow)?;
                     parse(&graph, None)?
-                } else {
-                    Shapes::parse(&draft.shacl, crate::io::RdfFormat::Turtle, None)
-                        .map_err(crate::handles::from_anyhow)?
                 };
                 vopts.exclude_graphs.push(INFERRED.into());
                 Ok((Arc::new(shapes), vopts, None))

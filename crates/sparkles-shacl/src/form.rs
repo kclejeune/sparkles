@@ -315,6 +315,13 @@ pub struct FormLayout {
     pub ignored: Vec<Term>,
 }
 
+/// Cumulative work bound for choice expansion in the infallible layout API.
+pub const MAX_FORM_PREPARATION: usize = 65_536;
+/// Repeated references consume one option each, including shared branches.
+pub const MAX_FORM_OPTIONS: usize = 64;
+/// Maximum number of field views retained across alternatives.
+pub const MAX_FORM_OPTION_FIELDS: usize = 512;
+
 /// The fields of the property shapes that apply to the focus nodes of `node_shapes`.
 pub fn form_layout(shapes: &Shapes, node_shapes: &[ShapeId]) -> FormLayout {
     let mut walk = Walk {
@@ -326,8 +333,21 @@ pub fn form_layout(shapes: &Shapes, node_shapes: &[ShapeId]) -> FormLayout {
     for &si in node_shapes {
         walk.shape(si, None);
     }
-    walk.finish(None)
-        .expect("uncontrolled layout cannot refuse")
+    // This infallible API can only offer the unconditional fields if the
+    // choices are too large. Request handlers use the fallible builder.
+    let mut left = MAX_FORM_PREPARATION;
+    if walk
+        .finish(&mut || {
+            anyhow::ensure!(left > 0, "form preparation allowance exceeded");
+            left -= 1;
+            Ok(())
+        })
+        .is_err()
+    {
+        walk.out.fields.truncate(walk.out.common_fields);
+        walk.out.choices.clear();
+    }
+    walk.out
 }
 
 struct Walk<'s> {
@@ -347,27 +367,24 @@ impl<'s> Walk<'s> {
         self.choices.push((kind, nodes));
     }
 
-    fn finish(
-        mut self,
-        mut check: Option<&mut dyn FnMut() -> anyhow::Result<()>>,
-    ) -> anyhow::Result<FormLayout> {
+    fn finish(&mut self, check: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.out.common_fields = self.out.fields.len();
-        for (kind, nodes) in self.choices {
+        let mut options_left = MAX_FORM_OPTIONS;
+        let mut fields_left = MAX_FORM_OPTION_FIELDS;
+        for (kind, nodes) in self.choices.drain(..) {
             let mut options = Vec::new();
             for &shape in nodes {
                 // A separate visited set per option preserves common references.
                 // Do not recursively expand choices (which can refer to the parent).
-                let mut branch = Walk {
+                anyhow::ensure!(options_left > 0, "form alternative node allowance exceeded");
+                options_left -= 1;
+                let branch = Walk {
                     shapes: self.shapes,
                     visited: FxHashSet::default(),
                     out: FormLayout::default(),
                     choices: Vec::new(),
                 };
-                if let Some(charge) = &mut check {
-                    branch = controlled::branch(branch, shape, *charge)?;
-                } else {
-                    branch.shape(shape, None);
-                }
+                let branch = controlled::branch(branch, shape, check, &mut fields_left)?;
                 if branch.out.fields.is_empty() || !branch.choices.is_empty() {
                     options.clear();
                     break;
@@ -384,9 +401,7 @@ impl<'s> Walk<'s> {
                 for field in &option.fields {
                     let mut found = false;
                     for existing in &mut self.out.fields {
-                        if let Some(charge) = &mut check {
-                            charge()?;
-                        }
+                        check()?;
                         if existing.path == field.path {
                             // A branch may never weaken another field's write protection.
                             existing.read_only |= field.read_only
@@ -398,16 +413,14 @@ impl<'s> Walk<'s> {
                         }
                     }
                     if !found {
-                        if let Some(charge) = &mut check {
-                            controlled::admit_copy(self.shapes, field, *charge)?;
-                        }
+                        controlled::admit_copy(self.shapes, field, check)?;
                         self.out.fields.push(field.clone());
                     }
                 }
             }
             self.out.choices.push(NodeChoice { kind, options });
         }
-        Ok(self.out)
+        Ok(())
     }
 
     fn shape(&mut self, si: ShapeId, via: Option<&Term>) {

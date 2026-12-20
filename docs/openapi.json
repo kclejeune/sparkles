@@ -1087,6 +1087,12 @@
             "schema": {
               "type": "string"
             }
+          },
+          "Sparkles-Query-Id": {
+            "description": "ID for inspection and cancellation. Usually X-Request-Id, with a fresh ID for anonymous queries and concurrent reuse in the same scope.",
+            "schema": {
+              "type": "string"
+            }
           }
         }
       },
@@ -30532,10 +30538,14 @@
             "type": "integer"
           },
           "id": {
-            "description": "The X-Request-Id of the query.",
+            "description": "The query ID. The server assigns a fresh ID for anonymous requests and concurrent reuse of X-Request-Id in one access scope.",
             "type": "string"
           },
           "principal": {
+            "type": "string"
+          },
+          "registration": {
+            "description": "A server-issued identifier for this particular execution.",
             "type": "string"
           },
           "startedAt": {
@@ -30551,6 +30561,7 @@
         },
         "required": [
           "id",
+          "registration",
           "principal",
           "dataset",
           "branch",
@@ -44578,6 +44589,8 @@
                                         "type": "boolean"
                                       },
                                       "constraints": {
+                                        "additionalProperties": true,
+                                        "description": "The SHACL constraints for this option, including counts and datatype when present.",
                                         "type": "object"
                                       },
                                       "id": {
@@ -67238,6 +67251,14 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Select one registration from the list, including across scopes of one principal.",
+            "in": "query",
+            "name": "registration",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -67305,6 +67326,14 @@
             "description": "Disambiguate an id reused by several principals.",
             "in": "query",
             "name": "principal",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Select one registration from the list, including across scopes of one principal.",
+            "in": "query",
+            "name": "registration",
             "schema": {
               "type": "string"
             }

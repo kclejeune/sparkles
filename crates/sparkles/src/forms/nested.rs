@@ -11,7 +11,7 @@ pub const MAX_NESTED_FIELDS: usize = 512;
 pub const MAX_NESTED_DEPTH: usize = 16;
 /// The most visible parent edges retained by one model.
 pub const MAX_NESTED_ANCHORS: usize = 512;
-const MAX_PREPARATION_UNITS: usize = 65_536;
+use sparkles_shacl::form::MAX_FORM_PREPARATION as MAX_PREPARATION_UNITS;
 
 #[derive(Clone)]
 pub(super) struct Preparation(Arc<Mutex<Counters>>);
@@ -126,6 +126,12 @@ pub(super) struct Pool {
     queue: VecDeque<usize>,
 }
 
+/// A refused child expansion can still return its already admitted root.
+pub enum NestedRead {
+    Complete(NestedFormModel),
+    Root { root: FormModel, reason: String },
+}
+
 impl Forms {
     /// Read declared blank-node children without editing or allocating stored nodes.
     ///
@@ -133,14 +139,46 @@ impl Forms {
     /// Refusal discards the whole result. Physical reads and masks use the same
     /// request budget, including source shape compilation and prefix metadata.
     pub fn nested_model(&self, req: &FormRequest, opts: &QueryOptions) -> Result<NestedFormModel> {
-        let preparation = Preparation::of(opts);
-        let built = self.prepare_model(req, opts, Some(preparation))?;
+        match self.nested_model_or_root(req, opts)? {
+            NestedRead::Complete(model) => Ok(model),
+            NestedRead::Root { reason, .. } => Err(Error::invalid(reason)),
+        }
+    }
+
+    /// Keep the admitted root on a child-only refusal. A rejected source or
+    /// root is an error and never starts a second, less restricted build.
+    pub fn nested_model_or_root(
+        &self,
+        req: &FormRequest,
+        opts: &QueryOptions,
+    ) -> Result<NestedRead> {
+        let built = self.prepare_model(req, opts, Some(Preparation::of(opts)))?;
         let branch = self.ds.store().branch_name();
         let writable = req.writable && req.at.is_none();
-        let (root, pool) = built.pool(writable, &branch)?;
+        let root = built.model(writable, &branch)?;
+        match built.expand(&root, writable, &branch) {
+            Ok((nested_nodes, templates)) => Ok(NestedRead::Complete(NestedFormModel {
+                root,
+                nested_nodes,
+                templates,
+            })),
+            Err(Error::Invalid(reason)) => Ok(NestedRead::Root { root, reason }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Built {
+    fn expand(
+        &self,
+        root: &FormModel,
+        writable: bool,
+        branch: &str,
+    ) -> Result<(Vec<NestedNode>, Vec<NestedTemplate>)> {
+        let pool = self.discover_pool(root, writable, branch)?;
         let mut nested_nodes = Vec::new();
         for (index, entry) in pool.entries.into_iter().enumerate() {
-            built.limits.unit()?;
+            self.limits.unit()?;
             nested_nodes.push(NestedNode {
                 id: format!("n{index}"),
                 term: entry.term,
@@ -150,13 +188,9 @@ impl Forms {
                     .ok_or_else(|| Error::invalid("nested form was not expanded"))?,
             });
         }
-        let templates = built.templates(writable, &branch, &nested_nodes)?;
-        built.limits.check()?;
-        Ok(NestedFormModel {
-            root,
-            nested_nodes,
-            templates,
-        })
+        let templates = self.templates(writable, branch, &nested_nodes)?;
+        self.limits.check()?;
+        Ok((nested_nodes, templates))
     }
 }
 
@@ -353,12 +387,17 @@ impl Built {
     /// the shared preparation allowance. `self` must carry a preparation.
     pub(super) fn pool(&self, writable: bool, branch: &str) -> Result<(FormModel, Pool)> {
         let root = self.model(writable, branch)?;
+        let pool = self.discover_pool(&root, writable, branch)?;
+        Ok((root, pool))
+    }
+
+    fn discover_pool(&self, root: &FormModel, writable: bool, branch: &str) -> Result<Pool> {
         let mut pool = Pool {
             entries: Vec::new(),
             indices: BTreeMap::new(),
             queue: VecDeque::new(),
         };
-        pool.discover(self, &root, "root", 0)?;
+        pool.discover(self, root, "root", 0)?;
         while let Some(index) = pool.queue.pop_front() {
             self.limits.unit()?;
             pool.entries[index].queued = false;
@@ -371,7 +410,7 @@ impl Built {
             pool.discover(&child, &model, &id, depth)?;
             pool.entries[index].model = Some(model);
         }
-        Ok((root, pool))
+        Ok(pool)
     }
 
     /// The templates of new children: the `sh:node` shape sets that fields of the root,

@@ -13,6 +13,7 @@ pub struct RunningQueries {
 pub struct Query {
     pub id: String,
     pub principal: String,
+    pub registration: String,
     access_id: String,
     pub dataset: String,
     pub branch: String,
@@ -25,6 +26,12 @@ pub struct Registration {
     registry: Arc<RunningQueries>,
     key: (String, String),
     _disconnect: CancelOnDrop,
+}
+
+impl Registration {
+    pub fn id(&self) -> &str {
+        &self.key.1
+    }
 }
 
 impl Drop for Registration {
@@ -41,29 +48,41 @@ impl RunningQueries {
         ds: &Dataset,
         id: String,
         disconnect: CancelOnDrop,
-    ) -> Option<Registration> {
-        let principal = p.id();
-        let key = (principal.clone(), id.clone());
-        let query = Arc::new(Query {
-            id,
-            principal,
-            access_id: p.access_id(),
-            dataset: ds.name.clone(),
-            branch: ds.branch_name(),
-            started_at: chrono::Utc::now(),
-            started: Instant::now(),
-            cancel: disconnect.0.clone(),
-        });
-        let mut entries = self.entries.lock();
-        let std::collections::btree_map::Entry::Vacant(slot) = entries.entry(key.clone()) else {
-            return None;
+    ) -> Registration {
+        let access_id = p.access_id();
+        // A server-issued discriminator lets an administrator select one of
+        // several tokens of the same principal without exposing their scopes.
+        let registration = crate::obs::new_request_id();
+        let requested = if p.is_anonymous() {
+            registration.clone()
+        } else {
+            id
         };
-        slot.insert(query);
-        Some(Registration {
+        let mut key = (access_id.clone(), requested);
+        let branch = ds.branch_name();
+        let mut entries = self.entries.lock();
+        while entries.contains_key(&key) {
+            key.1 = crate::obs::new_request_id();
+        }
+        entries.insert(
+            key.clone(),
+            Arc::new(Query {
+                id: key.1.clone(),
+                principal: p.id(),
+                access_id,
+                registration,
+                dataset: ds.name.clone(),
+                branch,
+                started_at: chrono::Utc::now(),
+                started: Instant::now(),
+                cancel: disconnect.0.clone(),
+            }),
+        );
+        Registration {
             registry: self.clone(),
             key,
             _disconnect: disconnect,
-        })
+        }
     }
 
     pub fn visible(&self, p: &Principal) -> Vec<Arc<Query>> {

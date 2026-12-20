@@ -13,7 +13,7 @@ use crate::validate::{Engine, Out, RPath};
 use crate::vocab::{owl, sh};
 use anyhow::{Context as _, Result, anyhow, bail};
 use oxrdf::vocab::xsd;
-use oxrdf::{Literal, NamedNode, NamedNodeRef, Term};
+use oxrdf::{Literal, NamedNode, NamedNodeRef, Term, TermRef};
 use rustc_hash::FxHashSet;
 use spargebra::Query;
 use spargebra::algebra::GraphPattern;
@@ -73,9 +73,9 @@ pub struct ComponentConstraint {
     pub component: Arc<SparqlComponent>,
     /// parameter variable → value
     pub bindings: Vec<(String, Term)>,
-    pub(crate) parsed: Query,
+    pub(crate) parsed: Arc<Query>,
     pub(crate) ask: bool,
-    pub(crate) messages: Vec<Literal>,
+    pub(crate) messages: Arc<[Literal]>,
 }
 
 fn literal_text(t: &Term) -> Option<&str> {
@@ -134,6 +134,16 @@ fn substitute_path(
     path: Option<&PropertyPath>,
     deadline: Option<Instant>,
 ) -> Result<String> {
+    substitute_path_with(text, path, deadline, &|_| Ok(()))
+}
+
+fn substitute_path_with(
+    text: &str,
+    path: Option<&PropertyPath>,
+    deadline: Option<Instant>,
+    admit: &crate::constraints::Charge<'_>,
+) -> Result<String> {
+    admit(text.len() as u64)?;
     let check = || crate::data::check_deadline(deadline);
     check()?;
     let mut out = String::new();
@@ -209,6 +219,7 @@ fn substitute_path(
                     None => replacement.insert(path.to_sparql_checked(check)?),
                 };
                 append_checked(&mut out, &text[copied..i], &check)?;
+                admit(replacement.len() as u64)?;
                 append_checked(&mut out, replacement, &check)?;
                 i += 5;
                 copied = i;
@@ -597,6 +608,27 @@ fn observe_instance_conversion() {
     });
 }
 
+// Inspect borrowed values so the first copy is the admitted binding itself.
+fn binding_payload(value: TermRef<'_>) -> usize {
+    match value {
+        TermRef::NamedNode(n) => n.as_str().len(),
+        TermRef::BlankNode(b) => b.as_str().len(),
+        TermRef::Literal(l) => {
+            l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len)
+        }
+        TermRef::Triple(t) => {
+            let subject = match &t.subject {
+                oxrdf::NamedOrBlankNode::NamedNode(n) => n.as_str().len(),
+                oxrdf::NamedOrBlankNode::BlankNode(b) => b.as_str().len(),
+            };
+            size_of::<oxrdf::Triple>()
+                + subject
+                + t.predicate.as_str().len()
+                + sparkles_core::access::preparation::term_heap_bytes(&t.object)
+        }
+    }
+}
+
 impl SparqlComponent {
     /// Instances of this component in shape `node` (one per combination of parameter
     /// values).
@@ -606,29 +638,32 @@ impl SparqlComponent {
         node: &Term,
         path: Option<&PropertyPath>,
         deadline: Option<Instant>,
+        charge: Option<&crate::constraints::Charge<'_>>,
     ) -> Result<Vec<ComponentConstraint>> {
-        let mut combos: Vec<Vec<(String, Term)>> = vec![Vec::new()];
+        let admit = charge.unwrap_or(&|_| Ok(()));
+        // Retain one axis per parameter, never the intermediate products. The
+        // last parameter varies fastest, preserving the validator report order.
+        let mut axes = Vec::new();
         for p in &self.params {
             crate::data::check_deadline(deadline)?;
-            let vals = g.objects_until(node, p.path.as_ref(), deadline)?;
+            let mut vals = Vec::new();
+            for val in crate::shapes::as_subject(node)
+                .into_iter()
+                .flat_map(|subject| g.g.objects_for_subject_predicate(subject, p.path.as_ref()))
+            {
+                crate::data::check_deadline(deadline)?;
+                admit((2 * size_of::<(TermRef<'_>, usize)>()) as u64)?;
+                let payload = charge.map_or(0, |_| binding_payload(val));
+                vals.push((val, payload));
+            }
             if vals.is_empty() {
                 if p.optional {
                     continue;
                 }
                 return Ok(Vec::new());
             }
-            let mut next = Vec::new();
-            for combo in combos {
-                for val in &vals {
-                    if next.len() % 256 == 0 {
-                        crate::data::check_deadline(deadline)?;
-                    }
-                    let mut combo = combo.clone();
-                    combo.push((p.var.clone(), val.clone()));
-                    next.push(combo);
-                }
-            }
-            combos = next;
+            admit(128)?;
+            axes.push((&p.var, vals, 0usize));
         }
         let validator = if path.is_some() {
             self.property_validator.as_ref().or(self.validator.as_ref())
@@ -638,35 +673,66 @@ impl SparqlComponent {
         let Some(validator) = validator else {
             return Ok(Vec::new());
         };
+        // Each shape shares a single immutable plan and message set among
+        // its instances. Admit the plan input before parsing and the handles
+        // and binding storage before expanding each combination.
+        admit((size_of::<Query>() + 256) as u64)?;
         let mut prebound: Vec<String> = PREBOUND.iter().map(|s| s.to_string()).collect();
-        prebound.extend(self.params.iter().map(|p| p.var.clone()));
+        for p in &self.params {
+            admit((2 * size_of::<String>() + p.var.len()) as u64)?;
+            prebound.push(p.var.clone());
+        }
         crate::data::check_deadline(deadline)?;
-        let text = substitute_path(&validator.text, path, deadline)?;
+        let text = substitute_path_with(&validator.text, path, deadline, admit)?;
+        // Match the query estimate used for compiled SHACL rules.
+        admit(text.len().saturating_mul(8).max(crate::rules::PARSED_QUERY) as u64)?;
         let parsed = parse(&text, &validator.prefixes, &prebound);
         crate::data::check_deadline(deadline)?;
-        let parsed = parsed.with_context(|| format!("validator of {}", self.iri))?;
+        let parsed = Arc::new(parsed.with_context(|| format!("validator of {}", self.iri))?);
         let messages = if validator.messages.is_empty() {
             &self.messages
         } else {
             &validator.messages
         };
+        for message in messages {
+            crate::data::check_deadline(deadline)?;
+            admit(
+                (size_of::<Literal>()
+                    + message.value().len()
+                    + message.datatype().as_str().len()
+                    + message.language().map_or(0, str::len)) as u64,
+            )?;
+        }
+        let messages: Arc<[Literal]> = Arc::from(messages.as_slice());
         let mut instances = Vec::new();
-        for bindings in combos {
+        loop {
             #[cfg(test)]
             observe_instance_conversion();
             crate::data::check_deadline(deadline)?;
-            let mut instance_messages = Vec::new();
-            for message in messages {
-                crate::data::check_deadline(deadline)?;
-                instance_messages.push(message.clone());
+            admit(
+                (3 * size_of::<ComponentConstraint>()
+                    + 2 * size_of::<Constraint>()
+                    + axes.len() * size_of::<(String, Term)>()) as u64,
+            )?;
+            let mut bindings = Vec::with_capacity(axes.len());
+            for &(name, ref vals, index) in &axes {
+                let (value, payload) = &vals[index];
+                admit((name.len() + payload) as u64)?;
+                bindings.push((name.clone(), value.into_owned()));
             }
             instances.push(ComponentConstraint {
                 component: self.clone(),
                 bindings,
                 parsed: parsed.clone(),
                 ask: validator.ask,
-                messages: instance_messages,
+                messages: messages.clone(),
             });
+            if !axes.iter_mut().rev().any(|(_, vals, index)| {
+                *index = (*index + 1) % vals.len();
+                *index != 0
+            }) {
+                break;
+            }
         }
         Ok(instances)
     }

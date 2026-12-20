@@ -655,3 +655,30 @@ ex:S a sh:NodeShape ; sh:property [ sh:path ex:p ; sh:maxCount 2 ] ;
     }
     assert!(controlled_with_allowance(&shapes, &[s], units - 1).is_err());
 }
+
+#[test]
+fn repeated_node_options_share_one_expansion_allowance() {
+    for (count, properties, bound) in [(65, 1, "node"), (48, 12, "field")] {
+        let branches = "ex:Shared ".repeat(count);
+        let fields: String = (0..properties)
+            .map(|i| format!("sh:property [ sh:path ex:p{i} ] ; "))
+            .collect();
+        let text = format!(
+            "@prefix sh: <http://www.w3.org/ns/shacl#> .
+            @prefix ex: <http://ex.org/> .
+            ex:S sh:property [ sh:path ex:base ] ; sh:xone ( {branches} ) .
+            ex:Shared {fields} a sh:NodeShape ."
+        );
+        let shapes = Shapes::parse(&text, RdfFormat::Turtle, None).unwrap();
+        let s = shapes.shape_id(&Term::NamedNode(ex("S"))).unwrap();
+        let error = form_layout_with(&shapes, &[s], &mut || Ok(())).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("{bound} allowance")),
+            "{error}"
+        );
+        let ordinary = form_layout(&shapes, &[s]);
+        assert!(ordinary.choices.is_empty());
+        assert_eq!(ordinary.fields.len(), 1);
+        assert_eq!(ordinary.fields[0].path, FieldPath::Predicate(ex("base")));
+    }
+}

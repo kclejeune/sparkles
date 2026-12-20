@@ -206,7 +206,21 @@ async fn running_queries_follow_the_owner_and_the_stream_lifetime() {
         delete_as(&s.app, uri, &b("carol")).await.status,
         StatusCode::NOT_FOUND
     );
-    assert_eq!(start("bob").await.unwrap().status(), StatusCode::CONFLICT);
+    let duplicate = start("bob").await.unwrap();
+    assert_eq!(duplicate.status(), StatusCode::OK);
+    let assigned = duplicate.headers()["sparkles-query-id"].to_str().unwrap();
+    assert_ne!(assigned, "running-a");
+    assert_eq!(duplicate.headers()["x-request-id"], "running-a");
+    let selected = format!("/$/running/{assigned}");
+    assert_eq!(
+        delete_as(&s.app, &selected, &b("bob")).await.status,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        get_as(&s.app, uri, Some(&b("bob"))).await.json()["state"],
+        "running"
+    );
+    drop(duplicate);
     let other = start("carol").await.unwrap();
     assert_eq!(other.status(), StatusCode::OK);
     assert_eq!(
@@ -240,4 +254,61 @@ async fn running_queries_follow_the_owner_and_the_stream_lifetime() {
     assert!(body.is_err());
     drop(other);
     assert!(ids(&get_as(&s.app, "/$/running", Some(&b("alice"))).await).is_empty());
+}
+
+#[tokio::test]
+async fn running_query_ids_isolate_access_scopes_and_anonymous_requests() {
+    use sparkles_runtime::auth::{Access, Grants, Kind, Level, Principal, PrincipalInfo, Scheme};
+    let s = auth_server();
+    let ds = s.state.get("wiki").unwrap();
+    let grants = || {
+        Access::of(Grants {
+            datasets: vec![("*".into(), Level::Read)],
+            ..Default::default()
+        })
+    };
+    let user = |scope: &str| {
+        Principal::new(Kind::Oidc, "reader", Scheme::Bearer, grants()).with_info(PrincipalInfo {
+            oauth_scopes: Some(vec![scope.into()]),
+            ..Default::default()
+        })
+    };
+    let register = |p: &Principal| {
+        let (flag, guard) = sparkles_runtime::http::cancel_on_drop();
+        let entry = s.state.running.register(p, &ds, "same".into(), guard);
+        (entry, flag)
+    };
+    let first = user("sparkles:read");
+    let second = user("sparkles:write");
+    let (a, cancelled) = register(&first);
+    let (b_entry, other) = register(&second);
+    assert_eq!(a.id(), "same");
+    assert_eq!(b_entry.id(), "same");
+    let visible = s.state.running.visible(&first);
+    assert_eq!(visible.len(), 1);
+    assert!(Arc::ptr_eq(&visible[0].cancel, &cancelled));
+    let admin = b("alice");
+    assert_eq!(
+        delete_as(&s.app, "/$/running/same?principal=oidc:reader", &admin)
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    let uri = format!("/$/running/same?registration={}", visible[0].registration);
+    assert_eq!(
+        delete_as(&s.app, &uri, &admin).await.status,
+        StatusCode::ACCEPTED
+    );
+    assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!other.load(std::sync::atomic::Ordering::Relaxed));
+    let anonymous = Principal::new(Kind::Anonymous, "", Scheme::None, grants());
+    let (anon_a, _) = register(&anonymous);
+    let (anon_b, _) = register(&anonymous);
+    assert_ne!(anon_a.id(), "same");
+    assert_ne!(anon_a.id(), anon_b.id());
+    assert!(s.state.running.visible(&anonymous).is_empty());
+    let (local_a, _) = register(&Principal::local());
+    let (local_b, _) = register(&Principal::local());
+    assert_eq!(local_a.id(), "same");
+    assert_ne!(local_b.id(), local_a.id());
 }

@@ -1797,7 +1797,7 @@ impl<'g> Parser<'g> {
         }
         for comp in &self.components {
             self.check_deadline()?;
-            for inst in comp.instances(&g, node, path, self.deadline)? {
+            for inst in comp.instances(&g, node, path, self.deadline, self.charge)? {
                 #[cfg(test)]
                 compile_control_tests::observe(compile_control_tests::Phase::AppendComponent);
                 self.check_deadline()?;

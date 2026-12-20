@@ -1076,6 +1076,7 @@ async fn query_tools_take_query_time_reasoning() {
     const DATA: &str = r#"@prefix ex: <http://ex.org/> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 ex:Cat rdfs:subClassOf ex:Animal . ex:tom a ex:Cat .
+ex:kittenOf rdfs:subPropertyOf ex:childOf . ex:tom ex:kittenOf ex:mother .
 "#;
     let srv = server_with(&[("t", &[DATA])], McpConfig::default());
     let dataset = srv.state.get("t").unwrap();
@@ -1162,6 +1163,32 @@ ex:Cat rdfs:subClassOf ex:Animal . ex:tom a ex:Cat .
         .text("sparql_query", json!({"query": q, "reasoning": "auto"}))
         .await;
     assert!(t.contains("ex:tom") && !t.contains("# reasoning"), "{t}");
+    for query in [q, "SELECT ?x { ?x ex:childOf ex:mother }"] {
+        let args = json!({"query":query, "reasoning":"auto"});
+        let checked = c.structured("check_query", args.clone()).await;
+        assert_eq!(checked["ok"], true, "{checked}");
+        assert!(
+            checked["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|issue| !matches!(
+                    issue["code"].as_str(),
+                    Some("unknown-class" | "unknown-predicate")
+                )),
+            "{checked}"
+        );
+        let diagnosis = c.structured("why_empty", args).await;
+        assert_eq!(diagnosis["empty"], false, "{diagnosis}");
+    }
+    let missing = c
+        .structured(
+            "why_empty",
+            json!({"query":"SELECT ?x { ex:mother ex:childOf ?x }","reasoning":"auto"}),
+        )
+        .await;
+    assert_eq!(missing["empty"], true);
+    assert_eq!(missing["first"]["issues"], json!([]), "{missing}");
 }
 
 /// The line that says what query-time reasoning derived counts toward `maxBytes`.

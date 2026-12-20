@@ -262,9 +262,14 @@ pub(super) fn license_task(o: Op) -> Op {
 /// The shared responses of `components.responses`.
 pub(super) fn shared_responses() -> Map<String, J> {
     let mut m = Map::new();
+    let mut query_headers = commit_headers();
+    query_headers["Sparkles-Query-Id"] = hdr(
+        "ID for inspection and cancellation. Usually X-Request-Id, with a fresh ID for anonymous queries and concurrent reuse in the same scope.",
+        string(),
+    );
     m.insert("QueryResults".into(), props! {
         "description": "The results, negotiated with `Accept` or `format`: results for SELECT and ASK, RDF for CONSTRUCT and DESCRIBE.".into(),
-        "headers": commit_headers(),
+        "headers": query_headers,
         "content": query_results(),
     });
     m.insert(

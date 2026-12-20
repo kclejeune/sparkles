@@ -199,6 +199,15 @@ fn nested_model_rejects_an_unadmitted_complex_path_instead_of_omitting_children(
         .nested_model(&req, &Default::default())
         .unwrap_err();
     assert!(error.to_string().contains("complex nested path producer"));
+    let sparkles::forms::NestedRead::Root { root, reason } = ds
+        .forms()
+        .nested_model_or_root(&req, &Default::default())
+        .unwrap()
+    else {
+        panic!("an incomplete child model must not be returned as complete");
+    };
+    assert_eq!(root.fields.len(), 1);
+    assert!(reason.contains("complex nested path producer"));
 }
 
 #[test]

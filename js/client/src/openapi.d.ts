@@ -14091,9 +14091,11 @@ export interface components {
             branch: string;
             dataset: string;
             elapsedMs: number;
-            /** @description The X-Request-Id of the query. */
+            /** @description The query ID. The server assigns a fresh ID for anonymous requests and concurrent reuse of X-Request-Id in one access scope. */
             id: string;
             principal: string;
+            /** @description A server-issued identifier for this particular execution. */
+            registration: string;
             startedAt: string;
             /** @enum {string} */
             state: "running" | "cancelling";
@@ -16332,6 +16334,8 @@ export interface components {
                 "Sparkles-Commit"?: number;
                 /** @description The dataset id. */
                 "Sparkles-Dataset-Id"?: string;
+                /** @description ID for inspection and cancellation. Usually X-Request-Id, with a fresh ID for anonymous queries and concurrent reuse in the same scope. */
+                "Sparkles-Query-Id"?: string;
                 [name: string]: unknown;
             };
             content: {
@@ -19546,7 +19550,10 @@ export interface operations {
                             options: {
                                 fields: {
                                     common: boolean;
-                                    constraints: Record<string, never>;
+                                    /** @description The SHACL constraints for this option, including counts and datatype when present. */
+                                    constraints: {
+                                        [key: string]: unknown;
+                                    };
                                     id: string;
                                     label?: string | null;
                                     widget: string;
@@ -28939,6 +28946,8 @@ export interface operations {
             query?: {
                 /** @description Disambiguate an id reused by several principals. */
                 principal?: string;
+                /** @description Select one registration from the list, including across scopes of one principal. */
+                registration?: string;
             };
             header?: never;
             path: {
@@ -28970,6 +28979,8 @@ export interface operations {
             query?: {
                 /** @description Disambiguate an id reused by several principals. */
                 principal?: string;
+                /** @description Select one registration from the list, including across scopes of one principal. */
+                registration?: string;
             };
             header?: never;
             path: {

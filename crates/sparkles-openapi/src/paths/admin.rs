@@ -633,12 +633,14 @@ pub(super) fn admin(p: &mut Paths) {
 
         GET "/$/running/{id}" => "getRunningQuery", "Inspect a running query"
             .q_str("principal", "Disambiguate an id reused by several principals.")
+            .q_str("registration", "Select one registration from the list, including across scopes of one principal.")
             .ok("The active query.", "RunningQuery")
             .errors(&[404, 409]);
 
         DELETE "/$/running/{id}" => "cancelRunningQuery", "Cancel a running query"
             .doc("The owner or a server administrator can request cancellation. Other callers receive 404.")
             .q_str("principal", "Disambiguate an id reused by several principals.")
+            .q_str("registration", "Select one registration from the list, including across scopes of one principal.")
             .accepted("Cancellation requested.", "RunningQuery")
             .errors(&[404, 409]);
 

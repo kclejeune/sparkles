@@ -77,6 +77,27 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Probe each graph once. With a query-time provider only the default
+    /// overlay may expose materialization, and only when auto selects it.
+    /// Reading the inferred graph independently would also expose stale facts.
+    fn for_probes(
+        snap: Arc<Snapshot>,
+        mut opts: QueryOptions,
+        deadline: Instant,
+        reasoning: bool,
+    ) -> Self {
+        opts.union_default_graph = Some(false);
+        if !opts
+            .reasoning
+            .as_ref()
+            .is_some_and(|provider| provider.auto())
+        {
+            opts.default_graph_extra.clear();
+        }
+        let named_inferences = reasoning && opts.reasoning.is_none();
+        Self::from_snapshot(snap, opts, deadline, named_inferences)
+    }
+
     pub fn from_snapshot(
         snap: Arc<Snapshot>,
         opts: QueryOptions,
@@ -414,7 +435,7 @@ impl Tools<'_> {
         ctx: &ErrorContext,
     ) -> Result<Reader, ToolError> {
         let reasoning = Self::reasoning(ds, reasoning);
-        let mut opts = self
+        let opts = self
             .query_options(
                 &ds.name,
                 crate::auth::Endpoint::Query,
@@ -423,9 +444,7 @@ impl Tools<'_> {
                 &BTreeMap::new(),
             )
             .map_err(|e| ctx.engine(e))?;
-        opts.union_default_graph = Some(false);
-        opts.default_graph_extra.clear();
-        Ok(Reader::from_snapshot(snap, opts, deadline, reasoning))
+        Ok(Reader::for_probes(snap, opts, deadline, reasoning))
     }
 
     /// The reader of an authenticated [`sparkles::store::BoundEvidenceView`], keeping
