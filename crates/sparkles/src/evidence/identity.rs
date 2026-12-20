@@ -53,6 +53,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[cfg(feature = "shacl")]
+#[path = "representation.rs"]
+pub mod representation;
+
 const PROV: &str = "http://www.w3.org/ns/prov#";
 /// The most existing triples of a policy's output graph that [`rebuild`] reads.
 const MAX_OUTPUT_TRIPLES: usize = 1_000_000;

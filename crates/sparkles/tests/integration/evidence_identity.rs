@@ -2636,3 +2636,320 @@ fn added_boundary_graph_with_many_unrelated_quads_and_few_proposals() {
         evidence::resolve_entities(&ds, &ds, "people", &[e("y")], all(), &Control::none()).unwrap();
     assert_eq!(restored.entities[0].representative, e("x"));
 }
+
+#[cfg(feature = "shacl")]
+#[test]
+fn representation_uses_protected_reviews_and_the_pinned_domain_graph() {
+    use sparkles::evidence::{
+        BranchPin, PolicyTarget, ReadContractRequest, StatePin, representation,
+    };
+    let (_dir, ds) = crate::common::evidence::persistent_with_history(Some(&settings(1)));
+    ds.update("PREFIX sr: <urn:x-sparkles:representation:>
+        INSERT DATA { GRAPH <urn:anchors> {
+          <urn:person:a> a sr:Entity ; sr:profileVersion 1 ; sr:entityKind sr:Person ; sr:domainScope <urn:one> .
+          <urn:person:b> a sr:Entity ; sr:profileVersion 1 ; sr:entityKind sr:Person ; sr:domainScope <urn:one> .
+          <urn:person:c> a sr:Entity ; sr:profileVersion 1 ; sr:entityKind sr:Account ; sr:domainScope <urn:one> .
+          <urn:person:d> a sr:Entity ; sr:profileVersion 1 ; sr:entityKind sr:Person ; sr:domainScope <urn:two> .
+        } }").unwrap();
+    let ab = matched(&ds, "ab", &["a", "b"], Some("b"));
+    let bc = matched(&ds, "bc", &["b", "c"], None);
+    let ad = matched(&ds, "ad", &["a", "d"], None);
+    accept(&ds, "ad", &ad);
+    let dab = accept(&ds, "ab", &ab);
+    let mut req = ReadContractRequest::default();
+    req.policies.matching_policy = Some(PolicyTarget::versioned("people", 1));
+    let domain = representation::Selection {
+        graph: "urn:anchors".into(),
+        scope: "urn:one".into(),
+        ontology: "urn:ontology:1".into(),
+        mapping: "urn:mapping:1".into(),
+        normalization: "urn:time:1".into(),
+        claims: Default::default(),
+        any_of: Default::default(),
+    };
+    let read = |r: &ReadContractRequest| representation::resolve(&ds, &ds, r, &domain);
+    let first = read(&req).unwrap();
+    let mut old = req.clone();
+    old.pin = StatePin::at_commit(BranchPin::main(), first.metadata.coordinates.commit);
+    assert_eq!(first.payload.components.len(), 2);
+    assert_eq!(
+        first.payload.components[0].representative.as_deref(),
+        Some("urn:person:a")
+    );
+    let cause = first
+        .payload
+        .constraints
+        .iter()
+        .find(|c| c.proposal == ab.0.as_str())
+        .unwrap();
+    assert_eq!(cause.decisions[0].iri, dab.as_str());
+    assert!(
+        first
+            .payload
+            .constraints
+            .iter()
+            .any(|c| c.excluded && c.proposal == ad.0.as_str())
+    );
+    let dbc = accept(&ds, "bc", &bc);
+    let conflict = read(&req).unwrap().payload;
+    assert_eq!(conflict.components.len(), 1);
+    assert!(conflict.components[0].representative.is_none());
+    assert!(conflict.components[0].conflicts.contains("kind-conflict"));
+    assert_eq!(conflict.components[0].constraints.len(), 2);
+    assert_eq!(
+        conflict.components[0].connecting_decisions,
+        [dab.as_str().to_owned(), dbc.as_str().to_owned()].into()
+    );
+    assert_eq!(conflict.configuration, first.payload.configuration);
+    review(
+        &ds,
+        &[decision("undo", &bc, Disposition::Rejected, Some(&dbc))],
+    )
+    .unwrap();
+    assert_eq!(read(&req).unwrap().payload.components.len(), 2);
+    assert_eq!(read(&old).unwrap().payload, first.payload);
+    old.bitemporal.max_first_available_ms = Some(cause.decisions[0].available_ms - 1);
+    assert!(read(&old).is_err());
+    ds.update("INSERT DATA { GRAPH <urn:anchors> { <urn:person:a> <urn:forged> 1 } }")
+        .unwrap();
+    assert!(read(&req).is_err());
+}
+
+#[cfg(feature = "shacl")]
+#[test]
+fn maintained_entity_assessment_requires_live_temporal_support() {
+    exercise_maintained_entity(None);
+}
+
+#[cfg(feature = "shacl")]
+#[test]
+fn maintained_entity_refresh_refuses_registry_only_policy_changes() {
+    for policy in ["people", "main"] {
+        exercise_maintained_entity(Some(policy));
+    }
+}
+
+#[cfg(feature = "shacl")]
+fn exercise_maintained_entity(policy_change: Option<&str>) {
+    use crate::common::evidence::{
+        affected, claim_batch, jan_validity, persistent_with_history, record_of, standard_settings,
+        withdraw_one,
+    };
+    use sparkles::evidence::{
+        BitemporalSelection, Polarity, PolicyTarget, TemporalVerdict, ValidTimeSelection,
+        representation,
+    };
+    use sparkles::jobs::{
+        Caller, Definition,
+        analysis::{Conclusion, Executor, Freshness, Plan},
+    };
+    let (_dir, ds) = persistent_with_history(Some(&standard_settings(1)));
+    let owner = Caller::admin(iri("urn:analyst"));
+    let mut jobs_settings = sparkles::jobs::Settings {
+        enabled: true,
+        ..Default::default()
+    };
+    jobs_settings.definitions.insert(
+        "match".into(),
+        Definition::analysis("urn:analyst".into(), vec!["urn:anchors".into()]),
+    );
+    let jobs = ds.jobs();
+    jobs.configure(&jobs_settings).unwrap();
+    ds.update("PREFIX sr: <urn:x-sparkles:representation:>
+        INSERT DATA { GRAPH <urn:anchors> {
+          <urn:person:a> a sr:Entity ; sr:profileVersion 1 ; sr:entityKind sr:Person ; sr:domainScope <urn:one> .
+        } }").unwrap();
+    let input = claim_batch(
+        "source",
+        "claim",
+        affected(),
+        Polarity::Positive,
+        "urn:author",
+        "content",
+        Some(jan_validity()),
+    );
+    let mut options = ProposeOptions::new(iri("urn:importer"));
+    options.proposal_graph = Some(iri(CLAIMS));
+    let proposed = propose_all(&ds, &input, &options).unwrap();
+    let target = record_of(&proposed, "claim");
+    let decided = review_at_head(
+        &ds,
+        "main",
+        1,
+        &[decision("d", &target, Disposition::Accepted, None)],
+        &reviewer(),
+        all(),
+    )
+    .unwrap();
+    let other = claim_batch(
+        "other",
+        "second",
+        affected(),
+        Polarity::Positive,
+        "urn:second",
+        "independent",
+        Some(jan_validity()),
+    );
+    let second = record_of(&propose_all(&ds, &other, &options).unwrap(), "claim");
+    review_at_head(
+        &ds,
+        "main",
+        1,
+        &[decision("other", &second, Disposition::Accepted, None)],
+        &reviewer(),
+        all(),
+    )
+    .unwrap();
+    let plan = Plan {
+        executor: Executor::Entities {
+            selection: Box::new(representation::Selection {
+                graph: "urn:anchors".into(),
+                scope: "urn:one".into(),
+                ontology: "urn:ontology:1".into(),
+                mapping: "urn:map:1".into(),
+                normalization: "urn:norm:1".into(),
+                claims: [target.0.as_str().to_string()].into(),
+                any_of: Default::default(),
+            }),
+            matching: PolicyTarget::versioned("people", 1),
+            review: Some(PolicyTarget::versioned("main", 1)),
+            temporal: BitemporalSelection {
+                valid_time: ValidTimeSelection::At {
+                    instant_ms: evidence::parse_rfc3339_ms("2026-01-12T10:00:00Z").unwrap(),
+                },
+                ..Default::default()
+            },
+        },
+        automatic: true,
+        valid_for_ms: None,
+        destination: None,
+    };
+    let submitted = jobs
+        .submit_analysis("match", &plan, "initial", &owner)
+        .unwrap();
+    let c = jobs.claim(&[], &owner).unwrap().unwrap();
+    let candidate = jobs.compute_analysis(&c, &owner, &Control::none()).unwrap();
+    jobs.publish_analysis(&c, uuid::Uuid::new_v4(), &candidate, &owner)
+        .unwrap();
+    let initial = jobs.analysis("match", &owner).unwrap().unwrap();
+    assert_eq!(initial.freshness, Freshness::Current);
+    let Conclusion::Entities { resolution } = initial.assessment.unwrap().conclusion else {
+        panic!()
+    };
+    assert_eq!(
+        resolution.supports[0].decision,
+        decided.decisions[0].iri.as_str()
+    );
+    assert_eq!(
+        resolution.supports[0].source_revision,
+        record_of(&proposed, "rev").0.as_str()
+    );
+    assert_eq!(
+        resolution.supports[0].verdict,
+        Some(TemporalVerdict::Definite)
+    );
+    if let Some(policy) = policy_change {
+        let head = ds.store().head_commit().seq;
+        let mut changed = standard_settings(1);
+        if policy == "people" {
+            changed.matching_policies.get_mut(policy).unwrap().version = 2;
+        } else {
+            changed.policies.get_mut(policy).unwrap().version = 2;
+        }
+        evidence::configure(&ds, &changed, &Control::none()).unwrap();
+        assert_eq!(ds.store().head_commit().seq, head);
+        let refresh = jobs.reconcile_analysis("match", &owner).unwrap().unwrap();
+        let replacement = jobs.claim(&[], &owner).unwrap().unwrap();
+        assert_eq!(refresh.run, replacement.run);
+        assert!(
+            jobs.compute_analysis(&replacement, &owner, &Control::none())
+                .is_err()
+        );
+        let installed = jobs.analysis("match", &owner).unwrap().unwrap();
+        assert_eq!(installed.manifest.run, submitted.run);
+        assert_eq!(installed.freshness, Freshness::Stale);
+        return;
+    }
+    let february = claim_batch(
+        "february",
+        "third",
+        affected(),
+        Polarity::Positive,
+        "urn:third",
+        "third",
+        Some(crate::common::evidence::validity_range(
+            "2026-02-01T00:00:00Z",
+            "2026-03-01T00:00:00Z",
+        )),
+    );
+    let third = record_of(&propose_all(&ds, &february, &options).unwrap(), "claim");
+    review_at_head(
+        &ds,
+        "main",
+        1,
+        &[decision("feb", &third, Disposition::Accepted, None)],
+        &reviewer(),
+        all(),
+    )
+    .unwrap();
+    withdraw_one(&ds, &target, &reviewer()).unwrap();
+    // A mandatory occurrence cannot disappear, but the same explicit
+    // alternatives still have one live, authenticated source.
+    let Executor::Entities {
+        selection,
+        temporal,
+        matching,
+        review,
+    } = &plan.executor
+    else {
+        unreachable!()
+    };
+    let mut alternative = selection.clone();
+    alternative.any_of = std::mem::take(&mut alternative.claims);
+    alternative.any_of.insert(second.0.as_str().to_owned());
+    alternative.any_of.insert(third.0.as_str().to_owned());
+    let mut request = evidence::ReadContractRequest {
+        bitemporal: *temporal,
+        ..Default::default()
+    };
+    request.policies.matching_policy = Some(matching.clone());
+    request.policies.review_policy = review.clone();
+    let surviving = representation::resolve(&ds, &ds, &request, &alternative)
+        .unwrap()
+        .payload;
+    assert_eq!(surviving.supports.len(), 1);
+    assert_eq!(surviving.supports[0].claim, second.0.as_str());
+    assert_ne!(surviving.input_digest, resolution.input_digest);
+    let mut hidden = request.clone();
+    hidden.grants.access =
+        masking("http://www.w3.org/1999/02/22-rdf-syntax-ns#type", CLAIMS).unwrap();
+    assert!(representation::resolve(&ds, &ds, &hidden, &alternative).is_err());
+    let mut uncovered = alternative.clone();
+    uncovered.any_of.remove(second.0.as_str());
+    assert!(representation::resolve(&ds, &ds, &request, &uncovered).is_err());
+    let mut missing = alternative.clone();
+    missing.any_of.insert("urn:missing".into());
+    assert!(representation::resolve(&ds, &ds, &request, &missing).is_err());
+    alternative.any_of.remove(third.0.as_str());
+    alternative.claims.insert(third.0.as_str().to_owned());
+    assert!(representation::resolve(&ds, &ds, &request, &alternative).is_err());
+    assert_eq!(
+        jobs.analysis("match", &owner).unwrap().unwrap().freshness,
+        Freshness::Stale
+    );
+    assert!(jobs.reconcile_analysis("match", &owner).unwrap().is_some());
+    assert!(jobs.reconcile_analysis("match", &owner).unwrap().is_none());
+    let replacement = jobs.claim(&[], &owner).unwrap().unwrap();
+    assert!(
+        jobs.compute_analysis(&replacement, &owner, &Control::none())
+            .is_err()
+    );
+    assert_eq!(
+        jobs.analysis("match", &owner)
+            .unwrap()
+            .unwrap()
+            .manifest
+            .run,
+        submitted.run
+    );
+}

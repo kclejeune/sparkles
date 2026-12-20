@@ -31,6 +31,7 @@
 //! lease token is never written, only its SHA-256 verifier, and failure diagnostics are
 //! bounded and redacted by the worker before they are recorded.
 
+pub mod analysis;
 #[cfg(feature = "ontology")]
 mod classify;
 mod index;
@@ -55,9 +56,9 @@ pub use retention::{RETENTION_MS, Retention};
 pub use schedule::{Overlap, RecurringDefinition, RecurringJob, Schedule};
 pub use sparkles_core::jobs::{
     BUILTIN_WORKER, DELIVERY_PROFILE, Definition, Destination, GIT_IMPORT_LEASE_MS,
-    GIT_IMPORT_SUBMITTER, GIT_IMPORT_WORKER, KIND_CLASSIFY, KIND_GIT_IMPORT, KIND_QUADS,
-    MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE, PROFILE, READER, Settings, builtin_kind, canonical_json,
-    digest_hex, operation_id, valid_name,
+    GIT_IMPORT_SUBMITTER, GIT_IMPORT_WORKER, KIND_ANALYSIS, KIND_CLASSIFY, KIND_GIT_IMPORT,
+    KIND_QUADS, MAX_IDEMPOTENCY_KEY_BYTES, NAMESPACE, PROFILE, READER, Settings, builtin_kind,
+    canonical_json, digest_hex, operation_id, valid_name,
 };
 
 use crate::managed::{ManagedError, ManagedErrorKind, OwnerEntry, OwnerKind};
@@ -248,8 +249,8 @@ impl Runtime {
 #[derive(Clone, Debug)]
 pub struct Caller {
     pub principal: NamedNode,
-    /// An administrator sees every run and may cancel any run. Others see the runs they
-    /// submitted or currently work on.
+    /// Administrators may inspect and cancel ordinary runs. Private analyses
+    /// additionally require the defining principal and unrestricted grants.
     pub admin: bool,
     /// The caller's write view, checked on every business quad of a publication.
     pub write: Option<Arc<crate::access::GraphAccess>>,
@@ -449,8 +450,8 @@ impl Jobs {
             // file and the registry are written in `enable_managed_at` (spec C26 §7).
             store.enable_control()?;
         }
-        if settings.profile == DELIVERY_PROFILE {
-            store.require_dataset_reader(sparkles_core::jobs::DELIVERY_READER)?;
+        if settings.required_reader() > READER {
+            store.require_dataset_reader(settings.required_reader())?;
         }
         let entry = OwnerEntry::for_settings(settings.profile, Vec::new(), &canonical);
         let graphs = store.enable_managed_at(OwnerKind::Jobs, entry, &canonical, revision)?;

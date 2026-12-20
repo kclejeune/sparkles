@@ -85,7 +85,17 @@ pub fn caller(st: &AppState, name: &str, p: &Principal) -> Caller {
     Caller {
         principal: crate::evidence::principal_iri(p),
         admin: p.can(name, Level::Admin),
-        write: p.view(name, Endpoint::Update),
+        // An all-graphs reader may have no graph filter but lack update
+        // authority. Such a principal is not an unrestricted analysis owner.
+        write: if p.can_at(name, Endpoint::Update, Level::Write) {
+            p.view(name, Endpoint::Update)
+        } else {
+            use sparkles::access::{GraphAccess, Graphs};
+            Some(Arc::new(GraphAccess::graphs(
+                Graphs::none(),
+                Graphs::none(),
+            )))
+        },
         read: p.view(name, Endpoint::Query),
     }
 }
@@ -96,7 +106,7 @@ fn reserved_kind() -> crate::http::ApiError {
     err_code(
         StatusCode::FORBIDDEN,
         "reserved-job-kind",
-        "runs of kind git-import are submitted through /$/git-sync and run by the server",
+        "the server reserves this job operation for a dedicated worker",
     )
 }
 
@@ -120,10 +130,12 @@ fn generic_claim_definitions(
 ) -> ApiResult<Option<Vec<String>>> {
     let settings = jobs.settings()?.settings;
     let reserved = |name: &String| {
-        settings
-            .definitions
-            .get(name)
-            .is_some_and(|d| d.kind == sparkles::jobs::KIND_GIT_IMPORT)
+        settings.definitions.get(name).is_some_and(|d| {
+            matches!(
+                d.kind.as_str(),
+                sparkles::jobs::KIND_GIT_IMPORT | sparkles::jobs::KIND_ANALYSIS
+            )
+        })
     };
     if asked.iter().any(reserved) {
         return Err(reserved_kind());
@@ -352,6 +364,13 @@ async fn list(
         limit: q.limit,
     };
     let page = blocking(move || Ok(ds.dataset.jobs().list_page(&filter, &c, q.cursor)?)).await?;
+    let _hold = authority_hold(&st);
+    if !st.access_current(&p) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "job inspection authority changed",
+        ));
+    }
     Ok(Json(json!(page)))
 }
 
@@ -363,9 +382,27 @@ async fn get_run(
     let id = run_id(&id)?;
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
-    let run = blocking(move || Ok(ds.dataset.jobs().get(id, &c)?)).await?;
+    let run = blocking(move || {
+        let jobs = ds.dataset.jobs();
+        let Some(run) = jobs.get(id, &c)? else {
+            return Ok(None);
+        };
+        let mut response = json!(run);
+        if run.kind == sparkles::jobs::KIND_ANALYSIS {
+            let Some(status) = jobs.analysis_status(id, &c)? else {
+                return Ok(None);
+            };
+            let _hold = authority_hold(&st);
+            if !st.access_current(&p) {
+                return Ok(None);
+            }
+            response["analysis"] = json!(status);
+        }
+        Ok(Some(response))
+    })
+    .await?;
     match run {
-        Some(run) => Ok(Json(json!(run))),
+        Some(run) => Ok(Json(run)),
         None => Err(err(StatusCode::NOT_FOUND, "no such run")),
     }
 }
@@ -401,13 +438,18 @@ async fn claim(
         if st.phase() == crate::obs::Phase::Draining {
             return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server draining"));
         }
-        let result = jobs.claim_with_fence(&definitions, &c, false, |id, graphs| {
-            let hold = publication_authority(&st, &name, &p, false, None)?;
-            if st.phase() == crate::obs::Phase::Draining {
-                return Err(sparkles::Error::Cancelled);
-            }
-            Ok(submitter_writes(&st, &name, id, graphs).then_some(hold))
-        });
+        let result = jobs.claim_kind_with_fence(
+            &definitions,
+            &c,
+            sparkles::jobs::KIND_QUADS,
+            |id, graphs| {
+                let hold = publication_authority(&st, &name, &p, false, None)?;
+                if st.phase() == crate::obs::Phase::Draining {
+                    return Err(sparkles::Error::Cancelled);
+                }
+                Ok(submitter_writes(&st, &name, id, graphs).then_some(hold))
+            },
+        );
         if matches!(result, Err(sparkles::Error::Cancelled)) {
             return Err(err(StatusCode::SERVICE_UNAVAILABLE, "server draining"));
         }
@@ -929,10 +971,10 @@ pub fn delivery_outcome(
     }
     let can_write = |p: &Principal| delivery_write_access(p, name, &event.graphs);
     let authorized = durable_principal(st, event.sender.as_str())
-        .is_some_and(|p| can_write(&p) && delivery_read_access(&p, name).allows(&event.graphs))
+        .is_some_and(|p| can_write(&p) && delivery_read_access(&p, name).allows_event(event))
         && durable_principal(st, event.submitter.as_str()).is_some_and(|p| can_write(&p))
         && durable_principal(st, &event.destination.recipient)
-            .is_some_and(|p| delivery_read_access(&p, name).allows(&event.graphs));
+            .is_some_and(|p| delivery_read_access(&p, name).allows_event(event));
     if interrupted() {
         DeliveryOutcome::Release
     } else if authorized {
@@ -1022,12 +1064,15 @@ fn dispatch_batch(st: &Arc<AppState>, name: &str, jobs: &sparkles::jobs::Jobs) {
     }
 }
 
+mod analysis;
+
 pub fn spawn(st: &Arc<AppState>) {
     if st.read_only {
         return;
     }
     #[cfg(feature = "ontology")]
     classify::spawn(st);
+    analysis::spawn(st);
     let weak = Arc::downgrade(st);
     // Keep potentially expensive retained-history reads off the jobs ticker.
     // Each pass finishes before another starts and releases its worker on drain.
@@ -1207,6 +1252,211 @@ mod tests {
                 .any(|p| p["name"] == "cursor"
                     && p["in"] == "query"
                     && p["schema"]["type"] == "integer")
+        );
+    }
+
+    #[tokio::test]
+    async fn analysis_get_and_list_hide_runs_after_access_changes() {
+        use crate::auth::{Access, Grants, Scheme};
+        use sparkles::jobs::Definition;
+
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap(),
+        );
+        let ds = st.create("d", crate::state::DbType::Persistent).unwrap();
+        let jobs = ds.dataset.jobs();
+        let principal = |name: &str, level| {
+            Principal::new(
+                Kind::User,
+                name,
+                Scheme::Basic,
+                Access::of(Grants {
+                    datasets: vec![("d".into(), level)],
+                    ..Default::default()
+                }),
+            )
+        };
+        let alice = principal("alice", Level::Admin);
+        let bob = principal("bob", Level::Admin);
+        let owner = caller(&st, "d", &alice);
+        let configure = |p: &Principal| {
+            let mut settings = Settings {
+                enabled: true,
+                ..Default::default()
+            };
+            settings.definitions.insert(
+                "count".into(),
+                Definition::analysis(
+                    crate::evidence::principal_iri(p).as_str().into(),
+                    vec!["urn:g".into()],
+                ),
+            );
+            jobs.configure(&settings).unwrap();
+        };
+        configure(&alice);
+        jobs.submit(
+            &Submission::new("count", json!({"executor":{"kind":"count"}}), "private"),
+            &owner,
+        )
+        .unwrap();
+        let c = jobs.claim(&[], &owner).unwrap().unwrap();
+        let candidate = jobs
+            .compute_analysis(&c, &owner, &sparkles::task::Control::none())
+            .unwrap();
+        jobs.publish_analysis(&c, Uuid::new_v4(), &candidate, &owner)
+            .unwrap();
+        let check = async |p: Principal, visible: bool| {
+            let response = get_run(
+                State(st.clone()),
+                Path(("d".into(), c.run.to_string())),
+                Extension(p.clone()),
+            )
+            .await;
+            if visible {
+                assert!(response.ok().unwrap().0["analysis"].is_object());
+            } else {
+                assert!(matches!(response, Err(e) if e.0 == StatusCode::NOT_FOUND));
+            }
+            let page = list(
+                State(st.clone()),
+                Path("d".into()),
+                Query(ListQuery::default()),
+                Extension(p),
+            )
+            .await
+            .ok()
+            .unwrap()
+            .0;
+            assert_eq!(page["runs"].as_array().unwrap().len(), usize::from(visible));
+            assert!(page.get("nextCursor").is_none());
+        };
+        check(alice.clone(), true).await;
+        check(bob.clone(), false).await;
+        check(alice.clone().hiding_graphs(&["urn:g".into()]), false).await;
+        check(principal("alice", Level::Read), false).await;
+        configure(&bob);
+        check(alice, false).await;
+        check(bob, false).await;
+    }
+
+    #[tokio::test]
+    async fn an_admin_can_cancel_a_private_lease_without_inspecting_it() {
+        use sparkles::jobs::Definition;
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap(),
+        );
+        let ds = st.create("d", crate::state::DbType::Persistent).unwrap();
+        let jobs = ds.dataset.jobs();
+        let owner = Caller::admin(oxrdf::NamedNode::new_unchecked("urn:analyst"));
+        let mut settings = Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        settings.definitions.insert(
+            "private".into(),
+            Definition::analysis(owner.principal.as_str().into(), vec!["urn:private".into()]),
+        );
+        jobs.configure(&settings).unwrap();
+        jobs.submit(
+            &Submission::new("private", json!({"executor":{"kind":"count"}}), "private"),
+            &owner,
+        )
+        .unwrap();
+        let lease = jobs.claim(&[], &owner).unwrap().unwrap();
+        let admin = Principal::local();
+        let path = || Path(("d".into(), lease.run.to_string()));
+        let response = cancel(State(st.clone()), path(), Extension(admin.clone()))
+            .await
+            .ok()
+            .unwrap()
+            .0;
+        let doc = crate::openapi::build("test");
+        assert_eq!(
+            sparkles_openapi::mismatch(
+                &doc,
+                &doc["components"]["schemas"]["JobRun"],
+                &response,
+                "$"
+            ),
+            None
+        );
+        assert_eq!(response["id"], lease.run.to_string());
+        assert_eq!(response["state"], "cancelled");
+        for field in [
+            "definition",
+            "revision",
+            "kind",
+            "principal",
+            "payloadDigest",
+        ] {
+            assert_eq!(response[field], "");
+        }
+        for field in ["analysis", "attempt", "checkpoint", "publication", "reason"] {
+            assert!(response.get(field).is_none());
+        }
+        assert_eq!(response["inputs"], json!([]));
+        assert!(
+            matches!(get_run(State(st), path(), Extension(admin)).await, Err(e) if e.0 == StatusCode::NOT_FOUND)
+        );
+        assert!(
+            jobs.renew(lease.run, &lease.token, None, None, &owner)
+                .is_err()
+        );
+        let full = jobs.get(lease.run, &owner).unwrap().unwrap();
+        assert_eq!(full.state, RunState::Cancelled);
+        assert_eq!(full.definition, "private");
+        assert_eq!(json!(full)["attempt"]["state"], "cancelled");
+        assert!(ds.store.source_holds().unwrap().is_empty());
+    }
+
+    #[test]
+    fn analysis_kind_is_private_and_its_run_matches_the_wire_contract() {
+        use sparkles::jobs::{Definition, KIND_ANALYSIS};
+        let ds = sparkles::Dataset::memory();
+        let jobs = ds.jobs();
+        let owner = Caller::admin(crate::evidence::principal_iri(&Principal::local()));
+        let mut settings = Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        settings.definitions.insert(
+            "count".into(),
+            Definition::analysis(owner.principal.as_str().into(), vec!["urn:scope".into()]),
+        );
+        let status = settings_json(jobs.configure(&settings).unwrap());
+        let doc = crate::openapi::build("test");
+        assert_eq!(
+            sparkles_openapi::mismatch(
+                &doc,
+                &doc["components"]["schemas"]["JobsSettingsStatus"],
+                &status,
+                "$"
+            ),
+            None
+        );
+        assert!(matches!(generic_claim_definitions(&jobs, &[]), Ok(None)));
+        assert!(generic_claim_definitions(&jobs, &["count".into()]).is_err());
+        jobs.submit(
+            &Submission::new("count", json!({"executor":{"kind":"count"}}), "start"),
+            &owner,
+        )
+        .unwrap();
+        let c = jobs
+            .claim_kind_with_fence(&[], &owner, KIND_ANALYSIS, |_, _| Ok(Some(())))
+            .unwrap()
+            .unwrap();
+        let candidate = jobs
+            .compute_analysis(&c, &owner, &sparkles::task::Control::none())
+            .unwrap();
+        jobs.publish_analysis(&c, Uuid::new_v4(), &candidate, &owner)
+            .unwrap();
+        let mut run = json!(jobs.get(c.run, &owner).unwrap().unwrap());
+        run["analysis"] = json!(jobs.analysis_status(c.run, &owner).unwrap().unwrap());
+        assert_eq!(
+            sparkles_openapi::mismatch(&doc, &doc["components"]["schemas"]["JobRun"], &run, "$"),
+            None
         );
     }
 }

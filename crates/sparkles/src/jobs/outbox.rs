@@ -36,6 +36,16 @@ pub enum DeliveryReadAccess {
 }
 
 impl DeliveryReadAccess {
+    /// A graph grant alone cannot establish access to the evidence that
+    /// supports every row contributing to a projection count.
+    pub fn allows_event(&self, event: &DeliveryEvent) -> bool {
+        if event.requires_unrestricted_read {
+            matches!(self, Self::All)
+        } else {
+            self.allows(&event.graphs)
+        }
+    }
+
     pub fn allows(&self, graphs: &[String]) -> bool {
         match self {
             Self::Denied => false,
@@ -108,6 +118,7 @@ pub struct DeliveryEvent {
     pub payload: Box<RawValue>,
     pub destination: Destination,
     pub graphs: Vec<String>,
+    requires_unrestricted_read: bool,
     pub submitter: NamedNode,
     pub sender: NamedNode,
     pub expires_at: std::time::Instant,
@@ -721,7 +732,20 @@ impl Jobs {
             self.runtime().revoke_through(r.view.id, r.view.attempts);
             return Ok(None);
         }
-        let graphs = settings.definitions[&r.definition].graphs.clone();
+        let def = &settings.definitions[&r.definition];
+        let graphs = def.graphs.clone();
+        // The revision checked above binds the kind. A later change of
+        // evidence roles must not make an old transition less restricted.
+        let requires_unrestricted_read = if def.kind == super::KIND_ANALYSIS {
+            let m = super::analysis::manifest(&base, r.view.run)?;
+            let evidence = crate::evidence::settings(&self.ds)?;
+            evidence.revision != m.registry_revision
+                || graphs
+                    .iter()
+                    .any(|g| evidence.settings.projections.contains(g))
+        } else {
+            false
+        };
         let payload_key = key(PAYLOAD_PREFIX, r.view.id);
         let payload: Payload = ledger::decode(
             &payload_key,
@@ -743,6 +767,7 @@ impl Jobs {
             payload: payload.value,
             destination,
             graphs,
+            requires_unrestricted_read,
             submitter: r.submitter,
             sender: r.sender,
             expires_at,

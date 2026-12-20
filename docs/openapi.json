@@ -17856,6 +17856,11 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#durable-jobs"
         },
         "properties": {
+          "analysis": {
+            "additionalProperties": true,
+            "description": "Only the defining administrator with unrestricted input access receives the private manifest, assessment and checked freshness on a single run read.",
+            "type": "object"
+          },
           "attempt": {
             "$ref": "#/components/schemas/JobAttempt"
           },
@@ -18132,16 +18137,17 @@
                   "type": "boolean"
                 },
                 "graphs": {
-                  "description": "The named graphs a publication may change.",
+                  "description": "These graphs declare analysis inputs or bound the graphs a quad publication may change.",
                   "items": {
                     "type": "string"
                   },
                   "type": "array"
                 },
                 "kind": {
-                  "description": "The registered kind. `quads` publishes bounded insert and delete quads into the definition's graphs.",
+                  "description": "The `analysis` kind publishes private full recomputations. The `quads` kind publishes bounded inserts and deletes.",
                   "enum": [
-                    "quads"
+                    "quads",
+                    "analysis"
                   ],
                   "type": "string"
                 },

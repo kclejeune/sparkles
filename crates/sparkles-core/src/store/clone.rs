@@ -375,9 +375,8 @@ impl Store {
                 .managed
                 .iter()
                 .find(|(name, _)| *name == crate::jobs::FILE)
-                && crate::jobs::settings_need_delivery_reader(bytes)
             {
-                commit::require_reader(dir, crate::jobs::DELIVERY_READER)?;
+                commit::require_reader(dir, crate::jobs::settings_reader(bytes))?;
             }
             for (name, bytes) in &cap.managed {
                 write_atomic(&dir.join(name), bytes)?;

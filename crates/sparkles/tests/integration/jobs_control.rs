@@ -146,3 +146,585 @@ fn a15_control_transactions_leave_every_business_surface_unchanged() {
         .unwrap();
     assert_eq!(runs.len(), 3);
 }
+
+mod analysis {
+    use super::*;
+    use sparkles::jobs::analysis::{Conclusion, Executor, Freshness, Plan};
+    use sparkles::jobs::{Claimed, Jobs};
+    use sparkles::task::Control;
+    use uuid::Uuid;
+
+    fn owner() -> Caller {
+        Caller::admin(NamedNode::new_unchecked("urn:analyst"))
+    }
+
+    fn configure(ds: &Dataset) {
+        let mut settings = Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        settings.definitions.insert(
+            "inventory".into(),
+            Definition::analysis("urn:analyst".into(), vec![G.into()]),
+        );
+        ds.jobs().configure(&settings).unwrap();
+    }
+
+    fn plan() -> Plan {
+        Plan {
+            executor: Executor::Count {
+                predicate: Some("urn:p".into()),
+            },
+            automatic: true,
+            valid_for_ms: None,
+            destination: None,
+        }
+    }
+
+    fn claim(jobs: &Jobs, key: &str) -> Claimed {
+        let submitted = jobs
+            .submit_analysis("inventory", &plan(), key, &owner())
+            .unwrap();
+        let claim = jobs.claim(&[], &owner()).unwrap().unwrap();
+        assert_eq!(claim.run, submitted.run);
+        claim
+    }
+
+    #[test]
+    fn generic_inspection_requires_current_unrestricted_analysis_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        let c = claim(&jobs, "private");
+        let prepared = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        let operation = Uuid::new_v4();
+        jobs.publish_analysis(&c, operation, &prepared, &owner())
+            .unwrap();
+        let check = |who: &Caller, visible| {
+            assert_eq!(jobs.get(c.run, who).unwrap().is_some(), visible);
+            assert_eq!(jobs.payload(c.run, who).unwrap().is_some(), visible);
+            assert_eq!(jobs.analysis_status(c.run, who).unwrap().is_some(), visible);
+            assert_eq!(
+                jobs.list(&Default::default(), who).unwrap().len(),
+                usize::from(visible)
+            );
+        };
+        check(&owner(), true);
+        let other = Caller::admin(NamedNode::new_unchecked("urn:other"));
+        check(&other, false);
+        check(&Caller::user(owner().principal), false);
+        let mut restricted = owner();
+        restricted.read = crate::common::evidence::read_graphs_write_all(&[G]);
+        check(&restricted, false);
+        let mut settings = jobs.settings().unwrap().settings;
+        settings.definitions.insert(
+            "inventory".into(),
+            Definition::analysis("urn:other".into(), vec![G.into()]),
+        );
+        jobs.configure(&settings).unwrap();
+        assert!(
+            jobs.publish_analysis(&c, operation, &prepared, &owner())
+                .is_err()
+        );
+        check(&owner(), false);
+        check(&other, false);
+    }
+
+    #[test]
+    fn cancellation_outlives_private_analysis_inspection_rights() {
+        let other = Caller::admin(NamedNode::new_unchecked("urn:other"));
+        let mut restricted = owner();
+        restricted.read = crate::common::evidence::read_graphs_write_all(&[G]);
+        // The new administrator can cancel after reassignment or removal.
+        // The original submitter can still cancel after losing privileges.
+        for (definition_owner, caller) in [
+            (Some(other.clone()), other.clone()),
+            (None, other),
+            (Some(owner()), Caller::user(owner().principal)),
+            (Some(owner()), restricted),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ds = Dataset::open(dir.path()).unwrap();
+            configure(&ds);
+            let jobs = ds.jobs();
+            let id = jobs
+                .submit_analysis("inventory", &plan(), "private", &owner())
+                .unwrap()
+                .run;
+            let mut settings = jobs.settings().unwrap().settings;
+            settings.definitions.clear();
+            if let Some(principal) = &definition_owner {
+                settings.definitions.insert(
+                    "inventory".into(),
+                    Definition::analysis(principal.principal.as_str().into(), vec![G.into()]),
+                );
+            }
+            jobs.configure(&settings).unwrap();
+            let stranger = Caller::user(NamedNode::new_unchecked("urn:stranger"));
+            assert!(matches!(
+                jobs.cancel(id, &stranger),
+                Err(sparkles::Error::NotFound(_))
+            ));
+            assert!(jobs.get(id, &caller).unwrap().is_none());
+            assert!(jobs.payload(id, &caller).unwrap().is_none());
+            assert_eq!(ds.store().source_holds().unwrap()[0].id, id);
+            let receipt = jobs.cancel(id, &caller).unwrap();
+            assert_eq!(
+                serde_json::to_value(receipt).unwrap(),
+                serde_json::json!({
+                    "id": id, "state": "cancelled", "definition": "", "revision": "", "kind": "",
+                    "kindVersion": 0, "principal": "", "version": 0, "attempts": 0, "generation": 0,
+                    "submittedMs": 0, "submittedCommit": 0, "payloadDigest": "", "operation": Uuid::nil(),
+                    "inputs": []
+                })
+            );
+            assert!(jobs.get(id, &caller).unwrap().is_none());
+            assert!(jobs.payload(id, &caller).unwrap().is_none());
+            assert!(jobs.analysis_status(id, &caller).unwrap().is_none());
+            assert!(ds.store().source_holds().unwrap().is_empty());
+            assert!(matches!(
+                jobs.cancel(id, &caller),
+                Err(sparkles::Error::Conflict(_))
+            ));
+            settings.enabled = false;
+            jobs.configure(&settings).unwrap();
+            let next = definition_owner.unwrap_or_else(owner);
+            settings.enabled = true;
+            settings.definitions.insert(
+                "inventory".into(),
+                Definition::analysis(next.principal.as_str().into(), vec![G.into()]),
+            );
+            jobs.configure(&settings).unwrap();
+            let fresh = jobs
+                .submit_analysis("inventory", &plan(), "new", &next)
+                .unwrap();
+            assert_ne!(id, fresh.run);
+            assert_eq!(ds.store().source_holds().unwrap()[0].id, fresh.run);
+            let full = jobs.cancel(fresh.run, &next).unwrap();
+            assert_eq!(full, jobs.get(fresh.run, &next).unwrap().unwrap());
+        }
+    }
+
+    #[test]
+    fn retry_cannot_transfer_an_analysis_plan_to_a_replacement_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        let id = jobs
+            .submit_analysis("inventory", &plan(), "first", &owner())
+            .unwrap()
+            .run;
+        let payload = jobs.payload(id, &owner()).unwrap().unwrap();
+        jobs.cancel(id, &owner()).unwrap();
+        let retry = jobs.retry(id, "compatible", &owner()).unwrap();
+        jobs.cancel(retry.run, &owner()).unwrap();
+        let mut settings = jobs.settings().unwrap().settings;
+        for def in [
+            Definition::analysis("urn:analyst".into(), vec!["urn:changed".into()]),
+            Definition::quads(vec![G.into()]),
+        ] {
+            settings.definitions.insert("inventory".into(), def);
+            jobs.configure(&settings).unwrap();
+            assert!(jobs.retry(id, "incompatible", &owner()).is_err());
+            let mut direct = Submission::new("inventory", payload.clone(), "direct");
+            direct.retry_of = Some(id);
+            assert!(jobs.submit(&direct, &owner()).is_err());
+            assert!(jobs.claim(&[], &owner()).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn negative_results_reconcile_and_replay_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = {
+            let ds = Dataset::open(dir.path()).unwrap();
+            configure(&ds);
+            let jobs = ds.jobs();
+            let c = claim(&jobs, "absent");
+            let prepared = jobs
+                .compute_analysis(&c, &owner(), &Control::none())
+                .unwrap();
+            assert!(
+                jobs.publish(c.run, &c.token, &Publication::new(Uuid::new_v4()), &owner())
+                    .is_err()
+            );
+            jobs.renew(c.run, &c.token, None, None, &owner()).unwrap();
+            ds.update("INSERT DATA { GRAPH <urn:other> { <urn:s> <urn:p> 1 } }")
+                .unwrap();
+            let op = Uuid::new_v4();
+            let r = jobs.publish_analysis(&c, op, &prepared, &owner()).unwrap();
+            assert!(!r.committed);
+            let status = jobs.analysis("inventory", &owner()).unwrap().unwrap();
+            assert_eq!(status.freshness, Freshness::Current);
+            assert!(status.checked_commit > status.manifest.commit);
+            assert_eq!(
+                status.assessment.unwrap().conclusion,
+                Conclusion::Count { value: 0 }
+            );
+            assert!(
+                jobs.analysis(
+                    "inventory",
+                    &Caller::admin(NamedNode::new_unchecked("urn:other"))
+                )
+                .unwrap()
+                .is_none()
+            );
+            let mut restricted = owner();
+            restricted.read = Some(std::sync::Arc::new(sparkles::access::GraphAccess::all()));
+            assert!(jobs.analysis("inventory", &restricted).unwrap().is_none());
+            business(&ds, 1);
+            assert_eq!(
+                jobs.analysis("inventory", &owner())
+                    .unwrap()
+                    .unwrap()
+                    .freshness,
+                Freshness::Stale
+            );
+            assert!(
+                jobs.publish_analysis(&c, op, &prepared, &owner())
+                    .unwrap()
+                    .replayed
+            );
+            assert!(
+                jobs.submit_analysis("inventory", &plan(), "absent", &owner())
+                    .unwrap()
+                    .replayed
+            );
+            c.run
+        };
+        let ds = Dataset::open(dir.path()).unwrap();
+        let jobs = ds.jobs();
+        assert_eq!(
+            jobs.analysis("inventory", &owner())
+                .unwrap()
+                .unwrap()
+                .freshness,
+            Freshness::Stale
+        );
+        let refresh = jobs
+            .reconcile_analysis("inventory", &owner())
+            .unwrap()
+            .unwrap();
+        assert!(
+            jobs.reconcile_analysis("inventory", &owner())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            jobs.claim_kind_with_fence(&[], &owner(), sparkles::jobs::KIND_QUADS, |_, _| Ok(Some(
+                ()
+            )))
+            .unwrap()
+            .is_none()
+        );
+        let c = jobs
+            .claim_kind_with_fence(&[], &owner(), sparkles::jobs::KIND_ANALYSIS, |_, _| {
+                Ok(Some(()))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.run, refresh.run);
+        let prepared = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        jobs.publish_analysis(&c, Uuid::new_v4(), &prepared, &owner())
+            .unwrap();
+        let status = jobs.analysis("inventory", &owner()).unwrap().unwrap();
+        assert_eq!(
+            status.assessment.unwrap().conclusion,
+            Conclusion::Count { value: 1 }
+        );
+        assert_eq!(status.manifest.previous, Some(run));
+        assert_eq!(
+            jobs.analysis_status(run, &owner())
+                .unwrap()
+                .unwrap()
+                .freshness,
+            Freshness::Superseded
+        );
+    }
+
+    #[test]
+    fn input_race_and_authority_refusal_leave_no_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        let c = claim(&jobs, "run");
+        let prepared = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        let op = Uuid::new_v4();
+        assert!(
+            jobs.publish_analysis_with_fence(&c, op, &prepared, &owner(), || Err::<(), _>(
+                sparkles::Error::Cancelled
+            ))
+            .is_err()
+        );
+        assert!(jobs.analysis("inventory", &owner()).unwrap().is_none());
+        business(&ds, 2);
+        let err = jobs
+            .publish_analysis(&c, op, &prepared, &owner())
+            .unwrap_err();
+        assert!(err.to_string().contains("analysis-input-unverified"));
+        assert!(jobs.analysis("inventory", &owner()).unwrap().is_none());
+        assert!(
+            jobs.get(c.run, &owner())
+                .unwrap()
+                .unwrap()
+                .publication
+                .is_none()
+        );
+    }
+
+    fn enable_transitions(jobs: &Jobs, graph: &str) {
+        let mut settings = jobs.settings().unwrap().settings;
+        settings.definitions.insert(
+            "inventory".into(),
+            Definition::analysis("urn:analyst".into(), vec![graph.into()]),
+        );
+        settings.profile = sparkles::jobs::DELIVERY_PROFILE;
+        settings.destinations.insert(
+            "sink".into(),
+            sparkles::jobs::Destination {
+                channel: "webhook".into(),
+                recipient: "urn:recipient".into(),
+                definitions: vec!["inventory".into()],
+            },
+        );
+        jobs.configure(&settings).unwrap();
+    }
+
+    #[test]
+    fn projection_count_transition_requires_access_to_supports() {
+        use crate::common::evidence::{
+            CLAIMS, OUTPUT, affected, all, claim_batch, decision, iri, persistent_with_history,
+            propose_all, read_graphs_write_all, record_of, review_at_head, standard_settings,
+        };
+        use sparkles::evidence::{Disposition, Polarity, ProposeOptions, ReviewOptions};
+        use sparkles::jobs::DeliveryReadAccess;
+        let (_dir, ds) = persistent_with_history(Some(&standard_settings(1)));
+        let input = claim_batch(
+            "source",
+            "first",
+            affected(),
+            Polarity::Positive,
+            "urn:author",
+            "content",
+            None,
+        );
+        let mut options = ProposeOptions::new(iri("urn:importer"));
+        options.proposal_graph = Some(iri(CLAIMS));
+        let target = record_of(&propose_all(&ds, &input, &options).unwrap(), "claim");
+        review_at_head(
+            &ds,
+            "main",
+            1,
+            &[decision("accept", &target, Disposition::Accepted, None)],
+            &ReviewOptions::new(iri("urn:principal:reviewer")),
+            all(),
+        )
+        .unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        enable_transitions(&jobs, OUTPUT);
+        let mut p = plan();
+        p.executor = Executor::Count { predicate: None };
+        p.destination = Some("sink".into());
+        jobs.submit_analysis("inventory", &p, "projection", &owner())
+            .unwrap();
+        let c = jobs.claim(&[], &owner()).unwrap().unwrap();
+        let candidate = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        jobs.publish_analysis(&c, Uuid::new_v4(), &candidate, &owner())
+            .unwrap();
+        let delivery = jobs.claim_delivery(&owner()).unwrap().unwrap();
+        let event = jobs.delivery_event(&delivery, &owner()).unwrap().unwrap();
+        let scoped = DeliveryReadAccess::Graphs(read_graphs_write_all(&[OUTPUT]).unwrap());
+        assert!(scoped.allows(&event.graphs));
+        assert!(!scoped.allows_event(&event));
+        assert!(DeliveryReadAccess::All.allows_event(&event));
+    }
+
+    #[test]
+    fn transition_delivery_is_atomic_and_unchanged_recomputation_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        enable_transitions(&jobs, G);
+        let mut p = plan();
+        p.destination = Some("sink".into());
+        let publish = |key| {
+            jobs.submit_analysis("inventory", &p, key, &owner())
+                .unwrap();
+            let c = jobs.claim(&[], &owner()).unwrap().unwrap();
+            let prepared = jobs
+                .compute_analysis(&c, &owner(), &Control::none())
+                .unwrap();
+            let op = Uuid::new_v4();
+            jobs.publish_analysis(&c, op, &prepared, &owner()).unwrap();
+            assert!(
+                jobs.publish_analysis(&c, op, &prepared, &owner())
+                    .unwrap()
+                    .replayed
+            );
+        };
+        publish("first");
+        publish("same");
+        assert_eq!(jobs.deliveries(None, 100, &owner()).unwrap().len(), 1);
+        business(&ds, 1);
+        publish("changed");
+        assert_eq!(jobs.deliveries(None, 100, &owner()).unwrap().len(), 2);
+        let delivery = jobs.claim_delivery(&owner()).unwrap().unwrap();
+        let event = jobs.delivery_event(&delivery, &owner()).unwrap().unwrap();
+        let scoped = sparkles::jobs::DeliveryReadAccess::Graphs(
+            crate::common::evidence::read_graphs_write_all(&[G]).unwrap(),
+        );
+        assert!(scoped.allows_event(&event));
+    }
+
+    #[test]
+    fn a_lost_pin_and_inference_inputs_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        let c = claim(&jobs, "original");
+        let prepared = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        ds.store()
+            .release_holds(sparkles::managed::OwnerKind::Jobs, &[c.run])
+            .unwrap();
+        assert!(
+            jobs.publish_analysis(&c, Uuid::new_v4(), &prepared, &owner())
+                .unwrap_err()
+                .to_string()
+                .contains("analysis-input-unverified")
+        );
+        assert!(jobs.analysis("inventory", &owner()).unwrap().is_none());
+        let failure = sparkles::jobs::Failure {
+            transient: false,
+            reason: sparkles::jobs::analysis::LOST_PIN.into(),
+            retry_after_ms: None,
+        };
+        jobs.fail(c.run, &c.token, &failure, None, &owner())
+            .unwrap();
+        assert!(
+            jobs.reconcile_analysis("inventory", &owner())
+                .unwrap()
+                .is_some()
+        );
+        let mut settings = jobs.settings().unwrap().settings;
+        settings.definitions.insert(
+            "inferences".into(),
+            Definition::analysis(
+                "urn:analyst".into(),
+                vec![sparkles::access::triples::INFERRED_GRAPH.into()],
+            ),
+        );
+        jobs.configure(&settings).unwrap();
+        assert!(
+            jobs.submit_analysis("inferences", &plan(), "stale", &owner())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn expiry_is_checked_before_the_timer_runs_and_survives_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let (expires, run) = {
+            let ds = Dataset::open(dir.path()).unwrap();
+            configure(&ds);
+            let jobs = ds.jobs();
+            let mut timed = plan();
+            timed.valid_for_ms = Some(1000);
+            jobs.submit_analysis("inventory", &timed, "deadline", &owner())
+                .unwrap();
+            let c = jobs.claim(&[], &owner()).unwrap().unwrap();
+            let candidate = jobs
+                .compute_analysis(&c, &owner(), &Control::none())
+                .unwrap();
+            jobs.publish_analysis(&c, Uuid::new_v4(), &candidate, &owner())
+                .unwrap();
+            let status = jobs.analysis("inventory", &owner()).unwrap().unwrap();
+            assert_eq!(status.freshness, Freshness::Current);
+            (status.manifest.expires_ms.unwrap(), c.run)
+        };
+        let deadline = std::time::UNIX_EPOCH + std::time::Duration::from_millis(expires as u64);
+        if let Ok(delay) = deadline.duration_since(std::time::SystemTime::now()) {
+            std::thread::sleep(delay);
+        }
+        let ds = Dataset::open(dir.path()).unwrap();
+        let jobs = ds.jobs();
+        assert_eq!(
+            jobs.analysis("inventory", &owner())
+                .unwrap()
+                .unwrap()
+                .freshness,
+            Freshness::Stale
+        );
+        let next = jobs
+            .reconcile_analysis("inventory", &owner())
+            .unwrap()
+            .unwrap();
+        assert_ne!(next.run, run);
+        assert_eq!(
+            jobs.analysis_status(next.run, &owner())
+                .unwrap()
+                .unwrap()
+                .manifest
+                .previous,
+            Some(run)
+        );
+    }
+
+    #[test]
+    fn a_change_window_beyond_the_proof_budget_cannot_advance_the_frontier() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        configure(&ds);
+        let jobs = ds.jobs();
+        let c = claim(&jobs, "baseline");
+        let result = jobs
+            .compute_analysis(&c, &owner(), &Control::none())
+            .unwrap();
+        jobs.publish_analysis(&c, Uuid::new_v4(), &result, &owner())
+            .unwrap();
+        for n in 0..129 {
+            ds.update(&format!(
+                "INSERT DATA {{ GRAPH <urn:other> {{ <urn:s> <urn:p> {n} }} }}"
+            ))
+            .unwrap();
+        }
+        let lagged = jobs.analysis("inventory", &owner()).unwrap().unwrap();
+        assert_eq!(lagged.freshness, Freshness::Unknown);
+        assert_eq!(lagged.checked_commit, lagged.manifest.commit);
+        let refresh = jobs
+            .reconcile_analysis("inventory", &owner())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            jobs.analysis_status(refresh.run, &owner())
+                .unwrap()
+                .unwrap()
+                .manifest
+                .commit,
+            lagged.head
+        );
+        assert_eq!(
+            jobs.analysis("inventory", &owner())
+                .unwrap()
+                .unwrap()
+                .manifest
+                .run,
+            c.run
+        );
+    }
+}

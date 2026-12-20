@@ -128,7 +128,7 @@ impl Store {
             )));
         }
         match self.managed_root() {
-            Some(root) if reader == crate::jobs::DELIVERY_READER => {
+            Some(root) if reader >= crate::jobs::DELIVERY_READER => {
                 crate::commit::require_reader_with_history(
                     &root,
                     reader,

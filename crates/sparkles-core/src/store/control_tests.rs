@@ -829,12 +829,16 @@ fn quad_only_commit_with_unused_control_capability_and_message() {
 }
 
 #[test]
-fn phase_two_jobs_require_reader_twelve_on_open_and_restore() {
-    for source in ["settings", "delivery", "schedule"] {
+fn jobs_require_compatible_readers_on_open_and_restore() {
+    for source in ["settings", "delivery", "schedule", "analysis"] {
         let (_dir, root, store) = setup();
-        store
-            .require_dataset_reader(crate::jobs::DELIVERY_READER)
-            .unwrap();
+        let required = if source == "analysis" {
+            crate::jobs::ANALYSIS_READER
+        } else {
+            crate::jobs::DELIVERY_READER
+        };
+        let diagnostic = format!("require minimumReader {required}");
+        store.require_dataset_reader(required).unwrap();
         let key = format!("jobs/{source}/record");
         if source == "settings" {
             let settings = crate::jobs::Settings {
@@ -869,14 +873,18 @@ fn phase_two_jobs_require_reader_twelve_on_open_and_restore() {
         let path = root.join("dataset.json");
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        manifest["minimumReader"] = serde_json::json!(crate::jobs::READER);
-        manifest
-            .as_object_mut()
-            .unwrap()
-            .remove("configurationRequirement");
+        if source == "analysis" {
+            manifest["minimumReader"] = serde_json::json!(crate::jobs::DELIVERY_READER);
+        } else {
+            manifest["minimumReader"] = serde_json::json!(crate::jobs::READER);
+            manifest
+                .as_object_mut()
+                .unwrap()
+                .remove("configurationRequirement");
+        }
         std::fs::write(path, manifest.to_string()).unwrap();
         assert!(
-            matches!(open(&root), Err(Error::Corrupt(message)) if message.contains("require minimumReader 12")),
+            matches!(open(&root), Err(Error::Corrupt(message)) if message.contains(&diagnostic)),
             "{source}"
         );
 
@@ -887,7 +895,7 @@ fn phase_two_jobs_require_reader_twelve_on_open_and_restore() {
         )
         .unwrap();
         assert!(
-            matches!(control::check_restored(&root, true, dataset, commit), Err(Error::Corrupt(message)) if message.contains("require minimumReader 12")),
+            matches!(control::check_restored(&root, true, dataset, commit), Err(Error::Corrupt(message)) if message.contains(&diagnostic)),
             "{source}"
         );
     }

@@ -101,7 +101,10 @@ pub(crate) fn run_cli(args: &[String]) -> Result<Vec<u8>, Failure> {
             if decoded > limits.decoded {
                 return Err(Failure::ReplayLimit);
             }
-            charges.push(operation.charge(n * 3 + 64)?);
+            charges.push(operation.charge(n + 64)?);
+            bytes
+                .try_reserve_exact(n)
+                .map_err(|_| Failure::ReplayLimit)?;
             bytes.extend_from_slice(&block[..n]);
         }
         backing.push((bytes, format));
@@ -110,7 +113,9 @@ pub(crate) fn run_cli(args: &[String]) -> Result<Vec<u8>, Failure> {
         .iter()
         .map(|(bytes, format)| (bytes.as_slice(), *format))
         .collect();
-    let graph = Graph::load_documents(&documents, &operation)?;
+    let graph = Graph::parse_charged(&documents, &operation)?;
+    drop(backing);
+    drop(charges);
     let mut retained = RetainedSources::default();
     for (revision, path) in sources {
         operation.check()?;

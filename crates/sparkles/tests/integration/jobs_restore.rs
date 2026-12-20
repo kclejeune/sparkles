@@ -655,3 +655,140 @@ fn phase_two_restore_holds_outbox_and_schedules_and_clones_start_empty() {
     assert!(clone.deliveries(None, 100, &admin()).unwrap().is_empty());
     assert!(clone.recurring(&admin()).unwrap().is_empty());
 }
+
+fn restore_analysis(cat: &Catalog, source: &Dataset) -> Dataset {
+    let repo = cat.repositories().unwrap().open("local").unwrap();
+    source
+        .backups(&repo)
+        .create_with(
+            &CreateOptions {
+                name: "analysis".into(),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    cat.restore(
+        &repo,
+        "analysis",
+        &RestoreRequest {
+            target: Some("restored".into()),
+            ..Default::default()
+        },
+        &Default::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_paused_analysis_can_be_cancelled_after_a_change_of_dataset_identity() {
+    let (_dir, cat, source, _copy, _, _) = restored();
+    let owner = admin();
+    let mut settings = source.jobs().settings().unwrap().settings;
+    settings.definitions.insert(
+        "private".into(),
+        Definition::analysis(owner.principal.as_str().into(), vec!["urn:g".into()]),
+    );
+    source.jobs().configure(&settings).unwrap();
+    let submission = |key| {
+        Submission::new(
+            "private",
+            serde_json::json!({"executor":{"kind":"count"}}),
+            key,
+        )
+    };
+    let old = source
+        .jobs()
+        .submit(&submission("origin"), &owner)
+        .unwrap()
+        .run;
+    assert_eq!(source.store().source_holds().unwrap()[0].id, old);
+    let target = restore_analysis(&cat, &source);
+    assert_ne!(target.dataset_id(), source.dataset_id());
+    let jobs = target.jobs();
+    jobs.recover().unwrap();
+    let recovery = || jobs.resume(&[], &owner).unwrap().recovery.unwrap();
+    let before = recovery();
+    assert!(jobs.get(old, &owner).unwrap().is_none());
+    let receipt = jobs.cancel(old, &owner).unwrap();
+    assert_eq!((receipt.id, receipt.state), (old, State::Cancelled));
+    assert!(receipt.payload_digest.is_empty() && receipt.inputs.is_empty());
+    assert!(jobs.payload(old, &owner).unwrap().is_none());
+    let after = recovery();
+    assert_eq!(before.paused, after.paused + 1);
+    assert_eq!(after.cancelled, before.cancelled + 1);
+    assert!(target.store().source_holds().unwrap().is_empty());
+    let fresh = jobs.submit(&submission("local"), &owner).unwrap();
+    assert_eq!(fresh.state, State::Queued);
+    assert_eq!(target.store().source_holds().unwrap()[0].id, fresh.run);
+    // Cancelling the restored run must not release the live source's pin.
+    assert_eq!(source.store().source_holds().unwrap()[0].id, old);
+    source.jobs().cancel(old, &owner).unwrap();
+    assert!(source.store().source_holds().unwrap().is_empty());
+}
+
+#[test]
+fn restored_analysis_needs_a_new_local_pin_before_it_can_be_current() {
+    use sparkles::jobs::analysis::{Executor, Freshness, Plan};
+    use sparkles::task::Control;
+    let (_dir, cat, source, _copy, _runs, _) = restored();
+    let owner = admin();
+    let jobs = source.jobs();
+    let mut settings = jobs.settings().unwrap().settings;
+    settings.definitions.insert(
+        "inventory".into(),
+        Definition::analysis(owner.principal.as_str().into(), vec!["urn:g".into()]),
+    );
+    jobs.configure(&settings).unwrap();
+    let plan = Plan {
+        executor: Executor::Count { predicate: None },
+        automatic: true,
+        valid_for_ms: None,
+        destination: None,
+    };
+    let publish = |ds: &Dataset, key| {
+        let jobs = ds.jobs();
+        jobs.submit_analysis("inventory", &plan, key, &owner)
+            .unwrap();
+        let c = jobs.claim(&["inventory".into()], &owner).unwrap().unwrap();
+        let result = jobs.compute_analysis(&c, &owner, &Control::none()).unwrap();
+        jobs.publish_analysis(&c, uuid::Uuid::new_v4(), &result, &owner)
+            .unwrap();
+        let status = jobs.analysis("inventory", &owner).unwrap().unwrap();
+        assert_eq!(status.freshness, Freshness::Current);
+        status.manifest.run
+    };
+    let origin = publish(&source, "origin");
+    let mut removed = settings.clone();
+    removed.definitions.remove("inventory");
+    jobs.configure(&removed).unwrap();
+    let check_reader = |ds: &Dataset| {
+        let versions = sparkles::commit::read_dataset_versions(ds.store().root().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            versions.minimum_reader,
+            sparkles_core::jobs::ANALYSIS_READER
+        );
+    };
+    check_reader(&source);
+    let target = restore_analysis(&cat, &source);
+    check_reader(&target);
+    target.jobs().recover().unwrap();
+    target.jobs().configure(&settings).unwrap();
+    assert!(
+        target
+            .jobs()
+            .analysis_status(origin, &owner)
+            .unwrap()
+            .is_none_or(|s| s.freshness == Freshness::Unknown)
+    );
+    assert!(
+        target
+            .jobs()
+            .reconcile_analysis("inventory", &owner)
+            .unwrap()
+            .is_none()
+    );
+    assert_ne!(origin, publish(&target, "local"));
+}

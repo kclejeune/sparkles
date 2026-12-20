@@ -142,10 +142,10 @@ fn jobs(put: &mut dyn FnMut(&str, J)) {
             *"definitions": strings(),
         }) => "Application delivery destinations. Requires profile 2.",
         "definitions": map_of(closed_schema! {
-            *"kind": string_enum(&["quads"]) => "The registered kind. `quads` publishes bounded insert and delete quads into the definition's graphs.",
+            *"kind": string_enum(&["quads", "analysis"]) => "The `analysis` kind publishes private full recomputations. The `quads` kind publishes bounded inserts and deletes.",
             "version": int() => "The kind's version. Default 1.",
             "enabled": boolean() => "A disabled definition takes no claims. Default true.",
-            "graphs": strings() => "The named graphs a publication may change.",
+            "graphs": strings() => "These graphs declare analysis inputs or bound the graphs a quad publication may change.",
             "workers": strings() => "The principal IRIs that may claim runs. Empty admits every principal with `write`.",
             "submitters": strings() => "The principal IRIs that may submit runs. Empty admits every principal with `write`.",
             "attempts": int() => "Default 8.",
@@ -223,6 +223,7 @@ fn jobs(put: &mut dyn FnMut(&str, J)) {
         "nextEligibleMs": ms("When a `retry-wait` run may be claimed again."),
         "reason": string() => "Why the run failed or was cancelled, redacted.",
         "retryOf": id("The terminal run this one retries."),
+        "analysis": any_object("Only the defining administrator with unrestricted input access receives the private manifest, assessment and checked freshness on a single run read."),
         "attempt": sref("JobAttempt"),
         "publication": sref("JobPublication"),
     }};
