@@ -143,6 +143,8 @@ pub struct QueryOptions {
     /// preparation of a guarded query's read view. Exceeding this limit
     /// returns [`Error::BudgetExceeded`]. `None` sets no local byte limit.
     pub max_memory_bytes: Option<u64>,
+    /// Maximum terminology triples in an ontology read. None uses the F21 default.
+    pub max_ontology_triples: Option<usize>,
     /// The query's reservation in a server-wide memory pool (see [`pool`]). The server
     /// admits the request and passes the grant it got, and the query grows and shrinks
     /// it with its charges. An update's WHERE clauses share it, one at a time.
@@ -243,6 +245,9 @@ pub struct QueryOptions {
     /// Omit the materialized inference graph from a default union. Explicit
     /// GRAPH and FROM selections still follow the caller's graph permissions.
     pub exclude_inferred_from_union: bool,
+    /// Exclude materialized inferences from all graphs of an asserted-only
+    /// search before ranking. Absent inferred IRIs leave the view unchanged.
+    pub exclude_inferred_from_search: bool,
     /// How aggregates treat errors and values that are not strings for this request
     /// (`None`: the snapshot's, which is the store's setting). See [`AggregateErrors`].
     pub aggregate_errors: Option<AggregateErrors>,
@@ -629,7 +634,12 @@ impl QueryResult {
 
     /// Borrow query-time reasoning metadata while the actual result stays live.
     pub fn reasoning(&self) -> Option<&reasoning::Applied> {
-        self.inner.ctx.reasoning.as_deref()
+        self.inner
+            .ctx
+            .description
+            .as_ref()
+            .and_then(|d| d.completed.get().map(Arc::as_ref))
+            .or(self.inner.ctx.reasoning.as_deref())
     }
 
     /// Decode an ID into an immutable owner of its original query credit.
@@ -1164,6 +1174,19 @@ fn make_ctx(
     make_ctx_input(snap, opts, dataset, base, None)
 }
 
+#[test]
+fn asserted_memory_search_keeps_unrestricted_access_without_inferences() {
+    let store = crate::store::Store::in_memory(Default::default());
+    let opts = QueryOptions {
+        exclude_inferred_from_search: true,
+        graphs: Some(Arc::new(crate::access::GraphAccess::all())),
+        ..Default::default()
+    };
+    let ctx = make_ctx(store.snapshot(), &opts, None, None).unwrap();
+    assert!(ctx.graphs.is_none());
+    assert!(ctx.use_cache);
+}
+
 fn make_ctx_input(
     snap: Arc<Snapshot>,
     opts: &QueryOptions,
@@ -1202,7 +1225,7 @@ fn make_ctx_input_policy(
     #[cfg(feature = "geo")]
     let op_vertices = snap.geo_op_vertices;
     let mut parent = parent;
-    let (mut ctx, graphs) = match (source, &opts.graphs) {
+    let (mut ctx, mut graphs) = match (source, &opts.graphs) {
         (Some(source), _) => make_source_ctx_policy(source, opts, prepared_policy)?,
         // The eager, prepared and cursor entry points all construct their
         // context here. Keep the prepared owner in Ctx through the last result.
@@ -1365,6 +1388,15 @@ fn make_ctx_input_policy(
         && ds.default.is_none()
         && (ds.union_default || ctx.snap.union_default_graph);
     ctx.dataset = ds;
+    if opts.exclude_inferred_from_search
+        && ctx
+            .lookup_existing_iri_checked(crate::INFERRED_GRAPH, true, true, false)?
+            .is_some()
+    {
+        let access = graphs.get_or_insert_with(|| Arc::new(crate::access::GraphAccess::all()));
+        let access = Arc::make_mut(access);
+        access.read = access.read.without_iri(crate::INFERRED_GRAPH);
+    }
     if ctx.read_source.is_some() {
         restrict_source_ctx(&mut ctx, graphs.as_ref())?;
     } else {
@@ -2466,10 +2498,7 @@ fn prepare_query_input_policy(
         ));
     }
     let rewritten = match &opts.reasoning {
-        Some(provider) => {
-            reasoning::check_form(parsed)?;
-            reasoning::rewrite(&ctx, provider, parsed, opts)?
-        }
+        Some(provider) => reasoning::rewrite(&ctx, provider, parsed, opts)?,
         None => None,
     };
     if let Some(r) = &rewritten {
@@ -2483,6 +2512,7 @@ fn prepare_query_input_policy(
             &mut ctx,
             provider,
             pattern,
+            matches!(parsed, Query::Describe { .. }),
             rewritten
                 .as_ref()
                 .map(reasoning::GuardedRewritten::rewritten),
@@ -2690,7 +2720,9 @@ fn execute_prepared_parts(
         Err(e) => return Err(failed(e, None, None)),
     };
     ioacct::mark("executed");
-    if let Some(a) = &ctx.reasoning {
+    if ctx.description.is_none()
+        && let Some(a) = &ctx.reasoning
+    {
         plan = a.wrap(plan);
     }
     plan.warnings = ctx.warnings();
@@ -2755,6 +2787,19 @@ fn execute_prepared_parts(
             let d = match describe::describe(&ctx, &materialized.table, &opts.describe, explicit) {
                 Ok(d) => d,
                 Err(e) => return Err(failed(e, Some(where_plan), Some(stage))),
+            };
+            let where_plan = if let Some(a) = ctx
+                .description
+                .as_ref()
+                .and_then(|d| d.completed.get().map(Arc::as_ref))
+            {
+                let mut plan = a.wrap(where_plan);
+                if ctx.should_redact_plan() {
+                    plan.redact();
+                }
+                plan
+            } else {
+                where_plan
             };
             result.describe_truncated = d.truncated;
             let (triples, credit) = match d.into_output(&ctx) {
@@ -2842,10 +2887,7 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
         let (demand_opts, rdfs_skipped) = demand_options(opts);
         let mut ctx = make_ctx(snap, demand_opts.as_ref().unwrap_or(opts), dataset, base)?;
         let rewritten = match &opts.reasoning {
-            Some(provider) => {
-                reasoning::check_form(&parsed)?;
-                reasoning::rewrite(&ctx, provider, &parsed, opts)?
-            }
+            Some(provider) => reasoning::rewrite(&ctx, provider, &parsed, opts)?,
             None => None,
         };
         if let Some(r) = &rewritten {
@@ -2859,6 +2901,7 @@ pub fn explain(snap: Arc<Snapshot>, q: &str, opts: &QueryOptions) -> Result<(Str
                 &mut ctx,
                 provider,
                 pattern,
+                matches!(parsed, Query::Describe { .. }),
                 rewritten
                     .as_ref()
                     .map(reasoning::GuardedRewritten::rewritten),

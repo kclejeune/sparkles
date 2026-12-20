@@ -1169,9 +1169,18 @@ class HTTPUpstream:
     """One standard-library request. It never retries, and http.client decodes the
     Content-Length, chunked and close-delimited framings alike."""
 
-    def __init__(self, key, host=None, port=443, tls=True, api=None):
+    def __init__(self, key, host=None, port=443, tls=True, api=None, cache_diagnostics=False):
         self.api = api or ANTHROPIC
         self.key, self.host, self.port, self.tls = key, host or self.api.host, port, tls
+        if cache_diagnostics and self.api is not ANTHROPIC:
+            raise Invalid("cache diagnostics require Anthropic")
+        self.cache_diagnostics = cache_diagnostics
+
+    def headers(self):
+        headers = self.api.headers(self.key)
+        if self.cache_diagnostics:
+            headers["anthropic-beta"] = "cache-diagnosis-2026-04-07"
+        return headers
 
     def send(self, path, body, timeout):
         """Return (status, headers, body). Raise UpstreamFailure without a reply."""
@@ -1205,7 +1214,7 @@ class HTTPUpstream:
                 "POST",
                 path,
                 body=body,
-                headers=self.api.headers(self.key),
+                headers=self.headers(),
             )
             reply = conn.getresponse()
             data = reply.read(RESPONSE_CAP + 1)
@@ -1266,6 +1275,8 @@ class Proxy:
         self.ordered_replies, self.held_replies = False, {}
         self.cap_refusals = 0
         self.last_headers = []
+        self.cache_diagnostics = self.api is ANTHROPIC and getattr(upstream, "cache_diagnostics", False)
+        self.previous_message = {}
         self.request_bytes = []
         self.mutex = threading.Lock()
         self.idle = threading.Condition(self.mutex)
@@ -1368,6 +1379,10 @@ class Proxy:
         except Refused as refusal:
             return 400, [], error_body("invalid_request_error", str(refusal))
         model = body["model"]
+        if self.cache_diagnostics:
+            # The proxy owns this field. Include it before computing the byte bound.
+            with self.mutex:
+                body["diagnostics"] = {"previous_message_id": self.previous_message.get(model)}
         payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
         limit = self.api.bound(model, len(payload), body)
         try:
@@ -1452,6 +1467,17 @@ class Proxy:
         self.record(
             ident, case, model, payload, status, self.clean_bytes(data), request_id
         )
+        if self.cache_diagnostics and status_text == "ok":
+            message_id = reply.get("id")
+            if (
+                isinstance(message_id, str)
+                and message_id.startswith("msg_")
+                and len(message_id) <= 256
+                and message_id.isascii()
+                and self.key not in message_id
+            ):
+                with self.mutex:
+                    self.previous_message[model] = message_id
         if reply is None:
             return 502, [], error_body("api_error", "the upstream reply is not JSON")
         if status_text == "failure:output-limit":

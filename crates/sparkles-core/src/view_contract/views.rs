@@ -17,6 +17,8 @@ pub const FORMAT: u32 = 1;
 /// restored or cloned view until it is resumed. Releases that read only format 1 refuse
 /// it, so they never run a view that waits for its checks.
 pub const PAUSED_FORMAT: u32 = 2;
+/// Extended definitions can also carry the restore pause.
+pub const EXTENDED_FORMAT: u32 = 3;
 /// The default budget of a view's state: 256 MiB.
 pub const DEFAULT_MEMORY_BYTES: u64 = 256 << 20;
 
@@ -141,7 +143,13 @@ impl ViewDef {
         }
     }
 
-    /// Refuse what Phase 1 does not do, with the reason (`400 unsupported-option`).
+    fn extended(&self) -> bool {
+        self.keep_commits != 0
+            || self.branches != main_branch()
+            || self.provenance != Provenance::None
+    }
+
+    /// Check options at definition, restore and attachment.
     /// `put` runs it, and so do the runtime when a definition loads or attaches and a
     /// restore, so a `view.json` that holds a member of a later phase at format 1 never
     /// runs as an asynchronous table view. A member set to its default, which means
@@ -171,17 +179,14 @@ impl ViewDef {
         if self.mode == Some(ViewMode::Graph) || self.graph.is_some() {
             return no("a graph view");
         }
-        if self.provenance != Provenance::None {
-            return no("provenance");
-        }
         if self.maintenance != Maintenance::Async {
             return no("maintenance at commit");
         }
-        if self.branches != main_branch() {
-            return no("a view on branches other than main");
-        }
-        if self.keep_commits != 0 {
-            return no("keepCommits");
+        if self.branches.is_empty() || self.branches.iter().any(String::is_empty) {
+            return Err(super::error(
+                "invalid-view",
+                "branches needs at least one nonempty branch name or glob",
+            ));
         }
         if self.on_failure.is_some_and(|f| f != OnFailure::Suspend) {
             return no("onFailure other than suspend");
@@ -297,7 +302,7 @@ pub(crate) fn parse_value(
     };
     o.remove("format");
     let paused = match (format, o.remove("paused")) {
-        (PAUSED_FORMAT, Some(p)) => Some(
+        (PAUSED_FORMAT | EXTENDED_FORMAT, Some(p)) => Some(
             serde_json::from_value::<Paused>(p)
                 .map_err(|e| Error::Corrupt(format!("{path}: paused: {e}")))?,
         ),
@@ -311,13 +316,27 @@ pub(crate) fn parse_value(
     };
     let def: ViewDef =
         serde_json::from_value(v).map_err(|e| Error::Corrupt(format!("{path}: {e}")))?;
+    if format < EXTENDED_FORMAT && def.extended() {
+        return Err(Error::Corrupt(format!(
+            "{path}: branch selection, keepCommits and provenance need format 3"
+        )));
+    }
     Ok((def, paused))
+}
+
+/// The lowest version that can represent this running definition.
+pub fn running_format(def: &ViewDef) -> u32 {
+    if def.extended() {
+        EXTENDED_FORMAT
+    } else {
+        FORMAT
+    }
 }
 
 /// The bytes of `def` as `view.json`, paused when `paused` is given.
 pub fn to_bytes(def: &ViewDef, paused: Option<&Paused>) -> Result<Vec<u8>> {
     let mut v = serde_json::to_value(def).map_err(|e| Error::Invalid(format!("{FILE}: {e}")))?;
-    let format = match (paused, v.as_object_mut()) {
+    let mut format = match (paused, v.as_object_mut()) {
         (Some(p), Some(o)) => {
             o.insert(
                 "paused".into(),
@@ -327,6 +346,7 @@ pub fn to_bytes(def: &ViewDef, paused: Option<&Paused>) -> Result<Vec<u8>> {
         }
         _ => FORMAT,
     };
+    format = format.max(running_format(def));
     crate::formats::settings_to_vec_at(FILE, &v, format)
 }
 

@@ -11,6 +11,7 @@ pub(crate) fn computed(iri: &str) -> bool {
         || iri == patternplan::HAS_PREDICATE
         || iri == patternplan::QL_HAS_PREDICATE
         || iri == textpf::TEXT_QUERY
+        || iri == textpf::TEXT_ENTITY
         || iri == sparkles_core::vector::VECTOR_SEARCH
         || iri == hybrid::HYBRID_SEARCH
         || iri == sparkles_core::sparql::svccache::CACHE_LS

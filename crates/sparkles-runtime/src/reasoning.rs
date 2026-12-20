@@ -417,37 +417,50 @@ pub fn start_checked(
                     && st2.opening_current(&ds)
             }
         };
-        let outcome =
-            match sparkles::reasoning::run::run_guarded(&ds.dataset, &req, &ctl, current) {
-                Ok(o) => o,
-                Err(sparkles::Error::Component(c))
-                    if c.code == sparkles::reasoning::run::SUPERSEDED =>
+        #[cfg(not(feature = "auth"))]
+        let supported = false;
+        #[cfg(feature = "auth")]
+        let supported = st2
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.policy().requires_witnesses(&ds.name));
+        let outcome = match sparkles::reasoning::run::run_guarded_with_support(
+            &ds.dataset,
+            &req,
+            &ctl,
+            current,
+            supported,
+        ) {
+            Ok(o) => o,
+            Err(sparkles::Error::Component(c))
+                if c.code == sparkles::reasoning::run::SUPERSEDED =>
+            {
+                return Err(anyhow::Error::new(sparkles::Error::Cancelled)
+                    .context("auto: superseded by a write"));
+            }
+            Err(sparkles::Error::Cancelled) => {
+                return Err(
+                    anyhow::Error::new(sparkles::Error::Cancelled).context("reasoning cancelled")
+                );
+            }
+            Err(e) => {
+                // the limit's code and value, for clients that read the task
+                if let sparkles::Error::Component(c) = &e
+                    && c.code == sparkles::reasoning::run::INFERRED_LIMIT
                 {
-                    return Err(anyhow::Error::new(sparkles::Error::Cancelled)
-                        .context("auto: superseded by a write"));
+                    h.set_detail(serde_json::json!({
+                        "code": c.code,
+                        "maxInferred": req.max_inferred,
+                    }));
                 }
-                Err(sparkles::Error::Cancelled) => {
-                    return Err(anyhow::Error::new(sparkles::Error::Cancelled)
-                        .context("reasoning cancelled"));
-                }
-                Err(e) => {
-                    // the limit's code and value, for clients that read the task
-                    if let sparkles::Error::Component(c) = &e
-                        && c.code == sparkles::reasoning::run::INFERRED_LIMIT
-                    {
-                        h.set_detail(serde_json::json!({
-                            "code": c.code,
-                            "maxInferred": req.max_inferred,
-                        }));
-                    }
-                    let e = match rejection_text(&e) {
-                        Some(text) => anyhow::anyhow!("{prefix}{text}"),
-                        None if auto => anyhow::Error::new(e).context("auto: reasoning failed"),
-                        None => e.into(),
-                    };
-                    return Err(e);
-                }
-            };
+                let e = match rejection_text(&e) {
+                    Some(text) => anyhow::anyhow!("{prefix}{text}"),
+                    None if auto => anyhow::Error::new(e).context("auto: reasoning failed"),
+                    None => e.into(),
+                };
+                return Err(e);
+            }
+        };
         st2.save_registry()?;
         let report = &outcome.report;
         let mut detail =

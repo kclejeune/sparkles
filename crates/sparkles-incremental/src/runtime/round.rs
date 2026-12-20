@@ -3,6 +3,8 @@
 
 use super::*;
 
+type Deltas = Mutex<FxHashMap<u64, Arc<DeltaSet>>>;
+
 #[cfg(test)]
 thread_local! {
     /// a cancellation flag that the passes of rounds on this thread obey, for tests of a
@@ -49,32 +51,40 @@ impl Runtime {
                 reg.cells.values().cloned().collect::<Vec<_>>(),
             )
         };
-        let mut deltas: FxHashMap<u64, Arc<DeltaSet>> = FxHashMap::default();
+        let deltas = Deltas::default();
         let mut worked = false;
         let mut mode_rotated = false;
         let mut over: Vec<(Arc<Cell>, u64)> = Vec::new();
         let mut busy: Vec<Arc<Cell>> = Vec::new();
         // Process idle cells first so a concurrent pass or live-query build on one
         // circuit cannot delay unrelated views from switching mode and rebuilding.
-        for cell in &cells {
+        let run = |cell: &Arc<Cell>| {
             if self.closed.load(Ordering::Acquire)
                 || !self.mode_is_current(target.generation, target.host_seq)
             {
-                mode_rotated = true;
-                break;
+                return (CellPass::Rotated, false);
             }
-            match self.try_round_cell(store, cell, &target, &mut deltas, &mut worked) {
+            let mut worked = false;
+            let outcome = self.try_round_cell(store, cell, &target, &deltas, &mut worked);
+            (outcome, worked)
+        };
+        let pool = self.opts.read().pass_pool.clone();
+        let parallel =
+            cells.len() > 1 || (cells.len() == 1 && self.worker_round.load(Ordering::Acquire));
+        let outcomes: Vec<_> = if parallel && let Some(workers) = pool.get() {
+            pool.dispatch(workers, self, &cells, run)
+        } else {
+            cells.iter().map(run).collect()
+        };
+        for (cell, (outcome, changed)) in cells.iter().zip(outcomes) {
+            worked |= changed;
+            match outcome {
                 CellPass::Done => {
                     let bytes = cell.info.lock().bytes;
                     over.push((cell.clone(), bytes));
                 }
-                CellPass::Busy => {
-                    busy.push(cell.clone());
-                }
-                CellPass::Rotated => {
-                    mode_rotated = true;
-                    break;
-                }
+                CellPass::Busy => busy.push(cell.clone()),
+                CellPass::Rotated => mode_rotated = true,
             }
         }
         if !mode_rotated {
@@ -84,15 +94,7 @@ impl Runtime {
                         mode_rotated = true;
                         break;
                     };
-                    self.round_cell_locked(
-                        store,
-                        &cell,
-                        st,
-                        &target,
-                        &mut deltas,
-                        &mut worked,
-                        true,
-                    )
+                    self.round_cell_locked(store, &cell, st, &target, &deltas, &mut worked, true)
                 };
                 match outcome {
                     CellPass::Done => {
@@ -124,7 +126,7 @@ impl Runtime {
         drop(over);
         drop(cells);
         self.gc();
-        if !mode_rotated && self.root.is_some() {
+        if !mode_rotated && self.state_root().is_some() {
             let due = self.last_checkpoint.lock().elapsed()
                 >= Duration::from_secs(self.opts.read().checkpoint_seconds);
             if due {
@@ -146,7 +148,7 @@ impl Runtime {
         store: &Store,
         cell: &Arc<Cell>,
         target: &TargetMode,
-        deltas: &mut FxHashMap<u64, Arc<DeltaSet>>,
+        deltas: &Deltas,
         worked: &mut bool,
     ) -> CellPass {
         let Some(st) = cell.state.try_lock() else {
@@ -193,7 +195,7 @@ impl Runtime {
         cell: &'a Arc<Cell>,
         state: parking_lot::MutexGuard<'a, Slot>,
         target: &TargetMode,
-        deltas: &mut FxHashMap<u64, Arc<DeltaSet>>,
+        deltas: &Deltas,
         worked: &mut bool,
         blocking: bool,
     ) -> CellPass {
@@ -288,8 +290,11 @@ impl Runtime {
         let bytes = st.circuit.bytes();
         let published_bytes = st.circuit.published_bytes();
         #[cfg(test)]
-        if let Some(hook) = self.note_pass_hook.lock().clone() {
-            hook();
+        {
+            let hook = self.note_pass_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook(cell);
+            }
         }
         let mut info = cell.info.lock();
         info.applied = st.circuit.applied;
@@ -298,6 +303,15 @@ impl Runtime {
         info.bytes = bytes;
         info.published_bytes = published_bytes;
         if matches!(kind, PassKind::Build) {
+            if st.circuit.inferred_query.is_some() {
+                // The execution plan can contain protected schema constants.
+                // Publish only the original plan installed with the query.
+                info.whole = if st.circuit.inferred_plan {
+                    None
+                } else {
+                    st.whole_reason(st.circuit.inference.as_deref())
+                };
+            }
             info.status = Status::Ready;
         }
         if matches!(kind, PassKind::Skip) {
@@ -403,7 +417,7 @@ impl Runtime {
         store: &Store,
         cell: &Cell,
         st: &mut Slot,
-        deltas: &mut FxHashMap<u64, Arc<DeltaSet>>,
+        deltas: &Deltas,
         deferred: &mut DeferredDrops,
     ) -> bool {
         if !st.alive() {
@@ -411,12 +425,6 @@ impl Runtime {
         }
         let from = st.circuit.applied;
         let head = store.snapshot();
-        let restricted = st
-            .circuit
-            .access
-            .as_ref()
-            .is_some_and(|a| !a.reads_everything());
-        let prev_stamp = st.circuit.evidence_stamp();
         let ev_changed = st.evidence_mismatch(&head);
         if from >= head.commit && !ev_changed {
             return false;
@@ -447,19 +455,67 @@ impl Runtime {
             }
             return true;
         }
+        // A net diff loses intermediate commits, including an insert followed
+        // by a delete. Derive each snapshot only for explicit retention.
+        if st.view_limits.values().any(|&(_, keep)| keep > 0) {
+            // Another commit can arrive after sampling head, even if it
+            // originally appeared to be only one step away.
+            #[cfg(test)]
+            store.failpoint("view-retention-sampled");
+            let Some(mut steps) = (!ev_changed)
+                .then(|| DeltaSet::steps(store, from, &self.control()))
+                .flatten()
+            else {
+                st.clear_history();
+                self.build(store, cell, st, deferred);
+                return true;
+            };
+            while let Some(step) = steps.next() {
+                let Ok(step) = step else {
+                    self.build(store, cell, st, deferred);
+                    return true;
+                };
+                self.apply_delta(store, cell, st, &step, deferred);
+                if !cell.info.lock().status_ready() || self.closed.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            return true;
+        }
         let d = deltas
+            .lock()
             .entry(from)
             .or_insert_with(|| Arc::new(DeltaSet::read(store, from, &Control::none())))
             .clone();
         if d.snapshot.commit <= from {
             return false;
         }
+        self.apply_delta(store, cell, st, &d, deferred);
+        true
+    }
+
+    fn apply_delta(
+        &self,
+        store: &Store,
+        cell: &Cell,
+        st: &mut Slot,
+        d: &DeltaSet,
+        deferred: &mut DeferredDrops,
+    ) {
+        let from = st.circuit.applied;
+        let restricted = st
+            .circuit
+            .access
+            .as_ref()
+            .is_some_and(|a| !a.reads_everything());
+        let prev_stamp = st.circuit.evidence_stamp();
+        let ev_changed = st.evidence_mismatch(&d.snapshot);
         if !d.complete {
             // evaluated again: the view is `building` meanwhile (spec F13 §8.4)
             cell.info.lock().status = Status::Building;
         }
         let t0 = Instant::now();
-        let r = st.circuit.advance_charged(&d, &self.control());
+        let r = st.circuit.advance_charged(d, &self.control());
         let took = t0.elapsed();
         match r {
             Ok(crate::circuit::ChargedAdvance::Skipped) => {
@@ -501,7 +557,7 @@ impl Runtime {
                     st.clear_history();
                 }
                 self.fail(cell, st, &e, deferred);
-                return true;
+                return;
             }
         }
         // the pass is applied in memory and not yet checkpointed (a test hook; it must
@@ -516,7 +572,6 @@ impl Runtime {
             );
         }
         self.live_budgets(st, deferred);
-        true
     }
 
     /// End the live queries of the circuit whose budget its state passed.
@@ -1007,7 +1062,7 @@ impl Runtime {
     /// Checkpoint every view whose state moved since its last checkpoint.
     pub fn checkpoint(&self, store: &Store) {
         let _operation = Operation::enter();
-        let Some(root) = self.root.clone() else {
+        let Some(root) = self.state_root() else {
             return;
         };
         *self.last_checkpoint.lock() = Instant::now();
@@ -1055,26 +1110,34 @@ impl Runtime {
             let credit = CheckpointCredit(&st.circuit);
             let kind = persist::view_kind(st.circuit.has_fixpoint());
             let r = st.circuit.encode_charged(&snap).and_then(|(body, _lease)| {
-                persist::write_as(
-                    kind,
-                    &views::dir(&root, &name).join(BRANCH),
-                    &persist::Header {
-                        dataset: self.dataset,
-                        commit: applied,
-                        fingerprint: st.fingerprint(
-                            cell.key,
-                            snap.union_default_graph,
-                            circuit_ev.as_deref(),
-                        ),
-                    },
-                    &body,
-                    || store.failpoint("view-checkpoint-written"),
-                )
+                let write = || {
+                    persist::write_as(
+                        kind,
+                        &views::dir(root, &name).join(BRANCH),
+                        &persist::Header {
+                            dataset: self.dataset,
+                            commit: applied,
+                            fingerprint: st.fingerprint(
+                                cell.key,
+                                snap.union_default_graph,
+                                circuit_ev.as_deref(),
+                            ),
+                        },
+                        &body,
+                        || store.failpoint("view-checkpoint-written"),
+                    )
+                };
+                if self.branch.get().is_some() {
+                    store.with_sidecar_write_fence(|_| write())
+                } else {
+                    write().map(Some)
+                }
             });
             drop(credit);
             drop(st);
             match r {
-                Ok(()) => {
+                Ok(None) => continue,
+                Ok(Some(())) => {
                     self.counters.checkpoints.fetch_add(1, Ordering::Relaxed);
                     if let Some(e) = self.reg.lock().views.get_mut(&name) {
                         e.checkpointed = applied;

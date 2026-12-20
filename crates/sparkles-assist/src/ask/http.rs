@@ -7,7 +7,7 @@
 //! counted for the budgets and `GET /$/models/usage`, and kept in the caller's history
 //! when the dataset keeps one.
 
-use super::{AskMode, AskOptions, Turn, ask};
+use super::{AskMode, AskOptions, Turn, stored_ask};
 use crate::assistant::{self, Send};
 use crate::auth::Principal;
 use crate::http::{AdminBody, ApiResult, err_code};
@@ -72,6 +72,8 @@ struct AskBody {
     shape_check: Option<bool>,
     drafts: Option<usize>,
     type_hints: Option<bool>,
+    #[serde(default)]
+    ground_about: bool,
     /// the thread a follow-up continues; the first ask of a thread names none
     thread: Option<String>,
     /// the resource on the page the question was asked from
@@ -104,6 +106,16 @@ pub fn status_of(code: &str) -> StatusCode {
     }
 }
 
+/// Snapshot selection distinguishes a missing commit from an expired one.
+pub(super) fn error_status(error: &Value, code: &str) -> StatusCode {
+    error["status"]
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .and_then(|n| StatusCode::from_u16(n).ok())
+        .filter(|s| s.is_client_error() || s.is_server_error())
+        .unwrap_or_else(|| status_of(code))
+}
+
 async fn ask_route(
     State(st): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -133,13 +145,9 @@ async fn ask_route(
     if let Some(a) = &b.about {
         a.check().map_err(bad)?;
     }
-    // the person's words for the history, and with `about` the question the pipeline
-    // reads, as a question that named the resource would read
     let written = question.clone();
-    let question = match &b.about {
-        Some(a) => a.render(&question),
-        None => question,
-    };
+    let (question, about_iri) =
+        super::page_context(question, b.about.as_ref(), b.mode, b.ground_about);
     if b.context.len() > super::MAX_CONTEXT {
         return Err(bad(format!(
             "context holds at most {} earlier turns",
@@ -246,7 +254,7 @@ async fn ask_route(
     // reviewedOnly: the query does not see agent memory that nobody reviewed (§8.8)
     let principal = if b.reviewed_only {
         let m = crate::assist::memory_settings(&st, &ds);
-        p.clone().hiding_graphs(&m.agent_graphs)
+        p.clone().reviewed_only(&m.agent_graphs)
     } else {
         p.clone()
     };
@@ -265,6 +273,7 @@ async fn ask_route(
     let model_routing = models.config.routing.clone().unwrap_or_default();
     let repairs = settings.repairs.or(asked);
     let mut o = AskOptions {
+        about_iri,
         dataset: ds.name.clone(),
         question,
         id: Some(id.clone()),
@@ -323,30 +332,6 @@ async fn ask_route(
     let server = crate::mcp::McpServer::new(st.clone(), cfg);
     // the ground event's linked entities and communities, for the stored answer
     let ground = Arc::new(parking_lot::Mutex::new(Value::Null));
-    // the state the ask reads: the head, which must not move while it runs, since steps
-    // that take no `at` read the head too; an `at` other than that head's commit, such as
-    // an earlier commit, a time or a named snapshot that can move, keeps no footprint
-    // (C18 §6.4)
-    let target = o
-        .branch
-        .as_deref()
-        .filter(|b| *b != sparkles::branch::MAIN)
-        .and_then(|b| st.branch_dataset(&ds, b).ok())
-        .unwrap_or_else(|| ds.clone());
-    let start = target.store.snapshot().pin_live_evidence();
-    // Explicit historical selectors (including `At::Commit(head)`) resolve against
-    // historical configuration bindings when configuration history is activated rather
-    // than live head, so only `None` and `At::Head` prove that every contributing read
-    // observed `start`'s live evidence binding.
-    let pinned_to_head = match &o.at {
-        None => true,
-        Some(Value::String(s)) => matches!(
-            s.parse::<sparkles::history::At>(),
-            Ok(sparkles::history::At::Head)
-        ),
-        Some(_) => false,
-    };
-    let start = pinned_to_head.then_some(start);
     let finish = {
         let st = st.clone();
         let ds = ds.clone();
@@ -357,23 +342,11 @@ async fn ask_route(
         let principal = principal.clone();
         let branch = o.branch.clone();
         let review_policy = o.review_policy.is_some();
-        move |out: &Value| {
+        move |out: &Value, read: Option<Arc<sparkles::store::Snapshot>>| {
             let tokens = crate::models::budget_of(&out["usage"]);
             st.asks.add_tokens(&ds.name, &me, tokens);
             st.asks
                 .record(&id, assistant::recent_of(&ds.name, &me, out), &out["usage"]);
-            // one state for every read: a head whose RDF commit and managed evidence
-            // configuration did not change while the ask read it, and the result's
-            // commit, if any, is that state's; otherwise the record keeps no footprint
-            let read = start.clone().filter(|s| {
-                let now = target.store.snapshot().pin_live_evidence();
-                now.commit == s.commit
-                    && now.managed_generation() == s.managed_generation()
-                    && now.evidence_visibility_key() == s.evidence_visibility_key()
-                    && out["result"]["commit"]
-                        .as_u64()
-                        .is_none_or(|c| c == s.commit)
-            });
             let access = assistant::ask_access(
                 read.as_ref(),
                 &principal,
@@ -407,8 +380,8 @@ async fn ask_route(
                         *ground.lock() = data.clone();
                     }
                 };
-                let mut out = ask(&server, &models, &principal, &o, &mut on);
-                finish(&out);
+                let (mut out, read) = stored_ask(&server, &models, &principal, &mut o, &mut on);
+                finish(&out, read);
                 out["threadId"] = thread.clone().into();
                 out["usage"]["threadId"] = thread.into();
                 out
@@ -417,7 +390,7 @@ async fn ask_route(
         .await
         .map_err(|e| err_code(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
         let status = match out["error"]["code"].as_str() {
-            Some(c) => status_of(c),
+            Some(c) => error_status(&out["error"], c),
             None => StatusCode::OK,
         };
         return Ok((status, Json(out)).into_response());
@@ -432,7 +405,7 @@ async fn ask_route(
         span.in_scope(|| {
             let server = server;
             let finish = finish;
-            let out = {
+            let (out, read) = {
                 let mut on = |event: &str, data: &Value| {
                     if event == "ground" {
                         *ground.lock() = data.clone();
@@ -452,9 +425,9 @@ async fn ask_route(
                         cancel.store(true, Ordering::Relaxed);
                     }
                 };
-                ask(&server, &models, &principal, &o, &mut on)
+                stored_ask(&server, &models, &principal, &mut o, &mut on)
             };
-            finish(&out);
+            finish(&out, read);
             drop(finish);
             drop(server);
         });

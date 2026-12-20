@@ -1288,3 +1288,68 @@ fn narrowing_a_detached_principal_hides_the_old_state_size() {
         detail
     );
 }
+
+#[test]
+fn view_grant_does_not_declassify_witnesses() {
+    use sparkles_core::sparql::{QueryOptions, query};
+    let s = store();
+    let policy = Policy::with(&[("reports", Some(reads(&["default"])))]);
+    let rt = runtime(&s, &policy);
+    let mut def = ViewDef::table(q(TEAM_SIZES));
+    def.principal = Some("reports".into());
+    def.provenance = super::views::Provenance::Why;
+    rt.put(&s, "sizes", def).unwrap();
+    rt.round(&s);
+    let named = granted(&["http://ex/g1"], &["sizes"], "carol");
+    assert_eq!(read(&rt, &s, "sizes", &named).unwrap(), 2);
+    let support = |caller| {
+        query(
+            s.snapshot(),
+            r#"PREFIX view: <urn:x-sparkles:view#> SELECT ?s WHERE {SERVICE view:read {[] view:name "sizes" ; view:supportSubject ?s}}"#,
+            &QueryOptions {
+                graphs: Some(caller),
+                views: Some(rt.clone()),
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(
+        code(&support(named).err().expect("support refused")),
+        "view-access"
+    );
+    assert!(policy.events.lock().last().unwrap().contains("read deny"));
+    assert!(support(reads(&["default"])).is_ok());
+}
+
+#[test]
+fn parallel_filter_passes_do_not_reenter_a_shared_policy_lock() {
+    let s = store();
+    let access = protected(
+        &["default"],
+        &protection("private", None),
+        Graphs::none(),
+        Caller::default(),
+    );
+    let policy = Policy::with(&[("reader", Some(access))]);
+    let rt = Runtime::open(
+        None,
+        s.dataset_id(),
+        RuntimeOptions {
+            pass_pool: super::ViewPool::new(2.try_into().unwrap()),
+            ..Default::default()
+        },
+    );
+    rt.set_host(policy);
+    for i in 0..8 {
+        let mut def = ViewDef::table(q(&format!(
+            "SELECT ?s WHERE {{ ?s org:memberOf ?team FILTER(?s != :other{i}) }}"
+        )));
+        def.principal = Some("reader".into());
+        rt.put(&s, &format!("v{i}"), def).unwrap();
+    }
+    rt.round(&s);
+    for i in 0..8 {
+        let v = rt.get(&s, &format!("v{i}")).unwrap();
+        assert_eq!(v.rows, 3, "{:?}", v.state);
+    }
+}

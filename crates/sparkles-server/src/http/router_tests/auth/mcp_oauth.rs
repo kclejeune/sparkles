@@ -24,6 +24,9 @@ async fn server(flags: Option<Vec<&'static str>>, oidc: bool) -> (AuthServer, Ar
 [roles.team-readers]
 datasets = { "team-a" = "read" }
 
+[roles.branch-admin]
+datasets = { wiki = "admin" }
+
 [roles.catalog-admin]
 server = ["server-admin"]
 datasets = { wiki = "write" }
@@ -31,6 +34,7 @@ datasets = { wiki = "write" }
 [external.user_roles]
 "alice@example.org" = ["team-readers"]
 "catalog@example.org" = ["catalog-admin"]
+"branch@example.org" = ["branch-admin"]
 "#,
     );
     if oidc {
@@ -400,6 +404,52 @@ async fn the_resource_is_no_audience_without_the_endpoint() {
             .status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn protected_branch_and_non_creator_handoff_challenge_only_branch_admins() {
+    let (s, m) = server(Some(vec!["--mcp-allow-update"]), true).await;
+    let admin = |scope| bearer_of(&token_for(&m, "branch@example.org", json!(RESOURCE), scope));
+    let writer = bearer_of(&token(&m, json!(RESOURCE), "sparkles:update"));
+    let args = json!({"dataset":"wiki","name":"review"});
+    let created = tool(&s, &writer, "create_branch", args.clone()).await;
+    assert_ne!(created["isError"], true, "{created}");
+    let ds = s.state.get("wiki").unwrap();
+    ds.store.set_branch_protected("review", true).unwrap();
+    // A writer held on another thread must not delay the HTTP challenge.
+    // The watchdog releases it even if the current-thread runtime blocks.
+    let (ready, held) = tokio::sync::oneshot::channel();
+    let (release, done) = std::sync::mpsc::channel();
+    let owner = ds.clone();
+    let writer_thread = std::thread::spawn(move || {
+        let branch = owner.store.branch("review").unwrap();
+        let _txn = branch.write();
+        ready.send(()).unwrap();
+        done.recv_timeout(std::time::Duration::from_secs(4)).is_ok()
+    });
+    held.await.unwrap();
+    let mut handoff = args.clone();
+    handoff["to"] = json!(["user:reviewer"]);
+    for (name, arguments) in [("delete_branch", args.clone()), ("handoff_branch", handoff)] {
+        let r = mcp(
+            &s,
+            Some(&admin("sparkles:update")),
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        )
+        .await;
+        assert_eq!(challenged_scope(&r), "sparkles:admin");
+    }
+    let _ = release.send(());
+    assert!(
+        writer_thread.join().unwrap(),
+        "preflight waited for the branch writer"
+    );
+    let denied = tool(&s, &writer, "delete_branch", args.clone()).await;
+    assert_eq!(tool_error(&denied), "forbidden");
+    assert!(ds.store.branch_info("review").is_ok());
+    let deleted = tool(&s, &admin("sparkles:admin:wiki"), "delete_branch", args).await;
+    assert_ne!(deleted["isError"], true, "{deleted}");
 }
 
 /// A write tool with only `sparkles:read` gets the scope challenge, though the tool is

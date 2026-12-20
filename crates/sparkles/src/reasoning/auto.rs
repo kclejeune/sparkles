@@ -66,7 +66,7 @@ impl AutoReasoner {
             ));
         }
         let same_rules = match (record.profile(), record.extras()) {
-            (Ok(p), Ok(e)) => sparkles_reasoner::rules_digest(&p, &e) == self.inner.digest(),
+            (Ok(p), Ok(e)) => &p == self.inner.profile() && &e == self.inner.extras(),
             _ => false,
         };
         if !same_rules {
@@ -80,6 +80,12 @@ impl AutoReasoner {
         // backward rules beside negation or fresh terms: the two sources do not combine
         if let Some(why) = self.inner.mixing_hazard() {
             return derive(why);
+        }
+        // Bounded proofs can be missing even for a fresh input union. A
+        // support mask proves soundness, never completeness. Derive from
+        // this caller's masked inputs even when stale reads are allowed.
+        if req.readable.as_ref().is_some_and(|a| a.requires_support()) {
+            return derive("the caller requires visible inference support".into());
         }
         // a caller whose protections hide the inferences cannot read the graph (C12b)
         if let Some(readable) = &req.readable
@@ -182,6 +188,17 @@ impl ReasoningProvider for AutoReasoner {
             .rewrite_guarded_with_extensions(query, bound, req, extensions)
     }
 
+    fn rewrite_on_store_default(
+        &self,
+        query: &spargebra::Query,
+        bound: &[(String, oxrdf::Term)],
+        req: &SessionRequest,
+        extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
+    ) -> Result<Option<sparkles_core::sparql::reasoning::GuardedRewritten>> {
+        self.inner
+            .rewrite_on_store_default(query, bound, req, extensions)
+    }
+
     fn start(&self, req: SessionRequest) -> Result<Box<dyn ReasoningSession>> {
         let (materialization, warning) = self.materialization(&SessionRead::from(&req))?;
         let inner = self.inner.start(req)?;
@@ -202,6 +219,10 @@ struct AutoSession {
 }
 
 impl ReasoningSession for AutoSession {
+    fn description_seed(&self, term: &oxrdf::Term) -> Result<Option<u64>> {
+        self.inner.description_seed(term)
+    }
+
     fn intensional(
         &self,
         s: Option<&oxrdf::Term>,
@@ -395,6 +416,28 @@ impl ReasoningProvider for Limited {
         let rewritten = self
             .inner
             .rewrite_guarded_with_extensions(query, bound, &req, extensions)?;
+        (req.stop)()?;
+        Ok(rewritten)
+    }
+
+    fn rewrite_on_store_default(
+        &self,
+        query: &spargebra::Query,
+        bound: &[(String, oxrdf::Term)],
+        req: &SessionRequest,
+        extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
+    ) -> Result<Option<sparkles_core::sparql::reasoning::GuardedRewritten>> {
+        let req = SessionRequest {
+            snap: req.snap.clone(),
+            readable: req.readable.clone(),
+            stop: self.limit(req.stop.clone()),
+            max_memory: req.max_memory,
+            memory_parent: req.memory_parent.clone(),
+            no_cache: req.no_cache,
+        };
+        let rewritten = self
+            .inner
+            .rewrite_on_store_default(query, bound, &req, extensions)?;
         (req.stop)()?;
         Ok(rewritten)
     }
@@ -725,6 +768,22 @@ impl ReasoningProvider for AutoProfileProvider {
         qr.rewrite_read(query, bound, &req, extensions)
     }
 
+    fn rewrite_on_store_default(
+        &self,
+        query: &spargebra::Query,
+        bound: &[(String, oxrdf::Term)],
+        req: &SessionRequest,
+        extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
+    ) -> Result<Option<sparkles_core::sparql::reasoning::GuardedRewritten>> {
+        let req = self.prepare(req)?;
+        let decision = self.resolve_prepared(&req)?;
+        if decision.resolved_profile != Profile::OwlQl {
+            return Ok(None);
+        }
+        let qr = self.reasoner_for(&Profile::OwlQl)?;
+        qr.rewrite_scoped(query, bound, &req, extensions, true)
+    }
+
     fn start(&self, req: SessionRequest) -> Result<Box<dyn ReasoningSession>> {
         let req = self.prepare(&req)?;
         let decision = self.resolve_prepared(&req)?;
@@ -754,6 +813,10 @@ struct RoutedSession {
 }
 
 impl ReasoningSession for RoutedSession {
+    fn description_seed(&self, term: &oxrdf::Term) -> Result<Option<u64>> {
+        self.inner.description_seed(term)
+    }
+
     fn intensional(
         &self,
         s: Option<&oxrdf::Term>,

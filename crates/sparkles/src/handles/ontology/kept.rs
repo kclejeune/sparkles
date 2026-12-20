@@ -1476,7 +1476,7 @@ impl Ontologies {
             }
         }
         if query.part != Part::Status {
-            reply.page = Some(Self::kept_page(req, query, &snapshot, &p, &opts)?);
+            reply.page = Some(Self::kept_page(req, query, &snapshot, &p, &opts, None)?);
         }
         check(&opts)?;
         Ok(reply)
@@ -1647,11 +1647,11 @@ impl Ontologies {
                     assertions: query.assertions,
                     el_only: query.el_only,
                 };
-                answer.parents = Some(Self::kept_page(req, &page, snapshot, &p, opts)?);
+                answer.parents = Some(Self::kept_page(req, &page, snapshot, &p, opts, None)?);
                 page.part = Part::Children;
-                answer.children = Some(Self::kept_page(req, &page, snapshot, &p, opts)?);
+                answer.children = Some(Self::kept_page(req, &page, snapshot, &p, opts, None)?);
                 page.part = Part::Equivalents;
-                answer.equivalents = Some(Self::kept_page(req, &page, snapshot, &p, opts)?);
+                answer.equivalents = Some(Self::kept_page(req, &page, snapshot, &p, opts, None)?);
             }
             read.entity = Some(status);
         }
@@ -1813,6 +1813,7 @@ impl Ontologies {
         snapshot: &Arc<Snapshot>,
         p: &KeptClassification,
         opts: &QueryOptions,
+        prepared: Option<&crate::access::PreparedView>,
     ) -> Result<Page> {
         let mut page = Page {
             part: q.part,
@@ -1884,8 +1885,14 @@ impl Ontologies {
                         iris.push(class.as_str().to_string());
                     }
                 }
-                let names =
-                    Self::kept_names_at(req, snapshot.clone(), &iris, &q.languages, opts.clone())?;
+                let names = Self::kept_names_at(
+                    req,
+                    snapshot.clone(),
+                    &iris,
+                    &q.languages,
+                    opts.clone(),
+                    prepared,
+                )?;
                 for (id, name) in ids.into_iter().zip(names) {
                     let node = t.node(id);
                     page.items.push(json!({
@@ -1940,6 +1947,7 @@ impl Ontologies {
                         &iris,
                         &q.languages,
                         opts.clone(),
+                        prepared,
                     )?;
                     for (i, n) in names.into_iter().enumerate() {
                         let mut name =
@@ -1997,6 +2005,7 @@ impl Ontologies {
                         &iris,
                         &q.languages,
                         opts.clone(),
+                        prepared,
                     )?;
                     for (g, n) in ids.into_iter().zip(names) {
                         let group = &t.groups[g as usize];
@@ -2034,6 +2043,7 @@ impl Ontologies {
                         &iris,
                         &q.languages,
                         opts.clone(),
+                        prepared,
                     )?;
                     for n in names {
                         page.items
@@ -2071,6 +2081,7 @@ impl Ontologies {
                         &iris,
                         &q.languages,
                         opts.clone(),
+                        prepared,
                     )?;
                     for (n, name) in nodes.into_iter().zip(names) {
                         page.items.push(json!({
@@ -2100,6 +2111,7 @@ impl Ontologies {
                         &iris,
                         &q.languages,
                         opts.clone(),
+                        prepared,
                     )?;
                     for n in names {
                         page.items

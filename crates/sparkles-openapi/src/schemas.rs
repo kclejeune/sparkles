@@ -68,7 +68,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         all_of([
             sref("Error"),
             obj_schema! {
-                *"budget": string_enum(&["memory", "result-bytes", "outbound-bytes", "validation-work", "rows", "rows-produced", "dataset-bytes", "server-memory", "spill"]),
+                *"budget": string_enum(&["memory", "result-bytes", "outbound-bytes", "validation-work", "rows", "rows-produced", "dataset-bytes", "server-memory", "spill", "ontology-size"]),
                 "limit": int() => "Bytes, or rows for `rows` and `rows-produced`.",
                 "requested": int(),
             },
@@ -77,11 +77,13 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
     );
 
     // ------------------------------------------------------------------ server --
-    put_obj! { put, "Limits", "The server's per-request budgets. 0 means unlimited." => {
+    put_obj! { put, "Limits", "The server's budgets. Zero means unlimited except for `maxOntologyTriples`, where zero allows only an empty terminology." => {
         "timeoutSeconds": num(),
         "updateTimeoutSeconds": num(),
         "maxTimeoutSeconds": num(),
         "queryMemoryBytes": int(),
+        "classifyMemoryBytes": int(),
+        "maxOntologyTriples": int(),
         "maxResultBytes": int(),
         "maxExportBytes": int(),
         "maxRows": int(),
@@ -294,6 +296,11 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
             *"name": string(),
             *"quads": int(),
             "baseQuads": int(),
+            "vector": array(obj_schema! {
+                *"name": string(), *"predicate": string(), *"dimension": int(), *"state": string(),
+                *"rows": int(), *"nodes": int(), *"inserts": int(), *"deletes": int(),
+                *"indexed": int(), *"pending": int(), *"bytes": int(),
+            }) => "Live vector index counts for the current head. Historical statistics omit this member.",
             "deltaInserts": int(),
             "deltaDeletes": int(),
             "terms": int(),

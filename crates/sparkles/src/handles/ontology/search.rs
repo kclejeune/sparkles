@@ -379,13 +379,10 @@ impl Ontologies {
             return Err(Error::invalid("the entity search index is not available"));
         };
         // the graphs read, through the caller's view
-        let access = opts.graphs.as_ref().map(|a| a.bound(&snap));
-        let view = match &access {
-            Some(a) => a.masked(&snap)?,
-            None => snap.clone(),
-        };
+        let mut opts = opts;
+        let (access, view, _) = super::read_view(&snap, &mut opts)?;
         let readable = |g: crate::id::Id| access.as_ref().is_none_or(|a| a.readable_id(&snap, g));
-        let (resolved, _) = req.resolve(&view, &readable);
+        let (resolved, _) = req.resolve(&view, &readable, &opts)?;
         let mut graphs = vec![false; ix.graphs.len()];
         for g in &resolved.graphs {
             let Some(id) = g.id(&view) else { continue };

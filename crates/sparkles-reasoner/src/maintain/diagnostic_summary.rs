@@ -76,6 +76,10 @@ const RDF_TYPE_KEY: &[u8] = b"<http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 type Candidate = (u64, u64);
 type Datatypes = FxHashMap<u64, Term>;
 
+fn missing_term() -> sparkles_core::Error {
+    sparkles_core::Error::invalid("missing OWL RL diagnostic term")
+}
+
 fn visit_candidates(
     kept: &Kept,
     ty_id: Option<Id>,
@@ -141,17 +145,17 @@ fn supported_datatypes(
             }
         })?;
     }
-    let datatypes = objects
-        .into_iter()
-        .filter_map(|(object, key)| {
-            let term = match key {
-                Some(key) => sparkles_core::id::key_to_term(&key),
-                None => snap.term(Id(object))?,
-            };
-            matches!(&term, Term::NamedNode(n) if crate::diagnostics::decidable_range(n.as_str()))
-                .then_some((object, term))
-        })
-        .collect();
+    let mut datatypes = Datatypes::default();
+    for (object, key) in objects {
+        check(controls)?;
+        let term = match key {
+            Some(key) => sparkles_core::id::key_to_term(&key),
+            None => snap.term(Id(object)).ok_or_else(missing_term)?,
+        };
+        if matches!(&term, Term::NamedNode(n) if crate::diagnostics::decidable_range(n.as_str())) {
+            datatypes.insert(object, term);
+        }
+    }
     Ok(Some(datatypes))
 }
 
@@ -377,13 +381,12 @@ pub(super) fn literal_typings_cached(
         .expect("public snapshot resolves ranges");
     data.candidates.sort_unstable();
     for &(subject, object) in &data.candidates {
-        if let Some(subject) = data.term(subject) {
-            facts.extend(LiteralTypings::violation(
-                &subject,
-                &predicate,
-                &datatypes[&object],
-            ));
-        }
+        let subject = data.term(subject).ok_or_else(missing_term)?;
+        facts.extend(LiteralTypings::violation(
+            &subject,
+            &predicate,
+            &datatypes[&object],
+        ));
     }
     Ok(Some(LiteralTypings { commit, facts }))
 }
@@ -437,9 +440,10 @@ pub fn literal_typings_controlled_guarded(
                     // Bind each guard before its term so error exits release the term first.
                     let (_subject_memory, subject) = data.term_controlled(subject_id, &budget)?;
                     let (_object_memory, object) = data.term_controlled(object_id, &budget)?;
-                    if let (Some(subject), Some(object)) = (subject, object)
-                        && let Some((literal, datatype)) =
-                            LiteralTypings::violation(&subject, &predicate, &object)
+                    let subject = subject.ok_or_else(missing_term)?;
+                    let object = object.ok_or_else(missing_term)?;
+                    if let Some((literal, datatype)) =
+                        LiteralTypings::violation(&subject, &predicate, &object)
                     {
                         found_held.try_grow(fact_bytes(&literal, &datatype))?;
                         found.push((literal, datatype));

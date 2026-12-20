@@ -143,9 +143,9 @@ pub struct TlsConfig {
     pub insecure_skip_verify: bool,
 }
 
-/// Prices per million tokens, for estimates only. The cache prices default to
-/// Anthropic's standard multipliers of the input price: 1.25 times for a write with the
-/// 5-minute TTL, 2 times for one with the 1-hour TTL and 0.1 times for a read.
+/// Prices per million tokens, for estimates only. Writes default to 1.25 times
+/// the input price for the shorter TTL and 2 times for one hour. Reads default
+/// to the model rate or 0.1 times input. Explicit prices take precedence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Pricing {
@@ -398,7 +398,31 @@ impl ProviderConfig {
                 _ => Some(o.temperature.unwrap_or(0.0)),
             },
             structured_output: o.structured_output.unwrap_or(Level::Auto),
-            pricing: o.pricing,
+            pricing: o.pricing.map(|mut price| {
+                // Match the evaluation rate tables. Explicit prices, including
+                // zero, win. Compatible gateways retain the generic default.
+                let factor = match (self.kind, model) {
+                    (Kind::Anthropic, "claude-sonnet-5-5" | "claude-opus-5-5") => Some(0.05),
+                    (Kind::Anthropic, "claude-fable-5-1") => Some(0.025),
+                    (Kind::Openai, "gpt-6.1-terra" | "gpt-6.1-sol" | "gpt-6.2-sol")
+                        if self.chat_upstream("api.openai.com") =>
+                    {
+                        Some(0.05)
+                    }
+                    (Kind::Openai, "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-helium")
+                        if self.chat_upstream("generativelanguage.googleapis.com") =>
+                    {
+                        Some(0.05)
+                    }
+                    _ => None,
+                };
+                if let Some(factor) = factor {
+                    price
+                        .cache_read_per_m_tok
+                        .get_or_insert(price.input_per_m_tok * factor);
+                }
+                price
+            }),
             request_timeout_secs: o
                 .request_timeout_secs
                 .unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS),

@@ -324,6 +324,14 @@ pub struct Shared {
 pub struct McpServer {
     pub state: Arc<AppState>,
     pub shared: Arc<Shared>,
+    // One in-flight Ask owns this snapshot independently of LRU pin eviction.
+    ask_read: Option<Arc<AskRead>>,
+}
+
+struct AskRead {
+    dataset: Arc<crate::state::Dataset>,
+    read: pins::ReadPin,
+    mixed: AtomicBool,
 }
 
 /// A successful tool result.
@@ -517,6 +525,7 @@ impl McpServer {
             .collect();
         McpServer {
             state,
+            ask_read: None,
             shared: Arc::new(Shared {
                 slots: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
                 pins,
@@ -548,13 +557,79 @@ impl McpServer {
             Some(prev) => prev.min(deadline),
             None => deadline,
         };
-        Self::new_with_parts(
+        let mut child = Self::new_with_parts(
             self.state.clone(),
             self.cfg().clone(),
             self.shared.pins.clone(),
             tasks::Tasks::default(),
             Some(deadline),
-        )
+        );
+        child.ask_read = self.ask_read.clone();
+        child
+    }
+
+    /// Resolve a stored Ask once, retaining the selector's configuration even for
+    /// tools without an `at` argument. Only a request-local clone gets the pin.
+    pub fn pin_ask(
+        &self,
+        principal: &Principal,
+        dataset: &str,
+        at: Option<&Value>,
+        options: &sparkles::history::HistoryOptions,
+        ctx: &errors::ErrorContext<'_>,
+    ) -> Result<Self, errors::ToolError> {
+        let ds = self.dataset_on_branch(principal, Some(dataset))?;
+        let selector = tools::selector(None, at)?;
+        let mut read = self
+            .shared
+            .pins
+            .resolve_read(&ds, selector.as_ref(), options, &|e| ctx.engine(e))?;
+        read.snap = read.snap.pin_live_evidence();
+        let mut child = self.clone();
+        child.ask_read = Some(Arc::new(AskRead {
+            dataset: ds,
+            read,
+            mixed: AtomicBool::new(false),
+        }));
+        Ok(child)
+    }
+
+    pub fn ask_head_unchanged(&self) -> bool {
+        self.ask_read.as_ref().is_some_and(|pin| {
+            let now = pin.dataset.store.snapshot();
+            now.commit == pin.read.snap.commit
+                && now.evidence_visibility_stamp() == pin.read.snap.evidence_visibility_stamp()
+        })
+    }
+
+    pub fn ask_snapshot(&self) -> Option<&Arc<sparkles::store::Snapshot>> {
+        self.ask_read.as_ref().map(|pin| &pin.read.snap)
+    }
+
+    /// C22 reselects reports after drafting, so a deleted report must disappear
+    /// even if the earlier availability probe found it. Record any divergence
+    /// before the report reader consumes that live snapshot.
+    pub fn ask_report_snapshot(
+        &self,
+        ds: &Arc<crate::state::Dataset>,
+    ) -> Option<Arc<sparkles::store::Snapshot>> {
+        let pin = self.ask_read.as_ref()?;
+        let now = ds.store.snapshot().pin_live_evidence();
+        if !Arc::ptr_eq(ds, &pin.dataset)
+            || now.commit != pin.read.snap.commit
+            || now.evidence_visibility_stamp() != pin.read.snap.evidence_visibility_stamp()
+        {
+            pin.mixed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(now)
+    }
+
+    /// Only a single proven state can supply the stored access record.
+    pub fn ask_disclosure_snapshot(&self) -> Option<&Arc<sparkles::store::Snapshot>> {
+        self.ask_read
+            .as_ref()
+            .filter(|pin| !pin.mixed.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|pin| &pin.read.snap)
     }
 
     /// The absolute deadline cap imposed on calls through this server, if any.

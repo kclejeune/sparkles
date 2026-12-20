@@ -33,6 +33,24 @@ pub(super) fn read_bounded_file(
     }
 }
 
+fn same_checkpoint(path: &std::path::Path, bytes: &[u8]) -> bool {
+    use std::io::Read;
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+    {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0; 8192];
+    bytes.chunks(buf.len()).all(|chunk| {
+        let block = &mut buf[..chunk.len()];
+        file.read_exact(block).is_ok() && block == chunk
+    })
+}
+
 impl Runtime {
     /// The cell of `q` read with `access`, created (and not built) when absent.
     pub(super) fn cell_for(
@@ -42,9 +60,20 @@ impl Runtime {
         text: &str,
         access: Option<Arc<GraphAccess>>,
         max_memory_bytes: Option<u64>,
+        provenance: crate::Provenance,
     ) -> Result<(Arc<Cell>, bool)> {
         let whole = whole_reason(access.as_ref()).map(str::to_string);
-        let key = key_of(&q, text, access.as_ref(), whole.as_deref());
+        let key = if provenance.is_none() {
+            key_of(&q, text, access.as_ref(), whole.as_deref())
+        } else {
+            key_with_compiler(
+                &format!("{COMPILER}:{}", provenance.name()),
+                &q,
+                text,
+                access.as_ref(),
+                whole.as_deref(),
+            )
+        };
         if let Some(c) = reg.cells.get(&key) {
             return Ok((c.clone(), false));
         }
@@ -57,9 +86,13 @@ impl Runtime {
         let compiled = compile(&q, mode.as_deref())?;
         let history = Arc::new(Mutex::new(HistoryBuf::default()));
         let mut circuit = Circuit::new(compiled, access);
+        circuit.set_provenance(provenance)?;
         circuit.set_runtime_pool(self.pool.clone(), self.circuit_parent());
         circuit.set_local_limit(max_memory_bytes);
         circuit.set_reclaim_external(Some(Slot::history_reclaim_hook(&history)));
+        if inference.is_some() && circuit.access.as_ref().is_none_or(|a| a.reads_everything()) {
+            circuit.inferred_query = Some(q.clone());
+        }
         circuit.inference = inference;
         circuit.aggregate_errors = Some(reg.aggregate_errors);
         let info = Info {
@@ -144,15 +177,33 @@ impl Runtime {
             entry.error = Some(e);
             return Ok(());
         }
+        if self.branch.get().is_none() && !branches::selected(&entry.def, BRANCH) {
+            persist(&entry.def)?;
+            reg.views.get_mut(name).unwrap().suspended = Some("branch-excluded".into());
+            return Ok(());
+        }
         let def = entry.def.clone();
         let text = Self::view_text(host.as_ref(), &def)?;
         let q = self.parse(host.as_ref(), &text)?;
         let access = host.access(def.principal.as_deref())?;
-        let (cell, new) = self.cell_for(reg, q, &text, access.clone(), Some(def.memory_bytes))?;
+        let (cell, new) = self.cell_for(
+            reg,
+            q,
+            &text,
+            access.clone(),
+            Some(def.memory_bytes),
+            def.provenance.into(),
+        )?;
         let attached = {
             let mut st = cell.state.lock();
             let was_empty = st.view_limits.is_empty();
-            let previous = st.view_limits.insert(name.to_string(), def.memory_bytes);
+            let previous = st.view_limits.insert(
+                name.to_string(),
+                (
+                    def.memory_bytes,
+                    usize::try_from(def.keep_commits).unwrap_or(usize::MAX),
+                ),
+            );
             st.recompute_local_limit();
             let result = if was_empty {
                 st.circuit
@@ -184,7 +235,7 @@ impl Runtime {
         }
         if new {
             self.ensure_subscription(store);
-            if let Some(root) = &self.root {
+            if let Some(root) = self.state_root() {
                 self.recover(
                     store,
                     &cell,
@@ -213,8 +264,50 @@ impl Runtime {
         retired: &mut Vec<MemoryLease>,
     ) {
         let snap = store.snapshot();
-        let kind = persist::view_kind(cell.state.lock().circuit.has_fixpoint());
-        for (commit, path) in persist::list(dir) {
+        let mut files = persist::list(dir);
+        // A checkpoint is immutable. Link the exact fork point, then let
+        // atomic rename and pruning on either branch diverge independently.
+        // A missing file, incompatible grant, or cross-device fork rebuilds.
+        let fork = store.branch_from().filter(|_| self.branch.get().is_some());
+        let mut fork_target = None;
+        if files.is_empty()
+            && let Some(from) = fork.as_ref()
+            && let Some(root) = self.branch.get().and_then(|b| b.fork_root.as_deref())
+        {
+            let file = persist::file_name(from.seq);
+            let source = views::dir(root, name).join(BRANCH).join(&file);
+            let target = dir.join(file);
+            if source.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                fork_target = Some(target);
+                files.push((from.seq, source));
+            }
+        }
+        if files.is_empty() {
+            return;
+        }
+        let (kind, schema_bound) = {
+            let mut st = cell.state.lock();
+            if st
+                .circuit
+                .prepare_inference(&snap, &self.control())
+                .is_err()
+            {
+                return;
+            }
+            (
+                persist::view_kind(st.circuit.has_fixpoint()),
+                st.circuit.inferred_query.is_some()
+                    && st
+                        .circuit
+                        .inference
+                        .as_ref()
+                        .is_some_and(|inf| inf.rdfs.is_some()),
+            )
+        };
+        for (commit, path) in files {
+            if schema_bound && commit != snap.commit {
+                continue;
+            }
             let mut file_lease = super::super::budget::ScratchLease::new_pool_only(Some(
                 cell.state.lock().circuit.budget_handle(),
             ));
@@ -268,7 +361,12 @@ impl Runtime {
                     commit <= snap.commit
                 };
                 if snap_ev.as_deref() != Some("unavailable")
-                    && h.dataset == self.dataset
+                    && h.commit == commit
+                    && (h.dataset == self.dataset
+                        || (!restricted
+                            && fork.as_ref().is_some_and(|from| {
+                                from.branch_id == h.dataset && from.seq == commit
+                            })))
                     && h.fingerprint
                         == st.fingerprint(cell.key, snap.union_default_graph, snap_ev.as_deref())
                     && commit_ok
@@ -287,6 +385,9 @@ impl Runtime {
                             self.counters.loaded.fetch_add(1, Ordering::Relaxed);
                             let mut info = cell.info.lock();
                             info.status = Status::Ready;
+                            if st.circuit.inferred_plan {
+                                info.whole = None;
+                            }
                             info.applied = h.commit;
                             info.publication = support::Publication::capture(&st.circuit);
                             info.rows = st.circuit.result.total().max(0) as u64;
@@ -314,9 +415,21 @@ impl Runtime {
             // Drop the raw checkpoint buffer strictly before releasing `file_lease`.
             // Keep retired leases in `BudgetState::retired` across retry iterations so
             // subsequent checkpoints can recycle freed credit without hitting `QueryPool`.
-            drop(bytes);
-            drop(file_lease);
             if loaded {
+                // Validate the parent checkpoint, including its fingerprint
+                // and body, before creating any child files. Parent checkpoints
+                // are immutable, but a rebuild can replace the same path.
+                if let Some(target) = &fork_target {
+                    let _ = store.with_sidecar_write_fence(|_| {
+                        if std::fs::create_dir_all(dir).is_ok()
+                            && std::fs::hard_link(&path, target).is_ok()
+                            && !same_checkpoint(target, &bytes)
+                        {
+                            let _ = std::fs::remove_file(target);
+                        }
+                        Ok(())
+                    });
+                }
                 break;
             }
         }

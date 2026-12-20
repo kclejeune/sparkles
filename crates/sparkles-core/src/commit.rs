@@ -522,7 +522,8 @@ pub const DATASET_FORMAT: u32 = 2;
 /// ledger, see [`crate::jobs`], 10: version 2 staged prefix recovery with control-only
 /// sequence tracking, see `prefixes.staged.tmp`, and 11: imported configuration history
 /// origins, see [`crate::store::configuration_history`], and 12: the C26 outbox and recurring
-/// jobs, and 13: private analysis records, see [`crate::jobs`]). Readers 1 to 4 named the pre-release
+/// jobs, 13: private analysis records, and 14: source checkpoints, see
+/// [`crate::store::source_manifests`]). Readers 1 to 4 named the pre-release
 /// forms, a dataset without branches, relinked generations, framed delta vocabularies or
 /// log headers, and [`OLDEST_DATASET_READER`] is the first one this build reads.
 /// [`crate::formats::DATASET`] lists them.
@@ -1825,7 +1826,7 @@ pub(crate) struct Catalog {
     pub(crate) fail_writes: bool,
 }
 
-fn breaks_provenance(commit: &CommitInfo) -> bool {
+pub(crate) fn breaks_provenance(commit: &CommitInfo) -> bool {
     commit.reconstructed
         || matches!(
             commit.kind,

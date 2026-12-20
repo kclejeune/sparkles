@@ -24,6 +24,11 @@ With evidence enabled, `mode: "claims"` ([spec](../specs/C25-evidence-and-assess
 
 Sparkles clusters a projection with Leiden and runs the `community` role to generate cited hierarchical summaries ([spec](../specs/C22-graph-rag-community-summaries.md), [USAGE.md](../USAGE.md#community-reports-graphrag), [API.md](../API.md#graphrag)). Reading reports requires grants covering the build footprint; policy-scoped reports require unrestricted read access.
 
+In `auto` mode the draft prompt asks for global scope for themes, gaps and
+relationships across communities. A count or ranking that one query can answer
+stays local even when it covers the whole dataset. An exact entity link selects
+local mode before the draft.
+
 Builds honor query, spill, daily, and per-build token budgets; `refresh.mode: auto` updates changed communities only. Under `reviewPolicy`, reports read the accepted projection, attach `prov:used` links to claims/decisions/child reports, refresh on evidence or policy changes, and mark deferred reports `stale` when a daily budget stops a run over ended claims or decisions ([spec](../specs/C25-evidence-and-assessments.md#reports-on-accepted-evidence)).
 
 ![Communities tab treemap sized by members and coloured by report status](../images/communities-map.png)
@@ -62,11 +67,11 @@ Version 1 [valid-time resources](../../crates/sparkles/resources/valid-time/v1/R
 
 ## Shared entity representation
 
-The [shared entity profile](../specs/A01-shared-entity-representation/README.md) (`sparkles::shared_entity::profile(1)`) includes vocabularies, SHACL shapes, matching policies, and 8 competency queries ([resources](../../crates/sparkles/resources/entity-representation/v1/README.md), [corpus](../../testsuite/entity-representation/v1/README.md)). An offline [replay example](../../crates/sparkles/examples/shared_entity_replay.rs) resolves local RDF deliveries without network/store writes, verifying digests and selectors (256 MiB default cap).
+The [shared entity profile](../specs/A01-shared-entity-representation/README.md) (`sparkles::shared_entity::profile(1)`) includes vocabularies, SHACL shapes, matching policies, and 8 competency queries ([resources](../../crates/sparkles/resources/entity-representation/v1/README.md), [corpus](../../testsuite/entity-representation/v1/README.md)). Managed shared-entity resolution (`sparkles::evidence::representation`) resolves version 1 entities directly over protected C25 review records, C27 authenticated availability and temporal verdicts, C26 durable publication, and F22 freshness while validating through shipped SHACL shapes and charging each input byte once. An offline [replay example](../../crates/sparkles/examples/shared_entity_replay.rs) resolves local RDF deliveries without network or store writes, verifying digests and selectors under a 256 MiB default cap.
 
 ## Durable jobs
 
-Durable jobs store accepted work in the control keyspace outside quad indexes ([spec](../specs/C26-durable-jobs-and-delivery.md)). A rebuildable ready-time index dispatches eligible runs under per-principal bounds, cursor-paged listings, shutdown and authority publish fences, and submitter-worker grant intersection. Workers claim runs under process-epoch leases, committing quads, checkpoints, and signed webhook outbox events atomically on interval or UTC cron schedules (`Dataset::jobs()`, `/$/jobs/{ds}`; [API.md](../API.md#durable-jobs), [USAGE.md](../USAGE.md#running-durable-jobs)), and Git sync operations publish under the run's lease fence. Terminal run families retain idempotency keys for 30 days before bounded collection. Restores pause runs/schedules until review; clones copy definitions with an empty ledger.
+Durable jobs store accepted work in the control keyspace outside quad indexes ([spec](../specs/C26-durable-jobs-and-delivery.md)), supporting `quads`, `classify`, and maintained `analysis` job kinds alongside lease-fenced Git sync operations. A rebuildable ready-time index dispatches eligible runs under per-principal bounds, cursor-paged listings, shutdown and authority publish fences, and submitter-worker grant intersection. Workers claim runs under process-epoch leases, committing quads, checkpoints, and signed webhook outbox events atomically on interval or UTC cron schedules (`Dataset::jobs()`, `/$/jobs/{ds}`; [API.md](../API.md#durable-jobs), [USAGE.md](../USAGE.md#running-durable-jobs)). Maintained `analysis` runs record immutable input manifests, conservative read dependencies, invalidation on input or policy changes, guarded full-recompute publication, and redacted cancellation receipts for dataset administrators lacking inspection rights ([F22](../specs/F22-analysis-lifecycle.md)). Terminal run families retain idempotency keys for 30 days before bounded collection. Restores pause runs and schedules until review; clones copy definitions with an empty ledger.
 
 ## Configuration and usage
 

@@ -261,9 +261,11 @@ controlled answer matched the legacy guard. With 2,000 and 20,000 report rows th
 link one footprint, a cold controlled index fell from 3.0 ms to 38 µs and from 24 ms
 to 0.18 ms, against 0.67 ms and 4.5 ms for the legacy index. Cached calls fell from
 1.2–2.0 µs to 0.7–1.5 µs. When each of 20,000 rows sits in its own guarded graph, no
-pair repeats and a cold controlled index still takes 25 ms against 5.4 ms for the
-legacy index. Item 409 tracks that per-row cost. These loaded-host diagnostics are not
-published benchmark results.
+pair repeats and a cold controlled index originally took 25 ms against 5.4 ms for the
+legacy index. Wave D3 (`bc2f6e0a9`) narrowed item 409 by joining covered disclosure
+rows by snapshot ID under the preparation budget; item 409 remains open for quiet
+Intel confirmation of both legacy mask preparation and the guarded per-row disclosure
+cost. These loaded-host diagnostics are not published benchmark results.
 
 Bounded history reads and their callers (`snapshot_at_limited`,
 `snapshot_at_with_branch_limited`, `snapshot_of_branch_limited`, `evidence_view`,

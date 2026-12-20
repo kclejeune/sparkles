@@ -1175,6 +1175,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+With reasoning disabled, memory search intersects the caller's readable graphs
+with the asserted graphs before ranking text or vector hits. This applies to
+semantic search, recall and entity linking, including their hybrid candidates.
+
 Recall distinguishes document sources from passage IRIs and derivation reifiers in
 C18 provenance. Its singular source field uses the bounded representative rule in
 section 5.5. Source, passage and reifier metadata stay in the call's actual historical,

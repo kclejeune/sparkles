@@ -654,3 +654,19 @@ async fn the_pca_workspace_counts_against_the_pool() {
     .await;
     assert_eq!(st, StatusCode::INSUFFICIENT_STORAGE, "{j}");
 }
+
+#[tokio::test]
+async fn dataset_stats_report_live_vector_counts_without_provider_details() {
+    let s = server(12).await;
+    let (status, stats) = json_of(&s.app, get("/$/stats/d")).await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    let index = &stats["vector"][0];
+    assert_eq!(index["name"], "e", "{stats}");
+    assert_eq!(index["dimension"], DIM);
+    assert_eq!(index["state"], "ready");
+    assert_eq!(index["rows"], 37);
+    assert!(index["nodes"].as_u64().unwrap() > 0);
+    assert!(index["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(index["pending"], 0);
+    assert!(index.get("embedding").is_none());
+}

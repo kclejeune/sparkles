@@ -106,7 +106,7 @@ every later extension or compatibility goal is built.
 
 | Spec | Summary | Status |
 |---|---|---|
-| [A01](A01-shared-entity-representation/README.md) | Versioned entity profiles, cross-domain fixtures and bounded offline replay over evidence and temporal records. | implemented in part |
+| [A01](A01-shared-entity-representation/README.md) | Versioned entity profiles, cross-domain fixtures, offline replay and managed integration over C25, C27, C26 and F22 records. | implemented |
 | [CI](CI-commit-identity.md) | Durable dataset IDs, gap-free commit sequences, commit receipts, `/$/commits`, `sparkles log`, change digests, ETags and the change feed. | implemented (Phases 1–3) |
 | [C01](C01-observability-and-budgets.md) | Request IDs, access logs, readiness, degraded derived-index status, WAL replay progress, metrics parity, OpenTelemetry, budgets and disconnect cancellation. Container headroom (1735) and streaming observability (467) remain open. | implemented in part |
 | [C02](C02-schema-discovery.md) | Server-computed dataset schema at `GET /$/schema/{ds}` with VoID exports, SHACL constraints, class profiles, commit diffs, drafted shapes, CLI and UI browser. | implemented |
@@ -156,11 +156,11 @@ every later extension or compatibility goal is built.
 | [F14](F14-graph-algorithms.md) | Graph algorithms via `SERVICE algo:…` (PageRank, centrality, components, Louvain, Leiden, similarity, triangles, k-core, BFS, FastRP, node2vec) with budgets and write-back. | implemented in part (Phases 1–2, Phase 3 embeddings) |
 | [F16](F16-materialization-at-scale.md) | Large-scale rule materialization directly over index permutations with parallel semi-naive evaluation, a separate derived tier, canonical `owl:sameAs` and incremental maintenance. | implemented in part (Phase 1) |
 | [F17](F17-query-time-reasoning.md) | Demand-driven query-time reasoning with magic sets, cost-based `auto` selection, cached snapshot tables, Jena backward and hybrid rules, and OWL 2 QL rewriting. | implemented in part (Phases 1–2) |
-| [F18](F18-explanations-and-entailment-diffs.md) | Derivation trees for inferred triples, bounded "why not?" hypotheses, entailment diffs in previews, minimal inconsistency justifications and visibility-safe inference. | implemented in part (Phases 1–2) |
+| [F18](F18-explanations-and-entailment-diffs.md) | Derivation trees for inferred triples, bounded "why not?" hypotheses, entailment diffs in previews, minimal inconsistency justifications and visibility-safe inference (Ask `reviewedOnly` and `inferences = "supported"` shipped; C25 evidence read-contract `reviewedOnly` remains under item 18). | implemented in part (Phases 1–2, Phase 3 in part) |
 | [F19](F19-mappings-and-virtual-graphs/README.md) | R2RML, RML and YARRRML mappings over CSV, JSON, Parquet and SQL sources, plus virtual graphs that unfold SPARQL into SQL over external tables. | implemented in part (most of Phase 1) |
 | [F20](F20-local-first-engine.md) | WebAssembly engine over browser OPFS and edge runtimes with offline local branches, RDF Patch sync and F09 conflict-aware merges. | specified |
 | [F21](F21-ontology-api.md) | OWL 2 axiom reads and edits, profile checks and ontology bindings. Items 539 and 559 track read preparation and import fetching. The [Outcome](F21-ontology-api.md#outcome) records syntax coverage. | implemented for the adopted API |
-| [F22](F22-analysis-lifecycle.md) | Reproducible analysis runs, read dependencies, alternative evidence supports, freshness tracking, guarded publication and maintained assessments. | specified |
+| [F22](F22-analysis-lifecycle.md) | Reproducible analysis runs, read dependencies, alternative evidence supports, freshness tracking, guarded publication and maintained assessments. | implemented in part |
 | [F23](F23-reasoner-core/README.md) | Specialized closure operators, complete OWL 2 RL rules, cost-based rule planning, a columnar derived tier, compact provenance, an n-ary Datalog core and shared maintenance. | implemented in part |
 | [F24](F24-owl-classification/README.md) | EL and bounded native DL classification with input-selected rooted and counting attempts, incremental supported edits and persisted results. | EL complete, native DL implemented in part |
 | [F25](F25-git-sync-and-remotes/README.md) | Canonical Git trees, branch export and durable Git ref imports. Sparkles-to-Sparkles remotes remain planned. | implemented in part (Phases 1–3) |

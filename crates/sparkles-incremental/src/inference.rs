@@ -85,3 +85,103 @@ impl InferenceFootprint for Inference {
         Ok(fp)
     }
 }
+
+/// Expand each default triple pattern separately. The RDF merge is a set
+/// before projection or joining, even when both graphs contain the triple.
+/// Named GRAPH subtrees keep their own active graph.
+fn merge_defaults(gp: &mut GraphPattern, extra: &[String]) -> bool {
+    use spargebra::{algebra::GraphPattern as G, term::TermPattern};
+    match gp {
+        G::Bgp { patterns } => {
+            if patterns.is_empty() {
+                return true;
+            }
+            if patterns.iter().any(|t| {
+                matches!(t.subject, TermPattern::BlankNode(_))
+                    || matches!(t.object, TermPattern::BlankNode(_))
+            }) {
+                return false;
+            }
+            let merged = std::mem::take(patterns)
+                .into_iter()
+                .map(|t| {
+                    let scan = G::Bgp { patterns: vec![t] };
+                    let union = extra.iter().fold(scan.clone(), |left, iri| G::Union {
+                        left: Box::new(left),
+                        right: Box::new(G::Graph {
+                            name: NamedNode::new_unchecked(iri.clone()).into(),
+                            inner: Box::new(scan.clone()),
+                        }),
+                    });
+                    G::Distinct {
+                        inner: Box::new(union),
+                    }
+                })
+                .reduce(|left, right| G::Join {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                });
+            *gp = merged.unwrap();
+            true
+        }
+        G::Graph { .. } | G::Values { .. } => true,
+        G::Join { left, right } | G::Union { left, right } | G::Minus { left, right } => {
+            merge_defaults(left, extra) && merge_defaults(right, extra)
+        }
+        G::LeftJoin {
+            left,
+            right,
+            expression,
+        } => {
+            !expression.as_ref().is_some_and(crate::compile::has_exists)
+                && merge_defaults(left, extra)
+                && merge_defaults(right, extra)
+        }
+        G::Filter { inner, expr } => {
+            !crate::compile::has_exists(expr) && merge_defaults(inner, extra)
+        }
+        G::Extend {
+            inner, expression, ..
+        } => !crate::compile::has_exists(expression) && merge_defaults(inner, extra),
+        G::Project { inner, .. }
+        | G::OrderBy { inner, .. }
+        | G::Slice { inner, .. }
+        | G::Group { inner, .. }
+        | G::Distinct { inner }
+        | G::Reduced { inner } => merge_defaults(inner, extra),
+        _ => false,
+    }
+}
+
+/// The same RDFS algebra as an ordinary read, compiled against the snapshot
+/// that initializes the circuit. Unsupported leaves keep the exact engine path.
+pub(crate) fn inferred_plan(
+    query: &spargebra::Query,
+    inf: &Inference,
+    snap: &Snapshot,
+    control: &sparkles_core::task::Control,
+) -> Result<Option<crate::Compiled>> {
+    use spargebra::Query;
+    if snap.union_default_graph || query.dataset().is_some() {
+        return Ok(None);
+    }
+    let mut q = query.clone();
+    let pattern = match &mut q {
+        Query::Select { pattern, .. }
+        | Query::Construct { pattern, .. }
+        | Query::Ask { pattern, .. } => pattern,
+        Query::Describe { .. } => return Ok(None),
+    };
+    if let Some(rdfs) = &inf.rdfs {
+        let schema = rdfs.schema_controlled(snap, &mut || control.check())?;
+        *pattern = rewrite(pattern, &schema);
+    }
+    if !inf.default_graph_extra.is_empty() && !merge_defaults(pattern, &inf.default_graph_extra) {
+        return Ok(None);
+    }
+    control.check()?;
+    let Ok(plan) = crate::compile(&q, None) else {
+        return Ok(None);
+    };
+    Ok((!plan.root.has_recompute()).then_some(plan))
+}

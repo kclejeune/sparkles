@@ -226,6 +226,11 @@ fn visit_views(root: &Path, strict: bool, mut visit: impl FnMut(StoredView)) -> 
         };
         let value = serde_json::from_slice::<serde_json::Value>(&bytes)
             .map_err(|e| Error::Corrupt(format!("{path}: {e}")));
+        let mut format = value
+            .as_ref()
+            .ok()
+            .and_then(|v| crate::formats::check_settings(kind.file, v).ok())
+            .unwrap_or(1);
         // A recognized reference must resolve. Never reclassify a damaged
         // placeholder as another opaque original.
         let (parsed, bound_pause) = match value {
@@ -258,6 +263,7 @@ fn visit_views(root: &Path, strict: bool, mut visit: impl FnMut(StoredView)) -> 
             paused = bound_pause;
         } else if paused.is_some() && !failed {
             bytes = views::to_bytes(&def, None)?;
+            format = views::running_format(&def);
         }
         if bytes.len() as u64 > MAX_DEFINITION_BYTES {
             return Err(Error::Invalid(format!(
@@ -267,7 +273,7 @@ fn visit_views(root: &Path, strict: bool, mut visit: impl FnMut(StoredView)) -> 
         let file = DefinitionFile {
             kind: if failed { FAILED_VIEW } else { kind.id },
             path,
-            format: if failed { 1 } else { kind.writes },
+            format: if failed { 1 } else { format },
             bytes: bytes.into(),
         };
         visit(StoredView {
@@ -321,7 +327,15 @@ pub fn check(kind: &DefinitionKind, path: &str, bytes: &[u8]) -> Result<u32> {
     }
     match kind.id {
         "view" => {
-            let (def, paused) = crate::incr::views::parse(path, bytes)?;
+            let value = serde_json::from_slice(bytes)
+                .map_err(|e| Error::Corrupt(format!("{path}: {e}")))?;
+            let format = crate::formats::check_settings(kind.file, &value)?;
+            let (def, paused) = views::parse_value(path, value)?;
+            if paused.is_some() && format == views::EXTENDED_FORMAT {
+                return Err(Error::Invalid(format!(
+                    "{path}: a capture cannot contain a paused view"
+                )));
+            }
             def.check()
                 .map_err(|e| Error::Invalid(format!("{path}: {e}")))?;
             let running = match paused {
@@ -331,11 +345,7 @@ pub fn check(kind: &DefinitionKind, path: &str, bytes: &[u8]) -> Result<u32> {
             if running as u64 > max {
                 return Err(too_large());
             }
-            Ok(if paused.is_some() {
-                kind.paused
-            } else {
-                kind.writes
-            })
+            Ok(format)
         }
         other => Err(Error::Invalid(format!("unknown definition kind {other:?}"))),
     }
@@ -359,10 +369,10 @@ pub fn check_all(defs: &[DefinitionFile]) -> Result<()> {
             )));
         }
         let found = check(kind, &d.path, &d.bytes)?;
-        if found != kind.writes {
+        if !kind.running_format(found) {
             return Err(Error::Invalid(format!(
-                "{} has format {found}; a capture holds definitions as they run, at format {}",
-                d.path, kind.writes
+                "{} has format {found}, which is not a running definition",
+                d.path
             )));
         }
         if found != d.format {
@@ -418,6 +428,7 @@ impl Paused {
 /// exists or is not a plain directory is refused, so nothing is written through a
 /// link. The files and every directory up to `root` are synced.
 pub fn write_all(root: &Path, defs: &[DefinitionFile], reason: Option<&str>) -> Result<()> {
+    check_all(defs)?;
     let paused = reason.map(Paused::now);
     let mut dirs = std::collections::BTreeSet::new();
     for d in defs {

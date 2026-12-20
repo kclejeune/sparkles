@@ -678,9 +678,10 @@ Explicit `GRAPH` and `FROM` clauses retain their normal graph permissions.
   `--reasoning`, `--profile`, `--rules` and `--max-derived`, and `serve` takes
   `--reason-max-derived`. `Dataset::query_reasoner` gives the library's provider for
   `QueryOptions::reasoning`. EXPLAIN shows a `Reason` node over the plan with a `Derive`
-  node per pattern. A DESCRIBE under `reasoning=demand` fails with `501` and the code
-  `unsupported`, since the description reads facts outside the WHERE pattern that no
-  demand asks for. Item 193 covers it.
+  node per pattern. Initially DESCRIBE under `reasoning=demand` returned `501 unsupported`;
+  item 193 (`0f2fe4f86`) subsequently implemented DESCRIBE under demand reasoning so each
+  described resource drives demands for the dataset's description mode, with OWL 2 QL
+  rewriting the `WHERE` clause selecting described resources first.
 * **Access.** `owl:imports` are followed only through graphs the caller can read, so a
   denied graph adds no schema and its imports appear in no warning.
 
@@ -726,8 +727,8 @@ Explicit `GRAPH` and `FROM` clauses retain their normal graph permissions.
    lists for each query that reads one and keeps the answers equal to a fixpoint. Lists
    that only the equality rules rename, and lists whose stage would depend on itself, are
    read with what they hold so far.
-9. DESCRIBE is refused rather than answered from the asserted facts, so a description is
-   never silently incomplete.
+9. In Phase 1, DESCRIBE was refused rather than answered from asserted facts alone;
+   item 193 (`0f2fe4f86`) later added full demand-driven DESCRIBE evaluation.
 
 **Measurements.** These measurements precede the schema-completeness changes and do
 not establish current-head performance. Development measurements on an nsc instance (16 vCPUs of an AMD EPYC
@@ -850,8 +851,8 @@ and a fifth that it left out the facts a `listForAll` tests
 **Limitations.** Equality is not kept as canonical representatives, so an entity with
 many aliases still costs a fact per alias and property in the equality stage.
 `MAX_SEEDS` and the specialization caps are not tuned by measurement. Schema analysis
-and program setup remain per-query costs under item 190. DESCRIBE is refused under
-`reasoning=demand` under item 193.
+and program setup timing remain tracked under item 190. DESCRIBE under `reasoning=demand`
+shipped in Wave D11 (`0f2fe4f86`, closing item 193).
 
 
 ### Explanation sessions, 2026-10-24
@@ -1419,9 +1420,11 @@ for roadmap item 985.
   whose terminology triples in the input graphs are those it was read from, which a walk
   of the delta between the two commits decides, bounded as the reuse of tables bounds it.
   A commit that changes such a triple reads the axioms again and runs the profile check,
-  which records the commit in `checkedAt` and logs the axioms outside OWL 2 QL. The walk
-  compares the two snapshots, so an edit that a later commit undoes before the next read
-  changes neither. A query that checks a kept TBox reads a copy of its entry and keeps
+  which records the commit in `checkedAt` and logs the axioms outside OWL 2 QL. When the
+  dataset is explicitly configured with `owl-ql`, that check runs on every published
+  commit so intermediate terminology edits still update `checkedAt` and the log; for
+  read-time checks without explicit dataset configuration, the walk compares the two
+  snapshots, so an edit that a later commit undoes before the next read changes neither. A query that checks a kept TBox reads a copy of its entry and keeps
   the entry meanwhile, and an entry is kept again under the lock with one entry per key,
   the later anchor winning, and the oldest dropped past 8.
 * **The rewriting.** PerfectRef replaces atoms by the atoms that imply them and unifies
@@ -1446,8 +1449,8 @@ for roadmap item 985.
   queries and while it scans the terminology, and the scan charges only the triples of the
   input graphs the caller reads. `budget.maxMillis` bounds the rewriting as it bounds a
   derivation. The factored rewriting handles individual and datatype atoms alongside
-  independent choices expressed with `VALUES`. Enumerating individuals can still scan
-  every triple in the input graphs, which item 1740 covers.
+  independent choices expressed with `VALUES`, and item 1740 (`0f2fe4f86`) eliminated
+  full input triple scans when enumerating individuals.
 
 **Decisions where this spec left the choice open.**
 
@@ -1495,17 +1498,20 @@ for roadmap item 985.
    stored facts, as demand derivation reads them. The program's rules are the inclusions
    of the TBox, one rule for each inclusion into a class and each between properties, so
    it reads no axiom outside OWL 2 QL. It has no rule for an existential on the right, a
-   reflexive property or `owl:Thing` on the left, and derives no fact of the RDF, RDFS or
-   OWL vocabularies, which item 1740 follows. The rule of a data existential on the left
+   reflexive property or `owl:Thing` on the left; item 1740 (`0f2fe4f86`) added charged
+   transitive fallback schema closure (`FallbackRules::of` / `tbox.fallback_charged`). The rule of a data existential on the left
    reads its values with the `inValueSpace` builtin, the test of the rewriting's filter.
    An explanation under `owl-ql` derives with the same program, and the session keeps the
    reservation of its copy of the rules in the session's budget.
-5. §7's check runs again on each commit that changes a terminology triple of the input
-   graphs, at the first query or status read that follows it, and records that commit.
+5. §7's check runs again whenever a commit changes a terminology triple of the input
+   graphs. For datasets explicitly configured with `owl-ql`, item 1740 (`0f2fe4f86`) runs
+   the check on each published commit, recording `checkedAt` and logging intermediate
+   terminology edits; without explicit dataset configuration, the check runs at the first
+   query or status read that follows and compares the two snapshots.
    `GET` and `PUT /$/reason/{ds}/query` list the axioms outside the profile, those the
    rewriting does not use, the triples about undeclared terms it reads and the
    terminology triples that map to no axiom, for the graphs the caller reads, and every
-   query's warnings count them. A check at the commit itself is item 1740.
+   query's warnings count them.
 6. A reflexive property relates every individual to itself, and `owl:Thing` on the left
    makes every individual a member. Both read the individuals of the stored facts: the
    subjects and the objects other than literals of triples whose property is outside the
@@ -1659,6 +1665,29 @@ charges and existing entries. The cache releases excess tracking capacity as cal
 drop their holds. The retained estimate exposed through `CacheStats` and `/$/stats`
 counts cached entries and is zero when the cache is empty. Hierarchical live charging
 remains item 675.
+
+### Wave D11 demand DESCRIBE, OWL 2 QL follow-ups and cache controls (`0f2fe4f86`)
+
+Wave D11 (`0f2fe4f86`: `68ad4ef74`, `0232f2193`, `eb3e95c3d`, `31d318910`) closed items
+193 and 1740 and advanced item 190:
+
+* **DESCRIBE under demand reasoning (item 193).** `reasoning=demand` derives facts as
+  DESCRIBE traverses the dataset's description mode (`cbd`, `scbd`, `outgoing`), and
+  OWL 2 QL rewrites the `WHERE` clause selecting described resources before edge
+  traversal.
+* **OWL 2 QL rewriting follow-ups (item 1740).** Rewriting avoids scanning all input
+  triples to enumerate individuals, computes charged transitive fallback schema closure
+  (`FallbackRules::of` / `tbox.fallback_charged`), checks every terminology commit and
+  verifies slot pruning, overflow restart and reconstruction sharing against unfactored
+  answers.
+* **Demand program caching and `auto` dispatch (item 190).** Built-in `QueryReasoner`
+  programs (`rdfs-simple`, `rdfs`, `owl-rl`, `owl-ql`) share immutable `OnceLock`
+  instances, `tables::overlay_fits` reserves at least half of the derived-table cache for
+  compact results and schema tables, and `AutoReasoner` compares profile and extras
+  directly while routing callers that require provenance-supported visibility through
+  demand derivation. Quiet Intel timing confirmation on LUBM 10u and `reasoning=auto`
+  dispatch remains open under item 190, and `owl-rl` uncached demand `q5`/`q6` closure
+  counts remain open under item 1244.
 
 ### Roadmap follow-ups
 

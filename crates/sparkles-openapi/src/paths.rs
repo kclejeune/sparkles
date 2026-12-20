@@ -97,7 +97,7 @@ pub(super) fn commit_headers() -> J {
 
 /// The parameters of a SPARQL query beyond `query`.
 fn query_params(o: Op) -> Op {
-    o.params(&[
+    o.q_str("provenance","Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.").params(&[
         "defaultGraphUri",
         "namedGraphUri",
         "format",
@@ -859,6 +859,23 @@ mod tests {
     use super::*;
     use crate::RouteNeed;
     use serde_json::json;
+
+    #[test]
+    fn live_websocket_documents_upgrade_and_one_off_provenance() {
+        let mut paths = Paths::new(|_, _| Some(RouteNeed::Dataset("read")), "server-admin");
+        admin::queries(&mut paths);
+        protocol(&mut paths);
+        let ws = &paths.entries["/{ds}/live/ws"]["get"];
+        assert_eq!(ws["operationId"], "liveQueryWebSocket");
+        assert!(ws["responses"]["101"].is_object());
+        assert!(
+            paths.entries["/{ds}/sparql"]["post"]["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "provenance")
+        );
+    }
 
     #[test]
     fn update_and_upload_receipts_include_the_ordinary_result() {

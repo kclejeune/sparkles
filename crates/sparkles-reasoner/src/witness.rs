@@ -62,7 +62,7 @@ use crate::builtins::BuiltinKind;
 use crate::engine::{self, CHead, CRule, Eval, Limits, Mode, Slot};
 use crate::facts::Memo;
 use crate::graph::Triple;
-use crate::incremental::{Bound, Closure, Plans, bind_head};
+use crate::incremental::{Bound, Closure, Plans, bind_head, insert_set_charged, push_charged};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::Id;
@@ -299,19 +299,13 @@ pub(crate) struct Prepared {
     rekeyed: Vec<u32>,
     /// whether the update has to build the witnesses again
     rebuild: bool,
-    /// the charge of this state and of the search that found it, until the update ends
+    /// the charge of the retained state after the search workspace drops
     held: Option<Held>,
 }
 
 /// The heap of one fact in the worklists of a pass, its queue entry, its entry in the set
 /// of queued facts and its count of changes.
 const WORK_BYTES: usize = 32;
-
-/// The heap of one fact that the search before a deletion visits, in its set of visited
-/// facts, and of one it adds to its region, in the set of seen nodes, the region and the
-/// queue, charged as they are reached.
-const VISITED_BYTES: usize = size_of::<Triple>() + 8;
-const REACHED_BYTES: usize = 2 * size_of::<u32>() + 4 + size_of::<Triple>();
 
 fn cancelled(cx: &Cx<'_>) -> bool {
     cx.abort.load(Ordering::Relaxed) || cx.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -384,23 +378,6 @@ fn grow_map<K: Eq + std::hash::Hash, V>(
     held.try_grow(table_bytes(next, elem))?;
     m.reserve(next - m.len());
     held.shrink(table_bytes(cap, elem));
-    Ok(())
-}
-
-/// Push `x`, charging the list's growth to `held` first.
-fn push_charged(v: &mut Vec<u32>, x: u32, held: &mut Held) -> Result<(), BudgetFailure> {
-    if v.len() == v.capacity() {
-        let cap = v.capacity();
-        let add = cap.max(4);
-        let next = cap
-            .checked_add(add)
-            .and_then(|n| n.checked_mul(size_of::<u32>()))
-            .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
-        held.try_grow(next)?;
-        v.reserve_exact(add);
-        held.shrink(cap * size_of::<u32>());
-    }
-    v.push(x);
     Ok(())
 }
 
@@ -1086,6 +1063,37 @@ impl Witnesses {
         self.set(i, vec![Witness::new(vec![Atom::Fact(key)])], local, trunc)
     }
 
+    pub(crate) fn asserted_key(&self, t: &Triple) -> Option<FactKey> {
+        self.nodes[self.node(t)? as usize].key
+    }
+
+    /// Only a node reached through the reverse index can lose a support.
+    /// Old reverse entries are harmless since the current supports decide.
+    pub(crate) fn affected(&self, key: &FactKey) -> impl Iterator<Item = u32> + '_ {
+        self.rev.get(key).into_iter().flatten().copied()
+    }
+
+    pub(crate) fn supported(
+        &self,
+        t: &Triple,
+        denied: &FxHashSet<FactKey>,
+        affected: &FxHashSet<u32>,
+    ) -> bool {
+        let Some(i) = self.node(t) else { return false };
+        let node = &self.nodes[i as usize];
+        if !node.live || node.w.is_empty() {
+            return false;
+        }
+        if !affected.contains(&i) {
+            return true;
+        }
+        node.w.iter().any(|w| {
+            w.atoms()
+                .iter()
+                .all(|atom| matches!(atom, Atom::Fact(k) if !denied.contains(k)))
+        })
+    }
+
     /// The witnesses of `t` as an annotation of the `why` semiring: each kept support
     /// counts once, and the unknown count is 1 when supports may be missing. `None` when
     /// `t` is not a fact the witnesses know.
@@ -1166,9 +1174,7 @@ impl Witnesses {
     ) -> anyhow::Result<Witnesses> {
         let t0 = Instant::now();
         Self::check_max(max)?;
-        let plans = Plans::new(&mut c.graph, rules)?;
-        // the plans are charged while the pass reads them, as the update charges its own
-        let _plans_held = Held::try_new(&limits.budget, plans.bytes)?;
+        let (plans, _plans_held) = Plans::charged(&mut c.graph, rules, &limits.budget, |_| false)?;
         let c = &*c;
         let abort = AtomicBool::new(false);
         let cx = Cx::new(c, rules, &plans, &abort, limits)?;
@@ -1367,19 +1373,16 @@ impl Witnesses {
     ) -> anyhow::Result<Prepared> {
         let mut p = Prepared::default();
         let mut start: Vec<Triple> = Vec::new();
-        // each starting fact is charged before it is collected, with its dead key, its
-        // place in the search and a rekeyed entry
         let mut reached = Held::new(&limits.budget);
-        let one = REACHED_BYTES + VISITED_BYTES + size_of::<FactKey>() + 8 + 4;
+        let mut scratch = Held::new(&limits.budget);
         for t in removed {
-            reached.try_grow(one)?;
             bound.add(0)?;
             if let Some(i) = self.node(t)
                 && let Some(k) = self.nodes[i as usize].key.take()
             {
-                p.dead.insert(k);
+                insert_set_charged(&mut p.dead, k, &mut reached)?;
             }
-            start.push(*t);
+            push_charged(&mut start, *t, &mut scratch)?;
         }
         for t in moved {
             if let Some(i) = self.node(t)
@@ -1387,22 +1390,19 @@ impl Witnesses {
             {
                 let now = fact_key(c, t);
                 if now != k {
-                    reached.try_grow(one)?;
                     bound.add(0)?;
-                    p.dead.insert(k);
+                    insert_set_charged(&mut p.dead, k, &mut reached)?;
                     self.nodes[i as usize].key = Some(now);
-                    p.rekeyed.push(i);
-                    start.push(*t);
+                    push_charged(&mut p.rekeyed, i, &mut reached)?;
+                    push_charged(&mut start, *t, &mut scratch)?;
                 }
             }
         }
         if p.dead.is_empty() && start.is_empty() {
             return Ok(p);
         }
-        let lost = self.lost(&p.dead, &mut reached, bound)?;
-        let plans = Plans::new(&mut c.graph, rules)?;
-        // the plans are charged while the pass reads them, as the update charges its own
-        let _plans_held = Held::try_new(&limits.budget, plans.bytes)?;
+        let lost = self.lost(&p.dead, &mut scratch, bound)?;
+        let (plans, _plans_held) = Plans::charged(&mut c.graph, rules, &limits.budget, |_| false)?;
         bound.add(0)?;
         let abort = AtomicBool::new(false);
         let cx = Cx::new(c, rules, &plans, &abort, limits)?;
@@ -1411,41 +1411,45 @@ impl Witnesses {
         // lost a kept support
         for t in &start {
             if let Some(i) = self.node(t)
-                && seen.insert(i)
+                && insert_set_charged(&mut seen, i, &mut scratch)?
             {
-                p.region.push(i);
+                push_charged(&mut p.region, i, &mut reached)?;
             }
         }
-        let mut queue: VecDeque<Triple> = start.into_iter().collect();
+        let mut queue = start;
         for &i in &lost {
-            if seen.insert(i) {
-                p.region.push(i);
-                queue.push_back(self.nodes[i as usize].t);
+            if insert_set_charged(&mut seen, i, &mut scratch)? {
+                push_charged(&mut p.region, i, &mut reached)?;
+                push_charged(&mut queue, self.nodes[i as usize].t, &mut scratch)?;
             }
         }
         let mut memo = Memo::default();
-        reached.try_grow(lost.len() * VISITED_BYTES)?;
         bound.add(0)?;
-        let mut visited: FxHashSet<Triple> = queue.iter().copied().collect();
-        while let Some(x) = queue.pop_front() {
+        let mut visited = FxHashSet::default();
+        for &x in &queue {
+            insert_set_charged(&mut visited, x, &mut scratch)?;
+        }
+        let mut cursor = 0;
+        while let Some(&x) = queue.get(cursor) {
+            cursor += 1;
             if cancelled(&cx) {
                 anyhow::bail!("reasoning cancelled");
             }
             let mut held = Held::new(cx.budget);
             for h in cx.users(&x, &mut memo, &mut held, Some(bound))? {
-                if !visited.insert(h) {
+                if !insert_set_charged(&mut visited, h, &mut scratch)? {
                     continue;
                 }
-                reached.try_grow(VISITED_BYTES)?;
                 bound.add(0)?;
                 let Some(j) = self.node(&h) else {
                     continue;
                 };
-                if (self.nodes[j as usize].trunc || lost.contains(&j)) && seen.insert(j) {
-                    reached.try_grow(REACHED_BYTES)?;
+                if (self.nodes[j as usize].trunc || lost.contains(&j))
+                    && insert_set_charged(&mut seen, j, &mut scratch)?
+                {
                     bound.add(0)?;
-                    p.region.push(j);
-                    queue.push_back(h);
+                    push_charged(&mut p.region, j, &mut reached)?;
+                    push_charged(&mut queue, h, &mut scratch)?;
                 }
             }
         }
@@ -1469,9 +1473,8 @@ impl Witnesses {
                     && n.w
                         .iter()
                         .any(|x| x.atoms().binary_search(&Atom::Fact(*k)).is_ok())
-                    && out.insert(i)
+                    && insert_set_charged(&mut out, i, held)?
                 {
-                    held.try_grow(REACHED_BYTES)?;
                     bound.add(0)?;
                 }
             }
@@ -1578,9 +1581,7 @@ impl Witnesses {
         seeds.retain(|&i| self.nodes[i as usize].live);
         seeds.sort_unstable();
         seeds.dedup();
-        let plans = Plans::new(&mut c.graph, rules)?;
-        // the plans are charged while the pass reads them, as the update charges its own
-        let _plans_held = Held::try_new(&limits.budget, plans.bytes)?;
+        let (plans, _plans_held) = Plans::charged(&mut c.graph, rules, &limits.budget, |_| false)?;
         let c = &*c;
         let abort = AtomicBool::new(false);
         let cx = Cx::new(c, rules, &plans, &abort, limits)?;

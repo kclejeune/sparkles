@@ -3344,6 +3344,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/resources/{id}/versions/{version}/lock/propose/{ds}": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Propose a vocabulary lock change on a review branch
+         * @description Verifies a baseline lock and records the proposed closure, pin diff and licence gate results as RDF JSON on an existing non-main branch. Needs server admin and Update access to the proposal graph.
+         */
+        post: operations["proposeVocabularyLock"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/resources/{id}/versions/{version}/recipe": {
         parameters: EmptyParameters;
         /**
@@ -3765,7 +3780,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Read a source load manifest
-         * @description Checks the manifest against its commit annotation. Needs server admin and full Query access on main.
+         * @description Checks the manifest against its retained commit digest or source checkpoint. Needs server admin and full Query access on main.
          */
         get: operations["getSourceLoadManifest"];
         put?: never;
@@ -4719,6 +4734,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/{ds}/live/ws": {
+        parameters: EmptyParameters;
+        /**
+         * Live queries over WebSocket
+         * @description Send JSON with a unique string id and query, optionally after (commit:N) and coalesceMs. Send the id and unsubscribe set to true to stop. Each reply carries id, event (snapshot, diff, reset or error) and data with the same fields as the server-sent event. Only a complete page sequence advances the resume commit. Each subscription uses one live query slot.
+         */
+        get: operations["liveQueryWebSocket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/{ds}/mappings/{name}/run": {
         parameters: EmptyParameters;
         get?: never;
@@ -5244,7 +5274,7 @@ export interface components {
         };
         /** @description A question for the dataset. */
         AskRequest: {
-            /** @description The resource on the page the question was asked from. The pipeline reads the question with `(about <iri>)` after it, and the history keeps the question as written with `about` beside it. */
+            /** @description The resource on the page the question was asked from. By default the pipeline reads the question with `(about <iri>)` after it, and the history keeps the question as written with `about` beside it. */
             about?: {
                 /** @description An absolute IRI of at most 2000 characters. */
                 iri: string;
@@ -5270,6 +5300,8 @@ export interface components {
             drafts?: number;
             /** @description Explore the data once after a draft without a query or with an empty result. Over the dataset's `repairs.explore`. */
             explore?: boolean;
+            /** @description In auto and local modes, link about.iri with its classes and predicates instead of appending it to the question. Global mode keeps the suffix. The default is false. */
+            groundAbout?: boolean;
             /** @description A matching policy of the dataset's evidence settings. In local answers, it resolves the linked entities for the claims the summary reads. In global answers, it resolves the entity identities referenced by the selected community reports. */
             matchingPolicy?: string;
             /** @description The rows returned in `result`, 1000 by default. */
@@ -6171,7 +6203,7 @@ export interface components {
         /** @description A `507` for a request over one of its budgets. The `server-memory` budget is a `503` with `Retry-After` when the server's query memory pool is in use and a retry can succeed, and a `507` without it when the request needs more than the whole pool. The `spill` budget is the disk a query's spill files may reserve. */
         BudgetError: components["schemas"]["Error"] & {
             /** @enum {string} */
-            budget: "memory" | "result-bytes" | "outbound-bytes" | "validation-work" | "rows" | "rows-produced" | "dataset-bytes" | "server-memory" | "spill";
+            budget: "memory" | "result-bytes" | "outbound-bytes" | "validation-work" | "rows" | "rows-produced" | "dataset-bytes" | "server-memory" | "spill" | "ontology-size";
             /** @description Bytes, or rows for `rows` and `rows-produced`. */
             limit?: number;
             requested?: number;
@@ -7120,6 +7152,20 @@ export interface components {
             /** @description `open` or `degraded` while an auxiliary index is unavailable. */
             state?: string;
             terms?: number;
+            /** @description Live vector index counts for the current head. Historical statistics omit this member. */
+            vector?: {
+                bytes: number;
+                deletes: number;
+                dimension: number;
+                indexed: number;
+                inserts: number;
+                name: string;
+                nodes: number;
+                pending: number;
+                predicate: string;
+                rows: number;
+                state: string;
+            }[];
         } & {
             [key: string]: unknown;
         };
@@ -10256,11 +10302,13 @@ export interface components {
             version?: string | null;
             warnings: string[];
         };
-        /** @description The server's per-request budgets. 0 means unlimited. */
+        /** @description The server's budgets. Zero means unlimited except for `maxOntologyTriples`, where zero allows only an empty terminology. */
         Limits: {
+            classifyMemoryBytes?: number;
             maxAdminBodyBytes?: number;
             maxDatasetBytes?: number;
             maxExportBytes?: number;
+            maxOntologyTriples?: number;
             maxQueryBodyBytes?: number;
             maxResultBytes?: number;
             maxRows?: number;
@@ -11070,12 +11118,12 @@ export interface components {
             };
             /**
              * Prompt caching
-             * @description Prompt caching of the Anthropic API. Each call's stable prefix (its system text, and a dataset's shared grounding) is marked for the provider's cache. The TTL applies to the anthropic kind only.
+             * @description Reuse stable prompt prefixes. Only Anthropic accepts a cache lifetime.
              */
             promptCaching?: {
                 /**
                  * Prompt caching
-                 * @description Mark the stable start of each prompt so that the provider caches it. A cached prefix is read at a tenth of the input price and written at 1.25 times it, or 2 times with the 1-hour TTL. An openai provider also takes `enabled`, false by default, in its JSON configuration: true sends an Ask repair as the first draft's user message unchanged followed by a second user message, so that OpenAI's own caching serves the repair.
+                 * @description Anthropic marks reusable prefixes by default. For OpenAI-compatible providers, enable separate follow-up messages to reuse the first draft during repairs. The OpenAI preset enables this option.
                  * @default true
                  */
                 enabled: boolean;
@@ -14836,6 +14884,21 @@ export interface components {
             };
             /** @enum {string} */
             docstoreCompression?: "zstd" | "lz4" | "none";
+            /** @description Additional fields of each subject and graph for text:entity. */
+            entities?: {
+                bm25f?: {
+                    b?: number;
+                    k1?: number;
+                };
+                fields: {
+                    analyzer?: string;
+                    b?: number;
+                    boost?: number;
+                    name: string;
+                    predicates: string[];
+                }[];
+                maxTextBytes?: number;
+            };
             graphs?: {
                 exclude?: string[];
                 include?: "all" | string[];
@@ -15204,6 +15267,14 @@ export interface components {
             metric?: "cosine" | "dot" | "euclidean";
             model?: string;
             predicate: string;
+            quantization?: ("f32" | "f16" | "sq8" | "i8" | "bq" | "binary" | "pq") | {
+                bits?: number;
+                /** @enum {string} */
+                mode: "f32" | "f16" | "sq8" | "i8" | "bq" | "binary" | "pq";
+                rerankK?: number;
+                sq8Rescore?: boolean;
+                subspaces?: number;
+            };
         };
         /** @description The index as created, and the task that builds it. */
         VectorIndexCreated: {
@@ -15363,7 +15434,7 @@ export interface components {
             /** @description With `failed`: why. */
             error?: string;
             /**
-             * @description `recompute` when every relevant commit evaluates the whole query again, as on a dataset with RDFS on read or materialized inferences. Absent while the view has no circuit.
+             * @description `recompute` when every relevant commit evaluates the whole query again, as with an unsupported inference rewrite. Absent while the view has no circuit.
              * @enum {string}
              */
             evaluation?: "incremental" | "recompute";
@@ -15390,7 +15461,7 @@ export interface components {
             /** @description On a PUT: the task of the first evaluation. */
             task?: string;
         };
-        /** @description A view's definition. Phase 1 takes `table` views without `graph`, maintained `async` on `main`, without provenance, with `onFailure` `suspend`, `declassify` false and `keepCommits` 0. */
+        /** @description A view's definition. Asynchronous table views select branches by name or glob. keepCommits retains recent changes in memory within the view budget. */
         ViewDefinition: {
             branches?: string[];
             declassify?: boolean;
@@ -15427,7 +15498,7 @@ export interface components {
                 /** @description With `failed`: why. */
                 error?: string;
                 /**
-                 * @description `recompute` when every relevant commit evaluates the whole query again, as on a dataset with RDFS on read or materialized inferences. Absent while the view has no circuit.
+                 * @description `recompute` when every relevant commit evaluates the whole query again, as with an unsupported inference rewrite. Absent while the view has no circuit.
                  * @enum {string}
                  */
                 evaluation?: "incremental" | "recompute";
@@ -15544,6 +15615,40 @@ export interface components {
         /** @description The governed vocabularies of a dataset the caller can see. */
         VocabularyList: {
             vocabularies: components["schemas"]["Vocabulary"][];
+        };
+        VocabularyLockProposalResult: {
+            branch: string;
+            graph: string;
+            id: string;
+            proposal: {
+                added: {
+                    pin: {
+                        resource: string;
+                        version: string;
+                    };
+                    sha256: string;
+                }[];
+                base: components["schemas"]["SourceImportLock"];
+                /** @constant */
+                format: 1;
+                gates: {
+                    lockVerified: boolean;
+                    /** @enum {string} */
+                    redistribution: "allow" | "warn" | "refuse";
+                    termsAccepted: boolean;
+                };
+                /** @constant */
+                kind: "vocabulary-lock-proposal";
+                proposed: components["schemas"]["SourceImportLock"];
+                removed: {
+                    pin: {
+                        resource: string;
+                        version: string;
+                    };
+                    sha256: string;
+                }[];
+            };
+            receipt: components["schemas"]["Receipt"];
         };
         /** @description A governed vocabulary's settings. */
         VocabularyPut: {
@@ -21963,6 +22068,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -27906,6 +28013,55 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    proposeVocabularyLock: {
+        parameters: {
+            query: {
+                /** @description An existing review branch other than main. */
+                branch: string;
+            };
+            header?: {
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
+            };
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description A version of the resource. */
+                version: components["parameters"]["version"];
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceImportLock"];
+            };
+        };
+        responses: {
+            /** @description Branch proposal and commit. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VocabularyLockProposalResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            413: components["responses"]["PayloadTooLarge"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
     getCatalogRecipe: {
         parameters: {
             query?: never;
@@ -30802,6 +30958,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -30841,6 +30999,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -30890,6 +31050,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -30931,6 +31093,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -30978,6 +31142,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -31030,6 +31196,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -31082,6 +31250,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -31132,6 +31302,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -31156,6 +31328,8 @@ export interface operations {
             query?: {
                 /** @description The query. Leave it out for the service description. */
                 query?: string;
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */
@@ -31374,6 +31548,8 @@ export interface operations {
                 maxInferred?: number;
                 /** @description HTTP uses the server reasoning pool. */
                 threads?: number;
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */
@@ -33116,6 +33292,32 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    liveQueryWebSocket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching to WebSocket. */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
     runStoredMapping: {
         parameters: {
             query?: {
@@ -33806,6 +34008,8 @@ export interface operations {
             query?: {
                 /** @description The query. Leave it out for the service description. */
                 query?: string;
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */
@@ -33894,6 +34098,8 @@ export interface operations {
     queryPost: {
         parameters: {
             query?: {
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */
@@ -34223,6 +34429,8 @@ export interface operations {
             query?: {
                 /** @description The query. Leave it out for the service description. */
                 query?: string;
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */
@@ -34311,6 +34519,8 @@ export interface operations {
     sparqlQueryPost: {
         parameters: {
             query?: {
+                /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
+                provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
                 "default-graph-uri"?: components["parameters"]["defaultGraphUri"];
                 /** @description The named graphs (SPARQL Protocol). */

@@ -140,7 +140,7 @@ pub struct Pass<'a> {
     pub terms: &'a mut Terms,
     pub vis: &'a Vis,
     pub access: Option<Arc<GraphAccess>>,
-    control: &'a Control,
+    pub(super) control: &'a Control,
     pub(super) build_checks: Option<BuildChecks<'a>>,
     /// the circuit's variable names
     pub vars: &'a [String],

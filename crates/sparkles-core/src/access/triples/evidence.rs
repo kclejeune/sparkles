@@ -2082,6 +2082,7 @@ fn clone_access_unbound(
         }
         Ok(Graphs::Only(GraphRule {
             default_graph: rule.default_graph,
+            supported_inferences: rule.supported_inferences,
             iris: rule.iris.clone(),
             patterns: rule.patterns.clone(),
             protected: rule.protected.clone(),

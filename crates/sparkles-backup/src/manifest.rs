@@ -541,7 +541,7 @@ fn check_definition(
         return bad("definition.format", "0 is not a version".into());
     }
     // an entry holds a definition as it runs: a paused file never leaves its dataset
-    if d.format > kind.writes {
+    if !kind.running_format(d.format) {
         return Err(BackupError::new(
             Code::IncompatibleFormat,
             format!(

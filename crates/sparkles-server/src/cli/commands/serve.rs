@@ -218,6 +218,13 @@ pub struct ServeArgs {
     /// Enable the spatial index (GeoSPARQL) for a dataset: NAME, or NAME=geo.json
     #[arg(long, help_heading = "Search, reasoning, and validation")]
     pub geo: Vec<String>,
+    /// Load NTv2 and NADCON datum shift grids before opening any dataset
+    #[arg(
+        long,
+        value_name = "DIR",
+        help_heading = "Search, reasoning, and validation"
+    )]
+    pub geo_grids: Option<PathBuf>,
     /// Set a dataset's write-time validation at startup from NAME=CONFIG.json (the
     /// body of PUT /$/validation/{ds}), or with NAME alone validate it with the
     /// configuration it has; the data is validated in full and the result logged
@@ -311,6 +318,12 @@ pub struct ServeArgs {
     /// (0: unlimited; default 8192, `small`: 1024)
     #[arg(long, help_heading = "Memory and spill")]
     pub query_memory_mb: Option<u64>,
+    /// Maximum memory in MiB for each durable classification, defaulting to the query limit.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=17592186044415), help_heading = "Memory and spill")]
+    pub classify_memory_mb: Option<u64>,
+    /// Maximum number of triples in an ontology terminology read.
+    #[arg(long, default_value_t = 5_000_000, help_heading = "Memory and spill")]
+    pub max_ontology_triples: usize,
     /// Estimated memory that all queries and updates may hold together, in MiB: the
     /// query memory pool. A request waits for a share of it before it runs, and a
     /// query whose state outgrows what is left fails with `503`. The default is
@@ -700,6 +713,9 @@ pub struct ServeArgs {
         hide_short_help = true
     )]
     pub max_live_queries_per_principal: usize,
+    /// Shared worker threads for maintaining incremental views (defaults to available CPUs)
+    #[arg(long, value_name = "N", help_heading = ADVANCED_REQUEST_LIMITS, hide_short_help = true)]
+    pub view_threads: Option<std::num::NonZeroUsize>,
     /// A view's maintenance pass that runs longer suspends the view
     #[arg(
         long,
@@ -1019,6 +1035,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         mut metrics_fuseki_names,
         metrics_addr,
         query_memory_mb,
+        classify_memory_mb,
+        max_ontology_triples,
         total_query_memory_mb,
         query_admission_wait,
         spill,
@@ -1037,6 +1055,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         max_live_queries,
         max_live_queries_per_principal,
         view_pass_timeout,
+        view_threads,
         views_memory,
         reason_threads,
         reason_max_inferred,
@@ -1366,6 +1385,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     st.compaction = auto_compact.state()?;
     let mib = |m: u64| (m > 0).then_some(m << 20);
     st.limits = state::Limits {
+        classify_memory_bytes: classify_memory_mb.map(|m| m << 20),
+        max_ontology_triples,
         query_memory_bytes: mib(
             query_memory_mb.unwrap_or_else(|| cli_memory_profile.query_memory_mb())
         ),
@@ -1418,6 +1439,9 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         anyhow::bail!("--view-pass-timeout must be a positive number of seconds");
     }
     st.views_options = sparkles::incr::RuntimeOptions {
+        pass_pool: view_threads
+            .map(sparkles::incr::ViewPool::new)
+            .unwrap_or_default(),
         max_live: max_live_queries,
         max_live_per_principal: max_live_queries_per_principal,
         pass_timeout: Duration::from_secs_f64(view_pass_timeout),
@@ -2353,6 +2377,7 @@ mod advanced_flag_tests {
         ("stream-transfer-timeout", ADVANCED_REQUEST_LIMITS),
         ("max-live-queries", ADVANCED_REQUEST_LIMITS),
         ("max-live-queries-per-principal", ADVANCED_REQUEST_LIMITS),
+        ("view-threads", ADVANCED_REQUEST_LIMITS),
         ("view-pass-timeout", ADVANCED_REQUEST_LIMITS),
         ("reason-max-derived", ADVANCED_REQUEST_LIMITS),
         ("geo-op-vertices", ADVANCED_REQUEST_LIMITS),
@@ -2445,6 +2470,8 @@ mod advanced_flag_tests {
                     "24",
                     "--reason-max-derived",
                     "25",
+                    "--geo-grids",
+                    "grids",
                     "--geo-op-vertices",
                     "26",
                     "--schema-max-entries",
@@ -2520,6 +2547,7 @@ mod advanced_flag_tests {
                 assert_eq!(s.max_live_queries_per_principal, 23);
                 assert_eq!(s.view_pass_timeout, 24.0);
                 assert_eq!(s.reason_max_derived, 25);
+                assert_eq!(s.geo_grids.as_deref(), Some(std::path::Path::new("grids")));
                 assert_eq!(s.geo_op_vertices, 26);
                 assert_eq!(s.schema_max_entries, 27);
                 assert_eq!(s.schema_statistics_above, state::StatisticsAbove(None));

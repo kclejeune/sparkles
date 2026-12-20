@@ -309,6 +309,8 @@ pub struct Circuit {
     /// what the dataset's queries read beyond the stored quads: the circuit is then one
     /// `recompute` node evaluated with it
     pub inference: Option<Arc<Inference>>,
+    pub(crate) inferred_query: Option<Arc<spargebra::Query>>,
+    pub(crate) inferred_plan: bool,
     /// how the circuit's aggregates treat errors (`None`: the snapshot's reading); a
     /// runtime sets the dataset's
     pub aggregate_errors: Option<sparkles_core::sparql::AggregateErrors>,
@@ -567,6 +569,8 @@ impl Circuit {
             max_memory_bytes: None,
             base: c.base,
             inference: None,
+            inferred_query: None,
+            inferred_plan: false,
             aggregate_errors: None,
             pattern: c.pattern,
             dataset: c.dataset,
@@ -632,7 +636,9 @@ impl Circuit {
         self.budget.handle()
     }
 
-    pub(crate) fn scratch_lease(&self) -> super::budget::ScratchLease {
+    /// Charge a consumer’s temporary allocations to this circuit.
+    #[doc(hidden)]
+    pub fn scratch_lease(&self) -> super::budget::ScratchLease {
         self.budget.scratch_lease()
     }
 
@@ -744,6 +750,18 @@ impl Circuit {
         )
     }
 
+    pub(crate) fn annotation_charged(
+        &self,
+        row: &[Id],
+        lease: &mut super::budget::ScratchLease,
+    ) -> Result<Annotation> {
+        if let Some(annotation) = self.ann.get(row) {
+            // The public report copies bounded witnesses and their atoms.
+            lease.try_reserve(annotation.bytes().saturating_mul(4))?;
+        }
+        Ok(self.annotation(row).unwrap_or_default())
+    }
+
     #[allow(clippy::type_complexity)]
     pub(crate) fn annotated_rows_charged(
         &self,
@@ -756,14 +774,10 @@ impl Circuit {
         for (row, weight) in self.result.iter() {
             reserve_vec_slot(&rows, lease)?;
             let terms = self.decode_row_budgeted(snap, None, row, lease)?;
-            if let Some(annotation) = self.ann.get(row) {
-                // The public report copies the bounded witnesses and their atoms.
-                lease.try_reserve(annotation.bytes().saturating_mul(4))?;
-            }
             rows.push((
                 terms,
                 weight.unsigned_abs(),
-                self.annotation(row).unwrap_or_default(),
+                self.annotation_charged(row, lease)?,
             ));
         }
         Ok(rows)
@@ -827,7 +841,7 @@ impl Circuit {
         keys: &[FactKey],
         control: &Control,
     ) -> Result<Vec<(FactKey, Option<([Term; 3], Option<Term>)>)>> {
-        self.resolve_scan(keys, control, &mut 0)
+        self.resolve_scan(keys, control, &mut 0, &mut self.scratch_lease())
     }
 
     /// [`resolve_facts`](Self::resolve_facts) with the number of quads its scans
@@ -843,23 +857,33 @@ impl Circuit {
         u64,
     ) {
         let mut scanned = 0;
-        let r = self.resolve_scan(keys, control, &mut scanned);
+        let r = self.resolve_scan(keys, control, &mut scanned, &mut self.scratch_lease());
         (r, scanned)
     }
 
     #[allow(clippy::type_complexity)]
-    fn resolve_scan(
+    pub(crate) fn resolve_scan(
         &self,
         keys: &[FactKey],
         control: &Control,
         scanned: &mut u64,
+        credit: &mut super::budget::ScratchLease,
     ) -> Result<Vec<(FactKey, Option<([Term; 3], Option<Term>)>)>> {
+        let slots = std::mem::size_of::<(FactKey, Option<([Term; 3], Option<Term>)>)>();
+        credit.try_reserve((keys.len() as u64).saturating_mul(slots as u64))?;
+        let mut scan = credit.sibling();
+        // Allow for the two open-addressed tables, their load factors
+        // and the next power of two in bucket counts.
+        let index = std::mem::size_of::<(FactKey, [Id; 4])>() + std::mem::size_of::<FactKey>() + 2;
+        scan.try_reserve((keys.len().max(4) as u64).saturating_mul(4 * index as u64))?;
         let mut found: FxHashMap<FactKey, [Id; 4]> = FxHashMap::default();
         let Some(snap) = self.snap.clone() else {
             return Ok(keys.iter().map(|k| (*k, None)).collect());
         };
         let wanted: rustc_hash::FxHashSet<FactKey> = keys.iter().copied().collect();
-        let mut terms = self.terms.clone();
+        // Pattern constants and quads here are snapshot ids. The circuit's
+        // local dictionary is unnecessary for this read-only scan.
+        let mut terms = Terms::default();
         let vis = Vis::new(self.access.as_ref(), &snap);
         let p = Pass::new(
             snap.clone(),
@@ -884,7 +908,14 @@ impl Circuit {
                 if seen.is_multiple_of(1024) {
                     control.check()?;
                 }
-                let k = p.fact_key_of(&q);
+                let mut scratch = scan.sibling();
+                let mut key = |i| {
+                    self.terms
+                        .key_budgeted(&snap, i, &mut scratch)
+                        .map(Option::unwrap_or_default)
+                };
+                let g = (q[3] != Id::DEFAULT_GRAPH).then(|| key(q[3])).transpose()?;
+                let k = FactKey::of_keys(&key(q[0])?, &key(q[1])?, &key(q[2])?, g.as_deref());
                 if wanted.contains(&k) {
                     found.insert(k, q);
                 }
@@ -898,28 +929,32 @@ impl Circuit {
         }
         let _ = &scanned;
         drop(p);
-        let term = |i: Id| self.terms.term(&snap, i);
-        Ok(keys
-            .iter()
-            .map(|k| {
-                let q = found.get(k).and_then(|q| {
-                    let g = if q[3] == Id::DEFAULT_GRAPH {
-                        None
-                    } else {
-                        Some(term(q[3])?)
-                    };
-                    Some(([term(q[0])?, term(q[1])?, term(q[2])?], g))
-                });
-                (*k, q)
-            })
-            .collect())
+        let mut term = |i| self.terms.term_budgeted(&snap, i, credit);
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            let fact = if let Some(q) = found.get(k) {
+                let g = if q[3] == Id::DEFAULT_GRAPH {
+                    None
+                } else {
+                    term(q[3])?
+                };
+                match (term(q[0])?, term(q[1])?, term(q[2])?) {
+                    (Some(s), Some(p), Some(o)) if q[3] == Id::DEFAULT_GRAPH || g.is_some() => {
+                        Some(([s, p, o], g))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            out.push((*k, fact));
+        }
+        Ok(out)
     }
 
     /// The names of the result's columns.
-    pub(crate) fn columns_charged(
-        &self,
-        lease: &mut super::budget::ScratchLease,
-    ) -> Result<Vec<String>> {
+    #[doc(hidden)]
+    pub fn columns_charged(&self, lease: &mut super::budget::ScratchLease) -> Result<Vec<String>> {
         let bytes = self.root.schema.len() * std::mem::size_of::<String>()
             + self
                 .root
@@ -1537,7 +1572,9 @@ impl Circuit {
         p.budget = Some(budget_handle);
         p.pool = pool;
         p.base = self.base.clone();
-        p.inference = self.inference.clone();
+        if !self.inferred_plan {
+            p.inference = self.inference.clone();
+        }
         if let Some(m) = self.aggregate_errors {
             p.aggregate_errors = m;
         }
@@ -1729,6 +1766,34 @@ impl Circuit {
         result
     }
 
+    /// Install the schema-dependent tree before either building or decoding
+    /// its state. Recovery only uses a schema at the checkpoint's own commit.
+    pub(crate) fn prepare_inference(&mut self, snap: &Snapshot, control: &Control) -> Result<()> {
+        if let (Some(query), Some(inf)) = (&self.inferred_query, &self.inference) {
+            let plan = crate::inference::inferred_plan(query, inf, snap, control)?;
+            self.inferred_plan = plan.is_some();
+            let plan = match plan {
+                Some(plan) => plan,
+                None => crate::compile(query, Some(inf.reason()))?,
+            };
+            let planned = Self::new(plan, self.access.clone());
+            if self.columns() != planned.columns() {
+                return Err(crate::error(
+                    "view-failed",
+                    "inference changed the result columns",
+                ));
+            }
+            self.vars = planned.vars;
+            self.root = planned.root;
+            self.template_columns = planned.template_columns;
+            self.footprint = planned.footprint;
+            if !self.prov.is_none() {
+                self.set_provenance(self.prov)?;
+            }
+        }
+        Ok(())
+    }
+
     fn build_state(
         &mut self,
         snap: Arc<Snapshot>,
@@ -1745,6 +1810,7 @@ impl Circuit {
         self.version = None;
         self.slots = None;
         self.publication_installed();
+        self.prepare_inference(&snap, control)?;
         // the schema may have changed in changes no pass saw
         self.resolved = None;
         self.schema_resolved = None;
@@ -2529,7 +2595,28 @@ impl Circuit {
         // change what they hide: every change runs the pass. Inference makes the whole
         // query one `recompute` node too, which runs when the changes touch its
         // footprint over the inferred data.
-        if whole || self.inference.is_some() {
+        if self.inferred_query.is_some()
+            && let Some(inf) = &self.inference
+            && inf.rdfs.is_some()
+        {
+            if !self
+                .schema_resolved
+                .as_ref()
+                .is_some_and(|r| r.current(&snap))
+            {
+                self.schema_resolved = Some(inf.schema_footprint().resolve(&snap));
+            }
+            if self
+                .schema_resolved
+                .as_ref()
+                .unwrap()
+                .touches(d.added.iter().chain(&d.removed))
+            {
+                let (diff, lease) = self.reset_charged(d, control)?;
+                return Ok(ChargedAdvance::Reset(diff, lease));
+            }
+        }
+        if whole || (self.inference.is_some() && !self.inferred_plan) {
             let skip = match &self.inference {
                 Some(inf) if !whole => {
                     if d.added.is_empty() && d.removed.is_empty() {

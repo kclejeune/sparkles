@@ -10,10 +10,12 @@ from sparkles import (
     Dataset,
     InferenceOverrides,
     InferencePolicy,
+    NamedNode,
     NotFoundError,
     QuerySolutions,
+    QueryTriples,
     SparklesError,
-    UnsupportedError,
+    Triple,
     aio,
 )
 
@@ -154,8 +156,13 @@ def test_sparse_policy_query_and_explain():
         ]:
             with pytest.raises(ValueError):
                 call(PEOPLE, inference=cast(InferenceOverrides, bad), at=at)
-        with pytest.raises(UnsupportedError, match="DESCRIBE"):
-            call("DESCRIBE <urn:a>", at=at)
+    describe = "DESCRIBE <urn:a>"
+    triples = ds.query(describe, at=at)
+    assert isinstance(triples, QueryTriples)
+    rdf_type = NamedNode("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
+    assert Triple(NamedNode("urn:a"), rdf_type, NamedNode("urn:Person")) in triples
+    inference = ds.explain(describe, at=at)["inference"]
+    assert inference["mode"] == "demand" and inference["profile"] == "rdfs-simple"
     with pytest.raises(ValueError):
         ds.reasoning.set_query_setting({"budget": {"maxDerived": 0}})
     assert ds.reasoning.query_setting() == setting

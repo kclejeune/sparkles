@@ -26,6 +26,7 @@ use oxrdf::vocab::rdf;
 use oxrdf::{GraphName, Literal, NamedNode, Term};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
+use sparkles_core::access::triples::support::{Registration, Supports};
 use sparkles_core::history::At;
 use sparkles_core::id::Id;
 use sparkles_core::index::Perm;
@@ -34,6 +35,35 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod support;
+
+struct ProofSlot(Mutex<CacheSlot>);
+
+impl std::ops::Deref for ProofSlot {
+    type Target = Mutex<CacheSlot>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl CacheSlot {
+    fn take_kept(&mut self) -> Option<Kept> {
+        let kept = self.kept.take()?;
+        if let Some(registration) = &kept.registration {
+            registration.set_provider(None);
+        }
+        Some(kept)
+    }
+
+    fn install(&mut self, slot: &Arc<ProofSlot>, k: Kept) -> Option<Kept> {
+        if let Some(registration) = &k.registration {
+            let provider: Arc<dyn Supports> = slot.clone();
+            registration.set_provider(Some(&provider));
+        }
+        self.kept.replace(k)
+    }
+}
 
 struct CacheSlot {
     kept: Option<Kept>,
@@ -49,7 +79,7 @@ struct CacheSlot {
 /// one back after its commit. Only closures of at most `max_triples` derived facts are
 /// kept.
 pub struct Cache {
-    kept: Mutex<CacheSlot>,
+    kept: Arc<ProofSlot>,
     max_triples: AtomicUsize,
     retained_parent: Option<crate::ParentHandle>,
     #[cfg(test)]
@@ -90,11 +120,11 @@ impl Cache {
     /// none).
     pub fn new(max_triples: usize) -> Cache {
         Cache {
-            kept: Mutex::new(CacheSlot {
+            kept: Arc::new(ProofSlot(Mutex::new(CacheSlot {
                 kept: None,
                 shacl: None,
                 generation: 0,
-            }),
+            }))),
             max_triples: AtomicUsize::new(max_triples),
             retained_parent: None,
             #[cfg(test)]
@@ -162,7 +192,7 @@ impl Cache {
                 return;
             }
             slot.generation = slot.generation.wrapping_add(1);
-            (slot.kept.take(), slot.shacl.take())
+            (slot.take_kept(), slot.shacl.take())
         };
         drop(old);
     }
@@ -340,25 +370,25 @@ impl Cache {
                     (None, 0, Some(Taken::None))
                 } else {
                     slot.generation = slot.generation.wrapping_add(1);
-                    (slot.kept.take(), 0, Some(Taken::None))
+                    (slot.take_kept(), 0, Some(Taken::None))
                 }
             } else if kept.digest != want.digest {
                 if preserve_on_mismatch {
                     (None, 0, Some(Taken::RulesChanged))
                 } else {
                     slot.generation = slot.generation.wrapping_add(1);
-                    (slot.kept.take(), 0, Some(Taken::RulesChanged))
+                    (slot.take_kept(), 0, Some(Taken::RulesChanged))
                 }
             } else if kept.inputs != want.inputs {
                 if preserve_on_mismatch {
                     (None, 0, Some(Taken::InputsChanged))
                 } else {
                     slot.generation = slot.generation.wrapping_add(1);
-                    (slot.kept.take(), 0, Some(Taken::InputsChanged))
+                    (slot.take_kept(), 0, Some(Taken::InputsChanged))
                 }
             } else {
                 let generation = slot.generation;
-                (slot.kept.take(), generation, None)
+                (slot.take_kept(), generation, None)
             }
         };
         if let Some(outcome) = mismatch {
@@ -436,7 +466,7 @@ impl Cache {
         let displaced = {
             let mut slot = self.kept.lock();
             if slot.generation == expected_gen && slot.kept.is_none() {
-                slot.kept = Some(k);
+                slot.install(&self.kept, k);
                 None
             } else {
                 Some(k)
@@ -455,7 +485,7 @@ impl Cache {
         let old = {
             let mut slot = self.kept.lock();
             slot.generation = slot.generation.wrapping_add(1);
-            (slot.kept.replace(k), slot.shacl.take())
+            (slot.install(&self.kept, k), slot.shacl.take())
         };
         drop(old);
     }
@@ -680,7 +710,7 @@ pub(crate) fn keep_shacl(
     let old = {
         let mut slot = cache.kept.lock();
         slot.generation = slot.generation.wrapping_add(1);
-        (slot.kept.take(), slot.shacl.replace(entry))
+        (slot.take_kept(), slot.shacl.replace(entry))
     };
     drop(old);
     true
@@ -723,6 +753,7 @@ enum Taken {
 }
 
 pub(crate) struct Kept {
+    registration: Option<Registration>,
     dataset_id: uuid::Uuid,
     branch_id: uuid::Uuid,
     /// the commit the closure is the materialization of
@@ -1895,6 +1926,7 @@ fn delta_changes(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn keep(
     store: &Store,
+    registration: Option<Registration>,
     cache: Option<&Cache>,
     receipt: &sparkles_core::commit::Receipt,
     before: &Arc<Snapshot>,
@@ -2012,6 +2044,7 @@ pub(crate) fn keep(
     debug_assert_eq!(prepared.bytes(), 0);
     drop(prepared);
     cache.put(Kept {
+        registration,
         dataset_id: store.dataset_id(),
         branch_id: store.branch_id(),
         commit: receipt.commit.seq,

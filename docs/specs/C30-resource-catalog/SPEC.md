@@ -156,15 +156,19 @@ in force. A fork uses its ancestor cut from main, and a branch that merges or re
 after its fork checks retained main manifests through main's head. At a merge or replay,
 any graph with a retained source manifest at or before the break has unknown provenance
 until a new verified replacement settles it. Read routes need a verified manifest to
-attribute source terms to a graph. If pruning or in-memory commit-ring eviction removes the commit annotation, the gate
-can still apply catalog declarations, and item 1391 tracks retaining source provenance
-past pruning. If a retained manifest sidecar is unreadable before the selected graphs are
+attribute source terms to a graph. Pruning preserves the source digests needed at the
+retention boundary. In-memory commit-ring eviction keeps the same graph provenance.
+If a retained manifest sidecar is unreadable before the selected graphs are
 settled, the server logs a warning and fails closed on unresolved visible data instead of
 falling back to an older manifest. Per-commit Git exports check the selected range.
 Repository backup creation also checks older source manifests because a backup can
 carry earlier data and source records.
 
-Catalog search and the OLS4 JSON discovery routes follow item 1470. Offline
+Catalog search and OLS4 JSON discovery apply the verdict after graph selection
+and triple masking. They count matching terms before pagination for facets and
+totals, and include the visible terms used by hierarchy links and counts. An OLS
+ontology list counts all readable scopes even on an empty page. An authorized
+blank-node object can establish graph visibility without a searchable fact. Offline
 repository-to-repository copies follow item 1471. Those copies currently check neither
 catalog declarations nor Phase 2 manifests retained inside a backup.
 
@@ -253,7 +257,13 @@ server stages downloads under the data directory using its outbound destination 
 redirect checks. It enforces a six-hour and 64 GiB limit on the downloads of one
 request alongside any lower update deadline and upload ceiling. The request yields
 between chunks and cancel or shutdown aborts a pending network read. Startup removes
-abandoned staging files. A load refuses restricted terms without recorded acceptance,
+abandoned request staging. Private partial files survive under the pinned digest
+and URL hash. Each retry repeats authorization, outbound checks and authentication,
+validates the returned byte range and hashes the complete distribution. A full
+response restarts the transfer. An operator bearer token is required for directly
+restricted distributions and is scoped to one exact URL. Credentialed downloads
+refuse redirects and require verified HTTPS or an allowed loopback IP. A load
+refuses restricted terms without recorded acceptance,
 including restrictions inherited from the selected versions' imports.
 
 Recipes target named graphs outside `urn:x-sparkles:` and accept single-graph RDF
@@ -265,9 +275,27 @@ layer, locks and limits as loads. An existing different binding refuses the load
 The commit records a digest of its load manifest. The versioned manifest names the
 authoring dataset, the recipe, the resolved distribution URLs and digests and the
 original commit on reload. The manifest is persisted before publication, and only a
-commit with its matching annotation exposes it. Persistent backups capture manifests
-through their commit cut. Startup sweeps files with no retained annotation. The reader
-refuses unrecognized manifest formats before interpreting their fields. A reload
+commit with a matching digest exposes it. Before pruning either commit log, the
+writer raises `minimumReader` to 14 and atomically saves the contributing digests
+and latest provenance break at the retention boundary in `source-current.json`
+format 1. Older readers refuse the dataset. Backups read annotations before the
+checkpoint and require reader 14 whenever they carry that checkpoint. In-memory
+backups of main keep the original load numbers and remove replaced or absent graphs from
+shared recipes and plans before binding the filtered documents.
+
+A new identity preserves the authoring ID in each verified manifest. Snapshot
+clones bind one filtered recipe at commit zero. The writer captures provenance
+with the RDF snapshot. Branch clones and standalone branch backups resolve the
+upstream cut on main and carry forward uncertainty from merges and replay.
+Materialized branch backups include only graphs present in the snapshot.
+The memory store tracks the range of historical cuts that may have lost source
+bindings to eviction. Exports and clones at those cuts treat provenance as
+unknown, even when a fork still holds the RDF snapshot. Streamed replication can deliver a
+digest without the corresponding file. Pruning retains that digest. A clone or
+generation adoption with unresolved source bindings marks its provenance unknown
+so the redistribution policy covers all visible data. Startup removes abandoned
+files. The reader refuses unrecognized manifest formats before interpreting
+their fields. A reload
 recalculates the plan from the catalog and verifies the original checksums again.
 
 An import lock gives the root and a sorted set of transitive pins. Version digest
@@ -278,7 +306,10 @@ and URL, sorted distributions as URL, media type, size and raw digest tuples, so
 resource/version import pairs, and sorted graph/source-pin pairs. Absent scalar fields
 are JSON null. Stamps and mutable resource descriptions are outside the digest. A
 diamond that pins distinct versions of one resource reports a conflict. The lock
-verifier compares the complete closure and each digest.
+verifier compares the complete closure and each digest. A lock proposal verifies
+the old lock and resolves the new vocabulary closure. It records both locks, the
+added and removed pins and acceptance and redistribution results in a JSON literal
+on an existing review branch. No source data moves during review.
 
 The dataset manager previews public metadata supplied by the operator. It reads OBO
 Foundry and Bioregistry JSON, LOV vocabulary metadata, CKAN package metadata, Databus
@@ -352,18 +383,19 @@ and [verified source loads](#phase-2-verified-source-loads-and-vocabulary-polici
 are available. [Item 458](../../ROADMAP-DETAILS.md#tier-3-big-bets) keeps the source store, mirrors and
 monitoring open. The [X18 compose path](../X18-fragment-composition/README.md)
 remains planned.
-Phase 2 meets the reproducible load gate for the supported pinned URL sources. It uses
-the outbound policy and verifies raw digests. Interrupted transfers restart from
-byte zero under item 1390, so the download-resume acceptance gate remains open.
-Load manifests follow the dataset's retained commit annotations. Item 1391 tracks
-a current manifest that remains available after pruning. Declarations and accepted
-restricted terms are checked before fetching and rechecked before the writer starts.
+Phase 2 verifies and resumes pinned HTTP and HTTPS distributions, including
+operator-authenticated ingestion. Graph provenance survives pruning, backup,
+restore and snapshot cloning. Standalone branch restores retain inherited
+restrictions. Historical memory snapshots with evicted bindings fail closed
+under enforcement. Search and OLS4 discovery check redistribution
+against authorized matches and hierarchy data. Vocabulary lock proposals record
+the closure diff and licence gates on a review branch. The
+[source manager API](../../API.md#source-manager) describes the credential file,
+resume behavior and review workflow.
 
 The content-addressed source store, automated updates, immutable mirrors and fragment
-composition follow items 61, 339, 81 and 455. The source manager accepts registered
-HTTP and HTTPS distributions. Credentialed provider ingestion, storage accounting,
-cross-dataset term usage, full deprecation lifecycle and branch proposals with gate
-results remain under item 458 and its dependencies.
+composition follow items 61, 339, 81 and 455. Storage accounting, cross-dataset
+term usage and the full deprecation lifecycle remain under item 458 and its dependencies.
 
 The server keeps the catalog in `resources.json`, which `sparkles::formats`
 registers as a server settings file. Basic records use format 1, version IRI or

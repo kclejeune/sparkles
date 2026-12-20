@@ -1300,6 +1300,9 @@ fn a_kept_run_that_passes_its_memory_budget_starts_again_in_full() {
     // Pad each base with unrelated classes so holding the last index beside the new
     // one cleanly exceeds the least budget of a fresh run on both the Horn and Tier D
     // bases, rather than depending on a few bytes of transient scratch accounting.
+    // Add enough names to grow the context table past its spare slots.
+    let edit = "SubClassOf(:M :K) SubClassOf(:N1 :K) SubClassOf(:N2 :K)
+                SubClassOf(:N3 :K) SubClassOf(:N4 :K) SubClassOf(:N5 :K)";
     let pad: String = (0..64)
         .map(|i| format!("SubClassOf(:Pad{i} :L)\n"))
         .collect();
@@ -1307,7 +1310,7 @@ fn a_kept_run_that_passes_its_memory_budget_starts_again_in_full() {
         let padded = format!("{base}\n{pad}");
         let held = {
             let mut held = axioms(&padded);
-            held.extend(axioms("SubClassOf(:M :K)"));
+            held.extend(axioms(edit));
             held
         };
         // the least budget with which a classifier that starts again over the edited
@@ -1339,7 +1342,7 @@ fn a_kept_run_that_passes_its_memory_budget_starts_again_in_full() {
         let mut restarted = 0;
         for more in [0usize, 64, 256, 1024, 4096] {
             let (mut k, _) = started(&padded, 1);
-            k.add(&axioms("SubClassOf(:M :K)"));
+            k.add(&axioms(edit));
             let out = k
                 .classify(&Limits {
                     max_memory: Some(high + more),
@@ -2065,6 +2068,9 @@ fn eager_kept_run_memory_budget_charge_cancellation_and_partial() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // 1. Tight `max_memory` budget on a kept eager run falls back to fresh and recovers.
+    // Add enough names to grow the context table past its spare slots.
+    let edit = "SubClassOf(:M :K) SubClassOf(:N1 :K) SubClassOf(:N2 :K)
+                SubClassOf(:N3 :K) SubClassOf(:N4 :K) SubClassOf(:N5 :K)";
     let pad: String = (0..64)
         .map(|i| format!("SubClassOf(:Pad{i} :L)\n"))
         .collect();
@@ -2073,7 +2079,7 @@ fn eager_kept_run_memory_budget_charge_cancellation_and_partial() {
          SubClassOf(:A ObjectAllValuesFrom(:r :C))\n{pad}"
     );
     let mut held = axioms(&padded);
-    held.extend(axioms("SubClassOf(:M :K)"));
+    held.extend(axioms(edit));
     let fresh = |limit: usize| {
         let mut k = Classifier::of(&held);
         let out = k
@@ -2098,7 +2104,7 @@ fn eager_kept_run_memory_budget_charge_cancellation_and_partial() {
     let mut restarted = 0;
     for more in [0usize, 64, 256, 1024, 4096] {
         let (mut k, _) = started_eager(&padded, 1);
-        k.add(&axioms("SubClassOf(:M :K)"));
+        k.add(&axioms(edit));
         let out = k
             .classify(&Limits {
                 max_memory: Some(high + more),
@@ -2127,7 +2133,7 @@ fn eager_kept_run_memory_budget_charge_cancellation_and_partial() {
         let refused = Arc::new(AtomicUsize::new(0));
         let cap = high + more;
         let (mut k, _) = started_eager(&padded, 1);
-        k.add(&axioms("SubClassOf(:M :K)"));
+        k.add(&axioms(edit));
         let c_ref = charged.clone();
         let r_ref = refused.clone();
         let out = k

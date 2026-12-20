@@ -52,6 +52,7 @@ def _resolve(tree: ast.Module, name: str) -> None:
 DEFERRED = {
     "backup.repository.copy_to",
     "backup.repository.create_run",
+    "evidence.project_validity",
     "evidence.reauthenticate",
     "evidence.reconcile_projection",
     "evidence.rebuild_resolution_map",

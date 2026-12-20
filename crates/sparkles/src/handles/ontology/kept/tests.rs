@@ -1628,6 +1628,27 @@ fn isolated_names_never_redecide_graph_guards_after_triple_masking() {
             }
             allowed
         }
+
+        fn exempt_controlled(
+            &self,
+            snap: &crate::access::GuardSnapshot<'_>,
+            prep: &crate::access::Preparation,
+        ) -> crate::Result<crate::access::Exemptions> {
+            let mut present = false;
+            if let Some(p) = snap.lookup_iri(prep, "http://ex.org/policy")? {
+                snap.scan(prep, Perm::Pos, &[p.0], |_| {
+                    present = true;
+                    Ok(false)
+                })?;
+            }
+            self.decisions.lock().unwrap().push(present);
+            let mut allowed = crate::access::Exemptions::new(prep)?;
+            allowed.push("http://ex.org/open")?;
+            if !present {
+                allowed.push("http://ex.org/other")?;
+            }
+            Ok(allowed)
+        }
     }
     let ds = ds("GRAPH :open { :o a owl:Ontology ; owl:imports :other .
         :o :policy true . :A a owl:Class ; owl:equivalentClass :E .

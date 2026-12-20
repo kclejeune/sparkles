@@ -13,8 +13,8 @@ struct WorkerRound<'a> {
 
 impl Drop for WorkerRound<'_> {
     fn drop(&mut self) {
-        self.runtime.worker_round.store(false, Ordering::Release);
-        if self.runtime.deferred_close.swap(false, Ordering::AcqRel) {
+        self.runtime.worker_round.store(false, Ordering::SeqCst);
+        if self.runtime.deferred_close.swap(false, Ordering::SeqCst) {
             self.runtime.close(self.store);
         }
     }
@@ -46,24 +46,41 @@ impl Runtime {
     /// Synchronous callbacks retain the owner until their outer operation ends.
     /// A worker round already defers close and retains its store until cleanup.
     #[doc(hidden)]
-    pub fn defer_close(&self, close: impl FnOnce() + 'static) {
-        if self.worker.is_owned_by_current_thread() && self.worker_round.load(Ordering::Acquire) {
+    pub fn defer_close(&self, close: impl FnOnce() + Send + 'static) {
+        if (self.worker.is_owned_by_current_thread() || self.on_pass_thread())
+            && self.worker_round.load(Ordering::Acquire)
+        {
             // Runtime::close defers cleanup until WorkerRound drops. Do not retain
             // another owner in TLS beyond the worker gate's release.
             close();
             return;
         }
-        Operation::after(close);
+        Self::after_pass(close);
     }
 
     /// Stop the rounds and checkpoint every view (a clean close).
     pub fn close(&self, store: &Store) {
         let _operation = Operation::enter();
-        if self.worker.is_owned_by_current_thread() && self.worker_round.load(Ordering::Acquire) {
-            self.deferred_close.store(true, Ordering::Release);
-            return;
-        }
-        let _worker = self.worker.lock();
+        let _worker = if Self::inside_pass() || self.worker.is_owned_by_current_thread() {
+            // A borrowed close cannot move to the coordinator queue. Hand
+            // it to the target round instead. The two SeqCst pairs ensure
+            // either WorkerRound sees our request or we see it has ended.
+            // The gate can already be held during store acquisition, before
+            // worker_round is set. Never wait unconditionally in that gap.
+            loop {
+                if self.worker_round.load(Ordering::SeqCst) {
+                    self.deferred_close.store(true, Ordering::SeqCst);
+                    if self.worker_round.load(Ordering::SeqCst) {
+                        return;
+                    }
+                }
+                if let Some(gate) = self.worker.try_lock_for(Duration::from_millis(1)) {
+                    break gate;
+                }
+            }
+        } else {
+            self.worker.lock()
+        };
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }

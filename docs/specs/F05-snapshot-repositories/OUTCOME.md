@@ -211,12 +211,17 @@ return `repository-locked` if the lease disappears or expires, as do create and
 copy at publication and GC during a sweep. Time spent suspended counts toward the
 30-minute expiry.
 
-Repository zstd remains reserved. Raw and LZ4 cover existing repositories and transfers,
-and there is no measured transfer-size, CPU and restore-time evidence to justify a
-third codec. Readers report the reserved zstd tag as an incompatible format and
-treat invalid plaintext header bytes as corruption. Retiring the reserved feature
-requires the maintainer decision described in
-[X01](../X01-compression-codecs.md#remaining-codec-decisions), tracked under item 1755.
+Repository zstd remains reserved, and fixed 32 MiB chunking remains the repository
+default with FastCDC vocabulary chunking opt-in. Wave D4 (`8def2b1d9`) added
+reproducible measurement harnesses for both decisions (`compaction_upload_gate` in
+`crates/sparkles-backup/src/chunking/gate.rs` and `repository_codec_probe` in
+`crates/sparkles-backup/tests/codec_probe.rs`), while raw and LZ4 remain the active
+repository codecs, readers continue to refuse the reserved zstd tag as an incompatible
+format and treat invalid plaintext header bytes as corruption. Item 1755 remains open
+until the F11 §6.4 / A11 10.5M-quad (1% and 10% new terms across compactions)
+upload-byte measurement and comparative zstd evidence are executed and recorded. See
+[X01](../X01-compression-codecs.md#remaining-codec-decisions) and
+[F11 §6.4](../F11-encryption-at-rest.md#64-the-gate).
 
 ### Whole-server runs, remote CLI, repository controls and retained history (item 61)
 
@@ -309,10 +314,14 @@ work in `4966529a1` (`3a86e00a5`, `fea5b3bce`, `4b7cbe728`, `ac36330d8`, `fea43c
 
 Object Lock protects specific versions. A principal allowed to write a key
 unconditionally can make a new version current while the protected version remains
-recoverable in S3. Sparkles writes immutable keys with a create condition. Item 1336
-covers recovery and detection when a write outside that contract shadows a protected
-version. Deployments should restrict writes to the repository prefix and enforce the
-create condition on its blob and manifest keys.
+recoverable in S3. Sparkles writes immutable keys with a create condition. Wave D4
+(`8def2b1d9`) delivered the `sparkles-backup` library recovery API in
+`crates/sparkles-backup/src/storage/recovery.rs` (`ProtectedVersions`,
+`Repository::protected_versions`, `Repository::shadowed_objects` and
+`Repository::restore_protected`), verified by `crates/sparkles-backup/tests/s3_controls.rs`.
+Item 1336 remains open for exposing CLI and HTTP operator commands to export, verify and
+restore an external `ProtectedVersions` inventory. Deployments should restrict writes to
+the repository prefix and enforce the create condition on its blob and manifest keys.
 
 ### Recovery of managed definitions
 
@@ -367,11 +376,15 @@ run. Definitions that cannot be read refuse the capture rather than being left o
 After the lock is released, and before anything is uploaded or a clone writes anything,
 every captured definition is checked as a restore would check it. A captured definition
 must hold its running format, so a paused definition that a library caller supplies
-through `Source.definitions` or its own definition source is refused as well. A
-definition that a restore would refuse fails the backup with `400 invalid-request`, so
-no published backup is one that cannot be restored. Defining a view refuses a definition
-larger than 1 MiB, which is the limit that a restore enforces. Backups of in-memory
-datasets carry their views, which their runtime keeps in memory.
+through `Source.definitions` or its own definition source is refused as well. Under
+item 442 (`8def2b1d9`), a stored `view.json` that fails validation no longer fails the
+backup with `400 invalid-request`; instead, capture preserves the bytes verbatim as a
+failed entry bound by its versioned SHA-256 reference so it restores paused without
+blocking dataset backups or persistent clones, while unreadable files, oversized
+definitions (above 1 MiB) and symlinked view directories remain refused. Defining a
+view refuses a definition larger than 1 MiB, which is the limit that a restore
+enforces. Backups of in-memory datasets carry their views, which their runtime keeps in
+memory.
 
 #### Restore
 
@@ -420,13 +433,34 @@ view definitions, as they carry no stored queries, and roadmap item 401 tracks t
 
 #### Remaining scope and tests
 
-C26 jobs and outbox entries, credential references and the remapping of references for a
-clone's new identity are not built and remain with
+C26 jobs and outbox entries are backed up under `control/1`, while credential references
+and remapping references for a clone's new identity remain with
 [C26](../C26-durable-jobs-and-delivery.md).
 
-A stored view that fails its check refuses the whole capture, so one such view blocks
-every backup and persistent clone of its dataset. Roadmap item 442 tracks keeping it as
-a failed definition instead.
+Wave D4 (`8def2b1d9`) closed items 442, 1335 and 1737 and delivered the measurement
+harnesses for item 1755:
+
+* **Failed view preservation (item 442).** A stored `view.json` that fails validation is
+  preserved byte for byte as a failed entry bound by its versioned SHA-256 reference and
+  restores paused without blocking dataset backups or persistent clones. Newer definitions
+  stay write-fenced through restore and clone, and unreadable files, oversized definitions
+  and symlinked view directories remain refused.
+* **Dataset index policy backup and restore (item 1335).** Physical backups capture the
+  versioned `index-settings.json` runtime layer, verify it during restore, preserve the
+  policy for future index builds and refuse unsupported policy versions before publication.
+* **Create-only conformance probe, metrics and fault injection (item 1737).**
+  `probe_create_only` and `Repository::check_replica_bootstrap` verify strict
+  `If-None-Match: *` create-only `PUT` semantics on writable remote snapshot and
+  replication stores while keeping the cached publication mode on inconclusive errors and
+  reconciling ambiguous first creates by random body before cleanup. `RepoStore` records
+  per-operation object-store metrics, and a backdating fault-injection store exercises
+  deterministic lease and lock expiry tests in `crates/sparkles-backup/tests/integration/faults.rs`.
+* **Chunking and codec measurement harnesses (item 1755, open).** Added the ignored
+  `compaction_upload_gate` and `repository_codec_probe` harnesses while keeping fixed
+  32 MiB chunking as the default (FastCDC opt-in) and repository zstd as a reserved
+  clean refusal. Item 1755 remains open until the F11 §6.4 / A11 10.5M-quad (1% and
+  10% new terms across compactions) upload-byte run and comparative zstd measurements
+  are executed and recorded.
 
 The acceptance tests cover a round trip of two views with identical rows after
 resumption, the pause across a restart, a clone, an in-memory dataset and a backup

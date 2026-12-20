@@ -106,6 +106,7 @@ pub fn request_options(st: &AppState, ds: &Dataset, params: &Params) -> QueryOpt
     let opts = request.options_mut();
     // the grant the request was admitted with, if the server has a memory pool
     opts.grant = crate::server_memory::current_grant();
+    opts.max_ontology_triples = Some(st.limits.max_ontology_triples);
     // cursor sorts write sorted runs here when they outgrow the memory budget
     opts.spill = st.spill.clone();
     opts.no_cache = params.get("nocache").is_some_and(truthy);

@@ -65,8 +65,13 @@ fn local(
     dimension: usize,
     inputs: &[String],
     query: bool,
+    control: Option<QueryControl<'_>>,
 ) -> Result<Vec<Result<Vec<f32>, String>>, CallError> {
-    let vs = m.embed(inputs, query, cfg.send_dimensions.then_some(dimension))?;
+    let dimensions = cfg.send_dimensions.then_some(dimension);
+    let vs = match control {
+        Some(c) => m.embed_controlled(inputs, query, dimensions, c.stopped)?,
+        None => m.embed(inputs, query, dimensions)?,
+    };
     if vs.len() != inputs.len() {
         return Err(CallError::Fatal(format!(
             "{}: {} vectors for {} inputs",
@@ -114,7 +119,9 @@ fn request(
                 ))
             })?;
             match providers.resolve(p, &cfg.model)? {
-                super::Target::Local(m) => return local(&*m, cfg, dimension, inputs, query),
+                super::Target::Local(m) => {
+                    return local(&*m, cfg, dimension, inputs, query, control);
+                }
                 super::Target::Remote { url, bearer } => {
                     (url, bearer.map(|k| format!("Bearer {k}")))
                 }

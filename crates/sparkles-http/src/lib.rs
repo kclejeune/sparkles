@@ -483,6 +483,7 @@ pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
         )
         .route("/$/views/{ds}/{name}/rebuild", post(views::rebuild))
         .route("/{ds}/live", get(live::live))
+        .route("/{ds}/live/ws", get(live::websocket))
         .route("/$/commits/{ds}", get(list_commits))
         .route("/$/commits/{ds}/timeline", get(timeline::timeline))
         .route("/$/commits/{ds}/{reference}", get(get_commit))

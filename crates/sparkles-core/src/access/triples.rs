@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) mod controlled;
 #[doc(hidden)]
 pub mod evidence;
+pub mod support;
 
 pub use crate::INFERRED_GRAPH;
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -170,8 +171,15 @@ impl TripleRules {
     /// only, so that whether a quad is hidden depends on the quad alone and not on the
     /// state of the store.
     pub fn state_independent(&self) -> bool {
-        self.reads()
-            .all(|r| r.protection.classes.is_none() && r.protection.pattern.is_none())
+        self.reads().all(|r| {
+            r.protection.classes.is_none()
+                && r.protection.pattern.is_none()
+                && !r
+                    .protection
+                    .graphs
+                    .as_ref()
+                    .is_some_and(Graphs::requires_support)
+        })
     }
 
     /// For [`state_independent`](Self::state_independent) rules: whether a quad with the
@@ -322,7 +330,7 @@ pub(super) fn masked(
         }
         _ => false,
     };
-    if rules.is_none() && !ev_active {
+    if rules.is_none() && !ev_active && !access.read.requires_support() {
         return Ok(snap.clone());
     }
     let mut key = match rules {
@@ -333,10 +341,25 @@ pub(super) fn masked(
         key.push_str("|ev:");
         key.push_str(&cfg.fingerprint);
     }
+    let generation = support::generation(access, snap);
+    if let Some(id) = generation {
+        key.push_str(&format!("|proof:{id}"));
+    }
+    if let Some(mask) = &snap.mask {
+        if mask.key != key {
+            return Err(Error::Unsupported(
+                "cannot check inference support on another policy's mask".into(),
+            ));
+        }
+        support::validate(access, snap, generation)?;
+        return Ok(snap.clone());
+    }
     let text = crate::text::MaskTextIdentity::of(snap);
     let slot = snap.counts.mask_slot(&key, text);
     let mut held = slot.lock();
     if let Some(m) = held.upgrade() {
+        drop(held);
+        support::validate(access, snap, generation)?;
         return Ok(m);
     }
     let compute = || -> Result<Vec<Key>> {
@@ -362,6 +385,19 @@ pub(super) fn masked(
                 hidden.sort_unstable();
                 hidden.dedup();
             }
+        }
+        if access.read.requires_support() {
+            let prep = crate::access::Preparation::new(
+                crate::task::Control::none(),
+                crate::evidence::resolve::MEMORY_BYTES,
+            )?;
+            let mut buffer = crate::access::preparation::Buffer::new(&prep)?;
+            for key in hidden {
+                buffer.push(key)?;
+            }
+            support::filter(access, snap, &prep, &mut buffer, generation)?;
+            support::validate(access, snap, generation)?;
+            hidden = buffer.into_parts().0;
         }
         Ok(hidden)
     };

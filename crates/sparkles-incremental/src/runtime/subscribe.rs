@@ -51,7 +51,14 @@ impl Runtime {
                 return Err(crate::error("views-unavailable", "the dataset is closing"));
             }
             let (target, lagging) = self.lagging_cells(&mut reg);
-            let res = self.cell_for(&mut reg, q, query, access, Some(budget));
+            let res = self.cell_for(
+                &mut reg,
+                q,
+                query,
+                access,
+                Some(budget),
+                crate::Provenance::None,
+            );
             if let Ok((cell, _)) = &res {
                 cell.pending.fetch_add(1, Ordering::AcqRel);
                 if reg.live.len() == reg.live.capacity() {

@@ -42,6 +42,9 @@ impl Gap {
 /// tells whether `c` came from a view that decides a guard at each snapshot
 /// ([`GraphAccess::binds_guards`]).
 pub(super) fn read_contains(c: &GraphAccess, v: &GraphAccess, binds: bool) -> Result<(), Gap> {
+    if c.read.requires_support() && !v.read.requires_support() {
+        return Err(Gap::Protections);
+    }
     if !graphs_contain(&c.read, &v.read) {
         return Err(Gap::Graphs);
     }
@@ -187,6 +190,18 @@ fn triples_contain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_caller_cannot_read_unrestricted_inferences() {
+        use std::sync::Arc;
+        let graphs = Graphs::All.without_iri("urn:agent");
+        let unrestricted = Arc::new(GraphAccess::graphs(graphs.clone(), Graphs::none()));
+        let supported = Arc::new(GraphAccess::graphs(graphs.supported(), Graphs::none()));
+        let compare = |a: &Arc<GraphAccess>, b: &Arc<GraphAccess>| a.read_contains(b);
+        assert_eq!(compare(&supported, &unrestricted), Err(Gap::Protections));
+        assert_eq!(compare(&supported, &supported), Ok(()));
+        assert_eq!(compare(&unrestricted, &supported), Ok(()));
+    }
 
     #[test]
     fn pattern_inclusion_is_sound() {

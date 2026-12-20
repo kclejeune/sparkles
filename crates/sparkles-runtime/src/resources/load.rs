@@ -29,7 +29,7 @@ use sparkles::store::source_manifests::{ANNOTATION, DIRECTORY};
 const STAGING: &str = ".source-load-staging";
 const DOWNLOAD_LIMIT: u64 = 64 << 30;
 const DOWNLOAD_TIME: Duration = Duration::from_secs(6 * 3600);
-const MAX_MANIFEST_BYTES: usize = 4 << 20;
+const MAX_MANIFEST_BYTES: usize = sparkles::store::source_manifests::MAX_BYTES;
 const MAX_MEMORY_MANIFESTS: usize = 128;
 const MAX_MEMORY_BYTES: usize = 16 << 20;
 const MAX_EXPORT_CACHE_BYTES: usize = 8 << 20;
@@ -136,7 +136,7 @@ impl Document for Manifest {
     const KIND: DocumentKind = DocumentKind::LoadManifest;
 }
 
-type MemoryRecords = BTreeMap<(Uuid, u64), Vec<u8>>;
+type MemoryRecords = BTreeMap<(Uuid, u64), std::sync::Weak<[u8]>>;
 
 #[derive(Default)]
 pub struct MemoryManifests {
@@ -160,8 +160,12 @@ impl CommitIntent for Intent<'_> {
             let path = location(root, seq);
             sparkles::fsutil::write_atomic(&path, &self.bytes)?;
         } else {
-            let mut manifests = self.memory.records.lock();
-            manifests.insert((self.store.dataset_id(), seq), self.bytes.clone());
+            let bytes: Arc<[u8]> = self.bytes.as_slice().into();
+            self.memory
+                .records
+                .lock()
+                .insert((self.store.dataset_id(), seq), Arc::downgrade(&bytes));
+            self.store.stage_memory_source(seq, Some(bytes));
         }
         Ok(())
     }
@@ -176,6 +180,7 @@ impl CommitIntent for Intent<'_> {
             }
             sparkles::fsutil::sync_dir(&root.join(DIRECTORY))?;
         } else {
+            self.store.stage_memory_source(seq, None);
             self.memory
                 .records
                 .lock()
@@ -201,24 +206,17 @@ fn unreadable(detail: impl std::fmt::Display) -> crate::http::ApiError {
     )
 }
 
-pub fn read(st: &AppState, ds: &Dataset, seq: u64) -> ApiResult<Manifest> {
+pub fn read(_st: &AppState, ds: &Dataset, seq: u64) -> ApiResult<Manifest> {
     let store = &ds.store;
     if seq > store.head_commit().seq {
         return Err(missing(seq));
     }
-    read_manifest(&st.resources, store, seq)
+    read_manifest(store, seq)
 }
 
-pub(super) fn read_manifest(
-    resources: &super::Resources,
-    store: &Store,
-    seq: u64,
-) -> ApiResult<Manifest> {
-    let annotation = store.annotation(seq).ok_or_else(|| missing(seq))?;
-    let digest = annotation
-        .message
-        .as_deref()
-        .and_then(|message| message.strip_prefix(ANNOTATION))
+pub(super) fn read_manifest(store: &Store, seq: u64) -> ApiResult<Manifest> {
+    let digest = store
+        .source_manifest_digest(seq)
         .ok_or_else(|| missing(seq))?;
     let bytes = if let Some(root) = store.root() {
         let mut bytes = Vec::new();
@@ -228,21 +226,17 @@ pub(super) fn read_manifest(
             .map_err(unreadable)?;
         bytes
     } else {
-        resources
-            .loads
-            .records
-            .lock()
-            .get(&(store.dataset_id(), seq))
-            .cloned()
+        store
+            .memory_source_manifest(seq)
             .ok_or_else(|| missing(seq))?
+            .to_vec()
     };
     if bytes.len() > MAX_MANIFEST_BYTES || recipe::hash(&bytes) != digest {
         return Err(unreadable("the content does not match the commit digest"));
     }
     let manifest: Manifest = recipe::decode(&bytes).map_err(|e| unreadable(super::message(&e)))?;
-    if manifest.dataset_id != store.dataset_id() {
-        return Err(missing(seq));
-    }
+    // datasetId identifies the author. A verified backup restored with
+    // a fresh identity still has the same digest-bound source history.
     Ok(manifest)
 }
 
@@ -251,17 +245,14 @@ pub(super) fn read_manifest_for_export(
     store: &Store,
     seq: u64,
 ) -> ApiResult<Arc<ExportManifest>> {
-    let annotation = store.annotation(seq).ok_or_else(|| missing(seq))?;
-    let digest = annotation
-        .message
-        .as_deref()
-        .and_then(|message| message.strip_prefix(ANNOTATION))
+    let digest = store
+        .source_manifest_digest(seq)
         .ok_or_else(|| missing(seq))?;
     let key = (store.dataset_id(), seq);
-    if let Some(cached) = resources.manifest_cache.lock().get(&key, digest) {
+    if let Some(cached) = resources.manifest_cache.lock().get(&key, &digest) {
         return Ok(cached);
     }
-    let mut manifest = read_manifest(resources, store, seq)?;
+    let mut manifest = read_manifest(store, seq)?;
     let files = &mut manifest.plan.files;
     if !files.is_sorted_by(|a, b| a.graph <= b.graph) {
         files.sort_unstable_by(|a, b| a.graph.cmp(&b.graph));
@@ -323,7 +314,12 @@ pub fn allow_graphs(p: &Principal, ds: &Dataset, plan: &Plan, write: bool) -> Ap
     Ok(())
 }
 
-fn check_terms(catalog: &CatalogFile, plan: &Plan, opts: &WriteOptions) -> ApiResult<()> {
+fn check_terms(
+    catalog: &CatalogFile,
+    plan: &Plan,
+    opts: &WriteOptions,
+) -> ApiResult<BTreeSet<Pin>> {
+    let mut restricted = BTreeSet::new();
     let pins: BTreeSet<&Pin> = plan.files.iter().map(|f| &f.source).collect();
     for pin in pins {
         opts.check()?;
@@ -343,8 +339,15 @@ fn check_terms(catalog: &CatalogFile, plan: &Plan, opts: &WriteOptions) -> ApiRe
                 ),
             ));
         }
+        if report
+            .obligations
+            .iter()
+            .any(|o| o.resource == pin.resource && o.class == super::license::Class::Restricted)
+        {
+            restricted.insert(pin.clone());
+        }
     }
-    Ok(())
+    Ok(restricted)
 }
 
 fn fetch_error(detail: impl std::fmt::Display) -> crate::http::ApiError {
@@ -486,7 +489,64 @@ impl Write for ManifestBuffer {
     }
 }
 
-fn spool(st: &AppState, plan: &Plan, dir: &Path, opts: &WriteOptions) -> ApiResult<Vec<Source>> {
+/// Operator-provisioned tokens are bound to the exact catalog URL. Never
+/// deserialize a credential from a recipe, or copy one to a manifest or error.
+fn credential(data: &Path, key: &str, required: bool) -> ApiResult<Option<String>> {
+    let path = data
+        .join(".source-credentials")
+        .join(format!("{key}.bearer"));
+    let unavailable = || {
+        err_code(
+            StatusCode::FORBIDDEN,
+            "source-credential-required",
+            "the source requires a valid operator bearer credential",
+        )
+    };
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !required => return Ok(None),
+        Err(_) => return Err(unavailable()),
+    };
+    let mut token = String::new();
+    file.take(8193)
+        .read_to_string(&mut token)
+        .map_err(|_| unavailable())?;
+    if token.len() > 8192 {
+        return Err(unavailable());
+    }
+    token.truncate(token.trim_end_matches(['\r', '\n']).len());
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(unavailable());
+    }
+    Ok(Some(token))
+}
+
+fn partial_dir(data: &Path) -> io::Result<PathBuf> {
+    let path = data.join(".source-partials");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(&path) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&path)?.is_dir() => {}
+        Err(e) => return Err(e),
+    }
+    Ok(path)
+}
+
+fn spool(
+    st: &AppState,
+    plan: &Plan,
+    data: &Path,
+    dir: &Path,
+    restricted: &BTreeSet<Pin>,
+    opts: &WriteOptions,
+) -> ApiResult<Vec<Source>> {
     let policy = OutboundPolicy {
         timeout: DOWNLOAD_TIME,
         request_timeout: DOWNLOAD_TIME,
@@ -516,27 +576,96 @@ fn spool(st: &AppState, plan: &Plan, dir: &Path, opts: &WriteOptions) -> ApiResu
         let path = dir.join(&file.sha256);
         // Each URL in the manifest is verified, even when mirrors share a digest.
         // Equal references reuse the same checked file within this request.
-        let key = (&file.url, &file.sha256);
+        let key = (&file.url, &file.sha256, restricted.contains(&file.source));
         let size = if let Some(size) = staged.get(&key) {
             *size
         } else {
-            let mut response = runtime
-                .block_on(until_cancelled(
-                    policy.open_download(&file.url, deadline),
-                    opts,
-                ))?
-                .map_err(download_error)?;
-            if response.status() != StatusCode::OK {
-                return Err(fetch_error(format!(
-                    "source {} returned HTTP {}",
-                    file.url,
-                    response.status()
-                )));
+            let url_key = recipe::hash(file.url.as_bytes());
+            let token = credential(data, &url_key, key.2)?;
+            let partial = partial_dir(data)
+                .map_err(sparkles::Error::from)?
+                .join(format!("{}-{url_key}.part", file.sha256));
+            // The stripe owns this partial until the verified file has moved
+            // into request-private staging. Interrupted reads leave raw bytes
+            // only. No hash state or response metadata is ever trusted.
+            static LOCKS: [parking_lot::Mutex<()>; 64] =
+                [const { parking_lot::Mutex::new(()) }; 64];
+            let stripe =
+                usize::from_str_radix(&file.sha256[..2], 16).expect("checked digest") % LOCKS.len();
+            let _guard = lock_checked(&LOCKS[stripe], opts)?;
+            let mut open = fs::OpenOptions::new();
+            open.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.mode(0o600);
             }
-            let part = path.with_extension("part");
-            let mut dest = File::create(&part).map_err(sparkles::Error::from)?;
+            if fs::symlink_metadata(&partial).is_ok_and(|m| !m.is_file()) {
+                return Err(fetch_error("invalid source partial"));
+            }
+            let mut dest = open.open(&partial).map_err(sparkles::Error::from)?;
+            let discard = |file: File| {
+                drop(file);
+                fs::remove_file(&partial).map_err(sparkles::Error::from)
+            };
+            let mut size = dest.metadata().map_err(sparkles::Error::from)?.len();
+            if size >= policy.max_response_bytes || file.byte_size.is_some_and(|n| size >= n) {
+                dest.set_len(0).map_err(sparkles::Error::from)?;
+                size = 0;
+            }
+            let fetch = |offset| {
+                runtime
+                    .block_on(until_cancelled(
+                        policy.open_source_download(&file.url, deadline, offset, token.as_deref()),
+                        opts,
+                    ))?
+                    .map_err(download_error)
+            };
+            let mut response = fetch(size)?;
+            if size != 0 && response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+                dest.set_len(0).map_err(sparkles::Error::from)?;
+                size = 0;
+                response = fetch(0)?;
+            }
             let mut digest = Sha256::new();
-            let mut size = 0u64;
+            let expected = match response.status() {
+                StatusCode::OK => {
+                    dest.set_len(0).map_err(sparkles::Error::from)?;
+                    size = 0;
+                    file.byte_size
+                }
+                StatusCode::PARTIAL_CONTENT if size > 0 => {
+                    let Some(full) = response.suffix_size(size).filter(|&n| {
+                        n <= policy.max_response_bytes && file.byte_size.is_none_or(|v| n == v)
+                    }) else {
+                        discard(dest)?;
+                        return Err(fetch_error("invalid source Content-Range"));
+                    };
+                    total = total
+                        .checked_add(size)
+                        .filter(|&n| n <= policy.max_request_bytes)
+                        .ok_or_else(|| {
+                            fetch_error("the source download byte limit was exceeded")
+                        })?;
+                    let mut buf = [0; 32 << 10];
+                    let _credit = st
+                        .admission
+                        .decoded_meter()
+                        .reserve(buf.len())
+                        .map_err(|_| staging_busy())?;
+                    loop {
+                        opts.check()?;
+                        let n = dest.read(&mut buf).map_err(sparkles::Error::from)?;
+                        if n == 0 {
+                            break;
+                        }
+                        disk.read(n)?;
+                        digest.update(&buf[..n]);
+                    }
+                    Some(full)
+                }
+                status => return Err(fetch_error(format!("source returned HTTP {status}"))),
+            };
             while let Some(chunk) = runtime
                 .block_on(until_cancelled(response.chunk(), opts))?
                 .map_err(download_error)?
@@ -552,7 +681,8 @@ fn spool(st: &AppState, plan: &Plan, dir: &Path, opts: &WriteOptions) -> ApiResu
                     .checked_add(n)
                     .filter(|&v| v <= policy.max_request_bytes)
                     .ok_or_else(exceeded)?;
-                if file.byte_size.is_some_and(|expected| size > expected) {
+                if expected.is_some_and(|expected| size > expected) {
+                    discard(dest)?;
                     return Err(fetch_error(format!(
                         "source {} exceeded its pinned size",
                         file.url
@@ -568,14 +698,19 @@ fn spool(st: &AppState, plan: &Plan, dir: &Path, opts: &WriteOptions) -> ApiResu
                     opts,
                 )?;
             }
-            if file.sha256 != recipe::hex(&digest.finalize()) {
+            if expected.is_some_and(|n| size != n)
+                || !file
+                    .sha256
+                    .eq_ignore_ascii_case(&recipe::hex(&digest.finalize()))
+            {
+                discard(dest)?;
                 return Err(fetch_error(format!(
                     "source {} did not match its pinned checksum",
                     file.url
                 )));
             }
             drop(dest);
-            fs::rename(part, &path).map_err(sparkles::Error::from)?;
+            fs::rename(partial, &path).map_err(sparkles::Error::from)?;
             staged.insert(key, size);
             size
         };
@@ -638,7 +773,7 @@ pub fn execute(
             "the catalog no longer resolves to the same pinned files",
         ));
     }
-    check_terms(&catalog, &plan, &opts)?;
+    let restricted = check_terms(&catalog, &plan, &opts)?;
     drop(catalog);
 
     let data_dir = if st.data_dir.as_os_str().is_empty() {
@@ -657,7 +792,7 @@ pub fn execute(
     if let Some(root) = ds.store.root() {
         prepare_manifests(root).map_err(sparkles::Error::from)?;
     }
-    let sources = spool(st, &plan, dir.path(), &opts)?;
+    let sources = spool(st, &plan, data_dir, dir.path(), &restricted, &opts)?;
     let graphs = sources
         .iter()
         .map(|s| s.graph.clone())
@@ -732,29 +867,24 @@ pub fn execute(
             "the catalog changed during the load",
         ));
     }
-    check_terms(&current, &manifest.plan, &opts)?;
+    if check_terms(&current, &manifest.plan, &opts)? != restricted {
+        return Err(err_code(
+            StatusCode::CONFLICT,
+            "source-plan-changed",
+            "source credential requirements changed during the load",
+        ));
+    }
     drop(current);
     let _admission = if ds.store.root().is_none() {
         let admission = lock_checked(&st.resources.loads.admission, &opts)?;
-        let mut live = BTreeMap::new();
-        for dataset in st
-            .datasets()
-            .into_values()
-            .filter(|dataset| dataset.store.root().is_none())
-        {
-            opts.check()?;
-            let first = dataset
-                .store
-                .commits(sparkles::commit::CommitRange::Latest, 1)
-                .first_retained;
-            live.insert(dataset.store.dataset_id(), first);
-        }
         let mut manifests = lock_checked(&st.resources.loads.records, &opts)?;
-        manifests.retain(|(id, seq), _| live.get(id).is_some_and(|first| seq >= first));
+        manifests.retain(|_, bytes| bytes.strong_count() > 0);
         if manifests.len() >= MAX_MEMORY_MANIFESTS
             || manifests
                 .values()
-                .try_fold(intent.bytes.len(), |n, m| n.checked_add(m.len()))
+                .try_fold(intent.bytes.len(), |n, m| {
+                    n.checked_add(m.upgrade().map_or(0, |bytes| bytes.len()))
+                })
                 .is_none_or(|n| n > MAX_MEMORY_BYTES)
         {
             return Err(super::Error::Limit(

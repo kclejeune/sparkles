@@ -1390,48 +1390,20 @@ status reports the stop from the budget as it stands, so raising the budget clea
 A compaction whose carry is declined no longer
 runs a full build on its own thread, as described under *Graphs across compactions*.
 
-**Catch-up cost and half-precision recall** (item 82, Tier 4, [ROADMAP](../ROADMAP.md)).
-The review of item 10 left four questions that need measurements rather than code.
+**Catch-up and half precision** (item 82). A dedicated background thread feeds
+the live index from newly inserted rows. Tests count rows across repeated passes,
+cancellation and retries. A cancelled compaction carry leaves no partial index.
+The recall fixtures exercise Euclidean and offset dot-product inputs. Precision
+fallback protects builds where half precision loses too much information. The
+worker choice still needs comparison under sustained writes and queries.
 
-* **Catch-up scans.** Each catch-up batch scans the delta's rows of the predicate from
-  the start, and the status and `wait_vector_catch_up` walk them again under the layer's
-  read lock, so the work grows with the delta between compactions. A cursor per build
-  would let catch-up scan only the keys added since its last pass, and counters for the
-  status walk would show what it costs.
-* **Half-precision recall.** The build reads binary16 vectors and falls back to `f32`
-  only when a value is beyond 65,000. Recall for Euclidean and dot-product data with a
-  large common offset, where binary16 loses relative precision, has not been measured.
-* **Worker pool.** Catch-up runs on the shared worker pool at normal priority. A
-  measurement under sustained writes and queries should decide between a small pool of
-  its own, a lower priority, or no change.
-* **Cancelled prebuilds.** A failpoint test should cancel a compaction while it carries
-  an index over and check that the new generation keeps no partial index file.
-
-**Quantization, result caching and statistics** (item 34, Tier 4,
-[ROADMAP](../ROADMAP.md)). *Deviations* above records that there is no quantization
-(§2.4 `quantization`), that vector search results are not cached, and that
-`DatasetStats.vector` is not built.
-
-* **Quantization.** The index configuration gains `quantization: f32 | f16 | i8`, with
-  f32 the default so existing indexes keep their recall. The graph is built and searched
-  over a second packed copy in the chosen type (i8 with a scale per dimension computed
-  at pack time), and its `ef` candidates are re-scored with the §4.3 kernel over the
-  f32 rows, so scores stay exact. The f32 rows can then stay mapped and cold. The
-  configuration hash includes the setting, so a change rebuilds.
-* **Result caching.** `write_node` in `sparql/cache.rs` refuses to key any plan that
-  holds a `VectorSearch` or `HybridSearch` node, so such queries are never cached. Two
-  things make the result depend on more than the snapshot: whether the graph or the
-  exact scan answered (a build in progress), and, with [F08](F08-embeddings-on-write.md),
-  the embedding computed for a text query. The key gains the index's build epoch and
-  configuration hash, the query vector's bytes (after embedding), `k`, `ef`, the metric
-  and the options. A search answered while its index is building, or one whose text
-  could not be embedded, stays uncacheable. Once incremental inserts exist, the key
-  also takes the index's inserted-through commit.
-* **Statistics.** `DatasetStats` (`crates/sparkles/src/stats.rs`) has no vector member,
-  and the UI reads `GET /$/vector/{ds}`. It gains `vector`, per index: predicate,
-  dimension, rows, nodes, overlay and pending counts, bytes and state, from the data
-  that route already returns, so `GET /$/stats/{ds}` reports it with the rest of the
-  dataset's counts.
+**Quantization, caching and statistics** (item 34). The index CLI accepts
+`--quantization` including `f16` and `i8` for scalar quantization. Omitting it keeps
+the existing default. The generation's result cache keys the actual query vector
+after embedding, search options, filters, configuration, build and live revision.
+The outer SPARQL result cache skips vector and hybrid plans. Live dataset
+statistics include vector row, node, delta, pending and memory counts when the
+sample and the dataset snapshot share the same head.
 
 #### Search depth workstream
 

@@ -52,6 +52,7 @@ tempfile.workspace = true
 percent-encoding.workspace = true
 url.workspace = true
 flate2.workspace = true
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"], optional = true }
 regex.workspace = true
 mime_guess.workspace = true
 form_urlencoded.workspace = true
@@ -127,7 +128,7 @@ shex = ["dep:sparkles-shex", "sparkles/shex", "sparkles-runtime/shex", "sparkles
 text = ["sparkles/text", "sparkles-runtime/text", "sparkles-http/text", "sparkles-mcp?/text", "sparkles-assist?/text"]
 # the ja-dict, zh-dict and ko-dict analyzers and `sparkles text-dict`, which installs their
 # dictionaries; the binary carries no dictionary
-text-cjk-dict = ["text", "sparkles/text-cjk-dict", "sparkles-runtime/text-cjk-dict", "sparkles-http/text-cjk-dict"]
+text-cjk-dict = ["text", "dep:zip", "sparkles/text-cjk-dict", "sparkles-runtime/text-cjk-dict", "sparkles-http/text-cjk-dict"]
 # GeoSPARQL (`geof:` functions, `spatial:` property functions, `/$/geo`, `sparkles geo-index`),
 # with projected CRSs an operator defines by proj4 strings (`--geo-crs`)
 geo = ["sparkles/geo", "sparkles/geo-proj4", "sparkles-runtime/geo", "sparkles-http/geo", "sparkles-mcp?/geo", "sparkles-assist?/geo"]

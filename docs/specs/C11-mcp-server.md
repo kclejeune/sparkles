@@ -1759,15 +1759,19 @@ of each message in `mcp/http.rs`.
   grants rather than by its scopes, so that a client holding `sparkles:read` sees them
   and steps up when it calls one.
 
+**Admin scope challenges (item 270).** The message check inspects branch arguments
+before dispatch. It challenges for `sparkles:admin` on a protected deletion or a
+scratch handoff by a non-creator only when the principal has the branch grants.
+The lookup holds a request slot and runs on a blocking worker with a 250 ms
+deadline. It reads the scratch mark or protection flag without taking a branch
+writer lock. The tool still authorizes the mutation against live branch metadata.
+
 **Deviations.**
 
-1. An operation inside a tool that needs admin, such as deleting a protected branch,
-   is refused by the tool as an error, without a challenge naming `sparkles:admin`.
-   Item 270 follows up.
-2. The resource identifier must match `aud` exactly. The MCP spec suggests accepting an
+1. The resource identifier must match `aud` exactly. The MCP spec suggests accepting an
    uppercase scheme or host, but the audience check is the token library's exact
    comparison, and every client takes the identifier from the metadata.
-3. The metadata sends no `Access-Control-Allow-Origin: *`. A browser-based MCP client
+2. The metadata sends no `Access-Control-Allow-Origin: *`. A browser-based MCP client
    on another origin needs that origin in `cors.origins`.
 
 **Tests.** `src/http/router_tests/auth/mcp_oauth.rs` runs against the fake identity
@@ -1858,8 +1862,7 @@ gets the protocol's error for an unsupported method.
 
 **OAuth for the MCP endpoint** (item 67). This shipped on 2026-10-24, and
 [its section of the Outcome](#oauth-for-the-mcp-endpoint-item-67-2026-10-24) records
-how. The scope challenge for operations inside a tool that need admin remains as item
-270 of the [ROADMAP](../ROADMAP.md).
+how. The same section covers admin scope challenges for branch tools.
 
 #### Agent platform workstream
 

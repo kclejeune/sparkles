@@ -736,12 +736,13 @@ fn an_unframed_delta_vocabulary_is_refused_with_dump_and_reload() {
     // enabled records, reader 10 control-only staged prefix recovery v2, and reader
     // 11 imported configuration history origins. Reader 12 adds durable deliveries
     // and recurring schedules. Reader 13 protects retained analysis records.
+    // Reader 14 protects source provenance across catalog pruning.
     std::fs::write(&vocab, &framed).unwrap();
     assert_eq!(minimum_reader(&root), 5);
     drop(Store::open(&root, StoreOptions::default()).unwrap());
     let mut ds: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("dataset.json")).unwrap()).unwrap();
-    assert_eq!(sparkles_core::commit::DATASET_READER, 13);
+    assert_eq!(sparkles_core::commit::DATASET_READER, 14);
     let newer_reader = sparkles_core::commit::DATASET_READER + 1;
     ds["minimumReader"] = serde_json::json!(newer_reader);
     std::fs::write(root.join("dataset.json"), ds.to_string()).unwrap();

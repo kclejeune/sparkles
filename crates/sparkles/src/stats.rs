@@ -60,6 +60,27 @@ pub struct DatasetStats {
     pub cache: CacheCounts,
     pub result_cache: ResultCacheCounts,
     pub service_cache: ServiceCacheCounts,
+    /// Live indexes for this head only. A past commit has no live build state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector: Option<Vec<VectorStats>>,
+}
+
+/// Public index counts without provider configuration or diagnostic messages.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct VectorStats {
+    pub name: String,
+    pub predicate: String,
+    pub dimension: usize,
+    pub state: String,
+    pub rows: u64,
+    pub nodes: u64,
+    pub inserts: u64,
+    pub deletes: u64,
+    pub indexed: u64,
+    pub pending: u64,
+    pub bytes: u64,
 }
 
 /// The history a dataset keeps.
@@ -249,7 +270,32 @@ impl Dataset {
         let cache = store.cache();
         let rcache = store.result_cache();
         let h = store.history();
+        // The registry reports the current head. Omit the live counts if
+        // publication switched snapshots while the sample was being taken.
+        let vector = if at.is_none() && std::ptr::eq(snap, self.snapshot().as_ref()) {
+            let counts = store
+                .vector_indexes()
+                .into_iter()
+                .map(|v| VectorStats {
+                    name: v.name,
+                    predicate: v.predicate,
+                    dimension: v.dimension,
+                    state: v.state,
+                    rows: v.rows,
+                    nodes: v.hnsw.map_or(0, |h| h.nodes),
+                    inserts: v.overlay.inserts,
+                    deletes: v.overlay.deletes,
+                    indexed: v.overlay.indexed,
+                    pending: v.overlay.pending,
+                    bytes: v.memory.segment_bytes.saturating_add(v.memory.hnsw_bytes),
+                })
+                .collect();
+            std::ptr::eq(snap, self.snapshot().as_ref()).then_some(counts)
+        } else {
+            None
+        };
         Ok(DatasetStats {
+            vector,
             commit: snap.commit,
             at: at.map(|r| r.at.to_string()),
             history: HistorySummary {

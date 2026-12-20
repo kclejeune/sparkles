@@ -3164,6 +3164,10 @@ impl<'a> ArmedCommitHook<'a> {
     }
 }
 
+/// Observer of published snapshots for the configured query-time ontology.
+#[doc(hidden)]
+pub struct TerminologyCheck(pub Box<dyn Fn(Arc<Snapshot>) + Send + Sync>);
+
 impl Store {
     /// Persist a commit hook's intent for `seq` BEFORE acquiring `publish_fence` or
     /// `metadata_publish_gate`, keeping the writer poisoned while the intent is live.
@@ -3809,7 +3813,7 @@ pub struct Store {
     forked_mem: Option<ForkedFrom>,
     catalog: Arc<Mutex<Catalog>>,
     /// commit messages and change digests (lock order: writer, then annotations)
-    annotations: Mutex<crate::annotations::Annotations>,
+    annotations: Arc<Mutex<crate::annotations::Annotations>>,
     /// test hook replacing the wall clock (milliseconds since the epoch)
     clock: Arc<Mutex<Option<Clock>>>,
     /// full-text index, when enabled for this dataset
@@ -3853,9 +3857,12 @@ pub struct Store {
     /// write transactions waiting for the writer lock
     writers_waiting: AtomicUsize,
     reasoning_writer_ns: AtomicU64,
+    /// Latest successful proof publication, including runs with no retained proofs.
+    pub(crate) proof_publication: AtomicU64,
     reasoning_sample: Mutex<Option<Arc<AtomicU64>>>,
     /// the newest published commit, for waiters on new commits (change feeds)
     commits: tokio::sync::watch::Sender<u64>,
+    terminology_check: arc_swap::ArcSwapOption<TerminologyCheck>,
     /// the storage quota and the measured size of the directory (a branch store shares
     /// its dataset's)
     quota: Arc<quota::Quota>,
@@ -4522,7 +4529,9 @@ impl Store {
             replica_holds: Arc::new(ArcSwap::from_pointee(Vec::new())),
             forked_mem: forked_from,
             catalog: Arc::new(Mutex::new(Catalog::memory(root, opts.memory_commit_ring))),
-            annotations: Mutex::new(crate::annotations::Annotations::memory(opts.commit_digests)),
+            annotations: Arc::new(Mutex::new(crate::annotations::Annotations::memory(
+                opts.commit_digests,
+            ))),
             clock: Arc::new(Mutex::new(None)),
             text: Default::default(),
             #[cfg(feature = "text")]
@@ -4544,9 +4553,11 @@ impl Store {
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
             reasoning_writer_ns: AtomicU64::new(0),
+            proof_publication: AtomicU64::new(0),
             reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(0),
+            terminology_check: Default::default(),
             commits: tokio::sync::watch::Sender::new(root.seq),
             quota: Arc::new(quota::Quota::open(None, None).expect("no file to read in memory")),
             branching: Default::default(),
@@ -4571,7 +4582,7 @@ impl Store {
             store.quota.clone(),
             family,
         );
-        set.set_main(&store.current);
+        set.set_main(&store);
         let mut store = store;
         if let Some(mem) = &store.mem_history {
             mem.lock().replay_fences = Some(store.replay_fences.view());
@@ -5302,7 +5313,7 @@ impl Store {
             replica_holds: Arc::new(ArcSwap::from_pointee(Vec::new())),
             forked_mem: None,
             catalog: Arc::new(Mutex::new(catalog)),
-            annotations: Mutex::new(annotations),
+            annotations: Arc::new(Mutex::new(annotations)),
             clock: Arc::new(Mutex::new(None)),
             text: Default::default(),
             #[cfg(feature = "text")]
@@ -5324,9 +5335,11 @@ impl Store {
             guard_missing_reason: parking_lot::RwLock::new(None),
             merge_gate: parking_lot::RwLock::new(None),
             reasoning_writer_ns: AtomicU64::new(0),
+            proof_publication: AtomicU64::new(0),
             reasoning_sample: Mutex::new(None),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(wal_len),
+            terminology_check: Default::default(),
             commits: tokio::sync::watch::Sender::new(head.seq),
             quota,
             branching,
@@ -5365,7 +5378,7 @@ impl Store {
             set.note_merges(store.dataset_id(), &recs, true);
             store.install_branch_holds(&set);
             if store.branching.ident.is_none() {
-                set.set_main(&store.current);
+                set.set_main(&store);
             }
         }
         store.recover_text_pins();
@@ -5791,6 +5804,32 @@ impl Store {
             snap
         };
         Ok((snap, resolved))
+    }
+
+    /// Resolve the same local revision as snapshot_at under a request's full
+    /// controls. Reserve the available allowance before cold decoding and keep
+    /// the retained charge with every clone of the selected snapshot.
+    pub fn snapshot_at_controlled(
+        &self,
+        at: &crate::history::At,
+        preparation: &crate::access::Preparation,
+    ) -> Result<Arc<Snapshot>> {
+        preparation.check()?;
+        let (allowance, mut held) = preparation.reserve_available()?;
+        let (mut snap, resolved, charge) =
+            self.snapshot_at_inner(at, preparation, Some(allowance))?;
+        held.release_to(charge.total());
+        if !matches!(at, crate::history::At::Head) && self.configuration_activated() {
+            let (pinned, pin) =
+                self.pin_historical_evidence(self, at, resolved.commit.seq, snap, preparation)?;
+            held.merge(pin);
+            snap = pinned;
+        }
+        preparation.check()?;
+        let snapshot = Arc::make_mut(&mut snap);
+        Arc::make_mut(snapshot.overlay_holds.get_or_insert_with(Default::default))
+            .push(Arc::new(held));
+        Ok(snap)
     }
 
     /// Maximum memory capacity available for historical replay/cache entries on this store.
@@ -7036,6 +7075,11 @@ impl Store {
             }
             cutoff
         };
+        // Fence older readers and publish the source bindings before either
+        // log can lose the evidence needed to compute them.
+        if let Some(current) = self.checkpoint_sources(cutoff)? {
+            self.publish_source_checkpoint(current)?;
+        }
         let n = self.catalog.lock().prune_before(cutoff)?;
         {
             let mut a = self.annotations.lock();
@@ -7161,6 +7205,14 @@ impl Store {
             o.check()?;
         }
         Ok(w.head)
+    }
+
+    /// Install the dataset's optional QL profile check. Publication is
+    /// serialized. The check may read the supplied snapshot only and must
+    /// never wait on a writer or change the result of an already durable write.
+    #[doc(hidden)]
+    pub fn set_terminology_check(&self, check: Option<TerminologyCheck>) {
+        self.terminology_check.store(check.map(Arc::new));
     }
 
     /// A receiver that sees each newly published commit's number (the newest only, as
@@ -7327,11 +7379,11 @@ impl Store {
     }
 
     /// In-memory stores keep annotations only for the commits their catalog keeps.
-    fn forget_annotations(&self) {
+    fn forget_annotations(&self, commit: &CommitInfo) {
         if self.root.is_none()
             && let Some(first) = self.catalog.lock().first()
         {
-            self.annotations.lock().forget_before(first.seq);
+            self.annotations.lock().forget_before(first.seq, commit);
         }
     }
 
@@ -12289,6 +12341,14 @@ impl Drop for OrdinarySyncObservation<'_> {
             self.store.commit_stats.synced(path, took);
             ordinary_sync_probe::published(self.store, path);
         }
+    }
+}
+
+impl<'s> WriteTxn<'s> {
+    /// Reserve proof publication order while this transaction owns the writer.
+    /// Only publish the reservation after a successful commit, including a no-op.
+    pub fn reserve_proof_publication(&self) -> crate::access::triples::support::Reservation<'s> {
+        crate::access::triples::support::Reservation::new(self.store)
     }
 }
 
@@ -18899,6 +18959,34 @@ mod ordinary_sync_tests {
         store.compact().unwrap();
         insert(&store, "third").unwrap();
         let at = crate::history::At::Commit(r1.commit.seq);
+        // A composed stop must reach cold generation preparation while
+        // the primary flag stays clear. Failure releases the snapshot reservation.
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls = checks.clone();
+        let opts = crate::sparql::QueryOptions {
+            cancel: Some(Arc::new(AtomicBool::new(false))),
+            cancellation: Some(crate::task::Cancellation::from_check(move || {
+                polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 5
+            })),
+            max_memory_bytes: Some(64 << 20),
+            ..Default::default()
+        };
+        let prep = crate::access::Preparation::for_request(&opts).unwrap();
+        let baseline = prep.used();
+        assert!(matches!(
+            store.snapshot_at_controlled(&at, &prep),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(prep.used(), baseline);
+        let opts = crate::sparql::QueryOptions {
+            cancel: opts.cancel.clone(),
+            max_memory_bytes: Some(baseline + 1),
+            ..Default::default()
+        };
+        let prep = crate::access::Preparation::for_request(&opts).unwrap();
+        let baseline = prep.used();
+        assert!(store.snapshot_at_controlled(&at, &prep).is_err());
+        assert_eq!(prep.used(), baseline);
         assert!(store.snapshot_at(&at, &Default::default()).is_ok());
 
         let cancel_opts = crate::history::HistoryOptions {

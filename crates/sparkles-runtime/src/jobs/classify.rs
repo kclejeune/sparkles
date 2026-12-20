@@ -340,13 +340,18 @@ pub fn waiting(ds: &Dataset, now_ms: i64) -> bool {
     ds.dataset.jobs().builtin_waiting(now_ms).unwrap_or(false)
 }
 
-/// The query options of a worker's classification: the server's budgets and settings,
-/// with no deadline and no grant of the memory pool.
+/// The worker uses its own memory allowance and draws from the shared pool
+/// without inheriting an HTTP request's grant or deadline.
 fn worker_options(st: &AppState, ds: &Dataset) -> sparkles::sparql::QueryOptions {
     let mut opts = crate::http::caller::request_options(st, ds, &crate::http::Params(Vec::new()));
     opts.timeout = None;
     opts.deadline = None;
     opts.grant = None;
+    opts.pool = ds.dataset.pool().cloned().or(opts.pool);
+    opts.max_memory_bytes = st
+        .limits
+        .classify_memory_bytes
+        .or(st.limits.query_memory_bytes);
     opts.graphs = None;
     opts
 }
@@ -796,4 +801,33 @@ pub fn spawn(st: &Arc<AppState>) {
             }
         }
     });
+}
+
+#[test]
+fn durable_memory_is_independent_of_queries_and_still_subject_to_the_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = AppState::new(
+        dir.path(),
+        sparkles::store::StoreOptions::default(),
+        Duration::from_secs(7),
+    )
+    .unwrap();
+    let ds = st.attach("ds", crate::state::DbType::Mem, None).unwrap();
+    ds.dataset
+        .update("INSERT DATA { <urn:A> a <http://www.w3.org/2002/07/owl#Class> }")
+        .unwrap();
+    let run = |opts: &sparkles::sparql::QueryOptions| {
+        ds.dataset
+            .ontology()
+            .classify(&Default::default(), &Default::default(), opts)
+    };
+    st.limits.query_memory_bytes = Some(1);
+    assert!(run(&worker_options(&st, &ds)).is_err());
+    st.limits.classify_memory_bytes = Some(64 << 20);
+    let mut opts = worker_options(&st, &ds);
+    assert!(opts.deadline.is_none() && opts.timeout.is_none());
+    let pool = opts.pool.replace(sparkles::sparql::pool::QueryPool::new(1));
+    assert!(run(&opts).is_err());
+    opts.pool = pool;
+    run(&opts).unwrap();
 }

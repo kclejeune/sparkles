@@ -199,9 +199,31 @@ impl Reader {
         q: &str,
         bindings: Vec<(String, Term)>,
     ) -> Result<Vec<Vec<Option<Term>>>, Error> {
-        let mut opts = self.opts.clone();
-        opts.timeout = Some(remaining(self.deadline)?);
+        let mut opts = self.timed()?;
         opts.initial_bindings = bindings;
+        self.rows_with(q, opts)
+    }
+
+    /// A FILTER or VALUES join outside a property function runs after its
+    /// top-k. Narrow the input dataset before either ranking starts.
+    fn search_rows(&self, q: &str, graphs: &[NamedNode]) -> Result<Vec<Vec<Option<Term>>>, Error> {
+        let mut opts = self.timed()?;
+        // The engine can probe both ordinary and evidence-backed snapshots
+        // without opening the latter outside its authorized read source.
+        opts.exclude_inferred_from_search = !self.reasoning;
+        if !graphs.is_empty() {
+            for graph in graphs {
+                if graph.as_str() == DEFAULT_GRAPH {
+                    opts.default_graph_uris.push(DEFAULT_GRAPH.to_owned());
+                } else {
+                    opts.named_graph_uris.push(graph.as_str().to_owned());
+                }
+            }
+        }
+        self.rows_with(q, opts)
+    }
+
+    fn rows_with(&self, q: &str, mut opts: QueryOptions) -> Result<Vec<Vec<Option<Term>>>, Error> {
         // the memory tools' aggregates take the values present, such as the latest time
         // of a source some of whose records have none, whatever reading the dataset
         // sets (roadmap item 1064)

@@ -1026,6 +1026,7 @@ graphs = ["urn:public"]
             .insert(header::AUTHORIZATION, admin.parse().unwrap());
         request
     };
+    provision_token(dir.path(), &format!("http://{addr}/private.nt"));
     let registered = send(&app, post("/$/resources", Some(json!({
         "id": "private", "kind": "source", "title": "Private source", "license": "CC-BY-NC-4.0",
         "versions": [{"version": "1", "distributions": [{
@@ -1089,11 +1090,23 @@ graphs = ["urn:public"]
                 })
                 .unwrap();
             assert!(store.commit(load_commit).is_none());
-            assert!(
-                store
-                    .source_manifest_commits(store.head_commit().seq, 1)
-                    .is_empty()
+            assert!(store.annotation(load_commit).is_none());
+            assert_eq!(
+                store.source_manifest_commits(store.head_commit().seq, 1),
+                [load_commit]
             );
+            let private = send(&app, get("/ds/data?graph=urn:hidden", &admin, true)).await;
+            assert_eq!(private.status, StatusCode::FORBIDDEN);
+            let loaded = send(
+                &app,
+                get(
+                    &format!("/$/sources/ds/manifests/{load_commit}"),
+                    &admin,
+                    false,
+                ),
+            )
+            .await;
+            assert_eq!(loaded.status, StatusCode::OK, "{}", loaded.text());
         }
         SourceHistory::Historical => assert!(at.unwrap() < load_commit),
     }
@@ -1130,8 +1143,16 @@ async fn later_source_load_stays_hidden_at_earlier_commit() {
     hidden_source_load_stays_hidden(SourceHistory::Historical).await;
 }
 
-#[tokio::test]
-async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
+async fn replaced_source_with_fork(
+    dir: &Path,
+    kind: DbType,
+    options: StoreOptions,
+) -> (
+    Arc<AppState>,
+    Arc<sparkles_runtime::state::Dataset>,
+    Router,
+    u64,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1152,12 +1173,10 @@ async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
             socket.write_all(source_data).await.unwrap();
         }
     });
-    let dir = tempfile::tempdir().unwrap();
-    let mut st =
-        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    let mut st = AppState::new(dir, options, Duration::from_secs(30)).unwrap();
     st.outbound.allow_private = true;
     st.license_policy = license::Policy::Enforce;
-    let ds = st.attach("ds", DbType::Persistent, None).unwrap();
+    let ds = st.attach("ds", kind, None).unwrap();
     let st = Arc::new(st);
     let app = crate::router(st.clone());
     for (id, terms, bytes) in [
@@ -1191,6 +1210,7 @@ async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
     )
     .await;
     assert!(accepted.status.is_success(), "{}", accepted.text());
+    provision_token(dir, &format!("http://{addr}/restricted.nt"));
     let mut restricted_commit = 0;
     for (idx, (resource, graph)) in [
         ("restricted", "urn:g"),
@@ -1227,6 +1247,162 @@ async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
         }
     }
     served.await.unwrap();
+    (st, ds, app, restricted_commit)
+}
+
+#[tokio::test]
+async fn historical_memory_export_and_clone_fail_closed_after_source_eviction() {
+    use sparkles::history::At;
+    use sparkles::store::CloneOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let (st, ds, app, cut) = replaced_source_with_fork(
+        dir.path(),
+        DbType::Memory,
+        StoreOptions {
+            memory_commit_ring: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    for i in 0..3 {
+        let update = Request::builder()
+            .method("POST")
+            .uri("/ds/update")
+            .header(header::CONTENT_TYPE, "application/sparql-update")
+            .body(Body::from(format!(
+                "INSERT DATA {{ <urn:bump{i}> <urn:p> <urn:o> }}"
+            )))
+            .unwrap();
+        assert!(send(&app, update).await.status.is_success());
+    }
+    assert_eq!(cut, 1);
+    assert!(ds.store.source_manifest_digest(cut).is_none());
+    assert!(!ds.store.has_source_manifest(0));
+    // A fork holds the RDF snapshot independently of the annotation ring.
+    ds.store
+        .snapshot_at(&At::Commit(cut), &Default::default())
+        .unwrap();
+    let out = dir.path().join("historical");
+    ds.store
+        .clone_to(
+            &out,
+            &CloneOptions {
+                at: Some(At::Commit(cut)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let cloned = st
+        .attach("historical", DbType::Persistent, Some(&out))
+        .unwrap();
+    assert!(cloned.store.source_provenance_unknown());
+    for uri in [
+        "/ds/data?graph=urn:g&at=commit:1",
+        "/historical/data?graph=urn:g",
+        "/ds@fork/data?graph=urn:g",
+    ] {
+        let response = send(&app, req("GET", uri, None)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::FORBIDDEN,
+            "{uri}: {}",
+            response.text()
+        );
+        assert_eq!(response.code(), export::REFUSED_CODE);
+    }
+    let head = send(&app, req("GET", "/ds/data?graph=urn:g", None)).await;
+    assert_eq!(head.status, StatusCode::OK, "{}", head.text());
+}
+
+#[cfg(feature = "backup")]
+async fn standalone_fork_backup(kind: DbType, native: bool) {
+    use sparkles::store::MemoryCaptureOptions;
+    use sparkles_backup::{
+        CreateOptions, Identity, OpenEnv, RepoConfig, Repository, RestoreOptions,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (st, ds, app, _) =
+        replaced_source_with_fork(dir.path(), kind, StoreOptions::default()).await;
+    let fork = ds.store.branch("fork").unwrap();
+    let capture = if native {
+        fork.load(&[Source::from_bytes(
+            b"<urn:extra> <urn:p> <urn:o> .".to_vec(),
+            oxrdfio::RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+        fork.compact().unwrap();
+        fork.backup_capture("standalone").unwrap()
+    } else {
+        fork.materialized_backup_capture(
+            "standalone",
+            &MemoryCaptureOptions {
+                tmp_dir: dir.path().join("scratch"),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    assert!(capture.file("source-current.json").is_some());
+    assert!(capture.file("source-manifests/0.json").is_some());
+    let repo = Repository::open(
+        &RepoConfig::from_url("fork", "memory://").unwrap(),
+        &OpenEnv::default(),
+    )
+    .await
+    .unwrap();
+    repo.create(
+        capture.into(),
+        &CreateOptions {
+            name: "standalone".into(),
+            dataset_name: "ds".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let restored = dir.path().join("restored");
+    repo.restore(
+        "standalone",
+        &restored,
+        &RestoreOptions {
+            identity: Identity::New,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    st.attach("restored", DbType::Persistent, Some(&restored))
+        .unwrap();
+    let manifest = send(&app, req("GET", "/$/sources/restored/manifests/0", None)).await;
+    assert_eq!(manifest.status, StatusCode::OK, "{}", manifest.text());
+    assert_eq!(
+        manifest.json()["plan"]["files"][0]["source"]["resource"],
+        "restricted"
+    );
+    let read = send(&app, req("GET", "/restored/data?graph=urn:g", None)).await;
+    assert_eq!(read.status, StatusCode::FORBIDDEN, "{}", read.text());
+    assert_eq!(read.code(), export::REFUSED_CODE);
+}
+
+#[cfg(feature = "backup")]
+#[tokio::test]
+async fn standalone_memory_branch_restore_enforces_inherited_licence() {
+    standalone_fork_backup(DbType::Memory, false).await;
+}
+
+#[cfg(feature = "backup")]
+#[tokio::test]
+async fn standalone_persistent_branch_restore_enforces_inherited_licence() {
+    standalone_fork_backup(DbType::Persistent, false).await;
+    standalone_fork_backup(DbType::Persistent, true).await;
+}
+
+#[tokio::test]
+async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let (st, ds, app, restricted_commit) =
+        replaced_source_with_fork(dir.path(), DbType::Persistent, StoreOptions::default()).await;
     for uri in [
         format!("/ds/data?graph=urn:g&at=commit:{restricted_commit}"),
         "/ds@fork/data?graph=urn:g".into(),
@@ -1256,6 +1432,28 @@ async fn source_load_licence_follows_each_graphs_replacement_and_fork_cut() {
         );
     }
 
+    // The fork inherits the restricted pin even though main has since
+    // replaced the graph with open data. A clone has no upstream of its own.
+    let copied = dir.path().join("copied-fork");
+    ds.store
+        .branch("fork")
+        .unwrap()
+        .clone_to(&copied, &Default::default())
+        .unwrap();
+    st.attach("fork-copy", DbType::Persistent, Some(&copied))
+        .unwrap();
+    let response = send(&app, req("GET", "/fork-copy/data?graph=urn:g", None)).await;
+    assert_eq!(
+        response.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        response.text()
+    );
+    let manifest = send(&app, req("GET", "/$/sources/fork-copy/manifests/0", None)).await;
+    assert_eq!(
+        manifest.json()["plan"]["files"][0]["source"]["resource"],
+        "restricted"
+    );
     // The same source history survives closing and reopening the store.
     let loc = ds.store.root().unwrap().to_path_buf();
     drop(app);
@@ -1961,7 +2159,7 @@ async fn recipe_load_and_reload_verify_bytes_and_commit_once() {
         );
         for (name, identity, expected) in [
             ("preserved", Identity::Keep, StatusCode::OK),
-            ("new", Identity::New, StatusCode::NOT_FOUND),
+            ("new", Identity::New, StatusCode::OK),
         ] {
             let dest = restored_dir.path().join(name);
             repo.restore(
@@ -1983,9 +2181,7 @@ async fn recipe_load_and_reload_verify_bytes_and_commit_once() {
             let path = format!("/$/sources/{name}/manifests/{seq}");
             let r = send(&app, req("GET", &path, None)).await;
             assert_eq!(r.status, expected, "{}", r.text());
-            if identity == Identity::Keep {
-                assert_eq!(r.json(), loaded["manifest"]);
-            }
+            assert_eq!(r.json(), loaded["manifest"]);
         }
     }
     std::fs::write(manifest, b"corrupted").unwrap();
@@ -2414,7 +2610,7 @@ async fn export_manifest_check_honors_cancellation_and_deadline() {
 }
 
 #[tokio::test]
-async fn in_memory_manifest_ring_eviction_forgets_annotation_and_missing_record_fails_closed() {
+async fn in_memory_manifest_ring_eviction_retains_restricted_provenance() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2445,6 +2641,7 @@ async fn in_memory_manifest_ring_eviction_forgets_annotation_and_missing_record_
     let st = Arc::new(st);
     let app = crate::router(st.clone());
 
+    provision_token(dir.path(), &format!("http://{addr}/restricted.nt"));
     let created = send(
         &app,
         req(
@@ -2483,7 +2680,7 @@ async fn in_memory_manifest_ring_eviction_forgets_annotation_and_missing_record_
     let load_seq = loaded.json()["receipt"]["commit"]["seq"].as_u64().unwrap();
     served.await.unwrap();
 
-    // While retained in the ring, a missing in-memory manifest record fails closed.
+    // The store owns its manifest independently of the runtime catalog cache.
     let catalog = st.resources.read().unwrap();
     let fresh_resources = Resources::at_dir(Path::new(""));
     let snap = ds.store.snapshot();
@@ -2500,7 +2697,7 @@ async fn in_memory_manifest_ring_eviction_forgets_annotation_and_missing_record_
             .unwrap()
     );
 
-    // Advancing past memory_commit_ring=2 forgets the manifest annotation (same pruning boundary as item 1391).
+    // The commit ring forgets the annotation but retains the source binding.
     for i in 0..3 {
         let update = Request::builder()
             .method("POST")
@@ -2514,8 +2711,413 @@ async fn in_memory_manifest_ring_eviction_forgets_annotation_and_missing_record_
     }
     assert!(ds.store.commit(load_seq).is_none());
     assert!(
-        !ds.store
+        ds.store
             .source_manifest_commits(ds.store.head_commit().seq, 10)
             .contains(&load_seq)
     );
+    assert!(ds.store.annotation(load_seq).is_none());
+    let capture = ds
+        .store
+        .memory_backup_capture(
+            "current-sources",
+            &sparkles::store::MemoryCaptureOptions {
+                tmp_dir: dir.path().join("capture"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(capture.file("source-current.json").is_some());
+    assert!(
+        capture
+            .file(&format!("source-manifests/{load_seq}.json"))
+            .is_some()
+    );
+    assert_eq!(
+        send(&app, req("GET", "/ds/data?graph=urn:r", None))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(
+            &app,
+            req("GET", &format!("/$/sources/ds/manifests/{load_seq}"), None)
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+}
+
+fn provision_token(dir: &Path, url: &str) {
+    let secrets = dir.join(".source-credentials");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::write(
+        secrets.join(format!("{}.bearer", recipe::hash(url.as_bytes()))),
+        "private-test-token\n",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_credentialed_source_resumes_and_checks_the_whole_file() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const BODY: &[u8] = b"<urn:s> <urn:p> <urn:o> .\n";
+    #[derive(Clone, Copy, PartialEq)]
+    enum Reply {
+        Resume,
+        Changed,
+        WrongRange,
+        Restart,
+        Redirect,
+    }
+    use Reply::*;
+    for reply in [Resume, Changed, WrongRange, Restart, Redirect] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/terms.nt", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                assert!(request.contains("authorization: bearer private-test-token\r\n"));
+                if attempt == 0 {
+                    assert!(!request.contains("range:"));
+                } else {
+                    assert!(request.contains("range: bytes=10-\r\n"), "{request}");
+                }
+                if attempt == 0 || reply == Restart {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        BODY.len()
+                    );
+                    socket.write_all(headers.as_bytes()).await.unwrap();
+                    let len = if attempt == 0 { 10 } else { BODY.len() };
+                    socket.write_all(&BODY[..len]).await.unwrap();
+                } else if reply == Redirect {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    let mut suffix = BODY[10..].to_vec();
+                    if reply == Changed {
+                        suffix[1] = b'x';
+                    }
+                    let first = if reply == WrongRange { 9 } else { 10 };
+                    let headers = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        BODY.len() - 1,
+                        BODY.len(),
+                        suffix.len()
+                    );
+                    socket.write_all(headers.as_bytes()).await.unwrap();
+                    socket.write_all(&suffix).await.unwrap();
+                }
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut st =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(10)).unwrap();
+        st.outbound.allow_private = true;
+        let ds = st.attach("ds", DbType::Persistent, None).unwrap();
+        let app = crate::router(Arc::new(st));
+        let item = json!({"id":"terms","kind":"source","title":"Terms","license":"CC-BY-NC-4.0",
+            "versions":[{"version":"1","distributions":[{"url":url,"sha256":recipe::hash(BODY),"byteSize":BODY.len()}]}]});
+        assert_eq!(
+            send(&app, req("POST", "/$/resources", Some(item)))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+        assert!(
+            send(&app, req("POST", "/$/resources/terms/acceptance", None))
+                .await
+                .status
+                .is_success()
+        );
+        let load = || {
+            req(
+                "POST",
+                "/$/sources/ds/load",
+                Some(
+                    json!({"format":1,"kind":"recipe","inputs":[{"source":{"resource":"terms","version":"1"},"graph":"urn:g"}]}),
+                ),
+            )
+        };
+        let head = ds.store.head_commit().seq;
+        assert_eq!(
+            send(&app, load()).await.code(),
+            "source-credential-required"
+        );
+        provision_token(dir.path(), &url);
+        let first = send(&app, load()).await;
+        assert_eq!(first.status, StatusCode::BAD_GATEWAY, "{}", first.text());
+        assert!(!first.text().contains("private-test-token"));
+        assert_eq!(ds.store.head_commit().seq, head);
+        load::clean_staging(dir.path()).unwrap();
+        let second = send(&app, load()).await;
+        assert!(!second.text().contains("private-test-token"));
+        if matches!(reply, Changed | WrongRange | Redirect) {
+            assert_eq!(second.code(), "source-fetch-failed", "{}", second.text());
+            assert_eq!(ds.store.head_commit().seq, head);
+            assert!(ds.store.snapshot().is_empty());
+            assert!(!ds.store.has_source_manifest(head + 1));
+        } else {
+            assert_eq!(second.status, StatusCode::OK, "{}", second.text());
+            assert_eq!(ds.store.head_commit().seq, head + 1);
+            assert_eq!(ds.store.snapshot().len(), 1);
+        }
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(".source-partials"))
+                .unwrap()
+                .count(),
+            usize::from(reply == Redirect)
+        );
+        served.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn lock_proposal_verifies_baseline_and_records_diff_and_gates_only_on_branch() {
+    let s = server(false, license::Policy::Enforce);
+    let ds = s.st.get("ds").unwrap();
+    for item in [
+        json!({"id":"imported","kind":"vocabulary","title":"Imported","license":"CC0-1.0",
+            "versions":[{"version":"1"},{"version":"2","license":"CC-BY-NC-4.0"}]}),
+        json!({"id":"root","kind":"vocabulary","title":"Root","license":"CC0-1.0",
+            "versions":[{"version":"1","imports":[{"resource":"imported","version":"1"}]},
+                        {"version":"2","imports":[{"resource":"imported","version":"2"}]}]}),
+    ] {
+        let r = send(&s.app, req("POST", "/$/resources", Some(item))).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
+    let lock = send(
+        &s.app,
+        req("GET", "/$/resources/root/versions/1/lock", None),
+    )
+    .await
+    .json();
+    let main = ds.store.head_commit().seq;
+    ds.store
+        .create_branch("review", &Default::default())
+        .unwrap();
+    let url = "/$/resources/root/versions/2/lock/propose/ds";
+    assert_eq!(
+        send(&s.app, req("POST", url, Some(lock.clone())))
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    let url = format!("{url}?branch=review");
+    let mut stale = lock.clone();
+    stale["imports"][0]["sha256"] = json!("0".repeat(64));
+    let refused = send(&s.app, req("POST", &url, Some(stale))).await;
+    assert_eq!(refused.code(), "import-lock-mismatch", "{}", refused.text());
+    let response = send(&s.app, req("POST", &url, Some(lock.clone()))).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    let value = response.json();
+    assert_eq!(value["proposal"]["base"], lock);
+    assert_eq!(value["proposal"]["added"][1]["pin"]["version"], "2");
+    assert_eq!(value["proposal"]["removed"][1]["pin"]["version"], "1");
+    assert_eq!(value["proposal"]["gates"]["termsAccepted"], false);
+    assert_eq!(value["proposal"]["gates"]["redistribution"], "refuse");
+    assert_eq!(ds.store.head_commit().seq, main);
+    let branch = ds.store.branch("review").unwrap();
+    assert_eq!(branch.snapshot().len(), ds.store.snapshot().len() + 1);
+    assert!(
+        branch
+            .snapshot()
+            .lookup_iri(value["id"].as_str().unwrap())
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn pruned_sources_survive_reopen_clone_backup_and_reload() {
+    use sparkles::history::CatalogHorizon;
+    use sparkles::store::CloneOptions;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bytes = b"<urn:s> <urn:p> <urn:o> .\n";
+    let served = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            socket.write_all(bytes).await.unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let mut st =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(15)).unwrap();
+        st.outbound.allow_private = true;
+        st.license_policy = license::Policy::Enforce;
+        Arc::new(st)
+    };
+    let root = dir.path().join("original");
+    let st = open();
+    let ds = st.attach("ds", DbType::Persistent, Some(&root)).unwrap();
+    let app = crate::router(st.clone());
+    let mut seqs = Vec::new();
+    for (id, terms) in [("r", "CC-BY-NC-4.0"), ("o", "CC0-1.0")] {
+        let url = format!("http://{addr}/{id}.nt");
+        let item = json!({"id":id,"kind":"source","title":id,"license":terms,
+            "versions":[{"version":"1","distributions":[{"url":url,"sha256":recipe::hash(bytes)}]}]});
+        assert_eq!(
+            send(&app, req("POST", "/$/resources", Some(item)))
+                .await
+                .status,
+            StatusCode::CREATED
+        );
+        if id == "r" {
+            provision_token(dir.path(), &url);
+            assert!(
+                send(&app, req("POST", "/$/resources/r/acceptance", None))
+                    .await
+                    .status
+                    .is_success()
+            );
+        }
+        let recipe = json!({"format":1,"kind":"recipe","inputs":[{"source":{"resource":id,"version":"1"},"graph":format!("urn:{id}")}]});
+        let r = send(&app, req("POST", "/$/sources/ds/load", Some(recipe))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        seqs.push(ds.store.head_commit().seq);
+    }
+    ds.store
+        .load(&[Source::from_bytes(
+            bytes.to_vec(),
+            oxrdfio::RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    ds.store.compact().unwrap();
+    ds.store
+        .set_catalog_horizon(CatalogHorizon {
+            keep_commits: Some(1),
+            keep_age_ms: None,
+        })
+        .unwrap();
+    for &seq in &seqs {
+        assert!(ds.store.commit(seq).is_none());
+        assert!(ds.store.annotation(seq).is_none());
+    }
+    drop((app, ds, st));
+    let st = open();
+    let ds = st.attach("ds", DbType::Persistent, Some(&root)).unwrap();
+    let app = crate::router(st.clone());
+    let capture = ds.store.backup_capture("pruned-catalog").unwrap();
+    assert!(capture.file("source-current.json").is_some());
+    for &seq in &seqs {
+        assert!(
+            capture
+                .file(&format!("source-manifests/{seq}.json"))
+                .is_some()
+        );
+        let r = send(
+            &app,
+            req("GET", &format!("/$/sources/ds/manifests/{seq}"), None),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    #[cfg(feature = "backup")]
+    {
+        use sparkles_backup::{
+            CreateOptions, Identity, OpenEnv, RepoConfig, Repository, RestoreOptions,
+        };
+        let repo = Repository::open(
+            &RepoConfig::from_url("pruned", "memory://").unwrap(),
+            &OpenEnv::default(),
+        )
+        .await
+        .unwrap();
+        repo.create(
+            capture.into(),
+            &CreateOptions {
+                name: "pruned".into(),
+                dataset_name: "ds".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let restored = dir.path().join("restored");
+        repo.restore(
+            "pruned",
+            &restored,
+            &RestoreOptions {
+                identity: Identity::New,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        st.attach("copy", DbType::Persistent, Some(&restored))
+            .unwrap();
+        let r = send(&app, req("GET", "/copy/data?graph=urn:r", None)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+        let r = send(&app, req("GET", "/copy/data?graph=urn:o", None)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    let cloned = dir.path().join("cloned");
+    ds.store
+        .clone_to(
+            &cloned,
+            &CloneOptions {
+                exclude_graphs: vec![oxrdf::NamedNode::new("urn:o").unwrap()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    st.attach("cloned", DbType::Persistent, Some(&cloned))
+        .unwrap();
+    let r = send(&app, req("GET", "/$/sources/cloned/manifests/0", None)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["plan"]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(r.json()["plan"]["files"][0]["graph"], "urn:r");
+    assert_eq!(
+        send(&app, req("GET", "/cloned/data?graph=urn:r", None))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let r = send(
+        &app,
+        req("POST", "/$/sources/cloned/manifests/0/reload", None),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["manifest"]["reloadedFrom"], 0);
+    let r = send(
+        &app,
+        req(
+            "POST",
+            &format!("/$/sources/ds/manifests/{}/reload", seqs[0]),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["manifest"]["reloadedFrom"], seqs[0]);
+    served.await.unwrap();
 }

@@ -155,7 +155,7 @@ impl Store {
         // An in-memory store keeps annotations and past states only for the window its
         // catalog keeps. A store with a log keeps them on disk, so it has neither step.
         if self.root.is_none() {
-            self.forget_annotations();
+            self.forget_annotations(&c.info);
         }
         // Drop both the per-branch publish fence and any branch-metadata publish gate
         // before invoking the public guard callback so `CommitGuard::committed` cannot
@@ -179,6 +179,16 @@ impl Store {
         self.publish_configured(seq, c.configuration, c.snapshot.clone());
         self.commits.send_replace(seq);
         self.failpoint("commit-published");
+        // A watch receiver can miss a terminology edit undone by the next
+        // commit in the group. Check this exact snapshot after publication.
+        if let Some(check) = self.terminology_check.load_full()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (check.0)(c.snapshot.clone());
+            }))
+            .is_err()
+        {
+            tracing::warn!(seq, "terminology check panicked after commit");
+        }
         // after the publication: a worker that takes these pairs reads this state
         if let Some(changes) = c.changes {
             self.embed_noted(&c.snapshot, changes, seq, c.info.kind);

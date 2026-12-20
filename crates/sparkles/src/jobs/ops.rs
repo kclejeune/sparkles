@@ -10,9 +10,11 @@ use super::ledger::{
     RecoveryPhase, Run, RunInput, RunView, State, now_ms,
 };
 use super::{Caller, Jobs, managed};
+use crate::access::{Preparation, Reservation, preparation::Buffer};
 use crate::branch::CommitRef;
+use crate::id::Id;
 use crate::managed::{ManagedErrorKind, OwnerKind};
-use crate::store::{ControlOwner, HoldPublication, WriteTxn};
+use crate::store::{ControlOwner, HoldPublication, Snapshot, WriteTxn};
 use crate::{Error, Result};
 use oxrdf::{GraphName, NamedNode, Quad, Term};
 use sparkles_core::control::{ControlState, ORIGIN_KEY};
@@ -323,6 +325,71 @@ impl Publication {
         }
         digest_hex(&bytes)
     }
+
+    /// The same v1 framing for the built-in worker. Only the lines needed for
+    /// sorting are materialized. Stream the joined field and checkpoint directly
+    /// into the hash so neither needs a second copy.
+    fn classification_digest(&self, prep: &Preparation) -> Result<String> {
+        use sparkles_core::jobs::Sha256Stream;
+        use std::fmt::Write;
+
+        if !self.delete.is_empty() || !self.deliveries.is_empty() || self.replace.len() > 1 {
+            return Err(Error::invalid(
+                "unexpected classification publication fields",
+            ));
+        }
+        struct Length(usize);
+        impl Write for Length {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
+                Ok(())
+            }
+        }
+
+        let n = self.insert.len();
+        let mut scratch = prep.reserve(n.saturating_mul(size_of::<String>()) as u64)?;
+        let mut lines = Vec::with_capacity(n);
+        let mut joined = n.saturating_sub(1) as u64;
+        for q in &self.insert {
+            let mut len = Length(0);
+            write!(len, "+{q}").map_err(|_| prep.exhausted())?;
+            scratch.grow_by(len.0 as u64)?;
+            joined = joined
+                .checked_add(len.0 as u64)
+                .ok_or_else(|| prep.exhausted())?;
+            let mut line = String::with_capacity(len.0);
+            write!(line, "+{q}").expect("a String accepts formatted text");
+            lines.push(line);
+        }
+        lines.sort_unstable();
+        let mut hash = Sha256Stream::new();
+        hash.update(b"sparkles-jobs-publication-v1\0");
+        hash.update(&joined.to_be_bytes());
+        for (i, line) in lines.iter().enumerate() {
+            prep.check()?;
+            if i != 0 {
+                hash.update(b"\n");
+            }
+            hash.update(line.as_bytes());
+        }
+        fn field(hash: &mut Sha256Stream, bytes: &[u8]) {
+            hash.update(&(bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
+        // The optional field has its own presence byte before the frame.
+        if let Some(checkpoint) = &self.checkpoint {
+            hash.update(&[1]);
+            field(&mut hash, checkpoint.as_bytes());
+        } else {
+            hash.update(&[0]);
+        }
+        if let [graph] = self.replace.as_slice() {
+            field(&mut hash, b"replace");
+            field(&mut hash, graph.as_bytes());
+        }
+        prep.check()?;
+        Ok(format!("sha256:{}", hash.finalize_hex()))
+    }
 }
 
 /// The receipt of a publication.
@@ -494,6 +561,221 @@ pub(super) struct Begun<'s> {
     pub(super) t: WriteTxn<'s>,
     pub(super) settings: Settings,
     pub(super) base: Arc<ControlState>,
+}
+
+/// Classification produces a single graph of named classes and provenance.
+/// Existing ids are valid across commits of the same generation. New vocabulary
+/// keys must be interned by the transaction that publishes them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ReplacementTerm {
+    Id(Id),
+    Key(usize),
+}
+
+// A busy graph gets a fresh job attempt instead of keeping a worker forever.
+pub(super) const MAX_REPLACEMENT_ATTEMPTS: usize = 3;
+
+struct Replacement {
+    snapshot: Arc<Snapshot>,
+    graph: NamedNode,
+    keys: Vec<Vec<u8>>,
+    insert: Vec<[ReplacementTerm; 4]>,
+    delete: Vec<[Id; 4]>,
+    // The compact change, new terms and their transaction ids stay admitted
+    // through application, including the overlap with the insertion table.
+    _held: Reservation,
+}
+
+impl Replacement {
+    fn prepare<'a>(
+        snapshot: Arc<Snapshot>,
+        p: &'a Publication,
+        bound: u64,
+        prep: &Preparation,
+    ) -> Result<Self> {
+        let [name] = p.replace.as_slice() else {
+            return Err(Error::invalid("a classification replaces one graph"));
+        };
+        if !p.delete.is_empty() {
+            return Err(Error::invalid(
+                "a classification cannot supply separate deletions",
+            ));
+        }
+        use sparkles_budget::sizes::{table_bytes_for, table_capacity, table_grown};
+        let stop = || {
+            if p.stop
+                .as_ref()
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+            {
+                return Err(Error::Cancelled);
+            }
+            prep.check()
+        };
+        stop()?;
+        let mut held = prep.reserve(256 + 2 * name.len() as u64)?;
+        let graph =
+            NamedNode::new(name).map_err(|e| Error::invalid(format!("graph <{name}>: {e}")))?;
+        let mut keys = Vec::new();
+        let mut new_key = |term: oxrdf::TermRef<'_>| -> Result<ReplacementTerm> {
+            let len = crate::id::term_key_len(term).ok_or_else(|| prep.exhausted())?;
+            held.grow_by((len + size_of::<Id>()) as u64)?;
+            Buffer::reserve_in(&mut keys, 1, &mut held)?;
+            let mut key = Vec::with_capacity(len);
+            crate::id::write_term_ref_key(term, &mut key);
+            keys.push(key);
+            Ok(ReplacementTerm::Key(keys.len() - 1))
+        };
+        let g = match prep.lookup_iri(&snapshot, graph.as_str())? {
+            Some(id) => ReplacementTerm::Id(id),
+            None => new_key(graph.as_ref().into())?,
+        };
+        let _table = prep.reserve(table_bytes_for::<[ReplacementTerm; 4]>(table_capacity(
+            p.insert.len(),
+        )) as u64)?;
+        let mut insert = std::collections::HashSet::with_capacity(p.insert.len());
+        {
+            // Borrow IRIs from the publication. Admit the whole next table
+            // while the old allocation is still live during a rehash.
+            let mut names_held = prep.reserve(0)?;
+            let mut names = std::collections::HashMap::new();
+            let mut iri = |n: &'a NamedNode| -> Result<ReplacementTerm> {
+                if let Some(&id) = names.get(n) {
+                    return Ok(id);
+                }
+                let id = match prep.lookup_iri(&snapshot, n.as_str())? {
+                    Some(id) => ReplacementTerm::Id(id),
+                    None => new_key(n.as_ref().into())?,
+                };
+                if names.len() == names.capacity() {
+                    let cap = table_grown(names.capacity(), names.len(), 1);
+                    let next =
+                        prep.reserve(table_bytes_for::<(&NamedNode, ReplacementTerm)>(cap) as u64)?;
+                    names.try_reserve(1).map_err(|_| prep.exhausted())?;
+                    names_held = next;
+                }
+                names.insert(n, id);
+                Ok(id)
+            };
+            // Literal values occur only in the provenance header.
+            let mut literals = Buffer::new(prep)?;
+            for (i, q) in p.insert.iter().enumerate() {
+                if i.is_multiple_of(4096) {
+                    stop()?;
+                }
+                if !matches!(&q.graph_name, GraphName::NamedNode(n) if n == &graph) {
+                    return Err(Error::invalid(
+                        "a taxonomy quad lies outside the replacement graph",
+                    ));
+                }
+                let oxrdf::NamedOrBlankNode::NamedNode(s) = &q.subject else {
+                    return Err(Error::invalid("a taxonomy subject must be named"));
+                };
+                let subject = iri(s)?;
+                let predicate = iri(&q.predicate)?;
+                match &q.object {
+                    Term::NamedNode(n) => {
+                        insert.insert([subject, predicate, iri(n)?, g]);
+                    }
+                    o @ Term::Literal(_) => literals.push((subject, predicate, o))?,
+                    _ => {
+                        return Err(Error::invalid(
+                            "a taxonomy object must be an IRI or a literal",
+                        ));
+                    }
+                }
+            }
+            drop(names);
+            drop(names_held);
+            for &(s, pred, o) in literals.iter() {
+                let _scratch = prep.reserve(crate::id::inline_id_scratch_bytes(o) as u64)?;
+                let obj = match prep.lookup_term(&snapshot, o)? {
+                    Some(id) => ReplacementTerm::Id(id),
+                    None => new_key(o.as_ref())?,
+                };
+                insert.insert([s, pred, obj, g]);
+            }
+        }
+        let mut delete = Vec::new();
+        if let ReplacementTerm::Id(graph_id) = g {
+            prep.scan(&snapshot, crate::index::Perm::Gspo, &[graph_id.0], |ids| {
+                stop()?;
+                if !insert.remove(&ids.map(ReplacementTerm::Id)) {
+                    if delete.len() as u64 >= bound {
+                        return Err(Error::invalid(format!(
+                            "the result changes more than the definition's {bound} quads"
+                        )));
+                    }
+                    Buffer::reserve_in(&mut delete, 1, &mut held)?;
+                    delete.push(ids);
+                }
+                Ok(true)
+            })?;
+        }
+        let count = insert.len().saturating_add(delete.len()) as u64;
+        if count > bound {
+            return Err(Error::invalid(format!(
+                "the result changes {count} quads, more than the definition's {bound}"
+            )));
+        }
+        held.grow_by(
+            insert
+                .len()
+                .saturating_mul(size_of::<[ReplacementTerm; 4]>()) as u64,
+        )?;
+        let mut change = Vec::with_capacity(insert.len());
+        for (i, row) in insert.into_iter().enumerate() {
+            if i.is_multiple_of(4096) {
+                stop()?;
+            }
+            change.push(row);
+        }
+        stop()?;
+        Ok(Self {
+            snapshot,
+            graph,
+            keys,
+            insert: change,
+            delete,
+            _held: held,
+        })
+    }
+
+    fn current(&self, now: &Snapshot) -> bool {
+        if !Arc::ptr_eq(&self.snapshot.generation, &now.generation) {
+            return false;
+        }
+        if self.snapshot.commit == now.commit {
+            return true;
+        }
+        let graph = now.lookup_iri(self.graph.as_str());
+        now.delta
+            .changes_since(&self.snapshot.delta, |q| Some(q[3]) != graph)
+    }
+
+    fn apply(self, t: &mut WriteTxn<'_>, bound: u64) -> Result<(u64, u64)> {
+        let count = self.insert.len().saturating_add(self.delete.len()) as u64;
+        if count > bound {
+            return Err(Error::invalid(format!(
+                "the result changes {count} quads, more than the definition's {bound}"
+            )));
+        }
+        let keys = self
+            .keys
+            .iter()
+            .map(|key| t.intern_key(key))
+            .collect::<Result<Vec<_>>>()?;
+        let (mut inserted, mut deleted) = (0, 0);
+        for q in self.delete {
+            deleted += u64::from(t.delete(q)?);
+        }
+        for q in self.insert {
+            inserted += u64::from(t.insert(q.map(|term| match term {
+                ReplacementTerm::Id(id) => id,
+                ReplacementTerm::Key(i) => keys[i],
+            }))?);
+        }
+        Ok((inserted, deleted))
+    }
 }
 
 /// A background tick may become idle when jobs are disabled or unconfigured.
@@ -2038,10 +2320,29 @@ impl Jobs {
         read: &super::DeliveryReadAccess,
         authorize: impl Fn(Option<(&NamedNode, &[String])>) -> Result<G>,
     ) -> Result<Published> {
+        self.publish_inner(run_id, token, p, caller, read, authorize, None)
+    }
+
+    /// A classification keeps one preparation across its output, digest and
+    /// every attempt to apply the difference. Ordinary publications have none.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_inner<G>(
+        &self,
+        run_id: Uuid,
+        token: &str,
+        p: &Publication,
+        caller: &Caller,
+        read: &super::DeliveryReadAccess,
+        authorize: impl Fn(Option<(&NamedNode, &[String])>) -> Result<G>,
+        preparation: Option<&Preparation>,
+    ) -> Result<Published> {
         let ds = self.main()?;
         self.ensure_epoch()?;
         let _effects = self.runtime().effect_gate.read();
-        let digest = p.digest();
+        let digest = match preparation {
+            Some(prep) => p.classification_digest(prep)?,
+            None => p.digest(),
+        };
         {
             let state = self.published()?;
             let mut l = Ledger::new(&state);
@@ -2050,18 +2351,56 @@ impl Jobs {
                 return self.replay_publication(&mut l, &found, run_id, token, caller, &digest);
             }
         }
-        ds.store().failpoint("jobs-before-publish-writer");
-        let Begun {
-            mut t,
-            settings,
-            base,
-        } = self.begin_cancellable(
-            p.operation,
-            caller.write.clone(),
-            p.message.clone(),
-            None,
-            p.stop.clone(),
-        )?;
+        // A concurrent write to this graph invalidates the prepared difference.
+        // Drop the writer before retrying. Unrelated writes need no new scan.
+        let mut attempts = 0;
+        let (
+            Begun {
+                mut t,
+                settings,
+                base,
+            },
+            replacement,
+        ) = loop {
+            let replacement = if p.replace.is_empty() {
+                None
+            } else {
+                // Check the live ledger between attempts even when the lease
+                // watcher has not polled since the last graph change.
+                let (settings, _) = self.enabled_settings()?;
+                let state = self.published()?;
+                let (_, _, def) =
+                    self.check_lease(&mut Ledger::new(&state), &settings, run_id, token, caller)?;
+                if attempts == MAX_REPLACEMENT_ATTEMPTS {
+                    return Err(Error::Conflict(
+                        "the classification graph changed repeatedly during publication".into(),
+                    ));
+                }
+                attempts += 1;
+                Some(Replacement::prepare(
+                    ds.store().snapshot(),
+                    p,
+                    def.max_output_quads,
+                    preparation.ok_or_else(|| {
+                        Error::invalid("classification replacement needs worker controls")
+                    })?,
+                )?)
+            };
+            ds.store().failpoint("jobs-before-publish-writer");
+            let begun = self.begin_cancellable(
+                p.operation,
+                caller.write.clone(),
+                p.message.clone(),
+                None,
+                p.stop.clone(),
+            )?;
+            if replacement
+                .as_ref()
+                .is_none_or(|r| r.current(begun.t.base()))
+            {
+                break (begun, replacement);
+            }
+        };
         let mut l = Ledger::new(&base);
         if let Some(found) = l.publication(p.operation)? {
             let _authority = authorize(None)?;
@@ -2120,26 +2459,20 @@ impl Jobs {
                 "a publication under a view that protects triples is not supported; the worker needs graph-level grants".into(),
             ));
         }
-        let replaced = p
-            .replace
-            .iter()
-            .map(|g| {
-                NamedNode::new(g.as_str()).map_err(|e| Error::invalid(format!("graph <{g}>: {e}")))
-            })
-            .collect::<Result<Vec<_>>>()?;
         {
             let registry = ds.store().managed_snapshot()?;
-            let graphs = p
-                .insert
-                .iter()
-                .chain(&p.delete)
+            let graphs = replacement
+                .is_none()
+                .then_some(p)
+                .into_iter()
+                .flat_map(|p| p.insert.iter().chain(&p.delete))
                 .map(|q| match &q.graph_name {
                     GraphName::NamedNode(g) => Ok(g),
                     _ => Err(Error::invalid(
                         "a publication's quads lie in named graphs of the definition",
                     )),
                 })
-                .chain(replaced.iter().map(Ok));
+                .chain(replacement.iter().map(|r| Ok(&r.graph)));
             for g in graphs {
                 let g = g?;
                 if !def.graphs.iter().any(|d| d == g.as_str()) {
@@ -2169,7 +2502,9 @@ impl Jobs {
             }
         }
         let mut labels = std::collections::HashMap::new();
-        let (inserted, deleted) = if replaced.is_empty() {
+        let (inserted, deleted) = if let Some(replacement) = replacement {
+            replacement.apply(&mut t, bound)?
+        } else {
             for q in &p.delete {
                 let ids = t.encode_quad(q, &mut labels)?;
                 t.delete(ids)?;
@@ -2179,8 +2514,6 @@ impl Jobs {
                 t.insert(ids)?;
             }
             (p.insert.len() as u64, p.delete.len() as u64)
-        } else {
-            Self::replace_graphs(&mut t, p, &replaced, bound)?
         };
         // A result that changes no quad makes no commit: its record names the head it
         // follows, and its receipt says no commit was made (spec C26 §4.3).
@@ -2244,91 +2577,6 @@ impl Jobs {
             deleted,
             replayed: false,
         })
-    }
-
-    /// Stage a publication that replaces the content of the graphs `replaced` under the
-    /// writer: delete its deletes and every stored quad of those graphs that its inserts
-    /// do not hold, then insert the inserts that the graphs lack. The change is worked out
-    /// before the transaction changes a quad, and a change of more than `bound` quads is
-    /// refused then. The counts of inserted and deleted quads are answered.
-    ///
-    /// The scan and the encoding of the inserts hold the writer for time that grows with
-    /// the size of the graph, which roadmap item 1497 moves off the writer.
-    fn replace_graphs(
-        t: &mut WriteTxn<'_>,
-        p: &Publication,
-        replaced: &[NamedNode],
-        bound: u64,
-    ) -> Result<(u64, u64)> {
-        let past = |count: u64| {
-            Error::invalid(format!(
-                "the result changes {count} quads, more than the definition's {bound}"
-            ))
-        };
-        let stopped = || {
-            p.stop
-                .as_ref()
-                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
-        };
-        let mut labels = std::collections::HashMap::new();
-        let mut kept: std::collections::HashSet<[crate::id::Id; 4]> =
-            std::collections::HashSet::with_capacity(p.insert.len());
-        for (i, q) in p.insert.iter().enumerate() {
-            if i.is_multiple_of(4096) && stopped() {
-                return Err(Error::Cancelled);
-            }
-            kept.insert(t.encode_quad(q, &mut labels)?);
-        }
-        let mut deletes = Vec::with_capacity(p.delete.len());
-        for q in &p.delete {
-            deletes.push(t.encode_quad(q, &mut labels)?);
-        }
-        let mut stale = Vec::new();
-        let mut present = std::collections::HashSet::new();
-        for g in replaced {
-            let pattern = crate::embed::QuadPattern {
-                graph: crate::embed::GraphMatch::Named(oxrdf::NamedOrBlankNode::NamedNode(
-                    g.clone(),
-                )),
-                ..crate::embed::QuadPattern::any()
-            };
-            let mut it = crate::embed::quads_in(t.base().clone(), &pattern);
-            let mut read = 0usize;
-            while let Some(q) = it.next_ids() {
-                let q = q?;
-                read += 1;
-                if read.is_multiple_of(4096) && stopped() {
-                    return Err(Error::Cancelled);
-                }
-                if kept.contains(&q) {
-                    present.insert(q);
-                    continue;
-                }
-                stale.push(q);
-                // a replacement that already deletes more than the bound is refused
-                // without reading the rest of the graph
-                let count = (stale.len() as u64).saturating_add(deletes.len() as u64);
-                if count > bound {
-                    return Err(past(count));
-                }
-            }
-        }
-        let missing: Vec<[crate::id::Id; 4]> =
-            kept.into_iter().filter(|q| !present.contains(q)).collect();
-        let count = (deletes.len() as u64)
-            .saturating_add(stale.len() as u64)
-            .saturating_add(missing.len() as u64);
-        if count > bound {
-            return Err(past(count));
-        }
-        let (mut inserted, mut deleted) = (0u64, 0u64);
-        for q in deletes.into_iter().chain(stale) {
-            deleted += u64::from(t.delete(q)?);
-        }
-        for q in missing {
-            inserted += u64::from(t.insert(q)?);
-        }
-        Ok((inserted, deleted))
     }
 
     /// The original receipt of a completed publication, for the worker that made it:
@@ -2786,4 +3034,103 @@ impl Jobs {
             caller,
         ))
     }
+}
+
+#[cfg(all(test, feature = "ontology"))]
+#[test]
+fn classification_difference_is_invalidated_only_by_its_own_graph_or_generation() {
+    let ds = crate::Dataset::memory();
+    let mut publication = Publication::new(Uuid::new_v4());
+    publication.replace.push("urn:taxonomy".into());
+    let prep = Preparation::for_request(&Default::default()).unwrap();
+    let difference = Replacement::prepare(ds.store().snapshot(), &publication, 1, &prep).unwrap();
+    ds.update("INSERT DATA { GRAPH <urn:other> { <urn:a> <urn:p> <urn:b> } }")
+        .unwrap();
+    assert!(difference.current(&ds.store().snapshot()));
+    ds.update("INSERT DATA { GRAPH <urn:taxonomy> { <urn:a> <urn:p> <urn:b> } }")
+        .unwrap();
+    assert!(!difference.current(&ds.store().snapshot()));
+    let refreshed = Replacement::prepare(ds.store().snapshot(), &publication, 1, &prep).unwrap();
+    assert_eq!(refreshed.delete.len(), 1);
+    assert!(Replacement::prepare(ds.store().snapshot(), &publication, 0, &prep).is_err());
+    ds.store().compact().unwrap();
+    assert!(!refreshed.current(&ds.store().snapshot()));
+}
+
+#[cfg(all(test, feature = "ontology"))]
+#[test]
+fn classification_difference_admits_large_unchanged_graph_and_releases_credit() {
+    let ds = crate::Dataset::memory();
+    let mut p = Publication::new(Uuid::new_v4());
+    p.replace.push("urn:taxonomy".into());
+    let mut body = String::from("INSERT DATA { GRAPH <urn:taxonomy> {");
+    for i in 0..1024 {
+        body.push_str(&format!("<urn:{i}> <urn:p> <urn:o> . "));
+        p.insert.push(Quad::new(
+            NamedNode::new_unchecked(format!("urn:{i}")),
+            NamedNode::new_unchecked("urn:p"),
+            NamedNode::new_unchecked("urn:o"),
+            NamedNode::new_unchecked("urn:taxonomy"),
+        ));
+    }
+    body.push_str("} }");
+    ds.update(&body).unwrap();
+    let snap = ds.store().snapshot();
+    let prepare = |opts: &crate::sparql::QueryOptions| {
+        Replacement::prepare(snap.clone(), &p, 0, &Preparation::for_request(opts)?)
+    };
+    for shared in [false, true] {
+        let pool = crate::sparql::pool::QueryPool::new(if shared { 16 << 10 } else { 64 << 20 });
+        let opts = crate::sparql::QueryOptions {
+            max_memory_bytes: Some(if shared { 64 << 20 } else { 16 << 10 }),
+            pool: Some(pool.clone()),
+            ..Default::default()
+        };
+        assert!(matches!(prepare(&opts), Err(Error::BudgetExceeded(_))));
+        assert_eq!(pool.granted(), 0);
+    }
+    let pool = crate::sparql::pool::QueryPool::new(64 << 20);
+    let opts = crate::sparql::QueryOptions {
+        max_memory_bytes: Some(64 << 20),
+        pool: Some(pool.clone()),
+        ..Default::default()
+    };
+    let change = prepare(&opts).unwrap();
+    assert!(change.insert.is_empty() && change.delete.is_empty());
+    assert!(pool.granted() > 0);
+    drop(change);
+    assert_eq!(pool.granted(), 0);
+
+    // A lease watcher's cancellation is independent of the server stop flag.
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let opts = crate::sparql::QueryOptions {
+        cancellation: Some(crate::task::Cancellation::from_check(move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 64
+        })),
+        ..opts
+    };
+    assert!(matches!(prepare(&opts), Err(Error::Cancelled)));
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn admitted_classification_digest_preserves_publication_replay() {
+    let prep = Preparation::for_request(&Default::default()).unwrap();
+    let mut p = Publication::new(Uuid::new_v4());
+    assert_eq!(p.classification_digest(&prep).unwrap(), p.digest());
+    p.checkpoint = Some(String::new());
+    assert_eq!(p.classification_digest(&prep).unwrap(), p.digest());
+    p.replace.push("urn:taxonomy".into());
+    p.checkpoint = Some(r#"{"commit":17}"#.into());
+    for text in ["z", "a", "é\n\""] {
+        p.insert.push(Quad::new(
+            NamedNode::new_unchecked("urn:c"),
+            NamedNode::new_unchecked("urn:p"),
+            oxrdf::Literal::new_simple_literal(text),
+            NamedNode::new_unchecked("urn:taxonomy"),
+        ));
+    }
+    let initial = prep.used();
+    assert_eq!(p.classification_digest(&prep).unwrap(), p.digest());
+    assert_eq!(prep.used(), initial);
 }

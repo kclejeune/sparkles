@@ -196,6 +196,7 @@ pub const DATASET: FileKind = FileKind {
         11,
         crate::jobs::DELIVERY_READER,
         crate::jobs::ANALYSIS_READER,
+        crate::store::source_manifests::READER,
         crate::format6::READER,
     ],
 };
@@ -406,6 +407,16 @@ pub const ANNOTATIONS: FileKind = FileKind {
     id: "annotations",
     files: "annotations.bin",
     marker: "magic `SPKANNO\\0` with `FORMAT` in its header",
+    class: Class::Primary,
+    writes: 1,
+    reads: &[1],
+};
+
+/// Digest bindings at the source retention boundary.
+pub const CURRENT_SOURCES: FileKind = FileKind {
+    id: "source-current",
+    files: "source-current.json",
+    marker: "`format` of the provenance checkpoint",
     class: Class::Primary,
     writes: 1,
     reads: &[1],
@@ -639,8 +650,8 @@ pub const BACKUP_DEFINITION: FileKind = FileKind {
     files: "definition entries of backup manifests (`views/NAME/view.json`)",
     marker: "`definition.format` of the entry, the version of the definition file",
     class: Class::Archive,
-    writes: 1,
-    reads: &[1],
+    writes: 3,
+    reads: &[1, 3],
 };
 
 /// The features a backup manifest may require in `requires`, which this build reads.
@@ -666,7 +677,7 @@ pub struct DefinitionKind {
     pub dir: &'static str,
     /// The definition file inside each definition's directory.
     pub file: &'static str,
-    /// The version written for a definition that runs.
+    /// The newest version written for a definition that runs.
     pub writes: u32,
     /// The version of a paused definition: the file with a `paused` member, which
     /// releases that do not know pauses refuse.
@@ -674,6 +685,11 @@ pub struct DefinitionKind {
 }
 
 impl DefinitionKind {
+    /// Captures carry running definitions. The legacy pause version is never valid here.
+    pub fn running_format(&self, format: u32) -> bool {
+        format == self.writes || (self.id == "view" && format == crate::incr::views::FORMAT)
+    }
+
     /// The relative path of definition `name`.
     pub fn path(&self, name: &str) -> String {
         format!("{}/{name}/{}", self.dir, self.file)
@@ -699,7 +715,7 @@ pub const DEFINITIONS: &[DefinitionKind] = &[DefinitionKind {
     id: "view",
     dir: "views",
     file: "view.json",
-    writes: 1,
+    writes: 3,
     paused: 2,
 }];
 
@@ -808,6 +824,7 @@ pub const KINDS: &[&FileKind] = &[
     &CHANGE_LOG,
     &ANNOTATIONS,
     &SOURCE_MANIFEST,
+    &CURRENT_SOURCES,
     &LINK,
     &CATALOG,
     &MIGRATION_STATE,
@@ -952,8 +969,8 @@ pub const SETTINGS: &[SettingsFile] = &[
         crate::replication::REPLICATION_FILE,
         crate::replication::REPLICATION_FORMAT_MIXED_INTENT,
     ),
-    // a view's definition, `views/NAME/view.json`: format 2 is a paused one
-    ds("view.json", 2),
+    // Format 2 pauses legacy views. Format 3 carries its own optional pause.
+    ds("view.json", 3),
     named(ds("graphrag/state.json", 3), "version"),
     named(ds("graphrag/ledger.json", 1), "version"),
     // the data directory
@@ -1158,6 +1175,9 @@ fn settings_refusals(dir: &std::path::Path, include_indexes: bool) -> Vec<Error>
             Error::Corrupt(message) => Error::Corrupt(format!("{}: {message}", dir.display())),
             error => error,
         });
+    }
+    if let Err(error) = crate::store::source_manifests::Current::open(dir, u64::MAX) {
+        out.push(error);
     }
     // Check any staged prefix recovery sidecar in this root or branch directory before
     // any startup writer (WAL repair, catalog open, or scratch cleanup) runs.
@@ -1734,7 +1754,7 @@ mod tests {
             crate::incr::persist::INTERNAL_FORMATS
         );
         assert_eq!(
-            crate::incr::views::PAUSED_FORMAT,
+            crate::incr::views::EXTENDED_FORMAT,
             settings_file(crate::incr::views::FILE).unwrap().writes
         );
         assert_eq!(
@@ -1750,9 +1770,9 @@ mod tests {
             assert!(BACKUP_DEFINITION.reads(d.writes), "{}", d.id);
         }
         let v = definition_kind("view").unwrap();
-        assert_eq!(v.writes, crate::incr::views::FORMAT);
+        assert_eq!(v.writes, crate::incr::views::EXTENDED_FORMAT);
         assert_eq!(v.paused, crate::incr::views::PAUSED_FORMAT);
-        assert_eq!(v.format(), v.paused);
+        assert_eq!(v.format(), crate::incr::views::EXTENDED_FORMAT);
         let view = definition_kind("view").unwrap();
         assert_eq!(view.path("sizes"), "views/sizes/view.json");
         assert_eq!(view.name_of("views/sizes/view.json"), Some("sizes"));

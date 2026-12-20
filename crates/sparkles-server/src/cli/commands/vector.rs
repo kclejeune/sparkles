@@ -293,6 +293,9 @@ struct CreateArgs {
     /// cosine (default), dot or euclidean
     #[arg(long)]
     metric: Option<String>,
+    /// HNSW traversal precision. Results are rescored with the original f32 vectors
+    #[arg(long, value_parser = ["f32", "f16", "i8", "sq8", "bq", "pq"], conflicts_with = "no_hnsw")]
+    quantization: Option<String>,
     /// A label of the embedding model
     #[arg(long)]
     model: Option<String>,
@@ -421,6 +424,9 @@ impl CreateArgs {
         if let Some(m) = &self.metric {
             c.metric = sparkles::vector::Metric::parse(m)
                 .with_context(|| format!("--metric {m}: cosine, dot or euclidean"))?;
+        }
+        if let Some(mode) = &self.quantization {
+            c.quantization = serde_json::from_value(serde_json::Value::String(mode.clone()))?;
         }
         c.model = self.model.clone();
         if self.no_hnsw {

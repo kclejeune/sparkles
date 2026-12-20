@@ -120,3 +120,25 @@ fn geo_index_needs_the_feature() {
             .contains("built without GeoSPARQL (cargo feature \"geo\")")
     );
 }
+
+#[test]
+fn serve_registers_grids_before_crs_definitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let grids = dir.path().join("missing-grids");
+    let crs = dir.path().join("missing-definitions");
+    let output = expect(
+        &[
+            "--geo-crs",
+            crs.to_str().unwrap(),
+            "serve",
+            "--geo-grids",
+            grids.to_str().unwrap(),
+        ],
+        1,
+    );
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("--geo-grids") && err.contains("missing-grids"),
+        "{err}"
+    );
+}

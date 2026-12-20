@@ -217,6 +217,10 @@ impl SessionPolicy {
         self.access().read.default_graph()
     }
 
+    pub fn requires_support(&self) -> bool {
+        self.access().read.requires_support()
+    }
+
     pub fn hides_triples(&self) -> bool {
         self.access().hides_triples()
     }
@@ -465,10 +469,29 @@ pub trait ReasoningProvider: Send + Sync {
         let _ = extensions;
         self.rewrite_guarded(query, bound, req)
     }
+
+    /// The effective dataset reads exactly the physical default graph. A
+    /// rewriter may now use its index directly without bypassing FROM, a
+    /// protocol dataset, or a graph restriction.
+    #[doc(hidden)]
+    fn rewrite_on_store_default(
+        &self,
+        query: &spargebra::Query,
+        bound: &[(String, Term)],
+        req: &SessionRequest,
+        extensions: Option<&super::extensions::ExtensionRegistry>,
+    ) -> Result<Option<GuardedRewritten>> {
+        self.rewrite_guarded_with_extensions(query, bound, req, extensions)
+    }
 }
 
 /// The derivations of one query.
 pub trait ReasoningSession: Send {
+    /// Resolve an IRI named only by DESCRIBE, absent from the stored vocabulary.
+    fn description_seed(&self, _term: &Term) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// Whether rules can give facts that match the pattern (`None` is a variable).
     /// Interning a constant may require memory. Return its refusal directly; the
     /// caller stops before preparing demands or checking later patterns.
@@ -565,18 +588,8 @@ impl std::fmt::Debug for dyn ReasoningProvider {
     }
 }
 
-/// Refuse the query forms that query-time reasoning cannot answer in full. A DESCRIBE
-/// reads the facts of the resources it describes outside its WHERE pattern, so no demand
-/// asks for their derived facts, and its answer would leave them out without saying so
-/// (Codex review F17-P1 #8).
-pub fn check_form(q: &spargebra::Query) -> Result<()> {
-    if matches!(q, spargebra::Query::Describe { .. }) {
-        return Err(Error::Unsupported(
-            "DESCRIBE is not supported with reasoning=demand; use CONSTRUCT with the \
-             patterns of the description, or a materialized dataset"
-                .into(),
-        ));
-    }
+/// All query forms support demand reasoning, including DESCRIBE.
+pub fn check_form(_q: &spargebra::Query) -> Result<()> {
     Ok(())
 }
 
@@ -942,6 +955,7 @@ pub(crate) fn apply(
     ctx: &mut Ctx,
     provider: &Arc<dyn ReasoningProvider>,
     pattern: &GraphPattern,
+    describe: bool,
     rewritten: Option<&Rewritten>,
     opts: &QueryOptions,
     dataset: Option<&QueryDataset>,
@@ -951,9 +965,9 @@ pub(crate) fn apply(
 ) -> Result<()> {
     let t0 = Instant::now();
     let mut collect = Collect::default();
-    collect.walk(pattern);
     let auto = provider.auto();
     if let Some(r) = rewritten {
+        collect.walk(pattern);
         // a rewritten pattern reads the stored facts: only the groups the provider left
         // for derivation, and the property paths, which no rewriting covers, are derived
         collect.groups.retain(|g| r.derive.contains(g));
@@ -963,7 +977,7 @@ pub(crate) fn apply(
                 message: w.clone(),
             });
         }
-        if collect.groups.is_empty() && collect.paths.is_empty() {
+        if !describe && collect.groups.is_empty() && collect.paths.is_empty() {
             // nothing to derive: no session starts, and `auto` reads no materialization
             // of another profile (§4.1)
             let materialization = if auto {
@@ -995,6 +1009,10 @@ pub(crate) fn apply(
     } else {
         None
     };
+    // A fresh materialization answering the whole query needs no pattern copies.
+    if rewritten.is_none() && (!execute || reads_all.is_none()) {
+        collect.walk(pattern);
+    }
     apply_derive(
         ctx,
         provider,
@@ -1004,6 +1022,7 @@ pub(crate) fn apply(
         rdfs_skipped,
         execute,
         collect,
+        describe,
         req,
         reads_all,
         rewritten,
@@ -1060,7 +1079,19 @@ pub(crate) fn rewrite(
         .iter()
         .map(|(name, t)| (name.trim_start_matches(['?', '$']).to_string(), t.clone()))
         .collect();
-    provider.rewrite_guarded_with_extensions(query, &bound, &req, ctx.extensions.as_deref())
+    if !ctx.dataset.union_default
+        && !ctx.snap.union_default_graph
+        && ctx
+            .dataset
+            .default
+            .as_deref()
+            .is_none_or(|gs| gs == [Id::DEFAULT_GRAPH])
+        && req.readable.as_ref().is_none_or(|a| a.read.default_graph())
+    {
+        provider.rewrite_on_store_default(query, &bound, &req, ctx.extensions.as_deref())
+    } else {
+        provider.rewrite_guarded_with_extensions(query, &bound, &req, ctx.extensions.as_deref())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1073,6 +1104,7 @@ fn apply_derive(
     rdfs_skipped: bool,
     execute: bool,
     collect: Collect,
+    describe: bool,
     req: SessionRequest,
     reads_all: Option<MaterializedRead>,
     rewritten: Option<&Rewritten>,
@@ -1264,6 +1296,34 @@ fn apply_derive(
             path_demands.push(add(d, &mut demands));
         }
     }
+    // A description reads its resources only after WHERE executes. Prepare
+    // the possible scans now so recursive steps use the very same rule program,
+    // local terms, cancellation and derived-fact budget as the WHERE demands.
+    let mut scans = Vec::new();
+    if describe {
+        for (incoming, predicate) in super::describe::scans(&opts.describe) {
+            let term = predicate.map(|iri| Term::NamedNode(oxrdf::NamedNode::new_unchecked(iri)));
+            if session.intensional(None, term.as_ref(), None)? {
+                let pred = predicate
+                    .map(|iri| ctx.intern_iri_checked(iri))
+                    .transpose()?;
+                let d = Demand {
+                    s: if incoming {
+                        DemandTerm::Var
+                    } else {
+                        DemandTerm::Seeded
+                    },
+                    p: term.map_or(DemandTerm::Var, DemandTerm::Const),
+                    o: if incoming {
+                        DemandTerm::Seeded
+                    } else {
+                        DemandTerm::Var
+                    },
+                };
+                scans.push((incoming, pred, add(d, &mut demands)));
+            }
+        }
+    }
     // EXPLAIN shows the estimates and `auto` chooses by them, so an executed query that
     // reads no materialization leaves them out of its `Derive` nodes
     let estimates = !execute || reads_inferred;
@@ -1395,6 +1455,9 @@ fn apply_derive(
                 None,
                 dec.as_ref(),
             ));
+        }
+        for &(_, _, d) in &scans {
+            nodes.push(node(d, "DESCRIBE", "resource", None, None));
         }
         ctx.reasoning = Some(Arc::new(Applied {
             label,
@@ -1542,7 +1605,20 @@ fn apply_derive(
     }
     ctx.local_facts = view.has_locals();
     ctx.reasoning_memory.append(&mut view.leases);
-    ctx.snap = view.finish();
+    if scans.is_empty() {
+        ctx.snap = view.finish();
+    } else {
+        ctx.snap = view.current();
+        ctx.description = Some(Box::new(Description {
+            active: parking_lot::Mutex::new(Some(DescriptionSession {
+                session,
+                view,
+                scans,
+                millis: 0.0,
+            })),
+            completed: Default::default(),
+        }));
+    }
     ctx.reasoning = Some(Arc::new(Applied {
         label,
         report,
@@ -1709,6 +1785,106 @@ fn seed_values(
             .filter(|id| *id != Id::UNDEF)
             .collect(),
     ))
+}
+
+/// The cursor shares a single session across batches. Release it once the
+/// final resource is described, keeping just the final report on the result.
+pub(super) struct Description {
+    active: parking_lot::Mutex<Option<DescriptionSession>>,
+    pub(super) completed: std::sync::OnceLock<Arc<Applied>>,
+}
+
+impl Description {
+    pub(super) fn scan(&self, ctx: &Ctx, perm: Perm, prefix: &[u64]) -> Result<Arc<Snapshot>> {
+        let mut guard = self.active.lock();
+        let active = guard
+            .as_mut()
+            .ok_or_else(|| Error::invalid("description already finished"))?;
+        let start = Instant::now();
+        let snapshot = active.scan(ctx, perm, prefix)?;
+        active.millis += start.elapsed().as_secs_f64() * 1000.0;
+        Ok(snapshot)
+    }
+
+    pub(super) fn finish(&self, ctx: &Ctx) {
+        let Some(active) = self.active.lock().take() else {
+            return;
+        };
+        let mut result = ctx
+            .reasoning
+            .as_deref()
+            .expect("active demand session")
+            .clone();
+        let report = active.session.report();
+        for warning in &report.warnings {
+            if !result.report.warnings.contains(warning) {
+                ctx.warn(super::ctx::PlanWarning {
+                    code: "reasoning",
+                    message: warning.clone(),
+                });
+            }
+        }
+        for (incoming, _, d) in active.scans {
+            if let Some(r) = report.demands.get(d).filter(|r| r.used) {
+                result.nodes.push(PlanInfo {
+                    operator: "Derive".into(),
+                    description: if incoming {
+                        "DESCRIBE incoming"
+                    } else {
+                        "DESCRIBE outgoing"
+                    }
+                    .into(),
+                    actual_rows: r.derived as i64,
+                    cached: r.cached,
+                    ..Default::default()
+                });
+            }
+        }
+        result.report = report;
+        result.millis += active.millis;
+        let _ = self.completed.set(Arc::new(result));
+    }
+}
+
+struct DescriptionSession {
+    millis: f64,
+    session: Box<dyn ReasoningSession>,
+    view: Overlay,
+    scans: Vec<(bool, Option<Id>, usize)>,
+}
+
+impl DescriptionSession {
+    /// Seed the exact scan the description is about to perform. The overlay
+    /// stays private to the traversal so later cursor batches see the same WHERE.
+    pub(super) fn scan(&mut self, ctx: &Ctx, perm: Perm, prefix: &[u64]) -> Result<Arc<Snapshot>> {
+        let (incoming, target, predicate) = match (perm, prefix) {
+            (Perm::Spo, [s, rest @ ..]) => (false, Id(*s), rest.first().copied().map(Id)),
+            (Perm::Osp, [o]) => (true, Id(*o), None),
+            (Perm::Pos, [p, o]) => (true, Id(*o), Some(Id(*p))),
+            _ => return Ok(self.view.current()),
+        };
+        if let Some(&(_, _, d)) = self
+            .scans
+            .iter()
+            .find(|&&(rev, p, _)| rev == incoming && p == predicate)
+        {
+            let seeds = match self.view.reasoner_ids(&[target]) {
+                Some(ids) => ids,
+                None => {
+                    let Some(term) = ctx.term_checked(target)? else {
+                        return Ok(self.view.current());
+                    };
+                    let Some(id) = self.session.description_seed(&term)? else {
+                        return Ok(self.view.current());
+                    };
+                    vec![id]
+                }
+            };
+            let facts = self.session.derive(vec![(d, seeds)])?;
+            self.view.add(ctx, facts)?;
+        }
+        Ok(self.view.current())
+    }
 }
 
 /// The view of the caller's snapshot with the derived facts in its default graph, and

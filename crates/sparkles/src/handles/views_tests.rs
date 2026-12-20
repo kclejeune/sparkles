@@ -2,10 +2,9 @@ use super::*;
 use crate::incr::LiveOptions;
 use crate::sparql::rdfs::{RdfsOnRead, SchemaSource};
 
-/// With RDFS on read, a view and a live query evaluate the whole query again with
-/// it, so they answer as the query does.
+/// A view and live query compile the same RDFS rewrite as an ordinary read.
 #[test]
-fn rdfs_on_read_views_and_live_queries_recompute() {
+fn rdfs_on_read_views_and_live_queries_compile_the_rewrite() {
     let ds = Dataset::memory();
     ds.update(
         "INSERT DATA { <urn:D> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:C> . \
@@ -14,9 +13,9 @@ fn rdfs_on_read_views_and_live_queries_recompute() {
     .unwrap();
     *ds.state().rdfs.write() = Some(Arc::new(RdfsOnRead::new(SchemaSource::Graph(None))));
     let q = "SELECT ?s WHERE { ?s a <urn:C> }";
-    let v = ds.views().put("v", ViewDef::table(q)).unwrap();
-    assert_eq!(v.evaluation_reason.as_deref(), Some("RDFS on read"));
+    ds.views().put("v", ViewDef::table(q)).unwrap();
     ds.views().wait_built("v", Duration::from_secs(10)).unwrap();
+    assert_eq!(ds.views().get("v").unwrap().evaluation_reason, None);
     assert_eq!(ds.views().read("v").unwrap().rows.len(), 1);
     let live = ds.live(q, &LiveOptions::default()).unwrap();
     let first = live.next_timeout(Duration::from_secs(10));
@@ -565,4 +564,150 @@ fn a_dataset_with_views_reopens_at_once() {
         assert!(v.commit.is_some());
         assert_eq!(ds.views().read("v").unwrap().rows.len(), i + 1);
     }
+}
+
+#[test]
+fn branch_views_follow_main_definitions_and_keep_independent_results() {
+    let main = Dataset::memory();
+    main.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+    let mut def = ViewDef::table("SELECT ?s WHERE { ?s <urn:p> ?o }");
+    def.branches = vec!["main".into(), "dev*".into()];
+    main.views().put("v", def.clone()).unwrap();
+    main.create_branch("dev1", &Default::default()).unwrap();
+    let branch = main.branch("dev1").unwrap();
+    assert_eq!(branch.views().read("v").unwrap().rows.len(), 1);
+    branch
+        .update("INSERT DATA { <urn:new> <urn:p> 2 }")
+        .unwrap();
+    assert_eq!(branch.views().read("v").unwrap().rows.len(), 2);
+    assert_eq!(main.views().read("v").unwrap().rows.len(), 1);
+    assert!(branch.views().delete("v").is_err());
+    def.query = Some("SELECT ?s WHERE { ?s <urn:p> 2 }".into());
+    main.views().put("v", def).unwrap();
+    assert_eq!(branch.views().read("v").unwrap().rows.len(), 1);
+    main.views().delete("v").unwrap();
+    assert!(branch.views().get("v").is_none());
+}
+
+#[test]
+fn branch_views_share_only_the_exact_fork_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = Dataset::open(dir.path()).unwrap();
+    main.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+    let mut def = ViewDef::table("SELECT ?s WHERE { ?s <urn:p> ?o }");
+    def.branches = vec!["*".into()];
+    main.views().put("forked", def).unwrap();
+    assert_eq!(main.views().read("forked").unwrap().rows.len(), 1);
+    main.state().views.checkpoint(main.store());
+    main.create_branch("child", &Default::default()).unwrap();
+    let child = main.branch("child").unwrap();
+    assert_eq!(child.views().read("forked").unwrap().rows.len(), 1);
+    assert_eq!(child.state().views.stats(child.store()).loaded, 1);
+    main.update("INSERT DATA { <urn:main> <urn:p> 2 }").unwrap();
+    child
+        .update("INSERT DATA { <urn:child> <urn:p> 3 }")
+        .unwrap();
+    let read = |ds: &Dataset| {
+        let mut rows = ds.views().read("forked").unwrap().rows;
+        rows.sort_by_key(|(r, _)| r[0].as_ref().unwrap().to_string());
+        rows
+    };
+    assert_ne!(read(&main), read(&child));
+    child.state().views.checkpoint(child.store());
+    assert_eq!(read(&main).len(), 2);
+}
+
+fn branch_with_moved_view(root: &std::path::Path) -> (Dataset, Dataset) {
+    let main = Dataset::open(root).unwrap();
+    main.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+    let mut def = ViewDef::table("SELECT ?s WHERE { ?s <urn:p> ?o }");
+    def.branches = vec!["*".into()];
+    main.views().put("moved", def).unwrap();
+    main.create_branch("child", &Default::default()).unwrap();
+    let child = main.branch("child").unwrap();
+    child.update("INSERT DATA { <urn:c> <urn:p> 2 }").unwrap();
+    assert_eq!(child.views().read("moved").unwrap().rows.len(), 2);
+    (main, child)
+}
+
+#[test]
+fn closing_moved_branch_views_cannot_recreate_a_deleted_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, child) = branch_with_moved_view(dir.path());
+    let root = child.store().root().unwrap().to_path_buf();
+    main.delete_branch("child", true).unwrap();
+    assert!(!root.exists());
+    child.state().views.close(child.store());
+    drop(child);
+    assert!(!root.exists());
+}
+
+#[test]
+fn branch_deletion_fences_inflight_view_checkpoints() {
+    use std::sync::{Mutex, mpsc};
+    let dir = tempfile::tempdir().unwrap();
+    let (main, child) = branch_with_moved_view(dir.path());
+    let root = child.store().root().unwrap().to_path_buf();
+    let (entered, writing) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let timeout = Duration::from_secs(10);
+    child.store().set_failpoint(
+        "view-checkpoint-written",
+        Some(Arc::new(move |_| {
+            entered.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(timeout).unwrap();
+        })),
+    );
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| child.state().views.checkpoint(child.store()));
+        writing.recv_timeout(timeout).unwrap();
+        let (done, deleted) = mpsc::channel();
+        let delete = scope.spawn(move || {
+            main.delete_branch("child", true).unwrap();
+            done.send(()).unwrap();
+        });
+        let blocked = deleted.recv_timeout(Duration::from_millis(100)).is_err();
+        resume.send(()).unwrap();
+        writer.join().unwrap();
+        delete.join().unwrap();
+        assert!(blocked);
+    });
+    child.store().set_failpoint("view-checkpoint-written", None);
+    drop(child);
+    assert!(!root.exists());
+}
+
+#[test]
+fn branch_views_do_not_link_a_rejected_fork_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = Dataset::open(dir.path()).unwrap();
+    main.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+    let mut def = ViewDef::table("SELECT ?s WHERE { ?s <urn:p> ?o }");
+    def.branches = vec!["*".into()];
+    main.views().put("forked", def).unwrap();
+    main.views().read("forked").unwrap();
+    main.state().views.checkpoint(main.store());
+    let source = std::fs::read_dir(dir.path().join("views/forked/main"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = std::fs::read(&source).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&source, bytes).unwrap();
+    main.create_branch("child", &Default::default()).unwrap();
+    let child = main.branch("child").unwrap();
+    assert_eq!(child.views().read("forked").unwrap().rows.len(), 1);
+    assert_eq!(child.state().views.stats(child.store()).loaded, 0);
+    assert!(
+        !child
+            .store()
+            .root()
+            .unwrap()
+            .join("views/forked/main")
+            .join(source.file_name().unwrap())
+            .exists()
+    );
 }

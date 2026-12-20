@@ -3521,9 +3521,8 @@ fn the_pairs_of_a_data_property_disjointness_are_admitted_before_they_are_reserv
     );
     let buf = two * (two - 1) / 2 * pair;
     // the pairs and a range of 60,000 values, whose admission while the pairs live sees
-    // them, so the run is refused at the cap rather than at the Tier D attempt's later
-    // need; the range itself holds more than the build admits for it (roadmap item 1598),
-    // so the bytes live are not bounded by the cap here
+    // them. The range has no fresh classes, so normalization must not clone
+    // its enumeration as a scope key before the checker admits its values.
     let mut values = String::from("DataOneOf(");
     for i in 0..60_000 {
         values.push_str(&format!(" \"{i}\"^^xsd:integer"));
@@ -3552,7 +3551,13 @@ fn the_pairs_of_a_data_property_disjointness_are_admitted_before_they_are_reserv
             }
         };
         let mut sat = fresh(Opts::default());
-        match sat.saturate(&all, None, &l) {
+        let (response, sample) = measure(|| sat.saturate(&all, None, &l));
+        assert!(
+            sample.peak <= held,
+            "{} bytes live under {held}, pool {pool}",
+            sample.peak
+        );
+        match response {
             Ok(out) => {
                 assert!(out.stats.dl_over_budget, "pool {pool}");
                 assert!(

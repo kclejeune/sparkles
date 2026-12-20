@@ -555,6 +555,7 @@ Branch note changes use the existing capture guard for the named branch before
 entering FFI, as deletion and protection already do. An owning caller receives
 `JenaTransactionException` before mutation and keeps its transaction usable. Another
 thread waits for the transaction normally. Bounded subprocess controls cover memory
-and persistent datasets. Nested upstream and unrelated transaction-worker cleanup
-dependencies remain under [F09](../F09-branches-and-merges.md#remaining-binding-transaction-dependencies)
-and roadmap item 754.
+and persistent datasets. Nested upstream fork ancestors, cycle rejection and unrelated transaction-worker
+cleanup dependencies were closed across Rust, Python, Node.js and raw FFI under
+[F09](../F09-branches-and-merges.md#remaining-binding-transaction-dependencies) and
+roadmap item 754 (`bc2f6e0a9`).

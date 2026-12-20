@@ -5751,11 +5751,15 @@ fn normalize_inner(
     }
     // the role axioms first, so that the role box is whole before the class axioms ask
     // which roles are simple
+    let mut budget = PairBudget::new(limit, ax).pooled(it);
     let mut roles = Out::default();
     let mut role_taken = Vec::new();
     for (i, k) in axioms.iter().enumerate() {
         if !Norm::is_role_axiom(k) {
             continue;
+        }
+        if budget.is_bounded() {
+            budget.check(it, it.scope_axiom_growth(k).unwrap_or(usize::MAX))?;
         }
         let scope = Scope::Horn(it.scope_axiom(k));
         it.begin_scope(scope);
@@ -5781,20 +5785,28 @@ fn normalize_inner(
             role_taken.push(i);
         }
     }
-    let mut budget = PairBudget::new(limit, ax).pooled(it);
     if budget.is_bounded() {
         budget.add_accum(roles.bytes());
     }
     // the universal role is its own inverse, also when a class expression here is the
     // first to name it, since the role box is built before the class axioms
-    let names_top = it
+    let mut names_top = it
         .role_id(&RoleName::Object(ObjectProperty::top()))
-        .is_some()
-        || axioms.iter().any(|k| {
-            Axiom::from((*k).clone()).signature().iter().any(|e| {
-                matches!(e, Entity::ObjectProperty(p) if p.as_str() == vocab::OWL_TOP_OBJECT_PROPERTY)
-            })
-        });
+        .is_some();
+    let mut visits = 0usize;
+    for &k in axioms {
+        if names_top {
+            break;
+        }
+        crate::model::visit_axiom_entities(k, &mut |entity| {
+            visits += 1;
+            if visits.is_multiple_of(POLL_WORK) && stop() {
+                return Err(Halt::Stopped);
+            }
+            names_top |= matches!(entity, crate::model::EntityRef::ObjectProperty(p) if p.as_str() == vocab::OWL_TOP_OBJECT_PROPERTY);
+            Ok(())
+        })?;
+    }
     let top_pairs = if names_top { 2usize } else { 0 };
     let base_subs_len = ax
         .role_subs
@@ -5915,9 +5927,15 @@ fn normalize_inner(
         if split.is_some() {
             continue;
         }
-        // the fresh classes of an axiom are those of its last run (roadmap item 753)
-        let scope = Scope::Horn(it.scope_axiom(k));
-        it.begin_scope(scope);
+        // Only fresh classes need the previous run's scope. A data
+        // property range goes straight into the checker without one.
+        if !matches!(k, AxiomKind::DataPropertyRange(..)) {
+            if budget.is_bounded() {
+                budget.check(it, it.scope_axiom_growth(k).unwrap_or(usize::MAX))?;
+            }
+            let scope = Scope::Horn(it.scope_axiom(k));
+            it.begin_scope(scope);
+        }
         let mut n = Norm {
             it,
             rb: Some(&rb),
@@ -8303,6 +8321,44 @@ mod reduction_tests {
             &|| false,
         );
         assert_eq!(refused, Err(Halt::Memory(expected_overlap)));
+    }
+
+    #[test]
+    fn a_wide_epsilon_closure_polls_and_respects_the_remaining_grant() {
+        // Each branch can start the next one. The labelled transition
+        // table of the epsilon-free automaton grows quadratically.
+        let states = 2_000;
+        let nfa = Nfa {
+            states,
+            start: 0,
+            end: states - 1,
+            trans: (0..states - 1)
+                .flat_map(|i| [(i, None, i + 1), (i, Some(i), i + 1)])
+                .collect(),
+        };
+        let room = 512 << 10;
+        let (result, sample) = super::super::numeric::tests::measure(|| {
+            nfa.eps_free_admit(
+                &mut |bytes| {
+                    if bytes > room {
+                        Err(Halt::Memory(bytes))
+                    } else {
+                        Ok(())
+                    }
+                },
+                &|| false,
+            )
+        });
+        assert!(matches!(result, Err(Halt::Memory(n)) if n > room));
+        assert!(sample.peak <= room);
+        let polls = std::cell::Cell::new(0);
+        assert_eq!(
+            nfa.eps_free_admit(&mut |_| Ok(()), &|| {
+                polls.set(polls.get() + 1);
+                polls.get() >= 10
+            }),
+            Err(Halt::Stopped)
+        );
     }
 
     #[test]

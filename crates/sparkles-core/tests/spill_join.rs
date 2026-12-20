@@ -405,7 +405,9 @@ const HEAVY_MEMORY: u64 = 320 << 10;
 /// the three run in parallel.
 fn heavy_key_part(part: usize) {
     let (n, heavy_count, budget) = if part == 0 {
-        (1_500, 1_350, 224 << 10)
+        // At 224 KiB the build fits. Leave room for the partition writers
+        // while still forcing the heavy key through multiple chunks.
+        (1_500, 1_350, 200 << 10)
     } else {
         (3_000, 2_700, HEAVY_MEMORY)
     };

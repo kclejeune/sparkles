@@ -739,6 +739,12 @@ pub(super) fn queries(p: &mut Paths) {
             .accepted("The rebuild's task.", "ViewTask")
             .errors(&[404]);
 
+        GET "/{ds}/live/ws" => "liveQueryWebSocket", "Live queries over WebSocket"
+            .doc("Send JSON with a unique string id and query, optionally after (commit:N) and coalesceMs. Send the id and unsubscribe set to true to stop. Each reply carries id, event (snapshot, diff, reset or error) and data with the same fields as the server-sent event. Only a complete page sequence advances the resume commit. Each subscription uses one live query slot.")
+            .see("live-queries")
+            .resp("101", "Switching to WebSocket.", None)
+            .errors(&[400, 403, 404]);
+
         GET "/{ds}/live" => "liveQuery", "Live query"
             .doc("A SELECT, ASK or CONSTRUCT query that a view could be, as server-sent events: `snapshot` pages of the result, then a `diff` after each commit that changes it, `reset` when the server evaluated the query again, and `error` when the stream ends. Each event's id is a commit.")
             .see("live-queries")

@@ -556,7 +556,10 @@ impl CommunityTools<'_> {
         };
         let r = match &view {
             Some(v) => self.reader_on_evidence(&ds, v.clone(), Some(false), deadline, &ctx)?,
-            None => self.reader(&ds, None, None, Some(false), deadline, &ctx)?,
+            None => match self.server.ask_report_snapshot(&ds) {
+                Some(snap) => self.reader_on(&ds, snap, Some(false), deadline, &ctx)?,
+                None => self.reader(&ds, None, None, Some(false), deadline, &ctx)?,
+            },
         };
         let control = sparkles::task::Control {
             deadline: Some(deadline),

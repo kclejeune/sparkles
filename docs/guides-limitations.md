@@ -30,10 +30,10 @@ This page consolidates the current technical and operational boundaries across a
 
 - Datalog and materialization omit existential heads, standalone `?-` queries, generalized-fact proofs, and custom relations beside included OWL rules.
 - Derived facts write to `urn:x-sparkles:inferred`, and history-less compaction forces a rebuild.
-- The next query rechecks edited OWL 2 QL ontologies, and rewrites past `budget.maxUnion` fall back to demand.
-- [Auto reasoning](API.md#query-time-reasoning) skips cost comparison, while demand reasoning rejects `DESCRIBE`, lacks views, and invalidates its cache per commit under universal rules.
-- Inferred visibility ignores provenance, Query table cells lack **Why?**, `why_empty` omits unbound targets, and witnesses rebuild on reload and may truncate.
-- Only summary and check ontology reads fetch missing `owl:imports`, and reads lack a separate size budget and may delay cancellation on cold caches.
+- Explicit `owl-ql` checks edited terminology at commit, and rewrites past `budget.maxUnion` fall back to demand.
+- [Auto reasoning](API.md#query-time-reasoning) skips cost comparison, while demand reasoning lacks views and invalidates its cache per commit under universal rules.
+- Provenance-aware visibility conservatively hides SWRL-derived facts and skips flattened witnesses whenever any SWRL rule triple is hidden from the caller, and the C25 evidence read contract still hides all materialized inferences under `reviewedOnly`. Query table cells lack **Why?**, `why_empty` omits unbound targets, and witnesses rebuild on reload and may truncate.
+- Only summary and check ontology reads fetch missing `owl:imports`.
 - ROBOT commands omit `--server` and `--prevent-invalid-references true`, and ill-typed literal support is incomplete.
 - Rooted and counting runs can fall back to Horn, and Horn bounds cannot certify modules outside SROIQ(D) tableau limits.
 - Rooted edits and changes to keys, data properties, datatypes, anonymous individuals, or role ranges force full classification rebuilds.
@@ -49,23 +49,23 @@ This page consolidates the current technical and operational boundaries across a
 ## Search and AI
 
 - Entity search builds lazily in memory per branch without `at` or `inferences` support, splitting on spaces, punctuation, camel case, and digits.
-- Full-text search omits `ThaiAnalyzer`, recognizes a subset of Fuseki language tags, uses jieba for `zh-dict`, scores quads with BM25 rather than BM25F, and commits config builds per write.
-- The CLI lacks `--quantization`, HNSW catch-up can rescan rows, and `f16` recall is unmeasured for Euclidean or offset dot-product metrics.
+- Thai segmentation uses ICU and can differ from Java's dictionary. Restricted BM25F searches build a private in-memory index.
+- Large common offsets can erase differences in half precision. Affected builds may retain full precision and use more memory.
 - Unbounded multi-target paths and cycle-closing Yen spurs run one-sided, and weight ratios above 2²⁸ can hide ties.
 - Weighted betweenness requires finite positive weights, write-back lacks deadline and queue ordering, the UI lacks algorithm completion, Sparkles omits openCypher, and Graphalytics covers small BFS, WCC, and PageRank only.
-- `geo-epsg` covers part of EPSG, and the server CLI lacks `--geo-grids DIR`.
+- `geo-epsg` covers part of EPSG. Datum shift grids must be supplied by the operator.
 - GeoSPARQL does not support GML solids, 3D constructions, exact curves, intersection-splitting line unions, or [Jena-compatible geometry mode](COMPARISON.md#geosparql).
 - Homonymous entities can collide in Ask, context chips do not seed entity linking, and pinned saved answers require unrestricted access.
-- Fresh CLI runs rebuild schema context, embedded searches use provider timeouts, and ChatGPT plans cannot replace provider keys.
+- Fresh CLI runs rebuild schema context, background embeddings use provider timeouts, and ChatGPT plans cannot replace provider keys.
 - [Provider benchmarks](benchmarks/natural-language/RESULTS.md#ask-across-providers) omit local models, LC-QuAD 2.0, and Anthropic cache hit rates.
 - Denied admin MCP calls return tool errors without OAuth scope challenges.
 - Memory import skips Cursor SQLite and Copilot Chat, and Sparkles does not ship in-process memory APIs, shape templates, composite tools, framework adapters, or A2A skills.
 - Ingestion does not process images or audio, scanned PDFs require external OCR, and office conversion runs outside the query pool.
 - Spreadsheet IRI suggestions require exact or folded labels, and `confirmTokens` skips extra sheets.
-- Evidence integration with maintained analyses remains open ([read preparation limits](server/README.md#read-view-preparation-limits)).
-- Offline shared-entity replay does not publish results, and the valid-time profile lacks event-time UI controls and C26 expiry job integration.
-- Daily token caps can delay GraphRAG refreshes (marking deferred reports with ended evidence `stale`), per-audience configuration is absent, and auto-routing can send global questions to local Ask ([study](benchmarks/natural-language/RESULTS.md#global-answering)).
-- Operators register `quads` and `classify` durable jobs only (Git sync submits imports), and bindings, MCP, and the UI lack job handles.
+- Maintained analyses run full recomputation over C26 `analysis` jobs, while Phase 3 incremental maintenance over F13, C27 expiry job fencing, configurable auto-refresh quotas, and redacted orphaned-UUID listings remain open ([read preparation limits](server/README.md#read-view-preparation-limits)).
+- Managed shared-entity resolution runs over live C25, C27, C26, and F22 records, while offline replay does not publish results. The valid-time profile lacks event-time UI controls, C26 expiry job integration, and binding parity.
+- Daily token caps can delay GraphRAG refreshes and mark deferred reports with ended evidence `stale`. Per-audience configuration is absent, and auto-routing can send global questions to local Ask ([study](benchmarks/natural-language/RESULTS.md#global-answering)).
+- Operators register `quads`, `classify`, and `analysis` durable jobs alongside Git sync imports, while batch jobs, language bindings, MCP, and the UI lack job handles.
 
 ## Libraries, server and operations
 

@@ -1613,6 +1613,8 @@ async fn server_info_lists_the_limits() {
             "updateTimeoutSeconds": 0.0,
             "maxTimeoutSeconds": 1800.0,
             "queryMemoryBytes": 8u64 << 30,
+            "classifyMemoryBytes": 8u64 << 30,
+            "maxOntologyTriples": 5_000_000,
             "maxResultBytes": 0,
             "maxExportBytes": 0,
             "maxRows": 200_000_000,

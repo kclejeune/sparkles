@@ -14,7 +14,7 @@ Each validation layer fits a different point in the data lifecycle, from ad-hoc 
 |---|---|---|
 | **Ad-hoc validation** | `POST /{ds}/shacl`, `POST /{ds}/shex`, `sparkles shacl\|shex validate` | Runs on-demand reports over asserted data and materialized inferences without blocking writes. |
 | **Write-time commit guard** | `sparkles settings validation set`, `PUT /$/validation/{ds}`, `serve --validate` | Checks every candidate commit incrementally in `reject` or `warn` mode, with optional `--grandfather` baselines. |
-| **Protected-branch gate suite** | `sparkles::gate` and branch protection settings | Enforces pinned SHACL shapes, ShEx schemas, and SPARQL checks under finite budgets before branch merges. |
+| **Protected-branch gate suite** | `sparkles::gate` and branch protection settings | Enforces pinned SHACL shapes, ShEx schemas, SPARQL checks, and `chk:UnsatisfiableClassesCheck` OWL checks under finite budgets before branch merges. |
 
 ## SHACL
 
@@ -106,9 +106,10 @@ pair once per reader and checks the forward and reverse offsets before allocatio
 
 ## Gate suite validation
 
-`sparkles::gate` validates candidate branch changes against pinned or inline SHACL shapes, ShEx schemas, and standalone SPARQL checks ([API.md](../API.md#required-gate-suites)).
+`sparkles::gate` validates candidate branch changes against pinned or inline SHACL shapes, ShEx schemas, standalone SPARQL checks, and `chk:UnsatisfiableClassesCheck` OWL terminology checks ([API.md](../API.md#required-gate-suites)).
 
 - Embedded SHACL queries read only the candidate default graph (refusing `GRAPH`, `FROM`, `FROM NAMED`, and `SERVICE`), and gate ShEx refuses `SERVICE`, semantic actions, and fixed blank-node selectors.
+- `chk:UnsatisfiableClassesCheck` runs through the gate entry point over the fail-closed OWL terminology reader, refusing unmapped structural constructors and normalizing repeated operands uniformly.
 - Protected branches require pinned suites under the writer lock and finite budgets unless an admin overrides exact branch heads. Gate runs enforce the earliest deadline across all phases, bound rows, memory, and diagnostics, exclude inferences on asserted-only checks, and record a merge-commit run receipt marked stale when the suite, shapes, or queries change.
 
 ## Schema discovery and drafted shapes

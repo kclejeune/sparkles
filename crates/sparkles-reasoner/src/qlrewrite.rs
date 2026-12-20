@@ -1265,10 +1265,15 @@ pub(crate) struct FallbackRules {
     /// the rule text, which the digest of the program's tables names
     pub(crate) text: String,
     pub(crate) rules: Vec<crate::parser::Rule>,
+    bytes: usize,
 }
 
 impl FallbackRules {
-    fn of(t: &Tbox) -> FallbackRules {
+    fn of(
+        t: &Tbox,
+        held: &mut crate::budget::Held,
+        stop: &dyn Fn() -> Result<()>,
+    ) -> Result<FallbackRules> {
         let name = |s: u32| t.names.get(s as usize).and_then(|n| n.as_deref());
         let mut lines: Vec<String> = Vec::new();
         for (sup, subs) in &t.concepts {
@@ -1304,6 +1309,72 @@ impl FallbackRules {
                 });
             }
         }
+        // Compute the schema over accepted edges only. A generic transitivity
+        // rule over the store would also take edges rejected by the QL reader.
+        // A subrole of an inverse contributes a range instead of a domain.
+        let mut seen = FxHashSet::default();
+        let mut todo = Vec::new();
+        for root in t
+            .concepts
+            .keys()
+            .filter(|b| matches!(b, Basic::Class(_)))
+            .copied()
+            .chain(
+                t.roles
+                    .keys()
+                    .map(|&p| Basic::Exists(Role { p, inv: false })),
+            )
+        {
+            stop()?;
+            let (Basic::Class(id) | Basic::Exists(Role { p: id, .. })) = root else {
+                unreachable!()
+            };
+            let Some(target) = name(id) else { continue };
+            seen.clear();
+            todo.clear();
+            todo.push(root);
+            while let Some(b) = todo.pop() {
+                stop()?;
+                if !seen.insert(b) {
+                    continue;
+                }
+                if b != root {
+                    let edge = match (root, b) {
+                        (Basic::Class(_), Basic::Class(c)) => Some((c, RDFS_SUB_CLASS_OF)),
+                        (Basic::Class(_), Basic::Exists(Role { p, inv })) => {
+                            Some((p, if inv { RDFS_RANGE } else { RDFS_DOMAIN }))
+                        }
+                        (Basic::Exists(_), Basic::Exists(Role { p, inv: false })) => {
+                            Some((p, RDFS_SUB_PROPERTY_OF))
+                        }
+                        _ => None,
+                    };
+                    if let Some((id, pred)) = edge
+                        && let Some(source) = name(id)
+                    {
+                        held.try_grow(
+                            FALLBACK_RULE_BYTES
+                                .saturating_add((source.len() + target.len()).saturating_mul(4)),
+                        )
+                        .map_err(|e| crate::query::memory_error(e, "OWL QL schema closure"))?;
+                        lines.push(format!("-> (<{source}> <{pred}> <{target}>)"));
+                    }
+                }
+                if matches!(root, Basic::Class(_))
+                    && let Some(subs) = t.concepts.get(&b)
+                {
+                    todo.extend(subs.iter().copied());
+                }
+                if let Basic::Exists(r) = b
+                    && let Some(subs) = t.roles.get(&r.p)
+                {
+                    todo.extend(
+                        subs.iter()
+                            .map(|&q| Basic::Exists(if r.inv { q.inverse() } else { q })),
+                    );
+                }
+            }
+        }
         lines.sort_unstable();
         lines.dedup();
         let mut text = String::new();
@@ -1311,8 +1382,13 @@ impl FallbackRules {
             text.push_str(&format!("[ql{i}: {l}]\n"));
         }
         // the IRIs come from the parsed ontology and the rules use only parsed syntax
-        let rules = crate::parser::parse_rules(&text).unwrap_or_default();
-        FallbackRules { text, rules }
+        let rules = crate::parser::parse_rules(&text)
+            .map_err(|e| sparkles_core::Error::invalid(format!("OWL QL fallback program: {e}")))?;
+        Ok(FallbackRules {
+            text,
+            rules,
+            bytes: held.bytes(),
+        })
     }
 }
 
@@ -1325,11 +1401,33 @@ impl Tbox {
         inclusions.saturating_mul(FALLBACK_RULE_BYTES)
     }
 
-    /// The rules of the fallback program, made once per TBox.
-    pub(crate) fn fallback_rules(&self) -> Arc<FallbackRules> {
-        self.fallback
-            .get_or_init(|| Arc::new(FallbackRules::of(self)))
-            .clone()
+    /// Charge the transitive edges as discovered, and the same amount on
+    /// cache hits. Concurrent first readers never wait behind a cancelled build.
+    pub(crate) fn fallback_charged(
+        &self,
+        budget: &Arc<crate::budget::Budget>,
+        stop: &dyn Fn() -> Result<()>,
+    ) -> Result<(Arc<FallbackRules>, crate::budget::Held)> {
+        let bytes = self
+            .fallback
+            .get()
+            .map_or_else(|| self.fallback_bytes(), |f| f.bytes);
+        let mut held = crate::budget::Held::try_new(budget, bytes)
+            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL fallback rules"))?;
+        if let Some(f) = self.fallback.get() {
+            held.try_set(f.bytes)
+                .map_err(|e| crate::query::memory_error(e, "OWL QL schema closure"))?;
+            return Ok((f.clone(), held));
+        }
+        let built = Arc::new(FallbackRules::of(self, &mut held, stop)?);
+        Ok((self.fallback.get_or_init(|| built).clone(), held))
+    }
+
+    #[cfg(test)]
+    fn fallback_rules(&self) -> Arc<FallbackRules> {
+        self.fallback_charged(&crate::budget::Budget::new(None), &|| Ok(()))
+            .unwrap()
+            .0
     }
 }
 
@@ -1625,11 +1723,122 @@ fn read_in(patterns: Vec<TriplePattern>, graphs: &[NamedNode]) -> GraphPattern {
         .expect("a pattern")
 }
 
+/// Skip a whole subject or object prefix after its first qualifying edge.
+/// Only use VALUES for a bounded set of IRIs. A blank node cannot be named
+/// there, and a large set is better left to the streaming algebra.
+fn indexed_individuals(
+    x: &Variable,
+    snap: &Snapshot,
+    rw: &mut Rewriter<'_>,
+) -> Result<Option<GraphPattern>> {
+    use crate::budget::Held;
+    use sparkles_core::store::TermKind;
+    const MAX_ROWS: usize = 4096;
+    let mut scratch = Held::new(&rw.budget);
+    let mut output = Held::new(&rw.budget);
+    let mut allowed = FxHashSet::default();
+    let mut bytes = 0;
+    admit_hashset_insert(&mut allowed, Id::DEFAULT_GRAPH.0, &mut scratch, &mut bytes)?;
+    for g in rw.graphs {
+        (rw.stop)()?;
+        if let Some(id) = snap.lookup_iri(g.as_str()) {
+            admit_hashset_insert(&mut allowed, id.0, &mut scratch, &mut bytes)?;
+        }
+    }
+    let decode = |id, held: &mut Held| {
+        crate::router::decode_term_admitted(snap, Id(id), 1, held, &|| {
+            (rw.stop)().map_err(anyhow::Error::new)
+        })
+        .map_err(|e| crate::query::session_compile_error(e, "the OWL QL individuals"))
+    };
+    let ordinary = |iri: &str| ![OWL, RDF, RDFS].iter().any(|ns| iri.starts_with(ns));
+    let ty = snap.lookup_iri(RDF_TYPE);
+    let mut rows = Vec::new();
+    let mut seen = FxHashSet::default();
+    let (mut seen_bytes, mut row_bytes) = (0, 0);
+    for perm in [Perm::Spo, Perm::Ops] {
+        let mut lo = [0; 4];
+        loop {
+            (rw.stop)()?;
+            let mut first = None;
+            snap.scan_between_checked(perm, lo, [u64::MAX; 4], rw.stop, |c| {
+                first = match c {
+                    Chunk::Row(k) => Some(k),
+                    Chunk::Block(b, s, e) => (s < e).then(|| b.key(s)),
+                };
+                Ok(first.is_none())
+            })?;
+            let Some([v, p, t, g]) = first else { break };
+            let next = |v: u64| v.saturating_add(1);
+            lo = [next(v), 0, 0, 0];
+            if seen.contains(&v) || snap.term_kind(Id(v)) == TermKind::Literal {
+                continue;
+            }
+            let mut tmp = Held::new(&rw.budget);
+            if Some(Id(p)) == ty {
+                if perm == Perm::Ops {
+                    lo = [v, next(p), 0, 0];
+                    continue;
+                }
+                let Some(Term::NamedNode(c)) = decode(t, &mut tmp)? else {
+                    return Ok(None);
+                };
+                if !ordinary(c.as_str()) && !matches!(c.as_str(), OWL_THING | OWL_NAMED_INDIVIDUAL)
+                {
+                    lo = [v, p, next(t), 0];
+                    continue;
+                }
+            } else if !matches!(decode(p, &mut tmp)?, Some(Term::NamedNode(n)) if ordinary(n.as_str()))
+            {
+                lo = [v, next(p), 0, 0];
+                continue;
+            }
+            if !allowed.contains(&g) {
+                lo = [v, p, t, next(g)];
+                continue;
+            }
+            if rows.len() == MAX_ROWS || snap.term_kind(Id(v)) != TermKind::Iri {
+                return Ok(None);
+            }
+            admit_hashset_insert(&mut seen, v, &mut scratch, &mut seen_bytes)?;
+            let Some(Term::NamedNode(n)) = decode(v, &mut output)? else {
+                return Ok(None);
+            };
+            output
+                .try_grow(size_of::<Option<GroundTerm>>())
+                .map_err(|e| crate::query::memory_error(e, "the OWL QL individuals"))?;
+            admit_vec_push(
+                &mut rows,
+                vec![Some(GroundTerm::NamedNode(n))],
+                &mut output,
+                &mut row_bytes,
+            )?;
+        }
+    }
+    rw.emitted_held
+        .try_merge(&mut output)
+        .map_err(|e| crate::query::memory_error(e, "the OWL QL individuals"))?;
+    Ok(Some(GraphPattern::Values {
+        variables: vec![x.clone()],
+        bindings: rows,
+    }))
+}
+
 /// The individuals of the stored facts, each once, as `x`: the subjects and the objects
 /// other than literals of the triples whose property is outside the RDF, RDFS and OWL
 /// vocabularies, and the members of the classes outside them, of `owl:Thing` and of
 /// `owl:NamedIndividual`.
-fn individuals(x: &Variable, bgp: &Bgp<'_>, rw: &mut Rewriter<'_>) -> GraphPattern {
+fn individuals(x: &Variable, bgp: &Bgp<'_>, rw: &mut Rewriter<'_>) -> Result<GraphPattern> {
+    if rw.store_default
+        && let Some(snap) = rw.snap
+        && let Some(pattern) = indexed_individuals(x, snap, rw)?
+    {
+        return Ok(pattern);
+    }
+    Ok(scan_individuals(x, bgp, rw))
+}
+
+fn scan_individuals(x: &Variable, bgp: &Bgp<'_>, rw: &mut Rewriter<'_>) -> GraphPattern {
     let graphs = rw.graphs;
     let (p, o, s, c) = (
         rw.fresh_var(),
@@ -1930,26 +2139,24 @@ pub(crate) fn tbox_charged(
         .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL axioms"))?;
     let _held = t.build_held.take().expect("admitted TBox build");
     let t = Arc::new(t);
-    if replaced {
-        if t.outside_count > 0 {
-            tracing::warn!(
-                target: "sparkles_reasoner::owl_ql",
-                commit = snap.commit,
-                outside = t.outside_count,
-                "the ontology changed: {} axioms are outside OWL 2 QL and the rewriting \
-                 ignores them{}",
-                t.outside_count,
-                t.outside.first().map(|m| format!(", such as: {m}")).unwrap_or_default()
-            );
-        } else {
-            tracing::info!(
-                target: "sparkles_reasoner::owl_ql",
-                commit = snap.commit,
-                axioms = t.axioms,
-                "the ontology changed: its {} axioms are in OWL 2 QL",
-                t.axioms
-            );
-        }
+    if t.outside_count > 0 {
+        tracing::warn!(
+            target: "sparkles_reasoner::owl_ql",
+            commit = snap.commit,
+            outside = t.outside_count,
+            "{} axioms are outside OWL 2 QL and the rewriting \
+             ignores them{}",
+            t.outside_count,
+            t.outside.first().map(|m| format!(", such as: {m}")).unwrap_or_default()
+        );
+    } else if replaced {
+        tracing::info!(
+            target: "sparkles_reasoner::owl_ql",
+            commit = snap.commit,
+            axioms = t.axioms,
+            "the ontology changed: its {} axioms are in OWL 2 QL",
+            t.axioms
+        );
     }
     if cacheable {
         let _key = crate::budget::Held::try_new_exact(
@@ -4108,6 +4315,7 @@ struct Rewriter<'a> {
     /// the snapshot whose statistics choose how rows left to unnamed individuals are
     /// checked, when the caller gives one
     snap: Option<&'a Snapshot>,
+    store_default: bool,
     /// the query's memory budget, declared last so buffers and `Held` drop before parent credit returns
     budget: Arc<crate::budget::Budget>,
 }
@@ -4502,7 +4710,7 @@ impl Rewriter<'_> {
                     // other individual atom in a branch
                     Atom::Top(T::Var(v)) => {
                         let x = names[v as usize].clone();
-                        tops.push(individuals(&x, &bgp, self));
+                        tops.push(individuals(&x, &bgp, self)?);
                         continue;
                     }
                     Atom::Top(_) => continue,
@@ -5292,7 +5500,7 @@ fn mentioned_pattern(gp: &GraphPattern, out: &mut FxHashSet<String>) {
 /// `query` rewritten under `tbox`, with at most `max_union` branches per basic graph
 /// pattern. A pattern that no inclusion changes stays as it is, and the result's
 /// `derive` lists the patterns left for the `owl-rl` demand program. `None` for a
-/// DESCRIBE, which query-time reasoning refuses before it rewrites.
+/// DESCRIBE, whose traversal uses the demand program.
 pub fn rewrite_query(
     query: &Query,
     bound: &[(String, Term)],
@@ -5402,6 +5610,24 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
     snap: Option<&Snapshot>,
     stop: &dyn Fn() -> Result<()>,
 ) -> Result<Option<GuardedRewritten>> {
+    rewrite_scoped(
+        query, bound, tbox, graphs, max_union, budget, extensions, snap, false, stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rewrite_scoped(
+    query: &Query,
+    bound: &[(String, Term)],
+    tbox: &Tbox,
+    graphs: &[NamedNode],
+    max_union: usize,
+    budget: &Arc<crate::budget::Budget>,
+    extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
+    snap: Option<&Snapshot>,
+    store_default: bool,
+    stop: &dyn Fn() -> Result<()>,
+) -> Result<Option<GuardedRewritten>> {
     use std::fmt;
     use std::mem::size_of;
 
@@ -5420,9 +5646,6 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
         }
     }
 
-    if matches!(query, Query::Describe { .. }) {
-        return Ok(None);
-    }
     stop()?;
     let overflow = |_| sparkles_core::Error::invalid("OWL 2 QL algebra size overflow");
     let memory_error = |e| crate::query::memory_error(e, "the OWL 2 QL rewriting");
@@ -5498,6 +5721,7 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
         warnings: tbox.warnings(),
         emitted_held,
         snap,
+        store_default,
         budget: budget.clone(),
     };
     // the variables the result reads: those a SELECT projects, which its projection
@@ -5556,8 +5780,17 @@ pub(crate) fn rewrite_query_in_budget_with_extensions(
                 base_iri: base_iri.clone(),
             }
         }
-        // query-time reasoning refuses DESCRIBE before it rewrites
-        Query::Describe { .. } => return Ok(None),
+        // Rewrite resource selection just as for SELECT. The core still
+        // requests the actual traversal edges from the demand session.
+        Query::Describe {
+            dataset,
+            pattern,
+            base_iri,
+        } => Query::Describe {
+            dataset: dataset.clone(),
+            pattern: rewrite(pattern, Needed::everything(), &mut rw)?,
+            base_iri: base_iri.clone(),
+        },
     };
     let memory_guard = (rw.emitted_held.bytes() > 0)
         .then(|| Arc::new(rw.emitted_held) as Arc<dyn std::any::Any + Send + Sync>);

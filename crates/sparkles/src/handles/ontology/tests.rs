@@ -4226,3 +4226,92 @@ fn classification_is_rooted_by_default() {
             .is_subclass(&Class::new(ex("K")), &Class::new(ex("Ans")))
     );
 }
+
+#[test]
+fn ontology_size_limits_cold_and_cached_reads_and_honours_composed_cancellation() {
+    let ds = dataset(":A a owl:Class . :B a owl:Class .");
+    let req = OntologyRequest::default();
+    let mut options = opts();
+    for cached in [false, true] {
+        options.max_ontology_triples = Some(1);
+        assert!(
+            matches!(ds.ontology().open(&req, &options), Err(Error::Component(e)) if e.code == "ontology-size")
+        );
+        options.max_ontology_triples = Some(2);
+        assert_eq!(ds.ontology().open(&req, &options).unwrap().cached, cached);
+    }
+    options.cancellation = Some(crate::task::Cancellation::from_check(|| true));
+    assert!(matches!(
+        ds.ontology().open(&req, &options),
+        Err(Error::Cancelled)
+    ));
+    let historical = OntologyRequest {
+        at: Some(At::Head),
+        ..req
+    };
+    assert!(matches!(
+        ds.ontology().open(&historical, &options),
+        Err(Error::Cancelled)
+    ));
+}
+
+#[test]
+fn ontology_mask_obeys_the_request_budget_and_live_controls() {
+    let ds = dataset(":A a owl:Class . :a :p :b .");
+    let req = OntologyRequest::default();
+    let mut options = hiding(&ex("p"));
+    let pool = crate::sparql::pool::QueryPool::new(64 << 20);
+    options.pool = Some(pool.clone());
+    let opened = ds.ontology().open(&req, &options).unwrap();
+    assert!(opened.snapshot.has_mask());
+    assert!(opened.inner.prepared.is_some());
+    assert!(pool.granted() > 0);
+    drop(opened);
+    assert_eq!(pool.granted(), 0);
+
+    // The request can afford the data, but cannot retain a large read policy.
+    let mut tight = hiding(&ex(&"x".repeat(256 * 1024)));
+    tight.max_memory_bytes = Some(128 * 1024);
+    assert!(matches!(
+        ds.ontology().open(&req, &tight),
+        Err(Error::BudgetExceeded(_))
+    ));
+    tight.graphs = None;
+    ds.ontology().open(&req, &tight).unwrap();
+
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    options.cancellation = Some(crate::task::Cancellation::from_check(move || {
+        polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 3
+    }));
+    assert!(matches!(
+        read_view(&ds.store().snapshot(), &mut options),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(pool.granted(), 0);
+    options.cancellation = None;
+    options.deadline = Some(Instant::now());
+    assert!(matches!(
+        ds.ontology().open(&req, &options),
+        Err(Error::Timeout)
+    ));
+}
+
+#[test]
+fn terminology_gate_streams_mapped_assertions_without_retaining_witnesses() {
+    let mut body = String::from(":A a owl:Class . ");
+    for i in 0..4096 {
+        body.push_str(&format!(":x{i} a :A . "));
+    }
+    let ds = dataset(&body);
+    let opened = ds
+        .ontology()
+        .open(&OntologyRequest::default(), &opts())
+        .unwrap();
+    // Isolate the classification budget from the initial graph read.
+    let options = QueryOptions {
+        max_memory_bytes: Some(512 * 1024),
+        ..opts()
+    };
+    let work = classify::file_working(&options);
+    classify::check_terminology(&opened, &options, &work).unwrap();
+}

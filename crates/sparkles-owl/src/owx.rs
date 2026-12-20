@@ -1582,6 +1582,7 @@ impl<'a> XmlReader<'a> {
                     return Err(self.err(format!("empty <{name}>")));
                 }
                 let mut rs = BTreeSet::new();
+                let mut written = 0;
                 loop {
                     match self.next_non_ws_event()? {
                         Event::End(e) if e == name => break,
@@ -1590,10 +1591,17 @@ impl<'a> XmlReader<'a> {
                             attrs: a,
                             empty: e,
                         } => {
+                            written += 1;
                             rs.insert(self.parse_data_range(&n, &a, e)?);
                         }
                         ev => return Err(self.err(format!("unexpected {ev:?} in <{name}>"))),
                     }
+                }
+                if written < 2 {
+                    return Err(self.err(format!("<{name}> needs at least 2 operands")));
+                }
+                if rs.len() == 1 {
+                    return Ok(rs.pop_first().unwrap());
                 }
                 if name == "DataIntersectionOf" {
                     Ok(DataRange::IntersectionOf(rs))
@@ -1718,6 +1726,7 @@ impl<'a> XmlReader<'a> {
                     return Err(self.err(format!("empty <{name}>")));
                 }
                 let mut cs = BTreeSet::new();
+                let mut written = 0;
                 loop {
                     match self.next_non_ws_event()? {
                         Event::End(e) if e == name => break,
@@ -1726,10 +1735,17 @@ impl<'a> XmlReader<'a> {
                             attrs: a,
                             empty: e,
                         } => {
+                            written += 1;
                             cs.insert(self.parse_class_expression(&n, &a, e)?);
                         }
                         ev => return Err(self.err(format!("unexpected {ev:?} in <{name}>"))),
                     }
+                }
+                if written < 2 {
+                    return Err(self.err(format!("<{name}> needs at least 2 operands")));
+                }
+                if cs.len() == 1 {
+                    return Ok(cs.pop_first().unwrap());
                 }
                 if name == "ObjectIntersectionOf" {
                     Ok(C::ObjectIntersectionOf(cs))

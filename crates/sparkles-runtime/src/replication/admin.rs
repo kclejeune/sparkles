@@ -622,6 +622,7 @@ fn is_dataset_read_route(
         | "/{ds}/history"
         | "/{ds}/geo"
         | "/{ds}/live"
+        | "/{ds}/live/ws"
         | "/{ds}/prefixes"
         | "/{ds}/sources"
         | "/{ds}/graphql/schema"

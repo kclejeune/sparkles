@@ -118,7 +118,8 @@ pub fn valid_blob_id(s: &str) -> bool {
 }
 
 /// Files at the database root that a backup may hold.
-pub const ROOT_FILES: [&str; 27] = [
+pub const ROOT_FILES: [&str; 28] = [
+    sparkles_core::store::source_manifests::CURRENT,
     "CURRENT",
     "dataset.json",
     "commits.bin",
@@ -488,6 +489,9 @@ mod tests {
         for ok in [
             "CURRENT",
             "commits.bin",
+            "source-current.json",
+            "source-manifests/0.json",
+            "source-manifests/135.json",
             "validation-shapes.ttl",
             "validation-schema.shex",
             "validation-schema.json",
@@ -510,6 +514,9 @@ mod tests {
             "text/meta.json",
             "history.json",
             "CURRENT/x",
+            "source-manifests/00.json",
+            ".source-credentials/token.bearer",
+            ".source-partials/download.part",
         ] {
             assert!(!valid_backup_path(bad), "{bad}");
         }

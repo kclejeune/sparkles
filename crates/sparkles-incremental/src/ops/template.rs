@@ -33,6 +33,7 @@ pub struct Template {
     pub triples: Vec<[TSlot; 3]>,
     /// what blank node hashes start from, so that two views mint different nodes
     pub seed: String,
+    pub graph_name: Option<String>,
     /// each solution's count, when the template has blank nodes
     pub counts: ZSet,
 }
@@ -117,8 +118,15 @@ impl Template {
                         TSlot::Blank(label) => match minted.iter().find(|m| &m.0 == label) {
                             Some(m) => m.1,
                             None => {
-                                let b =
-                                    Term::BlankNode(skolem(&self.seed, label, keys, occurrence));
+                                let b = if let Some(name) = &self.graph_name {
+                                    let hash = skolem(name, label, keys, None);
+                                    Term::NamedNode(oxrdf::NamedNode::new_unchecked(format!(
+                                        "urn:x-sparkles:view:{name}:{}",
+                                        hash.as_str()
+                                    )))
+                                } else {
+                                    Term::BlankNode(skolem(&self.seed, label, keys, occurrence))
+                                };
                                 let i = p.intern(&b);
                                 minted.push((label.clone(), i));
                                 i
@@ -152,6 +160,16 @@ impl Template {
         let mut out = AChanges::new();
         for (row, w, a) in c {
             p.tick()?;
+            if blanks && self.graph_name.is_some() {
+                let keys: Vec<_> = row
+                    .iter()
+                    .map(|&i| p.terms.key(&p.new, i).unwrap_or_default())
+                    .collect();
+                let mut triples = Vec::new();
+                self.emit(p, &row, &keys, None, w, &mut triples);
+                out.extend(triples.into_iter().map(|(row, w)| (row, w, a.clone())));
+                continue;
+            }
             if blanks {
                 // each occurrence's triples count one derivation, and the first
                 // occurrence's carry the solution's other derivations, so the triples of
@@ -260,6 +278,7 @@ mod tests {
                 TSlot::Var(Some(0)),
             ]],
             seed: String::new(),
+            graph_name: None,
             counts: ZSet::new(),
         };
         let mut terms = Terms::default();

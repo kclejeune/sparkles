@@ -214,7 +214,26 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
         *"kind": const_val("import-lock"),
         *"format": fmt1(),
         *"root": pin_digest.clone(),
-        *"imports": array(pin_digest),
+        *"imports": array(pin_digest.clone()),
+    }};
+    put_closed! { put, "VocabularyLockProposalResult" => {
+        *"branch": string(),
+        *"id": string(),
+        *"graph": string(),
+        *"receipt": sref("Receipt"),
+        *"proposal": closed_schema! {
+            *"format": fmt1(),
+            *"kind": const_val("vocabulary-lock-proposal"),
+            *"base": sref("SourceImportLock"),
+            *"proposed": sref("SourceImportLock"),
+            *"added": array(pin_digest.clone()),
+            *"removed": array(pin_digest),
+            *"gates": closed_schema! {
+                *"lockVerified": boolean(),
+                *"termsAccepted": boolean(),
+                *"redistribution": string_enum(&["allow", "warn", "refuse"]),
+            },
+        },
     }};
     put_closed! { put, "SourceLoadManifest" => {
         *"kind": const_val("load-manifest"),

@@ -982,6 +982,68 @@ fn automatic_select_reports_the_cursor_timing() {
     assert!(e.timing.total_ms > 0.0, "{:?}", e.timing);
 }
 
+#[test]
+fn automatic_scan_streams_distinct_terms_under_two_mib() {
+    const ROWS: usize = 150_000;
+    // Match Jena's default term cache and its first and subsequent wire requests.
+    let ds = FfiDataset::memory(DatasetOptions {
+        term_cache_size: 262_144,
+        ..opts(BlankNodeMode::Dataset)
+    });
+    let data = (0..ROWS)
+        .map(|i| format!("<urn:s{i}> <urn:name> \"name {i}\" .\n"))
+        .collect::<String>();
+    ds.load_bytes(data.into_bytes(), "nt".into(), None, None)
+        .unwrap();
+    let prepare = || {
+        let mut options = qopts();
+        options.max_memory_bytes = Some(2 << 20);
+        ds.prepare_query("SELECT ?s ?n { ?s <urn:name> ?n }".into(), options)
+            .unwrap()
+    };
+
+    let query = prepare();
+    let mut dictionary = Vec::new();
+    let mut seen = vec![false; ROWS];
+    let mut check = |batch: &[u8]| {
+        for row in rows(batch, &mut dictionary) {
+            let [Some(Term::NamedNode(subject)), Some(Term::Literal(name))] = row.as_slice() else {
+                panic!("unexpected row {row:?}");
+            };
+            let i: usize = subject
+                .as_str()
+                .strip_prefix("urn:s")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(name.value(), format!("name {i}"));
+            assert!(!seen[i]);
+            seen[i] = true;
+        }
+    };
+    // Include the credit for UniFFI lowering, held through each delivery.
+    {
+        let delivery = FfiDelivery::new();
+        let first = delivery.execute(query.clone(), 256, true).unwrap();
+        assert!(query.streams());
+        check(&first.batch);
+    }
+    loop {
+        let delivery = FfiDelivery::new();
+        let next = delivery.query_batch(query.clone(), 8192).unwrap();
+        check(&next.batch);
+        if next.done {
+            break;
+        }
+    }
+    assert!(seen.into_iter().all(|found| found));
+    assert_eq!(ds.inner.term_budget.used(), 0);
+    assert_eq!(
+        prepare().execute_with(256, false).unwrap_err().kind(),
+        ErrorKind::BudgetExceeded
+    );
+}
+
 /// A streamed query's batches share one term dictionary up to the dataset's term cache
 /// size. With more distinct terms than that, the dictionary restarts, and the rows read
 /// back are still those of eager execution.

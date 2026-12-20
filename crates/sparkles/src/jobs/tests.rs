@@ -2870,6 +2870,149 @@ mod classify_kind {
     }
 
     #[test]
+    fn unchanged_taxonomy_must_fit_the_worker_and_pool_through_digest_and_apply() {
+        use crate::sparql::{QueryOptions, pool::QueryPool};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let ds = Dataset::from_store_with(
+            crate::store::Store::in_memory(Default::default()),
+            crate::DatasetOptions {
+                pool: Some(QueryPool::new(128 << 20)),
+                ..Default::default()
+            },
+        );
+        // A long target name is stored once in the dictionary, but appears in
+        // each owned quad and again in each line of the publication digest.
+        let target = format!("urn:{}", "g".repeat(2048));
+        ds.jobs()
+            .configure(&classify_settings(Some(&target)))
+            .unwrap();
+        let mut body =
+            String::from("INSERT DATA { <urn:parent> a <http://www.w3.org/2002/07/owl#Class> . ");
+        for i in 0..1024 {
+            body.push_str(&format!(
+                "<urn:c{i}> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:parent> . "
+            ));
+        }
+        body.push('}');
+        ds.update(&body).unwrap();
+        submit_classify(&ds, "initial", serde_json::json!({})).unwrap();
+        let first = run(&ds, false);
+        assert!(
+            matches!(first, ClassifyRun::Published { ref receipt, .. } if receipt.inserted >= 1024),
+            "{first:?}"
+        );
+        let head = ds.store().head_commit().seq;
+        // Warm this exact commit so even the small budgets reach projection.
+        let request = ClassifyPayload::parse(&serde_json::json!({})).unwrap();
+        let warm = || {
+            ds.ontology()
+                .classify(
+                    &request.request,
+                    &request.classify_request(),
+                    &Default::default(),
+                )
+                .unwrap()
+        };
+        assert!(warm().retained());
+        assert!(warm().reused);
+
+        let worker = Caller::builtin();
+        let attempt = |key: &str, local, shared| {
+            let id = submit_classify(&ds, key, serde_json::json!({}))
+                .unwrap()
+                .run;
+            let claim = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+            let pool = QueryPool::new(shared);
+            let grant = Arc::new(pool.empty_grant());
+            // The pool grants whole granules. Sample actual live charges at
+            // the worker's control checks, including every reservation.
+            let peak = Arc::new(AtomicU64::new(0));
+            let observe = peak.clone();
+            let watched = grant.clone();
+            let cancellation = crate::task::Cancellation::from_check(move || {
+                observe.fetch_max(watched.used(), Ordering::Relaxed);
+                false
+            });
+            let at_commit = grant.clone();
+            ds.store().set_failpoint(
+                "jobs-before-publish-commit",
+                Some(Arc::new(move |_| {
+                    assert!(
+                        at_commit.used() >= 1024 * 2048,
+                        "lost quad credit before commit"
+                    );
+                })),
+            );
+            let result = ds
+                .jobs()
+                .run_classify(
+                    &claim,
+                    &worker,
+                    QueryOptions {
+                        max_memory_bytes: Some(local),
+                        grant: Some(grant.clone()),
+                        cancellation: Some(cancellation),
+                        ..Default::default()
+                    },
+                    &Arc::new(AtomicBool::new(false)),
+                )
+                .unwrap();
+            ds.store().set_failpoint("jobs-before-publish-commit", None);
+            assert_eq!(grant.used(), 0);
+            let peak = peak.load(Ordering::Relaxed);
+            drop(grant);
+            assert_eq!(pool.granted(), 0);
+            (id, result, peak)
+        };
+        // The difference alone fits either cap. The first cap stops output
+        // construction, the second fits the quads but not their sorted lines.
+        for cap in [1 << 20, 3 << 20] {
+            for shared in [false, true] {
+                let (local, pool) = if shared {
+                    (64 << 20, cap)
+                } else {
+                    (cap, 64 << 20)
+                };
+                let (id, result, peak) = attempt(&format!("tight-{cap}-{shared}"), local, pool);
+                let ClassifyRun::Failed {
+                    transient: false,
+                    reason,
+                } = result
+                else {
+                    panic!("unexpected worker result {result:?}");
+                };
+                assert!(
+                    reason.contains(if shared {
+                        "whole query memory pool"
+                    } else {
+                        "memory budget"
+                    }),
+                    "{reason}"
+                );
+                assert!(
+                    peak <= cap && peak > cap - (32 << 10),
+                    "peak {peak} for cap {cap}"
+                );
+                assert_eq!(
+                    ds.jobs().get(id, &admin()).unwrap().unwrap().state,
+                    State::Failed
+                );
+                assert_eq!(ds.store().head_commit().seq, head);
+            }
+        }
+        let (_, result, peak) = attempt("fits", 16 << 20, 16 << 20);
+        assert!(
+            matches!(result, ClassifyRun::Published { ref receipt, ref checkpoint } if checkpoint.reused && receipt.inserted <= 3 && receipt.deleted <= 3),
+            "{result:?}"
+        );
+        assert!(
+            peak > 4 << 20,
+            "the output must still be held during hashing"
+        );
+    }
+
+    #[test]
     fn a_taxonomy_past_the_output_bound_fails_without_writing() {
         let ds = Dataset::memory();
         let mut s = classify_settings(Some(TAXONOMY));
@@ -3100,6 +3243,100 @@ mod classify_kind {
             .unwrap(),
             "the earlier content of the graph is replaced, blank nodes too"
         );
+    }
+
+    #[test]
+    fn a_classification_rechecks_the_submitter_before_publication() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        submit_classify(&ds, "revoked", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        let head = ds.store().snapshot().commit;
+        let checked = AtomicBool::new(false);
+        let result = ds
+            .jobs()
+            .run_classify_with_fence(
+                &claimed,
+                &worker,
+                Default::default(),
+                &Arc::new(AtomicBool::new(false)),
+                |_, graphs| {
+                    assert_eq!(graphs, [TAXONOMY]);
+                    checked.store(true, std::sync::atomic::Ordering::Release);
+                    Err::<(), _>(Error::NotPermitted("classification grant revoked".into()))
+                },
+            )
+            .unwrap();
+        assert!(checked.load(std::sync::atomic::Ordering::Acquire));
+        assert!(matches!(
+            result,
+            ClassifyRun::Failed {
+                transient: false,
+                ..
+            }
+        ));
+        assert_eq!(ds.store().snapshot().commit, head);
+        assert!(!in_taxonomy(&ds, "A", "B"));
+    }
+
+    #[test]
+    fn classification_rechecks_the_lease_and_bounds_retries_under_graph_churn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for cancel in [true, false] {
+            let ds = Dataset::memory();
+            ds.jobs()
+                .configure(&classify_settings(Some(TAXONOMY)))
+                .unwrap();
+            ontology(&ds);
+            let id = submit_classify(&ds, "churn", serde_json::json!({}))
+                .unwrap()
+                .run;
+            let tries = Arc::new(AtomicUsize::new(0));
+            let attempts = tries.clone();
+            let other = ds.clone();
+            ds.store().set_failpoint(
+                "jobs-before-publish-writer",
+                Some(Arc::new(move |_| {
+                    let n = attempts.fetch_add(1, Ordering::Relaxed);
+                    assert!(n < ops::MAX_REPLACEMENT_ATTEMPTS);
+                    other
+                        .update(&format!(
+                            "INSERT DATA {{ GRAPH <{TAXONOMY}> {{ <urn:late> <urn:p> {n} }} }}"
+                        ))
+                        .unwrap();
+                    if cancel {
+                        other.jobs().cancel(id, &admin()).unwrap();
+                    }
+                })),
+            );
+            let result = run(&ds, false);
+            ds.store().set_failpoint("jobs-before-publish-writer", None);
+            if cancel {
+                assert!(matches!(result, ClassifyRun::LeaseLost), "{result:?}");
+                assert_eq!(tries.load(Ordering::Relaxed), 1);
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        ClassifyRun::Failed {
+                            transient: true,
+                            ..
+                        }
+                    ),
+                    "{result:?}"
+                );
+                assert_eq!(tries.load(Ordering::Relaxed), ops::MAX_REPLACEMENT_ATTEMPTS);
+                assert_eq!(
+                    ds.jobs().get(id, &admin()).unwrap().unwrap().state,
+                    State::RetryWait
+                );
+            }
+            assert!(!in_taxonomy(&ds, "A", "B"));
+        }
     }
 
     #[test]

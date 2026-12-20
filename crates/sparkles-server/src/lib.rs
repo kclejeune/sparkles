@@ -237,6 +237,19 @@ fn run() -> Result<ExitCode> {
     if let Some(d) = otel::describe(&otel_guard) {
         tracing::info!(target: "sparkles", "{d}");
     }
+    // CRS definitions may reference a grid by name. Register grids first.
+    if let Cmd::Serve(args) = &cli.cmd
+        && let Some(dir) = &args.geo_grids
+    {
+        #[cfg(feature = "geo")]
+        sparkles::geo::crs::register_grid_dir(dir)
+            .map_err(|e| anyhow::anyhow!("--geo-grids {}: {e}", dir.display()))?;
+        #[cfg(not(feature = "geo"))]
+        anyhow::bail!(
+            "--geo-grids {} requires a build with geo support",
+            dir.display()
+        );
+    }
     if let Some(path) = &cli.geo_crs {
         geo::register_crs_file(path)?;
     }

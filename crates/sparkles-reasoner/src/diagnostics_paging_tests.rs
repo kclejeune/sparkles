@@ -908,3 +908,16 @@ fn staged_findings_charge_evidence_until_discarded() {
     assert!(run.flush_groups(0, &mut Vec::new(), &mut ready).unwrap());
     assert!(owner.live_memory_bytes() <= before);
 }
+
+#[test]
+fn diagnostic_rows_reject_missing_vocabulary_keys() {
+    use sparkles_core::id::Id;
+    let snap = store(1, &[]).snapshot();
+    for id in [
+        Id::new(sparkles_core::id::Tag::Vocab, 999_999),
+        Id::delta(999_999),
+        Id::local(9),
+    ] {
+        assert!(ill_typed_literals(&snap, &[id]).is_err());
+    }
+}

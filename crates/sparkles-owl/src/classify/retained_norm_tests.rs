@@ -654,6 +654,10 @@ fn cap_at_the_peak_without_the_state(partial: bool) {
             i / 3
         ));
     }
+    // Keep the name inventory fixed. Otherwise a fresh table reserves
+    // spare slots for two more names than the edited table, obscuring
+    // the cost of retaining the normalization state.
+    body.push_str("\nSubClassOf(:W :K1)\nSubClassOf(:V :K2)");
     let base = kinds(&body);
     let warm = kinds(&format!("{body}\nSubClassOf(:W :A)"));
     let now = kinds(&format!("{body}\nSubClassOf(:W :A)\nSubClassOf(:V :K7)"));

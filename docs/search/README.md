@@ -17,8 +17,13 @@ Sparkles runs text, vector, hybrid, path, and graph-algorithm operators inside S
 The default `text` feature implements a Tantivy-backed BM25 subset of Jena `text:query` ([API.md](../API.md#full-text-search)).
 
 - Indexing stores one document per quad, stages writes immediately, commits on the next search or a 1 s timer, and updates changed documents only during bulk commits.
-- Query execution supports bound variables, join-pushed candidate subjects, Snowball stemmers, 29 Lucene-compatible analyzers (28 languages plus CJK), and Kuromoji, Nori, and SmartChinese segmenters with `.user.txt` dictionaries, matching Fuseki on 1,576 of 1,590 stemmed queries across 9 languages (with 14 stop-word-only differences).
+- Query execution supports bound variables, join-pushed candidate subjects, Snowball stemmers, Lucene language analyzers, ICU dictionary segmentation for Thai, and Kuromoji, Nori, and SmartChinese segmenters with `.user.txt` dictionaries, matching Fuseki on 1,576 of 1,590 stemmed queries across 9 languages (with 14 stop-word-only differences).
 - `PUT /$/text/{ds}` and `/rebuild` run online, and searches read in-transaction writes, retained commits, and `text: true` snapshots ([API.md](../API.md#named-snapshots-and-retention)).
+
+The optional [`text:entity` search](../API.md#multi-field-text-search) ranks subjects
+with BM25F across named fields in one graph. It keeps a separate in-memory index.
+A restricted view scores both text operators on readable data only. Memory searches
+exclude inferred graphs before taking the best hits when reasoning is disabled.
 
 ### Entity search
 
@@ -105,7 +110,7 @@ Sparkles runs GeoSPARQL 1.1 and Jena spatial functions over a Hilbert R-tree und
 
 ### Geometry literals and functions
 
-- Geometry literals support `geo:wktLiteral`, `geo:geoJSONLiteral`, `geo:gmlLiteral` (GML 3.2, with arcs densified within 0.1 m), and `geo:kmlLiteral` (KML 2.2) across CRS84, CRS84h, EPSG:4326 and 4979, Web Mercator, 120 UTM zones, `--geo-crs` proj4 definitions, `geo-epsg`, and NTv2 or NADCON shift grids ([API.md](../API.md#geosparql)).
+- Geometry literals support `geo:wktLiteral`, `geo:geoJSONLiteral`, `geo:gmlLiteral` (GML 3.2, with arcs densified within 0.1 m), and `geo:kmlLiteral` (KML 2.2) across CRS84, CRS84h, EPSG:4326 and 4979, Web Mercator, 120 UTM zones, `--geo-crs` proj4 definitions, `geo-epsg`, and NTv2 or NADCON shift grids loaded with `serve --geo-grids DIR` ([API.md](../API.md#geosparql)).
 - Functions and aggregates cover all 24 DE-9IM relations, `relate`, hulls, overlays, accessors, `boundingCircle`, `isSimple`, 6 `geof:agg…` aggregates, geodesic WGS 84 `distance`, `area`, `length`, and `perimeter`, and local-projection `buffer` ([API.md](../API.md#hulls-aggregates-jena-filter-functions-utm-and-conversion)).
 
 ### Spatial index and queries

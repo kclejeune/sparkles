@@ -53,9 +53,9 @@ const STOP_POLL: Duration = Duration::from_millis(5);
 struct Shared {
     profile: Profile,
     extras: Extras,
-    rules: Vec<Rule>,
+    rules: Arc<Vec<Rule>>,
     /// the profile or vocabulary of each rule of `rules`
-    sources: Vec<String>,
+    sources: Arc<Vec<String>>,
     /// whether the materialization adds GeoSPARQL default geometries
     geo_default: bool,
     inputs: Inputs,
@@ -157,6 +157,36 @@ impl QueryReasoner {
     /// The rules of `profile` with the vocabularies of `extras`, over the input graphs
     /// `inputs`, with [`DEFAULT_MAX_DERIVED`] as the limit of derived facts.
     pub fn new(profile: Profile, extras: &Extras, inputs: Inputs) -> anyhow::Result<QueryReasoner> {
+        // Keep only the four immutable, built-in programs. A session still resolves
+        // its own inputs and SWRL and never publishes a pool or request handle here.
+        static SIMPLE: std::sync::OnceLock<QueryReasoner> = std::sync::OnceLock::new();
+        static RDFS: std::sync::OnceLock<QueryReasoner> = std::sync::OnceLock::new();
+        static RL: std::sync::OnceLock<QueryReasoner> = std::sync::OnceLock::new();
+        static QL: std::sync::OnceLock<QueryReasoner> = std::sync::OnceLock::new();
+        let slot = match profile {
+            Profile::RdfsSimple => &SIMPLE,
+            Profile::Rdfs => &RDFS,
+            Profile::OwlRl => &RL,
+            Profile::OwlQl => &QL,
+            _ => return Self::build(profile, extras, inputs),
+        };
+        if extras != &Extras::default() {
+            return Self::build(profile, extras, inputs);
+        }
+        if slot.get().is_none() {
+            let _ = slot.set(Self::build(profile, extras, Inputs::default())?);
+        }
+        let mut r = slot.get().expect("built-in initialized").clone();
+        let closures = std::env::var("SPARKLES_DEMAND_CLOSURES").map_or(true, |v| v != "0");
+        // Options belong to one reasoner. Only the immutable program and
+        // the profile's parsed rule and source arrays are shared.
+        let shared = Arc::make_mut(&mut r.shared);
+        shared.inputs = inputs;
+        shared.closures = closures;
+        Ok(r)
+    }
+
+    fn build(profile: Profile, extras: &Extras, inputs: Inputs) -> anyhow::Result<QueryReasoner> {
         let rules = crate::profile_rules(&profile, extras)?;
         let sources = crate::rule_sources(&profile, extras)?;
         let mut warnings = Vec::new();
@@ -193,8 +223,8 @@ impl QueryReasoner {
                 digest: crate::rules_digest(&profile, extras),
                 profile,
                 extras: extras.clone(),
-                rules,
-                sources,
+                rules: Arc::new(rules),
+                sources: Arc::new(sources),
                 geo_default: extras.geo_default_geometry,
                 inputs,
                 max_derived: DEFAULT_MAX_DERIVED,
@@ -260,7 +290,7 @@ impl QueryReasoner {
     #[cfg(test)]
     pub(crate) fn with_program(self, source: ProgramSource) -> QueryReasoner {
         let mut s = (*self.shared).clone();
-        s.sources = vec!["rules".to_string()];
+        s.sources = Arc::new(vec!["rules".to_string()]);
         s.program = Some(source);
         s.direct_program = true;
         s.split = None;
@@ -486,6 +516,16 @@ impl ReasoningProvider for QueryReasoner {
     ) -> Result<Option<sparkles_core::sparql::reasoning::GuardedRewritten>> {
         self.rewrite_read(query, bound, &SessionRead::from(req), extensions)
     }
+
+    fn rewrite_on_store_default(
+        &self,
+        query: &spargebra::Query,
+        bound: &[(String, oxrdf::Term)],
+        req: &SessionRequest,
+        extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
+    ) -> Result<Option<sparkles_core::sparql::reasoning::GuardedRewritten>> {
+        self.rewrite_scoped(query, bound, &SessionRead::from(req), extensions, true)
+    }
 }
 
 impl QueryReasoner {
@@ -503,6 +543,18 @@ impl QueryReasoner {
         req: &SessionRead,
         extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
     ) -> Result<Option<sparkles_core::sparql::reasoning::GuardedRewritten>> {
+        self.rewrite_scoped(query, bound, req, extensions, false)
+    }
+
+    #[doc(hidden)]
+    pub fn rewrite_scoped(
+        &self,
+        query: &spargebra::Query,
+        bound: &[(String, oxrdf::Term)],
+        req: &SessionRead,
+        extensions: Option<&sparkles_core::sparql::extensions::ExtensionRegistry>,
+        store_default: bool,
+    ) -> Result<Option<sparkles_core::sparql::reasoning::GuardedRewritten>> {
         if self.shared.profile != Profile::OwlQl {
             return Ok(None);
         }
@@ -512,7 +564,7 @@ impl QueryReasoner {
             parent,
         );
         let charged_tbox = crate::qlrewrite::tbox_charged(req, &self.shared.inputs, &budget)?;
-        crate::qlrewrite::rewrite_query_in_budget_with_extensions(
+        crate::qlrewrite::rewrite_scoped(
             query,
             bound,
             &charged_tbox.tbox,
@@ -521,6 +573,7 @@ impl QueryReasoner {
             &budget,
             extensions,
             Some(&req.snap),
+            store_default,
             &*req.stop,
         )
     }
@@ -551,9 +604,7 @@ impl QueryReasoner {
         );
         let tbox = crate::qlrewrite::tbox_charged(req, &self.shared.inputs, &budget)?;
         // the rules are made once per TBox, and the session's copy lives while it runs
-        let rules_held = crate::budget::Held::try_new(&budget, tbox.fallback_bytes())
-            .map_err(|e| memory_error(e, "the OWL 2 QL fallback rules"))?;
-        let fallback = tbox.fallback_rules();
+        let (fallback, rules_held) = tbox.fallback_charged(&budget, &*req.stop)?;
         let profile = Profile::Rules(fallback.text.clone());
         let mut rules = fallback.rules.clone();
         let mut sources = vec!["owl-ql".to_string(); rules.len()];
@@ -566,8 +617,8 @@ impl QueryReasoner {
         }
         let mut shared = (*self.shared).clone();
         shared.digest = crate::rules_digest(&profile, &self.shared.extras);
-        shared.rules = rules;
-        shared.sources = sources;
+        shared.rules = Arc::new(rules);
+        shared.sources = Arc::new(sources);
         shared.program = None;
         shared.direct_program = false;
         drop(tbox);
@@ -1145,7 +1196,7 @@ impl Session {
                     (req.stop)()?;
                     split.jena_index.push(session.sources.len());
                     split.jena.push(rule);
-                    session.sources.push("swrl".into());
+                    Arc::make_mut(&mut session.sources).push("swrl".into());
                 }
                 session.split = Some(Arc::new(split));
                 session.direct_program = true;
@@ -2541,19 +2592,22 @@ impl Session {
             }
             chunk.push(*t);
         }
-        // in predicate, object and subject order, the order joins mostly derive them in,
-        // which the query's overlay inserts fastest: a closure operator derives its pairs
-        // in another order, and the overlay of a cached table, made again for every
-        // query, took 10% longer for it. Subject order cost some queries 2% against this.
-        chunk.sort_unstable_by_key(|t| (t[1], t[2], t[0]));
+        // The uncached RL pass never reuses the full export as a POS
+        // table. Preserve the ordered interface for custom rule programs
+        // and the overlay insertion order on reuse.
+        let ordered = self.view.is_some() || self.shared.profile != Profile::OwlRl;
+        if ordered {
+            chunk.sort_unstable_by_key(|t| (t[1], t[2], t[0]));
+        }
         out.facts.extend_from_slice(&chunk);
         if !chunk.is_empty() {
-            let mut prev_p: Option<u64> = None;
+            let mut previous = None;
+            let mut predicates = FxHashSet::default();
             for t in &chunk {
-                if prev_p != Some(t[1]) {
+                if previous != Some(t[1]) && (ordered || predicates.insert(t[1])) {
                     *self.pred_contributors.entry(t[1]).or_default() += 1;
-                    prev_p = Some(t[1]);
                 }
+                previous = Some(t[1]);
             }
             self.total_contributors = self.total_contributors.saturating_add(1);
             self.chunks.push(Arc::new(chunk));
@@ -2717,6 +2771,13 @@ impl Session {
                 }
             }
         }
+        // A single export walks distinct live graph rows once. No copy or sort
+        // is needed for its count when the table cannot be kept.
+        let cap = tables::capacity();
+        let can_cache = can_cache && (matching as u64).saturating_mul(24) < cap;
+        if !can_cache && self.chunks.len() <= 1 {
+            return Ok((Some(matching as u64), None));
+        }
         let filtered_bytes = matching.saturating_mul(std::mem::size_of::<[u64; 3]>());
         let Ok(mut filtered_held) = Held::try_new(&self.budget, filtered_bytes) else {
             return Ok((None, None));
@@ -2737,8 +2798,7 @@ impl Session {
         filtered.sort_unstable_by_key(|t| (t[1], t[2], t[0]));
         filtered.dedup();
         let exact_count = filtered.len() as u64;
-        let cap = tables::capacity();
-        if !can_cache || cap == 0 {
+        if !can_cache {
             return Ok((Some(exact_count), None));
         }
         // Validate publish_limit and count local-term references before allocating key buffers.
@@ -2816,7 +2876,10 @@ impl Session {
             // (~280 B/triple) + worst-case per-fact distinct predicate vector & PMap
             // nodes + reifier keys against the session budget before building.
             let overlay_workspace = chunk.len().saturating_mul(512).saturating_add(8192);
-            let overlay = if keys.is_empty() && overlay_upper < cap {
+            // Keep room for compact tables and the schema on a rotating workload.
+            // An optional seven-index overlay must fit without evicting cached
+            // facts. Final admission still checks the current cap under lock.
+            let overlay = if keys.is_empty() && tables::overlay_fits(overlay_upper) {
                 if let Ok(_overlay_held) = Held::try_new(&self.budget, overlay_workspace) {
                     let mut check = || (self.stop)();
                     SharedOverlay::try_from_sorted_pos_triples(
@@ -3093,6 +3156,10 @@ impl Session {
 }
 
 impl ReasoningSession for Session {
+    fn description_seed(&self, term: &Term) -> Result<Option<u64>> {
+        self.id_of(term).map(Some)
+    }
+
     fn intensional(&self, s: Option<&Term>, p: Option<&Term>, o: Option<&Term>) -> Result<bool> {
         let slot = |t: Option<&Term>, v: usize| match t {
             Some(t) => self.id_of(t).map(Slot::Const),

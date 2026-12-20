@@ -333,6 +333,8 @@ fn openai_cache_usage() {
         ),
         (100, 600, 300, 0, 7)
     );
+    let u = usage(r#","prompt_tokens_details":{"cached_tokens":600}"#).unwrap();
+    assert_eq!((u.input, u.cache_read, u.cache_write_5m), (400, 600, 0));
     let u = usage("").unwrap();
     assert_eq!((u.input, u.cache_read, u.cache_write_5m), (1000, 0, 0));
     let u = usage(r#","prompt_tokens_details":{"cached_tokens":null}"#).unwrap();

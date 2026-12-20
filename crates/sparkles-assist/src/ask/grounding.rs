@@ -143,7 +143,9 @@ fn folded(text: &str) -> String {
 }
 
 pub(super) fn expanded(iri: &str, prefixes: &Value) -> String {
-    let iri = iri.trim_matches(['<', '>']);
+    if let Some(full) = iri.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        return full.to_owned();
+    }
     if let Some((prefix, local)) = iri.split_once(':')
         && let Some(namespace) = prefixes[prefix].as_str()
     {

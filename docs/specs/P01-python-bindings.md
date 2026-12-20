@@ -1204,8 +1204,10 @@ thread is a helper thread. A fetch or a refill now decodes up to 255 further row
 in one detached call, stopping once they pass one mebibyte of text, and handing out a
 decoded row takes no work. A row on the main thread went from 2.75 to 1.61 µs, and a
 row on another thread from 1.71 to 1.40 µs, against 0.95 µs for a row of the eager
-`query`. The rows decoded ahead, about one mebibyte and one row at most, are held
-outside the query's memory budget until they are handed out. The async bridge decodes a
+`query`. At the time of that measurement the rows decoded ahead were held outside the
+query's memory budget; item 1306 (`9cf3427f9`) moved Python lookahead rows (`OwnedRow`)
+and native serialization frames onto the originating query's memory account until handoff,
+keeping the 1 MiB cap as a bound on speculative decoding. The async bridge decodes a
 batch in one detached call and no longer reads the plan with every batch. Its rows went
 from 2.07 to 1.92 µs, since the event loop's own work per row and the memory ledger
 dominate them.
@@ -1469,9 +1471,10 @@ cached target identity, including a handle whose name is being changed. A cold b
 keeps the original operation's validation, so an unopenable branch can still be
 force-deleted.
 
-Roadmap item 754 retains nested upstream dependencies, branch listings and deletion
-cleanup that meets an unrelated transaction worker. Those paths need the logical
-caller's ownership checked before any wait or mutation.
+Roadmap item 754 (delivered in `bc2f6e0a9`) extended logical transaction caller
+ownership checks across nested upstream fork ancestors, cycle rejection, branch listings
+and deletion cleanup across Rust, Python, Node.js and raw FFI before any wait or
+mutation.
 
 ### Python note argument presence
 

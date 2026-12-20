@@ -148,6 +148,24 @@ class Base(unittest.TestCase):
 
 
 class Framing(Base):
+    def test_cache_diagnostics_are_opt_in_and_scoped_by_model(self):
+        self.assertNotIn("anthropic-beta", px.HTTPUpstream(KEY).headers())
+        upstream = px.HTTPUpstream(KEY, cache_diagnostics=True)
+        self.assertEqual(upstream.headers()["anthropic-beta"], "cache-diagnosis-2026-04-07")
+        with self.assertRaises(Invalid):
+            px.HTTPUpstream(KEY, api=px.OPENAI, cache_diagnostics=True)
+        fake = Upstream()
+        fake.cache_diagnostics = True
+        proxy = self.proxy(fake)
+        for model in (HAIKU, HAIKU, SONNET):
+            body = dict(json.loads(raw()), model=model)
+            self.assertEqual(proxy.handle(json.dumps(body).encode())[0], 200)
+        self.assertEqual(
+            [b["diagnostics"]["previous_message_id"] for _, b in fake.calls],
+            [None, "msg_x", None],
+        )
+        self.assertEqual(proxy.ledger.report()["unresolvedNanodollars"], 0)
+
     def test_reply_framings_all_settle_at_the_exact_cost(self):
         for name, chunks in framings(BODY).items():
             with self.subTest(framing=name):

@@ -899,9 +899,10 @@ and then the dataset's runtime layer. The declared locks take precedence. Runtim
 edits through the HTTP routes and `sparkles settings` persist the overrides in
 `index-settings.json` at format 1. Embedded Rust callers can read the effective
 settings and set or clear the runtime layer through `Dataset::settings().index()`.
-Physical backups preserve each generation's actual
-codec and features. They omit the runtime policy file, as they do for automatic
-compaction and quota settings. Roadmap item 1335 tracks restoring the index policy.
+Physical backups preserve each generation's actual codec and features as well as the
+versioned `index-settings.json` runtime policy file (item 1335, `8def2b1d9`). Restore
+verifies the policy before publication, preserves the choices for future builds and
+refuses unsupported policy versions.
 
 The build captures both settings before writing generation files. The runtime layer
 belongs to the dataset and applies when a branch builds its own generation. A branch

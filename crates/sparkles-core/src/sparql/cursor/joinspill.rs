@@ -680,6 +680,8 @@ pub(super) struct JoinSpill {
     restarted: bool,
     merge: Option<SeqMerge>,
     pub(super) stats: Stats,
+    /// The boxed spill state lives across pulls, even between partition jobs.
+    _charge: Option<RetainedCharge>,
 }
 
 impl JoinSpill {
@@ -695,7 +697,7 @@ impl JoinSpill {
         child: &mut Operator,
         options: &CursorOptions,
         error: Error,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         let held = build.charge.bytes();
         let rows = build.table.len as u64 * 2;
         Self::start_from(
@@ -732,7 +734,7 @@ impl JoinSpill {
         child: &mut Operator,
         options: &CursorOptions,
         error: Error,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         let query = ctx.spill.clone().ok_or(error)?;
         // Half of the room the join has once the build rows it holds are on disk.
         let held = held + pending.as_ref().map_or(0, |p| p.charge.bytes());
@@ -789,6 +791,7 @@ impl JoinSpill {
                 levels: 1,
                 ..Default::default()
             },
+            _charge: None,
         };
         let mut parts = Parts::new(ctx, &query, width, fanout, frame_rows)?;
         feed(&mut |table: &Table| spill.route_build(ctx, &mut parts, table))?;
@@ -806,7 +809,8 @@ impl JoinSpill {
             spill.stats.written += bytes;
             spill.unbound_run = runs.pop().flatten();
         }
-        Ok(spill)
+        spill._charge = ctx.retained_charge(size_of::<Self>() as u64)?;
+        Ok(Box::new(spill))
     }
 
     /// Write the rows of a build batch to their partitions, keeping those that leave

@@ -217,6 +217,8 @@ pub(crate) fn computed_predicate(iri: &str) -> bool {
 fn search_function(iri: &str) -> Option<&'static str> {
     if iri == sparkles_core::sparql::textpf::TEXT_QUERY {
         Some("text:query")
+    } else if iri == sparkles_core::sparql::textpf::TEXT_ENTITY {
+        Some("text:entity")
     } else if iri == sparkles_core::vector::VECTOR_SEARCH {
         Some("spk:vectorSearch")
     } else if iri == sparkles_core::sparql::hybrid::HYBRID_SEARCH {
@@ -1010,7 +1012,7 @@ fn slice_uses_outer(gp: &GP, outer: &[String]) -> bool {
     }
 }
 
-fn has_exists(e: &Expression) -> bool {
+pub(crate) fn has_exists(e: &Expression) -> bool {
     use Expression as E;
     match e {
         E::Exists(_) => true,
@@ -2193,6 +2195,7 @@ pub fn compile(q: &Query, whole: Option<&str>) -> Result<Compiled> {
                 op: Op::Template(Box::new(Template {
                     inner: root,
                     triples,
+                    graph_name: None,
                     seed: String::new(),
                     counts: ZSet::new(),
                 })),
@@ -2236,4 +2239,54 @@ pub fn compile(q: &Query, whole: Option<&str>) -> Result<Compiled> {
             native: c.native_patterns.into_iter().collect(),
         },
     })
+}
+
+/// Compile the set-valued CONSTRUCT of a graph view. Skolem identities
+/// depend on the solution, never the copy number of a repeated binding.
+pub fn compile_graph(q: &Query, name: &str) -> Result<Compiled> {
+    if !crate::views::valid_name(name) {
+        return Err(crate::error("invalid-view", "invalid graph view name"));
+    }
+    let mut q = q.clone();
+    let Query::Construct { pattern, .. } = &mut q else {
+        return Err(crate::error(
+            "invalid-view",
+            "graph views require CONSTRUCT",
+        ));
+    };
+    *pattern = GP::Distinct {
+        inner: Box::new(pattern.clone()),
+    };
+    let mut plan = compile(&q, None)?;
+    let Op::Distinct(output) = &mut plan.root.op else {
+        unreachable!()
+    };
+    let Op::Template(template) = &mut output.inner.op else {
+        unreachable!()
+    };
+    template.graph_name = Some(name.into());
+    // Anonymous template labels are parser-generated. Number labels in
+    // template order so reparsing the same definition keeps its identities.
+    let mut labels = FxHashMap::default();
+    for slot in template.triples.iter_mut().flatten() {
+        if let TSlot::Blank(label) = slot {
+            let next = labels.len();
+            *label = labels.entry(label.clone()).or_insert(next).to_string();
+        }
+    }
+    Ok(plan)
+}
+
+#[test]
+fn compile_refuses_entity_search_for_views_and_live_queries() {
+    for q in [
+        r#"SELECT ?s WHERE { ?s <http://jena.apache.org/text#entity> "fox" }"#,
+        r#"ASK { FILTER EXISTS { GRAPH ?g { (?s ?score) <http://jena.apache.org/text#entity> ("name:fox" 1) } } }"#,
+    ] {
+        let query = sparkles_core::sparql::parse_query(q, None, &[]).unwrap();
+        assert_eq!(refused(&query).as_deref(), Some("text:entity"));
+        assert!(
+            matches!(compile(&query, None), Err(Error::Component(e)) if e.code == "not-incremental")
+        );
+    }
 }

@@ -94,7 +94,7 @@ pub(super) fn search_response(
             .collect();
         body["facet_counts"] = json!({"facet_fields": {"ontologyId": facets}});
     }
-    json_response(read, &body)
+    json_response(read, catalog, &body)
 }
 
 fn prefix(resource: &Resource) -> &str {
@@ -165,6 +165,7 @@ fn ontology_document(
     terms: &Terms,
     lang: Option<&str>,
 ) -> ApiResult<Value> {
+    read.include_scope(terms);
     let mut counts = [0usize; 3];
     for term in terms.entries.values() {
         read.check()?;
@@ -224,7 +225,7 @@ pub(super) fn ontology_response(
 ) -> ApiResult {
     let (resource, terms) = readable_resource(read, catalog, id)?;
     let body = ontology_document(read, resource, &terms, params.get("lang"))?;
-    json_response(read, &body)
+    json_response(read, catalog, &body)
 }
 
 pub(super) fn ontology_list(
@@ -234,6 +235,12 @@ pub(super) fn ontology_list(
 ) -> ApiResult {
     let (number, window) = page(params)?;
     let scopes = search::corpus(read, catalog, |_| true)?;
+    // Every readable scope contributes to totalElements and the page links,
+    // even when the requested page is empty.
+    for (_, terms) in scopes.values() {
+        read.check()?;
+        read.include_scope(terms);
+    }
     let mut documents = Vec::new();
     for &(resource, ref terms) in scopes.values().skip(window.start).take(window.size) {
         documents.push(ontology_document(
@@ -253,7 +260,7 @@ pub(super) fn ontology_list(
         scopes.len(),
         params,
     );
-    json_response(read, &body)
+    json_response(read, catalog, &body)
 }
 
 fn readable_resource<'a>(
@@ -328,6 +335,18 @@ fn term_document(
     lang: Option<&str>,
 ) -> ApiResult<Value> {
     admit_entry(read, entry)?;
+    read.include(entry.term);
+    // The document exposes the ontology IRI and whether a child exists.
+    if let Some(term) = terms
+        .ontology_iri
+        .as_ref()
+        .and_then(|iri| terms.entries.get(iri))
+    {
+        read.include(term);
+    }
+    for child in terms.children(entry.iri) {
+        read.include(&terms.entries[child]);
+    }
     let base = term_path(entry);
     let children = terms.children(entry.iri).next().is_some();
     let ontology_iri = terms.ontology_iri.as_deref();
@@ -391,6 +410,7 @@ pub(super) fn term_list(
         {
             continue;
         }
+        read.include(term);
         if (window.start..window.end()).contains(&total) {
             documents.push(term_document(read, entry, &terms, params.get("lang"))?);
         }
@@ -406,7 +426,7 @@ pub(super) fn term_list(
         total,
         params,
     );
-    json_response(read, &body)
+    json_response(read, catalog, &body)
 }
 
 pub(super) fn term_response(
@@ -424,7 +444,7 @@ pub(super) fn term_response(
         term,
     };
     let document = term_document(read, entry, &terms, params.get("lang"))?;
-    json_response(read, &document)
+    json_response(read, catalog, &document)
 }
 
 fn parents(term: &Term) -> impl Iterator<Item = &str> {
@@ -478,6 +498,10 @@ pub(super) fn related_terms(
         term,
     };
     let seen = hierarchy(read, &terms, iri, &relation, MAX_HIERARCHY_TERMS)?;
+    read.include(term);
+    for &related in &seen {
+        read.include(&terms.entries[related]);
+    }
     let mut documents = Vec::new();
     for &iri in seen.iter().skip(window.start).take(window.size) {
         let entry = Entry {
@@ -497,7 +521,7 @@ pub(super) fn related_terms(
         seen.len(),
         params,
     );
-    json_response(read, &body)
+    json_response(read, catalog, &body)
 }
 
 fn hierarchy<'a>(

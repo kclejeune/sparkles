@@ -12,45 +12,18 @@ use oxrdf::{NamedOrBlankNode, Term};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-/// The language tags of jena-text's localized analyzers that Sparkles has an analyzer
-/// for, each with the Sparkles analyzer closest to Lucene's: the ones that follow
-/// Lucene's where Sparkles has them, and the Snowball ones for the rest.
-const LOCALIZED: [(&str, &str); 23] = [
-    ("ar", "arabic"),
-    ("da", "danish"),
-    ("de", "german-light"),
-    ("el", "greek"),
-    ("en", "english-lucene"),
-    ("es", "spanish-light"),
-    ("fi", "finnish"),
-    ("fr", "french-light"),
-    ("hu", "hungarian"),
-    ("it", "italian-light"),
-    ("ja", "cjk-lucene"),
-    ("ko", "cjk-lucene"),
-    ("nb", "norwegian"),
-    ("nl", "dutch-lucene"),
-    ("nn", "norwegian"),
-    ("no", "norwegian"),
-    ("pt", "portuguese-light"),
-    ("ro", "romanian"),
-    ("ru", "russian-lucene"),
-    ("sv", "swedish-lucene"),
-    ("ta", "tamil"),
-    ("tr", "turkish"),
-    ("zh", "cjk-lucene"),
+/// Keep both Fuseki entry points in sync with the analyzer registry. Tamil
+/// has a Snowball analyzer only and requires an explicit localized analyzer.
+const MULTILINGUAL: &[&str] = &[
+    "ar", "bg", "ca", "cs", "da", "de", "el", "en", "es", "eu", "fa", "fi", "fr", "ga", "gl", "hi",
+    "hu", "hy", "id", "it", "ja", "ko", "lv", "nl", "no", "pt", "ro", "ru", "sv", "th", "tr", "zh",
 ];
 
-/// The tags `text:multilingualSupport` analyzes in jena-text that Sparkles can analyze
-/// too.
-const MULTILINGUAL: [&str; 20] = [
-    "ar", "da", "de", "el", "en", "es", "fi", "fr", "hu", "it", "ja", "ko", "nl", "no", "pt", "ro",
-    "ru", "sv", "tr", "zh",
-];
-
-/// The analyzer of a tag in [`LOCALIZED`].
 fn localized_analyzer(tag: &str) -> Option<&'static str> {
-    LOCALIZED.iter().find(|(t, _)| *t == tag).map(|(_, a)| *a)
+    match tag {
+        "ta" => Some("tamil"),
+        _ => sparkles::text::Analyzer::lucene_for_tag(tag).map(|a| a.name()),
+    }
 }
 
 const REASONERS: &str = "http://jena.hpl.hp.com/2003/";

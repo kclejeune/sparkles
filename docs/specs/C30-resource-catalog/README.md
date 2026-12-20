@@ -11,8 +11,9 @@ namespaces and prefix installs, described in DCAT 3. The
 [server guide](../../server/README.md#resource-catalog) and the
 [API reference](../../API.md#resource-catalog) describe its use.
 
-Phase 2 adds checksum-pinned loads and reloads, metadata harvest previews, import locks,
-vocabulary graph bundles and IRI reservations. The
+Phase 2 adds resumable authenticated loads, reloads after commit pruning, metadata
+harvest previews, import locks and branch proposals, vocabulary graph bundles and
+IRI reservations. The
 [source manager API](../../API.md#source-manager) and
 [curated resource records](../../examples/resource-catalog/README.md) cover the workflow.
 
@@ -20,5 +21,4 @@ Read the [design](SPEC.md), its [candidate phases](SPEC.md#candidate-phases), th
 [Phase 1 plan](SPEC.md#phase-1-catalog-model-licences-and-vocabularies) and its
 [acceptance gates](SPEC.md#acceptance-gates). The [Outcome](SPEC.md#outcome) records the
 delivery and its [Provenance](SPEC.md#provenance) the design sources. Item 526 tracks
-Croissant export. Items 1470 and 1471 track licence gates for discovery routes and
-offline repository copies.
+Croissant export. Discovery routes apply the redistribution verdict. Item 1471 tracks offline repository copies.

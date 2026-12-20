@@ -1319,6 +1319,8 @@ pub struct Ctx {
     pub extensions: Option<Arc<super::extensions::ExtensionRegistry>>,
     /// what query-time reasoning derived for this query (see [`super::reasoning`])
     pub reasoning: Option<Arc<super::reasoning::Applied>>,
+    /// DESCRIBE continues the WHERE session as its graph walk reaches new resources.
+    pub(super) description: Option<Box<super::reasoning::Description>>,
     /// The warning seen by this query, even if its dataset changes before delivery.
     pub(super) read_warning: Option<super::reasoning::ReadWarning>,
     /// The snapshot holds facts with query-local terms, which query-time reasoning
@@ -1429,6 +1431,9 @@ pub struct Ctx {
     /// One private text index per immutable query revision, including its mask.
     #[cfg(feature = "text")]
     pub(crate) text_overlay: std::sync::OnceLock<Box<crate::text::QueryOverlay>>,
+    /// Visibility is shared by text searches over the same authorized snapshot.
+    #[cfg(feature = "text")]
+    pub(crate) text_visibility: parking_lot::Mutex<Option<Arc<crate::text::Visible>>>,
     /// parsed geometries of this query
     pub geo: crate::geo::memo::GeoMemo,
     /// notes for the plan's reader, without duplicates (see [`Ctx::warn`])
@@ -2018,6 +2023,7 @@ impl Ctx {
         let aggregate_errors = snap.aggregate_errors;
         Ctx {
             reasoning: None,
+            description: None,
             read_warning: None,
             local_facts: false,
             reasoning_memory: Vec::new(),
@@ -2092,6 +2098,8 @@ impl Ctx {
                 .then(|| Box::new(crate::ioacct::IoSnapshot::now())),
             #[cfg(feature = "text")]
             text_overlay: Default::default(),
+            #[cfg(feature = "text")]
+            text_visibility: Default::default(),
             geo: Default::default(),
             warnings: Default::default(),
             algorithmic: AtomicBool::new(false),
@@ -4817,6 +4825,9 @@ impl Ctx {
                 }
             }
             Tag::Delta => {
+                if id.payload() >= self.snap.dvocab_len {
+                    return Err(Error::invalid("delta SPARQL result term outside snapshot"));
+                }
                 let bytes = self
                     .snap
                     .generation
@@ -4849,6 +4860,9 @@ impl Ctx {
             }
         };
         self.check_memory_failure()?;
+        if term.is_none() && !id.is_undef() && id != Id::DEFAULT_GRAPH {
+            return Err(Error::invalid("missing SPARQL result term"));
+        }
         Ok(term)
     }
 
@@ -4906,7 +4920,7 @@ impl Ctx {
             "output credit belongs to its query"
         );
         match id.tag() {
-            Tag::Undef => push(None),
+            Tag::Undef | Tag::Special if id.is_undef() || id == Id::DEFAULT_GRAPH => push(None),
             Tag::Local => {
                 // Keys are append-only. Read the estimate, leave the vocabulary lock,
                 // then admit before taking the lock again to allocate the term.
@@ -4919,11 +4933,16 @@ impl Ctx {
                 if let Some(bytes) = bytes {
                     row.add(bytes)?;
                 }
-                push(
-                    bytes.and_then(|_| self.local.read().get(id.payload()).map(copied_output_key)),
-                );
+                push(Some(
+                    bytes
+                        .and_then(|_| self.local.read().get(id.payload()).map(copied_output_key))
+                        .ok_or_else(|| Error::invalid("missing local SPARQL result term"))?,
+                ));
             }
             Tag::Delta => {
+                if id.payload() >= self.snap.dvocab_len {
+                    return Err(Error::invalid("delta SPARQL result term outside snapshot"));
+                }
                 let bytes = self
                     .snap
                     .generation
@@ -4937,12 +4956,16 @@ impl Ctx {
                 if let Some(bytes) = bytes {
                     row.add(bytes)?;
                 }
-                push(bytes.and_then(|_| {
-                    self.snap
-                        .generation
-                        .dvocab
-                        .with(|vocab| vocab.get(id.payload()).map(copied_output_key))
-                }));
+                push(Some(
+                    bytes
+                        .and_then(|_| {
+                            self.snap
+                                .generation
+                                .dvocab
+                                .with(|vocab| vocab.get(id.payload()).map(copied_output_key))
+                        })
+                        .ok_or_else(|| Error::invalid("missing delta SPARQL result term"))?,
+                ));
             }
             // Reconstruction scratch is query-owned even when the vocabulary is mapped.
             // Twice the requested size covers old and new buffers during reallocation.
@@ -4964,14 +4987,16 @@ impl Ctx {
                 )?;
                 match found {
                     Some(pushed) => pushed?,
-                    None => (push.take().expect("vocab miss runs once"))(None),
+                    None => return Err(Error::invalid("missing vocabulary SPARQL result term")),
                 }
             }
             // Inline numbers/calendar values and blank-node labels have bounded
             // formatted text. This covers their strings and construction overlap.
             _ => {
                 row.add(256)?;
-                push(self.snap.term(id));
+                push(Some(self.snap.term(id).ok_or_else(|| {
+                    Error::invalid("missing SPARQL result term")
+                })?));
             }
         }
         Ok(())

@@ -1660,31 +1660,72 @@ pub const UNMAPPED_LISTED: usize = 100;
 /// [`UNMAPPED_LISTED`] kept in the order they were added. The OWL API calls such triples
 /// unparsed and reports them through its RDF parser's metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Unmapped {
+pub struct Unmapped(UnmappedSample);
+
+/// Read-only view of a validated sample. Only Unmapped can change its length.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnmappedSample {
     pub count: usize,
     pub triples: Vec<oxrdf::Triple>,
     /// whether `count` is more than `triples` lists
     pub truncated: bool,
 }
 
+impl std::ops::Deref for Unmapped {
+    type Target = UnmappedSample;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl Unmapped {
+    /// Keep the first hundred triples. Every supplied triple counts, even
+    /// when the caller supplied a smaller total.
+    pub fn from_sample(count: usize, mut triples: Vec<oxrdf::Triple>) -> Self {
+        let count = count.max(triples.len());
+        triples.truncate(UNMAPPED_LISTED);
+        triples.shrink_to_fit();
+        Self(UnmappedSample {
+            count,
+            truncated: count > triples.len(),
+            triples,
+        })
+    }
+
+    /// Relabel the sampled triples without changing their number.
+    pub fn triples_mut(&mut self) -> &mut [oxrdf::Triple] {
+        &mut self.0.triples
+    }
+
+    /// Add triples for which only the count is available.
+    pub fn omit(&mut self, n: usize) {
+        self.0.count = self.count.saturating_add(n);
+        self.0.truncated = self.count > self.triples.len();
+    }
+
+    pub fn push_owned(&mut self, t: oxrdf::Triple) {
+        if self.triples.len() < UNMAPPED_LISTED {
+            self.0.triples.push(t);
+        }
+        self.omit(1);
+    }
+
     /// Counts `t`, and keeps it while fewer than [`UNMAPPED_LISTED`] are listed.
     pub fn push(&mut self, t: &oxrdf::Triple) {
-        self.count += 1;
         if self.triples.len() < UNMAPPED_LISTED {
-            self.triples.push(t.clone());
-        } else {
-            self.truncated = true;
+            self.0.triples.push(t.clone());
         }
+        self.omit(1);
     }
 
     /// Adds `other`'s count and keeps its triples after these, up to the cap.
     pub fn merge(mut self, other: &Unmapped) -> Unmapped {
         let room = UNMAPPED_LISTED - self.triples.len();
-        self.count += other.count;
-        self.truncated |= other.truncated || other.triples.len() > room;
-        self.triples
+        self.0
+            .triples
             .extend(other.triples.iter().take(room).cloned());
+        self.omit(other.count);
         self
     }
 
@@ -5797,6 +5838,12 @@ fn multiset_bytes(ax: &AxiomKind) -> usize {
 /// each entity's IRI with the expression that holds it, and repeated multiset operand
 /// storage.
 fn held_bytes_of(ax: &AxiomKind) -> usize {
+    // A signature counts a datatype once, even for a range with tens
+    // of thousands of literals. Charge the complete owned range.
+    if matches!(ax, AxiomKind::DataPropertyRange(..)) {
+        return (size_of::<AxiomKind>() + size_of::<Held>() + 16)
+            .saturating_add(dl_reduce::axiom_retained_heap_bytes(ax));
+    }
     let mut sig = crate::model::Signature::default();
     sig.axiom(ax);
     let mut bytes =
@@ -15844,6 +15891,22 @@ impl Saturation {
             None => 0,
         };
         let dyn_retained_bytes = self.dynamic.as_ref().map_or(0, |d| d.retained_bytes());
+        // These rows survive normalization, context growth and root
+        // allocation until the new index has been compared with the old.
+        let retained_worlds = if keep_el_state {
+            let mut scanned = 0usize;
+            self.worlds_bytes_poll(&mut |n| {
+                scanned += n;
+                if scanned >= POLL_INVALIDATE {
+                    poll(limits)?;
+                    scanned = 0;
+                }
+                Ok::<_, Error>(())
+            })?
+            .saturating_add(self.el_deps.bytes())
+        } else {
+            0
+        };
         let old_bytes = old_ix_bytes
             + dyn_retained_bytes
             + self
@@ -15851,11 +15914,7 @@ impl Saturation {
                 .as_ref()
                 .map_or(0, dl_rules::DlRun::retained_metadata_bytes)
             + self.last_roots.capacity() * 4
-            + if keep_el_state {
-                self.worlds_bytes().saturating_add(self.el_deps.bytes())
-            } else {
-                0
-            }
+            + retained_worlds
             + self.retained_norm.as_ref().map_or(0, |r| r.bytes())
             + prev_tax_bytes
             + self.retained_coverage.as_ref().map_or(0, |c| c.bytes());
@@ -16246,7 +16305,6 @@ impl Saturation {
         } else {
             premises
         };
-        self.ctx.resize_with(n, OnceLock::new);
         if ix.horn.is_some() {
             // the stop the pass saw, which a cancellation polled once does not repeat
             let stopped = std::cell::RefCell::new(None);
@@ -16336,6 +16394,44 @@ impl Saturation {
             }
             (ix_bytes, ax_bytes)
         };
+        // A growing context table can hold the old and new allocations
+        // simultaneously. Admit the entire replacement before resizing.
+        let tables = rebuilt_ix_bytes
+            .saturating_add(rebuilt_ax_bytes)
+            .saturating_add(held_bytes)
+            .saturating_add(old_ix_bytes)
+            .saturating_add(prev_tax_bytes)
+            .saturating_add(self.retained_coverage.as_ref().map_or(0, |c| c.bytes()))
+            .saturating_add(excluded_copy_bytes(&self.excluded))
+            .saturating_add(self.chain_ranged_bytes())
+            .saturating_add(self.last_roots.capacity() * size_of::<Ex>());
+        let growth_tables = tables.saturating_add(retained_worlds);
+        #[cfg(test)]
+        admission_test::hit(admission_test::Point::GrowthTables {
+            other: tables,
+            live: growth_tables,
+        });
+        if n > self.ctx.capacity() {
+            let live = growth_tables
+                .saturating_add(self.context_bytes())
+                .saturating_add(premises_bytes)
+                .saturating_add(self.dynamic.as_ref().map_or(0, |d| d.retained_bytes()))
+                .saturating_add(
+                    self.dl_run
+                        .as_ref()
+                        .map_or(0, |d| d.retained_metadata_bytes()),
+                );
+            let mut budget = diff_el::DiffBudget::new(limits, live, normalized_peak);
+            // Preserve amortized growth for a sequence of small edits.
+            let capacity = n
+                .saturating_add(4)
+                .max(self.ctx.capacity().saturating_mul(2));
+            budget
+                .check_peak(capacity.saturating_mul(size_of::<OnceLock<Box<saturate::Ctx>>>()))?;
+            normalized_peak = budget.peak();
+            self.ctx.reserve_exact(capacity - self.ctx.len());
+        }
+        self.ctx.resize_with(n, OnceLock::new);
         let dl_run = ix.dl.as_ref().map(|_| match self.dl_run.take() {
             // the kept contexts name the clauses of the last run's table by id
             Some(mut d) if reuse => {
@@ -16552,7 +16648,24 @@ impl Saturation {
             normalized_peak = budget.peak;
             poll(limits)?;
         }
-        let mut roots: Vec<Ex> = ax.classes.clone();
+        // Size the root list once, including the optional rooted context.
+        let rooted = ix.dl.as_deref().and_then(|d| d.root);
+        let root_count = ax
+            .classes
+            .len()
+            .saturating_add(1)
+            .saturating_add(ax.individuals.len())
+            .saturating_add(ix.nominals.len())
+            .saturating_add(usize::from(rooted.is_some()));
+        let live = growth_tables
+            .saturating_add(self.context_bytes())
+            .saturating_add(dynamic.as_ref().map_or(0, |d| d.retained_bytes()))
+            .saturating_add(dl_run.as_ref().map_or(0, |d| d.bytes()));
+        let mut budget = diff_el::DiffBudget::new(limits, live, normalized_peak);
+        budget.check_peak(root_count.saturating_mul(size_of::<Ex>()))?;
+        normalized_peak = budget.peak();
+        let mut roots = Vec::with_capacity(root_count);
+        roots.extend_from_slice(&ax.classes);
         let split = self.split_sources != 0 && !with_taxonomy && reduction.is_none();
         if (self.clash_tests_only || split)
             && !reuse
@@ -16596,7 +16709,6 @@ impl Saturation {
         roots.extend(ax.individuals.iter().copied());
         roots.extend(ix.nominals.iter().copied());
         // a rooted run's root context, where the facts of the individuals meet
-        let rooted = ix.dl.as_deref().and_then(|d| d.root);
         roots.extend(rooted);
         roots.sort_unstable();
         roots.dedup();
@@ -20991,12 +21103,14 @@ impl Saturation {
                                 .saturating_mul(std::mem::size_of::<Vec<(Ex, world::WorldDep)>>());
                             let base_now =
                                 world_base(totals.memory, pending).unwrap_or(budget.base);
-                            let used_now = base_now
-                                .saturating_add(budget.held.load(Ordering::Relaxed).max(0) as usize)
-                                .saturating_add(outer_bytes);
+                            let live =
+                                base_now.saturating_add(
+                                    budget.held.load(Ordering::Relaxed).max(0) as usize
+                                );
+                            let used_now = live.saturating_add(outer_bytes);
                             let outer_limit = phase_limits.max_memory;
                             #[cfg(test)]
-                            el_test_hooks::record_worlds_outer_vec(used_now, outer_limit);
+                            el_test_hooks::record_worlds_outer_vec(live, used_now, outer_limit);
                             let mut outer_vec = Vec::new();
                             if outer_limit.is_none_or(|m| used_now <= m)
                                 && (charge_fn.is_none()
@@ -22517,7 +22631,8 @@ impl Saturation {
                 }
                 match dl_run.lits.view(l, inv) {
                     XLit::Atom(b, RTerm::C(u))
-                        if (u as usize) < n_inds && matches!(ix.head(b).node, Node::Class(_)) =>
+                        if (u as usize) < n_inds
+                            && matches!(ix.head(b).node, Node::Class(_) | Node::Fresh(_)) =>
                     {
                         if let Some(grow) = reserve_vec(
                             facts.len(),
@@ -22710,32 +22825,80 @@ impl Saturation {
                 #[cfg(test)]
                 publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClosureTick);
                 tick(1)?;
-                self.visit_satisfiable_named_subsumers(
-                    b,
-                    || {
-                        #[cfg(test)]
-                        publish_root_test_hooks::emit(publish_root_test_hooks::Event::ClosureTick);
-                        tick(1)
-                    },
-                    |s| {
-                        if matches!(ix.head(s).node, Node::Class(_)) {
-                            if let Some(grow) = reserve_vec(
-                                cs.len(),
-                                cs.capacity(),
-                                std::mem::size_of::<Ex>(),
-                                1,
-                                totals,
-                                &mut scratch_bytes,
-                            )? {
-                                cs.try_reserve_exact(grow)
-                                    .map_err(|_| mem_err(held.saturating_add(scratch_bytes)))?;
-                            }
-                            cs.push(s);
+                let mut append =
+                    |cs: &mut Vec<Ex>,
+                     source: Ex,
+                     tick: &mut dyn FnMut(usize) -> Result<(), Error>| {
+                        self.visit_satisfiable_named_subsumers(
+                            source,
+                            || {
+                                #[cfg(test)]
+                                publish_root_test_hooks::emit(
+                                    publish_root_test_hooks::Event::ClosureTick,
+                                );
+                                tick(1)
+                            },
+                            |s| {
+                                if matches!(ix.head(s).node, Node::Class(_)) {
+                                    if let Some(grow) = reserve_vec(
+                                        cs.len(),
+                                        cs.capacity(),
+                                        std::mem::size_of::<Ex>(),
+                                        1,
+                                        totals,
+                                        &mut scratch_bytes,
+                                    )? {
+                                        cs.try_reserve_exact(grow).map_err(|_| {
+                                            mem_err(held.saturating_add(scratch_bytes))
+                                        })?;
+                                    }
+                                    cs.push(s);
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        Ok::<_, Error>(())
+                    };
+                append(cs, b, &mut tick)?;
+                // A universal with a union filler gives a ground unit for
+                // its fresh name. Intersect the saturated rows of the live
+                // alternatives of its defining clause. Never choose a branch.
+                if matches!(ix.head(b).node, Node::Fresh(_)) {
+                    for &id in dx.by_body.get(&b).into_iter().flatten() {
+                        tick(1)?;
+                        // The datatype theory uses a sentinel posting after the clauses.
+                        let Some((body, head)) = dx.clauses.get(id as usize) else {
+                            continue;
+                        };
+                        if body.as_ref() != [b] || head.len() < 2 {
+                            continue;
                         }
-                        Ok(())
-                    },
-                )?;
+                        let start = cs.len();
+                        let mut seeded = false;
+                        for &alt in head.iter() {
+                            tick(1)?;
+                            if self.is_bottom(alt) {
+                                continue;
+                            }
+                            if !seeded {
+                                append(cs, alt, &mut tick)?;
+                                seeded = true;
+                                continue;
+                            }
+                            let mut end = start;
+                            for j in start..cs.len() {
+                                tick(1)?;
+                                if self.raw_has_subsumer(alt, cs[j]) {
+                                    cs[end] = cs[j];
+                                    end += 1;
+                                }
+                            }
+                            cs.truncate(end);
+                        }
+                    }
+                }
             }
+            cs.retain(|&b| matches!(ix.head(b).node, Node::Class(_)));
             cs.sort_unstable();
             cs.dedup();
         }
@@ -25722,7 +25885,10 @@ impl Gauge<'_> {
         if let Some(numeric) = &self.numeric {
             match numeric.grow_base(grown) {
                 Ok(()) => {}
-                Err(Error::Memory { .. }) => return Err(over()),
+                Err(e @ Error::Memory { .. }) => {
+                    self.over.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
                 Err(e) => return Err(e),
             }
             *self.peak.lock() = numeric.peak();
@@ -27634,6 +27800,7 @@ pub(super) mod el_test_hooks {
         pub worlds_join_reserved_used: usize,
         pub worlds_join_reserved_phys_cap: usize,
         pub worlds_outer_vec_checked: usize,
+        pub worlds_outer_vec_live: usize,
         pub worlds_outer_vec_used: usize,
         pub worlds_outer_vec_limit: usize,
     }
@@ -27680,6 +27847,7 @@ pub(super) mod el_test_hooks {
         worlds_join_reserved_used: AtomicUsize,
         worlds_join_reserved_phys_cap: AtomicUsize,
         worlds_outer_vec_checked: AtomicUsize,
+        worlds_outer_vec_live: AtomicUsize,
         worlds_outer_vec_used: AtomicUsize,
         worlds_outer_vec_limit: AtomicUsize,
         scan_cb: Option<ScanCallback>,
@@ -27727,6 +27895,7 @@ pub(super) mod el_test_hooks {
                 worlds_join_reserved_used: AtomicUsize::new(0),
                 worlds_join_reserved_phys_cap: AtomicUsize::new(0),
                 worlds_outer_vec_checked: AtomicUsize::new(0),
+                worlds_outer_vec_live: AtomicUsize::new(0),
                 worlds_outer_vec_used: AtomicUsize::new(0),
                 worlds_outer_vec_limit: AtomicUsize::new(usize::MAX),
                 scan_cb,
@@ -27798,6 +27967,7 @@ pub(super) mod el_test_hooks {
                     .worlds_join_reserved_phys_cap
                     .load(Ordering::Relaxed),
                 worlds_outer_vec_checked: self.worlds_outer_vec_checked.load(Ordering::Relaxed),
+                worlds_outer_vec_live: self.worlds_outer_vec_live.load(Ordering::Relaxed),
                 worlds_outer_vec_used: self.worlds_outer_vec_used.load(Ordering::Relaxed),
                 worlds_outer_vec_limit: self.worlds_outer_vec_limit.load(Ordering::Relaxed),
             }
@@ -28093,10 +28263,11 @@ pub(super) mod el_test_hooks {
         });
     }
 
-    pub(super) fn record_worlds_outer_vec(used: usize, limit: Option<usize>) {
+    pub(super) fn record_worlds_outer_vec(live: usize, used: usize, limit: Option<usize>) {
         ACTIVE_PROBE.with(|slot| {
             if let Some(p) = slot.borrow().as_ref() {
                 p.worlds_outer_vec_checked.fetch_add(1, Ordering::Relaxed);
+                p.worlds_outer_vec_live.fetch_max(live, Ordering::Relaxed);
                 p.worlds_outer_vec_used.fetch_max(used, Ordering::Relaxed);
                 p.worlds_outer_vec_limit
                     .store(limit.unwrap_or(usize::MAX), Ordering::Relaxed);
@@ -29086,6 +29257,12 @@ mod tests {
         out.leave_out_unmapped(one("q"));
         assert_eq!(out.stats.unmapped, 2);
         assert_eq!(out.unmapped.count, 2);
+        let mut capped = Unmapped::from_sample(1, vec![triple("p"); UNMAPPED_LISTED + 1]);
+        assert_eq!(capped.count, UNMAPPED_LISTED + 1);
+        assert_eq!(capped.triples.len(), UNMAPPED_LISTED);
+        assert!(capped.truncated);
+        capped.omit(usize::MAX);
+        assert_eq!(capped.merge(&out.unmapped).count, usize::MAX);
         assert_eq!(out.unmapped.triples, vec![triple("p"), triple("q")]);
         assert!(!out.unmapped.truncated && !out.complete);
         assert_eq!(out.consistency, Consistency::Unknown);
@@ -31337,6 +31514,37 @@ Ontology(
         assert!(
             it.individuals.iter().any(index::is_anonymous),
             "the anonymous individual is an individual of the run"
+        );
+    }
+
+    #[test]
+    fn gauge_reports_the_numeric_floor_and_disjoint_headers_count_once() {
+        let limits = Limits {
+            max_memory: Some(100),
+            ..Default::default()
+        };
+        let gauge = Gauge {
+            limits: &limits,
+            numeric: Some(numeric::Budget::new(&limits, 80, None)),
+            base: 0,
+            held: AtomicUsize::new(0),
+            peak: parking_lot::Mutex::new(0),
+            over: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert!(matches!(
+            gauge.tell(30),
+            Err(Error::Memory {
+                limit: 100,
+                used: 110
+            })
+        ));
+        let mut ax = Axioms::default();
+        let base = ax.bytes();
+        ax.disjoint.push(vec![1, 2]);
+        assert_eq!(
+            ax.bytes() - base,
+            ax.disjoint.capacity() * size_of::<Vec<Ex>>()
+                + ax.disjoint[0].capacity() * size_of::<Ex>()
         );
     }
 
@@ -37143,11 +37351,7 @@ Ontology(
         refuse_after.store(true, Ordering::Relaxed);
         let calls_before = charge_calls.load(Ordering::Relaxed);
         admitted.cover(&kinds, sat.excluded(), None).unwrap();
-        let unmapped = Unmapped {
-            count: 1,
-            triples: Vec::new(),
-            truncated: false,
-        };
+        let unmapped = Unmapped::from_sample(1, Vec::new());
         admitted.leave_out_unmapped(unmapped).unwrap();
         assert_eq!(charge_calls.load(Ordering::Relaxed), calls_before);
 
@@ -37220,11 +37424,7 @@ Ontology(
             axiom: el_kinds[0].clone(),
             gap: Gap::Partial("test"),
         }];
-        let unmapped = Unmapped {
-            count: 1,
-            triples: Vec::new(),
-            truncated: false,
-        };
+        let unmapped = Unmapped::from_sample(1, Vec::new());
         let run_at_k =
             |max_memory: Option<usize>,
              charge: Option<Arc<dyn Fn(usize) -> bool + Send + Sync>>| {
@@ -37312,11 +37512,7 @@ Ontology(
     #[test]
     fn module_coverage_admits_subset_and_full_lists_under_tight_cap_and_pool() {
         let pad = "m".repeat(512);
-        let unmapped = Unmapped {
-            count: 1,
-            triples: Vec::new(),
-            truncated: false,
-        };
+        let unmapped = Unmapped::from_sample(1, Vec::new());
 
         // 1. Module coverage returning a nonempty strict subset `S`, followed by
         //    `leave_out_unmapped` requiring the full list `F`.
@@ -43255,16 +43451,33 @@ Ontology(
 
         // 1. Unrestricted incremental run: verify surviving worlds stayed reused with
         //    tombstones, 64 -> 128 bucket resize occurred, and physical heap is covered.
-        let (inc_res, sample_inc) = numeric::tests::measure(|| {
-            cal.classify(
-                &next_kinds,
-                Some(Changes {
-                    added: &added_refs,
-                    removed: &removed_refs,
-                }),
-                &unrestricted,
-            )
-        });
+        // Both allocations before index comparison share this live base.
+        let worlds = cal.worlds_bytes();
+        let deps = cal.el_deps.bytes();
+        assert!(worlds > 0 && deps > 0);
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = observed.clone();
+        let (inc_res, sample_inc) = admission_test::with_hook(
+            move |point| {
+                if let admission_test::Point::GrowthTables { other, live } = point {
+                    assert_eq!(live, other + worlds + deps);
+                    probe.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+            || {
+                numeric::tests::measure(|| {
+                    cal.classify(
+                        &next_kinds,
+                        Some(Changes {
+                            added: &added_refs,
+                            removed: &removed_refs,
+                        }),
+                        &unrestricted,
+                    )
+                })
+            },
+        );
+        assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
         let inc_out = inc_res.unwrap();
         assert!(inc_out.stats.incremental);
         assert_eq!(
@@ -45087,15 +45300,20 @@ Ontology(\n\
         );
         let join_used = counts.worlds_join_reserved_used;
         let outer_bytes = 2 * std::mem::size_of::<Vec<(index::Ex, world::WorldDep)>>();
-        assert!(
-            counts.worlds_join_pre_peak <= join_used,
-            "fixture must peak at worlds_join (pre_peak={} <= join_used={join_used})",
-            counts.worlds_join_pre_peak
+        // Worker scratch can peak before the join, and the join's temporary
+        // rehash space is gone by the time the outer vector is admitted.
+        // Its request must cover both headers on top of the live table.
+        assert!(counts.worlds_outer_vec_checked >= 1);
+        assert_eq!(
+            counts.worlds_outer_vec_used,
+            counts.worlds_outer_vec_live + outer_bytes
         );
         assert!(
-            out_base.stats.peak_memory >= join_used + outer_bytes,
-            "uncapped peak {} must cover worlds_join ({join_used}) + outer_vec ({outer_bytes})",
             out_base.stats.peak_memory
+                >= counts
+                    .worlds_join_pre_peak
+                    .max(join_used)
+                    .max(counts.worlds_outer_vec_used)
         );
 
         // Run with `max_memory: None` and explicit `horn_memory`: non-partial Phase 3
@@ -45127,7 +45345,10 @@ Ontology(\n\
             counts_horn_only.worlds_outer_vec_limit, horn_cap,
             "non-partial Phase 3 outer_vec must enforce horn_memory ({horn_cap}) when max_memory is None"
         );
-        assert!(counts_horn_only.worlds_outer_vec_used > 0);
+        assert_eq!(
+            counts_horn_only.worlds_outer_vec_used,
+            counts_horn_only.worlds_outer_vec_live + outer_bytes
+        );
 
         // With both `max_memory` and lower `horn_memory`, `outer_vec` must still enforce
         // the `phase_limits` intersection (`horn_cap`), not the higher `limits.max_memory`.
@@ -45149,6 +45370,10 @@ Ontology(\n\
         assert_eq!(out_inter.stats.tier, Tier::Horn);
         assert!(!out_inter.stats.horn_over_budget);
         assert!(counts_inter.worlds_outer_vec_checked >= 1);
+        assert_eq!(
+            counts_inter.worlds_outer_vec_used,
+            counts_inter.worlds_outer_vec_live + outer_bytes
+        );
         assert_eq!(
             counts_inter.worlds_outer_vec_limit, horn_cap,
             "non-partial Phase 3 outer_vec must enforce phase_limits intersection ({horn_cap})"

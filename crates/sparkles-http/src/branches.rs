@@ -209,6 +209,10 @@ async fn select_branch(
         let seg = path.split('/').nth(2).unwrap_or("");
         // `/$/datasets/{ds}/clone` copies a branch too
         let clone = seg == "datasets" && path.ends_with("/clone");
+        let lock_proposal = matches!(
+            path.split('/').collect::<Vec<_>>().as_slice(),
+            ["", "$", "resources", _, "versions", _, "lock", "propose", _]
+        );
         // reverts and cherry-picks name their branch with `branch`, and check it
         if PICK_ROUTES.contains(&seg) {
             return next.run(req).await;
@@ -230,6 +234,7 @@ async fn select_branch(
             });
         if branch != MAIN
             && !clone
+            && !lock_proposal
             && !algo_run
             && !memberships
             && !rebuild_identities

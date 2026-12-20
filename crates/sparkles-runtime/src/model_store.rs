@@ -467,13 +467,40 @@ impl sparkles::vector::embed::LocalModel for Adapter {
         query: bool,
         dimension: Option<usize>,
     ) -> Result<Vec<Vec<f32>>, CallError> {
+        self.run(inputs, query, dimension, None)
+    }
+
+    fn embed_controlled(
+        &self,
+        inputs: &[String],
+        query: bool,
+        dimension: Option<usize>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Vec<Vec<f32>>, CallError> {
+        self.run(inputs, query, dimension, Some(stopped))
+    }
+}
+
+#[cfg(feature = "embed-local")]
+impl Adapter {
+    fn run(
+        &self,
+        inputs: &[String],
+        query: bool,
+        dimension: Option<usize>,
+        stopped: Option<&dyn Fn() -> bool>,
+    ) -> Result<Vec<Vec<f32>>, CallError> {
         let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
         let kind = if query {
             sparkles_embed::Kind::Query
         } else {
             sparkles_embed::Kind::Document
         };
-        let mut vs = self.0.embed(&refs, kind).map_err(|e| match e {
+        let mut vs = match stopped {
+            Some(stop) => self.0.embed_controlled(&refs, kind, stop),
+            None => self.0.embed(&refs, kind),
+        }
+        .map_err(|e| match e {
             sparkles_embed::Error::Busy => {
                 CallError::Transient(e.to_string(), Some(Duration::from_secs(1)))
             }

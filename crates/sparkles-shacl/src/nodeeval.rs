@@ -79,13 +79,15 @@ impl Engine<'_> {
         Ok(Self::fresh_result_term(ctx, id, &format!("q{call}"))?.map(|t| self.lit_id(&t)))
     }
 
-    fn is_true(&self, id: Id) -> bool {
-        matches!(self.data.term(id), Some(Term::Literal(l)) if l.datatype() == xsd::BOOLEAN && matches!(l.value(), "true" | "1"))
+    fn is_true(&self, id: Id) -> Result<bool> {
+        Ok(
+            matches!(self.term(id)?, Term::Literal(l) if l.datatype() == xsd::BOOLEAN && matches!(l.value(), "true" | "1")),
+        )
     }
 
     /// Is `ids` exactly the list `( true )`?
-    pub(crate) fn only_true(&self, ids: &[Id]) -> bool {
-        matches!(ids, [x] if self.is_true(*x))
+    pub(crate) fn only_true(&self, ids: &[Id]) -> Result<bool> {
+        Ok(matches!(ids, [x] if self.is_true(*x)?))
     }
 
     /// The single node of an evaluation that may give at most one (the arguments of list
@@ -216,7 +218,7 @@ impl Engine<'_> {
             }
             Expr::If { cond, then, els } => {
                 let c = self.eval(*cond, focus, scope, cx)?;
-                let branch = if self.only_true(&c) { then } else { els };
+                let branch = if self.only_true(&c)? { then } else { els };
                 match branch {
                     Some(b) => self.eval(*b, focus, scope, cx),
                     None => Ok(Vec::new()),
@@ -279,7 +281,7 @@ impl Engine<'_> {
                 for (i, x) in n.into_iter().enumerate() {
                     self.tick(i)?;
                     let k = self.eval(*by, x, scope, cx)?;
-                    let key = k.first().and_then(|k| self.data.value(*k));
+                    let key = k.first().map(|k| self.value(*k)).transpose()?;
                     keyed.push((x, key));
                 }
                 keyed.sort_by(|a, b| value::order_cmp(a.1.as_ref(), b.1.as_ref()));
@@ -332,9 +334,7 @@ impl Engine<'_> {
                 let n = self.eval(*x, focus, scope, cx)?;
                 let mut best: Option<(Id, Value)> = None;
                 for id in n {
-                    let Some(v) = self.data.value(id) else {
-                        continue;
-                    };
+                    let v = self.value(id)?;
                     best = match best {
                         None => Some((id, v)),
                         Some((bid, bv)) => {
@@ -356,9 +356,7 @@ impl Engine<'_> {
                     xsd::INTEGER,
                 )));
                 for id in n {
-                    let Some(v) = self.data.value(id) else {
-                        return fail("shnex:sum of a node that has no value");
-                    };
+                    let v = self.value(id)?;
                     acc = value::arith(NumOp::Add, &acc, &v).map_err(|_| {
                         ExprFailure(format!("shnex:sum cannot add {}", self.show(id)))
                     })?;
@@ -371,7 +369,7 @@ impl Engine<'_> {
                 let mut seen = FxHashSet::default();
                 for t in types {
                     self.check_limits()?;
-                    if !matches!(self.data.term(t), Some(Term::NamedNode(_))) {
+                    if !matches!(self.term(t)?, Term::NamedNode(_)) {
                         return fail(format!(
                             "shnex:instancesOf expects classes that are IRIs, found {}",
                             self.show(t)
@@ -406,9 +404,7 @@ impl Engine<'_> {
                 let (Some(n), Some(s)) = (n, s) else {
                     return Ok(Vec::new());
                 };
-                let Some(term) = self.data.term(s) else {
-                    return fail("shnex:conformsToShape: the shape is not a node");
-                };
+                let term = self.term(s)?;
                 if !matches!(term, Term::NamedNode(_) | Term::BlankNode(_)) {
                     return fail(format!("shnex:conformsToShape: {term} is not a shape"));
                 }
@@ -601,7 +597,7 @@ impl Engine<'_> {
         match shape.deactivated_expr {
             Some(e) => {
                 let r = self.eval(e, focus, &Scope::default(), cx)?;
-                Ok(self.only_true(&r))
+                self.only_true(&r)
             }
             None => Ok(false),
         }
@@ -744,4 +740,52 @@ pub fn eval_expression_in_graph(
 ) -> Result<Vec<Term>> {
     let (shapes, id) = Shapes::from_graph_with_expression(shapes_graph, bnodes_in_store, expr)?;
     eval_expression(snap, &shapes, id, focus, scope, opts)
+}
+
+#[test]
+fn undecodable_values_cannot_disappear_from_an_aggregate_or_pass_a_negated_range() {
+    use sparkles_core::io::RdfFormat;
+    let mut shapes = Shapes::parse_for_gate(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         <urn:S> a sh:NodeShape ; sh:not [ sh:minInclusive 1 ] .",
+        RdfFormat::Turtle,
+        None,
+        None,
+    )
+    .unwrap();
+    let si = shapes.by_node[&Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:S"))];
+    let focus = shapes.exprs.len();
+    shapes.exprs.extend([
+        Expr::Var("focusNode".into()),
+        Expr::Min(focus),
+        Expr::Max(focus),
+        Expr::OrderBy {
+            nodes: focus,
+            by: focus,
+            desc: false,
+        },
+    ]);
+    let store = sparkles_core::store::Store::in_memory(Default::default());
+    let (data, ids) =
+        crate::data::DataGraph::new(store.snapshot(), None, &[], &[], &shapes).unwrap();
+    let engine = Engine::new(&shapes, &data, ids, &Default::default()).unwrap();
+    for bad in [
+        Id::new(sparkles_core::id::Tag::Vocab, 999),
+        Id::delta(999),
+        Id::local(999),
+    ] {
+        for expr in focus + 1..shapes.exprs.len() {
+            assert!(
+                engine
+                    .eval(expr, bad, &Scope::default(), &mut Cx::default())
+                    .is_err()
+            );
+        }
+        assert!(engine.conforms(si, bad, &mut Cx::default()).is_err());
+    }
+    assert!(
+        engine
+            .conforms(si, Id::from_i64(0).unwrap(), &mut Cx::default())
+            .unwrap()
+    );
 }

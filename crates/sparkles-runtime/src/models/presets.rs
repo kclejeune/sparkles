@@ -73,6 +73,9 @@ impl Preset {
             "endpoint": self.endpoint,
             "models": { self.model: entry },
         });
+        if self.name == "openai" {
+            p["promptCaching"] = json!({"enabled":true});
+        }
         if let Some(s) = self.secret {
             p["apiKey"] = json!({ "secret": s });
         }
@@ -134,6 +137,7 @@ mod tests {
             };
             let (_, body) = build(pc, &req);
             if name == "openai" {
+                assert!(pc.follows_up());
                 assert_eq!(body["max_completion_tokens"], json!(16384));
                 assert_eq!(body["reasoning_effort"], json!("medium"));
                 assert!(body.get("max_tokens").is_none() && body.get("temperature").is_none());
@@ -161,6 +165,7 @@ mod tests {
             assert_eq!(u["endpoint"], p.endpoint, "{}", p.name);
             assert_eq!(u["secret"].as_str(), p.secret, "{}", p.name);
             assert_eq!(u["model"], p.model, "{}", p.name);
+            assert_eq!(u["promptCaching"], p.provider()["promptCaching"]);
             let options: Value = serde_json::from_str(p.model_options).unwrap();
             assert_eq!(u["modelOptions"], options, "{}", p.name);
         }
