@@ -246,7 +246,7 @@ fn graph_name(g: Option<&str>) -> GraphName {
 
 /// An unknown term is distinct from a refused read, including when checking
 /// incoming references on the original, unmasked state.
-fn quad_of(read: &Reader<'_>, q: [Id; 4]) -> Result<Option<Quad>> {
+pub(super) fn quad_of(read: &Reader<'_>, q: [Id; 4]) -> Result<Option<Quad>> {
     let subject = match read.term(q[0])? {
         Some(Term::NamedNode(n)) => NamedOrBlankNode::NamedNode(n),
         Some(Term::BlankNode(b)) => NamedOrBlankNode::BlankNode(b),
@@ -659,11 +659,7 @@ impl Built {
                     .iter()
                     .find(|f| f.id() == e.field)
                     .filter(|f| {
-                        let t = parent
-                            .built
-                            .target
-                            .as_ref()
-                            .map(|g| Term::NamedNode(NamedNode::new_unchecked(g.as_str())));
+                        let t = parent.built.target.as_ref().map(|g| graph_term(g));
                         !parent.built.hidden(f, t.as_ref())
                     })
                     .ok_or_else(|| {
@@ -812,10 +808,7 @@ impl Built {
         let read = self.read()?;
         let node = &nodes[me];
         let focus = &self.focus;
-        let target = self
-            .target
-            .as_ref()
-            .map(|g| Term::NamedNode(NamedNode::new_unchecked(g.as_str())));
+        let target = self.target.as_ref().map(|g| graph_term(g));
         let target_name = || {
             self.target
                 .as_deref()

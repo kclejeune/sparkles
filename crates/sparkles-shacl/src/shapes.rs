@@ -417,6 +417,22 @@ impl Shapes {
         Parser::new(&graph).parse(false)
     }
 
+    /// Compile an admitted form source with the ordinary SHACL semantics.
+    /// A stored graph keeps its blank identities and binds $shapesGraph.
+    pub fn from_form_source(
+        graph: &Graph,
+        stored: Option<&str>,
+        deadline: Option<Instant>,
+        charge: &crate::constraints::Charge<'_>,
+    ) -> Result<Shapes> {
+        let mut parser = Parser::new(graph);
+        parser.deadline = deadline;
+        parser.charge = Some(charge);
+        let mut shapes = parser.parse(stored.is_some())?;
+        shapes.source_graph = stored.map(str::to_owned);
+        Ok(shapes)
+    }
+
     /// Parse an inline RDF draft whose blank-node constants retain stored identities.
     ///
     /// Existing store labels resolve in the validation snapshot; unknown labels remain
@@ -926,6 +942,7 @@ const SHAPE_PARAMS: &[NamedNodeRef<'static>] = &[
 
 pub(crate) struct Parser<'g> {
     template: Option<&'g crate::constraints::Charge<'g>>,
+    charge: Option<&'g crate::constraints::Charge<'g>>,
     /// Component IRI and required parameter predicates, without validator plans.
     template_components: Vec<(NamedNode, Vec<NamedNode>)>,
     pub(crate) g: G<'g>,
@@ -945,6 +962,7 @@ impl<'g> Parser<'g> {
         Parser {
             g: G { g: graph },
             template: None,
+            charge: None,
             template_components: Vec::new(),
             out: Shapes::default(),
             gate: false,
@@ -964,7 +982,7 @@ impl<'g> Parser<'g> {
     }
 
     pub(crate) fn check_deadline(&self) -> Result<()> {
-        if let Some(charge) = self.template {
+        if let Some(charge) = self.charge {
             charge(0)?;
         }
         crate::data::check_deadline(self.deadline).map_err(Into::into)
@@ -993,7 +1011,7 @@ impl<'g> Parser<'g> {
             }
             crate::sparql::check_gate_declarations(&self.g, self.deadline)?;
         }
-        self.components = crate::sparql::parse_components(&self.g, self.deadline)?;
+        self.components = crate::sparql::parse_components(&self.g, self.deadline, self.charge)?;
         self.check_deadline()?;
         self.parse_functions()?;
         self.check_deadline()?;
@@ -1082,6 +1100,7 @@ impl<'g> Parser<'g> {
         let mut parser = Self::new(graph);
         parser.deadline = Some(deadline);
         parser.template = Some(charge);
+        parser.charge = Some(charge);
         if class.is_some() {
             parser.read_template_components(charge)?;
         }
@@ -1146,21 +1165,15 @@ impl<'g> Parser<'g> {
         if as_subject(node).is_none() {
             bail!("a literal cannot be a shape: {node}");
         }
-        if let Some(charge) = self.template {
+        if let Some(charge) = self.charge {
             charge((2 * size_of::<Shape>() + 2 * size_of::<Term>()) as u64)?;
         }
         let id = self.out.shapes.len();
         let g = self.g;
         let path = match g.object(node, sh::PATH) {
             Some(p) => Some(
-                PropertyPath::parse(
-                    &g,
-                    &p,
-                    0,
-                    self.deadline,
-                    self.template.unwrap_or(&|_| Ok(())),
-                )
-                .with_context(|| format!("sh:path of shape {node}"))?,
+                PropertyPath::parse(&g, &p, 0, self.deadline, self.charge.unwrap_or(&|_| Ok(())))
+                    .with_context(|| format!("sh:path of shape {node}"))?,
             ),
             None => None,
         };
@@ -1354,7 +1367,7 @@ impl<'g> Parser<'g> {
     fn shape_list(&mut self, head: &Term) -> Result<Vec<ShapeId>> {
         let items =
             self.g
-                .list_controlled(head, self.deadline, self.template.unwrap_or(&|_| Ok(())))?;
+                .list_controlled(head, self.deadline, self.charge.unwrap_or(&|_| Ok(())))?;
         items.iter().map(|t| self.shape(t)).collect()
     }
 
@@ -1585,7 +1598,7 @@ impl<'g> Parser<'g> {
         for t in g.values_until(node, sh::LANGUAGE_IN, self.deadline) {
             let t = t?;
             let mut langs = Vec::new();
-            for term in g.list(&t, self.deadline)? {
+            for term in g.list_controlled(&t, self.deadline, self.charge.unwrap_or(&|_| Ok(())))? {
                 self.check_deadline()?;
                 if let Some(lang) = literal_str(&term) {
                     langs.push(lang.to_owned());
@@ -1693,7 +1706,9 @@ impl<'g> Parser<'g> {
         if g.is_true_until(node, sh::CLOSED, self.deadline)? {
             let mut ignored = Vec::new();
             for list in g.values_until(node, sh::IGNORED_PROPERTIES, self.deadline) {
-                for term in g.list(&list?, self.deadline)? {
+                for term in
+                    g.list_controlled(&list?, self.deadline, self.charge.unwrap_or(&|_| Ok(())))?
+                {
                     self.check_deadline()?;
                     ignored.push(term);
                 }
@@ -1724,7 +1739,7 @@ impl<'g> Parser<'g> {
         for t in g.values_until(node, sh::IN, self.deadline) {
             let t = t?;
             let mut ids = Vec::new();
-            for item in g.list(&t, self.deadline)? {
+            for item in g.list_controlled(&t, self.deadline, self.charge.unwrap_or(&|_| Ok(())))? {
                 #[cfg(test)]
                 compile_control_tests::observe(compile_control_tests::Phase::InternMember);
                 self.check_deadline()?;
@@ -1782,7 +1797,7 @@ impl<'g> Parser<'g> {
         }
         for comp in &self.components {
             self.check_deadline()?;
-            for inst in comp.instances(&g, node, path, self.deadline)? {
+            for inst in comp.instances(&g, node, path, self.deadline, self.charge)? {
                 #[cfg(test)]
                 compile_control_tests::observe(compile_control_tests::Phase::AppendComponent);
                 self.check_deadline()?;

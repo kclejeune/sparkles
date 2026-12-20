@@ -464,7 +464,7 @@ pub(super) fn schema(p: &mut Paths) {
         POST "/$/graph/{ds}/groups" => "getGraphGroups", "Groups of a class or group"
             .doc("Groups the instances of a class, or of a group from an earlier answer, by the communities F14 wrote, by a property's most frequent values or ranges, or into the members themselves, and counts the edges between the groups, to the sibling groups of the path and to the other classes. `by` is `auto` (the default), `members`, `{\"community\": IRI}`, `{\"property\": IRI, \"buckets\": n}` or `{\"reports\": {\"level\": n}}`. The last groups the whole dataset by its GraphRAG community hierarchy, leaves `within` out, reads only main and answers `available: false` with a reason, and nothing from the reports, when the caller's access does not cover the reports graph. Every count comes from queries run under the caller's view, timeout and memory budget, so it needs read through the query endpoint and fails with `507` like a query. Answers hold at most 5,000 groups or members and 20,000 edges, and say when they were cut. An edge's ends are `g:` and a group id, `c:` and a class IRI, or `m:` and a member IRI.")
             .see("graph-overview")
-            .params(&["timeout", "reasoning"])
+            .params(&["timeout", "queryReasoningCompat", "reasoningProfile", "maxDerived"])
             .json_inline_body(true, "What to group and how.", closed_schema! {
                 "within": any_obj() => "`{\"class\": IRI}` or `{\"group\": id}`. It is required except with `by: {\"reports\": {}}`.",
                 "by": any() => "`auto`, `members`, `{\"community\": IRI}`, `{\"property\": IRI, \"buckets\": n}` with 2 to 48 buckets and 12 by default, or `{\"reports\": {\"level\": n, \"graph\": IRI}}` with a level from 0 to 15 and 0 by default.",
@@ -491,7 +491,7 @@ pub(super) fn schema(p: &mut Paths) {
         POST "/$/graph/{ds}/facets" => "getGraphFacets", "Facet histograms of a set"
             .doc("Counts the entities of a set by ranges of round width of a property's numbers or of the years of its dates, or by its 12 most frequent values, with the entities that have no value. The set is a class, up to 20,000 IRIs, or the distinct values of a variable of a `SELECT` query, and a set above 1,000,000 entities is refused with `507`. Each brush in `filters` keeps the entities with a value in its range or among its values, and each facet counts the set filtered by every brush but its own, so the facets filter each other. `matching` counts the set under every brush. A facet over a budget carries an `error` while the others stay. `candidates: true` also lists the properties of a sample of the set, ranked by the share that has a value. Every count comes from queries run under the caller's view, timeout and memory budget, so it needs read through the query endpoint and fails with `507` like a query.")
             .see("facets")
-            .params(&["timeout", "reasoning"])
+            .params(&["timeout", "queryReasoningCompat", "reasoningProfile", "maxDerived"])
             .json_inline_body(true, "The set, its facets and the brushes.", closed_schema! {
                 *"within": any_obj() => "`{\"class\": IRI}`, `{\"nodes\": [IRI, …]}` with up to 20,000 IRIs, or `{\"query\": SELECT, \"variable\": name}`.",
                 "facets": array(any_obj().desc("`{\"property\": IRI, \"bins\"?: 2–40, \"top\"?: 1–12, \"kind\"?: \"numeric\" | \"date\" | \"values\", \"edges\"?: [number, …], \"bars\"?: [term, …]}`. `edges` and `bars` hand back the ranges or values of an earlier answer.")).max_items(6),
@@ -626,6 +626,24 @@ pub(super) fn admin(p: &mut Paths) {
     }}
 
     routes! { p, tag = "Tasks", see = "datasets-admin" => {
+        GET "/$/running" => "listRunningQueries", "List running queries"
+            .doc("Lists the caller's active queries. Server administrators see all active queries. Query text and bindings are omitted.")
+            .q_str("dataset", "Restrict the list to this dataset.")
+            .ok_inline("Active queries.", sref_array("RunningQuery"));
+
+        GET "/$/running/{id}" => "getRunningQuery", "Inspect a running query"
+            .q_str("principal", "Disambiguate an id reused by several principals.")
+            .q_str("registration", "Select one registration from the list, including across scopes of one principal.")
+            .ok("The active query.", "RunningQuery")
+            .errors(&[404, 409]);
+
+        DELETE "/$/running/{id}" => "cancelRunningQuery", "Cancel a running query"
+            .doc("The owner or a server administrator can request cancellation. Other callers receive 404.")
+            .q_str("principal", "Disambiguate an id reused by several principals.")
+            .q_str("registration", "Select one registration from the list, including across scopes of one principal.")
+            .accepted("Cancellation requested.", "RunningQuery")
+            .errors(&[404, 409]);
+
         GET "/$/tasks" => "listTasks", "List tasks"
             .doc("Tasks of the datasets the caller may read. Server-wide tasks are listed for `server-admin` only.")
             .ok_inline("The tasks.", sref_array("Task"));

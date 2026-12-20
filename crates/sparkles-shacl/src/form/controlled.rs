@@ -28,18 +28,51 @@ pub fn form_layout_with(
             shapes,
             visited: FxHashSet::default(),
             out: FormLayout::default(),
+            choices: Vec::new(),
         },
         check,
+        fields_left: None,
     };
     for &shape in node_shapes {
         builder.shape(shape, None, 0)?;
     }
+    builder.walk.finish(builder.check)?;
     Ok(builder.walk.out)
+}
+
+pub(super) fn branch<'s>(
+    walk: Walk<'s>,
+    shape: ShapeId,
+    check: Control<'_>,
+    fields_left: &mut usize,
+) -> Result<Walk<'s>> {
+    let mut builder = Controlled {
+        walk,
+        check,
+        fields_left: Some(fields_left),
+    };
+    builder.shape(shape, None, 0)?;
+    Ok(builder.walk)
+}
+
+pub(super) fn admit_copy(shapes: &Shapes, field: &FormField, mut check: Control<'_>) -> Result<()> {
+    field_path(&field.path, &mut check)?;
+    for &source in &field.sources {
+        admit_property(
+            shapes,
+            source,
+            field.group.as_ref().map(|g| g.node()),
+            None,
+            &mut check,
+        )?;
+    }
+    Ok(())
 }
 
 struct Controlled<'s, 'c> {
     walk: Walk<'s>,
     check: Control<'c>,
+    fields_left: Option<&'c mut usize>,
 }
 
 fn lexical(text: &str, check: &mut Control<'_>) -> Result<()> {
@@ -148,6 +181,7 @@ impl Controlled<'_, '_> {
                         depth + 1,
                     )?;
                 }
+                Constraint::Or(_) | Constraint::Xone(_) => self.walk.choice(constraint),
                 Constraint::And(nodes) => {
                     for &node in nodes {
                         self.shape(node, via, depth + 1)?;
@@ -188,6 +222,12 @@ impl Controlled<'_, '_> {
                 previous = Some(field);
                 break;
             }
+        }
+        if previous.is_none()
+            && let Some(left) = &mut self.fields_left
+        {
+            anyhow::ensure!(**left > 0, "form alternative field allowance exceeded");
+            **left -= 1;
         }
         admit_property(shapes, index, via, previous, &mut self.check)?;
         self.walk.property(index, via);

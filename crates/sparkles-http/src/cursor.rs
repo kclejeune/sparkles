@@ -21,6 +21,7 @@ use sparkles::sparql::results::{
 };
 use sparkles::sparql::{CursorPlan, CursorStats, CursorStatus, ExecutionMode, QueryExecution};
 use sparkles_runtime::obs::DeferredReport;
+use sparkles_runtime::state::running::Registration;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -31,7 +32,7 @@ pub(super) struct Request {
     pub options: QueryOptions,
     pub params: Params,
     pub uri: Uri,
-    pub guard: CancelOnDrop,
+    pub guard: Registration,
     pub limit: Option<u64>,
     /// the declared and runtime prefixes, for graph results (spec C20 §5)
     pub prefixes: std::collections::BTreeMap<String, String>,
@@ -47,7 +48,7 @@ pub struct AutoRequest<'a> {
     pub at: Option<sparkles::history::At>,
     pub params: &'a Params,
     pub uri: &'a Uri,
-    pub guard: CancelOnDrop,
+    pub guard: Registration,
     pub limit: Option<u64>,
     pub format: SolutionsFormat,
     pub thrift: bool,
@@ -69,7 +70,7 @@ pub enum AutoOutcome {
         resolved: Option<sparkles::history::Resolved>,
         t0: Option<std::time::SystemTime>,
         began: Instant,
-        guard: CancelOnDrop,
+        guard: Registration,
         prefixes: std::collections::BTreeMap<String, String>,
     },
     /// A cursor opened and produced a complete or streaming HTTP response.
@@ -82,7 +83,7 @@ pub(super) struct Serve {
     pub timeouts: stream::Timeouts,
     pub params: Params,
     pub uri: Uri,
-    pub guard: CancelOnDrop,
+    pub guard: Registration,
     pub limit: Option<u64>,
     fmt: ResolvedFormat,
     pub prefixes: std::collections::BTreeMap<String, String>,
@@ -361,7 +362,7 @@ fn finish_serialized_response(
     ds: &Arc<Dataset>,
     params: &Params,
     uri: &Uri,
-    guard: CancelOnDrop,
+    guard: Registration,
     timeout: Option<std::time::Duration>,
     inferences: QueryInferences,
     meta: OpenMeta,
@@ -1590,7 +1591,7 @@ pub(super) async fn serve(
 
 struct CancelBody {
     inner: BodyDataStream,
-    _guard: CancelOnDrop,
+    _guard: Registration,
 }
 impl Stream for CancelBody {
     type Item = Result<Bytes, axum::Error>;

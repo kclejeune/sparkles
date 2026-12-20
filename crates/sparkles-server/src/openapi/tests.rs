@@ -689,3 +689,13 @@ fn agent_request_limits_match_the_memory_tools() {
     assert_eq!(mention["types"]["maxItems"], 5);
     assert_eq!(mention["context"]["maxLength"], 500);
 }
+
+#[test]
+fn alternative_field_constraints_allow_the_server_constraint_members() {
+    let doc = doc();
+    let schema = &doc["paths"]["/$/forms/{ds}"]["get"]["responses"]["200"]["content"]["application/json"]
+        ["schema"];
+    let option = &schema["properties"]["alternatives"]["items"]["properties"]["options"]["items"];
+    let constraints = &option["properties"]["fields"]["items"]["properties"]["constraints"];
+    assert_eq!(constraints["additionalProperties"], true, "{constraints}");
+}

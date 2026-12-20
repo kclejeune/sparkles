@@ -18,7 +18,9 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value as J, json};
 use sparkles_core::sparql::results::term_json;
-use sparkles_shacl::form::{FieldGroup, FieldPath, FormField, FormLayout, form_layout, pick_lang};
+use sparkles_shacl::form::{
+    FieldGroup, FieldPath, FormField, FormLayout, form_layout_with, pick_lang,
+};
 use sparkles_shacl::{Shapes, ValidateOptions, ValidationReport};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,7 +51,7 @@ pub const MAX_DEPENDENTS: usize = 500;
 mod nested;
 pub use nested::{
     MAX_NESTED_ANCHORS, MAX_NESTED_DEPTH, MAX_NESTED_FIELDS, MAX_NESTED_NODES, NestedAnchor,
-    NestedFormModel, NestedNode, NestedTemplate,
+    NestedFormModel, NestedNode, NestedRead, NestedTemplate,
 };
 
 #[path = "edit.rs"]
@@ -210,6 +212,9 @@ pub struct FormModel {
     pub shapes: FormShapes,
     pub groups: Vec<FormGroup>,
     pub fields: Vec<Field>,
+    /// Node-level alternatives, with field ids referring to this model.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<J>,
     pub other: Vec<OtherProperty>,
     /// where new values go (`None`: the default graph)
     pub graph: Option<String>,
@@ -682,6 +687,13 @@ impl Forms {
         mut limits: Limits,
     ) -> Result<Built> {
         let (class, write) = scope;
+        // Flat reads and writes can expand the same shapes as nested reads.
+        // Keep the preparation through rendering whenever choices are present.
+        let flat = limits.preparation.is_none();
+        limits
+            .controls
+            .preparation
+            .get_or_insert_with(|| nested::Preparation::of(opts));
         limits.check()?;
         limits.lexical(focus)?;
         if let Some(class) = class {
@@ -727,8 +739,7 @@ impl Forms {
             .collect()
         };
         // shapes graphs are read under the view, without the triples it hides
-        let (shapes, mut vopts, missing) =
-            self.shapes(read.snap(), settings, &types, &access, opts)?;
+        let (shapes, mut vopts, missing) = self.shapes(&read, settings, &types, &access, opts)?;
         if let Some(g) = self.graph.as_deref() {
             if vopts.exclude_graphs.iter().any(|excluded| excluded == g) {
                 return Err(Error::invalid(
@@ -790,20 +801,27 @@ impl Forms {
             sparkles_shacl::shapes_for_node(read.snap(), &shapes, &focus, &vopts)
                 .map_err(crate::handles::from_anyhow)?
         };
-        let layout = if limits.preparation.is_some() {
-            sparkles_shacl::form::form_layout_with(&shapes, &node_shapes, &mut || {
-                limits.unit().map_err(anyhow::Error::new)
-            })
-            .map_err(crate::handles::from_anyhow)?
-        } else {
-            form_layout(&shapes, &node_shapes)
-        };
+        let layout = form_layout_with(&shapes, &node_shapes, &mut || {
+            limits.unit().map_err(anyhow::Error::new)
+        })
+        .map_err(crate::handles::from_anyhow)?;
         let policy = self.graph.as_ref().unwrap_or(&settings.target_graph);
         let target = target_graph(&read, &focus, policy)?;
         limits.lexical(policy)?;
         let target_policy = policy.clone();
         let mut prefixes = crate::io::standard_prefixes();
-        prefixes.extend(self.ds.store().prefixes());
+        let admit = |name: &str, iri: &str| {
+            limits.unit()?;
+            limits.lexical(name)?;
+            limits.lexical(iri)
+        };
+        for (name, iri) in &prefixes {
+            admit(name, iri)?;
+        }
+        prefixes.extend(self.ds.store().prefixes_with(&limits.read, admit)?);
+        if flat && layout.choices.is_empty() {
+            limits.controls.preparation = None;
+        }
         let (read_snap, masked) = (read.snap().clone(), read.masked);
         limits.view = read.limits.view.take();
         drop(read);
@@ -829,19 +847,30 @@ impl Forms {
             snap: read_snap,
             masked,
             lang: None,
-            prefixes,
+            prefixes: Arc::new(prefixes),
         })
     }
 
     /// The shapes of `settings` over `snap`, their data graph, and why there are none.
     fn shapes(
         &self,
-        snap: &Arc<Snapshot>,
+        read: &Reader<'_>,
         settings: &FormSettings,
         types: &[String],
         access: &Option<Arc<GraphAccess>>,
         opts: &QueryOptions,
     ) -> Result<(Arc<Shapes>, ValidateOptions, Option<String>)> {
+        let snap = read.snap();
+        let limits = &read.limits;
+        let parse = |graph: &oxrdf::Graph, stored: Option<&str>| {
+            Shapes::from_form_source(graph, stored, limits.deadline, &|bytes| {
+                for _ in 0..bytes.div_ceil(128).max(1) {
+                    limits.unit()?;
+                }
+                Ok(())
+            })
+            .map_err(crate::handles::from_anyhow)
+        };
         let mut vopts = ValidateOptions::default();
         let empty = || Arc::new(Shapes::default());
         match settings.shapes {
@@ -876,8 +905,33 @@ impl Forms {
                 {
                     return Err(Error::NotFound(format!("no such shapes graph: <{g}>")));
                 }
-                let shapes = Shapes::from_store_graphs(snap, &settings.graphs)
-                    .map_err(crate::handles::from_anyhow)?;
+                let shapes = {
+                    // Scan the masked source independently of the form's data graph.
+                    let mut graph = oxrdf::Graph::new();
+                    for iri in &settings.graphs {
+                        limits.unit()?;
+                        limits.lexical(iri)?;
+                        let id = if iri == crate::sparql::ctx::DEFAULT_GRAPH_IRI {
+                            Id::DEFAULT_GRAPH
+                        } else if let Some(id) = read.lookup_iri(iri)? {
+                            id
+                        } else {
+                            continue;
+                        };
+                        limits.read.scan(snap, Perm::Gspo, &[id.0], |q| {
+                            limits.unit()?;
+                            let quad = edit::quad_of(read, q)?
+                                .ok_or_else(|| Error::invalid("cannot decode form source quad"))?;
+                            graph.insert(&oxrdf::Triple::new(
+                                quad.subject,
+                                quad.predicate,
+                                quad.object,
+                            ));
+                            Ok(true)
+                        })?;
+                    }
+                    parse(&graph, settings.graphs.first().map(String::as_str))?
+                };
                 vopts.exclude_graphs = settings.graphs.clone();
                 vopts.exclude_graphs.push(INFERRED.into());
                 Ok((Arc::new(shapes), vopts, None))
@@ -908,8 +962,13 @@ impl Forms {
                     Arc::make_mut(&mut data).union_default_graph = false;
                 }
                 let draft = crate::schema::draft::draft_shapes(&data, &d).map_err(schema_error)?;
-                let shapes = Shapes::parse(&draft.shacl, crate::io::RdfFormat::Turtle, None)
-                    .map_err(crate::handles::from_anyhow)?;
+                let shapes = {
+                    limits.lexical(&draft.shacl)?;
+                    let graph =
+                        Shapes::read_graph(&draft.shacl, crate::io::RdfFormat::Turtle, None)
+                            .map_err(crate::handles::from_anyhow)?;
+                    parse(&graph, None)?
+                };
                 vopts.exclude_graphs.push(INFERRED.into());
                 Ok((Arc::new(shapes), vopts, None))
             }
@@ -977,7 +1036,7 @@ struct Built {
     raw: Arc<Snapshot>,
     masked: bool,
     lang: Option<String>,
-    prefixes: BTreeMap<String, String>,
+    prefixes: Arc<BTreeMap<String, String>>,
     // Drop the raw and masked aliases before releasing their admission.
     limits: Limits,
 }
@@ -1057,10 +1116,7 @@ impl Built {
         if let Some(target) = &self.target {
             self.limits.lexical(target)?;
         }
-        let target_term = self
-            .target
-            .as_ref()
-            .map(|g| Term::NamedNode(NamedNode::new_unchecked(g.as_str())));
+        let target_term = self.target.as_ref().map(|g| graph_term(g));
         for f in &self.layout.fields {
             if let FieldPath::Predicate(p) = &f.path {
                 self.limits.lexical(p.as_str())?;
@@ -1213,7 +1269,47 @@ impl Built {
             self.limits
                 .retained_term(&self.shapes.shapes()[*shape].node)?;
         }
+        let mut alternatives = Vec::new();
+        for choice in &self.layout.choices {
+            let mut options = Vec::new();
+            for option in &choice.options {
+                let shape = &self.shapes.shapes()[option.shape];
+                self.limits.retained_term(&shape.node)?;
+                let name = pick_lang(&shape.info().names, lang).map(|l| l.value());
+                if let Some(name) = name {
+                    self.limits.lexical(name)?;
+                }
+                let mut members = Vec::new();
+                for field in &option.fields {
+                    self.limits.unit()?;
+                    if self.hidden(field, target_term.as_ref()) {
+                        continue;
+                    }
+                    self.admit_metadata(field)?;
+                    if let Some(preparation) = &self.limits.preparation {
+                        preparation.field()?;
+                    }
+                    let common = self.layout.fields[..self.layout.common_fields]
+                        .iter()
+                        .any(|f| f.path == field.path);
+                    members.push(json!({
+                        "id": field.id(), "common": common,
+                        "widget": field.widget(), "constraints": constraints_json(field),
+                        "label": pick_lang(&field.names, lang).map(|l| l.value()),
+                    }));
+                }
+                if members.is_empty() {
+                    options.clear();
+                    break;
+                }
+                options.push(json!({ "shape": self.shape_name(&shape.node), "label": name, "fields": members }));
+            }
+            if !options.is_empty() {
+                alternatives.push(json!({ "kind": choice.kind.name(), "options": options }));
+            }
+        }
         Ok(FormModel {
+            alternatives,
             form_format: FORM_FORMAT,
             focus: match &self.focus {
                 Term::NamedNode(n) if self.new_class.is_none() => Some(n.as_str().to_string()),
@@ -1362,10 +1458,17 @@ impl Built {
     }
 }
 
+fn graph_term(g: &str) -> Term {
+    match g.strip_prefix("_:") {
+        Some(label) => Term::BlankNode(oxrdf::BlankNode::new_unchecked(label)),
+        None => Term::NamedNode(NamedNode::new_unchecked(g)),
+    }
+}
+
 /// Whether a view lets writes into a graph (`None`: the default graph). The inferred
 /// graph is never written by a form.
 fn writable_in(access: Option<&GraphAccess>, g: Option<&str>) -> bool {
-    if g == Some(INFERRED) {
+    if g == Some(INFERRED) || g.is_some_and(|name| name.starts_with("_:")) {
         return false;
     }
     match access {
@@ -1797,6 +1900,9 @@ impl<'a> Reader<'a> {
     fn iri(&self, id: Id) -> Result<Option<String>> {
         self.limits.read.with_iri(&self.snap, id, |iri| {
             iri.map(|name| {
+                if self.limits.preparation.is_some() {
+                    self.limits.lexical(name)?;
+                }
                 self.limits
                     .read
                     .copy_string(name, &mut self.limits.held.borrow_mut())
@@ -1810,17 +1916,13 @@ impl<'a> Reader<'a> {
             return Ok(self.readable(None).then_some(None));
         }
         if g.tag() == crate::id::Tag::BNode {
-            if self.limits.preparation.is_some()
-                && self
-                    .limits
-                    .read
-                    .with_term(&self.snap, g, |term| Ok(self.readable(term)))?
-            {
-                return Err(Error::invalid(
-                    "blank-named graph context is not admitted by nested forms",
-                ));
-            }
-            return Ok(None);
+            return self.limits.read.with_term(&self.snap, g, |term| {
+                let Some(Term::BlankNode(blank)) = term.filter(|_| self.readable(term)) else {
+                    return Ok(None);
+                };
+                held.grow_by((blank.as_str().len() + 2) as u64)?;
+                Ok(Some(Some(blank.to_string())))
+            });
         }
         self.limits.read.with_iri(&self.snap, g, |iri| {
             let Some(iri) = iri.filter(|name| *name != INFERRED) else {
@@ -2073,6 +2175,51 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_preparation_admits_unused_source_and_prefix_metadata() {
+        for prefix in [false, true] {
+            let ds = Dataset::memory();
+            ds.update("INSERT DATA { GRAPH <urn:shapes> { <urn:s> <http://www.w3.org/ns/shacl#targetNode> <urn:a> } }").unwrap();
+            let settings = FormSettings {
+                shapes: ShapesSource::Graphs,
+                graphs: vec!["urn:shapes".into()],
+                ..Default::default()
+            };
+            let prepare = || {
+                let opts = QueryOptions::default();
+                let mut limits = Limits::of(&opts).unwrap();
+                limits.controls.preparation = Some(nested::Preparation::of(&QueryOptions {
+                    max_memory_bytes: Some(128 * 256),
+                    ..Default::default()
+                }));
+                ds.forms().build_prepared(
+                    &ds.store().snapshot(),
+                    "urn:a",
+                    &settings,
+                    &opts,
+                    (None, None),
+                    limits,
+                )
+            };
+            prepare().unwrap();
+            if prefix {
+                for n in 0..100 {
+                    ds.store()
+                        .set_prefix(&format!("unused{n}"), &format!("urn:unused:{n}:"))
+                        .unwrap();
+                }
+            } else {
+                ds.update(&format!(
+                    r#"INSERT DATA {{ GRAPH <urn:shapes> {{ <urn:unused> <urn:note> "{}" }} }}"#,
+                    "x".repeat(128 * 256)
+                ))
+                .unwrap();
+            }
+            let e = prepare().err().expect("oversized preparation");
+            assert!(e.to_string().contains("preparation allowance"), "{e}");
+        }
+    }
 
     #[test]
     fn a_model_whose_request_is_cancelled_while_it_reads_fails() {

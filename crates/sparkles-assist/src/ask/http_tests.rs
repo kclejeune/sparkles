@@ -210,6 +210,33 @@ async fn schema_only_graph_metadata_excludes_literal_labels_and_comments() {
     }
 }
 
+#[cfg(feature = "reasoning")]
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_checks_and_runs_with_the_requested_reasoning_profile() {
+    let m = scripted(vec![draft("SELECT ?x WHERE { ?x a <urn:Animal> }")]);
+    let (state, app) = app(
+        [&m.url(), &m.url(), &m.url()],
+        json!({ "draft": [pair("cheap")] }),
+    );
+    state.datasets()["org"].store.load(&[Source::from_bytes(
+        b"<urn:Cat> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:Animal> . <urn:tom> a <urn:Cat> .".to_vec(),
+        RdfFormat::Turtle, None)]).unwrap();
+    let (s, v) = put_settings(&app, json!({ "enabled": true, "send": "schema" })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let events = ask_sse(&app, json!({
+        "question": "Which animals are there?", "reasoning":"demand", "reasoningProfile":"rdfs-simple"
+    })).await;
+    assert!(names(&events).contains(&"check"), "{events:?}");
+    assert_eq!(
+        find(&events, "result")["results"]["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{events:?}"
+    );
+}
+
 /// A12: with `send: "schema"` the stream has no summary, and no request carries rows.
 /// A22 on the server: `run: false` stops after the check.
 #[tokio::test(flavor = "multi_thread")]

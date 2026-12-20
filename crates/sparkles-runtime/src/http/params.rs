@@ -276,12 +276,12 @@ pub fn update_timeout(st: &AppState, params: &Params) -> Option<Duration> {
 /// future, it stops the engine work of a request whose client disconnected.
 /// A streamed response body that holds its request's cancel guard, so that the
 /// producer keeps running while the body is read and stops once the body is dropped.
-pub struct CancelBody {
+pub struct CancelBody<G = CancelOnDrop> {
     pub inner: axum::body::Body,
-    pub _cancel: CancelOnDrop,
+    pub _cancel: G,
 }
 
-impl http_body::Body for CancelBody {
+impl<G: Unpin> http_body::Body for CancelBody<G> {
     type Data = axum::body::Bytes;
     type Error = axum::Error;
 
@@ -373,11 +373,20 @@ pub fn query_options(st: &AppState, ds: &Dataset, params: &Params) -> QueryOptio
 }
 
 #[cfg(any(test, feature = "failpoints"))]
-pub fn query_options_for_test(st: &AppState, ds: &Dataset) -> (QueryOptions, CancelOnDrop) {
+pub fn query_options_for_test(
+    st: &AppState,
+    ds: &Dataset,
+) -> (QueryOptions, crate::state::running::Registration) {
     let params = Params(Vec::new());
     let mut options = query_options(st, ds, &params);
     let (cancel, guard) = cancel_on_drop();
     options.cancel = Some(cancel);
+    let guard = st.running.register(
+        &crate::auth::Principal::local(),
+        ds,
+        crate::obs::new_request_id(),
+        guard,
+    );
     (options, guard)
 }
 

@@ -156,6 +156,7 @@ mod errors;
 mod gsp;
 use sparkles_runtime::http::params;
 mod reasoning;
+mod running;
 mod shacl;
 mod sparql;
 mod tasks;
@@ -412,6 +413,8 @@ pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
         .route("/$/reason/{ds}/explain", post(explain::explain))
         .route("/$/reason/{ds}/diff", get(entailments::diff))
         .route("/$/reason/{ds}/justify", post(entailments::justify))
+        .route("/$/running", get(running::list))
+        .route("/$/running/{id}", get(running::one).delete(running::one))
         .route("/$/tasks", get(list_tasks))
         .route("/$/tasks/{id}", get(get_task).delete(cancel_task))
         .route("/$/prefixes/{ds}", get(prefixes))

@@ -8,7 +8,8 @@
 use super::*;
 use sparkles::branch::{BranchOptions, MAIN};
 use sparkles::forms::{
-    FieldChange, FormChange, FormRequest, FormSaved, FormSettings, NodeChange, SaveTo, ShapesSource,
+    FieldChange, FormChange, FormRequest, FormSaved, FormSettings, NestedRead, NodeChange, SaveTo,
+    ShapesSource,
 };
 use sparkles::history::At;
 use sparkles_runtime::auth::{Endpoint, on_branch};
@@ -167,24 +168,25 @@ pub(super) async fn model(
         if let Some(g) = &graph {
             forms = forms.in_graph(g)?;
         }
-        // the nested model refuses as a whole past its allowances: the flat form remains
-        let (mut j, commit) = match nested.then(|| forms.nested_model(&req, &opts)) {
-            Some(Ok(m)) => (serde_json::to_value(&m).unwrap_or(J::Null), m.root.commit),
-            Some(Err(sparkles::Error::Invalid(reason))) => {
-                let m = forms
-                    .model(&req, &opts)
-                    .map_err(|e| with_timeout(e.into(), Some(timeout)))?;
-                let mut j = serde_json::to_value(&m).unwrap_or(J::Null);
-                j["nested"] = json!({ "refused": reason });
-                (j, m.commit)
+        let (mut j, commit) = if nested {
+            match forms
+                .nested_model_or_root(&req, &opts)
+                .map_err(|e| with_timeout(e.into(), Some(timeout)))?
+            {
+                NestedRead::Complete(m) => {
+                    (serde_json::to_value(&m).unwrap_or(J::Null), m.root.commit)
+                }
+                NestedRead::Root { root, reason } => {
+                    let mut j = serde_json::to_value(&root).unwrap_or(J::Null);
+                    j["nested"] = json!({ "refused": reason });
+                    (j, root.commit)
+                }
             }
-            Some(Err(e)) => return Err(with_timeout(e.into(), Some(timeout))),
-            None => {
-                let m = forms
-                    .model(&req, &opts)
-                    .map_err(|e| with_timeout(e.into(), Some(timeout)))?;
-                (serde_json::to_value(&m).unwrap_or(J::Null), m.commit)
-            }
+        } else {
+            let m = forms
+                .model(&req, &opts)
+                .map_err(|e| with_timeout(e.into(), Some(timeout)))?;
+            (serde_json::to_value(&m).unwrap_or(J::Null), m.commit)
         };
         j["save"] = json!({
             "to": if target == MAIN { "main" } else { "branch" },

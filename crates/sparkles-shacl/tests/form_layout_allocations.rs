@@ -1,4 +1,4 @@
-//! Layout-owned allocation admission. Shape parsing occurs before measurement.
+//! Admission of layout copies and component expansion during shape parsing.
 
 use oxrdf::NamedNode;
 use sparkles_core::io::RdfFormat;
@@ -10,9 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 thread_local! {
     static TRACK: Cell<bool> = const { Cell::new(false) };
+    static LARGE_BYTES: Cell<usize> = const { Cell::new(0) };
     static LARGEST: Cell<usize> = const { Cell::new(0) };
 }
 static OUTSIDE_LARGEST: AtomicUsize = AtomicUsize::new(0);
+static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static MEASURING: AtomicBool = AtomicBool::new(false);
 
 struct Allocator;
@@ -21,6 +23,9 @@ static ALLOCATOR: Allocator = Allocator;
 
 fn allocation(bytes: usize) {
     if TRACK.try_with(Cell::get).unwrap_or(false) {
+        if bytes >= 32 * 1024 {
+            let _ = LARGE_BYTES.try_with(|total| total.set(total.get().saturating_add(bytes)));
+        }
         let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(bytes)));
     } else if MEASURING.load(Ordering::Acquire) {
         OUTSIDE_LARGEST.fetch_max(bytes, Ordering::Relaxed);
@@ -61,6 +66,7 @@ unsafe impl GlobalAlloc for Allocator {
 }
 
 fn measured<T>(run: impl FnOnce() -> T) -> (T, usize, usize) {
+    LARGE_BYTES.set(0);
     LARGEST.set(0);
     OUTSIDE_LARGEST.store(0, Ordering::Relaxed);
     TRACK.set(true);
@@ -123,6 +129,7 @@ fn assert_copy_is_admitted(text: &str) {
 
 #[test]
 fn large_labels_and_custom_components_are_admitted_before_copy() {
+    let _window = WINDOW.lock().unwrap();
     let large = "x".repeat(1024 * 1024);
     assert_copy_is_admitted(&format!(
         "@prefix sh: <http://www.w3.org/ns/shacl#> .\n\
@@ -136,4 +143,129 @@ fn large_labels_and_custom_components_are_admitted_before_copy() {
            sh:validator [ a sh:SPARQLAskValidator ; sh:ask \"ASK {{ FILTER(true) }}\" ] .\n\
          ex:S sh:property [ sh:path ex:p ; ex:flag true ] ."
     ));
+}
+
+#[test]
+fn component_expansion_is_admitted_before_the_parameter_product_is_allocated() {
+    let _window = WINDOW.lock().unwrap();
+    let values = (0..20).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    let text = format!(
+        r#"
+        @prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix ex: <http://ex.org/> .
+        ex:Component a sh:ConstraintComponent ;
+            sh:parameter [ sh:path ex:first ], [ sh:path ex:second ], [ sh:path ex:third ] ;
+            sh:validator [ a sh:SPARQLAskValidator ; sh:ask "ASK {{ FILTER(true) }}" ] .
+        ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+            ex:first {values} ; ex:second {values} ; ex:third {values} .
+    "#
+    );
+    let graph = Shapes::read_graph(&text, RdfFormat::Turtle, None).unwrap();
+    let left = Cell::new(64 * 1024_u64);
+    let (result, largest, _) =
+        measured(|| {
+            Shapes::from_form_source(&graph, None, None, &|bytes| {
+                left.set(left.get().checked_sub(bytes).ok_or_else(|| {
+                    sparkles_core::Error::invalid("component allowance exhausted")
+                })?);
+                Ok(())
+            })
+        });
+    assert!(
+        largest < 128 * 1024,
+        "component expansion allocated {largest} bytes"
+    );
+    let err = result.expect_err("20 cubed instances must exceed 64 KiB");
+    assert!(
+        format!("{err:#}").contains("component allowance exhausted"),
+        "{err:#}"
+    );
+}
+
+/// Count large allocations cumulatively. Each individual copy can fit while
+/// the collection of copies made for one small source exceeds the allowance.
+fn validator_allocations(source: &str, allowance: u64) -> (anyhow::Result<Shapes>, usize) {
+    let _window = WINDOW.lock().unwrap();
+    let graph = Shapes::read_graph(source, RdfFormat::Turtle, None).unwrap();
+    let left = Cell::new(allowance);
+    let (result, _, _) =
+        measured(|| {
+            Shapes::from_form_source(&graph, None, None, &|bytes| {
+                left.set(left.get().checked_sub(bytes).ok_or_else(|| {
+                    sparkles_core::Error::invalid("validator allowance exhausted")
+                })?);
+                Ok(())
+            })
+        });
+    (result, LARGE_BYTES.get())
+}
+
+#[test]
+fn validator_declarations_charge_each_reference_before_copying() {
+    let large = "x".repeat(64 * 1024);
+    let components: String = (0..24)
+        .map(|i| {
+            format!("ex:C{i} a sh:ConstraintComponent ; sh:parameter ex:P ; sh:validator ex:V .\n")
+        })
+        .collect();
+    for payload in [
+        format!(r#"sh:ask "ASK {{ FILTER(true) }} #{large}""#),
+        format!(r#"sh:ask "ASK {{}}" ; sh:message "{large}""#),
+        format!(
+            r#"sh:ask "ASK {{}}" ; sh:prefixes [ sh:declare [ sh:prefix "v" ; sh:namespace "urn:{large}:" ] ]"#
+        ),
+    ] {
+        let source = format!(
+            r#"
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            @prefix ex: <http://ex.org/> .
+            ex:P sh:path ex:flag .
+            ex:V a sh:SPARQLAskValidator ; {payload} .
+            {components}
+        "#
+        );
+        // No shape uses the components. Admission must happen at declaration
+        // time, before even the first copy when it cannot fit.
+        for allowance in [32 * 1024, 256 * 1024] {
+            let (result, bytes) = validator_allocations(&source, allowance);
+            assert!(
+                bytes <= allowance as usize,
+                "validator copies allocated {bytes} bytes for {allowance}"
+            );
+            let err = result.expect_err("repeated validator copies must exhaust the allowance");
+            assert!(
+                format!("{err:#}").contains("validator allowance exhausted"),
+                "{err:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn validator_resolved_iris_are_bounded_before_expansion() {
+    let namespace = "x".repeat(32 * 1024);
+    // Leave enough room in the plan estimate for one resolved IRI. A
+    // per-IRI length check alone cannot stop the cumulative expansion.
+    let padding = " ".repeat(8 * 1024);
+    let patterns: String = (0..96).map(|i| format!("$this v:p{i} ?o . ")).collect();
+    let source = format!(
+        r#"
+        @prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix ex: <http://ex.org/> .
+        ex:C a sh:ConstraintComponent ; sh:parameter [ sh:path ex:flag ] ;
+            sh:validator [ a sh:SPARQLAskValidator ;
+                sh:prefixes [ sh:declare [ sh:prefix "v" ; sh:namespace "urn:{namespace}:" ] ] ;
+                sh:ask "ASK {{ {padding} {patterns} }}" ] .
+        ex:S a sh:NodeShape ; sh:targetNode ex:a ; ex:flag true .
+    "#
+    );
+    let single = source.replace(&patterns, "$this v:p0 ?o .");
+    validator_allocations(&single, 512 * 1024).0.unwrap();
+    let (result, bytes) = validator_allocations(&source, 512 * 1024);
+    assert!(bytes < 512 * 1024, "IRI expansions allocated {bytes} bytes");
+    let err = result.expect_err("repeated namespace expansion must be bounded");
+    assert!(
+        format!("{err:#}").contains("maximum resolved IRI size"),
+        "{err:#}"
+    );
 }

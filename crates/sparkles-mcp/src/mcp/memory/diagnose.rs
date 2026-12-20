@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 struct WhyArgs {
     dataset: Option<String>,
     query: String,
-    reasoning: Option<bool>,
+    reasoning: Option<crate::mcp::tools::ReasoningArg>,
+    reasoning_profile: Option<String>,
+    max_derived: Option<u64>,
     at_commit: Option<u64>,
     at: Option<Value>,
     timeout_seconds: Option<f64>,
@@ -388,10 +390,10 @@ impl Tools<'_> {
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let deadline = self.deadline(timeout);
         let parsed = self.parse_query(&a.query, &prefix_map, &ctx)?;
-        let reader: Reader =
-            self.reader(&ds, a.at_commit, a.at.as_ref(), a.reasoning, deadline, &ctx)?;
-        let reasoning = Self::reasoning(&ds, a.reasoning);
-        let opts = self
+        let mode = Self::reasoning_mode(&ds, a.reasoning.as_ref())?;
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
+        let reasoning = Self::reasoning(&ds, Some(mode.reads_inferences()));
+        let mut opts = self
             .query_options(
                 &ds.name,
                 crate::auth::Endpoint::Query,
@@ -400,6 +402,14 @@ impl Tools<'_> {
                 &prefix_map,
             )
             .map_err(|e| ctx.engine(e))?;
+        self.apply_demand(
+            &ds,
+            mode,
+            a.reasoning_profile.as_deref(),
+            a.max_derived,
+            &mut opts,
+        )?;
+        let reader = Reader::for_probes(snap, opts.clone(), deadline, reasoning);
         let asker = Asker {
             snap: reader.snap(),
             opts,

@@ -56,7 +56,8 @@ struct AskBody {
     clarification: Option<Clarification>,
     at: Option<Value>,
     branch: Option<String>,
-    reasoning: Option<bool>,
+    reasoning: Option<crate::mcp::tools::ReasoningArg>,
+    reasoning_profile: Option<String>,
     run: Option<bool>,
     summary: Option<bool>,
     max_rows: Option<usize>,
@@ -132,6 +133,21 @@ async fn ask_route(
         )
     })?;
     let b: AskBody = serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
+    use crate::mcp::tools::ReasoningArg;
+    let (reasoning, reasoning_mode) = match b.reasoning {
+        Some(ReasoningArg::Flag(r)) => (Some(r), None),
+        Some(ReasoningArg::Mode(m)) => {
+            let mode = sparkles::reasoning::ReasoningMode::parse(&m)
+                .ok_or_else(|| bad("unknown reasoning mode"))?;
+            (Some(mode.reads_inferences()), Some(m))
+        }
+        None => (None, None),
+    };
+    if b.reasoning_profile.is_some()
+        && !matches!(reasoning_mode.as_deref(), Some("demand" | "auto"))
+    {
+        return Err(bad("reasoningProfile requires demand or auto"));
+    }
     let question = b.question.trim().to_string();
     if question.is_empty() || question.chars().count() > 2000 {
         return Err(bad("question must hold 1 to 2000 characters"));
@@ -314,7 +330,9 @@ async fn ask_route(
             .unwrap_or(super::DEFAULT_EXAMPLE_SCORE),
         at: b.at,
         branch,
-        reasoning: b.reasoning,
+        reasoning,
+        reasoning_mode,
+        reasoning_profile: b.reasoning_profile,
         full_results: true,
         cancel: Some(cancel.clone()),
         pairs: Vec::new(),

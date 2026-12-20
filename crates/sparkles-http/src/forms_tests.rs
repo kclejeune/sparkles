@@ -1094,3 +1094,108 @@ async fn the_built_in_skos_shapes_over_http() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(String::from_utf8_lossy(&r.body).contains("skos"));
 }
+
+#[tokio::test]
+async fn node_alternatives_switch_in_one_guarded_save() {
+    let (_dir, _st, app) = server().await;
+    for kind in ["or", "xone"] {
+        let shapes = format!(
+            r#"@prefix sh: <http://www.w3.org/ns/shacl#> .
+            @prefix ex: <http://example.org/> .
+            ex:Contact sh:targetNode ex:alice ; sh:{kind} (
+                [ sh:name "Email" ; sh:property [ sh:path ex:email ; sh:minCount 1 ] ]
+                [ sh:name "Phone" ; sh:property [ sh:path ex:phone ; sh:minCount 1 ] ]
+            ) ."#
+        );
+        let cfg = json!({"mode":"reject","shapes":{"inline":shapes}});
+        let r = send(
+            &app,
+            "PUT",
+            "/$/validation/people",
+            "application/json",
+            &cfg.to_string(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+        for suffix in ["", "&nested=true"] {
+            let m = model(&app, suffix).await;
+            let choice = &m["alternatives"][0];
+            assert_eq!(choice["kind"], kind, "{m}");
+            assert_eq!(choice["options"][1]["label"], "Phone");
+            assert_eq!(
+                choice["options"][1]["fields"][0]["id"],
+                "<http://example.org/phone>"
+            );
+            assert_eq!(
+                choice["options"][1]["fields"][0]["constraints"]["minCount"],
+                1
+            );
+        }
+    }
+    let email = lit("alice@example.org");
+    let mut c = change("email", json!([email]), json!([]), json!([email]));
+    let save = |body: String| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "POST",
+                "/$/forms/people/save",
+                "application/json",
+                &body,
+            )
+            .await
+        }
+    };
+    let before = model(&app, "").await;
+    assert_eq!(
+        save(c.to_string()).await.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(model(&app, "").await["commit"], before["commit"]);
+    c["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"field":"<http://example.org/phone>", "add":[lit("555")]}));
+    c["expect"]["<http://example.org/phone>"] = json!([]);
+    let r = save(c.to_string()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    let after = model(&app, "").await;
+    assert_eq!(after["commit"], before["commit"].as_u64().unwrap() + 1);
+    assert_eq!(save(c.to_string()).await.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn repeated_shared_alternatives_cannot_escape_through_a_flat_retry() {
+    let (_dir, _st, app) = server().await;
+    let branches = "ex:Shared ".repeat(80);
+    let fields = (0..12)
+        .map(|n| format!("sh:property [ sh:path ex:p{n} ] ; "))
+        .collect::<String>();
+    let shapes = format!(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+        @prefix ex: <http://example.org/> .
+        ex:Root sh:targetNode ex:alice ; sh:or ( {branches} ) .
+        ex:Shared {fields} a sh:NodeShape ."
+    );
+    let cfg = json!({"mode":"warn","shapes":{"inline":shapes}});
+    let r = send(
+        &app,
+        "PUT",
+        "/$/validation/people",
+        "application/json",
+        &cfg.to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json());
+    for nested in [false, true] {
+        let uri = format!("/$/forms/people?focus=http://example.org/alice&nested={nested}");
+        let r = send(&app, "GET", &uri, "", "").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert!(
+            r.json()["error"].as_str().unwrap().contains("allowance"),
+            "{}",
+            r.json()
+        );
+    }
+}

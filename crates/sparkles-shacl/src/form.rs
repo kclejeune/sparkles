@@ -6,9 +6,8 @@
 //! The property shapes of a node shape are those of its `sh:property` and those reached
 //! through `sh:node` and `sh:and`, which apply to the same focus node. A property shape
 //! reached through `sh:node` that names no `sh:group` of its own is placed in a group
-//! named after the node shape it was reached through. Shapes reached through `sh:or`,
-//! `sh:xone`, `sh:not` or qualified value shapes impose nothing on their own and give no
-//! field. Two property shapes with the same path make one field that applies both, with
+//! named after the node shape it was reached through. Node-level alternatives retain separate branch constraints.
+//! The union of their paths supplies the fields for one atomic edit. Two property shapes with the same path make one field that applies both, with
 //! the stricter value of each count, length and range.
 
 use crate::path::PropertyPath;
@@ -287,11 +286,28 @@ pub fn is_numeric(dt: &str) -> bool {
     )
 }
 
+/// An alternative has its own field constraints, even when sibling options
+/// use the same predicate with different datatypes or cardinalities.
+#[derive(Clone, Debug)]
+pub struct NodeOption {
+    pub shape: ShapeId,
+    pub fields: Vec<FormField>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NodeChoice {
+    pub kind: AlternativeKind,
+    pub options: Vec<NodeOption>,
+}
+
 /// The fields of a form for the focus nodes of `node_shapes`.
 #[derive(Clone, Debug, Default)]
 pub struct FormLayout {
     /// the fields, in the order their property shapes were reached
     pub fields: Vec<FormField>,
+    /// Fields before this offset also apply independently of any branch.
+    pub common_fields: usize,
+    pub choices: Vec<NodeChoice>,
     /// some node shape is `sh:closed true`
     pub closed: bool,
     /// the predicates a closed shape allows besides its property shapes'
@@ -299,15 +315,37 @@ pub struct FormLayout {
     pub ignored: Vec<Term>,
 }
 
+/// Cumulative work bound for choice expansion in the infallible layout API.
+pub const MAX_FORM_PREPARATION: usize = 65_536;
+/// Repeated references consume one option each, including shared branches.
+pub const MAX_FORM_OPTIONS: usize = 64;
+/// Maximum number of field views retained across alternatives.
+pub const MAX_FORM_OPTION_FIELDS: usize = 512;
+
 /// The fields of the property shapes that apply to the focus nodes of `node_shapes`.
 pub fn form_layout(shapes: &Shapes, node_shapes: &[ShapeId]) -> FormLayout {
     let mut walk = Walk {
         shapes,
         visited: FxHashSet::default(),
         out: FormLayout::default(),
+        choices: Vec::new(),
     };
     for &si in node_shapes {
         walk.shape(si, None);
+    }
+    // This infallible API can only offer the unconditional fields if the
+    // choices are too large. Request handlers use the fallible builder.
+    let mut left = MAX_FORM_PREPARATION;
+    if walk
+        .finish(&mut || {
+            anyhow::ensure!(left > 0, "form preparation allowance exceeded");
+            left -= 1;
+            Ok(())
+        })
+        .is_err()
+    {
+        walk.out.fields.truncate(walk.out.common_fields);
+        walk.out.choices.clear();
     }
     walk.out
 }
@@ -316,9 +354,75 @@ struct Walk<'s> {
     shapes: &'s Shapes,
     visited: FxHashSet<ShapeId>,
     out: FormLayout,
+    choices: Vec<(AlternativeKind, &'s [ShapeId])>,
 }
 
-impl Walk<'_> {
+impl<'s> Walk<'s> {
+    fn choice(&mut self, constraint: &'s Constraint) {
+        let (kind, nodes) = match constraint {
+            Constraint::Or(nodes) => (AlternativeKind::Or, nodes),
+            Constraint::Xone(nodes) => (AlternativeKind::Xone, nodes),
+            _ => return,
+        };
+        self.choices.push((kind, nodes));
+    }
+
+    fn finish(&mut self, check: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.out.common_fields = self.out.fields.len();
+        let mut options_left = MAX_FORM_OPTIONS;
+        let mut fields_left = MAX_FORM_OPTION_FIELDS;
+        for (kind, nodes) in self.choices.drain(..) {
+            let mut options = Vec::new();
+            for &shape in nodes {
+                // A separate visited set per option preserves common references.
+                // Do not recursively expand choices (which can refer to the parent).
+                anyhow::ensure!(options_left > 0, "form alternative node allowance exceeded");
+                options_left -= 1;
+                let branch = Walk {
+                    shapes: self.shapes,
+                    visited: FxHashSet::default(),
+                    out: FormLayout::default(),
+                    choices: Vec::new(),
+                };
+                let branch = controlled::branch(branch, shape, check, &mut fields_left)?;
+                if branch.out.fields.is_empty() || !branch.choices.is_empty() {
+                    options.clear();
+                    break;
+                }
+                options.push(NodeOption {
+                    shape,
+                    fields: branch.out.fields,
+                });
+            }
+            if options.is_empty() {
+                continue;
+            }
+            for option in &options {
+                for field in &option.fields {
+                    let mut found = false;
+                    for existing in &mut self.out.fields {
+                        check()?;
+                        if existing.path == field.path {
+                            // A branch may never weaken another field's write protection.
+                            existing.read_only |= field.read_only
+                                || existing.constraints.list.is_some()
+                                    != field.constraints.list.is_some()
+                                || existing.constraints.node != field.constraints.node;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        controlled::admit_copy(self.shapes, field, check)?;
+                        self.out.fields.push(field.clone());
+                    }
+                }
+            }
+            self.out.choices.push(NodeChoice { kind, options });
+        }
+        Ok(())
+    }
+
     fn shape(&mut self, si: ShapeId, via: Option<&Term>) {
         let shape = &self.shapes.shapes()[si];
         if shape.deactivated || !self.visited.insert(si) {
@@ -340,6 +444,7 @@ impl Walk<'_> {
                     // a property shape reached through two node shapes keeps the first
                     self.shape(*n, Some(via.unwrap_or(&node)));
                 }
+                Constraint::Or(_) | Constraint::Xone(_) => self.choice(c),
                 Constraint::And(list) => {
                     for n in list {
                         self.shape(*n, via);

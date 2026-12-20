@@ -863,7 +863,14 @@ impl Asking<'_, '_> {
         {
             m.insert("at".into(), at.clone());
         }
-        if let Some(r) = self.o.reasoning
+        if let Some(mode) = &self.o.reasoning_mode
+            && self.takes(name, "reasoningProfile")
+        {
+            m.insert("reasoning".into(), mode.clone().into());
+            if let Some(profile) = &self.o.reasoning_profile {
+                m.insert("reasoningProfile".into(), profile.clone().into());
+            }
+        } else if let Some(r) = self.o.reasoning
             && self.takes(name, "reasoning")
         {
             m.insert("reasoning".into(), r.into());

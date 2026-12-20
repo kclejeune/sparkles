@@ -130,6 +130,8 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/reason/{ds}/explain", &["POST"]),
     ("/$/reason/{ds}/diff", &["GET"]),
     ("/$/reason/{ds}/justify", &["POST"]),
+    ("/$/running", &["GET"]),
+    ("/$/running/{id}", &["GET", "DELETE"]),
     ("/$/tasks", &["GET"]),
     // DELETE (cancel) checks admin on the task's dataset in the handler
     ("/$/tasks/{id}", &["GET", "DELETE"]),
@@ -532,7 +534,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/auth/device/{user_code}/approve"
         | "/$/auth/device/{user_code}/deny"
         | "/$/auth/cli/authorize" => Interactive,
-        "/$/server" | "/$/tasks" | "/$/tasks/{id}" => Caller,
+        "/$/server" | "/$/running" | "/$/running/{id}" | "/$/tasks" | "/$/tasks/{id}" => Caller,
         // filtered by the handlers: datasets the caller may read (stats), administers
         // (backup files); the validators read no dataset
         "/$/stats"
