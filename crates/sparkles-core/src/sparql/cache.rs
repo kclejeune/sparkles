@@ -1732,7 +1732,8 @@ struct Reuse {
 
 impl Reuse {
     fn bytes(&self) -> u64 {
-        self.footprint.bytes() + size_of::<Reuse>() as u64 + PinSlot::bytes()
+        // Entry already includes the inline Option<Reuse>.
+        self.footprint.bytes() + PinSlot::bytes()
     }
 }
 
