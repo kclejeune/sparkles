@@ -94,13 +94,18 @@ before cleanup. An eviction unlinks the cache name. Existing mappings retain the
 inode until their last reader releases it, so disk usage can temporarily exceed
 the cache's limit on named files.
 
-SPARQL pattern updates and dataset transactions pin the non-SPO range
-mappings before taking the writer lock. They repeat admission if compaction
-changes the base. This can fetch more data than a single pattern reads and
-hold the mapped inodes beyond cache eviction. Data-only SPARQL updates use
-local SPO directly. A low-level writer and its parallel scan and decode
-workers can use live mappings and verified cache entries. A cache miss
-fails locally. Spatial index recovery scans SPO when PSO is cold.
+SPARQL pattern updates, dataset transactions and form checks and saves pin
+the non-SPO range mappings before taking the writer lock. A store with a
+write guard also pins them for data-only updates and bulk writes. Admission
+retries if compaction changes the base or a guard becomes active while a
+writer waits. Pinning can fetch unused ranges and retain mapped inodes
+after cache eviction. Unguarded data-only SPARQL updates use local SPO.
+
+Under the writer lock, scans, index top-k reads, parallel decodes and SHACL
+and ShEx validation use only live mappings and verified local cache entries.
+An infallible low-level writer can still start if pinning fails. A missing
+range then fails the read locally. Spatial index recovery scans SPO when
+PSO is cold.
 
 The server keeps eager startup and disables idle unload by default. With
 `--lazy-open`, startup checks local metadata and leaves eligible registrations

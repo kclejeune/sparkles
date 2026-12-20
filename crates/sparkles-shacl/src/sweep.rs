@@ -16,11 +16,11 @@ use crate::validate::{Cx, Engine, Out, RPath};
 use anyhow::Result;
 use oxrdf::vocab::xsd as xsd_iri;
 use oxrdf::{Literal, NamedNode, Term};
-use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::index::Perm;
 use sparkles_core::sparql::value::{self, Value};
+use sparkles_core::store::tier::validation_chunks;
 use sparkles_core::store::{Chunk, TermKind};
 use sparkles_core::xsd;
 use std::cmp::Ordering;
@@ -871,13 +871,7 @@ impl<'a> Engine<'a> {
             Ok(out.results)
         };
         if self.parallel && sorted_focus.len() >= 512 {
-            let par = || -> Vec<Result<Vec<ValidationResult>>> {
-                sorted_focus.par_chunks(1024).map(run_chunk).collect()
-            };
-            let parts = match &self.pool {
-                Some(pool) => pool.install(par),
-                None => par(),
-            };
+            let parts = validation_chunks(self.pool.as_deref(), sorted_focus, 1024, run_chunk);
             for part in parts {
                 results.extend(part?);
             }
@@ -934,13 +928,7 @@ impl<'a> Engine<'a> {
             Ok(out.results)
         };
         if self.parallel && sorted_focus.len() >= 512 {
-            let par = || -> Vec<Result<Vec<ValidationResult>>> {
-                sorted_focus.par_chunks(1024).map(run_chunk).collect()
-            };
-            let parts = match &self.pool {
-                Some(pool) => pool.install(par),
-                None => par(),
-            };
+            let parts = validation_chunks(self.pool.as_deref(), sorted_focus, 1024, run_chunk);
             for part in parts {
                 results.extend(part?);
             }
@@ -1001,13 +989,7 @@ impl<'a> Engine<'a> {
                 Ok(out.results)
             };
             if self.parallel && sorted_focus.len() >= 512 {
-                let par = || -> Vec<Result<Vec<ValidationResult>>> {
-                    sorted_focus.par_chunks(1024).map(run_empty).collect()
-                };
-                let parts = match &self.pool {
-                    Some(pool) => pool.install(par),
-                    None => par(),
-                };
+                let parts = validation_chunks(self.pool.as_deref(), sorted_focus, 1024, run_empty);
                 for part in parts {
                     results.extend(part?);
                 }
@@ -1069,16 +1051,12 @@ impl<'a> Engine<'a> {
         };
 
         if self.parallel && sorted_focus.len() >= 512 {
-            let par = || -> Vec<Result<Vec<ValidationResult>>> {
-                sorted_focus
-                    .par_chunks(PAR_SWEEP_CHUNK)
-                    .map(run_chunk)
-                    .collect()
-            };
-            let parts = match &self.pool {
-                Some(pool) => pool.install(par),
-                None => par(),
-            };
+            let parts = validation_chunks(
+                self.pool.as_deref(),
+                sorted_focus,
+                PAR_SWEEP_CHUNK,
+                run_chunk,
+            );
             for part in parts {
                 results.extend(part?);
             }

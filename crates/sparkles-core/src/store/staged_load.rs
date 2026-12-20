@@ -821,7 +821,7 @@ impl Store {
         // build, and again at reconciliation. A running compaction keeps its tap until
         // the load is ready to replace the generation (see `publish_staged_locked`).
         let captured = {
-            let w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
+            let w = self.bulk_writer(o).map_err(SparqlLoadError::Store)?;
             if w.poisoned {
                 return Err(SparqlLoadError::Store(Error::Poisoned));
             }
@@ -1032,7 +1032,7 @@ impl Store {
             let held = attempt == OFF_LOCK_ATTEMPTS;
             // the last attempt holds the writer lock from the reconciliation on
             let mut locked = if held {
-                let w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
+                let w = self.bulk_writer(o).map_err(SparqlLoadError::Store)?;
                 if w.poisoned {
                     return Err(SparqlLoadError::Store(Error::Poisoned));
                 }
@@ -1059,7 +1059,7 @@ impl Store {
             });
             let mut w = match locked.take() {
                 Some(w) => w,
-                None => match self.lock_writer(o) {
+                None => match self.bulk_writer(o) {
                     Ok(w) => w,
                     Err(e) => {
                         self.discard_staged(built.0);

@@ -9074,28 +9074,31 @@ impl Store {
     pub fn write_with(&self, kind: CommitKind, opts: crate::guard::WriteOptions) -> WriteTxn<'_> {
         let waiting = Waiting::new(&self.writers_waiting);
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
-        let family = Arc::new(
-            self.family
-                .gate
-                .enter(&Default::default())
-                .expect("uncancellable family entry"),
-        );
-        let mut guard = self.lock_writer_mutex();
+        let acquire = || {
+            let family = Arc::new(
+                self.family
+                    .gate
+                    .enter(&Default::default())
+                    .expect("uncancellable family entry"),
+            );
+            WriterGuard {
+                guard: self.lock_writer_mutex(),
+                family,
+                timing: None,
+                range_pins: Vec::new(),
+            }
+        };
+        // Infallible admission still permits local operations if the
+        // backend is down. Any missing validation read fails locally.
+        let mut guard = self
+            .admit_writer(&opts, false, || Ok(acquire()))
+            .unwrap_or_else(|_| acquire());
         let idle_group = self.clear_idle_group(&mut guard);
         if !idle_group && !self.speculative_base(kind, &opts, &guard) {
             self.drain_group(&mut guard, None).ok();
         }
         drop(waiting);
-        self.begin(
-            WriterGuard {
-                guard,
-                family,
-                timing: None,
-            },
-            kind,
-            opts,
-            idle_group,
-        )
+        self.begin(guard, kind, opts, idle_group)
     }
 
     /// Write transactions waiting for the writer lock right now. A long holder of the
@@ -9112,9 +9115,18 @@ impl Store {
         kind: CommitKind,
         opts: crate::guard::WriteOptions,
     ) -> Result<WriteTxn<'_>> {
+        self.try_write_inner(kind, opts, false)
+    }
+
+    fn try_write_inner(
+        &self,
+        kind: CommitKind,
+        opts: crate::guard::WriteOptions,
+        pattern: bool,
+    ) -> Result<WriteTxn<'_>> {
         self.check_writable_role()?;
         self.check_branch_writable()?;
-        let mut guard = self.raw_writer(&opts)?;
+        let mut guard = self.admit_writer(&opts, pattern, || self.raw_writer(&opts))?;
         self.check_branch_writable()?;
         let idle_group = self.clear_idle_group(&mut guard);
         if idle_group {
@@ -9223,11 +9235,21 @@ impl Store {
             guard: w,
             family,
             timing: None,
+            range_pins: Vec::new(),
         })
     }
 
     fn lock_writer(&self, o: &crate::guard::WriteOptions) -> Result<WriterGuard<'_>> {
         let mut w = self.raw_writer(o)?;
+        self.drain_group(&mut w, Some(o))?;
+        self.check_write_options(o, &mut w)?;
+        Ok(w)
+    }
+
+    /// Bulk publication runs the guard against both the current head and
+    /// the rebuilt generation, without first creating a WriteTxn.
+    fn bulk_writer(&self, o: &crate::guard::WriteOptions) -> Result<WriterGuard<'_>> {
+        let mut w = self.admit_writer(o, false, || self.raw_writer(o))?;
         self.drain_group(&mut w, Some(o))?;
         self.check_write_options(o, &mut w)?;
         Ok(w)
@@ -9610,7 +9632,6 @@ impl Store {
             mark,
             start_bnode,
             guard: TxnGuard(Some(guard)),
-            range_pins: Vec::new(),
             idle_group,
             log: Vec::new(),
             bulk: Vec::new(),
@@ -9933,7 +9954,7 @@ impl Store {
                 if let Some(receipt) = self.load_bulk_staged(entry, sources, kind, o, &mut hook)? {
                     return Ok(receipt);
                 }
-                let mut w = self.lock_writer(o).map_err(SparqlLoadError::Store)?;
+                let mut w = self.bulk_writer(o).map_err(SparqlLoadError::Store)?;
                 if w.poisoned {
                     return Err(SparqlLoadError::Store(Error::Poisoned));
                 }
@@ -10448,7 +10469,7 @@ impl Store {
         hook: Option<crate::guard::CommitHook<'_>>,
         declared_prefixes: BTreeMap<String, String>,
     ) -> Result<(u64, Receipt)> {
-        let mut w = self.lock_writer(o)?;
+        let mut w = self.bulk_writer(o)?;
         if w.poisoned {
             return Err(Error::Poisoned);
         }
@@ -12336,6 +12357,8 @@ impl Store {
 /// on unwind. Pending publication clones this Arc rather than entering again.
 struct WriterGuard<'a> {
     guard: WriterLockGuard<'a>,
+    // Preserve pre-admitted range mappings until the writer releases its lock.
+    range_pins: Vec<Arc<memmap2::Mmap>>,
     timing: Option<ReasonWriterTime<'a>>,
     family: Arc<family::FamilyPermit>,
 }
@@ -12437,8 +12460,6 @@ pub struct WriteTxn<'s> {
     base: Arc<Snapshot>,
     delta: Delta,
     guard: TxnGuard<'s>,
-    // Preserve pre-admitted range mappings until the writer releases its lock.
-    range_pins: Vec<Arc<memmap2::Mmap>>,
     /// No predecessor can be queued or fenced while this transaction holds the writer.
     idle_group: bool,
     log: Vec<(u8, [Id; 4])>,

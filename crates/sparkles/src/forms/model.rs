@@ -474,7 +474,7 @@ impl Forms {
         wopts.deadline = wopts.deadline.into_iter().chain(opts.deadline).min();
         // a dry run from the start: however the check ends, the terms it added go again
         wopts.dry_run = Some(dry.clone());
-        let mut txn = store.try_write_with(CommitKind::Update, wopts)?;
+        let mut txn = store.pattern_writer(CommitKind::Update, wopts)?;
         if let Some(check) = &opts.write.precondition {
             check.check(txn.base())?;
         }
@@ -606,7 +606,7 @@ impl Forms {
                     "the stored values of a field changed since the form loaded them".into(),
                 ))
             }));
-            let mut txn = match store.try_write_with(CommitKind::Update, wopts) {
+            let mut txn = match store.pattern_writer(CommitKind::Update, wopts) {
                 Ok(t) => t,
                 Err(Error::PreconditionFailed(m)) => {
                     if let Some(c) = found.lock().take() {

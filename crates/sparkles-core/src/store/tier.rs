@@ -326,6 +326,33 @@ impl Drop for LocalOnly {
         LOCAL_ONLY.with(|n| n.set(n.get() - 1));
     }
 }
+
+/// Run validation chunks under the caller's tier policy. Both pool
+/// installation and the parallel join can service unrelated jobs.
+#[doc(hidden)]
+pub fn validation_chunks<I: Sync, T: Send>(
+    pool: Option<&rayon::ThreadPool>,
+    items: &[I],
+    size: usize,
+    check: impl Fn(&[I]) -> T + Sync,
+) -> Vec<T> {
+    use rayon::prelude::*;
+    let local = LocalOnly::active();
+    let run = || {
+        items
+            .par_chunks(size)
+            .map(|chunk| {
+                let _local = local.then(LocalOnly::enter);
+                check(chunk)
+            })
+            .collect()
+    };
+    LocalOnly::parallel(|| match pool {
+        Some(pool) => pool.install(run),
+        None => run(),
+    })
+}
+
 pub(crate) fn allow_remote() -> Result<()> {
     if LocalOnly::active() {
         return Err(Error::invalid(
@@ -571,12 +598,29 @@ impl super::Store {
         kind: commit::CommitKind,
         opts: crate::guard::WriteOptions,
     ) -> Result<super::WriteTxn<'_>> {
+        self.try_write_inner(kind, opts, true)
+    }
+
+    /// Pin before admission, including before preconditions that read the
+    /// candidate base. A guard can be installed while we wait for the writer,
+    /// and compaction can replace the generation whose maps we hold.
+    pub(super) fn admit_writer<'a>(
+        &'a self,
+        opts: &crate::guard::WriteOptions,
+        pattern: bool,
+        acquire: impl Fn() -> Result<super::WriterGuard<'a>>,
+    ) -> Result<super::WriterGuard<'a>> {
         if self.tier_binding.is_none() {
-            return self.try_write_with(kind, opts);
+            return acquire();
         }
-        self.check_writable_role()?;
-        self.check_branch_writable()?;
         loop {
+            if !pattern && self.guard.read().is_none() {
+                let writer = acquire()?;
+                if self.guard.read().is_none() {
+                    return Ok(writer);
+                }
+                drop(writer);
+            }
             opts.check()?;
             let snap = self.snapshot();
             let mut pins = Vec::new();
@@ -586,13 +630,11 @@ impl super::Store {
                         .pin_for_update(&mut pins, &|| opts.check())?;
                 }
             }
-            let mut txn = self.try_write_with(kind, opts.clone())?;
-            if Arc::ptr_eq(&snap.generation, &txn.base().generation) {
-                txn.range_pins = pins;
-                return Ok(txn);
+            let mut writer = acquire()?;
+            if Arc::ptr_eq(&snap.generation, &self.current.load().generation) {
+                writer.range_pins = pins;
+                return Ok(writer);
             }
-            // A compaction won admission. No operation has run yet.
-            drop(txn);
         }
     }
 
@@ -690,6 +732,27 @@ mod tests {
             Ok(Box::new(std::io::Cursor::new(
                 self.objects.lock()[key].clone(),
             )))
+        }
+    }
+
+    #[test]
+    fn validation_workers_inherit_and_restore_nested_local_reads() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        for target in [None, Some(&pool)] {
+            let check = || validation_chunks(target, &[0; 32], 1, |_| LocalOnly::active());
+            assert!(check().iter().all(|x| !x));
+            {
+                let _outer = LocalOnly::enter();
+                {
+                    let _inner = LocalOnly::enter();
+                    assert!(check().iter().all(|x| *x));
+                }
+                assert!(LocalOnly::active());
+            }
+            assert!(check().iter().all(|x| !x));
         }
     }
 

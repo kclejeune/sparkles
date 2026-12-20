@@ -10,11 +10,11 @@ use crate::report::{ValidationReport, ValidationResult};
 use crate::shapes::{Candidates, Constraint, Qualified, ShapeId, Shapes, Target};
 use anyhow::{Result, bail};
 use oxrdf::{Literal, NamedNode, Term};
-use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use sparkles_core::id::Id;
 use sparkles_core::sparql::value;
 use sparkles_core::store::Snapshot;
+use sparkles_core::store::tier::validation_chunks;
 use sparkles_core::xsd;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -766,13 +766,7 @@ impl<'a> Engine<'a> {
             Ok(out.results)
         };
         if self.parallel && focus.len() >= 512 {
-            let run_par = || -> Vec<Result<Vec<ValidationResult>>> {
-                focus.par_chunks(256).map(chunk).collect()
-            };
-            let parts = match &self.pool {
-                Some(pool) => pool.install(run_par),
-                None => run_par(),
-            };
+            let parts = validation_chunks(self.pool.as_deref(), focus, 256, chunk);
             let mut results = Vec::new();
             for p in parts {
                 results.extend(p?);
