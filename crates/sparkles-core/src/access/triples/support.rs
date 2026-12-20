@@ -17,6 +17,20 @@ pub trait Supports: Send + Sync {
         preparation: &Preparation,
         visit: &mut Visit<'_>,
     ) -> Result<()>;
+
+    /// C25 additionally restricts asserted leaves to authenticated review outputs.
+    /// Providers that cannot enforce that restriction fail closed.
+    fn with_reviewed_proofs(
+        &self,
+        _key: SnapshotContentKey,
+        _access: &GraphAccess,
+        _hidden: &[Key],
+        _outputs: &[Id],
+        _preparation: &Preparation,
+        visit: &mut Visit<'_>,
+    ) -> Result<()> {
+        visit(&mut |_| Ok(false))
+    }
 }
 
 // One current rule program per store, even when two programs publish
@@ -145,6 +159,7 @@ pub(super) fn filter(
     prep: &Preparation,
     hidden: &mut Buffer<Key>,
     expected: Option<u64>,
+    reviewed: Option<&[Id]>,
 ) -> Result<()> {
     if !access.read.requires_support() || !access.read.allows_named_iri(INFERRED_GRAPH) {
         return Ok(());
@@ -181,7 +196,18 @@ pub(super) fn filter(
         current.provider.as_ref()?.upgrade().map(|p| (key, p))
     });
     if let Some((key, provider)) = provider {
-        provider.with_proofs(key, access, hidden, prep, &mut scan)?;
+        if let Some(outputs) = reviewed {
+            debug_assert!(!outputs.is_empty());
+            provider.with_reviewed_proofs(key, access, hidden, outputs, prep, &mut scan)?;
+        } else {
+            provider.with_proofs(key, access, hidden, prep, &mut scan)?;
+        }
+    } else if reviewed.is_some() {
+        // Preparation already excluded the graph for a missing provider.
+        // The registration changed while building this view.
+        return Err(Error::Unsupported(
+            "inference support changed during mask preparation".into(),
+        ));
     } else {
         scan(&mut |_| Ok(false))?;
     }

@@ -20,6 +20,32 @@ impl Supports for ProofSlot {
         prep: &Preparation,
         visit: &mut Visit<'_>,
     ) -> Result<()> {
+        self.check_proofs(key, access, hidden, None, prep, visit)
+    }
+
+    fn with_reviewed_proofs(
+        &self,
+        key: SnapshotContentKey,
+        access: &GraphAccess,
+        hidden: &[Key],
+        outputs: &[Id],
+        prep: &Preparation,
+        visit: &mut Visit<'_>,
+    ) -> Result<()> {
+        self.check_proofs(key, access, hidden, Some(outputs), prep, visit)
+    }
+}
+
+impl ProofSlot {
+    fn check_proofs(
+        &self,
+        key: SnapshotContentKey,
+        access: &GraphAccess,
+        hidden: &[Key],
+        reviewed: Option<&[Id]>,
+        prep: &Preparation,
+        visit: &mut Visit<'_>,
+    ) -> Result<()> {
         let slot = loop {
             prep.check()?;
             if let Some(slot) = self.try_lock_for(std::time::Duration::from_millis(5)) {
@@ -40,6 +66,10 @@ impl Supports for ProofSlot {
         let oom = |e| crate::query::memory_error(e, "inference support");
         let mut inputs = Vec::new();
         for g in base.iter_graph_ids() {
+            prep.check()?;
+            if reviewed.is_some_and(|outputs| !outputs.contains(&g)) {
+                continue;
+            }
             let allowed = if g == Id::DEFAULT_GRAPH {
                 access.read.default_graph()
             } else {
@@ -116,6 +146,14 @@ impl Supports for ProofSlot {
         let mut known = FxHashMap::default();
         let mut pending = Vec::new();
         visit(&mut |root| {
+            // A compact record must not bypass C25 truncation, including
+            // when the record happens to name a visible first derivation.
+            let truncated = |t: &Triple| {
+                reviewed.is_some() && k.witnesses.as_ref().is_some_and(|w| w.truncated(t))
+            };
+            if truncated(&root) {
+                return Ok(false);
+            }
             if witnessed(&root) {
                 return Ok(true);
             }
@@ -137,6 +175,9 @@ impl Supports for ProofSlot {
                 // A back edge cannot prove itself. Leave it false until every
                 // premise has an independent proof.
                 known.insert(fact, false);
+                if truncated(&fact) {
+                    continue;
+                }
                 if witnessed(&fact) {
                     known.insert(fact, true);
                 } else if let Some(row) = c.graph.position(&fact) {

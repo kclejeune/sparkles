@@ -110,9 +110,10 @@ The layer belongs to one snapshot. A later write, compaction or restore
 can leave it unavailable. Status then reports stale inferences until a
 refresh. Automatic reasoning evaluates on demand when the selected
 snapshot lacks a readable layer, even with stale reads enabled. Clones
-and backups omit the layer. A pinned reader keeps its image. Restricted reads exclude the image even when the inferred graph
-itself is readable. Demand reasoning can still use the caller's visible
-premises.
+and backups omit the layer. A pinned reader keeps its image. Restricted
+reads exclude the image except when the evidence read contract verifies
+each inference under `reviewedOnly`. Demand reasoning can also use the
+caller's visible premises.
 
 Class members expand on reads, so the logical graph can exceed the number
 of facts the engine held during evaluation. A bound query selects members
@@ -121,7 +122,7 @@ reflexive equality unless another rule or assertion supplies it.
 `Profile::owl_rl_reflexive()` adds reflexive equality for RDF resources.
 A warm incremental cache can maintain explicit links across class splits
 and merges. Programs that derive equality may require expanded proofs.
-SHACL-AF, generated default geometries, retained witnesses and signed
+SHACL-AF, generated default geometries and signed
 inference deltas require graph storage.
 The indexes for explicit `spk:vectorSearch` and full-text search cover
 only asserted triples in the base and delta. Spatial queries on a layered
@@ -218,6 +219,22 @@ sparkles infer --loc db --why 'ex:alice a ex:Employee'
 ```
 
 Entailment diffs (`GET /$/reason/{ds}/diff`) compare commits or branches under one rule program, including write and merge previews ([API.md](../API.md#entailment-diffs)). Minimal justifications (`POST /$/reason/{ds}/justify`) explain inconsistencies and unsatisfiable classes ([API.md](../API.md#minimal-justifications)). Enabling `ReasonOptions::witnesses` retains minimal input-quad witnesses in memory at additional runtime cost ([reasoning benchmarks](../benchmarks/reasoning/RESULTS.md#reasoner-witnesses)).
+
+The Rust evidence read contract applies `reviewedOnly` to both graph and layer
+storage. Each inferred fact needs a complete proof whose asserted leaves
+are visible, live accepted projections. A named review policy selects its
+output graph. Otherwise all visible review outputs qualify. An alternative
+proof can keep a fact visible after another loses support. Missing or
+truncated provenance and an unactivated evidence profile hide inferred facts.
+A hidden SWRL rule disables flattened witnesses and excludes proofs that use
+data-sourced rules.
+
+Witness memory counts spare node and support slots and the physical hash
+buckets retained after deletion. Growth must fit both allocations during
+a move. A tight `max_memory` limit can therefore refuse a run even when
+the final table alone would fit. A budgeted incremental run that requests
+witnesses also reserves a working copy of the previous closure so that a
+refusal can restore its proofs.
 
 ## Configuration and usage
 

@@ -3278,13 +3278,12 @@ fn materialize_admitted(
             !matches!(profile, Profile::ShaclAf(_))
                 && !extras.geo_default_geometry
                 && opts.analysis.is_none()
-                && opts.witnesses.is_none()
                 && !opts.inferred_change
                 && controls
                     .parity
                     .as_ref()
                     .is_none_or(|p| p.mode == contract::ParityMode::Off),
-            "layer storage requires an RDF rule profile without synthetic defaults, witnesses, analysis or signed change capture"
+            "layer storage requires an RDF rule profile without synthetic defaults, analysis or signed change capture"
         );
     } else {
         anyhow::ensure!(
@@ -3303,6 +3302,7 @@ fn materialize_admitted(
         None
     };
     let independent = if let Some(budget) = &layer_budget
+        && opts.witnesses.is_none()
         && *profile == Profile::OwlRl
         && extras.is_empty()
         && opts.same_as_compression
@@ -5825,10 +5825,11 @@ fn update_closure(
     // that called, so its parallel work must not go to that pool
     let run_ids = resolved.ids(snap);
     let wanted = wanted_witnesses(opts)?;
-    // A cancellable update can stop after mutating the detached closure but
-    // before publishing it. Keep the prior receipt so a retry can use the
-    // same epoch even when the store has no persistent copy.
+    // Cancellation or a refused witness allocation can stop an update
+    // after it mutates the detached closure. Keep the receipt and proof
+    // registration even when the caller wants the memory error returned.
     let preserve_cache = opts.cancel.is_some()
+        || (wanted.is_some() && (budget.local_limit().is_some() || budget.has_parent()))
         || controls.handle_memory_fallback
         || controls.mode == contract::MaintenanceMode::IncrementalOnly
         || controls

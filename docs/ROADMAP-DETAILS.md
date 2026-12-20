@@ -58,7 +58,7 @@ All Pre-Wave D delivery checks (Steps 1 through 4, including
 [Test the limits](#test-the-limits)) are complete, and the Wave D core database
 and standards batches have landed and are archived in the
 [changelog](../CHANGELOG.md#wave-d) and in the affected
-[specification outcomes](specs/README.md). Thirty-two items remain open across
+[specification outcomes](specs/README.md). Thirty items remain open across
 Wave D (`D2`–`D4`, `D6`–`D11`), and all twelve Wave E implementation
 workstreams (`E1`–`E12`) have landed with quiet Intel timing confirmations
 remaining before Wave F. Extension evaluations are recorded in the
@@ -114,7 +114,7 @@ kept-path costs in item 1754, the encoder and demand-closure costs in 1195 and
 layout-only query entries in 1754 and the F24 EL/Horn layout ledger in 1028
 remain intact for post-merge re-baseline in Wave G.
 
-After the delivery checks, Waves D through F cover **177 v1 items**
+After the delivery checks, Waves D through F cover **175 v1 items**
 organized into **30 conflict-free workstreams** (`D2`–`D4`, `D6`–`D11`,
 `E1`–`E12`, `F1`–`F9`) across **9 parallel execution batches**. Wave G holds
 **310 evidence-gated post-release items** and the deferred tail phases of
@@ -195,9 +195,8 @@ layout ledger (1028) and the ORE outlier tail are deferred to Wave G. See
 Wave D closes the remaining shared contracts, adaptive compaction measurements and the F11 §6.4 backup chunking and codec measurement gate,
 unified executor mode removal and Intel timing gates, external performance gates
 for the F23 reasoner maintenance core and derivation records, view write-screen
-verification, ontology scale and off-writer classification measurements, and C25
-evidence read-contract `reviewedOnly` and demand/witness follow-ups across nine
-remaining workstreams covering 32 items.
+verification, ontology scale and off-writer classification measurements, and
+demand reasoning checks across nine remaining workstreams covering 30 items.
 
 | Workstream | Items and goal | Primary module ownership | Dependencies | Conflict group |
 |---|---|---|---|---|
@@ -209,7 +208,7 @@ remaining workstreams covering 32 items.
 | **D8** | `539`, `1497` — Run F21 A7 scale measurements on LUBM-1000 and large OBO ontologies (`539`) and measure before/after writer hold time for off-writer classification publication on SNOMED CT (`1497`). | `crates/sparkles-owl/src/classify/`, `crates/sparkles-owl/src/read/`, `docs/benchmarks/` | None | `CG-OWL-CLASSIFY`, `CG-INTEL-BENCH` |
 | **D9** | `527`, `1134`, `1240` — Run both quiet-host F05 A5 p99 < 5 ms backup lock-hold confirmations (`527`), record the Boat or local A/A noise qualification for `bench:remote-writes` (`1134`), and qualify optional active early stopping in `scripts/timing-kit.py` (`1240`). | `crates/sparkles-core/src/store/backup.rs`, `crates/sparkles-backup/src/restore/tests.rs`, `scripts/writes-remote.sh`, `scripts/timing-kit.py`, `docs/benchmarks/` | None | `CG-CI-SCRIPTS`, `CG-INTEL-BENCH` |
 | **D10** | `453` (v1 merge), `7` (12t Intel), `1144`, `1185`, `1187`, `1192`, `1754` (>5% algorithmic regressions and Stage 5 kept-path costs), `534` (v1 core), `293` (v1 core), `1195`, `84`, `854`, `855`, `1197` — Close remaining X19 charged-buffer gates (spooled merge writer `create_charged` and `cursor_alloc_audit.rs` allowance under `1144`/`1192`, X19 criterion 4 instruction counts and Intel timing under `1185`/`1187`/`1192`, and eager arithmetic `FILTER` heap parity under `453`), confirm quiet Intel timing for the D10 kernel, strict vocab (`1088`), ID-filter (`855`), dense-int BIND (`293`) and encoder (`1195`) improvements alongside remaining >5% regressions (`1754`, `534`), settle conditional merge (`854`) and EXISTS key-set warm-up (`1197`), finish non-star n-ary planning (`84`), and complete full X14 mode removal (`453`) with the 12-thread Intel gate (`7`). | `crates/sparkles-core/src/sparql/`, `crates/sparkles-core/src/vocab/` | None | `CG-SPARQL-EXEC`, `CG-CORE-STORE`, `CG-INTEL-BENCH` |
-| **D11** | `18`, `558`, `190` (v1 core), `1244` — Replace the conservative C25 evidence read-contract `reviewedOnly` fallback (`LegacyReviewedOnlyHideInferred`) with provenance-aware filtering over derived facts (`18`), finish allocator-exact witness accounting for node/support spare capacity and table growth (`558`), confirm quiet Intel LUBM 10u demand latency and `reasoning=auto` dispatch over fresh materialization (`190`), and count/time `owl-rl` uncached demand `q5` and `q6` closure costs (`1244`). | `crates/sparkles/src/evidence/contract.rs`, `crates/sparkles-reasoner/src/witness.rs`, `crates/sparkles-reasoner/src/query.rs`, `crates/sparkles/src/reasoning/auto.rs`, `docs/benchmarks/` | None | `CG-REASONER-CORE`, `CG-INTEL-BENCH` |
+| **D11** | Confirm quiet Intel LUBM 10u demand latency and `reasoning=auto` dispatch over fresh materialization (`190`). Count instructions and time uncached `owl-rl` demand queries `q5` and `q6` (`1244`). | `crates/sparkles-reasoner/src/query.rs`, `crates/sparkles/src/reasoning/auto.rs`, `docs/benchmarks/` | None | `CG-REASONER-CORE`, `CG-INTEL-BENCH` |
 
 ### Wave E. Competitive benchmarks and scale optimization
 
@@ -356,7 +355,7 @@ flowchart TD
         D9["D9: Quiet-Host F05 A5, Write A/A & Early Stop"]
         D8["D8: OWL Scale & SNOMED Hold-Time Checks"]
         D10["D10: X19 Gates + X14 Merge + Intel Screens"]
-        D11["D11: C25 reviewedOnly + Witness + Demand Checks"]
+        D11["D11: Demand checks"]
         D3["D3: Adaptive Compaction + Cold-Open & C29 Intel"]
     end
 
@@ -447,7 +446,7 @@ flowchart TD
 | Batch | Wave focus | Concurrent workstreams | Disjoint module boundaries |
 |---|---|---|---|
 | **Batch 1** | Wave D backup chunking gate & quiet-host checks (5 workstreams) | `D2`, `D4`, `D6`, `D7`, `D9` | The `D4` FastCDC/zstd gate runs independently. `D2`, `D6`, `D7` and `D9` serialize quiet Intel and write-screen verifications on the benchmark host. |
-| **Batch 2** | Wave D core, X14 merge and scale checks (3 workstreams) | `D10`, `D8`, `D11` | `D10` SPARQL/vocab mode removal and Intel screens, `D8` ontology/SNOMED scale measurements, `D11` C25 `reviewedOnly`, witness accounting and demand Intel checks (benchmark-host runs serialize via `CG-INTEL-BENCH`). |
+| **Batch 2** | Wave D core, X14 merge and scale checks (3 workstreams) | `D10`, `D8`, `D11` | `D10` SPARQL/vocab mode removal and Intel screens, `D8` ontology/SNOMED scale measurements, `D11` demand Intel checks (benchmark-host runs serialize via `CG-INTEL-BENCH`). |
 | **Batch 3** | Wave D close and Wave E start (6 workstreams) | `D3`, `E3`, `E5`, `E7`, `E8`, `E9` | `D3` adaptive compaction and cold-open/C29 Intel checks, `E3` assist/MCP, `E5` catalog/resources, `E7` incremental/HTTP live, `E8` reasoner/SHACL incremental, `E9` OWL/ontology/HTTP ontology. Zero code overlap. |
 | **Batch 4** | Wave E core and early Wave F (5 workstreams) | `E1`, `E2`, `E6`, `F3`, `F4` | `E1` stats/store/commit, `E2` text/geometry/vector/geo/CLI, `E6` gate/HTTP governance, `F3` git sync/ROBOT CLI, `F4` workbench/browse UI and OWL Manchester/transform. Zero overlap. |
 | **Batch 5** | Wave E scale/join and Wave F server/UI (5 workstreams) | `E4`, `E10`, `E12`, `F2`, `F5` | `E4` memory-import/MCP memory/Demo 2.1, `E10` reasoner derived layer/sameAs, `E12` X15 join estimation/factorized joins, `F2` graph/mapping/SERVICE/Fuseki/history, `F5` query/explore/admin UI and SHACL forms. Zero overlap. |
@@ -690,7 +689,7 @@ not to every extension in a spec or to phases that have already shipped.
 |---|---|---|
 | **Performance** | 1 refreshes the evidence while 7 addresses its remaining gates. Write-path work goes before item 421. | X06, X08 Phase 2, X09 Phase 4, X07 |
 | **Graph features** | 8 closes algorithm surfaces and acceptance. | F14, C22, F13 |
-| **Reasoning** | Item 9 retains durable block-file derived storage and general concurrent scheduling after E10's bounded layer landed, while item 19 Phase 3 and item 958 have landed in E8. F18 Phase 3 supported visibility is available while 558 closes allocator-exact witness accounting, and item 456 completes the reasoner core through items 836, 837 and 839. | F16, F17, F13, F18, F23 |
+| **Reasoning** | Item 9 retains durable block-file derived storage and general concurrent scheduling after E10's bounded layer landed, while item 19 Phase 3 and item 958 have landed in E8. Item 456 completes the reasoner core through items 836, 837 and 839. | F16, F17, F13, F18, F23 |
 | **Engine architecture** | 453 unifies the executors under the delivered X06/X14 regression gates, with 293, 534, 1195 and 1754 remaining before the merge. Items 454 (`E12`) and 455 (`E11`) have landed their core implementations and await quiet Intel timing gates, with Format 6 default switching and server tier wiring following item 14. | X14, X15, X16, X17, X05 |
 | **Ontology and data platform** | Items 457–460 index remaining workbench, catalog, merge and Git remotes work. Item 71 provides the axiom model, and C32 records the delivered local publishing scope. | F21, F24, U12, C30, X18, C31, F25, C32 |
 | **Agent platform** | 462 core (shape templates, composite tools, in-process memory APIs and Demo 2.1 replay) has landed in `E4`, while framework adapters and A2A skills remain deferred under item 468 in Wave G. | C33, C11, C17, C18 |
@@ -779,7 +778,7 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 | [F14](specs/F14-graph-algorithms.md#outcome) | 8 *(v1)*; 79, 80, 463 *(Wave G)* | Finish Graphalytics acceptance, completion, background progress and shared snapshot stats across bindings (`F2`, `F1`). Weighted-betweenness extensions (79, 80) and new algorithm families (463) remain in Wave G. |
 | [F16](specs/F16-materialization-at-scale.md#outcome) | 9 *(remaining durable storage)*; 941–943, 1763 *(Wave G)* | Separate derived-fact layer (`derived-<seq>.bin` v1), canonical `owl:sameAs` representatives, incremental equality maintenance and immediate propagation for positive single-atom relabeling rules have landed in `E10`. Durable block-file derived storage, generation remapping, query presentation modes and general concurrent scheduling remain open under `9`; post-836/837 micro-timing sweeps (`941`–`943`) and layered statistics follow-ups (`1763`) follow in Wave G. |
 | [F17](specs/F17-query-time-reasoning.md#outcome) | 190 (v1 core), 913, 986 *(v1)*; 910 *(Wave G)* | Phase 3 F13-maintained demand tables and `why` provenance (`19`) have landed in `E8`. Confirm quiet Intel LUBM 10u demand latency and `auto` dispatch (`190`), and add query-page helpers (`986`) and binding parity (`913`) in `F1`/`F5`. Per-pattern `auto` selection (`910`) follows in Wave G. |
-| [F18](specs/F18-explanations-and-entailment-diffs.md#outcome) | 18, 285, 558, 836 *(v1)*; 286, 556, 557 *(Wave G)* | Replace the conservative C25 evidence read-contract `reviewedOnly` fallback over materialized inferences (`18`, `D11`), finish allocator-exact witness accounting (`558`), confirm quiet Intel/Nemo parity for `836`'s derivation records (`D6`) and add result-cell `Why?` actions (`285`, `F5`). Storing derivation records with the derived layer (`556`), absence-atom negation witnesses (`557`) and unbound why-not (`286`) follow in Wave G. |
+| [F18](specs/F18-explanations-and-entailment-diffs.md#outcome) | 285, 836 *(v1)*; 286, 556, 557 *(Wave G)* | Confirm Intel and Nemo parity for derivation records and add result-cell `Why?` actions. Stored records, absence witnesses and unbound why-not follow in Wave G. |
 | [F21](specs/F21-ontology-api.md#outcome) | 457 (v1 core), 539 *(v1)*; 977 *(Wave G)* | `imports=fetch` across all ontology reads (`559`) has landed in `E9`. Run LUBM-1000 and large OBO A7 scale measurements (`539`) and finish Manchester syntax and refactoring (`457` core in `F4`). OML textual import (`977`) follows in Wave G. |
 | [F22](specs/F22-analysis-lifecycle.md#outcome) | 901 *(v1)*; 340 *(Wave G)* | Phase 1 and the core Phase 2 C26 publication and invalidation path (`KIND_ANALYSIS`) are complete under `899`; remaining Phase 2 CLI/UI/MCP job workflows (`901`, `F1`/`F5`) remain open in v1, while Phase 3 incremental analysis maintenance over item 17, configurable auto-refresh debounce/backoff/quotas and redacted list entries for orphaned private analysis UUIDs follow in Wave G under `340`. |
 | [F24](specs/F24-owl-classification/SPEC.md#outcome) | 457 (v1 core), 603 (v1 core), 1339, 1497, 1605, 1621, 1690 *(v1)*; 895, 1028, 1220, 1540, 1705 and DL tail *(Wave G)* | Persisted kept property hierarchies and direct individual types (`1380`) and frame justification links (`1381`) have landed in `E9` Part 1. Complete SNOMED CT off-writer hold-time measurements (`1497`), binding selectors (`1339`), quiet Intel default confirmations (`1605`, `1621`, `1690`) and the external bridge/justifications (`457`). Tableau counting search (`895`), global proof (`1220`), wine ablations (`1705`), rooted scheduling (`1540`) and ORE tuning remain in Wave G. |
@@ -838,7 +837,7 @@ when related work would otherwise repeat a comparison or implementation.
 | Cold ontology preparation | Item 539 (`D8`) owns admission, cancellation and cold-read acceptance. Items 736, 1297 and 749 (`E9`) own whole-ontology mapping, fast-head fallbacks and Individuals scans respectively. |
 | Merge review | Item 1139 (`E6`) owns general proposed merges and item 459 retains non-semantic usage checks. Wave G items 1730 and 1655–1659 own semantic conservativity and governed-vocabulary extensions. |
 | Locality and mapping | Wave G items 1731 and 1733 own locality extraction and semantic SSSOM certification. MIREOT and import refresh stay separate from locality. |
-| Derivation and witnesses | Items 18 (`D11`), 429 (`E7`), 558 (`D11`) and 836 (`D6`) share rule names, input identity and coverage tests for v1 alongside the delivered Ask `reviewedOnly` and `inferences = "supported"` protections; item 18 covers the remaining C25 evidence read-contract `reviewedOnly` integration. Wave G items 556, 557 and 1732 own stored derivation persistence, absence-atom negation witnesses and offline certification. |
+| Derivation and witnesses | Items 429 and 836 share rule names, input identity and coverage tests. Wave G items 556, 557 and 1732 cover stored records, absence witnesses and offline certification. |
 | Views and live queries | The delivered server-wide live-query cap applies to 423's transport (`E7`). Item 221 (`E7`) supplies the inferred input to 429's provenance (`E7`). Exercise each check independently. |
 | Release and backup | Items 58 and 59 (`F7`) own package and server artifacts verified against the enforced `manylinux_2_28` glibc floor and static musl symbol checks. Item 1755 (`D4`) owns the F11 §6.4 / A11 10.5M-quad FastCDC default and reserved repository-zstd measurement gate, and Wave G item 65 owns later encryption and key workflows. |
 
@@ -868,7 +867,6 @@ continues within its caller-visible evidence and measured-latency scope.
 | # | Item | Spec | Size | Value |
 |---|---|---|---|---|
 | 17 | **Incremental computation core (v1 core in `D7`/`F1`/`F5`, tail in Wave G).** This parent indexes [open F13 phases](#parts-of-item-17). Asynchronous table, branch and inferred views, `view.json` format 3 (branch selection, `keepCommits` and provenance), WebSocket live queries, parallel passes and `view:witness`/`view:why` provenance (`423`, `223`, `427`, `221`, `429`) have landed in `E7`. For v1, close write-screen verification (`226`) and MCP/Node/JVM/UI surfaces (`424`–`426`). Asynchronous graph views (`420`), synchronous commit-time views (`421`, `422`), compiled C12b protections (`428`) and circuit micro-optimizations follow in Wave G. | [F13](specs/F13-incremental-views-and-provenance.md#outcome) | XL | Very high |
-| 18 | **Explanations: C25 evidence read-contract `reviewedOnly` over derived facts.** Demand derivation trees, bounded why-not searches, entailment diffs, minimal justifications, `inferences = "supported"` triple protections and Ask `reviewedOnly` over derived facts are available. Replace the conservative `LegacyReviewedOnlyHideInferred` fallback in `crates/sparkles/src/evidence/contract.rs` so the C25 evidence read contract enforces provenance-aware `reviewedOnly` visibility over materialized inferences instead of hiding all inferred facts. | [F18](specs/F18-explanations-and-entailment-diffs.md) | S | High |
 | 100 | **Reports for distinct audiences.** Planned named GraphRAG configurations have separate principals, projections, guarded reports and review histories, with an explicit default and shared dataset spending limits. | [C22b](specs/C22b-report-configurations.md) | M | High |
 | 65 | **Encryption.** Finish key workflows, Vault/cloud KMS and recovery export, then Phase 2 write-only age-recipient repositories and age identities. Phase 3 live-dataset and Phase 4 derived-index encryption follow; item 1755 owns the shared chunking gate. A delayed initializer with the wrong key should remove its own leftover intent, and the marker-attachment branches should share one helper. | [F11](specs/F11-encryption-at-rest.md#roadmap-follow-ups-2026-10-12) | L–XL | High |
 | 7 | **Batch-oriented execution and disk spill (v1 core in `D10`, tail in Wave G).** Spill is on by default and the full-scale spill matrix passes. Close the 12-thread quiet Intel confirmation in `D10`. Concurrent decode-ahead measurements follow in Wave G. | [X08](specs/X08-disk-spill-and-server-memory.md) Phase 2, [X05](specs/X05-streaming-query-execution.md#roadmap-follow-ups-2026-10-12) | L | Very high |
@@ -889,17 +887,11 @@ witnesses. Compare retained proofs after insertion and deletion with a fresh
 derivation. Keep only genuine supports, mark missing evidence as truncated and
 restore exactness when the unknown derivations disappear. Follow the
 [provenance rules](specs/F13-incremental-views-and-provenance.md#provenance-annotations).
-Item 836 (`D6`) delivers inline columnar derivation records, item 558 (`D11`)
-covers allocator-exact witness accounting, F18 Phase 3's delivered Ask `reviewedOnly`
-and `inferences = "supported"` protections consume the proofs while item 18 (`D11`)
-completes C25 evidence read-contract `reviewedOnly` support, and Wave G items 556
-and 557 retain stored-closure persistence and absence-atom negation witnesses.
+Item 836 (`D6`) covers the performance checks for inline derivation records.
+Wave G items 556 and 557 retain stored-closure persistence and absence witnesses.
 
-Stage A makes the incremental core safe and supplies what item 19 needs.
-Neither item 18's remaining C25 evidence read-contract `reviewedOnly` integration
-nor item 19 Phase 3 waits on all of F13 Phase 2 and Phase 3: F18 Phase 3 already
-reads the delivered reasoner witnesses, and item 19 Phase 3 builds on the delivered
-fixed-point operator. Stage B delivers the rest of Phase 2. Stage
+Stage A supplies the incremental core for demand reasoning.
+Stage B delivers the rest of Phase 2. Stage
 C delivers view provenance. The F13 spec records the design decisions that the
 parts follow. Items that affect the write path measure with the
 `--views none|async:N|commit:Q|graph:N` option of the write screen, which item
@@ -1189,7 +1181,6 @@ spec sections.
 | 554 | **Witness option check on an Intel host.** With witnesses off, a Namespace host measured OWL 2 RL materialization of OWL2Bench with one university 7% slower in median and LUBM with 10 universities 5% slower than the build before item 416, though means were within 3% and the path only checks an option. The latency gate on the same host flagged five queries under 0.6 ms, `owl-rl` materialized `q4`, `q5` and `q12`, `rdfs` on read `q13` and `rdfs` demand-cached `q7`. Repeat both A/Bs pinned on forge and find the cause if a difference holds. | [results](benchmarks/reasoning/RESULTS.md#reasoner-witnesses) | S |
 | 556 | **Stored reasoner derivation records (Wave G).** Item 836 (`D6`) delivers compact in-memory columnar derivation records in the F23 derived tier (superseding pre-F23 antichain witness speed optimization). This item retains persisting those columnar records with the stored closure in a versioned format after item 9 Phase 2's derived layer lands. | [F18](specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416), [F23](specs/F23-reasoner-core/PLAN.md#phase-3-derivation-records-and-compact-provenance-item-836) | M |
 | 557 | **Exact witnesses through negation and hidden supports.** Every fact of a program with `noValue`, `listNotContains`, GeoSPARQL default geometries, head actions or a list of the closure that is not plain is always truncated, and the truncation of a premise marks every fact it reaches. Absence atoms for `noValue`, as F13 defines them, a stratified treatment of negation, and witnesses for default geometries would make more facts exact. | [F18](specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416) | M |
-| 558 | **Allocator-exact witness accounting.** Rule plan construction (`Plans::charged`) and deletion-search queues and sets now admit growth through `push_charged` and `insert_set_charged`. Charge the spare capacity of the node list and each fact's support list, plus both tables during table moves, so a run cannot pass `max_memory` by the size of its largest growing container. | [F18](specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416) | S |
 | 543 | **Complete witness sets for fixed-point rows.** A row of the fixed-point operator reports the one witness of its recorded derivation and counts one derivation, so a reachable pair with several paths names only one. Keep bounded witness sets by rederivation and report them minimal with the algebra's `report`. | [F13](specs/F13-incremental-views-and-provenance.md#fixed-point-operator) | M |
 | 544 | **More path shapes on the fixed-point operator.** Paths with `?`, negated property sets, nested `*` or `+`, and closures in a sequence such as `:a/:b+` are still `recompute` nodes. Compile them to joins and unions around the operator, or to one program over the whole path. | [F13](specs/F13-incremental-views-and-provenance.md#fixed-point-operator) | M |
 | 546 | **Seeded path walks.** A path whose ends are both variables walks from every subject of its step, even when a pattern joined with it binds one end to a few values. Seed the walks from those bindings, as magic sets do, and maintain the seeds with the join. | [F13](specs/F13-incremental-views-and-provenance.md#fixed-point-operator) | M |

@@ -410,7 +410,8 @@ fn witnesses_fail_within_the_memory_limit() {
 
 /// Regression (second review of item 416): an update that discards witnesses, here every
 /// witness of a chain whose quads move to a second input graph, kept charging their
-/// memory until it finished, and failed under a limit that a full build fits.
+/// memory until it finished. The working copy must release the old supports
+/// even while the rollback receipt still owns the original table.
 #[test]
 fn discarded_witnesses_release_their_memory() {
     let (g1, g2) = ("g1", "g2");
@@ -434,8 +435,11 @@ fn discarded_witnesses_release_their_memory() {
     let s = Store::in_memory(StoreOptions::default());
     change(&s, Some(g1), &chain, &[]);
     change(&s, Some(g2), &chain, &[]);
-    let cache = Cache::default();
+    use sparkles_core::sparql::pool::QueryPool;
+    let pool = QueryPool::with_retained_capacity(8 << 20, 8 << 20).unwrap();
+    let cache = Cache::default().with_retained_parent(Some(pool.retained_parent()));
     let r = run(&s, None, &cache, &opts(None));
+    let prior = pool.domain_stats().retained_reserved as usize;
     let peak = r.peak_bytes as usize;
     let w = r.witnesses.unwrap();
     assert_eq!(w.truncated, 0, "{w:?}");
@@ -456,14 +460,16 @@ fn discarded_witnesses_release_their_memory() {
         &s,
         Some(r.receipt.unwrap().commit.seq),
         &cache,
-        // the update fits in 1.1 times the full build's peak once the discarded
-        // witnesses are given back; before, it needed about 1.24 times that peak
-        &opts(Some(peak + peak / 10)),
+        // The rollback receipt retains the entire previous closure. Measure
+        // that reservation separately and keep the original 1.1x working limit.
+        &opts(Some(prior + peak + peak / 10)),
     );
     assert_eq!(r.method, Method::Incremental, "{:?}", r.fallback);
     let got = cache.witnesses(&t("i", &ty(), &format!("C{n}"))).unwrap();
     assert!(!got.annotation.truncated);
     assert_eq!(got.annotation.witnesses.len(), 1);
+    cache.clear();
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
 }
 
 /// Regression (twelfth review of item 416): a rule that tests for absent data can derive
@@ -1188,4 +1194,80 @@ fn check_proof_replacement(delay_public_writer: bool) {
     cache.clear();
     let (cleared, cleared_checked) = masks();
     assert!(!cleared.contains(&q).unwrap() && !seen(&cleared_checked));
+}
+
+#[test]
+fn witness_growth_refusal_restores_default_incremental_proof_registration() {
+    use sparkles_budget::{MemoryDomain, ParentRefused, Scope};
+    use sparkles_core::access::{GraphAccess, Graphs};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let store = Store::in_memory(StoreOptions::default());
+    let mut facts: Vec<_> = (0..512).map(|i| t(&format!("i{i}"), &ty(), "A")).collect();
+    facts.push(t("A", &sub(), "B"));
+    change(&store, None, &facts, &[]);
+    let cache = Cache::default();
+    let first = run(&store, None, &cache, &ReasonOptions::default());
+    let since = first.receipt.unwrap().commit.seq;
+    let kept = cache.kept().unwrap();
+    let snap = store.snapshot();
+    let q = ["i0", &ty(), "B"].map(|name| snap.lookup_iri(iri(name).as_str()).unwrap());
+    let inferred = [
+        q[0],
+        q[1],
+        q[2],
+        snap.lookup_iri(sparkles_reasoner::INFERRED_GRAPH).unwrap(),
+    ];
+    let visible = || {
+        let policy = GraphAccess::graphs(Graphs::All.supported(), Graphs::none());
+        policy.masked(&snap).unwrap().contains(&inferred).unwrap()
+    };
+    assert!(visible());
+
+    // Keep admission open until the ordinary incremental API reaches the
+    // witness pass. Refuse subsequent growth without requesting cancellation,
+    // parity checks, strict maintenance or memory fallback.
+    let growing = Arc::new(AtomicBool::new(false));
+    let flag = growing.clone();
+    let parent = MemoryDomain::new().parent(
+        move |requested| {
+            if flag.load(Ordering::SeqCst) {
+                Err(ParentRefused::Limit {
+                    limit: 0,
+                    requested,
+                    scope: Scope::Work,
+                })
+            } else {
+                Ok(())
+            }
+        },
+        |_| {},
+    );
+    let flag = growing.clone();
+    let opts = ReasonOptions {
+        progress: Some(Arc::new(move |_, stage| {
+            if stage == "updating witnesses" {
+                flag.store(true, Ordering::SeqCst);
+            }
+        })),
+        memory_parent: Some(parent),
+        ..with(8)
+    };
+    let err = run_with(&store, &Profile::RdfsSimple, Some(since), &cache, &opts).unwrap_err();
+    assert!(growing.load(Ordering::SeqCst), "{err:#}");
+    assert!(
+        err.chain().any(|e| matches!(
+            e.downcast_ref::<ParentRefused>(),
+            Some(ParentRefused::Limit {
+                scope: Scope::Work,
+                ..
+            })
+        )),
+        "{err:#}"
+    );
+    assert_eq!(cache.kept(), Some(kept));
+    assert!(visible());
 }

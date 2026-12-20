@@ -478,7 +478,10 @@ fn a_truncated_fact_converges_after_a_deletion() {
             .collect();
         let gone = *facts
             .iter()
-            .find(|t| kept_keys.contains(&fact_key(&c, t)) == drop_kept && t[1] == sub)
+            .find(|t| {
+                kept_keys.contains(&fact_key(&c, t, &c.terms.budget()).unwrap()) == drop_kept
+                    && t[1] == sub
+            })
             .unwrap();
         base.remove(&gone);
         let snap = set_default_graph(&v, &base);
@@ -513,12 +516,9 @@ fn a_truncated_fact_converges_after_a_deletion() {
         let (ws, trunc) = kept(&c, &w, &target).unwrap();
         assert!(!trunc, "drop_kept {drop_kept}: still truncated");
         assert_eq!(ws.len(), 1);
-        assert!(
-            ws[0]
-                .atoms()
-                .iter()
-                .all(|a| matches!(a, Atom::Fact(k) if *k != fact_key(&c, &gone)))
-        );
+        assert!(ws[0].atoms().iter().all(
+            |a| matches!(a, Atom::Fact(k) if *k != fact_key(&c, &gone, &c.terms.budget()).unwrap())
+        ));
     }
 }
 
@@ -542,8 +542,10 @@ fn closure_operator_facts_have_path_witnesses() {
     let (ws, trunc) = kept(&c, &w, &[i[0], p, i[4]]).unwrap();
     assert!(!trunc);
     let mut want: Vec<Atom> = (0..4)
-        .map(|k| Atom::Fact(fact_key(&c, &[i[k], p, i[k + 1]])))
-        .chain([Atom::Fact(fact_key(&c, &[p, ty, trans]))])
+        .map(|k| Atom::Fact(fact_key(&c, &[i[k], p, i[k + 1]], &c.terms.budget()).unwrap()))
+        .chain([Atom::Fact(
+            fact_key(&c, &[p, ty, trans], &c.terms.budget()).unwrap(),
+        )])
         .collect();
     want.sort_unstable();
     assert_eq!(ws, vec![Witness::new(want)]);
@@ -578,6 +580,19 @@ fn removing_a_truncated_fact_resets_its_cycle() {
     assert!(!kept(&c, &w, &[p1, ty, prop]).unwrap().1);
     let rules = compiled(text_rules, &c.terms);
     converged(&mut c, &rules, &w, "after the removal");
+}
+
+impl Witnesses {
+    fn set(
+        &mut self,
+        i: u32,
+        w: Vec<Witness>,
+        local: bool,
+        trunc: bool,
+    ) -> Result<(), BudgetFailure> {
+        let payload = Held::try_new_exact(self.held.budget(), witnesses_bytes(&w))?;
+        self.set_charged(i, w, payload, local, trunc)
+    }
 }
 
 fn singleton(n: u64) -> Witness {
@@ -709,21 +724,18 @@ fn repeated_instances_give_their_charge_back() {
     let abort = AtomicBool::new(false);
     let l = limits();
     let cx = Cx::new(&c, &rules, &plans, &abort, &l).unwrap();
-    let mut net = 0isize;
-    let mut gross = 0isize;
+    let mut held = Held::new(&l.budget);
     let f = cx
-        .instances([i0, p1, i0], &mut Memo::default(), &mut |n| {
-            net += n;
-            gross += n.max(0);
-            Ok(())
-        })
+        .instances([i0, p1, i0], &mut Memo::default(), &mut held)
         .unwrap();
     // 16 bindings, of which the 4 with a = b have one premise, and the 12 others
     // repeat 6 bodies of two premises
     assert_eq!(f.bodies.len(), 10);
-    let kept: usize = f.bodies.iter().map(|b| body_bytes(b.len())).sum();
-    assert_eq!(net as usize, kept);
-    assert!(gross > net, "{gross} {net}");
+    assert_eq!(held.bytes(), f.bytes());
+    assert_eq!(
+        held.bytes(),
+        16 * size_of::<Box<[Triple]>>() + 16 * size_of::<Triple>()
+    );
 }
 
 /// Regression (second review of item 416): a fact's instances were charged only
@@ -749,28 +761,18 @@ fn instances_are_charged_as_they_are_found() {
     let l = limits();
     let cx = Cx::new(&c, &rules, &plans, &abort, &l).unwrap();
     let head = [i0, p1, i0];
-    let mut all = 0isize;
-    let f = cx
-        .instances(head, &mut Memo::default(), &mut |n| {
-            all += n;
-            Ok(())
-        })
-        .unwrap();
+    let mut all = Held::new(&l.budget);
+    let f = cx.instances(head, &mut Memo::default(), &mut all).unwrap();
     assert_eq!(f.bodies.len(), 64);
-    let one = body_bytes(1);
-    assert_eq!(all as usize, 64 * one);
+    let one = size_of::<Triple>() + size_of::<Box<[Triple]>>();
+    assert_eq!(all.bytes(), 64 * one);
     let budget = Budget::new(Some(10 * one + one / 2));
     let mut held = Held::new(&budget);
-    let mut charged = 0usize;
-    let Err(e) = cx.instances(head, &mut Memo::default(), &mut |n| {
-        held.try_grow(n as usize)?;
-        charged += n as usize;
-        Ok(())
-    }) else {
+    let Err(e) = cx.instances(head, &mut Memo::default(), &mut held) else {
         panic!("the search passed the limit");
     };
     assert!(BudgetFailure::from_anyhow(&e).is_some(), "{e:#}");
-    assert!(charged <= 10 * one, "{charged}");
+    assert!(held.bytes() <= 10 * one);
 }
 
 /// Regression (fifth review of item 416): the search before a deletion kept its sets,
@@ -810,7 +812,7 @@ fn the_search_before_a_deletion_is_charged() {
     let reached = prep.held.as_ref().map_or(0, Held::bytes);
     assert_eq!(
         reached,
-        table_bytes(prep.dead.capacity(), size_of::<FactKey>())
+        table_bytes_for::<FactKey>(prep.dead.capacity())
             + (prep.region.capacity() + prep.rekeyed.capacity()) * size_of::<u32>()
     );
     assert!(budget.peak() > reached);
@@ -969,13 +971,10 @@ fn repeated_record_premises_are_admitted_before_deduplication() {
     lim.budget = Budget::new(Some(scratch - 1));
     let resolve = |c: &Closure, lim: &Limits| {
         let cx = Cx::new(c, &[], &plans, &abort, lim).unwrap();
-        cx.instances(head, &mut Memo::default(), &mut |n| {
-            if n > 0 {
-                assert_eq!(n as usize, body_bytes(1));
-                assert!(lim.budget.used() >= scratch);
-            }
-            Ok(())
-        })
+        let mut held = Held::new(&lim.budget);
+        let f = cx.instances(head, &mut Memo::default(), &mut held)?;
+        assert_eq!(held.bytes(), f.bytes());
+        Ok::<_, anyhow::Error>(f)
     };
     let (result, _, largest) = crate::alloc_probe::peak_and_largest_of(|| resolve(&c, &lim));
     assert!(result.err().unwrap().is::<crate::budget::MemoryExceeded>());
@@ -1006,4 +1005,354 @@ fn long_rule_plans_cannot_cross_the_budget_while_being_built() {
     assert!(Plans::charged(&mut c.graph, &rules, &small, |_| false).is_err());
     assert!(small.peak() > 0 && small.peak() <= limit);
     assert_eq!(small.used(), 0);
+}
+
+#[test]
+fn node_spare_slots_and_both_allocations_are_admitted_before_growth() {
+    let tight = Budget::new(Some(
+        table_bytes_for::<(Triple, u32)>(3) + 4 * size_of::<Node>() - 1,
+    ));
+    let mut empty = Witnesses::empty(8, &tight);
+    assert!(empty.add_node([0, 1, 2], None).is_err());
+    assert_eq!(empty.heap_bytes(), 0);
+    assert_eq!(tight.used(), 0);
+    let mut w = Witnesses::empty(8, &Budget::unlimited());
+    for n in 0..4 {
+        w.add_node([n, 1, 2], None).unwrap();
+        assert_eq!(
+            w.held.bytes(),
+            4 * size_of::<Node>() + w.index.allocation_size()
+        );
+    }
+    let old = w.heap_bytes();
+    let peak = old + 8 * size_of::<Node>();
+    let tight = Budget::new(Some(peak - 1));
+    w.set_budget(&tight).unwrap();
+    assert!(w.add_node([4, 1, 2], None).is_err());
+    assert_eq!((w.nodes.capacity(), w.index.len()), (4, 4));
+    assert_eq!(tight.used(), old);
+    let exact = Budget::new(Some(peak));
+    w.set_budget(&exact).unwrap();
+    assert_eq!(tight.used(), 0);
+    w.add_node([4, 1, 2], None).unwrap();
+    assert_eq!(exact.peak(), peak);
+    assert_eq!(exact.used(), w.heap_bytes());
+    drop(w);
+    assert_eq!(exact.used(), 0);
+}
+
+#[test]
+fn table_growth_charges_physical_buckets_even_after_deletions() {
+    // A single probe sequence leaves tombstones when a full group is deleted.
+    #[derive(PartialEq, Eq)]
+    struct Key(u32);
+    impl std::hash::Hash for Key {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            state.write_u32(0);
+        }
+    }
+    let mut map = Table::<Key, u32>::default();
+    let mut held = Held::new(&Budget::unlimited());
+    for n in 0..28 {
+        grow_map(&mut map, &mut held).unwrap();
+        map.insert(Key(n), n);
+        assert_eq!(held.bytes(), map.allocation_size());
+    }
+    let old = map.allocation_size();
+    for n in 0..6 {
+        map.remove(&Key(n));
+    }
+    assert_eq!(map.len(), map.capacity());
+    assert_eq!(map.allocation_size(), old);
+    let new = table_bytes_for::<(Key, u32)>(56);
+    let tight = Budget::new(Some(old + new - 1));
+    held = Held::try_new_exact(&tight, old).unwrap();
+    assert!(grow_map(&mut map, &mut held).is_err());
+    assert_eq!(map.allocation_size(), old);
+    assert_eq!(tight.used(), old);
+    let exact = Budget::new(Some(old + new));
+    held = Held::try_new_exact(&exact, old).unwrap();
+    grow_map(&mut map, &mut held).unwrap();
+    assert_eq!(exact.peak(), old + new);
+    map.clear();
+    assert_eq!(exact.used(), map.allocation_size());
+    assert_eq!(exact.used(), new);
+    drop(map);
+    drop(held);
+    assert_eq!(exact.used(), 0);
+}
+
+#[test]
+fn support_spare_slots_survive_truncation_and_are_released_on_retraction() {
+    let budget = Budget::new(Some(8192));
+    let mut w = Witnesses::empty(1, &budget);
+    let i = w.add_node([0, 1, 2], None).unwrap();
+    let mut payload = Held::new(&budget);
+    let mut supports = Vec::new();
+    for n in 0..5 {
+        payload.try_grow(size_of::<Atom>()).unwrap();
+        insert_min(&mut supports, singleton(n), &mut payload).unwrap();
+    }
+    truncate(&mut supports, 1, &mut payload);
+    let bytes = 8 * size_of::<Witness>() + size_of::<Atom>();
+    assert_eq!(payload.bytes(), bytes);
+    w.set_charged(i, supports, payload, true, true).unwrap();
+    assert_eq!(w.nodes[i as usize].bytes(), size_of::<Node>() + bytes);
+    let before = budget.used();
+    assert_eq!(before, w.heap_bytes());
+    w.remove_node(i).unwrap();
+    assert_eq!(
+        budget.used(),
+        before - bytes + w.free.capacity() * size_of::<u32>()
+    );
+    assert_eq!(budget.used(), w.heap_bytes());
+    assert_eq!(w.add_node([1, 1, 2], None).unwrap(), i);
+    assert_eq!(budget.used(), w.heap_bytes());
+    drop(w);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn refused_support_and_rollback_copy_release_their_charges() {
+    let mut w = Witnesses::empty(8, &Budget::unlimited());
+    let i = w.add_node([1, 2, 3], None).unwrap();
+    let Atom::Fact(key) = singleton(1).atoms()[0] else {
+        unreachable!()
+    };
+    let base = w.heap_bytes();
+    let limit = base
+        + size_of::<Witness>()
+        + size_of::<Atom>()
+        + size_of::<FactKey>()
+        + table_bytes_for::<(FactKey, Vec<u32>)>(3)
+        + 4 * size_of::<u32>()
+        - 1;
+    let tight = Budget::new(Some(limit));
+    w.set_budget(&tight).unwrap();
+    assert!(w.set_base_support(i, key, false, false).is_err());
+    assert!(w.nodes[i as usize].w.is_empty() && w.rev.is_empty());
+    assert_eq!(tight.used(), base);
+    let budget = Budget::new(Some(8192));
+    w.set_budget(&budget).unwrap();
+    w.set_base_support(i, key, false, false).unwrap();
+    let copy = w.try_clone_with_budget(&budget).unwrap();
+    let bytes = copy.heap_bytes();
+    assert!(bytes < w.heap_bytes());
+    assert_eq!(budget.used(), w.heap_bytes() + bytes);
+    drop(copy);
+    let too_small = Budget::new(Some(bytes - 1));
+    assert!(w.try_clone_with_budget(&too_small).is_err());
+    assert_eq!(too_small.used(), 0);
+    assert_eq!(budget.used(), w.heap_bytes());
+    drop(w);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn refused_product_keeps_the_callers_credit_and_allocates_no_spare_slots() {
+    let p = [singleton(1), singleton(2), singleton(3)];
+    let budget = Budget::new(Some(1 + 4 * size_of::<Witness>() - 1));
+    let mut tmp = Held::try_new_exact(&budget, 1).unwrap();
+    let error = product(&[&p], 8, &|| false, &mut tmp).unwrap_err();
+    assert!(BudgetFailure::from_anyhow(&error).is_some());
+    assert_eq!(tmp.bytes(), 1);
+    assert_eq!(budget.used(), 1);
+    assert_eq!(budget.peak(), 1 + size_of::<Witness>());
+}
+
+#[test]
+fn retained_witness_bytes_match_the_allocator_through_growth_and_removal() {
+    use crate::alloc_probe::{live_bytes, peak_of};
+    let budget = Budget::new(Some(2 << 20));
+    let keys: Vec<_> = (0..256)
+        .map(|n| match singleton(n).atoms()[0] {
+            Atom::Fact(k) => k,
+            _ => unreachable!(),
+        })
+        .collect();
+    let mut w = Witnesses::empty(8, &budget);
+    let _ = rayon::current_num_threads();
+    let start = live_bytes();
+    let ((), peak) = peak_of(|| {
+        for (n, &key) in keys.iter().enumerate() {
+            let i = w.add_node([n as u64, 1, 2], Some(key)).unwrap();
+            w.set_base_support(i, key, false, false).unwrap();
+            assert_eq!(live_bytes() - start, w.held.bytes() as isize);
+        }
+        for i in 0..keys.len() as u32 {
+            w.remove_node(i).unwrap();
+            assert_eq!(live_bytes() - start, w.held.bytes() as isize);
+        }
+        w.remap(&[(1, 2)].into_iter().collect());
+        assert_eq!(live_bytes() - start, w.held.bytes() as isize);
+    });
+    assert!(peak <= budget.peak());
+    drop(w);
+    assert_eq!(live_bytes(), start);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn large_literal_fact_key_is_refused_before_copying_and_releases_scratch() {
+    large_literal_fact_key(false);
+}
+
+#[test]
+fn compressed_large_literal_fact_key_admits_reconstruction_before_allocating() {
+    large_literal_fact_key(true);
+}
+
+fn large_literal_fact_key(compact: bool) {
+    use crate::alloc_probe::peak_and_largest_of;
+    use sparkles_core::id::term_key;
+    let v = Vocab::new();
+    let literal = oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("x".repeat(256 << 10)));
+    let object = term_key(&literal);
+    let mut txn = v.store.write();
+    let o = txn.intern_key(&object).unwrap();
+    let t = [v.inds[0], v.props[0], o.0];
+    txn.insert([Id(t[0]), Id(t[1]), o, Id::DEFAULT_GRAPH])
+        .unwrap();
+    txn.commit().unwrap();
+    let c = full(&v, crate::RDFS_RULES, &[t].into_iter().collect());
+    let (c, t) = if compact {
+        let keys = t.map(|i| c.terms.key_of(i).unwrap());
+        drop(c);
+        v.store.compact().unwrap();
+        let snap = v.store.snapshot();
+        let ids = keys.map(|k| snap.lookup_key(&k).unwrap().0);
+        assert_eq!(Id(ids[2]).tag(), sparkles_core::id::Tag::Vocab);
+        let base = Base::new(snap.clone(), &[Id::DEFAULT_GRAPH]).unwrap();
+        (
+            Closure::new(Graph::with_base(Arc::new(base)), Terms::new(snap)).unwrap(),
+            ids,
+        )
+    } else {
+        assert_eq!(Id(t[2]).tag(), sparkles_core::id::Tag::Delta);
+        (c, t)
+    };
+    let tight = Budget::new(Some(8192));
+    let other = Held::try_new_exact(&tight, 4096).unwrap();
+    let (err, _, largest) = peak_and_largest_of(|| fact_key(&c, &t, &tight).unwrap_err());
+    assert!(BudgetFailure::from_anyhow(&err).is_some(), "{err:#}");
+    assert!(
+        largest < object.len(),
+        "allocated {largest} bytes before refusal"
+    );
+    assert_eq!(tight.used(), other.bytes());
+    drop(other);
+    assert_eq!(tight.used(), 0);
+
+    let enough = Budget::new(Some(2 << 20));
+    let key = fact_key(&c, &t, &enough).unwrap();
+    assert_eq!(
+        key,
+        FactKey::of_keys(
+            &c.terms.key_of(t[0]).unwrap(),
+            &c.terms.key_of(t[1]).unwrap(),
+            &object,
+            None
+        )
+    );
+    assert!(enough.peak() >= object.len());
+    assert_eq!(enough.used(), 0);
+}
+
+#[test]
+fn reentrant_parent_and_full_retained_budget_do_not_hide_an_unindexed_assertion() {
+    use crate::{Cache, Extras, Incremental, Profile, ReasonOptions, materialize_incremental};
+    use oxrdf::{Literal, NamedNode, Quad};
+    use sparkles_budget::{MemoryDomain, ParentRefused, Scope};
+    use sparkles_core::store::Store;
+    use std::sync::atomic::AtomicUsize;
+
+    let store = Store::in_memory(Default::default());
+    let subject = NamedNode::new("urn:subject").unwrap();
+    let t = oxrdf::Triple::new(
+        subject.clone(),
+        NamedNode::new("urn:unused").unwrap(),
+        Literal::new_simple_literal("x".repeat(256 << 10)),
+    );
+    let mut txn = store.write();
+    let q = txn
+        .encode_quad(
+            &Quad::new(
+                subject,
+                t.predicate.clone(),
+                t.object.clone(),
+                oxrdf::GraphName::DefaultGraph,
+            ),
+            &mut Default::default(),
+        )
+        .unwrap();
+    txn.insert(q).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(q[2].tag(), sparkles_core::id::Tag::Delta);
+
+    let full = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cache = Arc::new_cyclic(|weak: &std::sync::Weak<Cache>| {
+        let weak = weak.clone();
+        let full = full.clone();
+        let calls = calls.clone();
+        let parent = MemoryDomain::new().parent(
+            move |requested| {
+                if full.load(Ordering::SeqCst) {
+                    let cache = weak.upgrade().unwrap();
+                    // Fail immediately on a regression instead of hanging the suite.
+                    assert!(!cache.is_locked(), "reservation under the cache mutex");
+                    assert!(cache.kept().is_some());
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    return Err(ParentRefused::Limit {
+                        limit: 0,
+                        requested,
+                        scope: Scope::Retained,
+                    });
+                }
+                Ok(())
+            },
+            |_| {},
+        );
+        Cache::default().with_retained_parent(Some(parent))
+    });
+    materialize_incremental(
+        &store,
+        &Profile::Rules("[r: (?s <urn:p> ?o) -> (?s <urn:q> ?o)]".into()),
+        &Extras::default(),
+        Incremental {
+            since: None,
+            cache: Some(&cache),
+        },
+        &ReasonOptions {
+            witnesses: Some(8),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, commit) = cache.kept().unwrap();
+    full.store(true, Ordering::SeqCst);
+    let got = cache.witnesses(&t).expect("the asserted fact is present");
+    assert_eq!(got.commit, commit);
+    let key = FactKey::of_terms(
+        &t.subject.clone().into(),
+        &t.predicate.clone().into(),
+        &t.object,
+        None,
+    );
+    assert_eq!(
+        got.annotation.witnesses,
+        [Witness::new(vec![Atom::Fact(key)])]
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // A metered copy of this same delta key still goes through admission.
+    // Its parent re-enters the cache and refuses the copy.
+    let terms = Terms::new(store.snapshot());
+    let budget = Budget::with_parent(None, cache.retained_parent());
+    let mut scratch = Held::new(&budget);
+    let err = witness_key(&terms, q[2].0, &mut scratch).unwrap_err();
+    assert!(BudgetFailure::from_anyhow(&err).is_some());
+    assert!(calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(budget.used(), 0);
+    assert_eq!(cache.witnesses(&t).unwrap(), got);
 }

@@ -35,11 +35,16 @@ struct Image {
 /// An immutable index. Permutations contain one key per canonical row,
 /// including one placeholder per equality class, regardless of its size.
 pub struct DerivedLayer {
+    index: Arc<LayerIndex>,
+    count: u64,
+    mask: Option<Arc<crate::access::triples::Mask>>,
+}
+
+struct LayerIndex {
     image: Image,
     keys: [Vec<Key>; 7],
     aliases: BTreeMap<u64, u64>,
     members: BTreeMap<u64, Vec<u64>>,
-    count: u64,
 }
 
 impl DerivedLayer {
@@ -124,12 +129,25 @@ impl DerivedLayer {
             index.sort_unstable();
         }
         Ok(Self {
-            image,
-            keys,
-            aliases,
-            members,
+            index: Arc::new(LayerIndex {
+                image,
+                keys,
+                aliases,
+                members,
+            }),
             count,
+            mask: None,
         })
+    }
+
+    /// Share the compressed index and filter exact expanded spellings at
+    /// the trie leaves. The permission mask owns the exclusions.
+    pub(crate) fn masked(&self, mask: Arc<crate::access::triples::Mask>, removed: u64) -> Self {
+        Self {
+            index: self.index.clone(),
+            count: self.count - removed,
+            mask: Some(mask),
+        }
     }
 
     pub fn len(&self) -> u64 {
@@ -138,14 +156,26 @@ impl DerivedLayer {
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
+    /// A filtered view exposes individual visible spellings. The backing
+    /// index's canonical rows and equivalence classes may include denied facts.
     pub fn canonical_len(&self) -> usize {
-        self.image.facts.rows.len()
+        if self.mask.is_some() {
+            usize::try_from(self.count).unwrap_or(usize::MAX)
+        } else {
+            self.index.image.facts.rows.len()
+        }
     }
     pub fn class_sizes(&self) -> impl Iterator<Item = usize> + '_ {
-        self.image.facts.classes.iter().map(Vec::len)
+        let classes = &self.index.image.facts.classes;
+        let visible = if self.mask.is_some() {
+            &classes[..0]
+        } else {
+            &classes[..]
+        };
+        visible.iter().map(Vec::len)
     }
     pub(crate) fn graph(&self) -> Id {
-        Id(self.image.graph)
+        Id(self.index.image.graph)
     }
 
     // Seek in a trie represented by the sorted permutation. A prefix fixes
@@ -161,7 +191,14 @@ impl DerivedLayer {
     ) -> Result<Option<Key>> {
         control.check(0)?;
         let mut k = [0; 4];
-        self.descend(perm, &self.keys[perm.index()], 0, &mut k, (lo, hi), control)
+        self.descend(
+            perm,
+            &self.index.keys[perm.index()],
+            0,
+            &mut k,
+            (lo, hi),
+            control,
+        )
     }
 
     fn descend<C: crate::budgeted::Control>(
@@ -178,9 +215,13 @@ impl DerivedLayer {
         }
         if depth == 4 {
             let [s, p, o, _] = perm.to_quad(key).map(|i| i.0);
-            let f = &self.image.facts;
+            let f = &self.index.image.facts;
             if (Some(p) == f.same_as && s == o && f.diagonal.binary_search(&s).is_err())
                 || f.asserted.binary_search(&[s, p, o]).is_ok()
+                || self
+                    .mask
+                    .as_ref()
+                    .is_some_and(|m| m.hides(&[s, p, o, self.index.image.graph]))
             {
                 return Ok(None);
             }
@@ -215,14 +256,14 @@ impl DerivedLayer {
             let mut value = next.map(|v| (v, v));
             if !graph && rows[0][depth] == rows[rows.len() - 1][depth] {
                 let root = rows[0][depth];
-                if let Some(members) = self.members.get(&root) {
+                if let Some(members) = self.index.members.get(&root) {
                     value = members
                         .get(members.partition_point(|x| *x < from))
                         .filter(|x| **x <= high)
                         .map(|x| (*x, root));
                 }
-            } else if !graph && !self.aliases.is_empty() && next != Some(from) {
-                for (&alias, &root) in self.aliases.range(from..=next.unwrap_or(high)) {
+            } else if !graph && !self.index.aliases.is_empty() && next != Some(from) {
+                for (&alias, &root) in self.index.aliases.range(from..=next.unwrap_or(high)) {
                     control.check(0)?;
                     if !group(root).is_empty() {
                         value = Some((alias, root));
@@ -252,12 +293,12 @@ impl DerivedLayer {
         // Count products over fixed prefixes without enumerating their rows.
         if lo == [0; 4] && hi == [u64::MAX; 4]
             || perm == Perm::Gspo
-                && lo == [self.image.graph, 0, 0, 0]
-                && hi == [self.image.graph, u64::MAX, u64::MAX, u64::MAX]
+                && lo == [self.index.image.graph, 0, 0, 0]
+                && hi == [self.index.image.graph, u64::MAX, u64::MAX, u64::MAX]
         {
             return Ok(self.count);
         }
-        if perm == Perm::Gspo && !(lo[0]..=hi[0]).contains(&self.image.graph) {
+        if perm == Perm::Gspo && !(lo[0]..=hi[0]).contains(&self.index.image.graph) {
             return Ok(0);
         }
         if lo > hi {
@@ -271,9 +312,9 @@ impl DerivedLayer {
         }
         // Lexicographic rank in each Cartesian product. For a fixed prefix
         // every smaller next value contributes the entire suffix product.
-        let f = &self.image.facts;
+        let f = &self.index.image.facts;
         let mut n = 0u64;
-        for (i, row) in self.keys[perm.index()].iter().enumerate() {
+        for (i, row) in self.index.keys[perm.index()].iter().enumerate() {
             if i % 256 == 0 {
                 check()?;
             }
@@ -282,7 +323,7 @@ impl DerivedLayer {
                 if perm.order()[i] == 3 {
                     one
                 } else {
-                    self.members.get(&row[i]).map_or(one, Vec::as_slice)
+                    self.index.members.get(&row[i]).map_or(one, Vec::as_slice)
                 }
             });
             let rank = |bound: Key, inclusive: bool| {
@@ -303,6 +344,7 @@ impl DerivedLayer {
             if Some(p.0) == f.same_as {
                 let single = [s.0];
                 let members = self
+                    .index
                     .members
                     .get(&s.0)
                     .map_or(single.as_slice(), Vec::as_slice);
@@ -328,6 +370,16 @@ impl DerivedLayer {
             }
             n = n.saturating_sub(u64::from(in_range(t)));
         }
+        if let Some(mask) = &self.mask {
+            for (i, &[s, p, o, g]) in mask.hidden.iter().enumerate() {
+                if i.is_multiple_of(256) {
+                    check()?;
+                }
+                if g == self.index.image.graph && in_range([s, p, o]) {
+                    n -= 1;
+                }
+            }
+        }
         Ok(n)
     }
 
@@ -336,13 +388,13 @@ impl DerivedLayer {
         let mut writer = BufWriter::new(tmp.as_file_mut());
         writer.write_all(MAGIC)?;
         let mut hash = Sha256::new();
-        serde_json::to_writer(HashWriter(&mut writer, &mut hash), &self.image)
+        serde_json::to_writer(HashWriter(&mut writer, &mut hash), &self.index.image)
             .map_err(|e| Error::invalid(format!("writing derived layer: {e}")))?;
         writer.write_all(&hash.finalize())?;
         writer.flush()?;
         drop(writer);
         tmp.as_file().sync_all()?;
-        tmp.persist(path(root, self.image.commit))
+        tmp.persist(path(root, self.index.image.commit))
             .map_err(|e| e.error)?;
         Ok(())
     }
@@ -433,9 +485,14 @@ pub(super) fn successor(mut k: Key) -> Option<Key> {
 
 impl Snapshot {
     pub fn derived_layer(&self) -> Option<&DerivedLayer> {
-        self.derived
-            .as_deref()
-            .filter(|_| self.mask.is_none() && !self.historical)
+        self.derived.as_deref().filter(|layer| {
+            !self.historical
+                && match (&self.mask, &layer.mask) {
+                    (None, None) => true,
+                    (Some(view), Some(filtered)) => Arc::ptr_eq(view, filtered),
+                    _ => false,
+                }
+        })
     }
 
     /// Read the base alone, excluding the disposable inference layer.

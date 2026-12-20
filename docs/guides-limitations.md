@@ -32,7 +32,7 @@ This page consolidates the current technical and operational boundaries across a
 - Derived facts write to `urn:x-sparkles:inferred`, and history-less compaction forces a rebuild.
 - Explicit `owl-ql` checks edited terminology at commit, and rewrites past `budget.maxUnion` fall back to demand.
 - [Auto reasoning](API.md#query-time-reasoning) skips cost comparison, while demand reasoning invalidates cached tables per commit for rules outside the maintained positive, stable-seed path.
-- Provenance-aware visibility conservatively hides SWRL-derived facts and skips flattened witnesses whenever any SWRL rule triple is hidden from the caller, and the C25 evidence read contract still hides all materialized inferences under `reviewedOnly`. Query table cells lack **Why?**, `why_empty` omits unbound targets, and witnesses rebuild on reload and may truncate.
+- Provenance-aware visibility conservatively hides SWRL-derived facts and skips flattened witnesses whenever any SWRL rule triple is hidden from the caller, and C25 `reviewedOnly` reads hide inferences with missing or truncated proofs. Query table cells lack **Why?**, `why_empty` omits unbound targets, and witnesses rebuild on reload and may truncate.
 - Live [ontology reads](API.md#ontology) can fetch missing `owl:imports` with write access. Historical and pinned reads cannot fetch.
 - ROBOT commands omit `--server` and `--prevent-invalid-references true`, and ill-typed literal support is incomplete.
 - Rooted and counting runs can fall back to Horn, and Horn bounds cannot certify modules outside SROIQ(D) tableau limits.

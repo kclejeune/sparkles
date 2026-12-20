@@ -171,6 +171,22 @@ impl BoundEvidenceView {
         .prepare(preparation)
     }
 
+    /// Prepare a read-only view whose materialized facts require visible,
+    /// authenticated acceptance supports under the pinned review policy.
+    pub fn prepare_reviewed_view(
+        &self,
+        policy: Arc<crate::access::GraphAccess>,
+        review_policy: Option<&str>,
+        preparation: &Preparation,
+    ) -> Result<crate::access::PreparedView> {
+        Input::Evidence {
+            evidence: self.clone(),
+            policy,
+            binding: Binding::Reviewed,
+        }
+        .prepare_with_policy(preparation, review_policy)
+    }
+
     /// Exact original owner bytes. These describe history and grant no access.
     pub fn owner_settings(&self, owner: OwnerKind) -> Option<&[u8]> {
         self.inner

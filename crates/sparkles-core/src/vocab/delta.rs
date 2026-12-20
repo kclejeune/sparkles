@@ -909,6 +909,13 @@ impl DeltaVocab {
             k.to_vec()
         })
     }
+    /// Pin the immutable key and release the dictionary lock before calling
+    /// code that may reserve memory or re-enter the writer.
+    pub fn with_unlocked_key<R>(&self, id: u64, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let key = self.inner.read().keys.get(id as usize)?.clone();
+        Some(read(&key))
+    }
+
     pub fn find(&self, key: &[u8]) -> Option<u64> {
         self.inner.read().find(key)
     }
@@ -1263,6 +1270,22 @@ pub(crate) fn delta_key_copies() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlocked_delta_key_allows_reentrant_writes() {
+        let vocab = DeltaVocab::in_memory();
+        let id = vocab.insert(b"<urn:original").unwrap();
+        vocab
+            .with_unlocked_key(id, |key| {
+                let mut writer = vocab
+                    .try_write_guard_for_test()
+                    .expect("read lock released");
+                writer.insert(b"<urn:additional");
+                assert_eq!(key, b"<urn:original");
+            })
+            .unwrap();
+        assert_eq!(vocab.len(), 2);
+    }
 
     /// One entry of a pre-release file of the entries alone, which this build refuses.
     fn entry(k: &[u8]) -> Vec<u8> {

@@ -270,23 +270,31 @@ impl Cache {
     /// The witnesses of `t` in the kept closure: `None` when no closure with witnesses
     /// is kept (see [`crate::ReasonOptions::witnesses`]) or `t` is not one of its facts.
     /// An asserted fact that no rule derives has its own quad as its witness.
+    /// The caller owns the report and its temporary keys. Reading an
+    /// assertion never requests additional retained cache credit.
     pub fn witnesses(&self, t: &oxrdf::Triple) -> Option<FactWitnesses> {
+        use sparkles_core::id::{inline_id, term_key};
+        // Prepare the lookup keys before taking the slot. Reuse them for
+        // asserted facts outside the index, including large literals.
+        let subject = t.subject.clone().into();
+        let predicate = t.predicate.clone().into();
+        let terms = [&subject, &predicate, &t.object];
+        let keys = terms.map(term_key);
         let slot = self.kept.lock();
         let k = slot.kept.as_ref()?;
         let w = k.witnesses.as_ref()?;
-        let id = |x: &Term| {
-            sparkles_core::id::inline_id(x)
-                .or_else(|| k.snap.lookup_term(x))
-                .map(|i| i.0)
+        let id = |i: usize| {
+            let term = terms[i];
+            if matches!(term, Term::BlankNode(_)) {
+                k.snap.lookup_term(term)
+            } else {
+                inline_id(term).or_else(|| k.snap.lookup_key(&keys[i]))
+            }
         };
-        let f = [
-            id(&t.subject.clone().into())?,
-            id(&t.predicate.clone().into())?,
-            id(&t.object)?,
-        ];
+        let f = [id(0)?.0, id(1)?.0, id(2)?.0];
         Some(FactWitnesses {
             commit: k.commit,
-            annotation: w.report_of(&k.closure, &f)?,
+            annotation: w.report_with_keys(&k.closure, &f, &keys)?,
         })
     }
 

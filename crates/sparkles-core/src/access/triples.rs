@@ -395,7 +395,7 @@ pub(super) fn masked(
             for key in hidden {
                 buffer.push(key)?;
             }
-            support::filter(access, snap, &prep, &mut buffer, generation)?;
+            support::filter(access, snap, &prep, &mut buffer, generation, None)?;
             support::validate(access, snap, generation)?;
             hidden = buffer.into_parts().0;
         }
