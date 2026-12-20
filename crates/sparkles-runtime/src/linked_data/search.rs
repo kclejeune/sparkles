@@ -310,6 +310,8 @@ pub(super) fn match_terms<'a>(
                 }
             }
             if let Some((rank, matched)) = best {
+                // Every match contributes to totals and facets before paging.
+                read.include(term);
                 count += 1;
                 let candidate = Ranked {
                     rank,
@@ -489,6 +491,7 @@ pub(super) fn response(
     }
     super::http::json_response(
         read,
+        catalog,
         &Body {
             total: results.total,
             hits,

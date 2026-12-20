@@ -1401,7 +1401,8 @@ const APPEND_FILES: [&str; 2] = ["wal.log", "delta.vocab"];
 
 /// Meta files at the root, besides `CURRENT`, `dataset.json` and `prefixes.json`, that a
 /// backup holds when present.
-const OPTIONAL_META: [&str; 16] = [
+const OPTIONAL_META: [&str; 17] = [
+    super::source_manifests::CURRENT,
     crate::annotations::FILE,
     super::describe::DESCRIBE_FILE,
     super::aggregates::AGGREGATE_ERRORS_FILE,
@@ -1427,22 +1428,21 @@ fn capture_source_manifests(
     cut: u64,
     control: &crate::guard::WriteOptions,
 ) -> Result<Vec<CapturedFile>> {
-    use super::source_manifests::{DIRECTORY, file_seq, has_reference};
+    use super::source_manifests::{DIRECTORY, file_seq};
     let entries = match std::fs::read_dir(root.join(DIRECTORY)) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let first = store.catalog.lock().first().map_or(0, |commit| commit.seq);
     let mut files = Vec::new();
     for entry in entries {
         control.check()?;
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if file_seq(&name).is_none_or(|seq| {
-            seq < first || seq > cut || !store.annotation(seq).is_some_and(|a| has_reference(&a))
-        }) || !entry.file_type()?.is_file()
+        if file_seq(&name)
+            .is_none_or(|seq| seq > cut || store.source_manifest_digest(seq).is_none())
+            || !entry.file_type()?.is_file()
         {
             continue;
         }
@@ -1791,6 +1791,7 @@ impl Store {
         control.check()?;
         let t0 = Instant::now();
         let control_state;
+        let mut memory_sources = Vec::new();
         let (
             snap,
             next_bnode,
@@ -1809,6 +1810,29 @@ impl Store {
             check_preparation()?;
             if w.poisoned {
                 return Err(Error::Poisoned);
+            }
+            // The snapshot retains its head sequence. Pin the contributing
+            // immutable documents before the memory ring can evict them.
+            if self.root().is_none()
+                && let Some(current) = self.checkpoint_sources(w.head.seq)?
+            {
+                for &seq in current.bindings.keys() {
+                    control.check()?;
+                    let bytes = self.source_bytes(seq)?;
+                    memory_sources.push(CapturedFile {
+                        path: format!("{}/{seq}.json", super::source_manifests::DIRECTORY),
+                        kind: FileKind::Immutable,
+                        len: bytes.len() as u64,
+                        src: FileSource::Bytes(bytes),
+                    });
+                }
+                let bytes = current.encode()?;
+                memory_sources.push(CapturedFile {
+                    path: super::source_manifests::CURRENT.into(),
+                    kind: FileKind::Meta,
+                    len: bytes.len() as u64,
+                    src: FileSource::Bytes(bytes.into()),
+                });
             }
             control_state = self.control_state();
             let state = self.managed_state_shared();
@@ -2185,6 +2209,7 @@ impl Store {
         {
             files.extend(capture_source_manifests(self, root, head.seq, &control)?);
         }
+        files.extend(memory_sources);
         files.extend(history_files);
         files.push(meta_file(
             "prefixes.json",

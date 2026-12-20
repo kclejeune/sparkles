@@ -429,7 +429,7 @@ impl DatasetCut<'_> {
             // after pruning cannot enable a read gate.
             return Ok(false);
         }
-        let latest_break = self.main.latest_provenance_break(0, walk_through);
+        let latest_break = self.main.source_provenance_break(walk_through);
         if history && (branch_unresolved || latest_break.is_some()) {
             return includes(Graphs::Any);
         }

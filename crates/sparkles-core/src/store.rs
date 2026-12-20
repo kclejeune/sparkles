@@ -7061,7 +7061,16 @@ impl Store {
             }
             cutoff
         };
+        // Prepare from committed, digest-verified sources under the writer.
+        // Publish the checkpoint before dropping any annotation. If the
+        // catalog switch alone survives, the old annotations still bind it.
+        let current = self.checkpoint_sources(cutoff)?;
         let n = self.catalog.lock().prune_before(cutoff)?;
+        if let Some(current) = current {
+            let root = self.root().expect("persistent history");
+            write_atomic(&root.join(source_manifests::CURRENT), &current.encode()?)?;
+            self.annotations.lock().install_sources(current);
+        }
         {
             let mut a = self.annotations.lock();
             let pruned = a.prune_before(cutoff, self.dataset_id());
@@ -7360,11 +7369,11 @@ impl Store {
     }
 
     /// In-memory stores keep annotations only for the commits their catalog keeps.
-    fn forget_annotations(&self) {
+    fn forget_annotations(&self, commit: &CommitInfo) {
         if self.root.is_none()
             && let Some(first) = self.catalog.lock().first()
         {
-            self.annotations.lock().forget_before(first.seq);
+            self.annotations.lock().forget_before(first.seq, commit);
         }
     }
 

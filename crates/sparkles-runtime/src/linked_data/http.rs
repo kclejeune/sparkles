@@ -642,16 +642,18 @@ async fn publication_read(
 
 pub(super) fn json_response(
     read: &publication::Read<'_>,
+    catalog: &crate::resources::CatalogFile,
     document: &impl serde::Serialize,
 ) -> ApiResult {
     read.check()?;
+    let warning = read.discovery_license(catalog)?;
     let mut charge = read.output_charge()?;
     let mut output = ChargedLimitedWriter::new(read.st.limits.max_result_bytes, &mut charge);
     let result = serde_json::to_writer(&mut output, document);
     let buf = output.into_result()?;
     result.map_err(|e| ApiError::from(sparkles::Error::Io(std::io::Error::other(e))))?;
     read.check()?;
-    Ok(publication_body("application/json", buf, charge))
+    Ok(warning.response(publication_body("application/json", buf, charge)))
 }
 
 fn publication_body(content_type: &'static str, buf: Vec<u8>, charge: MemoryCharge) -> Response {

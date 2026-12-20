@@ -3344,6 +3344,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/resources/{id}/versions/{version}/lock/propose/{ds}": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Propose a vocabulary lock change on a review branch
+         * @description Verifies a baseline lock and records the proposed closure, pin diff and licence gate results as RDF JSON on an existing non-main branch. Needs server admin and Update access to the proposal graph.
+         */
+        post: operations["proposeVocabularyLock"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/resources/{id}/versions/{version}/recipe": {
         parameters: EmptyParameters;
         /**
@@ -3765,7 +3780,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Read a source load manifest
-         * @description Checks the manifest against its commit annotation. Needs server admin and full Query access on main.
+         * @description Checks the manifest against its retained commit digest or source checkpoint. Needs server admin and full Query access on main.
          */
         get: operations["getSourceLoadManifest"];
         put?: never;
@@ -15549,6 +15564,40 @@ export interface components {
         VocabularyList: {
             vocabularies: components["schemas"]["Vocabulary"][];
         };
+        VocabularyLockProposalResult: {
+            branch: string;
+            graph: string;
+            id: string;
+            proposal: {
+                added: {
+                    pin: {
+                        resource: string;
+                        version: string;
+                    };
+                    sha256: string;
+                }[];
+                base: components["schemas"]["SourceImportLock"];
+                /** @constant */
+                format: 1;
+                gates: {
+                    lockVerified: boolean;
+                    /** @enum {string} */
+                    redistribution: "allow" | "warn" | "refuse";
+                    termsAccepted: boolean;
+                };
+                /** @constant */
+                kind: "vocabulary-lock-proposal";
+                proposed: components["schemas"]["SourceImportLock"];
+                removed: {
+                    pin: {
+                        resource: string;
+                        version: string;
+                    };
+                    sha256: string;
+                }[];
+            };
+            receipt: components["schemas"]["Receipt"];
+        };
         /** @description A governed vocabulary's settings. */
         VocabularyPut: {
             /** @description The approvers, whose approvals count and who reject and merge: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
@@ -21967,6 +22016,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -27910,6 +27961,55 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    proposeVocabularyLock: {
+        parameters: {
+            query: {
+                /** @description An existing review branch other than main. */
+                branch: string;
+            };
+            header?: {
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
+            };
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description A version of the resource. */
+                version: components["parameters"]["version"];
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceImportLock"];
+            };
+        };
+        responses: {
+            /** @description Branch proposal and commit. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VocabularyLockProposalResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            413: components["responses"]["PayloadTooLarge"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
     getCatalogRecipe: {
         parameters: {
             query?: never;
@@ -30806,6 +30906,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -30845,6 +30947,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -30894,6 +30998,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -30935,6 +31041,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -30982,6 +31090,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -31034,6 +31144,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -31086,6 +31198,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {
@@ -31136,6 +31250,8 @@ export interface operations {
                 headers: {
                     /** @description Private, with storage prohibited. */
                     "Cache-Control"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content: {

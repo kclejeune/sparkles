@@ -6999,7 +6999,8 @@ default, and `refuse` under `--license-policy enforce`. `GET /$/resources/{id}/n
 writes the NOTICE with each licence, its attribution, its page and the graphs it covers.
 
 Graph Store reads, Fuseki dumps, repository backup creation, hosted IRI negotiation,
-and ontology and resource HTML apply the verdict. A warned response includes
+ontology and resource HTML, catalog search and OLS4 discovery apply the verdict.
+A warned response includes
 `Sparkles-License-Warning: license-policy-warning`. Enforce mode answers `403`
 with code `license-policy-refused`. Graph Store GET and HEAD requests can request
 the same enforcement with `Sparkles-License-Policy: enforce`. The server applies its
@@ -7012,8 +7013,8 @@ acceptance names the licences it accepted, so a later version under other terms 
 it stale, and the report lists the resource in `unaccepted`. A change of the resource's
 licences through `PUT` withdraws it. A resource without restricted terms answers
 `409 not-restricted`.
-Recorded acceptance authorizes the source load. Redistribution still follows the
-resource's licence class.
+Acceptance permits a load with the operator's source credentials. Redistribution
+still follows the resource's licence class.
 
 ### Vocabulary resources
 
@@ -7054,10 +7055,11 @@ before the write.
 | `GET /$/resources/{id}/versions/{version}/recipe` | Builds a recipe from a dataset version's graph sources. |
 | `POST /$/sources/plan` | Resolves a recipe to its distribution URLs, byte sizes when known, checksums and graph assignments. |
 | `POST /$/sources/{ds}/load` | Runs a recipe and returns the commit receipt and manifest. |
-| `GET /$/sources/{ds}/manifests/{commit}` | Reads the manifest of a retained source-load commit. |
+| `GET /$/sources/{ds}/manifests/{commit}` | Reads a retained or current source manifest by commit number. |
 | `POST /$/sources/{ds}/manifests/{commit}/reload` | Verifies the original pinned plan and replaces the same graphs in a new commit. |
 | `GET /$/resources/{id}/versions/{version}/lock` | Exports a deterministic lock with digests of the root and transitive imports. |
 | `POST /$/resources/{id}/versions/{version}/lock` | Validates the supplied lock against the catalog. |
+| `POST /$/resources/{id}/versions/{version}/lock/propose/{ds}?branch=review` | Records a lock change, its pin diff and gate results on an existing review branch. |
 | `POST /$/resources/{id}/versions/{version}/bundle/{ds}` | Replaces a graph per pinned vocabulary version and binds its namespaces. |
 | `POST /$/resources/{id}/mint/{ds}` | Reserves an IRI using the vocabulary's policy. The JSON body may supply `label`. |
 
@@ -7076,15 +7078,42 @@ their bytes are fetched. The load verifies the raw response bytes, including any
 compression, before parsing. A load also aborts if the server access policy changes
 during execution. A digest or size mismatch leaves the dataset unchanged.
 
-A manifest is bound to the original dataset ID and to a retained commit by the
-digest in its commit annotation. A same-identity restore preserves that reference.
-An identity-changing restore keeps the copied files and returns `404 no-source-manifest`
-for the source dataset's manifest. A matching annotation with incomplete or corrupt
-files returns `503 source-manifest-unreadable`. An I/O failure while persisting a
-manifest leaves the commit unpublished and blocks further writes until the store
-reopens. In-memory datasets share a limit of 128 manifests and 16 MiB of manifest
-data per server. Pruning and dataset removal free those records at the next
-in-memory source load.
+For a distribution under restricted terms, the operator supplies a bearer token
+in `.source-credentials/{key}.bearer` under the server data directory. The key is
+the lowercase SHA-256 hex digest of the exact UTF-8 distribution URL, without a
+trailing newline. The file contains only the token, up to 8 KiB including any
+final line ending. Restrict access to the server account. A missing required token
+answers `403 source-credential-required`. A token also works for a provider that
+requires authentication for open data. Authenticated requests require verified
+HTTPS or a loopback IP allowed by the outbound policy. They refuse redirects.
+Tokens stay outside catalog documents, manifests and dataset backups.
+
+Retrying a load after an interrupted transfer resumes the same URL and SHA-256
+pin from a private file in `.source-partials`. The server requests the remaining
+bytes with HTTP Range and checks the returned range. A full response replaces the
+partial file. The server hashes the saved prefix and new suffix together, charges
+both against the load limits and discards a mismatched file before publication.
+
+A manifest records the authoring dataset ID. The commit annotation binds its
+digest until pruning, when a checkpoint retains the digests needed to resolve
+each graph at the oldest retained cut. The original commit number still selects
+a current manifest after pruning or an identity-changing restore. A snapshot
+clone binds the copied graphs' current inputs at commit zero. Cloning fails if
+the combined recipe exceeds 256 inputs, 256 files or a 4 MiB manifest. Missing or corrupt
+bytes for a bound digest answer `503 source-manifest-unreadable`. A failed manifest
+write blocks further writes until reopen. In-memory source loads share a limit
+of 128 manifests and 16 MiB per server.
+
+For a vocabulary upgrade, send the existing lock from the old version's `GET`
+route to the target version's `lock/propose` route. This needs server admin and
+Update access to `urn:sparkles-vocabulary-locks:{id}` on a non-main branch.
+A stale baseline returns `409 import-lock-mismatch`. The response includes the
+branch commit receipt, graph, proposal IRI and proposal. The proposal records
+`base`, `proposed`, `added`, `removed` and the `lockVerified`, `termsAccepted` and
+`redistribution` gate results. The branch stores this document as an RDF JSON
+literal with predicate `urn:sparkles:vocabularyLockProposal`. Reviewers can
+inspect a failed licence gate without fetching data. The operation leaves main
+and the catalog unchanged.
 
 A vocabulary resource can carry an `iriPolicy` with `namespace` and `rule`. Rules
 have `kind` of `slug`, `uuid`, `ulid`, `sequence` or `obo`. Slug rules require
@@ -7187,6 +7216,11 @@ defaults to 10. Both accept 1 to 100, with a window ending by position 10,000. H
 are relative to the server unless its public URL is configured. Each hierarchy traversal
 can visit at most 100,000 edges and return a set of at most 10,000 distinct related terms
 before paging.
+
+Discovery checks the [redistribution verdict](#resource-licences) for the visible
+terms that contribute to a response. Matching terms count before pagination
+because totals and facets include them. Hidden graphs and masked facts cannot
+trigger a warning or refusal.
 
 Documentation, search and OLS use live asserted data from the main branch. Each
 catalog scope needs at least one readable triple. Page contents, hierarchy, suggestions

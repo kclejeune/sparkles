@@ -400,6 +400,16 @@ pub const ANNOTATIONS: FileKind = FileKind {
     reads: &[1],
 };
 
+/// Digest bindings at the source retention boundary.
+pub const CURRENT_SOURCES: FileKind = FileKind {
+    id: "source-current",
+    files: "source-current.json",
+    marker: "`format` of the provenance checkpoint",
+    class: Class::Primary,
+    writes: 1,
+    reads: &[1],
+};
+
 /// A source load's provenance beside its annotated data commit.
 pub const SOURCE_MANIFEST: FileKind = FileKind {
     id: "source-manifest",
@@ -796,6 +806,7 @@ pub const KINDS: &[&FileKind] = &[
     &CHANGE_LOG,
     &ANNOTATIONS,
     &SOURCE_MANIFEST,
+    &CURRENT_SOURCES,
     &LINK,
     &CATALOG,
     &MIGRATION_STATE,
@@ -1146,6 +1157,9 @@ fn settings_refusals(dir: &std::path::Path, include_indexes: bool) -> Vec<Error>
             Error::Corrupt(message) => Error::Corrupt(format!("{}: {message}", dir.display())),
             error => error,
         });
+    }
+    if let Err(error) = crate::store::source_manifests::Current::open(dir, u64::MAX) {
+        out.push(error);
     }
     // Check any staged prefix recovery sidecar in this root or branch directory before
     // any startup writer (WAL repair, catalog open, or scratch cleanup) runs.

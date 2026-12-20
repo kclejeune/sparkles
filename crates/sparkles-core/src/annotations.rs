@@ -39,6 +39,7 @@
 
 use crate::commit::{CommitInfo, rfc3339_ms};
 use crate::error::{Error, Result};
+use crate::store::source_manifests::{ANNOTATION, Current};
 use crate::store::wal::{self, Direct, DirectLog};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -132,6 +133,8 @@ pub(crate) struct Annotations {
     len: u64,
     map: BTreeMap<u64, Annotation>,
     source_manifests: BTreeSet<u64>,
+    pub(crate) current: Current,
+    pub(crate) memory_sources: BTreeMap<u64, Arc<[u8]>>,
     saw_source_manifest: bool,
     /// compute change digests for new commits
     digests: bool,
@@ -155,6 +158,8 @@ impl Annotations {
             len: 0,
             map: BTreeMap::new(),
             source_manifests: BTreeSet::new(),
+            current: Current::default(),
+            memory_sources: BTreeMap::new(),
             saw_source_manifest: false,
             digests,
             direct: false,
@@ -175,6 +180,7 @@ impl Annotations {
         digests: bool,
         direct: bool,
     ) -> Result<Annotations> {
+        let current = Current::open(root, head)?;
         let path = root.join(FILE);
         let mut buf = Vec::new();
         match File::open(&path) {
@@ -241,12 +247,15 @@ impl Annotations {
             len = good as u64;
             tail = Some(Tail::new(f, &path, direct, len));
         }
-        let source_manifests: BTreeSet<u64> = map
+        let mut source_manifests: BTreeSet<u64> = map
             .iter()
             .filter(|(_, a)| crate::store::source_manifests::has_reference(a))
             .map(|(&seq, _)| seq)
             .collect();
+        source_manifests.extend(current.bindings.keys());
         Ok(Annotations {
+            current,
+            memory_sources: BTreeMap::new(),
             path: Some(path),
             tail,
             len,
@@ -334,6 +343,24 @@ impl Annotations {
 
     pub fn get(&self, seq: u64) -> Option<&Annotation> {
         self.map.get(&seq)
+    }
+
+    pub(crate) fn source_digest(&self, seq: u64) -> Option<String> {
+        if let Some(message) = self.get(seq).and_then(|a| a.message.as_deref()) {
+            return message.strip_prefix(ANNOTATION).map(str::to_owned);
+        }
+        self.current.bindings.get(&seq).cloned()
+    }
+
+    pub(crate) fn install_sources(&mut self, current: Current) {
+        for seq in self.current.bindings.keys() {
+            if !self.map.contains_key(seq) {
+                self.source_manifests.remove(seq);
+            }
+        }
+        self.source_manifests.extend(current.bindings.keys());
+        self.saw_source_manifest |= !self.source_manifests.is_empty();
+        self.current = current;
     }
 
     pub(crate) fn has_source_manifest(&self, through: u64) -> bool {
@@ -542,6 +569,7 @@ impl Annotations {
         }
         self.map = self.map.split_off(&cutoff);
         self.source_manifests = self.source_manifests.split_off(&cutoff);
+        self.source_manifests.extend(self.current.bindings.keys());
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -583,10 +611,56 @@ impl Annotations {
     }
 
     /// In-memory stores forget the annotations of commits the catalog no longer has.
-    pub fn forget_before(&mut self, seq: u64) {
-        if self.path.is_none() {
-            self.map = self.map.split_off(&seq);
-            self.source_manifests = self.source_manifests.split_off(&seq);
+    pub fn forget_before(&mut self, seq: u64, commit: &CommitInfo) {
+        if self.path.is_some() {
+            return;
+        }
+        if crate::commit::breaks_provenance(commit) {
+            self.current.broken = Some(commit.seq);
+        }
+        self.current.through = commit.seq;
+        if self.map.first_key_value().is_none_or(|(&s, _)| s >= seq) {
+            return;
+        }
+        let mut changed = false;
+        for (&s, a) in self.map.range(..seq) {
+            if let Some(digest) = a
+                .message
+                .as_deref()
+                .and_then(|m| m.strip_prefix(ANNOTATION))
+            {
+                self.current.bindings.insert(s, digest.to_owned());
+                changed = true;
+            }
+        }
+        self.map = self.map.split_off(&seq);
+        if changed {
+            // The memory manifest pool is bounded. Reclaim a record only
+            // after every graph has a newer verified replacement.
+            let mut covered = BTreeSet::new();
+            let mut obsolete = Vec::new();
+            for (&s, digest) in self.current.bindings.iter().rev() {
+                let Some(bytes) = self.memory_sources.get(&s) else {
+                    continue;
+                };
+                let Ok(doc) = crate::store::source_manifests::document(bytes, digest) else {
+                    continue;
+                };
+                let mut keep = false;
+                for file in doc["plan"]["files"].as_array().expect("checked files") {
+                    keep |= file["graph"]
+                        .as_str()
+                        .is_none_or(|g| covered.insert(g.to_owned()));
+                }
+                if !keep {
+                    obsolete.push(s);
+                }
+            }
+            for s in obsolete {
+                self.current.bindings.remove(&s);
+                self.source_manifests.remove(&s);
+                self.memory_sources.remove(&s);
+            }
         }
     }
 }

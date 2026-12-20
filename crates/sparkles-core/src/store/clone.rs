@@ -138,6 +138,7 @@ pub struct CloneReport {
 
 /// What a clone captured while it held the writer lock.
 struct Capture {
+    sources: Option<super::source_manifests::SnapshotSources>,
     snap: Arc<Snapshot>,
     next_bnode: u64,
     prefixes: BTreeMap<String, String>,
@@ -387,6 +388,15 @@ impl Store {
         if next_ordinal > 1 {
             super::branching::write_initial_table(dir, id, next_ordinal)?;
         }
+        if let Some((current, bytes)) = cap.sources {
+            let sources = dir.join(super::source_manifests::DIRECTORY);
+            std::fs::create_dir(&sources)?;
+            write_atomic(&sources.join("0.json"), &bytes)?;
+            write_atomic(
+                &dir.join(super::source_manifests::CURRENT),
+                &current.encode()?,
+            )?;
+        }
         // CURRENT last: the commit point of the new database
         write_atomic(&dir.join("CURRENT"), name.as_bytes())?;
         sync_dir(dir)?;
@@ -453,6 +463,11 @@ impl Store {
             id,
             Some(forked_from),
         );
+        if let Some((current, bytes)) = cap.sources {
+            let mut a = store.annotations.lock();
+            a.install_sources(current);
+            a.memory_sources.insert(0, bytes);
+        }
         if self.control_enabled() {
             store.enable_control()?;
         }
@@ -968,6 +983,7 @@ impl Store {
             None => snap,
         };
         Ok(Some(Capture {
+            sources: self.clone_sources(snap.commit, opts)?,
             snap,
             next_bnode,
             prefixes: self.prefixes(),

@@ -5006,7 +5006,12 @@ endpoints = ["gsp-r"]
             let restricted = get(&app, uri, Some(&reader)).await;
             assert_eq!(restricted.status, StatusCode::OK, "{}", restricted.text());
             assert_eq!(restricted.header(export::WARNING_HEADER), None);
-            if uri == "/$/ontology/vocabulary/doc?download=true" {
+            if matches!(
+                uri,
+                "/$/ontology/vocabulary/doc?download=true"
+                    | "/ols4/api/ontologies"
+                    | "/$/ld/search?q=cardiac&mode=lexical"
+            ) {
                 assert_eq!(
                     privileged.header(export::WARNING_HEADER),
                     Some(export::WARNING_CODE)
@@ -5100,6 +5105,65 @@ endpoints = ["gsp-r"]
         )
         .await;
         assert_eq!(search.json(), json!({"total": 0, "hits": [], "facets": {}}));
+    }
+
+    #[tokio::test]
+    async fn discovery_gates_only_authorized_matching_terms_and_hierarchy() {
+        use sparkles_runtime::resources::license::Policy;
+        for policy in [Policy::Warn, Policy::Enforce] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut st = state(&dir);
+            st.license_policy = policy;
+            seed(&st);
+            let app = crate::router(Arc::new(st));
+            register(&app, None).await;
+            let private = enc(&enc(&format!("{ROOT}Private")));
+            let child = enc(&enc(CHILD));
+            for uri in [
+                "/$/ld/search?q=private&mode=lexical&ontology=all-data",
+                "/$/ld/search?q=private&mode=lexical&offset=10",
+                "/ols4/api/search?q=private",
+                "/ols4/api/select?q=private",
+                "/ols4/api/suggest?q=private",
+                "/ols4/api/ontologies",
+                "/ols4/api/ontologies/secret",
+                "/ols4/api/ontologies/all-data",
+                "/ols4/api/ontologies/all-data/terms",
+                &format!("/ols4/api/ontologies/all-data/terms/{private}"),
+                &format!("/ols4/api/ontologies/all-data/terms/{child}/children"),
+            ] {
+                let result = get(&app, uri, None).await;
+                if policy == Policy::Enforce {
+                    assert_eq!(
+                        result.status,
+                        StatusCode::FORBIDDEN,
+                        "{uri}: {}",
+                        result.text()
+                    );
+                    assert_eq!(result.json()["code"], export::REFUSED_CODE);
+                    assert!(!result.text().contains("secret"));
+                } else {
+                    assert_eq!(result.status, StatusCode::OK, "{uri}: {}", result.text());
+                    assert_eq!(
+                        result.header(export::WARNING_HEADER),
+                        Some(export::WARNING_CODE),
+                        "{uri}"
+                    );
+                }
+            }
+            for uri in [
+                "/$/ld/search?q=contractile&mode=lexical&ontology=all-data",
+                "/ols4/api/search?q=contractile&ontology=all-data",
+                "/ols4/api/suggest?q=missing",
+                "/ols4/api/ontologies/all-data/terms?short_form=A_002",
+                "/ols4/api/ontologies/anatomy",
+                "/ols4/api",
+            ] {
+                let result = get(&app, uri, None).await;
+                assert_eq!(result.status, StatusCode::OK, "{uri}: {}", result.text());
+                assert_eq!(result.header(export::WARNING_HEADER), None, "{uri}");
+            }
+        }
     }
 
     #[tokio::test]

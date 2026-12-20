@@ -253,6 +253,10 @@ pub const ROUTES: &[(&str, &[&str])] = &[
         "/$/resources/{id}/versions/{version}/bundle/{ds}",
         &["POST"],
     ),
+    (
+        "/$/resources/{id}/versions/{version}/lock/propose/{ds}",
+        &["POST"],
+    ),
     ("/$/resources/{id}/mint/{ds}", &["POST"]),
     // linked-data publishing front end (C32): filtered by the handlers to datasets and
     // graphs the caller may read
@@ -612,6 +616,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/resources/{id}/versions/{version}/bundle/{ds}" => {
             DatasetAndServer(Write, ServerPerm::ServerAdmin)
         }
+        "/$/resources/{id}/versions/{version}/lock/propose/{ds}" => DatasetAndServer(Write, ServerPerm::ServerAdmin),
         "/$/resources/{id}/mint/{ds}" => Dataset(Write),
         "/$/resources"
         | "/$/resources/{id}"
@@ -991,7 +996,7 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         | "/$/sources/{ds}/manifests/{commit}/reload"
         | "/$/resources/{id}/versions/{version}/bundle/{ds}" => Endpoint::Upload,
         "/$/sources/{ds}/manifests/{commit}" => Endpoint::Query,
-        "/$/resources/{id}/mint/{ds}" => Endpoint::Update,
+        "/$/resources/{id}/versions/{version}/lock/propose/{ds}" | "/$/resources/{id}/mint/{ds}" => Endpoint::Update,
         "/{ds}/patch" => Endpoint::Patch,
         "/$/replication/{ds}"
         | "/$/replication/{ds}/commits"

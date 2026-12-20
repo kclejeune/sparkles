@@ -128,6 +128,26 @@ pub struct ImportLock {
     pub imports: Vec<LockedPin>,
 }
 
+impl ImportLock {
+    fn pins(&self) -> impl Iterator<Item = &LockedPin> {
+        std::iter::once(&self.root).chain(&self.imports)
+    }
+
+    /// Both locks have been verified against the same catalog, so the
+    /// transitive pins are sorted and each pin has a single digest.
+    pub(super) fn difference(&self, other: &Self) -> Vec<&LockedPin> {
+        self.pins()
+            .filter(|locked| {
+                locked.pin != other.root.pin
+                    && other
+                        .imports
+                        .binary_search_by(|p| p.pin.cmp(&locked.pin))
+                        .is_err()
+            })
+            .collect()
+    }
+}
+
 impl Document for ImportLock {
     const KIND: DocumentKind = DocumentKind::ImportLock;
 }

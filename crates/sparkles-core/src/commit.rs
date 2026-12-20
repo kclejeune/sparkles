@@ -1825,7 +1825,7 @@ pub(crate) struct Catalog {
     pub(crate) fail_writes: bool,
 }
 
-fn breaks_provenance(commit: &CommitInfo) -> bool {
+pub(crate) fn breaks_provenance(commit: &CommitInfo) -> bool {
     commit.reconstructed
         || matches!(
             commit.kind,
