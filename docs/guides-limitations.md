@@ -13,12 +13,12 @@ This page consolidates the current technical and operational boundaries across a
 - The `SERVICE` cache lacks a dataset HTTP route and Prometheus metrics, and in-flight calls end on response or timeout only.
 - Exact integer and decimal arithmetic caps at 4,096 digits, non-terminating division keeps 18 digits, and `AVG` rounds repeating quotients to 24 fractional digits.
 - Unprofiled joins use distinct-value estimates.
-- Sparkles maintains `table` views on `main` post-commit only, named views lack `view:witness` and `view:why`, and `onFailure: reject` and `declassify: true` return `unsupported-option`.
-- Live queries are SSE-only, without WebSocket, MCP, Node.js, JVM, or UI views.
+- Sparkles maintains asynchronous `table` and `graph` views across branches and inferred data with `view:witness`, `view:why`, and `declassify: true`, while synchronous commit-time views (`onFailure: reject`) return `unsupported-option`.
+- Live queries support SSE and WebSocket (`/{ds}/live/ws`), while MCP, Node.js, JVM, and UI views remain open.
 - Large window offsets shift sorted vectors, window witnesses are unknown, and historical window reads are unordered.
 - Unordered `LIMIT`, unlimited `ORDER BY`, and `DISTINCT` on unprojected keys recompute, omit `position`, ignore `coalesceMs`, and resume with `reset`.
 - Property paths return one witness, and unbound endpoints scan all step subjects.
-- View maintenance is single-threaded per dataset.
+- View maintenance runs parallel passes within a dataset, while the shared worker pool serializes independent datasets across rounds.
 - Backups and persistent clones restore views suspended, while in-memory clones drop them.
 - Views skip disclosure-guarded graphs and refuse non-stable (such as clock-reading) protection patterns.
 - The linter reads whole files, refuses inputs above `--max-bytes`, skips embedded SHACL in N-Triples, N-Quads, or ambiguous blank nodes, and skips JSON-LD `@index` queries, files over 8 MiB, or expansions above 4×.
@@ -58,7 +58,7 @@ This page consolidates the current technical and operational boundaries across a
 - Homonymous entities can collide in Ask, context chips do not seed entity linking, and pinned saved answers require unrestricted access.
 - Fresh CLI runs rebuild schema context, background embeddings use provider timeouts, and ChatGPT plans cannot replace provider keys.
 - [Provider benchmarks](benchmarks/natural-language/RESULTS.md#ask-across-providers) omit local models, LC-QuAD 2.0, and Anthropic cache hit rates.
-- Denied admin MCP calls return tool errors without OAuth scope challenges.
+- Denied admin MCP calls emit `sparkles:admin` scope challenges, except deleting a broken branch without `sparkles:admin` currently returns `503`.
 - Memory import skips Cursor SQLite and Copilot Chat, and Sparkles does not ship framework adapters or A2A skills.
 - Ingestion does not process images or audio, scanned PDFs require external OCR, and office conversion runs outside the query pool.
 - Spreadsheet IRI suggestions require exact or folded labels, and `confirmTokens` skips extra sheets.
@@ -78,7 +78,7 @@ This page consolidates the current technical and operational boundaries across a
 - Fuseki assemblers cover single datasets, direct Graph Store naming is startup-only, and Sparkles omits JVM metrics alongside the unsupported query extensions listed in [COMPARISON.md](COMPARISON.md).
 - Change feeds refuse data-dependent triple protections, and visible triples can still reference hidden IRIs.
 - GraphQL lacks mutations, subscriptions, persisted queries, and a UI page.
-- The resource catalog requires admin access and lacks mirrors, Croissant export, and resumable downloads, while search and OLS4 skip licence enforcement ([Git sync limits](architecture-limitations.md#versioning-and-branches)).
+- The resource catalog requires admin access and lacks automatic remote mirroring and Croissant export ([Git sync limits](architecture-limitations.md#versioning-and-branches)).
 - P-core placement targets Linux hybrid Intel CPUs.
 - Live RDF files stay unencrypted on disk, and repository keys lack KMS, Vault, and age support.
 - [Replication](operations/README.md#replication) follows one dataset's `main` branch asynchronously and does not provide branch families, encrypted captures, continuous archiving, synchronous quorum, or automatic failover.
@@ -86,7 +86,7 @@ This page consolidates the current technical and operational boundaries across a
 ## Web workbench
 
 - Forms support up to 500 targets with no separate SHACL heap cap, and exclude ShEx, graph-reading target filters, blank graph names, blank-node lists, complex nested paths, and node-level `sh:or`/`sh:xone` subforms.
-- The ontology editor keeps IRI policy browser-local, renames skip triple terms, inferred frames cap at 1,000 rows per part and omit property or individual entailments, and **Why?** may return no proof for classified parents.
+- The ontology editor keeps IRI policy browser-local, renames skip triple terms, inferred frames cap at 1,000 rows per part, and **Why?** caps at 256 axioms and may return no proof for classified parents.
 - Non-EL DL Queries copy the ontology in memory.
 - Thesaurus trees cap at 2,000 narrower concepts, 5,000 roots, and 100 search hits; cross-dataset mappings show local IRIs, `skosxl:labelRelation` and multi-graph notes or members are read-only, and installing the SKOS guard replaces any existing guard.
 - Derived frames are read-only, and Browse skips SKOS-XL, collections, property assertions, keys, and chains.

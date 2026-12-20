@@ -67,12 +67,14 @@ live integrity checks across compaction switches and history retirement.
 Compare the graphs before merging, follow the [change feed](storage/versioning.md#diffs-change-feeds-and-history-queries)
 or [export to Git](storage/versioning.md#git-serialization-and-export).
 Account for retained data when setting [storage quotas](storage/README.md#dataset-storage-quotas).
-The [storage guide](storage/README.md#storage-and-indexes) covers loading, per-block
-partial compaction with ordered IRI tail extension, opt-in Format 6 partitioned
-vocabularies with partial range reuse, tiered hot and cold segments with a
-verified local cache, lazy dataset opening and idle unloading, ordered
-small-write feeds with explicit backpressure, sparse vocabulary digest checks
-and Node.js compaction progress hooks.
+The [storage guide](storage/README.md#storage-and-indexes) covers loading,
+partial compaction with ordered IRI tail extension, sparse vocabulary digest
+checks and Node.js compaction progress hooks. Opt-in
+[Format 6 partitioned vocabularies](specs/X16-storage-consolidation/README.md),
+library-level [tiered hot and cold segments](specs/X17-tiered-segments/README.md)
+with lazy dataset opening and idle unloading, and ordered small-write feeds
+with explicit backpressure extend the storage layer behind feature flags and
+library APIs.
 
 ## Search and graph analysis
 
@@ -86,7 +88,8 @@ hits per query with configurable quantization, generation-scoped result caching,
 bounded live catch-up and query deadline propagation. Duplicate input rows can
 produce more than `k` solutions. The [hybrid example](search/README.md#vector-search-and-embeddings)
 combines text and vector ranks using supplied vectors without a model call, and
-memory searches exclude the inferred graph before applying the top-k limit.
+memory searches exclude the inferred graph before applying the top-k limit when
+reasoning is disabled.
 
 [Path search](search/README.md#path-search) returns the edges connecting two
 resources. [Graph algorithms](search/README.md#graph-algorithms) find communities

@@ -5,10 +5,11 @@
 ### Wave E
 
 All twelve Wave E implementation workstreams (`E1` Part 1 through `E12`) have
-landed on `main`. Quiet Intel timing confirmations for `E1` Part 2 (`1246`,
-`600`, `448`, `170` and core benchmark cells), `E9` Part 2 (`1605`, `1690`,
-`1621`, `736`), `E11` (`1490`, `847`, `1097` and Format 6 timing gates) and
-`E12` (X15 query screens) remain tracked in `docs/ROADMAP-DETAILS.md`.
+landed on `main`. Quiet Intel timing confirmations for `E1` Part 2 (`700`,
+`996`, `40`, `88`, `91`, `1246`, `600`, `448`, `170` and core benchmark cells),
+`E5` (`1472`), `E9` Part 2 (`1605`, `1690`, `1621`, `736`), `E11` (`1490`,
+`847`, `1097` and Format 6 timing gates) and `E12` (X15 query screens) remain
+tracked in `docs/ROADMAP-DETAILS.md`.
 
 - **X15 join estimation, characteristic pairs, bounded key-probing, degree caps
   and factorized join costing (E12: items 454, 697–699, 875–878).** Landed in
@@ -55,7 +56,8 @@ landed on `main`. Quiet Intel timing confirmations for `E1` Part 2 (`1246`,
   (`1380`), wired arbitrary-axiom justification links in inferred ontology
   frames (`1381`), extended `imports=fetch` across library, bindings and all
   ontology read routes (`559`), narrowed `GET /$/ontology/{ds}?view=head`
-  fallbacks (`1297`), sped up cold OWL mapping (`736` implementation) and
+  fallbacks (`1297`), implemented cold OWL mapping optimizations and a 1M-class
+  cache (`736` implementation, awaiting release-build confirmation) and
   reduced server scans behind Individuals paging (`749`). Quiet Intel default-route
   confirmations (`1605`, `1690`, `1621`) and release-build cold-mapping
   confirmation (`736`) remain open in E9 Part 2.
