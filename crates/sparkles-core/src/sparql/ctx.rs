@@ -4845,6 +4845,9 @@ impl Ctx {
                 }
             }
             Tag::Delta => {
+                if id.payload() >= self.snap.dvocab_len {
+                    return Err(Error::invalid("delta SPARQL result term outside snapshot"));
+                }
                 let bytes = self
                     .snap
                     .generation
@@ -4955,6 +4958,9 @@ impl Ctx {
                 ));
             }
             Tag::Delta => {
+                if id.payload() >= self.snap.dvocab_len {
+                    return Err(Error::invalid("delta SPARQL result term outside snapshot"));
+                }
                 let bytes = self
                     .snap
                     .generation

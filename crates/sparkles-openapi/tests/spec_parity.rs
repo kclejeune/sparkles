@@ -240,3 +240,18 @@ fn query_and_explain_share_sparse_inference_parameters() {
             .any(|s| s == "owl-ql")
     );
 }
+
+#[test]
+fn ontology_limits_and_budget_refusals_are_described() {
+    let schemas = &checked_in_doc()["components"]["schemas"];
+    for field in ["maxOntologyTriples", "classifyMemoryBytes"] {
+        assert_eq!(schemas["Limits"]["properties"][field]["type"], "integer");
+    }
+    assert!(
+        schemas["BudgetError"]["allOf"][1]["properties"]["budget"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b == "ontology-size")
+    );
+}

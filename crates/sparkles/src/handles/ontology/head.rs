@@ -116,11 +116,9 @@ impl Ontologies {
             ));
         }
         // the view, the graphs and the inferences as `open_at` reads them
-        let access = opts.graphs.as_ref().map(|a| a.bound(snap));
-        let view = match &access {
-            Some(a) => a.masked(snap)?,
-            None => snap.clone(),
-        };
+        let mut controls = self.anchored(opts)?;
+        let (access, view, _) = super::read_view(snap, &mut controls)?;
+        let opts = &controls;
         let record = if req.inferences {
             self.ds.reasoning_record_with(&|| check(opts))?
         } else {

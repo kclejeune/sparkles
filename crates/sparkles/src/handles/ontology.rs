@@ -307,6 +307,8 @@ pub use crate::reasoning::INFERRED_GRAPH;
 
 /// What the dataset keeps of an open ontology besides the axioms.
 struct Inner {
+    // Keep the read guard decisions, physical mask and pool reservation alive together.
+    prepared: Option<crate::access::PreparedView>,
     /// the stored quad of each triple of the ontology
     quads: Vec<[Id; 4]>,
     /// the id of each graph read that has quads
@@ -1569,6 +1571,23 @@ fn check(opts: &QueryOptions) -> Result<()> {
     Ok(())
 }
 
+/// Bind read guards on the original snapshot. A prepared view owns the mask's
+/// admission, and downstream work can spend only the remaining local allowance.
+fn read_view(
+    snap: &Arc<Snapshot>,
+    opts: &mut QueryOptions,
+) -> Result<(Option<crate::access::PreparedView>, Arc<Snapshot>, u64)> {
+    let Some(policy) = &opts.graphs else {
+        return Ok((None, snap.clone(), 0));
+    };
+    let prep = crate::access::Preparation::for_request(opts)?;
+    let prepared = policy.masked_controlled_read_only(snap, &prep)?;
+    let view = prepared.snapshot_arc();
+    let used = prep.used();
+    opts.max_memory_bytes = opts.max_memory_bytes.map(|cap| cap.saturating_sub(used));
+    Ok((Some(prepared), view, used))
+}
+
 fn triple_of(snap: &Snapshot, q: &[Id; 4]) -> Option<Triple> {
     let s = match snap.term(q[0])? {
         Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
@@ -1728,14 +1747,10 @@ impl Ontologies {
                 "an ontology opens only at a state of its own open dataset and branch",
             ));
         }
-        let defaults = self.ds.with_query_defaults(opts);
-        let opts = &*defaults;
+        let mut defaults = self.anchored(opts)?;
+        let (access, view, mask_bytes) = read_view(snap, &mut defaults)?;
+        let opts = &defaults;
         let request_parent = opts.grant.is_some() || opts.pool.is_some();
-        let access = opts.graphs.as_ref().map(|a| a.bound(snap));
-        let view = match &access {
-            Some(a) => a.masked(snap)?,
-            None => snap.clone(),
-        };
         let keep = !opts.no_cache
             && access.is_none()
             && snap.cacheable
@@ -1906,7 +1921,12 @@ impl Ontologies {
         if keep && let Some(pool) = self.ds.pool() {
             keep = kept::admit_cached_memory(opts, pool, &mut memory);
         }
-        let request_bytes = if keep { 0 } else { memory.bytes() };
+        let request_bytes = if keep {
+            0
+        } else {
+            mask_bytes.saturating_add(memory.bytes())
+        };
+        inner.prepared = access;
         let lease = memory.into_lease().map(Arc::new);
         inner._memory = lease.clone();
         let ontology = Arc::new(SharedOntology {
@@ -2961,7 +2981,7 @@ pub(crate) fn check_terminology(
         mode: Mode::Strict,
         ..Default::default()
     };
-    let (resolved, _) = sparkles_reasoner::inputs::resolve_closure_admitted(
+    let (resolved, closure) = sparkles_reasoner::inputs::resolve_closure_admitted(
         snap,
         &req.inputs(),
         &|_| true,
@@ -2983,7 +3003,7 @@ pub(crate) fn check_terminology(
             }
         }
     }
-    let (o, _inner) = read_store(
+    let (o, inner) = read_store(
         snap,
         &ids,
         req.graphs().len(),
@@ -2998,15 +3018,32 @@ pub(crate) fn check_terminology(
             o.error_count
         )));
     }
-    classify::stage_axioms(&work, o.axioms.len())?;
-    let axioms = classify::logical_axioms(&o);
-    let request = classify::ClassifyRequest {
-        assertions: false,
-        ..Default::default()
+    // Keep the strict mapping and the assertion partition together. A rule
+    // may be in either one, even when its predicate is an annotation property.
+    work.lock().grow(classify::RuleTriples::BYTES)?;
+    let ontology = Arc::new(SharedOntology {
+        value: o,
+        _memory: None,
+        rules: std::sync::OnceLock::new(),
+        rules_search: parking_lot::Mutex::new(()),
+    });
+    let opened = Opened {
+        origin_ontology: ontology.clone(),
+        ontology,
+        snapshot: snap.clone(),
+        source: snap.clone(),
+        view: snap.clone(),
+        graphs: resolved.graphs,
+        requested: req.graphs().len(),
+        imports: resolved.imports,
+        closure,
+        warnings: resolved.warnings,
+        cached: false,
+        inferences: None,
+        inner: Arc::new(inner),
+        request_bytes: 0,
     };
-    let (answer, _) =
-        classify::classify_once_working(&axioms, &request, opts, None, &Default::default, &work)?;
-    Ok(answer)
+    classify::check_terminology(&opened, opts, &work)
 }
 
 /// Read the terminology of the graphs `graph_ids` (`None`: a graph without quads or one
@@ -3305,6 +3342,7 @@ impl Collect<'_> {
         Ok((
             o,
             Inner {
+                prepared: None,
                 quads: kept,
                 graph_ids,
                 terminological,
@@ -3354,13 +3392,10 @@ impl Ontologies {
         req: &OntologyRequest,
         opts: &QueryOptions,
     ) -> Result<Vec<GraphRef>> {
-        let access = opts.graphs.as_ref().map(|a| a.bound(snap));
-        let view = match &access {
-            Some(a) => a.masked(snap)?,
-            None => snap.clone(),
-        };
+        let mut opts = opts.clone();
+        let (access, view, _) = read_view(snap, &mut opts)?;
         let readable = |g: Id| access.as_ref().is_none_or(|a| a.readable_id(snap, g));
-        Ok(req.resolve(&view, &readable, opts)?.0.graphs)
+        Ok(req.resolve(&view, &readable, &opts)?.0.graphs)
     }
 
     /// The axioms that differ between the states `from` and `to` of the ontology `req`

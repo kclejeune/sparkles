@@ -15891,6 +15891,22 @@ impl Saturation {
             None => 0,
         };
         let dyn_retained_bytes = self.dynamic.as_ref().map_or(0, |d| d.retained_bytes());
+        // These rows survive normalization, context growth and root
+        // allocation until the new index has been compared with the old.
+        let retained_worlds = if keep_el_state {
+            let mut scanned = 0usize;
+            self.worlds_bytes_poll(&mut |n| {
+                scanned += n;
+                if scanned >= POLL_INVALIDATE {
+                    poll(limits)?;
+                    scanned = 0;
+                }
+                Ok::<_, Error>(())
+            })?
+            .saturating_add(self.el_deps.bytes())
+        } else {
+            0
+        };
         let old_bytes = old_ix_bytes
             + dyn_retained_bytes
             + self
@@ -15898,11 +15914,7 @@ impl Saturation {
                 .as_ref()
                 .map_or(0, dl_rules::DlRun::retained_metadata_bytes)
             + self.last_roots.capacity() * 4
-            + if keep_el_state {
-                self.worlds_bytes().saturating_add(self.el_deps.bytes())
-            } else {
-                0
-            }
+            + retained_worlds
             + self.retained_norm.as_ref().map_or(0, |r| r.bytes())
             + prev_tax_bytes
             + self.retained_coverage.as_ref().map_or(0, |c| c.bytes());
@@ -16393,8 +16405,14 @@ impl Saturation {
             .saturating_add(excluded_copy_bytes(&self.excluded))
             .saturating_add(self.chain_ranged_bytes())
             .saturating_add(self.last_roots.capacity() * size_of::<Ex>());
+        let growth_tables = tables.saturating_add(retained_worlds);
+        #[cfg(test)]
+        admission_test::hit(admission_test::Point::GrowthTables {
+            other: tables,
+            live: growth_tables,
+        });
         if n > self.ctx.capacity() {
-            let live = tables
+            let live = growth_tables
                 .saturating_add(self.context_bytes())
                 .saturating_add(premises_bytes)
                 .saturating_add(self.dynamic.as_ref().map_or(0, |d| d.retained_bytes()))
@@ -16639,7 +16657,7 @@ impl Saturation {
             .saturating_add(ax.individuals.len())
             .saturating_add(ix.nominals.len())
             .saturating_add(usize::from(rooted.is_some()));
-        let live = tables
+        let live = growth_tables
             .saturating_add(self.context_bytes())
             .saturating_add(dynamic.as_ref().map_or(0, |d| d.retained_bytes()))
             .saturating_add(dl_run.as_ref().map_or(0, |d| d.bytes()));
@@ -21085,12 +21103,14 @@ impl Saturation {
                                 .saturating_mul(std::mem::size_of::<Vec<(Ex, world::WorldDep)>>());
                             let base_now =
                                 world_base(totals.memory, pending).unwrap_or(budget.base);
-                            let used_now = base_now
-                                .saturating_add(budget.held.load(Ordering::Relaxed).max(0) as usize)
-                                .saturating_add(outer_bytes);
+                            let live =
+                                base_now.saturating_add(
+                                    budget.held.load(Ordering::Relaxed).max(0) as usize
+                                );
+                            let used_now = live.saturating_add(outer_bytes);
                             let outer_limit = phase_limits.max_memory;
                             #[cfg(test)]
-                            el_test_hooks::record_worlds_outer_vec(used_now, outer_limit);
+                            el_test_hooks::record_worlds_outer_vec(live, used_now, outer_limit);
                             let mut outer_vec = Vec::new();
                             if outer_limit.is_none_or(|m| used_now <= m)
                                 && (charge_fn.is_none()
@@ -22846,7 +22866,10 @@ impl Saturation {
                 if matches!(ix.head(b).node, Node::Fresh(_)) {
                     for &id in dx.by_body.get(&b).into_iter().flatten() {
                         tick(1)?;
-                        let (body, head) = &dx.clauses[id as usize];
+                        // The datatype theory uses a sentinel posting after the clauses.
+                        let Some((body, head)) = dx.clauses.get(id as usize) else {
+                            continue;
+                        };
                         if body.as_ref() != [b] || head.len() < 2 {
                             continue;
                         }
@@ -27777,6 +27800,7 @@ pub(super) mod el_test_hooks {
         pub worlds_join_reserved_used: usize,
         pub worlds_join_reserved_phys_cap: usize,
         pub worlds_outer_vec_checked: usize,
+        pub worlds_outer_vec_live: usize,
         pub worlds_outer_vec_used: usize,
         pub worlds_outer_vec_limit: usize,
     }
@@ -27823,6 +27847,7 @@ pub(super) mod el_test_hooks {
         worlds_join_reserved_used: AtomicUsize,
         worlds_join_reserved_phys_cap: AtomicUsize,
         worlds_outer_vec_checked: AtomicUsize,
+        worlds_outer_vec_live: AtomicUsize,
         worlds_outer_vec_used: AtomicUsize,
         worlds_outer_vec_limit: AtomicUsize,
         scan_cb: Option<ScanCallback>,
@@ -27870,6 +27895,7 @@ pub(super) mod el_test_hooks {
                 worlds_join_reserved_used: AtomicUsize::new(0),
                 worlds_join_reserved_phys_cap: AtomicUsize::new(0),
                 worlds_outer_vec_checked: AtomicUsize::new(0),
+                worlds_outer_vec_live: AtomicUsize::new(0),
                 worlds_outer_vec_used: AtomicUsize::new(0),
                 worlds_outer_vec_limit: AtomicUsize::new(usize::MAX),
                 scan_cb,
@@ -27941,6 +27967,7 @@ pub(super) mod el_test_hooks {
                     .worlds_join_reserved_phys_cap
                     .load(Ordering::Relaxed),
                 worlds_outer_vec_checked: self.worlds_outer_vec_checked.load(Ordering::Relaxed),
+                worlds_outer_vec_live: self.worlds_outer_vec_live.load(Ordering::Relaxed),
                 worlds_outer_vec_used: self.worlds_outer_vec_used.load(Ordering::Relaxed),
                 worlds_outer_vec_limit: self.worlds_outer_vec_limit.load(Ordering::Relaxed),
             }
@@ -28236,10 +28263,11 @@ pub(super) mod el_test_hooks {
         });
     }
 
-    pub(super) fn record_worlds_outer_vec(used: usize, limit: Option<usize>) {
+    pub(super) fn record_worlds_outer_vec(live: usize, used: usize, limit: Option<usize>) {
         ACTIVE_PROBE.with(|slot| {
             if let Some(p) = slot.borrow().as_ref() {
                 p.worlds_outer_vec_checked.fetch_add(1, Ordering::Relaxed);
+                p.worlds_outer_vec_live.fetch_max(live, Ordering::Relaxed);
                 p.worlds_outer_vec_used.fetch_max(used, Ordering::Relaxed);
                 p.worlds_outer_vec_limit
                     .store(limit.unwrap_or(usize::MAX), Ordering::Relaxed);
@@ -43423,16 +43451,33 @@ Ontology(
 
         // 1. Unrestricted incremental run: verify surviving worlds stayed reused with
         //    tombstones, 64 -> 128 bucket resize occurred, and physical heap is covered.
-        let (inc_res, sample_inc) = numeric::tests::measure(|| {
-            cal.classify(
-                &next_kinds,
-                Some(Changes {
-                    added: &added_refs,
-                    removed: &removed_refs,
-                }),
-                &unrestricted,
-            )
-        });
+        // Both allocations before index comparison share this live base.
+        let worlds = cal.worlds_bytes();
+        let deps = cal.el_deps.bytes();
+        assert!(worlds > 0 && deps > 0);
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = observed.clone();
+        let (inc_res, sample_inc) = admission_test::with_hook(
+            move |point| {
+                if let admission_test::Point::GrowthTables { other, live } = point {
+                    assert_eq!(live, other + worlds + deps);
+                    probe.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+            || {
+                numeric::tests::measure(|| {
+                    cal.classify(
+                        &next_kinds,
+                        Some(Changes {
+                            added: &added_refs,
+                            removed: &removed_refs,
+                        }),
+                        &unrestricted,
+                    )
+                })
+            },
+        );
+        assert!(observed.load(std::sync::atomic::Ordering::Relaxed));
         let inc_out = inc_res.unwrap();
         assert!(inc_out.stats.incremental);
         assert_eq!(
@@ -45213,12 +45258,10 @@ Ontology(\n\
 
     #[test]
     fn horn_memory_non_partial_phase3_outer_vec_enforces_phase_limits() {
-        // Build a tracked Horn ontology with enough classes reaching an
+        // Build a tracked Horn ontology with `2 * MIN_CLASSES` classes reaching an
         // individual so that `threads = 2` produces two non-empty dep chunks in the
         // non-partial Phase 3 join branch (`non_empty_dep_chunks > 1`).
-        // Keep the join above the earlier scratch peak across both workers'
-        // allocation orders, so its outer vector needs a new admission.
-        let n_classes = 3_700;
+        let n_classes = 2 * MIN_CLASSES;
         let mut ofn = String::from(
             "Prefix(:=<http://ex.org/hmem_outer#>)\n\
 Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\n\
@@ -45257,15 +45300,20 @@ Ontology(\n\
         );
         let join_used = counts.worlds_join_reserved_used;
         let outer_bytes = 2 * std::mem::size_of::<Vec<(index::Ex, world::WorldDep)>>();
-        assert!(
-            counts.worlds_join_pre_peak <= join_used,
-            "fixture must peak at worlds_join (pre_peak={} <= join_used={join_used})",
-            counts.worlds_join_pre_peak
+        // Worker scratch can peak before the join, and the join's temporary
+        // rehash space is gone by the time the outer vector is admitted.
+        // Its request must cover both headers on top of the live table.
+        assert!(counts.worlds_outer_vec_checked >= 1);
+        assert_eq!(
+            counts.worlds_outer_vec_used,
+            counts.worlds_outer_vec_live + outer_bytes
         );
         assert!(
-            out_base.stats.peak_memory >= join_used + outer_bytes,
-            "uncapped peak {} must cover worlds_join ({join_used}) + outer_vec ({outer_bytes})",
             out_base.stats.peak_memory
+                >= counts
+                    .worlds_join_pre_peak
+                    .max(join_used)
+                    .max(counts.worlds_outer_vec_used)
         );
 
         // Run with `max_memory: None` and explicit `horn_memory`: non-partial Phase 3
@@ -45297,7 +45345,10 @@ Ontology(\n\
             counts_horn_only.worlds_outer_vec_limit, horn_cap,
             "non-partial Phase 3 outer_vec must enforce horn_memory ({horn_cap}) when max_memory is None"
         );
-        assert!(counts_horn_only.worlds_outer_vec_used > 0);
+        assert_eq!(
+            counts_horn_only.worlds_outer_vec_used,
+            counts_horn_only.worlds_outer_vec_live + outer_bytes
+        );
 
         // With both `max_memory` and lower `horn_memory`, `outer_vec` must still enforce
         // the `phase_limits` intersection (`horn_cap`), not the higher `limits.max_memory`.
@@ -45319,6 +45370,10 @@ Ontology(\n\
         assert_eq!(out_inter.stats.tier, Tier::Horn);
         assert!(!out_inter.stats.horn_over_budget);
         assert!(counts_inter.worlds_outer_vec_checked >= 1);
+        assert_eq!(
+            counts_inter.worlds_outer_vec_used,
+            counts_inter.worlds_outer_vec_live + outer_bytes
+        );
         assert_eq!(
             counts_inter.worlds_outer_vec_limit, horn_cap,
             "non-partial Phase 3 outer_vec must enforce phase_limits intersection ({horn_cap})"

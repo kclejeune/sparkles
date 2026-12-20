@@ -133,10 +133,13 @@ impl FastDatatype {
             Tag::Decimal => Ok(matches!(self, Self::Decimal)),
             Tag::DateTime => Ok(matches!(self, Self::DateTime)),
             Tag::Date => Ok(matches!(self, Self::Date)),
-            Tag::BNode | Tag::Undef | Tag::Special => Ok(false),
+            Tag::BNode => Ok(false),
+            Tag::Undef | Tag::Special => anyhow::bail!("cannot decode id {v:?}"),
             Tag::Vocab | Tag::Delta => {
-                if engine.data.snap.term_kind(v) != TermKind::Literal {
-                    return Ok(false);
+                match engine.data.snap.term_kind(v) {
+                    TermKind::Other => anyhow::bail!("cannot decode id {v:?}"),
+                    TermKind::Literal => {}
+                    _ => return Ok(false),
                 }
                 Ok(match engine.term(v)? {
                     Term::Literal(l) => l.datatype() == dt.as_ref() && xsd::is_valid(&l),
@@ -666,12 +669,7 @@ impl<'a> Engine<'a> {
                         {
                             kind.accept(v.as_i64().cmp(&b))
                         } else {
-                            match self.data.value(v) {
-                                Some(val) => {
-                                    matches!(value::compare(&val, bound), Ok(Some(o)) if kind.accept(o))
-                                }
-                                None => false,
-                            }
+                            matches!(value::compare(&self.value(v)?, bound), Ok(Some(o)) if kind.accept(o))
                         };
                         if !ok {
                             self.report(
@@ -1632,5 +1630,21 @@ mod tests {
                 "expected Cancelled, got {err:#}"
             );
         }
+    }
+}
+
+#[test]
+fn datatype_sweep_refuses_missing_vocabulary_slots() {
+    let store = sparkles_core::store::Store::in_memory(Default::default());
+    let shapes = crate::Shapes::default();
+    let (data, ids) =
+        crate::data::DataGraph::new(store.snapshot(), None, &[], &[], &shapes).unwrap();
+    let engine = Engine::new(&shapes, &data, ids, &Default::default()).unwrap();
+    for bad in [Id::vocab(999), Id::delta(999), Id::UNDEF] {
+        assert!(
+            FastDatatype::Integer
+                .matches(&engine, &xsd_iri::INTEGER.into_owned(), bad)
+                .is_err()
+        );
     }
 }

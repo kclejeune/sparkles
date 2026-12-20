@@ -281,7 +281,7 @@ impl Engine<'_> {
                 for (i, x) in n.into_iter().enumerate() {
                     self.tick(i)?;
                     let k = self.eval(*by, x, scope, cx)?;
-                    let key = k.first().and_then(|k| self.data.value(*k));
+                    let key = k.first().map(|k| self.value(*k)).transpose()?;
                     keyed.push((x, key));
                 }
                 keyed.sort_by(|a, b| value::order_cmp(a.1.as_ref(), b.1.as_ref()));
@@ -334,9 +334,7 @@ impl Engine<'_> {
                 let n = self.eval(*x, focus, scope, cx)?;
                 let mut best: Option<(Id, Value)> = None;
                 for id in n {
-                    let Some(v) = self.data.value(id) else {
-                        continue;
-                    };
+                    let v = self.value(id)?;
                     best = match best {
                         None => Some((id, v)),
                         Some((bid, bv)) => {
@@ -358,9 +356,7 @@ impl Engine<'_> {
                     xsd::INTEGER,
                 )));
                 for id in n {
-                    let Some(v) = self.data.value(id) else {
-                        return fail("shnex:sum of a node that has no value");
-                    };
+                    let v = self.value(id)?;
                     acc = value::arith(NumOp::Add, &acc, &v).map_err(|_| {
                         ExprFailure(format!("shnex:sum cannot add {}", self.show(id)))
                     })?;
@@ -744,4 +740,48 @@ pub fn eval_expression_in_graph(
 ) -> Result<Vec<Term>> {
     let (shapes, id) = Shapes::from_graph_with_expression(shapes_graph, bnodes_in_store, expr)?;
     eval_expression(snap, &shapes, id, focus, scope, opts)
+}
+
+#[test]
+fn undecodable_values_cannot_disappear_from_an_aggregate_or_pass_a_negated_range() {
+    use sparkles_core::io::RdfFormat;
+    let mut shapes = Shapes::parse_for_gate(
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         <urn:S> a sh:NodeShape ; sh:not [ sh:minInclusive 1 ] .",
+        RdfFormat::Turtle,
+        None,
+        None,
+    )
+    .unwrap();
+    let si = shapes.by_node[&Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:S"))];
+    let focus = shapes.exprs.len();
+    shapes.exprs.extend([
+        Expr::Var("focusNode".into()),
+        Expr::Min(focus),
+        Expr::Max(focus),
+        Expr::OrderBy {
+            nodes: focus,
+            by: focus,
+            desc: false,
+        },
+    ]);
+    let store = sparkles_core::store::Store::in_memory(Default::default());
+    let (data, ids) =
+        crate::data::DataGraph::new(store.snapshot(), None, &[], &[], &shapes).unwrap();
+    let engine = Engine::new(&shapes, &data, ids, &Default::default()).unwrap();
+    for bad in [Id::vocab(999), Id::delta(999), Id::local(999)] {
+        for expr in focus + 1..shapes.exprs.len() {
+            assert!(
+                engine
+                    .eval(expr, bad, &Scope::default(), &mut Cx::default())
+                    .is_err()
+            );
+        }
+        assert!(engine.conforms(si, bad, &mut Cx::default()).is_err());
+    }
+    assert!(
+        engine
+            .conforms(si, Id::from_i64(0).unwrap(), &mut Cx::default())
+            .unwrap()
+    );
 }

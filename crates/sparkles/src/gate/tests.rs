@@ -1963,6 +1963,16 @@ fn unsatisfiable_classes_accounts_for_the_whole_terminology() {
             Status::Passed,
         ),
         ("<urn:x> a owl:Nothing .", Status::Passed),
+        (
+            "<http://www.w3.org/2003/11/swrl#body> a owl:AnnotationProperty .
+          <urn:rule> <http://www.w3.org/2003/11/swrl#body> rdf:nil .",
+            Status::Error,
+        ),
+        (
+            "<urn:a> a <urn:A> . <urn:rule> a <http://www.w3.org/2003/11/swrl#Imp> .",
+            Status::Error,
+        ),
+        ("<urn:x> <urn:undeclared> <urn:y> .", Status::Error),
         ("<urn:A> rdfs:subClassOf _:missing .", Status::Error),
         (
             "<urn:C> rdfs:subClassOf <urn:absent> .
@@ -1972,7 +1982,7 @@ fn unsatisfiable_classes_accounts_for_the_whole_terminology() {
         ),
         (
             "<urn:C> owl:unionOf _:list . _:list rdf:first <urn:A> ; rdf:rest ( <urn:A> ) .
-            <urn:x> <urn:p> _:list .",
+            <urn:p> a owl:ObjectProperty . <urn:x> <urn:p> _:list .",
             Status::Passed,
         ),
         (

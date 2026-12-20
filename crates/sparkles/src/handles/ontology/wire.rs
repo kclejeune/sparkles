@@ -3147,6 +3147,7 @@ fn frame_body(name: &str, c: &Classified, req: &OntologyRequest, q: &ClassifyQue
     q.validate_projection(c.written.is_some(), false, !q.languages.is_empty())?;
     let about = q.about.as_ref().expect("validated frame about");
     let h = c.opened.snapshot.clone();
+    let prepared = c.opened.inner.prepared.as_ref();
     let handle = &c.publication;
     // Query names through the exact already authorized snapshot. This never widens
     // an isolated view or enters the shared cache to fetch its labels.
@@ -3159,13 +3160,15 @@ fn frame_body(name: &str, c: &Classified, req: &OntologyRequest, q: &ClassifyQue
         el_only: handle.source.el_only,
         ..Default::default()
     };
-    let parents = super::Ontologies::kept_page(req, &query, &h, handle, &c.read_options)?;
+    let parents = super::Ontologies::kept_page(req, &query, &h, handle, &c.read_options, prepared)?;
     query.part = Part::Equivalents;
-    let equivalents = super::Ontologies::kept_page(req, &query, &h, handle, &c.read_options)?;
+    let equivalents =
+        super::Ontologies::kept_page(req, &query, &h, handle, &c.read_options, prepared)?;
     let kept = c.retained;
     query.part = Part::Excluded;
     query.about = None;
-    let exclusions = super::Ontologies::kept_page(req, &query, &h, handle, &c.read_options)?;
+    let exclusions =
+        super::Ontologies::kept_page(req, &query, &h, handle, &c.read_options, prepared)?;
     let project = |page: super::kept::Page| json!({"total":page.total,"limit":q.limit,"truncated":page.next_offset.is_some(),"items":page.items});
     let mut source_samples = Vec::new();
     for i in 0..q.limit.min(handle.source.source_count()) {

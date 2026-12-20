@@ -282,6 +282,7 @@ impl Jobs {
                 Ok(Ok(_)) if stopped() => Outcome::Failed(Error::Cancelled),
                 Ok(Ok((checkpoint, mut p))) => {
                     p.stop = Some(stop.clone());
+                    p.replacement_options = Some(Box::new(opts));
                     let fence = |scope: Option<(&NamedNode, &[String])>| {
                         if stopped() {
                             Err(Error::Cancelled)
@@ -338,7 +339,10 @@ impl Jobs {
             // a refused publication fails for good, and another error leaves the attempt to
             // its lease
             return match e {
-                Error::Invalid(_) | Error::NotPermitted(_) => {
+                Error::Conflict(_) | Error::WriterBusy => {
+                    self.end(claimed, caller, true, e.to_string())
+                }
+                Error::Invalid(_) | Error::NotPermitted(_) | Error::BudgetExceeded(_) => {
                     self.end(claimed, caller, false, e.to_string())
                 }
                 e => Err(e),

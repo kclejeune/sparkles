@@ -6156,7 +6156,7 @@ export interface components {
         /** @description A `507` for a request over one of its budgets. The `server-memory` budget is a `503` with `Retry-After` when the server's query memory pool is in use and a retry can succeed, and a `507` without it when the request needs more than the whole pool. The `spill` budget is the disk a query's spill files may reserve. */
         BudgetError: components["schemas"]["Error"] & {
             /** @enum {string} */
-            budget: "memory" | "result-bytes" | "outbound-bytes" | "validation-work" | "rows" | "rows-produced" | "dataset-bytes" | "server-memory" | "spill";
+            budget: "memory" | "result-bytes" | "outbound-bytes" | "validation-work" | "rows" | "rows-produced" | "dataset-bytes" | "server-memory" | "spill" | "ontology-size";
             /** @description Bytes, or rows for `rows` and `rows-produced`. */
             limit?: number;
             requested?: number;
@@ -10237,11 +10237,13 @@ export interface components {
             version?: string | null;
             warnings: string[];
         };
-        /** @description The server's per-request budgets. 0 means unlimited. */
+        /** @description The server's budgets. Zero means unlimited except for `maxOntologyTriples`, where zero allows only an empty terminology. */
         Limits: {
+            classifyMemoryBytes?: number;
             maxAdminBodyBytes?: number;
             maxDatasetBytes?: number;
             maxExportBytes?: number;
+            maxOntologyTriples?: number;
             maxQueryBodyBytes?: number;
             maxResultBytes?: number;
             maxRows?: number;

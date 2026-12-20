@@ -3141,6 +3141,62 @@ mod classify_kind {
     }
 
     #[test]
+    fn classification_rechecks_the_lease_and_bounds_retries_under_graph_churn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for cancel in [true, false] {
+            let ds = Dataset::memory();
+            ds.jobs()
+                .configure(&classify_settings(Some(TAXONOMY)))
+                .unwrap();
+            ontology(&ds);
+            let id = submit_classify(&ds, "churn", serde_json::json!({}))
+                .unwrap()
+                .run;
+            let tries = Arc::new(AtomicUsize::new(0));
+            let attempts = tries.clone();
+            let other = ds.clone();
+            ds.store().set_failpoint(
+                "jobs-before-publish-writer",
+                Some(Arc::new(move |_| {
+                    let n = attempts.fetch_add(1, Ordering::Relaxed);
+                    assert!(n < ops::MAX_REPLACEMENT_ATTEMPTS);
+                    other
+                        .update(&format!(
+                            "INSERT DATA {{ GRAPH <{TAXONOMY}> {{ <urn:late> <urn:p> {n} }} }}"
+                        ))
+                        .unwrap();
+                    if cancel {
+                        other.jobs().cancel(id, &admin()).unwrap();
+                    }
+                })),
+            );
+            let result = run(&ds, false);
+            ds.store().set_failpoint("jobs-before-publish-writer", None);
+            if cancel {
+                assert!(matches!(result, ClassifyRun::LeaseLost), "{result:?}");
+                assert_eq!(tries.load(Ordering::Relaxed), 1);
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        ClassifyRun::Failed {
+                            transient: true,
+                            ..
+                        }
+                    ),
+                    "{result:?}"
+                );
+                assert_eq!(tries.load(Ordering::Relaxed), ops::MAX_REPLACEMENT_ATTEMPTS);
+                assert_eq!(
+                    ds.jobs().get(id, &admin()).unwrap().unwrap().state,
+                    State::RetryWait
+                );
+            }
+            assert!(!in_taxonomy(&ds, "A", "B"));
+        }
+    }
+
+    #[test]
     fn a_write_to_the_graph_during_a_run_is_replaced() {
         let ds = Dataset::memory();
         ds.jobs()
