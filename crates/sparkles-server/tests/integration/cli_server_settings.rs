@@ -653,6 +653,7 @@ fn provider_presets_and_insecure_warning() {
         provider("oai"),
         json!({
             "kind": "openai", "endpoint": "https://proxy.example/v1",
+            "promptCaching": { "enabled": true },
             "apiKey": { "secret": "team-key" }, "models": { "gpt-x": { "contextTokens": 32768 } }
         })
     );

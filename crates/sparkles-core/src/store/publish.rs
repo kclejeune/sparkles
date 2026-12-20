@@ -187,7 +187,7 @@ impl Store {
             }))
             .is_err()
         {
-            tracing::warn!(seq, "terminology check panicked after commit");
+            tracing::warn!(target: "sparkles::store::publish", seq, "terminology check panicked after commit");
         }
         // after the publication: a worker that takes these pairs reads this state
         if let Some(changes) = c.changes {

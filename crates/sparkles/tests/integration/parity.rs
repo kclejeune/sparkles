@@ -884,6 +884,9 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("liveQuery", "live", |ds| {
             ds.live("q", &Default::default());
         }),
+        op!("liveQueryWebSocket", "live", |ds| {
+            ds.live("q", &Default::default());
+        }),
         op_if!("graphql", "getGraphqlConfig", "graphql.config.get", |ds| {
             ds.graphql().get(None);
         }),
@@ -1325,6 +1328,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("getCatalogRecipe", Process),
         server_only!("getSourceImportLock", Process),
         server_only!("checkSourceImportLock", Process),
+        server_only!("proposeVocabularyLock", Process),
         server_only!("installVocabularyBundle", Process),
         server_only!("mintVocabularyIri", Process),
         // C32: linked-data publishing serves HTTP content negotiation, 303 redirects,
