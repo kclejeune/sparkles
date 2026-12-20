@@ -22,6 +22,8 @@ pub(crate) struct ManagedVersion {
 /// Lock-free reader / serialized writer slot for a family's versioned managed-graph registry.
 /// Keeping the inner `ArcSwap` private guarantees every publication advances `generation`.
 pub(crate) struct ManagedSlot {
+    /// Namespace of the built-in runs registry, set once under the branch table lock.
+    pub(super) runs: OnceLock<uuid::Uuid>,
     inner: arc_swap::ArcSwap<ManagedVersion>,
     write_lock: Mutex<u64>,
 }
@@ -33,6 +35,7 @@ impl ManagedSlot {
                 generation: 0,
                 state: None,
             }),
+            runs: OnceLock::new(),
             write_lock: Mutex::new(0),
         }
     }

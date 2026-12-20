@@ -51,7 +51,7 @@ fn malformed_suites_are_refused() {
         "more than one",
     );
     refused(
-        "<urn:s> a chk:Suite ; chk:check <urn:c> . <urn:c> a chk:LintCheck .",
+        "<urn:s> a chk:Suite ; chk:check <urn:c> . <urn:c> a chk:UnknownCheck .",
         "unknown check type",
     );
     refused(
@@ -207,6 +207,29 @@ fn a_stored_query_check_runs_the_pinned_version_only() {
     assert_eq!(r.results[0].status, Status::Failed);
     assert_eq!(r.results[1].code, Some("input-missing"));
     assert_eq!(r.results[2].code, Some("input-invalid"));
+    #[cfg(feature = "fmt")]
+    {
+        let lint = suite(&format!(
+            r#"<urn:s> a chk:Suite ; chk:check <urn:c> .
+            <urn:c> a chk:LintCheck ; chk:storedQuery "orphans" ; chk:storedQueryVersion 1 ;
+              chk:storedQueryDigest "{digest}" ."#
+        ))
+        .unwrap();
+        let report = run(
+            &lint,
+            &Inputs {
+                before: &before,
+                after: &after,
+                stored: Some(&catalog),
+                timeout: None,
+            },
+        );
+        assert_eq!(report.results[0].status, Status::Passed, "{report:?}");
+        assert_eq!(
+            run_on(&lint, &before, &after).results[0].code,
+            Some("input-missing")
+        );
+    }
     // without the catalog a stored query cannot run, and that blocks
     let r = run_on(&s, &before, &after);
     assert_eq!(r.results[0].code, Some("input-missing"));
@@ -2008,4 +2031,40 @@ fn unsatisfiable_classes_accounts_for_the_whole_terminology() {
             report.results
         );
     }
+}
+
+#[cfg(feature = "fmt")]
+#[test]
+fn lint_shapes_uses_the_target_literals_even_when_the_source_removes_them() {
+    for input in ["", "chk:shapesGraph <urn:g> ; "] {
+        assert!(
+            suite(&format!(
+                r#"<urn:s> a chk:Suite ; chk:check <urn:c> .
+            <urn:c> a chk:LintCheck ; {input}chk:query "ASK {{}}" ."#
+            ))
+            .is_err()
+        );
+    }
+    let ds = Dataset::memory();
+    let (before, after) = states(
+        &ds,
+        r#"PREFIX sh: <http://www.w3.org/ns/shacl#>
+        INSERT DATA { GRAPH <urn:shapes> {
+            <urn:c> sh:select "SELECT ?unbound WHERE { ?s ?p ?o }" ;
+                    sh:ask "ASK { FILTER(?missing) }" .
+        } }"#,
+        "DROP GRAPH <urn:shapes>",
+    );
+    let lint = suite(
+        "<urn:s> a chk:Suite ; chk:check <urn:c> .
+        <urn:c> a chk:LintCheck ; chk:shapesGraph <urn:shapes> .",
+    )
+    .unwrap();
+    let r = run_on(&lint, &before, &after);
+    assert_eq!(r.results[0].status, Status::Failed, "{r:?}");
+    assert!(r.results[0].findings >= 2, "{r:?}");
+    assert_eq!(
+        run_on(&lint, &after, &after).results[0].status,
+        Status::Error
+    );
 }

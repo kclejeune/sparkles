@@ -877,8 +877,8 @@ impl Store {
     }
 
     /// Admit a candidate commit's changes, as WAL records, against the registry: a
-    /// managed graph changes only with its owner's capability. A single load and a
-    /// `None` check when no registry is installed and no capability is given.
+    /// managed graph changes only with its owner's capability. Built-in graphs
+    /// remain protected even without a dataset registry.
     pub(super) fn admit_managed_commit(
         &self,
         snap: &Snapshot,
@@ -934,19 +934,30 @@ impl Store {
         graphs: impl Iterator<Item = Id>,
         managed: Option<&ManagedWrite>,
     ) -> Result<()> {
-        if state.is_none() && managed.is_none() {
-            return Ok(());
-        }
-        let Some(mut admission) = Admission::start(state, managed)? else {
-            return Ok(());
-        };
+        let mut admission = Admission::start(state, managed)?;
         let mut last = None;
+        let mut runs = None;
         for g in graphs {
             if last == Some(g) || g == Id::DEFAULT_GRAPH {
                 continue;
             }
             last = Some(g);
-            admission.graph(g.0, || snap.key(g))?;
+            // Include terms appended by this transaction, beyond the base
+            // snapshot's vocabulary cut. Default-only writes need no lookup.
+            let runs = runs.get_or_insert_with(|| {
+                let key = crate::id::iri_key(crate::guard::RUNS_GRAPH);
+                snap.generation
+                    .dvocab
+                    .find(&key)
+                    .map(Id::delta)
+                    .or_else(|| snap.lookup_key(&key))
+            });
+            if *runs == Some(g) {
+                return Err(crate::managed::protected(crate::guard::RUNS_GRAPH));
+            }
+            if let Some(a) = &mut admission {
+                a.graph(g.0, || snap.key(g))?;
+            }
         }
         Ok(())
     }

@@ -703,7 +703,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
             .extra("items", obj_schema! { "from": commit_ref(), "commit": nullable("integer") })
             => "With `ff: \"replay\"`, the source commits replayed, in order, each with the commit it became (`null` in a preview).",
         "inferences": nullable("object"),
-        "gate": any_object("The verdict of the target's required gate suites: `passed`, `overridden` and each suite's report."),
+        "gate": sref("GateVerdict"),
         "entailments": any_or_null(sref("EntailmentDiff")),
         "entailmentsUnavailable": string(),
         "previewOutcome": string(),

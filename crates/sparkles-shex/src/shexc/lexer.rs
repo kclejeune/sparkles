@@ -143,9 +143,19 @@ impl Token {
 /// Tokenize `src` (at most `u32::MAX` bytes). A leading BOM belongs to no token; the
 /// last token is an empty [`TokenKind::Eof`].
 pub fn lex(src: &str) -> Vec<Token> {
+    lex_until(src, &|| Ok(())).expect("uncontrolled lexer")
+}
+
+pub(super) fn lex_until(
+    src: &str,
+    poll: &dyn Fn() -> Result<(), crate::ParseError>,
+) -> Result<Vec<Token>, crate::ParseError> {
     let mut out = Vec::with_capacity(src.len() / 4 + 1);
     let mut pos = if src.starts_with('\u{feff}') { 3 } else { 0 };
     while pos < src.len() {
+        if out.len() % 256 == 0 {
+            poll()?;
+        }
         let (kind, len) = next(&src[pos..]);
         debug_assert!(len > 0 && src.is_char_boundary(pos + len));
         out.push(Token {
@@ -160,7 +170,7 @@ pub fn lex(src: &str) -> Vec<Token> {
         start: src.len() as u32,
         len: 0,
     });
-    out
+    Ok(out)
 }
 
 fn is_space(c: u8) -> bool {

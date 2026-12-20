@@ -260,9 +260,19 @@ impl CompiledSchema {
 /// Resolve a schema's imports and EXTERNAL shapes through `resolver`, check its
 /// structure, and compile it.
 pub fn compile(schema: &Schema, resolver: &dyn Resolver) -> Result<CompiledSchema, SchemaError> {
+    compile_until(schema, resolver, &|| Ok(()))
+}
+
+/// Resolve, check and compile a schema with cooperative cancellation.
+pub fn compile_until(
+    schema: &Schema,
+    resolver: &dyn Resolver,
+    poll: &dyn Fn() -> Result<(), SchemaError>,
+) -> Result<CompiledSchema, SchemaError> {
+    poll()?;
     let closed = resolve::close(schema, resolver)?;
-    let checked = check::check(&closed)?;
-    compile::compile(&closed, &checked)
+    let checked = check::check_until(&closed, poll)?;
+    compile::compile_until(&closed, &checked, poll)
 }
 
 // --------------------------------------------------------------- shape maps ------
@@ -672,4 +682,50 @@ mod tests {
             "nonconformant"
         );
     }
+}
+
+#[test]
+fn cancellation_inside_schema_stages() {
+    use std::cell::Cell;
+    let text = (0..256)
+        .map(|n| format!("<urn:s{n}> {{ <urn:p> IRI }}\n"))
+        .collect::<String>();
+    let count = Cell::new(0);
+    let parse_poll = || {
+        count.set(count.get() + 1);
+        if count.get() == 5 {
+            Err(ParseError::new("stop", 1, 1))
+        } else {
+            Ok(())
+        }
+    };
+    assert_eq!(
+        shexc::parser::parse_until(&text, None, &parse_poll)
+            .unwrap_err()
+            .message,
+        "stop"
+    );
+    let schema = shexc::parser::parse(&text, None).unwrap();
+    let poll = || {
+        count.set(count.get() + 1);
+        if count.get() == 5 {
+            Err(SchemaError::new("stop"))
+        } else {
+            Ok(())
+        }
+    };
+    count.set(0);
+    assert_eq!(
+        check::check_until(&schema, &poll).err().unwrap().message,
+        "stop"
+    );
+    let checked = check::check(&schema).unwrap();
+    count.set(0);
+    assert_eq!(
+        compile::compile_until(&schema, &checked, &poll)
+            .err()
+            .unwrap()
+            .message,
+        "stop"
+    );
 }

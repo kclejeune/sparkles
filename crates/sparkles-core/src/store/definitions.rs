@@ -67,6 +67,22 @@ impl Store {
             .collect();
         let mut out = Vec::new();
         for kind in crate::formats::DEFINITIONS {
+            if kind.id == super::merge_requests::KIND && self.root.is_none() {
+                if !matches!(self.branching.set, super::branching::SetRef::Owner(_)) {
+                    continue;
+                }
+                for r in self.merge_requests()? {
+                    out.push(DefinitionFile {
+                        kind: kind.id,
+                        path: kind.path(&r.id.to_string()),
+                        format: 1,
+                        bytes: serde_json::to_vec(&r)
+                            .map_err(|e| Error::invalid(e.to_string()))?
+                            .into(),
+                    });
+                }
+                continue;
+            }
             match live.iter().find(|s| s.kind() == kind.id) {
                 Some(s) => out.extend(s.capture_definitions()?),
                 None => {
@@ -85,7 +101,7 @@ impl Store {
 pub const FAILED_VIEW: &str = "failed-view";
 const ORIGINAL: &str = "view.failed.json";
 
-fn read(file: &Path, max: u64) -> Result<Option<Vec<u8>>> {
+pub(super) fn read(file: &Path, max: u64) -> Result<Option<Vec<u8>>> {
     use std::{fs, io::Read};
     match fs::symlink_metadata(file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -290,6 +306,7 @@ fn visit_views(root: &Path, strict: bool, mut visit: impl FnMut(StoredView)) -> 
 /// Capture definitions in stable order, with failed files retained verbatim.
 pub fn read_dir(root: &Path, kind: &DefinitionKind) -> Result<Vec<DefinitionFile>> {
     match kind.id {
+        super::merge_requests::KIND => super::merge_requests::files(root),
         "view" => {
             let mut files = Vec::new();
             read_views(root, |v| files.push(v.file))?;
@@ -326,6 +343,7 @@ pub fn check(kind: &DefinitionKind, path: &str, bytes: &[u8]) -> Result<u32> {
         return Err(too_large());
     }
     match kind.id {
+        super::merge_requests::KIND => Ok(super::merge_requests::decode(path, bytes)?.format),
         "view" => {
             let value = serde_json::from_slice(bytes)
                 .map_err(|e| Error::Corrupt(format!("{path}: {e}")))?;
@@ -393,6 +411,10 @@ fn rewrite(
     paused: Option<&Paused>,
 ) -> Result<Vec<u8>> {
     match kind.id {
+        super::merge_requests::KIND => {
+            check(kind, path, bytes)?;
+            Ok(bytes.to_vec())
+        }
         "view" => {
             let (def, _) = crate::incr::views::parse(path, bytes)?;
             crate::incr::views::to_bytes(&def, paused)

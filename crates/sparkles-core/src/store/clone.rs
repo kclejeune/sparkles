@@ -349,6 +349,7 @@ impl Store {
                 &crate::stored_mappings::FILE,
                 &crate::algo::catalog::FILE,
                 &"graphql.json",
+                &"gate.json",
             ]) {
                 match std::fs::read(root.join(f)) {
                     Ok(b) => write_atomic(&dir.join(f), &b)?,
@@ -583,6 +584,7 @@ impl Store {
             store.install_managed_files(&cap.managed);
         }
         report(opts, 0.95, "configuring indexes");
+        store.copy_memory_requests(&cap.definitions)?;
         self.configure_indexes(&store)?;
         report(opts, 1.0, "done");
         let report = CloneReport {

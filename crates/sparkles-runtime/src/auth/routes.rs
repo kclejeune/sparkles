@@ -311,9 +311,13 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     // the branches and the vocabulary roles
     ("/$/vocabularies/{ds}", &["GET"]),
     ("/$/vocabularies/{ds}/{id}", &["GET", "PUT", "DELETE"]),
+    ("/$/merge-requests/{ds}", &["GET", "POST"]),
     ("/$/change-requests/{ds}", &["GET", "POST"]),
+    ("/$/merge-requests/{ds}/{id}", &["GET", "PATCH"]),
     ("/$/change-requests/{ds}/{id}", &["GET", "PATCH"]),
+    ("/$/merge-requests/{ds}/{id}/reviews", &["POST"]),
     ("/$/change-requests/{ds}/{id}/reviews", &["POST"]),
+    ("/$/merge-requests/{ds}/{id}/merge", &["POST"]),
     ("/$/change-requests/{ds}/{id}/merge", &["POST"]),
     ("/$/merge/{ds}", &["GET", "POST"]),
     ("/$/revert/{ds}", &["GET", "POST"]),
@@ -671,9 +675,13 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/gate/{ds}/{name}/runs"
         | "/$/vocabularies/{ds}"
         | "/$/vocabularies/{ds}/{id}"
+        | "/$/merge-requests/{ds}"
         | "/$/change-requests/{ds}"
+        | "/$/merge-requests/{ds}/{id}"
         | "/$/change-requests/{ds}/{id}"
+        | "/$/merge-requests/{ds}/{id}/reviews"
         | "/$/change-requests/{ds}/{id}/reviews"
+        | "/$/merge-requests/{ds}/{id}/merge"
         | "/$/change-requests/{ds}/{id}/merge"
         | "/$/merge/{ds}"
         | "/$/revert/{ds}"
@@ -2016,6 +2024,7 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
             let branch_routes = route.starts_with("/$/branches/")
                 || route.starts_with("/$/gate/")
                 || route.starts_with("/$/vocabularies/")
+                || route.starts_with("/$/merge-requests/")
                 || route.starts_with("/$/change-requests/")
                 || route.starts_with("/$/merge/")
                 || route.starts_with("/$/revert/")

@@ -42,7 +42,17 @@ pub const MAX_FRAMES: usize = 64;
 
 /// Compile a checked schema.
 pub fn compile(schema: &Schema, checked: &Checked) -> Result<CompiledSchema, SchemaError> {
+    compile_until(schema, checked, &|| Ok(()))
+}
+
+pub(crate) fn compile_until(
+    schema: &Schema,
+    checked: &Checked,
+    poll: &dyn Fn() -> Result<(), SchemaError>,
+) -> Result<CompiledSchema, SchemaError> {
+    poll()?;
     let mut c = Compiler {
+        poll,
         schema,
         checked,
         ir: Ir {
@@ -54,12 +64,13 @@ pub fn compile(schema: &Schema, checked: &Checked) -> Result<CompiledSchema, Sch
         desc_kind: vec![None; schema.shapes.len()],
         desc_decl: FxHashMap::default(),
         shape_ast: Vec::new(),
-        ancestors: ancestors(checked),
+        ancestors: ancestors(checked, poll)?,
         values: FxHashMap::default(),
         tcs: 0,
     };
     // pair kinds of the declarations that are not bare references
     for (i, d) in schema.shapes.iter().enumerate() {
+        poll()?;
         if !matches!(d.expr, ShapeExpr::Ref(_)) {
             let k = c.new_kind(Some(d.label.clone()), checked.strata[i]);
             c.decl_kind[i] = Some(k);
@@ -68,10 +79,12 @@ pub fn compile(schema: &Schema, checked: &Checked) -> Result<CompiledSchema, Sch
     // labels; a bare reference names the pair kind at the end of its chain (acyclic:
     // checked); a label that is abstract or extended names its descendant kind
     for (i, d) in schema.shapes.iter().enumerate() {
+        poll()?;
         let k = c.decl_ref_kind(i);
         c.ir.labels.insert(d.label.to_shexj(), k);
     }
     for (i, d) in schema.shapes.iter().enumerate() {
+        poll()?;
         if let Some(k) = c.decl_kind[i] {
             let se = c.se(&d.expr)?;
             c.ir.pairs[k.index()].se = se;
@@ -98,6 +111,7 @@ pub fn compile(schema: &Schema, checked: &Checked) -> Result<CompiledSchema, Sch
 }
 
 struct Compiler<'s, 'c> {
+    poll: &'c dyn Fn() -> Result<(), SchemaError>,
     schema: &'s Schema,
     checked: &'c Checked<'s>,
     ir: Ir,
@@ -198,6 +212,7 @@ impl<'s> Compiler<'s, '_> {
     }
 
     fn build(&mut self, e: &'s ShapeExpr) -> Result<Se, SchemaError> {
+        (self.poll)()?;
         Ok(match e {
             ShapeExpr::Or(v) => Se::Or(v.iter().map(|x| self.se(x)).collect::<Result<_, _>>()?),
             ShapeExpr::And(v) => Se::And(v.iter().map(|x| self.se(x)).collect::<Result<_, _>>()?),
@@ -295,6 +310,7 @@ impl<'s> Compiler<'s, '_> {
         t: &'s TripleExpr,
         mult: Option<u64>,
     ) -> Result<TeId, SchemaError> {
+        (self.poll)()?;
         let t = self.resolve(t);
         let te = match t {
             TripleExpr::Include(_) => unreachable!("resolved"),
@@ -330,7 +346,7 @@ impl<'s> Compiler<'s, '_> {
             TripleExpr::EachOf(g) | TripleExpr::OneOf(g) => {
                 let each = matches!(t, TripleExpr::EachOf(_));
                 let mut kids = Vec::new();
-                self.splice(each, &g.exprs, &mut kids);
+                self.splice(each, &g.exprs, &mut kids)?;
                 let (min, max) = cardinality(g.min, g.max);
                 if kids.len() == 1 && plain(min, max, &g.sem_acts) {
                     return self.te(b, kids[0], mult);
@@ -364,8 +380,14 @@ impl<'s> Compiler<'s, '_> {
     }
 
     /// The members of a group, with plain groups of the same kind spliced in.
-    fn splice(&self, each: bool, exprs: &'s [TripleExpr], out: &mut Vec<&'s TripleExpr>) {
+    fn splice(
+        &self,
+        each: bool,
+        exprs: &'s [TripleExpr],
+        out: &mut Vec<&'s TripleExpr>,
+    ) -> Result<(), SchemaError> {
         for x in exprs {
+            (self.poll)()?;
             let x = self.resolve(x);
             match x {
                 TripleExpr::EachOf(g) | TripleExpr::OneOf(g)
@@ -374,27 +396,32 @@ impl<'s> Compiler<'s, '_> {
                         plain(min, max, &g.sem_acts)
                     } =>
                 {
-                    self.splice(each, &g.exprs, out)
+                    self.splice(each, &g.exprs, out)?
                 }
                 _ => out.push(x),
             }
         }
+        Ok(())
     }
 }
 
 /// Per declaration, the declarations it extends directly or through others.
-fn ancestors(checked: &Checked<'_>) -> Vec<FxHashSet<usize>> {
+fn ancestors(
+    checked: &Checked<'_>,
+    poll: &dyn Fn() -> Result<(), SchemaError>,
+) -> Result<Vec<FxHashSet<usize>>, SchemaError> {
     let parents = &checked.hierarchy.parents;
     (0..parents.len())
         .map(|i| {
             let mut seen = FxHashSet::default();
             let mut stack = parents[i].clone();
             while let Some(p) = stack.pop() {
+                poll()?;
                 if seen.insert(p) {
                     stack.extend(&parents[p]);
                 }
             }
-            seen
+            Ok(seen)
         })
         .collect()
 }
@@ -424,6 +451,7 @@ impl<'s> Compiler<'s, '_> {
     /// shapes that extend others, then the descendant kinds.
     fn finish_extensions(&mut self) -> Result<(), SchemaError> {
         for sid in 0..self.shape_ast.len() {
+            (self.poll)()?;
             let shape = self.shape_ast[sid];
             if shape.extends.is_empty() {
                 continue;
@@ -445,6 +473,7 @@ impl<'s> Compiler<'s, '_> {
             }
             let descendants = self.checked.hierarchy.descendants[i].clone();
             for d in descendants {
+                (self.poll)()?;
                 if self.schema.shapes[d].is_abstract {
                     continue;
                 }
@@ -542,6 +571,7 @@ impl<'s> Compiler<'s, '_> {
         };
         let variants = self.variants(label)?;
         for (main, constraints) in variants {
+            (self.poll)()?;
             let before = parts.len();
             let mut next = pending.clone();
             let idx = match parts.iter().position(|p| p.shape == main) {

@@ -57,11 +57,45 @@ pub(super) fn branches(p: &mut Paths) {
             .ok("The relink.", "RelinkResult")
             .errors(&[400, 403, 404, 409, 503]);
 
+        GET "/$/merge-requests/{ds}" => "listMergeRequests", "List visible merge requests"
+            .see("merge-requests")
+            .ok("List visible merge requests.", "MergeProposalList")
+            .errors(&[400, 403, 404, 409, 412, 422, 503, 507]);
+
+        POST "/$/merge-requests/{ds}" => "createMergeRequest", "Preview a protected merge and open a request"
+            .see("merge-requests")
+            .json_req("MergeProposalCreate")
+            .created("Preview a protected merge and open a request.", "MergeProposal")
+            .errors(&[400, 403, 404, 409, 412, 422, 503, 507]);
+
+        GET "/$/merge-requests/{ds}/{id}" => "getMergeRequest", "Read a proposal with its gate verdict and reviews"
+            .see("merge-requests")
+            .ok("Read a proposal with its gate verdict and reviews.", "MergeProposal")
+            .errors(&[400, 403, 404, 409, 412, 422, 503, 507]);
+
+        PATCH "/$/merge-requests/{ds}/{id}" => "updateMergeRequest", "Submit, withdraw or reject a proposal"
+            .see("merge-requests")
+            .json_req("MergeProposalUpdate")
+            .ok("Submit, withdraw or reject a proposal.", "MergeProposal")
+            .errors(&[400, 403, 404, 409, 412, 422, 503, 507]);
+
+        POST "/$/merge-requests/{ds}/{id}/reviews" => "reviewMergeRequest", "Review the pinned proposal"
+            .see("merge-requests")
+            .json_req("MergeProposalReview")
+            .ok("Review the pinned proposal.", "MergeProposal")
+            .errors(&[400, 403, 404, 409, 412, 422, 503, 507]);
+
+        POST "/$/merge-requests/{ds}/{id}/merge" => "mergeMergeRequest", "Merge an approved revision subject to current protections"
+            .see("merge-requests")
+            .json_req("MergeProposalPublish")
+            .ok("Merge an approved revision subject to current protections.", "MergeResult")
+            .errors(&[400, 403, 404, 409, 412, 422, 503, 507]);
+
         GET "/$/merge/{ds}" => "previewMerge", "Preview a merge"
             .pipe(analysis_params)
             .q_bool("entailments", "Include reasoning changes for the complete merged candidate. Unresolved conflicts mark entailments unavailable.")
             .query("timeout", num().excl_min(0), "Analysis timeout in seconds, capped at the server timeout.")
-            .doc("What merging `source` into `target` would do: the merge base, the changes and the conflicts. Nothing is written, and conflicts do not fail the request.")
+            .doc("What merging `source` into `target` would do: the merge base, the changes and the conflicts. A complete gated candidate includes its gate verdict. Neither a failed verdict nor unresolved conflicts write a commit or fail the preview.")
             .see("merges")
             .q_req_str("source", "The branch to merge.")
             .q_str("target", "The branch to merge into (default `main`).")
@@ -74,7 +108,7 @@ pub(super) fn branches(p: &mut Paths) {
             .errors(&[400, 404, 409, 410, 507]);
 
         POST "/$/merge/{ds}" => "merge", "Merge a branch"
-            .doc("A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /$/change-requests/{ds}/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
+            .doc("A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /$/change-requests/{ds}/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` also returns the verdict on a complete candidate. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
             .see("merges")
             .hdr_str("Prefer", prefer_async)
             .accepted("Started as a task (`Prefer: respond-async`).", "Task")
@@ -106,7 +140,7 @@ pub(super) fn branches(p: &mut Paths) {
             .errors(&[403, 404]);
 
         GET "/$/revert/{ds}" => "previewRevert", "Preview a revert"
-            .doc("What reverting commit `commit` of branch `branch` would do: the changes and the conflicts. Nothing is written, and conflicts do not fail the request.")
+            .doc("What reverting commit `commit` of branch `branch` would do: the changes and the conflicts. A complete gated candidate includes its gate verdict. Neither a failed verdict nor unresolved conflicts write a commit or fail the preview.")
             .see("reverts-and-cherry-picks")
             .q_str("branch", "The branch whose history holds the commit, and that the revert writes to (default `main`).")
             .query_req("commit", int(), "The commit to revert.")
@@ -129,7 +163,7 @@ pub(super) fn branches(p: &mut Paths) {
             .errors(&[400, 403, 404, 410, 412, 422, 507]);
 
         GET "/$/cherry-pick/{ds}" => "previewCherryPick", "Preview a cherry-pick"
-            .doc("What applying commit `commit` of branch `source`'s history to branch `branch` would do: the changes and the conflicts. Nothing is written, and conflicts do not fail the request.")
+            .doc("What applying commit `commit` of branch `source`'s history to branch `branch` would do: the changes and the conflicts. A complete gated candidate includes its gate verdict. Neither a failed verdict nor unresolved conflicts write a commit or fail the preview.")
             .see("reverts-and-cherry-picks")
             .q_req_str("source", "The branch whose history holds the commit.")
             .query_req("commit", int(), "The commit to apply.")

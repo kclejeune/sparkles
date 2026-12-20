@@ -2302,7 +2302,7 @@ fn kept_scratch_marks_need_table_format_three() {
     // and this one refuses a format past its own (7, for scratch handoffs)
     crate::formats::check_settings(BRANCHES_FILE, &t).unwrap();
     let mut newer = t.clone();
-    newer["format"] = 8.into();
+    newer["format"] = 9.into();
     assert!(matches!(
         crate::formats::check_settings(BRANCHES_FILE, &newer),
         Err(Error::Unsupported(_))

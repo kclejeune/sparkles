@@ -1233,6 +1233,7 @@ fn parse_resolution(v: &J) -> ApiResult<Resolution> {
 /// and the server's query memory pool (spec C31).
 pub fn gate_limits(st: &AppState) -> sparkles::guard::GateLimits {
     sparkles::guard::GateLimits {
+        settings: None,
         max_memory_bytes: st.limits.query_memory_bytes,
         max_rows: Some(st.limits.max_rows),
         max_rows_produced: st.limits.max_rows_produced,
@@ -1240,6 +1241,19 @@ pub fn gate_limits(st: &AppState) -> sparkles::guard::GateLimits {
         max_report_bytes: None,
         pool: st.catalog.pool().cloned(),
     }
+}
+
+pub(crate) fn configure_gate(st: &AppState, ds: &Dataset, o: &mut MergeOptions) -> ApiResult<()> {
+    use sparkles_runtime::settings::{gate, try_effective};
+    let settings: gate::Settings = try_effective(st, ds, &gate::GATE).map_err(|e| {
+        err_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gate-settings-unavailable",
+            e,
+        )
+    })?;
+    o.gate_limits.settings = Some(settings.0);
+    Ok(())
 }
 
 /// What a merge request asks for: source, target and options.
@@ -1256,7 +1270,8 @@ pub fn merge_options(st: &AppState, v: &J, preview: bool) -> ApiResult<MergeAsk>
     let target = s("target").unwrap_or_else(|| MAIN.to_string());
     let mut o = MergeOptions {
         max_quads: st.limits.max_rows as u64,
-        deadline: Some(std::time::Instant::now() + st.default_timeout.max(Duration::from_secs(60))),
+        deadline: std::time::Instant::now()
+            .checked_add(timeout_param(st, &analysis_parameters(v)?)),
         gate_limits: gate_limits(st),
         ..Default::default()
     };
@@ -1567,11 +1582,13 @@ pub async fn preview(
     let ds = main_dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     let v = query_options(&params, &["source", "target", "ff"])?;
-    let ask = merge_options(&st, &v, true)?;
+    let mut ask = merge_options(&st, &v, true)?;
     let op = Op::Merge {
         source: ask.source,
         target: ask.target,
     };
+    op.access(&p, &name)?;
+    configure_gate(&st, &ds, &mut ask.o)?;
     if params
         .get("entailments")
         .map(|value| dry_run::flag(value, "entailments"))
@@ -1589,7 +1606,7 @@ fn query_options(params: &Params, own: &[&str]) -> ApiResult<J> {
     for k in own
         .iter()
         .copied()
-        .chain(["conflicts", "onConflict", "inferences"])
+        .chain(["conflicts", "onConflict", "inferences", "timeout"])
     {
         if let Some(x) = params.get(k) {
             v.insert(k.into(), x.into());
@@ -1622,6 +1639,11 @@ async fn run_preview(
 ) -> ApiResult {
     op.access(p, name)?;
     let owner = ds.store.owner_dataset_id();
+    let (cancel, _guard) = cancel_on_drop();
+    let mut o = o;
+    o.cancel = Some(cancel.clone());
+    o.write.cancel = Some(cancel);
+    o.write.deadline = o.deadline;
     let op2 = op.clone();
     let r = blocking(move || Ok(op2.preview(&ds.store, &o)?)).await?;
     Ok(with_report(
@@ -1666,6 +1688,7 @@ async fn preview_entailments(
     options.write.dry_run = Some(dry);
     let op2 = op.clone();
     blocking(move || {
+        options.preview_plan_only = true;
         let report = op2.preview(&ds.store, &options)?;
         if report.target.branch_id != target.store.branch_id() {
             return Err(
@@ -1702,6 +1725,9 @@ async fn preview_entailments(
                 if let Some(reason) = checked.get("entailmentsUnavailable") {
                     doc["entailmentsUnavailable"] = reason.clone();
                 }
+                if let Some(g) = &preview.gate {
+                    doc["gate"] = g.to_json();
+                }
                 doc["previewOutcome"] = json!(preview.outcome().name());
             }
             Ok(MergeOutcome::UpToDate(_)) => {
@@ -1718,6 +1744,11 @@ async fn preview_entailments(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "a merge dry run unexpectedly committed",
                 ));
+            }
+            Err(Error::GateFailed(v)) => {
+                doc["gate"] = v.to_json();
+                doc["entailments"] = J::Null;
+                doc["entailmentsUnavailable"] = json!("the merge gate refused the candidate");
             }
             Err(error) => return Err(error.into()),
         }
@@ -1910,6 +1941,11 @@ pub async fn execute(
             audit_override_refused(name, op.target(), g, api_code(&e));
         }
         return Err(e);
+    }
+    if matches!(op, Op::Merge { .. })
+        && let Err(e) = configure_gate(st, &ds, &mut o)
+    {
+        return Err(refused_override(name, &op, &o, dry_run, e));
     }
     // C33 approval queue (P1-1 / r2 P1.1): bind the live source branch (failing closed on
     // any source lookup error), enforce reviewer eligibility upfront, and re-verify live
@@ -2179,6 +2215,7 @@ pub fn bind_preview(
     gate: Option<&sparkles::guard::GateVerdict>,
 ) {
     po.write.dry_run = None;
+    po.preview_plan_only = true;
     po.expect_target_id = Some(target_id);
     po.expect_target = Some(target_head);
     if let Some(source) = gate.and_then(|g| g.source.as_ref()) {

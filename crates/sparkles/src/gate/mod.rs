@@ -195,6 +195,10 @@ pub enum Query {
 /// What a check does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckKind {
+    /// Lint the pinned query text without running it.
+    LintStored(Query),
+    /// Lint sh:select and sh:ask in the pinned target graph.
+    LintShapes(NamedNode),
     Shacl {
         shapes: Shapes,
         data_graph: DataGraph,
@@ -231,6 +235,7 @@ impl CheckKind {
             CheckKind::Diagnostics { .. } => "DiagnosticsCheck",
             CheckKind::UnsatisfiableClasses { .. } => "UnsatisfiableClassesCheck",
             CheckKind::Query(_) => "QueryCheck",
+            CheckKind::LintStored(_) | CheckKind::LintShapes(_) => "LintCheck",
         }
     }
 
@@ -242,6 +247,7 @@ impl CheckKind {
             CheckKind::Diagnostics { .. } => cfg!(feature = "reasoning"),
             CheckKind::UnsatisfiableClasses { .. } => cfg!(feature = "ontology"),
             CheckKind::Query(_) => true,
+            CheckKind::LintStored(_) | CheckKind::LintShapes(_) => cfg!(feature = "fmt"),
         }
     }
 }
@@ -301,6 +307,12 @@ fn allowed(kind: &str) -> &'static [&'static str] {
         "ShexCheck" => &["schema", "shapeMap"],
         "DiagnosticsCheck" => &["diagnostic", "inferences"],
         "UnsatisfiableClassesCheck" => &["graph", "requireComplete"],
+        "LintCheck" => &[
+            "shapesGraph",
+            "storedQuery",
+            "storedQueryVersion",
+            "storedQueryDigest",
+        ],
         "QueryCheck" => &[
             "query",
             "storedQuery",
@@ -311,7 +323,8 @@ fn allowed(kind: &str) -> &'static [&'static str] {
     }
 }
 
-const CHECK_TYPES: [&str; 5] = [
+const CHECK_TYPES: [&str; 6] = [
+    "LintCheck",
     "ShaclCheck",
     "ShexCheck",
     "DiagnosticsCheck",
@@ -776,7 +789,25 @@ fn check(s: &str, kind: &str, props: &Props) -> Result<Check, SuiteError> {
                 require_complete: boolean("requireComplete")?,
             }
         }
-        "QueryCheck" => {
+        "LintCheck" if one(props, &ns("shapesGraph"), s)?.is_some() => {
+            let g = iri("shapesGraph")?.unwrap();
+            if reserved_graph(g.as_str())
+                || [
+                    "query",
+                    "storedQuery",
+                    "storedQueryVersion",
+                    "storedQueryDigest",
+                ]
+                .iter()
+                .any(|p| props.contains_key(&ns(p)))
+            {
+                return Err(bad(format!(
+                    "<{s}>: chk:LintCheck needs one named shapes graph or a stored query"
+                )));
+            }
+            CheckKind::LintShapes(g)
+        }
+        "QueryCheck" | "LintCheck" => {
             let version = match one(props, &ns("storedQueryVersion"), s)? {
                 None => None,
                 Some(Term::Literal(l)) => Some(
@@ -809,12 +840,24 @@ fn check(s: &str, kind: &str, props: &Props) -> Result<Check, SuiteError> {
                 )));
             }
             match (string("query")?, string("storedQuery")?, version) {
-                (Some(q), None, None) => CheckKind::Query(Query::Inline(q)),
-                (None, Some(name), Some(version)) => CheckKind::Query(Query::Stored {
-                    name,
-                    version,
-                    digest: string("storedQueryDigest")?,
-                }),
+                (Some(q), None, None) if kind == "QueryCheck" => CheckKind::Query(Query::Inline(q)),
+                (None, Some(name), Some(version)) => {
+                    let query = Query::Stored {
+                        name,
+                        version,
+                        digest: string("storedQueryDigest")?,
+                    };
+                    if kind == "LintCheck" {
+                        CheckKind::LintStored(query)
+                    } else {
+                        CheckKind::Query(query)
+                    }
+                }
+                (_, None, _) if kind == "LintCheck" => {
+                    return Err(bad(format!(
+                        "<{s}>: chk:LintCheck needs chk:shapesGraph or chk:storedQuery"
+                    )));
+                }
                 (None, Some(_), None) => {
                     return Err(bad(format!(
                         "<{s}>: chk:storedQuery needs chk:storedQueryVersion, since stored \

@@ -198,7 +198,7 @@ fn a_branch_table_of_a_newer_format_is_refused() {
     drop(s);
     let mut j: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(j["format"], 4);
-    j["format"] = 8.into();
+    j["format"] = 9.into();
     std::fs::write(&file, serde_json::to_vec(&j).unwrap()).unwrap();
     assert!(Store::open(&dir.path().join("ds"), StoreOptions::default()).is_err());
 }
@@ -420,11 +420,17 @@ fn run_records_never_merge_into_another_branch() {
     let (_dir, s) = gated();
     s.set_merge_gate(Some(Arc::new(Fake::default())));
     apply(&s.branch("dev").unwrap(), "+<urn:c> <urn:p> <urn:x> .");
-    // a forged record on the source branch
-    apply(
-        &s.branch("dev").unwrap(),
-        &format!("+<urn:forged> <urn:passed> \"true\" <{RUNS_GRAPH}> ."),
+    let dev = s.branch("dev").unwrap();
+    let mut txn = dev.write();
+    let q = Quad::new(
+        NamedNode::new_unchecked("urn:forged"),
+        NamedNode::new_unchecked("urn:passed"),
+        Literal::from(true),
+        NamedNode::new_unchecked(RUNS_GRAPH),
     );
+    let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+    txn.insert(ids).unwrap();
+    assert_eq!(txn.commit().unwrap_err().code(), "profile-managed-graph");
     s.merge("dev", MAIN, &Default::default()).unwrap();
     assert!(has(&s, "urn:c"));
     assert!(
@@ -511,10 +517,29 @@ fn a_replay_never_carries_run_records() {
     let (_dir, s) = setup();
     s.create_branch("dev", &BranchOptions::default()).unwrap();
     let dev = s.branch("dev").unwrap();
-    apply(
-        &dev,
-        &format!("+<urn:run> <urn:p> <urn:o> <{RUNS_GRAPH}> ."),
-    );
+    s.create_branch(
+        "work",
+        &BranchOptions {
+            from: "dev".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    apply(&s.branch("work").unwrap(), "+<urn:work> <urn:p> <urn:x> .");
+    s.set_merge_gate(Some(Arc::new(Fake::default())));
+    s.set_branch_protected("dev", true).unwrap();
+    s.set_required_suites(
+        "dev",
+        &[RequiredSuite {
+            iri: SUITE.into(),
+            revision: revision(),
+            inputs: Default::default(),
+        }],
+    )
+    .unwrap();
+    s.merge("work", "dev", &Default::default()).unwrap();
+    s.set_required_suites("dev", &[]).unwrap();
+    s.set_branch_protected("dev", false).unwrap();
     apply(&dev, "+<urn:c> <urn:p> <urn:x> .");
     let o = MergeOptions {
         replay: true,

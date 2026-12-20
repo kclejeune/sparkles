@@ -19,6 +19,7 @@
 pub mod connections;
 pub mod evidence;
 pub mod forms;
+pub mod gate;
 pub mod http;
 pub mod index;
 pub mod merge;
@@ -206,7 +207,8 @@ pub static FORMS: Kind = Kind {
 };
 
 /// Every dataset-wide kind, in the order the answers list them.
-pub static KINDS: [&Kind; 10] = [
+pub static KINDS: [&Kind; 11] = [
+    &gate::GATE,
     &ASSISTANT,
     &MEMORY,
     &INGEST,

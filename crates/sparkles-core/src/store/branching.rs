@@ -216,6 +216,9 @@ pub(crate) struct TableFile {
     pub format: u32,
     pub dataset_id: uuid::Uuid,
     pub next_ordinal: u32,
+    /// Format 8 fences older writers after the first managed gate record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_namespace: Option<uuid::Uuid>,
     #[serde(default)]
     pub main: MainEntry,
     #[serde(default)]
@@ -263,7 +266,9 @@ impl TableFile {
                 .as_ref()
                 .is_some_and(branch::Scratch::uses_format_7)
         });
-        if has_v7 {
+        if self.runs_namespace.is_some() {
+            8
+        } else if has_v7 {
             7
         } else if has_requests {
             6
@@ -285,6 +290,7 @@ impl TableFile {
             format: 1,
             dataset_id,
             next_ordinal: 1,
+            runs_namespace: None,
             main: MainEntry::default(),
             branches: Vec::new(),
             retired: Vec::new(),
@@ -470,6 +476,13 @@ fn read_table(root: &Path) -> Result<Option<TableFile>> {
     crate::formats::check_settings(BRANCHES_FILE, &v)?;
     let t: TableFile = serde_json::from_value(v)
         .map_err(|e| Error::Corrupt(format!("{}: {e}", path.display())))?;
+    if (t.format == 8) != t.runs_namespace.is_some() {
+        return Err(Error::Corrupt(format!(
+            "{}: invalid runs namespace for format {}",
+            path.display(),
+            t.format
+        )));
+    }
     Ok(Some(t))
 }
 
@@ -935,6 +948,7 @@ pub struct BranchSet {
     cache: Arc<BlockCache>,
     quota: Arc<quota::Quota>,
     pub(super) table: Arc<Mutex<TableFile>>,
+    pub(super) requests: Mutex<super::merge_requests::Requests>,
     /// Serializes branch metadata mutations (scratch handoffs, revocations, renames,
     /// deletions) against commit publication hooks (`before_publish` + publish).
     /// Lock order: `holds.publishing` -> `store.writer` -> `holds.state` ->
@@ -1062,6 +1076,7 @@ impl BranchSet {
             cache,
             quota,
             table: Arc::new(Mutex::new(TableFile::new(dataset_id))),
+            requests: Default::default(),
             metadata_publish_gate: Arc::new(parking_lot::RwLock::new(())),
             forks: Arc::default(),
             stores: Default::default(),
@@ -1098,6 +1113,7 @@ impl BranchSet {
         quota: Arc<quota::Quota>,
         family: Arc<family::Family>,
     ) -> Result<Arc<BranchSet>> {
+        let requests = super::merge_requests::Requests::load(root)?;
         let table = match read_table(root)? {
             Some(t) if t.dataset_id != dataset_id => {
                 return Err(Error::Corrupt(format!(
@@ -1197,6 +1213,9 @@ impl BranchSet {
         if release_stale_holds(&dir, &mut table, &unavailable) {
             write_table(root, &table)?;
         }
+        if let Some(namespace) = table.runs_namespace {
+            let _ = family.managed.runs.set(namespace);
+        }
         Ok(Arc::new_cyclic(|me| BranchSet {
             memory: false,
             memory_bases: Default::default(),
@@ -1206,6 +1225,7 @@ impl BranchSet {
             cache,
             quota,
             table: Arc::new(Mutex::new(table)),
+            requests: Mutex::new(requests),
             metadata_publish_gate: Arc::new(parking_lot::RwLock::new(())),
             forks: Arc::default(),
             stores: Default::default(),
@@ -1222,6 +1242,22 @@ impl BranchSet {
             #[cfg(any(test, feature = "failpoints"))]
             open_after_table: Mutex::new(None),
         }))
+    }
+
+    /// Install the trust boundary before writing any indexed record. A crash
+    /// between this and the merge leaves an empty, protected index.
+    pub(super) fn runs_namespace(&self) -> Result<uuid::Uuid> {
+        let mut t = self.table.lock();
+        if let Some(id) = t.runs_namespace {
+            return Ok(id);
+        }
+        let id = uuid::Uuid::new_v4();
+        let mut next = t.clone();
+        next.runs_namespace = Some(id);
+        self.save(&next)?;
+        *t = next;
+        let _ = self.family.managed.runs.set(id);
+        Ok(id)
     }
 
     pub(crate) fn table_len(&self) -> usize {

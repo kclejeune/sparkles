@@ -643,7 +643,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Preview a cherry-pick
-         * @description What applying commit `commit` of branch `source`'s history to branch `branch` would do: the changes and the conflicts. Nothing is written, and conflicts do not fail the request.
+         * @description What applying commit `commit` of branch `source`'s history to branch `branch` would do: the changes and the conflicts. A complete gated candidate includes its gate verdict. Neither a failed verdict nor unresolved conflicts write a commit or fail the preview.
          */
         get: operations["previewCherryPick"];
         put?: never;
@@ -2070,17 +2070,67 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/merge-requests/{ds}": {
+        parameters: EmptyParameters;
+        /** List visible merge requests */
+        get: operations["listMergeRequests"];
+        put?: never;
+        /** Preview a protected merge and open a request */
+        post: operations["createMergeRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/merge-requests/{ds}/{id}": {
+        parameters: EmptyParameters;
+        /** Read a proposal with its gate verdict and reviews */
+        get: operations["getMergeRequest"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Submit, withdraw or reject a proposal */
+        patch: operations["updateMergeRequest"];
+        trace?: never;
+    };
+    "/$/merge-requests/{ds}/{id}/merge": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Merge an approved revision subject to current protections */
+        post: operations["mergeMergeRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/merge-requests/{ds}/{id}/reviews": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Review the pinned proposal */
+        post: operations["reviewMergeRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/merge/{ds}": {
         parameters: EmptyParameters;
         /**
          * Preview a merge
-         * @description What merging `source` into `target` would do: the merge base, the changes and the conflicts. Nothing is written, and conflicts do not fail the request.
+         * @description What merging `source` into `target` would do: the merge base, the changes and the conflicts. A complete gated candidate includes its gate verdict. Neither a failed verdict nor unresolved conflicts write a commit or fail the preview.
          */
         get: operations["previewMerge"];
         put?: never;
         /**
          * Merge a branch
-         * @description A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /$/change-requests/{ds}/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: "replay"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.
+         * @description A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /$/change-requests/{ds}/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` also returns the verdict on a complete candidate. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: "replay"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.
          */
         post: operations["merge"];
         delete?: never;
@@ -3378,7 +3428,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Preview a revert
-         * @description What reverting commit `commit` of branch `branch` would do: the changes and the conflicts. Nothing is written, and conflicts do not fail the request.
+         * @description What reverting commit `commit` of branch `branch` would do: the changes and the conflicts. A complete gated candidate includes its gate verdict. Neither a failed verdict nor unresolved conflicts write a commit or fail the preview.
          */
         get: operations["previewRevert"];
         put?: never;
@@ -3636,25 +3686,25 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Get a settings kind
-         * @description The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.
+         * @description The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. The `gate` kind reports the effective `GateSettings`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.
          */
         get: operations["getSettings"];
         /**
          * Set a settings kind
-         * @description Makes the effective object equal to the body, with built-in defaults for the members it leaves out and the current value for locked fields it leaves out. The runtime layer keeps the fields where the body differs from the declared values and the defaults. For `index`, explicit values including equal ones are stored, and omitted or null fields inherit the resolved base. The `index` kind accepts `?branch=NAME` and requires `admin` on the whole dataset.
+         * @description Makes the effective object equal to the body, with built-in defaults for the members it leaves out and the current value for locked fields it leaves out. The runtime layer keeps the fields where the body differs from the declared values and the defaults. For `index`, explicit values including equal ones are stored, and omitted or null fields inherit the resolved base. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `?branch=NAME` and requires `admin` on the whole dataset.
          */
         put: operations["putSettings"];
         post?: never;
         /**
          * Reset settings
-         * @description Clears the runtime layer, or with `field` one field of it, so the declared values and the defaults apply. Needs `admin` on the whole dataset for `index`, including when `?branch=NAME` selects a branch.
+         * @description Clears the runtime layer, or with `field` one field of it, so the declared values and the defaults apply. Needs `admin` on the whole dataset for `gate` and `index`, including when `?branch=NAME` selects a branch.
          */
         delete: operations["resetSettings"];
         options?: never;
         head?: never;
         /**
          * Change settings fields
-         * @description Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. A change to a locked field is a `409` with `locked-by-config` and `fields`, and an `endpoint` or `apiKey` anywhere is a `400`. Needs `admin` on the whole dataset for `index`, including when `?branch=NAME` selects a branch.
+         * @description Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. A change to a locked field is a `409` with `locked-by-config` and `fields`, and an `endpoint` or `apiKey` anywhere is a `400`. Needs `admin` on the whole dataset for `gate` and `index`, including when `?branch=NAME` selects a branch.
          */
         patch: operations["patchSettings"];
         trace?: never;
@@ -9014,6 +9064,25 @@ export interface components {
                 [key: string]: unknown;
             })[];
         };
+        /** @description Positive limits for previews and merges. The server query limits also apply. */
+        GateSettings: {
+            /** @default 60000 */
+            checkTimeoutMs: number;
+            /** @default 67108864 */
+            gateReportBytes: number;
+            /** @default 16777216 */
+            maxReportBytes: number;
+            /** @default 100000 */
+            maxResults: number;
+            /** @default 1000000000 */
+            maxRows: number;
+            /** @default 1000000000 */
+            maxRowsProduced: number;
+            /** @default 2147483648 */
+            queryMemoryBytes: number;
+            /** @default 300000 */
+            timeoutMs: number;
+        };
         GateSuites: {
             branch: string;
             suites: {
@@ -10624,6 +10693,78 @@ export interface components {
             };
             wouldCommit: boolean;
         };
+        /** @description A review bound to the proposed branch heads and suite revisions. */
+        MergeProposal: {
+            archived: boolean;
+            author: string;
+            commit: number | null;
+            created: string;
+            datasetId: string;
+            description: string;
+            format: number;
+            gate: components["schemas"]["GateVerdict"] | null;
+            id: string;
+            reviews: {
+                at: string;
+                body: string;
+                by: string;
+                verdict: string;
+            }[];
+            revision: number;
+            source: string;
+            sourceHead: number;
+            sourceId: string;
+            stale: boolean;
+            /** @enum {string} */
+            status: "draft" | "review" | "approved" | "rejected" | "merged";
+            suites: Record<string, never>[];
+            target: string;
+            targetHead: number;
+            targetId: string;
+            title: string;
+        };
+        /** @description A proposed merge into a protected target. */
+        MergeProposalCreate: {
+            description?: string;
+            /** @description Submit for review immediately. */
+            review?: boolean;
+            source: string;
+            /** @description Defaults to main. */
+            target?: string;
+            title: string;
+        };
+        /** @description Visible proposals. */
+        MergeProposalList: {
+            requests: {
+                archived: boolean;
+                id: string;
+                revision: number;
+                source: string;
+                /** @enum {string} */
+                status: "draft" | "review" | "approved" | "rejected" | "merged";
+                target: string;
+                title: string;
+            }[];
+        };
+        /** @description Publish an approved revision. */
+        MergeProposalPublish: {
+            gateOverride?: components["schemas"]["GateOverride"];
+            revision: number;
+            timeout?: number;
+        };
+        /** @description A decision by a target writer. */
+        MergeProposalReview: {
+            body?: string;
+            revision: number;
+            /** @enum {string} */
+            verdict: "approve" | "changes" | "reject" | "comment";
+        };
+        /** @description An author action on the current revision. */
+        MergeProposalUpdate: {
+            revision: number;
+            /** @enum {string} */
+            status: "draft" | "review" | "rejected";
+        };
         MergeRequest: {
             /** @description The merge base to use among several. */
             base?: Record<string, never>;
@@ -10693,10 +10834,7 @@ export interface components {
             entailments?: components["schemas"]["EntailmentDiff"] | null;
             entailmentsUnavailable?: string;
             fastForward: boolean;
-            /** @description The verdict of the target's required gate suites: `passed`, `overridden` and each suite's report. */
-            gate?: {
-                [key: string]: unknown;
-            };
+            gate?: components["schemas"]["GateVerdict"];
             inferences?: Record<string, never> | null;
             merged: boolean;
             previewOutcome?: string;
@@ -14036,7 +14174,7 @@ export interface components {
             /** @description The entity tag of the runtime layer, as in the `ETag` header. */
             etag: string;
             /** @enum {string} */
-            kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "temporal" | "paths" | "forms" | "evidence" | "index";
+            kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "temporal" | "paths" | "forms" | "evidence" | "index" | "gate";
             /** @description The fields the settings file locks. */
             locked: string[];
             /** @description Locked fields whose runtime value is kept in the file but ignored. */
@@ -16136,7 +16274,7 @@ export interface components {
         /** @description The absolute term IRI, percent-encoded twice. */
         iri: string;
         /** @description The dataset or server-wide settings kind. */
-        kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "temporal" | "paths" | "forms" | "evidence" | "index" | "models" | "notifications" | "connections";
+        kind: "gate" | "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "temporal" | "paths" | "forms" | "evidence" | "index" | "models" | "notifications" | "connections";
         /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
         licensePolicy: "enforce";
         /** @description The page size. */
@@ -22776,6 +22914,228 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    listMergeRequests: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List visible merge requests. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeProposalList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createMergeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MergeProposalCreate"];
+            };
+        };
+        responses: {
+            /** @description Preview a protected merge and open a request. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeProposal"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getMergeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read a proposal with its gate verdict and reviews. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeProposal"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    updateMergeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MergeProposalUpdate"];
+            };
+        };
+        responses: {
+            /** @description Submit, withdraw or reject a proposal. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeProposal"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    mergeMergeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MergeProposalPublish"];
+            };
+        };
+        responses: {
+            /** @description Merge an approved revision subject to current protections. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    reviewMergeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MergeProposalReview"];
+            };
+        };
+        responses: {
+            /** @description Review the pinned proposal. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeProposal"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
     previewMerge: {
         parameters: {
             query: {
@@ -28892,7 +29252,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `index` kind accepts `IndexSettings`. */
+        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`. */
         requestBody: {
             content: {
                 "application/json": {
@@ -28981,7 +29341,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `index` kind accepts `IndexSettings`. */
+        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `gate` kind accepts `GateSettings` and requires admin on the whole dataset. The `index` kind accepts `IndexSettings`. */
         requestBody: {
             content: {
                 "application/json": {

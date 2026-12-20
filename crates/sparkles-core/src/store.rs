@@ -108,6 +108,7 @@ mod mem_history_tests;
 #[cfg(test)]
 mod memory_branch_tests;
 mod merge;
+pub mod merge_requests;
 #[cfg(test)]
 mod par_blocks_tests;
 mod partial;
@@ -1719,6 +1720,10 @@ impl Snapshot {
         };
         check()?;
         Ok(found)
+    }
+
+    pub fn runs_namespace(&self) -> Option<uuid::Uuid> {
+        self.managed.as_ref()?.runs.get().copied()
     }
 
     pub fn lookup_iri(&self, iri: &str) -> Option<Id> {
@@ -9445,6 +9450,7 @@ impl Store {
             merge: None,
             managed: None,
             configuration: crate::history::ConfigurationBinding::LegacyUnbound,
+            gate_records_start: None,
             managed_admission: None,
             configuration_expected: matches!(self.family.managed.load().state.as_deref(),
                 Some(crate::managed::ManagedState::Installed(i)) if i.configuration_history.is_some()),
@@ -12231,6 +12237,8 @@ pub struct WriteTxn<'s> {
     merge: Option<branching::MergeRec>,
     /// the capability to change one owner's managed graphs ([`Self::set_managed`])
     managed: Option<crate::managed::ManagedWrite>,
+    /// Only the merge implementation may append a validated gate record suffix.
+    gate_records_start: Option<usize>,
     /// The immutable generation returned by the one actual managed admission.
     configuration: crate::history::ConfigurationBinding,
     managed_admission: Option<managed::AdmittedManaged>,
@@ -13790,7 +13798,7 @@ impl WriteTxn<'_> {
                 .store
                 .admit_managed_commit(
                     &self.base,
-                    &self.log,
+                    &self.log[..self.gate_records_start.unwrap_or(self.log.len())],
                     self.bulk
                         .iter()
                         .map(|q| q[3])

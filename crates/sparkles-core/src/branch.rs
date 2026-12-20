@@ -435,6 +435,11 @@ pub struct MergeOptions {
     pub gate_override: Option<crate::guard::GateOverride>,
     /// The caller's resource limits on the target's merge gate (spec C31).
     pub gate_limits: crate::guard::GateLimits,
+    /// Only recover merge fields for a dry run that already judges the candidate.
+    /// Never suppresses a gate on publication.
+    pub preview_plan_only: bool,
+    /// Suite pins reviewed on a protected branch. Refuse if they changed.
+    pub reviewed_suites: Option<Vec<crate::store::RequiredSuite>>,
     /// Refuse with `forbidden` when the target requires gate suites, read under the
     /// target's writer before the candidate is built. A caller whose access is limited
     /// to some graphs sets it, since a gate judges the whole candidate and writes a

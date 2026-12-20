@@ -429,6 +429,7 @@ fn dispatch(c: &Check, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
             }
         }
         CheckKind::Query(q) => query(q, inputs, bound),
+        CheckKind::LintShapes(_) | CheckKind::LintStored(_) => lint(&c.kind, inputs, bound),
     }
 }
 
@@ -612,11 +613,20 @@ fn shex(schema: &str, map: &str, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outc
     use sparkles_shex::NodeSelector;
 
     let invalid = |what: &str, e: &dyn std::fmt::Display| ("input-invalid", format!("{what}: {e}"));
-    let parsed =
-        sparkles_shex::Schema::parse_shexc(schema, None).map_err(|e| invalid("the schema", &e))?;
+    let parsed = sparkles_shex::shexc::parser::parse_until(schema, None, &|| {
+        bound
+            .check()
+            .map_err(|(_, m)| sparkles_shex::ParseError::new(m, 1, 1))
+    });
     bound.check()?;
-    let compiled = sparkles_shex::compile(&parsed, &sparkles_shex::NoImports)
-        .map_err(|e| invalid("the schema", &e))?;
+    let parsed = parsed.map_err(|e| invalid("the schema", &e))?;
+    let compiled = sparkles_shex::compile_until(&parsed, &sparkles_shex::NoImports, &|| {
+        bound
+            .check()
+            .map_err(|(_, m)| sparkles_shex::SchemaError::new(m))
+    });
+    bound.check()?;
+    let compiled = compiled.map_err(|e| invalid("the schema", &e))?;
     if compiled.has_semantic_actions() {
         return Err((
             "input-invalid",
@@ -771,6 +781,7 @@ pub(super) fn resolve_stored(
     name: &str,
     version: u64,
     digest: Option<&String>,
+    lint: bool,
     stop: &mut dyn FnMut() -> Result<(), (&'static str, String)>,
 ) -> Result<String, (&'static str, String)> {
     let Some(digest) = digest else {
@@ -806,7 +817,7 @@ pub(super) fn resolve_stored(
             return Err(stopped.unwrap_or_else(|| ("input-missing", e.to_string())));
         }
     };
-    if !s.definition.parameters.is_empty() {
+    if !lint && !s.definition.parameters.is_empty() {
         return Err((
             "input-invalid",
             format!("the stored query {name:?} takes parameters, which a check cannot give"),
@@ -824,6 +835,98 @@ pub(super) fn resolve_stored(
     Ok(s.definition.query)
 }
 
+#[cfg(feature = "fmt")]
+fn lint(kind: &CheckKind, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
+    use sparkles_fmt::lint::{self, Diagnostic, LintOptions};
+    let opts = LintOptions {
+        deadline: bound.deadline,
+        ..Default::default()
+    };
+    let mut count = 0usize;
+    let mut messages = Vec::new();
+    let mut bytes = 0u64;
+    let mut collect = |source: &str, diagnostics: &[Diagnostic]| {
+        bound.check()?;
+        for d in diagnostics {
+            count += 1;
+            if bound.controls.max_results.is_some_and(|n| count > n) {
+                return Err(("budget-exceeded", "too many lint diagnostics".into()));
+            }
+            if messages.len() < MAX_MESSAGES {
+                let mut message = format!(
+                    "{source} {}:{} [{}] {}",
+                    d.line, d.column, d.rule, d.message
+                );
+                cut_message(&mut message);
+                bytes += message.len() as u64;
+                if bound.controls.max_report_bytes.is_some_and(|n| bytes > n) {
+                    return Err(("budget-exceeded", "lint report too large".into()));
+                }
+                messages.push(message);
+            }
+        }
+        Ok(())
+    };
+    let failed = |e: lint::LintError| (e.code(), e.to_string());
+    match kind {
+        CheckKind::LintStored(Query::Stored {
+            name,
+            version,
+            digest,
+        }) => {
+            let text = resolve_stored(
+                inputs.stored,
+                name,
+                *version,
+                digest.as_ref(),
+                true,
+                &mut || bound.check(),
+            )?;
+            let result =
+                lint::lint(&text, sparkles_fmt::Language::Sparql, &opts).map_err(failed)?;
+            collect(name, &result.diagnostics)?;
+        }
+        CheckKind::LintShapes(g) => {
+            let triples = super::merge::lint_graph(
+                inputs.before,
+                g.as_str(),
+                bound.deadline,
+                bound.controls.cancel.as_deref(),
+            )
+            .map_err(|e| ("input-invalid", e))?;
+            let mut quads = Vec::with_capacity(triples.len());
+            for t in triples {
+                bound.check()?;
+                if matches!(
+                    t.predicate.as_str().strip_prefix(super::SH),
+                    Some("select" | "ask")
+                ) && !matches!(&t.object,oxrdf::Term::Literal(l) if l.datatype().as_str() == super::XSD_STRING)
+                {
+                    return Err((
+                        "input-invalid",
+                        format!("{} requires a string", t.predicate),
+                    ));
+                }
+                quads.push(t.in_graph(oxrdf::GraphName::DefaultGraph));
+            }
+            let mut result = Ok(());
+            lint::lint_shapes(&quads, &opts, |q, ds| {
+                result = collect(&format!("{} {}", q.subject, q.predicate), ds);
+                result.is_ok()
+            })
+            .map_err(failed)?;
+            result?;
+        }
+        _ => unreachable!("a parsed lint check"),
+    }
+    Ok((count as u64, messages, Vec::new()))
+}
+
+#[cfg(not(feature = "fmt"))]
+fn lint(_: &CheckKind, _: &Inputs<'_>, _: &Bound<'_>) -> Outcome {
+    unreachable!("an unavailable check does not run")
+}
+
 fn query(q: &Query, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
     let text = match q {
         Query::Inline(t) => t.clone(),
@@ -831,9 +934,14 @@ fn query(q: &Query, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
             name,
             version,
             digest,
-        } => resolve_stored(inputs.stored, name, *version, digest.as_ref(), &mut || {
-            bound.check()
-        })?,
+        } => resolve_stored(
+            inputs.stored,
+            name,
+            *version,
+            digest.as_ref(),
+            false,
+            &mut || bound.check(),
+        )?,
     };
     bound.check()?;
     let opts = bound.query_options();

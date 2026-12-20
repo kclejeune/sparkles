@@ -473,6 +473,12 @@ async fn write_kind(
     headers: &HeaderMap,
     principal: &Principal,
 ) -> ApiResult<Response> {
+    if kind.name == super::gate::GATE.name && !principal.admin_everywhere(&ds.name) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "changing gate settings requires admin on the whole dataset",
+        ));
+    }
     if super::index::is(kind) && !principal.admin_everywhere(&ds.name) {
         return Err(err(
             StatusCode::FORBIDDEN,

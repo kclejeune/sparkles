@@ -2032,8 +2032,12 @@ impl Encoder<'_> {
         let graph = match &q.graph_name {
             GraphName::DefaultGraph => Resource::Encoded(Id::DEFAULT_GRAPH.0),
             GraphName::NamedNode(n) => {
-                if let Some(fence) = &self.b.fence
-                    && fence.contains(n.as_str())
+                if crate::managed::builtin(n.as_str())
+                    || self
+                        .b
+                        .fence
+                        .as_ref()
+                        .is_some_and(|f| f.contains(n.as_str()))
                 {
                     return Err(crate::managed::protected(n.as_str()));
                 }

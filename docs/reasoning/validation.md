@@ -108,6 +108,7 @@ pair once per reader and checks the forward and reverse offsets before allocatio
 
 `sparkles::gate` validates candidate branch changes against pinned or inline SHACL shapes, ShEx schemas, standalone SPARQL checks, and `chk:UnsatisfiableClassesCheck` OWL terminology checks ([API.md](../API.md#required-gate-suites)).
 
+- `chk:LintCheck` lints pinned stored queries or the target shapes graph’s `sh:select` and `sh:ask` strings. [Merge previews](../API.md#required-gate-suites) report blocking and advisory findings before publication.
 - Embedded SHACL queries read only the candidate default graph (refusing `GRAPH`, `FROM`, `FROM NAMED`, and `SERVICE`), and gate ShEx refuses `SERVICE`, semantic actions, and fixed blank-node selectors.
 - `chk:UnsatisfiableClassesCheck` runs through the gate entry point over the fail-closed OWL terminology reader, refusing unmapped structural constructors and normalizing repeated operands uniformly.
 - Protected branches require pinned suites under the writer lock and finite budgets unless an admin overrides exact branch heads. Gate runs enforce the earliest deadline across all phases, bound rows, memory, and diagnostics, exclude inferences on asserted-only checks, and record a merge-commit run receipt marked stale when the suite, shapes, or queries change.

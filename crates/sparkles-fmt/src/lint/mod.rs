@@ -11,6 +11,7 @@
 //! isomorphic graph or dataset, as the input.
 
 mod embedded;
+pub use embedded::lint_shapes;
 mod jsonld;
 mod lines;
 mod prefixes;

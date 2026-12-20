@@ -700,13 +700,22 @@ impl DefinitionKind {
 
 /// The definition kinds this build captures and restores. Analysis definitions (F22)
 /// and report configurations (C22b) are added here when they exist.
-pub const DEFINITIONS: &[DefinitionKind] = &[DefinitionKind {
-    id: "view",
-    dir: "views",
-    file: "view.json",
-    writes: 3,
-    paused: 2,
-}];
+pub const DEFINITIONS: &[DefinitionKind] = &[
+    DefinitionKind {
+        id: "view",
+        dir: "views",
+        file: "view.json",
+        writes: 3,
+        paused: 2,
+    },
+    DefinitionKind {
+        id: "merge-request",
+        dir: "merge-requests",
+        file: "merge-request.json",
+        writes: 1,
+        paused: 1,
+    },
+];
 
 /// The largest definition file that is defined, captured and restored.
 pub const MAX_DEFINITION_BYTES: u64 = 1 << 20;
@@ -911,7 +920,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("quota.json", 1),
     ds("changelog.json", 1),
     ds("history.json", 3),
-    ds("branches.json", 7),
+    ds("branches.json", 8),
     ds("branch.json", 2),
     ds("queries.json", 2),
     ds("mappings.json", 1),
@@ -939,6 +948,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("temporal.json", 1),
     ds("paths.json", 1),
     ds("forms.json", 1),
+    ds("gate.json", 1),
     // Git ref sync remotes and webhooks (`sparkles-server`'s `git_sync`, F25 Phase 3)
     named(ds("git-sync.json", 1), "formatVersion"),
     // the import map of the ontology editor (spec U12, import resolution)
@@ -959,6 +969,7 @@ pub const SETTINGS: &[SettingsFile] = &[
     ),
     // Format 2 pauses legacy views. Format 3 carries its own optional pause.
     ds("view.json", 3),
+    ds("merge-request.json", 1),
     named(ds("graphrag/state.json", 3), "version"),
     named(ds("graphrag/ledger.json", 1), "version"),
     // the data directory

@@ -658,18 +658,7 @@ pub(super) fn run(
         let Some(holder) = holder else {
             continue;
         };
-        let info = facts.info(std::slice::from_ref(&holder));
-        let mut prelude = String::new();
-        for (label, ns) in document_prefixes.iter().chain(&info.prefixes) {
-            if writable(label, ns) {
-                prelude.push_str(&format!("PREFIX {label}: <{ns}>\n"));
-            }
-        }
-        let mut prebound: Vec<String> = ["this", "shapesGraph", "currentShape", "value", "PATH"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        prebound.extend(info.params);
+        let (prelude, prebound) = context(facts, &holder, document_prefixes);
         let combined = format!("{prelude}{query}");
         let found = super::lint_embedded(&combined, out.opts, prebound)?;
         for d in found {
@@ -736,4 +725,62 @@ fn map_fix(fix: &Fix, site: &Site, prelude: &str, combined: &str) -> Option<Fix>
         title: fix.title.clone(),
         edits,
     })
+}
+
+fn context(
+    facts: &Facts,
+    holder: &Node,
+    document_prefixes: &[(String, String)],
+) -> (String, Vec<String>) {
+    let info = facts.info(std::slice::from_ref(holder));
+    let mut prelude = String::new();
+    for (label, ns) in document_prefixes.iter().chain(&info.prefixes) {
+        if writable(label, ns) {
+            prelude.push_str(&format!("PREFIX {label}: <{ns}>\n"));
+        }
+    }
+    let mut prebound: Vec<String> = ["this", "shapesGraph", "currentShape", "value", "PATH"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    prebound.extend(info.params);
+    (prelude, prebound)
+}
+
+/// Lint the SELECT and ASK strings in a shapes graph. Each query uses its own
+/// SHACL prefixes and prebound variables. Positions refer to the literal text.
+pub fn lint_shapes(
+    quads: &[Quad],
+    opts: &super::LintOptions,
+    mut visit: impl FnMut(&Quad, &[super::Diagnostic]) -> bool,
+) -> Result<(), LintError> {
+    let facts = Facts::new(quads, opts.deadline)?;
+    for q in quads {
+        if !matches!(
+            q.predicate.as_str().strip_prefix(SH),
+            Some("select" | "ask")
+        ) {
+            continue;
+        }
+        let Some(text) = query_text(&q.object) else {
+            continue;
+        };
+        super::out_of_time(opts.deadline)?;
+        let (prelude, prebound) = context(&facts, &(q.graph_name.clone(), q.subject.clone()), &[]);
+        let mut found = super::lint_embedded(&format!("{prelude}{text}"), opts, prebound)?;
+        found.retain_mut(|d| {
+            if d.start < prelude.len() {
+                return false;
+            }
+            d.start -= prelude.len();
+            d.end = d.end.saturating_sub(prelude.len());
+            d.fix = None;
+            true
+        });
+        super::locate(text, &mut found, opts.deadline)?;
+        if !visit(q, &found) {
+            break;
+        }
+    }
+    Ok(())
 }

@@ -1086,6 +1086,37 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
         )
         .await;
     assert!(code.is_success(), "{code} {j}");
+    let before = s.head("main");
+    let (code, preview) = s
+        .call("GET", "/$/merge/ds?source=work", "ed", J::Null)
+        .await;
+    assert_eq!(code, StatusCode::OK, "{preview}");
+    assert_eq!(preview["gate"]["passed"], false, "{preview}");
+    let ds = s.st.get("ds").unwrap();
+    let limits = &sparkles_runtime::settings::gate::GATE;
+    sparkles_runtime::settings::store_runtime(&s.st, &ds, limits, &json!({"gateReportBytes":1}))
+        .unwrap();
+    let (code, bounded) = s
+        .call("GET", "/$/merge/ds?source=work", "ed", J::Null)
+        .await;
+    assert!(
+        code.is_client_error() || code.is_server_error(),
+        "{code} {bounded}"
+    );
+    assert_eq!(bounded["budget"], "result-bytes", "{bounded}");
+    assert_eq!(bounded["limit"], 1);
+    sparkles_runtime::settings::store_runtime(&s.st, &ds, limits, &json!({})).unwrap();
+    let (code, proposal) = s
+        .call(
+            "POST",
+            "/$/merge-requests/ds",
+            "ed",
+            json!({"title":"Bad","source":"work"}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::CREATED, "{proposal}");
+    assert_eq!(proposal["gate"]["passed"], false, "{proposal}");
+    assert_eq!(s.head("main"), before);
     let (code, j) = s
         .call(
             "POST",
@@ -1135,3 +1166,85 @@ async fn a_change_request_merge_meets_the_branchs_gate_suites() {
 mod tests_r2;
 #[path = "tests_r3.rs"]
 mod tests_r3;
+
+#[tokio::test]
+async fn protected_merge_requests_bind_the_approval_and_check_branch_access() {
+    let s = server();
+    let path = "/$/merge-requests/ds";
+    s.edit("ed", "dev", "urn:New").await;
+    let create = json!({"title":"Class","source":"dev","review":true});
+    assert_eq!(
+        s.call("POST", path, "reader", create.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (code, r) = s.call("POST", path, "ed", create).await;
+    assert_eq!(code, StatusCode::CREATED, "{r}");
+    let item = format!("{path}/{}", r["id"].as_str().unwrap());
+    let reviews = format!("{item}/reviews");
+    let publish = format!("{item}/merge");
+    assert_eq!(
+        s.call("GET", &item, "mainr", J::Null).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        s.call("GET", path, "mainr", J::Null).await.1["requests"],
+        json!([])
+    );
+    let approve = json!({"revision":1,"verdict":"approve"});
+    for user in ["ed", "reader"] {
+        assert_eq!(
+            s.call("POST", &reviews, user, approve.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let (code, r) = s.call("POST", &reviews, "rev", approve.clone()).await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    assert_eq!(r["status"], "approved");
+    assert_eq!(
+        s.call("POST", &reviews, "rev", approve).await.0,
+        StatusCode::CONFLICT
+    );
+    let (code, r) = s.call("POST", &publish, "ed", json!({"revision":2})).await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let r = s.call("GET", &item, "ed", J::Null).await.1;
+    assert_eq!(r["status"], "merged", "{r}");
+    assert_eq!(r["commit"], s.head("main"));
+    assert_eq!(r["reviews"][0]["by"], "user:rev");
+}
+
+#[tokio::test]
+async fn merge_requests_refuse_a_new_source_head() {
+    let s = server();
+    s.edit("ed", "dev", "urn:New").await;
+    let (_, r) = s
+        .call(
+            "POST",
+            "/$/merge-requests/ds",
+            "ed",
+            json!({"title":"Class","source":"dev","review":true}),
+        )
+        .await;
+    let path = format!("/$/merge-requests/ds/{}", r["id"].as_str().unwrap());
+    let (code, r) = s
+        .call(
+            "POST",
+            &format!("{path}/reviews"),
+            "rev",
+            json!({"revision":1,"verdict":"approve"}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let before = s.head("main");
+    s.edit("ed", "dev", "urn:Newer").await;
+    let (code, r) = s
+        .call(
+            "POST",
+            &format!("{path}/merge"),
+            "rev",
+            json!({"revision":2}),
+        )
+        .await;
+    assert!(code.is_client_error(), "{code} {r}");
+    assert_eq!(s.head("main"), before);
+    assert_eq!(s.call("GET", &path, "rev", J::Null).await.1["stale"], true);
+}

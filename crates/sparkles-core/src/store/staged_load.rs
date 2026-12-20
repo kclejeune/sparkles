@@ -479,6 +479,9 @@ impl StageEncoder {
         };
         let g = match &q.graph_name {
             GraphName::DefaultGraph => Id::DEFAULT_GRAPH,
+            GraphName::NamedNode(n) if crate::managed::builtin(n.as_str()) => {
+                return Err(crate::managed::protected(n.as_str()));
+            }
             GraphName::NamedNode(n) => self.intern_key(&id::iri_key(n.as_str()))?,
             GraphName::BlankNode(b) => self.intern_scoped(&Term::BlankNode(b.clone()), labels)?,
         };
