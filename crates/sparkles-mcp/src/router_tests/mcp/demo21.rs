@@ -6065,3 +6065,402 @@ async fn demo21_r7_p2_1_stored_query_watch_detects_double_rdfs_replacement_at_sa
         "settled post-noop state must resume hitting the same-head cursor shortcut"
     );
 }
+
+const CORE: &str = include_str!("../../../../../testsuite/memory/demo21-core.json");
+
+#[tokio::test(flavor = "multi_thread")]
+async fn demo21_e4_template_review_and_visibility() {
+    let s = demo_server(vec!["--mcp-allow-update"]);
+    let pack: J = serde_json::from_str(CORE).unwrap();
+    let admin = "reviewer-claire";
+    let worker = "agent-ingester";
+    let reader = "public-agent";
+    mcp_ok(&s, admin, "sparql_update", json!({"update":pack["setup"]})).await;
+    mcp_ok(&s, admin, "sparql_update", json!({"update":r#"INSERT DATA {
+        GRAPH <urn:e4:hidden> { <urn:e4:aaa> <http://www.w3.org/2000/01/rdf-schema#label> "Ledger rollout" ;
+            <urn:e4:secret> <urn:e4:ledger> . }
+    }"#})).await;
+    for (name, route, arg) in [
+        ("link_entities", "link", &pack["link"]),
+        ("shape_template", "template", &pack["template"]),
+    ] {
+        let mcp = mcp_ok(&s, reader, name, arg.clone()).await;
+        let http = http_json(
+            &s,
+            "POST",
+            &format!("/{DS}/memory/{route}"),
+            reader,
+            Some(arg),
+        )
+        .await;
+        assert_eq!(http.status, StatusCode::OK, "{}", http.text());
+        assert_eq!(http.json(), mcp);
+        assert!(!mcp.to_string().contains("urn:e4:aaa"));
+        if name == "link_entities" {
+            assert_eq!(mcp["mentions"][0]["verdict"], "exact");
+            assert!(
+                mcp["mentions"][0]["candidates"][0]["iri"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ledger")
+            );
+        }
+    }
+    for graph in ["urn:e4:hidden", "urn:e4:absent"] {
+        let err = mcp_call(&s, reader, "shape_template", json!({"shapesGraph":graph})).await;
+        assert_eq!(tool_error(&err), "template-unavailable", "{err}");
+    }
+    let catalog = mcp_ok(
+        &s,
+        reader,
+        "shape_template",
+        json!({"shapesGraph":G_SHAPES}),
+    )
+    .await;
+    assert!(
+        catalog["classes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("urn:x-sparkles:demo:agent-memory:vocab#Service"))
+    );
+    let example = mcp_ok(
+        &s,
+        reader,
+        "shape_template",
+        json!({"shapesGraph":G_SHAPES, "class":"urn:x-sparkles:demo:agent-memory:vocab#Service"}),
+    )
+    .await;
+    assert_eq!(example["example"]["dryRun"], true);
+    assert_eq!(example["schema"]["properties"]["facts"]["type"], "array");
+    for values in [
+        json!({}),
+        json!({"urn:e4:instruction":["42"]}),
+        json!({"urn:e4:instruction":["\"a\"","\"b\""]}),
+        json!({"urn:e4:other":["\"a\""]}),
+    ] {
+        let mut invalid = pack["template"].clone();
+        invalid["values"] = values;
+        let err = mcp_call(&s, worker, "shape_template", invalid).await;
+        assert_eq!(tool_error(&err), "bad-argument", "{err}");
+    }
+    let settings = http_json(
+        &s,
+        "PUT",
+        &format!("/$/memory/{DS}"),
+        admin,
+        Some(&json!({
+            "agents":{"agent-ingester":{"conversationFacts":"review"}}
+        })),
+    )
+    .await;
+    assert_eq!(settings.status, StatusCode::OK, "{}", settings.text());
+    let before = head(&s, DS);
+    let mut draft =
+        mcp_ok(&s, worker, "shape_template", pack["template"].clone()).await["assertion"].take();
+    assert!(
+        draft["facts"]
+            .as_array()
+            .unwrap()
+            .contains(&pack["expected"])
+    );
+    draft["idempotencyKey"] = pack["key"].clone();
+    let preview = mcp_ok(&s, worker, "assert_facts", draft.clone()).await;
+    assert_eq!(preview["committed"], false, "{preview}");
+    draft["dryRun"] = false.into();
+    draft["ifHead"] = preview["head"].clone();
+    let held = mcp_ok(&s, worker, "assert_facts", draft.clone()).await;
+    assert_eq!(held["committed"], true, "{held}");
+    assert_eq!(held["activity"], preview["activity"]);
+    let retry = http_json(&s, "POST", &format!("/{DS}/facts"), worker, Some(&draft))
+        .await
+        .json();
+    assert_eq!(retry["alreadyApplied"], true, "{retry}");
+    assert_eq!(held["activity"], retry["activity"]);
+    let branch = held["branch"].as_str().unwrap();
+    mcp_ok(
+        &s,
+        worker,
+        "handoff_branch",
+        json!({"name":branch,"to":["user:reviewer-claire"]}),
+    )
+    .await;
+    let mut recall = pack["recall"].clone();
+    recall["branch"] = branch.into();
+    let pending = http_json(&s, "POST", &format!("/{DS}/recall"), admin, Some(&recall))
+        .await
+        .json();
+    assert!(
+        pending["entities"]
+            .to_string()
+            .contains("Review deployment"),
+        "{pending}"
+    );
+    for dry_run in [true, false] {
+        let args = json!({"source":branch, "dryRun":dry_run,
+            "expect":{"source":held["commit"],"target":before}});
+        let denied = mcp_call(&s, worker, "merge_branch", args.clone()).await;
+        assert_eq!(tool_error(&denied), "forbidden", "{denied}");
+        let denied = http_json(&s, "POST", &format!("/$/merge/{DS}"), worker, Some(&args)).await;
+        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.text());
+        assert_eq!(head(&s, DS), before);
+    }
+    let preview = mcp_ok(
+        &s,
+        admin,
+        "merge_branch",
+        json!({"source":branch,"dryRun":true}),
+    )
+    .await;
+    let approved = mcp_ok(
+        &s,
+        admin,
+        "merge_branch",
+        json!({"source":branch,"dryRun":false,"expect":preview["expect"]}),
+    )
+    .await;
+    assert_eq!(approved["committed"], true, "{approved}");
+    let accepted = http_json(
+        &s,
+        "POST",
+        &format!("/{DS}/recall"),
+        admin,
+        Some(&pack["recall"]),
+    )
+    .await
+    .json();
+    assert!(
+        accepted["citations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["reifier"].is_string())
+    );
+    assert!(
+        accepted["entities"]
+            .to_string()
+            .contains("Review deployment")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn demo21_e4_composites_and_scratch_history() {
+    let s = demo_server(vec!["--mcp-allow-update"]);
+    let user = "reviewer-claire";
+    let insert = r#"INSERT DATA {
+        <urn:e4:a> <urn:e4:next> <urn:e4:b> ; <urn:e4:vec> "[1,0]"^^<urn:x-sparkles:vector> .
+        <urn:e4:b> <urn:e4:next> <urn:e4:c> ; <urn:e4:vec> "[0.8,0.2]"^^<urn:x-sparkles:vector> .
+        GRAPH <urn:e4:hidden> { <urn:e4:a> <urn:e4:secret> <urn:e4:c> }
+    }"#;
+    mcp_ok(&s, user, "sparql_update", json!({"update":insert})).await;
+    let at = head(&s, DS);
+    let impact = mcp_ok(
+        &s,
+        user,
+        "impact_analysis",
+        json!({"source":"urn:e4:a","predicates":["urn:e4:next"]}),
+    )
+    .await;
+    assert_eq!(impact["commit"], at);
+    assert!(
+        !impact["reachability"]["rows"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{impact}"
+    );
+    let hits = mcp_ok(
+        &s,
+        user,
+        "recommend",
+        json!({"source":"urn:e4:a","vectorPredicate":"urn:e4:vec"}),
+    )
+    .await;
+    assert_eq!(
+        hits["recommendations"][0]["connection"]["paths"][0]["length"], 1,
+        "{hits}"
+    );
+    let request = json!({"source":"urn:e4:a","target":"urn:e4:c"});
+    let original = mcp_ok(&s, user, "explain_path", request.clone()).await;
+    assert_eq!(original["forward"]["paths"][0]["length"], 2, "{original}");
+    let mut hidden = request.clone();
+    hidden["graph"] = "urn:e4:hidden".into();
+    let restricted = mcp_ok(&s, "public-agent", "explain_path", hidden.clone()).await;
+    assert!(
+        !restricted.to_string().contains("urn:e4:secret"),
+        "{restricted}"
+    );
+    assert_eq!(restricted["forward"]["paths"], json!([]));
+    assert_eq!(
+        mcp_ok(&s, user, "explain_path", hidden).await["forward"]["paths"][0]["length"],
+        1
+    );
+    mcp_ok(&s, user, "create_branch", json!({"name":"e4-trial"})).await;
+    mcp_ok(
+        &s,
+        user,
+        "sparql_update",
+        json!({"branch":"e4-trial","update":"INSERT DATA { <urn:e4:a> <urn:e4:next> <urn:e4:c> }"}),
+    )
+    .await;
+    let mut trial = request.clone();
+    trial["branch"] = "e4-trial".into();
+    assert_eq!(
+        mcp_ok(&s, user, "explain_path", trial).await["forward"]["paths"][0]["length"],
+        1
+    );
+    mcp_ok(
+        &s,
+        user,
+        "delete_branch",
+        json!({"name":"e4-trial","force":true}),
+    )
+    .await;
+    let mut historical = request;
+    historical["atCommit"] = at.into();
+    assert_eq!(mcp_ok(&s, user, "explain_path", historical).await, original);
+}
+
+// Fixed release boundaries make failures reproducible independently of wall time.
+#[tokio::test(flavor = "multi_thread")]
+async fn demo21_e4_release_replay() {
+    let s = demo_server(vec!["--mcp-allow-update"]);
+    let user = "reviewer-claire";
+    let pack: J = serde_json::from_str(CORE).unwrap();
+    mcp_ok(&s, user, "sparql_update", json!({"update":pack["setup"]})).await;
+    let graph = "urn:e4:episodes";
+    let fact = |i: usize, text: &str| {
+        json!({
+            "s":format!("<urn:e4:episode:{i}>"),"p":"<urn:e4:instruction>",
+            "o":format!("\"{text} {i}\""),"quote":format!("{text} {i}")
+        })
+    };
+    for release in 0..12 {
+        let episodes = release * 200 / 12..(release + 1) * 200 / 12;
+        let changes = release * 30 / 12..(release + 1) * 30 / 12;
+        let mut update = format!(
+            "PREFIX sh: <http://www.w3.org/ns/shacl#> INSERT DATA {{ GRAPH <{G_ENTITIES}> {{"
+        );
+        for i in episodes.clone() {
+            update.push_str(&format!(
+                "<urn:e4:episode:{i}> a <urn:e4:Project> ; <urn:e4:release> {release} . "
+            ));
+        }
+        for i in changes {
+            update.push_str(&format!(
+                "<urn:e4:Shape> sh:property [ sh:path <urn:e4:field:{i}> ; sh:maxCount 1 ] . "
+            ));
+        }
+        update.push_str("} }");
+        mcp_ok(&s, user, "sparql_update", json!({"update":update})).await;
+        let draft = mcp_ok(&s, user, "shape_template", pack["template"].clone()).await;
+        assert_eq!(
+            draft["constraints"]["properties"].as_array().unwrap().len(),
+            1 + (release + 1) * 30 / 12
+        );
+        let batch = json!({"graph":graph,"facts":episodes.map(|i| fact(i,"publish")).collect::<Vec<_>>(),
+            "idempotencyKey":format!("demo21-release-{release}")});
+        let receipt = mcp_ok(&s, user, "assert_facts", batch.clone()).await;
+        let retry = mcp_ok(&s, user, "assert_facts", batch).await;
+        assert_eq!(retry["activity"], receipt["activity"]);
+        assert_eq!(retry["alreadyApplied"], true);
+    }
+    let original = head(&s, DS);
+    let corrections: Vec<_> = (0..20)
+        .map(|i| {
+            let mut f = fact(i, "hold");
+            f["mode"] = "replace".into();
+            f
+        })
+        .collect();
+    let revised = mcp_ok(
+        &s,
+        user,
+        "assert_facts",
+        json!({
+            "graph":graph, "facts":corrections,"idempotencyKey":"demo21-correct"
+        }),
+    )
+    .await;
+    assert_eq!(revised["superseded"].as_array().unwrap().len(), 20);
+    let withdrawn = mcp_ok(&s, user, "assert_facts", json!({
+        "graph":graph,"idempotencyKey":"demo21-withdraw",
+        "retract":[{"graph":graph,"s":"<urn:e4:episode:0>","p":"<urn:e4:instruction>","o":"\"hold 0\""}]
+    })).await;
+    assert_eq!(withdrawn["retracted"].as_array().unwrap().len(), 1);
+    for (commit, expected, excluded) in [
+        (original, "publish 0", "hold 1"),
+        (head(&s, DS), "hold 1", "hold 0"),
+    ] {
+        let request = json!({"seeds":["urn:e4:episode:0","urn:e4:episode:1"],"hops":0,"graphs":[graph],"atCommit":commit});
+        let recalled = http_json(&s, "POST", &format!("/{DS}/recall"), user, Some(&request))
+            .await
+            .json();
+        assert_eq!(recalled["commit"], commit, "{recalled}");
+        let entities = recalled["entities"].to_string();
+        assert!(
+            entities.contains(expected) && !entities.contains(excluded),
+            "{recalled}"
+        );
+        assert!(
+            recalled["citations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["reifier"].is_string())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn demo21_e4_triple_protections_apply_before_composition() {
+    let user = "restricted-reader";
+    let s = build(Fixture {
+        mcp: Some(vec![]),
+        extra: format!(
+            r#"
+[[protections]]
+name = "private-properties"
+dataset = "{DS}"
+predicates = ["urn:e4:secret", "http://www.w3.org/ns/shacl#minCount"]
+
+[[users]]
+name = "{user}"
+password = "{}"
+datasets = {{ "{DS}" = "read" }}
+"#,
+            hash_password_with(&format!("{user}-pw"), 8, 1, 1).unwrap()
+        ),
+        ..Default::default()
+    });
+    let ds = s.state.attach(DS, DbType::Memory, None).unwrap();
+    let data = r#"
+        @prefix sh: <http://www.w3.org/ns/shacl#> .
+        <urn:e4:a> <urn:e4:next> <urn:e4:b> ; <urn:e4:secret> <urn:e4:c>, <urn:e4:hidden> .
+        <urn:e4:b> <urn:e4:next> <urn:e4:c> .
+        <urn:e4:Shape> a sh:NodeShape ; sh:targetClass <urn:e4:Project> ;
+            sh:property [ sh:path <urn:e4:instruction> ; sh:minCount 1 ] .
+    "#;
+    ds.store
+        .load(&[Source::from_bytes(
+            data.as_bytes().to_vec(),
+            oxrdfio::RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let explanation = mcp_ok(
+        &s,
+        user,
+        "explain_path",
+        json!({"source":"urn:e4:a","target":"urn:e4:c"}),
+    )
+    .await;
+    assert_eq!(
+        explanation["forward"]["paths"][0]["length"], 2,
+        "{explanation}"
+    );
+    let impact = mcp_ok(&s, user, "impact_analysis", json!({"source":"urn:e4:a"})).await;
+    assert!(!impact.to_string().contains("urn:e4:hidden"), "{impact}");
+    assert!(!impact.to_string().contains("urn:e4:secret"), "{impact}");
+    let hidden = mcp_call(&s, user, "shape_template", json!({"shapesGraph":"default"})).await;
+    assert_eq!(tool_error(&hidden), "template-unavailable", "{hidden}");
+}

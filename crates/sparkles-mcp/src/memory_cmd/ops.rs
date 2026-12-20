@@ -338,6 +338,8 @@ pub fn dispatch(
         } => sources(&env, harness, project, needs_extraction, deleted),
         MemoryCmd::Status { project, harness } => status(&env, project, harness),
         MemoryCmd::Brief { .. } => unreachable!("handled before reading settings"),
+        MemoryCmd::Link { file } => memory_read(&env, "memory/link", Some(file)),
+        MemoryCmd::Template { file } => memory_read(&env, "memory/template", file),
         MemoryCmd::Recall {
             text,
             seeds,
@@ -377,6 +379,9 @@ pub fn dispatch(
                 };
             }
             let conn = env.connect()?;
+            if let Some(branch) = &env.common.branch {
+                a["branch"] = branch.clone().into();
+            }
             let j = conn.tool("recall", &a)?;
             env.out(&j, || render_recall(&j));
             Ok(0)
@@ -2352,6 +2357,26 @@ fn render_recall(j: &Value) -> String {
     } else {
         t.trim_end().to_string()
     }
+}
+
+fn memory_read(env: &Env, route: &str, file: Option<PathBuf>) -> Result<i32, CmdError> {
+    let mut args = match file {
+        Some(path) => serde_json::from_str::<Value>(&read_input(&path)?)
+            .map_err(|e| CmdError::error("parse", e.to_string()))?,
+        None => json!({}),
+    };
+    if !args.is_object() || args.get("dataset").is_some() {
+        return Err(CmdError::usage("expected a JSON object without dataset"));
+    }
+    if let Some(b) = &env.common.branch {
+        if args.get("branch").is_some_and(|branch| branch != b) {
+            return Err(CmdError::usage("--branch conflicts with the request file"));
+        }
+        args["branch"] = b.clone().into();
+    }
+    let result = env.connect()?.tool(route, &args)?;
+    env.out(&result, || result.to_string());
+    Ok(0)
 }
 
 fn read_input(path: &Path) -> Result<String, CmdError> {

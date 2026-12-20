@@ -58,6 +58,9 @@ pub fn engine(py: Python<'_>, e: sparkles::Error) -> PyErr {
     }
     let busy = matches!(e, E::WriterBusy);
     let class = match e {
+        E::Component(ref c) if c.component == "memory" => {
+            sparkles_mcp::mcp::embedded::error_class(c)
+        }
         E::Io(io) => return PyErr::from(io),
         E::SparqlSyntax(_) => "SparqlSyntaxError",
         E::RdfParse(_) => "RdfSyntaxError",

@@ -18,7 +18,7 @@ pub use assert::{date_time, now_ms, principal_iri};
 mod brief;
 pub mod check;
 mod diagnose;
-mod evidence_budget;
+pub(super) mod evidence_budget;
 pub mod inbox;
 pub mod ingest;
 pub mod link;

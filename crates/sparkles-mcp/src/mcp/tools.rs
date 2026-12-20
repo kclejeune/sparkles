@@ -60,13 +60,14 @@ pub fn run(
     }
     // the tools that change a review inbox count it again when they succeed (never on dryRun)
     let dry_run = args.get("dryRun") == Some(&Value::Bool(true));
-    let inbox = (!dry_run && INBOX_TOOLS.contains(&name)).then(|| {
+    let inbox = (server.embedded.is_none() && !dry_run && INBOX_TOOLS.contains(&name)).then(|| {
         args.get("dataset")
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    let bound_evidence =
-        name == "link_entities" && args.get("evidence") == Some(&Value::Bool(true));
+    let bound_evidence = super::composite::NAMES.contains(&name)
+        || name == "shape_template"
+        || name == "link_entities" && args.get("evidence") == Some(&Value::Bool(true));
     let out = if name == "assert_facts" {
         t.assert_facts_with_binding(args, held.as_ref().map(|r| &r.binding))
     } else {
@@ -172,6 +173,9 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
         "sparql_query" => t.sparql_query(args),
         "explain_query" => t.explain_query(args),
         "describe_resource" => t.describe_resource(args),
+        #[cfg(feature = "shacl")]
+        "shape_template" => t.shape_template(args),
+        "impact_analysis" | "recommend" | "explain_path" => t.composite(name, args),
         "find_paths" => t.find_paths(args),
         "graph_algorithm" => t.graph_algorithm(args),
         "list_commits" => t.list_commits(args),
@@ -731,7 +735,7 @@ impl Tools<'_> {
         Ok(self.read_pin(ds, at_commit, at, deadline)?.snap)
     }
 
-    fn read_pin(
+    pub(super) fn read_pin(
         &self,
         ds: &Arc<Dataset>,
         at_commit: Option<u64>,
@@ -877,7 +881,7 @@ impl Tools<'_> {
         }
         // the dataset's query defaults (RDFS on read, the inferred overlay and DESCRIBE),
         // as over HTTP
-        let dataset = self.server.state.datasets().get(ds).cloned();
+        let dataset = self.server.tool_datasets().get(ds).cloned();
         let mut defaults = dataset
             .as_ref()
             .map(|d| d.dataset.query_options())

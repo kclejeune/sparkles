@@ -30,6 +30,22 @@ pub(super) fn assist(p: &mut Paths) {
         "DiagnoseRequest",
         "Diagnosis",
     ));
+    p.add(tool(
+        "/{ds}/memory/link",
+        "linkEntities",
+        "Link mentions to visible entities",
+        "Runs link_entities with the caller's graph and triple permissions before ranking.",
+        "LinkEntitiesRequest",
+        "LinkEntitiesResult",
+    ));
+    p.add(tool(
+        "/{ds}/memory/template",
+        "shapeTemplate",
+        "Prepare an assertion from SHACL shapes",
+        "Lists target classes or returns a schema and an example or filled draft for assert_facts. This operation writes nothing.",
+        "ShapeTemplateRequest",
+        "ShapeTemplateResult",
+    ));
     p.add(
         tool(
             "/{ds}/recall",

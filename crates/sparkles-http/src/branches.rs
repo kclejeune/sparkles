@@ -1961,12 +1961,7 @@ pub async fn execute(
                 ));
             }
             if let Some(s) = &live_scratch
-                && let Some(q) = &s.review_queue
-                && q.kind == "sparqlUpdates"
-                && q.target == MAIN
-                && !check_p.is_local()
-                && (s.creator == check_p.id()
-                    || sparkles_runtime::assist::principal_matches_agent_key(&check_p, &q.agent))
+                && sparkles_runtime::assist::is_own_review_queue(&check_p, s)
             {
                 return Err(Error::NotPermitted(
                     "another reviewer must approve and merge this review queue into main".into(),

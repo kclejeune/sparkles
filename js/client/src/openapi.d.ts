@@ -4779,6 +4779,36 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/{ds}/memory/link": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Link mentions to visible entities
+         * @description Runs link_entities with the caller's graph and triple permissions before ranking.
+         */
+        post: operations["linkEntities"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/{ds}/memory/template": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Prepare an assertion from SHACL shapes
+         * @description Lists target classes or returns a schema and an example or filled draft for assert_facts. This operation writes nothing.
+         */
+        post: operations["shapeTemplate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/{ds}/patch": {
         parameters: EmptyParameters;
         get?: never;
@@ -10320,6 +10350,55 @@ export interface components {
             timeoutSeconds?: number;
             updateTimeoutSeconds?: number;
         };
+        /** @description Arguments of link_entities on this dataset. */
+        LinkEntitiesRequest: {
+            /** @description A commit number, `commit:N`, `time:<RFC 3339>`, `snapshot:<name>` or `head`. */
+            at?: number | string;
+            /** @description Read the snapshot of this commit. */
+            atCommit?: number;
+            branch?: string;
+            evidence?: boolean;
+            graphs?: string[];
+            k?: number;
+            labelPredicates?: string[];
+            mentions: {
+                context?: string;
+                text: string;
+                types?: string[];
+            }[];
+            popularity?: boolean;
+            /** @description Include materialized inferences (default: true when the dataset has them). */
+            reasoning?: boolean;
+            /** @description At most the server's query timeout. 30 by default. */
+            timeoutSeconds?: number;
+            vectors?: boolean;
+        };
+        /** @description Ranked visible candidates for each mention. */
+        LinkEntitiesResult: {
+            branch?: string;
+            commit: number;
+            dataset: string;
+            mentions: {
+                candidates: {
+                    [key: string]: unknown;
+                }[];
+                /** @description Versioned search completeness evidence. */
+                evidence?: {
+                    [key: string]: unknown;
+                };
+                text: string;
+                /** @enum {string} */
+                verdict: "exact" | "ambiguous" | "candidates" | "none";
+            }[];
+            /** @description Prefixes of compact terms. */
+            prefixes: {
+                [key: string]: unknown;
+            };
+            search: {
+                text: boolean;
+                vector: boolean;
+            };
+        };
         Lit: {
             lang?: string;
             value: string;
@@ -12806,6 +12885,7 @@ export interface components {
             at?: number | string;
             /** @description Read the snapshot of this commit. */
             atCommit?: number;
+            branch?: string;
             /** @description Add the GraphRAG community report of each seed's community. */
             communities?: boolean;
             /** @description The level of those communities, 0 being the coarsest. The finest by default. */
@@ -14091,6 +14171,37 @@ export interface components {
             serverKinds: string[];
             /** @description Declared names that match no dataset. Their entries apply when such a dataset is created. */
             unmatched: string[];
+        };
+        /** @description Omit class for the catalog. Supply subject, graph and values for a draft. */
+        ShapeTemplateRequest: {
+            branch?: string;
+            class?: string;
+            graph?: string;
+            shapesGraph?: string;
+            subject?: string;
+            timeoutSeconds?: number;
+            /** @description Predicate IRIs mapped to arrays of RDF term strings. */
+            values?: {
+                [key: string]: unknown;
+            };
+        };
+        /** @description A visible class catalog or an assertion template. */
+        ShapeTemplateResult: {
+            assertion?: components["schemas"]["AssertFactsRequest"];
+            branch?: string;
+            class?: string;
+            classes?: string[];
+            commit: number;
+            /** @description SHACL class constraints. */
+            constraints?: {
+                [key: string]: unknown;
+            };
+            dataset: string;
+            example?: components["schemas"]["AssertFactsRequest"];
+            /** @description JSON Schema for assert_facts. */
+            schema?: {
+                [key: string]: unknown;
+            };
         };
         /** @description A ShEx validation result, in shape-map order. */
         ShexReport: {
@@ -33449,6 +33560,72 @@ export interface operations {
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
             422: components["responses"]["Unprocessable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    linkEntities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkEntitiesRequest"];
+            };
+        };
+        responses: {
+            /** @description The result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkEntitiesResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            default: components["responses"]["Error"];
+        };
+    };
+    shapeTemplate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ShapeTemplateRequest"];
+            };
+        };
+        responses: {
+            /** @description The result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShapeTemplateResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
             default: components["responses"]["Error"];
         };
     };

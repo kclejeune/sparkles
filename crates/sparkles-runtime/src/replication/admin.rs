@@ -643,6 +643,8 @@ fn is_dataset_read_route(
         | "/{ds}/shex"
         | "/{ds}/check"
         | "/{ds}/recall"
+        | "/{ds}/memory/link"
+        | "/{ds}/memory/template"
         | "/{ds}/sparql/diff"
         | "/{ds}/sparql/diagnose"
         | "/{ds}/sparql/explain"

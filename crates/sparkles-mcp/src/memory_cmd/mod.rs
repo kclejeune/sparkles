@@ -263,6 +263,18 @@ pub enum MemoryCmd {
         #[arg(long, value_name = "FILE", conflicts_with = "hook")]
         write: Option<PathBuf>,
     },
+    /// Link mentions using link_entities JSON arguments, without dataset
+    Link {
+        /// JSON request file, or - for stdin
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// List shape templates or prepare an assert_facts preview from shape_template JSON
+    Template {
+        /// JSON request file, or - for stdin. Omit to list the guard's classes
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
     /// Run recall and print its text
     Recall {
         text: Option<String>,

@@ -18,9 +18,11 @@ pub mod branches;
 mod bridge;
 mod catalog;
 mod complete;
+mod composite;
 mod context;
 mod draft;
 mod elicit;
+pub mod embedded;
 pub mod errors;
 mod evidence;
 pub mod explain;
@@ -31,6 +33,8 @@ mod graphql;
 mod input;
 #[cfg(feature = "fmt")]
 mod lint;
+#[cfg(feature = "shacl")]
+mod template;
 #[cfg(feature = "graphql")]
 use graphql::graphql_on;
 
@@ -324,6 +328,7 @@ pub struct Shared {
 pub struct McpServer {
     pub state: Arc<AppState>,
     pub shared: Arc<Shared>,
+    embedded: Option<Arc<Dataset>>,
     // One in-flight Ask owns this snapshot independently of LRU pin eviction.
     ask_read: Option<Arc<AskRead>>,
 }
@@ -516,6 +521,18 @@ impl McpServer {
         let tools = schemas::tools(&cfg)
             .into_iter()
             .filter(|t| !cfg.disabled.contains(t.name))
+            .filter(|t| match t.name {
+                "impact_analysis" => {
+                    !cfg.disabled.contains("graph_algorithm")
+                        && !cfg.disabled.contains("find_paths")
+                }
+                "recommend" => {
+                    !cfg.disabled.contains("similar_entities")
+                        && !cfg.disabled.contains("find_paths")
+                }
+                "explain_path" => !cfg.disabled.contains("find_paths"),
+                _ => true,
+            })
             // a profile or a tool list narrows the set
             .filter(|t| cfg.only.as_ref().is_none_or(|only| only.contains(t.name)))
             // a read-only server never offers the write tools
@@ -525,6 +542,7 @@ impl McpServer {
             .collect();
         McpServer {
             state,
+            embedded: None,
             ask_read: None,
             shared: Arc::new(Shared {
                 slots: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
@@ -747,10 +765,16 @@ impl McpServer {
         })
     }
 
+    fn tool_datasets(&self) -> std::collections::BTreeMap<String, Arc<Dataset>> {
+        match &self.embedded {
+            Some(ds) => [(ds.name.clone(), ds.clone())].into(),
+            None => self.state.datasets(),
+        }
+    }
+
     /// The datasets `p` may read through MCP, in name order.
     pub fn visible(&self, p: &Principal) -> Vec<Arc<Dataset>> {
-        self.state
-            .datasets()
+        self.tool_datasets()
             .values()
             .filter(|ds| self.exposed(&ds.name) && p.can(&ds.name, Level::Read))
             .cloned()

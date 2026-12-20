@@ -23,6 +23,14 @@ pub struct ToolError {
     pub data: Option<Value>,
 }
 
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ToolError {}
+
 impl ToolError {
     pub fn new(code: impl Into<Box<str>>, status: u16, message: impl Into<String>) -> ToolError {
         ToolError {

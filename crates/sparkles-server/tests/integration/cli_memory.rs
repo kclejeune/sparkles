@@ -3359,3 +3359,84 @@ fn memory_setup_keeps_each_projects_codex_bridge_with_its_hooks() {
     assert_eq!(std::fs::read_to_string(config).unwrap(), first_config);
     assert_eq!(std::fs::read_to_string(hooks).unwrap(), first_hooks);
 }
+
+#[cfg(feature = "shacl")]
+#[test]
+fn demo21_e4_memory_local_replay() {
+    let f = Fixture::new();
+    let pack: Value = serde_json::from_str(include_str!(
+        "../../../../testsuite/memory/demo21-core.json"
+    ))
+    .unwrap();
+    let init = f
+        .cmd()
+        .args([
+            "update",
+            "--create",
+            "--loc",
+            "db",
+            pack["setup"].as_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", stderr(&init));
+    let run = |args: &[&str], input: &Value| {
+        let mut cmd = f.cmd();
+        cmd.args(["memory", "--loc", "db", "--json"]).args(args);
+        if !input.is_null() {
+            std::fs::write(f.project().join("request.json"), input.to_string()).unwrap();
+            cmd.args(["--file", "request.json"]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {} {}",
+            stdout(&output),
+            stderr(&output)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(
+        run(&["link"], &pack["link"])["mentions"][0]["verdict"],
+        "exact"
+    );
+    let mut draft = run(&["template"], &pack["template"])["assertion"].take();
+    assert!(
+        draft["facts"]
+            .as_array()
+            .unwrap()
+            .contains(&pack["expected"])
+    );
+    draft["idempotencyKey"] = pack["key"].clone();
+    let preview = run(&["assert"], &draft);
+    assert_eq!(preview["committed"], false);
+    draft["ifHead"] = preview["head"].clone();
+    draft["dryRun"] = false.into();
+    let receipt = run(&["assert"], &draft);
+    assert_eq!(receipt["committed"], true);
+    assert_eq!(receipt["activity"], preview["activity"]);
+    let replay = run(&["assert"], &draft);
+    assert_eq!(replay["alreadyApplied"], true);
+    assert_eq!(replay["activity"], receipt["activity"]);
+    let facts = run(
+        &[
+            "recall",
+            "--seed",
+            "urn:e4:ledger",
+            "--graph",
+            "urn:e4:session",
+            "--hops",
+            "0",
+        ],
+        &Value::Null,
+    );
+    assert_eq!(facts["commit"], receipt["commit"]);
+    assert!(facts["entities"].to_string().contains("Review deployment"));
+    assert!(
+        facts["citations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["reifier"].is_string())
+    );
+}

@@ -212,6 +212,8 @@ pub fn classify(
         | "/{ds}/explain"
         | "/{ds}/check"
         | "/{ds}/recall"
+        | "/{ds}/memory/link"
+        | "/{ds}/memory/template"
         | "/{ds}/claims/resolve"
         | "/{ds}/temporal/select"
         | "/{ds}/claims/identities"

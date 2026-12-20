@@ -232,8 +232,7 @@ impl McpServer {
     /// The datasets `p` may read on some branch, in name order.
     pub(super) fn visible_any_branch(&self, p: &Principal) -> Vec<Arc<Dataset>> {
         let unbranched = p.clone().on_branch(None);
-        self.state
-            .datasets()
+        self.tool_datasets()
             .values()
             .filter(|ds| {
                 let patterns = &self.shared.cfg.datasets;
@@ -279,6 +278,13 @@ impl McpServer {
         let main = self.main_dataset(p, name)?;
         if p.level(&main.name).is_none() {
             return Err(no_such_branch(b));
+        }
+        if self.embedded.is_some() {
+            return main
+                .dataset
+                .branch(b)
+                .map(|ds| super::embedded::wrap(ds, Some(&main)))
+                .map_err(|e| store_error(e, "branch"));
         }
         self.state
             .branch_dataset(&main, b)
@@ -856,15 +862,7 @@ impl Tools<'_> {
                         ));
                     }
                     if let Some(s) = &scratch
-                        && let Some(q) = &s.review_queue
-                        && q.kind == "sparqlUpdates"
-                        && q.target == MAIN
-                        && !check_principal.is_local()
-                        && (s.creator == check_principal.id()
-                            || crate::assist::principal_matches_agent_key(
-                                &check_principal,
-                                &q.agent,
-                            ))
+                        && crate::assist::is_own_review_queue(&check_principal, s)
                     {
                         return Err(Error::NotPermitted(
                             "another reviewer must approve and merge this review queue into main"

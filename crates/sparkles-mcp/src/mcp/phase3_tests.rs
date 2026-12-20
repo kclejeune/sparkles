@@ -1182,3 +1182,54 @@ async fn the_reasoning_line_fits_max_bytes() {
         assert!(t.contains("demand; derived="), "{t}");
     }
 }
+
+#[test]
+fn demo21_e4_profile_cancellation_and_result_budget() {
+    let disabled = server_with(
+        &[],
+        McpConfig {
+            disabled: ["find_paths".to_string()].into(),
+            ..Default::default()
+        },
+    );
+    for name in crate::mcp::composite::NAMES {
+        assert!(!disabled.offers(name));
+    }
+    let server = server_with(
+        &[("t", &[CHAIN])],
+        McpConfig {
+            only: Some(["explain_path".to_owned()].into()),
+            max_bytes: 100,
+            ..Default::default()
+        },
+    );
+    assert!(server.offers("explain_path"));
+    assert!(!server.offers("recommend"));
+    assert!(!server.offers("shape_template"));
+    let rejected = |cancelled| {
+        let mut call = Call {
+            arrived: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(cancelled)),
+            request_id: "demo21".into(),
+            principal: Principal::local(),
+            headers: None,
+            held: None,
+            grant: None,
+            preparation: None,
+            stored_writes: None,
+        };
+        server
+            .run_now(
+                "explain_path",
+                json!({"source":"ex:a","target":"ex:c"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                &mut call,
+            )
+            .err()
+            .unwrap()
+    };
+    assert_eq!(rejected(true).code.as_ref(), "cancelled");
+    assert_eq!(rejected(false).code.as_ref(), "budget-result-bytes");
+}

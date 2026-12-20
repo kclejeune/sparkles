@@ -25,6 +25,9 @@ pub const PROFILES: &[Profile] = &[
             "sparql_query",
             "explain_query",
             "describe_resource",
+            "impact_analysis",
+            "recommend",
+            "explain_path",
             "find_paths",
             "graph_algorithm",
             "list_commits",
@@ -58,6 +61,7 @@ pub const PROFILES: &[Profile] = &[
             "similar_entities",
             "check_query",
             "similar_queries",
+            "shape_template",
             "link_entities",
             "recall",
             "community_reports",
@@ -184,6 +188,7 @@ mod tests {
         }
         // the names of tools that a feature can leave out
         let optional = [
+            "shape_template",
             "search_text",
             "explain_inference",
             "entailment_diff",

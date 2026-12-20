@@ -785,9 +785,20 @@ pub fn principal_matches_agent_key(p: &Principal, agent_key: &str) -> bool {
     c.user.as_deref() == Some(agent_key) || c.roles.iter().any(|r| r == agent_key)
 }
 
+/// Both the initial authorization and the final publication check use the
+/// queue's recorded identity, including after a policy has been removed.
+pub fn is_own_review_queue(p: &Principal, scratch: &sparkles::branch::Scratch) -> bool {
+    scratch.review_queue.as_ref().is_some_and(|queue| {
+        matches!(queue.kind.as_str(), "sparqlUpdates" | "conversationFacts")
+            && queue.target == sparkles::branch::MAIN
+            && !p.is_local()
+            && (scratch.creator == p.id() || principal_matches_agent_key(p, &queue.agent))
+    })
+}
+
 /// Enforce reviewer eligibility when publishing (merging or cherry-picking) changes into
 /// `main` (C33 approval queue). Refuses self-approval by any principal subject to
-/// `sparqlUpdates: "review"`, or by the creator/agent of a `sparqlUpdates` review-queue
+/// `sparqlUpdates: "review"`, or by the creator or agent of a review-queue
 /// branch, and fails closed if `memory.json` cannot be read.
 pub fn check_publish_to_main(
     st: &AppState,
@@ -810,17 +821,14 @@ pub fn check_publish_to_main(
     if let Some(info) = source_info
         && let Some(scratch) = &info.scratch
         && let Some(queue) = &scratch.review_queue
-        && queue.kind == "sparqlUpdates"
-        && queue.target == sparkles::branch::MAIN
-        && !p.is_local()
-        && (scratch.creator == p.id() || principal_matches_agent_key(p, &queue.agent))
+        && is_own_review_queue(p, scratch)
     {
         return Err((
             403,
             "forbidden",
             format!(
-                "branch {} is a sparqlUpdates review queue for {}: another reviewer must approve and merge it into main",
-                info.name, queue.agent
+                "branch {} is a {} review queue for {}: another reviewer must approve and merge it into main",
+                info.name, queue.kind, queue.agent
             ),
         ));
     }

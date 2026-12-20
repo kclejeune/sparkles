@@ -2,6 +2,7 @@
 use super::*;
 use napi::Env;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 type Cleanup = (Weak<()>, Box<dyn FnOnce() + Send>);
 #[derive(Default)]
@@ -11,7 +12,10 @@ pub struct Resources {
 }
 thread_local! {
     // Keys identify environments only; they are never reused as Node-API handles.
-    static ENVIRONMENTS:RefCell<HashMap<usize,Arc<Resources>>>=RefCell::new(HashMap::new());
+    // Usually one environment per thread. Keep the inline map small enough
+    // for the Linux addon's PT_TLS limit, including the embedded memory tools.
+    static ENVIRONMENTS: RefCell<BTreeMap<usize, Arc<Resources>>> =
+        const { RefCell::new(BTreeMap::new()) };
 }
 pub fn resources(env: Env) -> napi::Result<Arc<Resources>> {
     let key = env.raw() as usize;

@@ -187,7 +187,7 @@ impl Tools<'_> {
         let query = format!(
             "PREFIX path: <urn:x-sparkles:path#>\nSELECT ?path ?edge ?s ?p ?o ?length ?cost ?source ?target WHERE {{ {pattern} }} ORDER BY ?path ?edge"
         );
-        let deadline = self.call.arrived + timeout;
+        let deadline = self.deadline(timeout);
         let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let reasoning = Self::reasoning(&ds, a.reasoning);
         let opts = self

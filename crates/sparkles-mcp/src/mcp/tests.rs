@@ -769,6 +769,11 @@ async fn a03_tool_list() {
             "format",
             #[cfg(feature = "fmt")]
             "lint",
+            "impact_analysis",
+            "recommend",
+            "explain_path",
+            #[cfg(feature = "shacl")]
+            "shape_template",
             "resolve_evidence",
             "resolve_identities",
             "find_evidence_dependents",
@@ -801,8 +806,9 @@ async fn a03_tool_list() {
         .iter()
         .position(|(name, _)| *name == "read_chunks")
         .unwrap();
-    for (offset, def) in super::evidence::tool_defs(&McpConfig::default())
+    for (offset, def) in super::composite::definitions(&McpConfig::default())
         .into_iter()
+        .chain(super::evidence::tool_defs(&McpConfig::default()))
         .filter(|def| def.read_only)
         .enumerate()
     {

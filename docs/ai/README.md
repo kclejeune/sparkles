@@ -73,6 +73,25 @@ comparison with the previous successful message for the same model.
 
 ## Agent memory
 
+Python and Node run the memory tools on an open dataset without starting a
+server. The following operations share the [MCP arguments](../API.md#mcp-server)
+with the dataset supplied by the handle. Embedded recall returns JSON. Use the
+main handle and pass `branch` in the request to select a scratch branch.
+
+| Python on `ds.agent_memory` | TypeScript on `ds.agentMemory` | CLI under `sparkles memory` | HTTP under `/{ds}` |
+|---|---|---|---|
+| `link_entities` | `linkEntities` | `link --file request.json` | `POST /memory/link` |
+| `shape_template` | `shapeTemplate` | `template --file request.json` | `POST /memory/template` |
+| `assert_facts` | `assertFacts` | `assert --file request.json` | `POST /facts` |
+| `recall` | `recall` | `recall --seed IRI --json` | `POST /recall` |
+
+The `memory` profile includes `shape_template` in SHACL builds. Omit the file on
+`memory template` to list the write guard's target classes. The
+[replay fixture](../../testsuite/memory/demo21-core.json) includes an explicit
+shapes graph and the values for a dry run. Only an assertion can publish facts.
+The `explore` profile includes `impact_analysis`, `recommend` and `explain_path`
+for read-only searches over visible edges and stored vectors.
+
 Sparkles stores cited facts in per-source graphs with RDF 1.2 PROV-O reifiers, review inboxes, agent sync, and recency-weighted recall.
 
 After running the `books` example in [README.md](../../README.md#getting-started), stop the server to release the store and run this local example to assert and recall a cited fact without a model or API key:

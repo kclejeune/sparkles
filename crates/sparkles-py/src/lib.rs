@@ -27,6 +27,7 @@ mod inference;
 mod interrupt;
 mod io;
 mod mappings;
+mod memory;
 #[cfg(feature = "ontology")]
 mod ontology;
 mod overview;
@@ -92,6 +93,7 @@ fn _sparkles(m: &Bound<'_, PyModule>) -> PyResult<()> {
     overview::register(m)?;
     forms::register(m)?;
     evidence::register(m)?;
+    m.add_class::<memory::PyAgentMemory>()?;
     rdflib_nodes::register(m)?;
     m.add_class::<dataset::PyDataset>()?;
     m.add_class::<http_results::HttpRows>()?;

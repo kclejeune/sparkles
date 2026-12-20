@@ -393,6 +393,8 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     // the memory tools over HTTP (feature `mcp`, spec C18 §10)
     ("/{ds}/check", &["POST"]),
     ("/{ds}/recall", &["POST"]),
+    ("/{ds}/memory/link", &["POST"]),
+    ("/{ds}/memory/template", &["POST"]),
     ("/{ds}/sparql/diff", &["POST"]),
     ("/{ds}/sparql/diagnose", &["POST"]),
     // the explanation of a query (feature `mcp`, spec C18 §6.6)
@@ -733,6 +735,8 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/{ds}/explain"
         | "/{ds}/check"
         | "/{ds}/recall"
+        | "/{ds}/memory/link"
+        | "/{ds}/memory/template"
         | "/{ds}/claims/resolve"
         | "/{ds}/temporal/select"
         | "/{ds}/claims/identities"
@@ -925,6 +929,8 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         | "/{ds}/explain"
         | "/{ds}/check"
         | "/{ds}/recall"
+        | "/{ds}/memory/link"
+        | "/{ds}/memory/template"
         | "/{ds}/claims/resolve"
         | "/{ds}/temporal/select"
         | "/{ds}/claims/identities"

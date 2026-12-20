@@ -710,6 +710,10 @@ export class Dataset extends Queryable implements QueryAdministration {
   get evidence() {
     return this.administration.evidence;
   }
+  /** In-process C17 memory operations with the MCP argument names. */
+  get agentMemory() {
+    return this.administration.agentMemory;
+  }
   private async admin<T>(
     op: string,
     args: Configuration = {},
@@ -748,9 +752,13 @@ export class Dataset extends Queryable implements QueryAdministration {
     // Only these operations can return a valid answer after a stop request.
     const answersWhenStopped =
       (op === 'ontology.classify' && args.partial === true) ||
-      ['evidence.configure', 'evidence.propose', 'evidence.review', 'evidence.withdraw'].includes(
-        op,
-      );
+      [
+        'memory.assertFacts',
+        'evidence.configure',
+        'evidence.propose',
+        'evidence.review',
+        'evidence.withdraw',
+      ].includes(op);
     // Native compaction flushes final progress after publishing. That callback
     // can abort the signal or close the dataset before the promise settles.
     const runOptions = { ...options, answersWhenStopped, publishedWins: op === 'compact' };

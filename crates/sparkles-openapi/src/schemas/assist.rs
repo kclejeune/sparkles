@@ -427,8 +427,41 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
         *"message": string(),
         *"prefixes": any_object("The prefixes the compact terms use."),
     }};
+    put_closed! { put, "LinkEntitiesRequest", "Arguments of link_entities on this dataset.", a => {
+        ..read_args(),
+        "branch": string(),
+        *"mentions": array(obj_schema! { *"text": string(), "types": strings(), "context": string() }),
+        "graphs": strings(),
+        "labelPredicates": strings(),
+        "vectors": boolean(),
+        "evidence": boolean(),
+        "popularity": boolean(),
+        "k": int().min(1).max(20),
+    }};
+    put_obj! { put, "LinkEntitiesResult", "Ranked visible candidates for each mention.", a => {
+        *"dataset": string(), *"commit": int(), "branch": string(),
+        *"mentions": array(obj_schema! {
+            *"text": string(), *"verdict": string_enum(&["exact","ambiguous","candidates","none"]),
+            *"candidates": array(any_object("A ranked entity, its IRI, types, score and matching methods.")),
+            "evidence": any_object("Versioned search completeness evidence."),
+        }),
+        *"search": obj_schema! { *"text": boolean(), *"vector": boolean() },
+        *"prefixes": any_object("Prefixes of compact terms."),
+    }};
+    put_closed! { put, "ShapeTemplateRequest", "Omit class for the catalog. Supply subject, graph and values for a draft.", a => {
+        "branch": string(), "timeoutSeconds": num(), "shapesGraph": string(), "class": string(),
+        "subject": string(), "graph": string(),
+        "values": any_object("Predicate IRIs mapped to arrays of RDF term strings."),
+    }};
+    put_obj! { put, "ShapeTemplateResult", "A visible class catalog or an assertion template.", a => {
+        *"dataset": string(), *"commit": int(), "branch": string(), "classes": strings(),
+        "class": string(), "constraints": any_object("SHACL class constraints."),
+        "schema": any_object("JSON Schema for assert_facts."),
+        "example": sref("AssertFactsRequest"), "assertion": sref("AssertFactsRequest"),
+    }};
     put_closed! { put, "RecallRequest", "The arguments of `recall` without `dataset`.", a => {
         ..read_args(),
+        "branch": string(),
         "query": string() => "The question or the words to search for. Give query, seeds or both.",
         "seeds": strings() => "Entity IRIs to start from.",
         "types": strings() => "Class IRIs that seeds found by search must have.",
