@@ -964,10 +964,8 @@ pub(super) fn highlight(text: &str, kind: MatchKind, whole: bool, q: &Query) -> 
         }
         _ => {
             let k = q.terms.len();
-            let mut at = 0;
-            for w in n.split(' ') {
-                let start = at;
-                at += w.len() + 1;
+            for w in words(&n) {
+                let start = w.as_ptr() as usize - n.as_ptr() as usize;
                 for (i, t) in q.terms.iter().enumerate() {
                     let last = i + 1 == k;
                     let len = if w == t.as_str() {

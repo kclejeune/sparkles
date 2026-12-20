@@ -3121,3 +3121,41 @@ async fn pruned_sources_survive_reopen_clone_backup_and_reload() {
     assert_eq!(r.json()["manifest"]["reloadedFrom"], seqs[0]);
     served.await.unwrap();
 }
+
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn ontology_discovers_graph_policy_and_concurrent_mints_are_distinct() {
+    let s = server(false, license::Policy::Warn);
+    let mut v = vocabulary();
+    v["iriPolicy"] = json!({"namespace":"http://ex/v#","rule":{"kind":"sequence","start":1,"end":2,"stem":"C","width":3}});
+    assert_eq!(
+        send(&s.app, req("POST", "/$/resources", Some(v)))
+            .await
+            .status,
+        StatusCode::CREATED
+    );
+    for (graph, n) in [("http://ex/vocab/g", 1), ("urn:other", 0)] {
+        let r = send(
+            &s.app,
+            req(
+                "GET",
+                &format!("/$/ontology/ds/iri-policy?graph={graph}"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(r.json()["policies"].as_array().unwrap().len(), n);
+    }
+    let mint = || {
+        send(
+            &s.app,
+            req("POST", "/$/resources/exv/mint/ds", Some(json!({}))),
+        )
+    };
+    let (a, b) = tokio::join!(mint(), mint());
+    let mut iris = [a.json()["iri"].clone(), b.json()["iri"].clone()];
+    iris.sort_by_key(|v| v.to_string());
+    assert_eq!(iris, [json!("http://ex/v#C001"), json!("http://ex/v#C002")]);
+    assert_eq!(mint().await.status, StatusCode::CONFLICT);
+}

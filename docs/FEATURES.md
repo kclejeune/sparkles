@@ -198,6 +198,8 @@ Inspect an entity in the [ontology browser](visualization/ontology-workbench.md#
 edit class axioms in the [ontology editor](visualization/ontology-workbench.md#ontology-editor),
 or curate labels and mappings in the [SKOS editor](visualization/ontology-workbench.md#thesaurus-editor).
 Review a proposed merge through a [change request](API.md#change-requests).
+The [ontology API](API.md#ontology-review-and-refactoring) previews refactorings,
+compares classified revisions and provides read-only diagram data.
 
 The [shape editor](visualization/ontology-workbench.md#visual-shacl-shape-editor)
 defines constraints. [Nested forms](visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)

@@ -377,6 +377,9 @@ pub(super) async fn summary(
         Some(_) => return Err(bad("metrics must be true or false")),
     };
     let view = onto::wire::summary_view(params.get("view")).map_err(ontology_error)?;
+    if view == SummaryView::Diagram && (metrics || fetch.is_some()) {
+        return Err(bad("diagram refuses metrics and imports=fetch"));
+    }
     if view == SummaryView::Head && metrics {
         return Err(bad("metrics needs the full view"));
     }
@@ -423,6 +426,10 @@ pub(super) async fn summary(
             .ontology()
             .open(&req, &opts)
             .map_err(ontology_error)?;
+        if view == SummaryView::Diagram {
+            let j = onto::wire::diagram_body(&ds.name, &o, &req, &opts).map_err(ontology_error)?;
+            return Ok(with_commit(Json(j).into_response(), &ds, o.snapshot.commit));
+        }
         let mut j = summary_body(&ds.name, &o, &req, &renderer(&ds));
         if metrics {
             j["metrics"] = onto::metrics::body(&ds.name, &o, &req, &renderer(&ds), &opts)
@@ -989,6 +996,23 @@ pub(super) async fn parse(
         Some(J::String(s)) => s.clone(),
         _ => return Err(bad("text: the Manchester text to read")),
     };
+    if o.get("as").and_then(J::as_str) == Some("document") {
+        let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+        let (cancel, _guard) = cancel_on_drop();
+        opts.cancel = Some(cancel);
+        let opts = ds
+            .dataset
+            .ontology()
+            .anchored(&opts)
+            .map_err(ontology_error)?;
+        return blocking(move || {
+            Ok(
+                Json(onto::wire::document_body(&text, &opts).map_err(ontology_error)?)
+                    .into_response(),
+            )
+        })
+        .await;
+    }
     let what = match o.get("as") {
         None | Some(J::Null) => onto::wire::what_of(None),
         Some(J::String(s)) => onto::wire::what_of(Some(s)),
@@ -1149,7 +1173,7 @@ pub(super) async fn edit(
         &bytes,
         &[
             "graph", "imports", "mode", "add", "remove", "declare", "target", "message", "ifHead",
-            "merge", "entity",
+            "merge", "entity", "refactor",
         ],
     )?;
     let req = dataset_only(request_body(&o, request_of(&st, &ds, &params)?)?)?;
@@ -1205,7 +1229,24 @@ pub(super) async fn edit(
             Some(_) => return Err(bad("message: a string")),
         },
     };
-    if edit.add.is_empty() && edit.remove.is_empty() {
+    let refactor = o
+        .get("refactor")
+        .map(|v| {
+            serde_json::from_value::<onto::refactor::Refactor>(v.clone())
+                .map_err(|e| bad(e.to_string()))
+        })
+        .transpose()?;
+    if refactor.is_some()
+        && o.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "refactor" | "graph" | "message" | "imports" | "mode"
+            )
+        })
+    {
+        return Err(bad("refactor takes only graph selectors and a message"));
+    }
+    if refactor.is_none() && edit.add.is_empty() && edit.remove.is_empty() {
         return Err(bad("name axioms to add or remove"));
     }
     let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Update);
@@ -1280,6 +1321,46 @@ pub(super) async fn edit(
     opts.deadline = wopts.deadline;
     opts.timeout = None;
     opts.write = wopts;
+    if let Some(op) = refactor {
+        if !p.can_at(
+            &ds.name,
+            Endpoint::Query,
+            sparkles_runtime::auth::Level::Read,
+        ) || p
+            .view(&ds.name, Endpoint::Query)
+            .is_some_and(|v| !v.reads_everything())
+        {
+            return Err(err(
+                StatusCode::FORBIDDEN,
+                "refactoring needs a complete read view",
+            ));
+        }
+        if dry.is_none() && conditional::if_match_commit(&headers, ds.store.dataset_id()).is_none()
+        {
+            return Err(bad(
+                "preview the refactor and send If-Match for its source revision",
+            ));
+        }
+        if let Some(message) = edit.message {
+            opts.write.message = Some(Arc::from(message));
+        }
+        return blocking(
+            move || match (ds.dataset.ontology().refactor(&req, &op, &opts), dry) {
+                (Err(Error::DryRun(preview)), Some(d)) => Ok(d.respond(&ds, &preview)),
+                (Err(e @ Error::Invalid(_)), _) => Err(ontology_error(e)),
+                (Err(e), _) => Err(write_error(e, restricted)),
+                (Ok(receipt), _) => Ok(write_response(
+                    &ds,
+                    StatusCode::OK,
+                    Some(json!({"commit":receipt.commit.seq})),
+                    &receipt,
+                    wanted,
+                    restricted,
+                )),
+            },
+        )
+        .await;
+    }
     // the graphs the write changes: the named graphs and the target of its additions
     let scope = coedit_scope(&req.graphs, edit.graph.as_ref());
     // the merge reply shows remote changes only as the caller's diff view does
@@ -1585,7 +1666,12 @@ pub(super) async fn diff(
             .ok_or_else(|| bad(format!("limit must be an integer from 1 to {MAX_LIMIT}")))?,
     };
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Diff);
+    let semantic = params.get("semantic").is_some_and(truthy);
+    if semantic && (text || entity.is_some()) {
+        return Err(bad("semantic diff requires JSON without an entity filter"));
+    }
     blocking(move || {
+        let opts = ds.dataset.ontology().anchored(&opts)?;
         let mut d = ds
             .dataset
             .ontology()
@@ -1604,6 +1690,11 @@ pub(super) async fn diff(
                 .into_response()
         } else {
             let mut j = diff_body(&ds.name, &d, &req, assertions, limit, &r);
+            if semantic {
+                ds.dataset
+                    .ontology()
+                    .semantic_diff(&req, &mut j, &d, limit, &opts)?;
+            }
             if let Some(iri) = &entity {
                 j["entity"] = json!(iri);
             }
@@ -2250,6 +2341,7 @@ async fn term_read(
     .await
 }
 
+mod external;
 #[cfg(test)]
 mod tests;
 
@@ -2277,6 +2369,8 @@ pub(super) async fn classify(
             "imports",
             "mode",
             "inferences",
+            "justify",
+            "engine",
             "assertions",
             "elOnly",
             "target",
@@ -2301,6 +2395,43 @@ pub(super) async fn classify(
             Some(_) => Err(bad(format!("{k}: true or false"))),
         }
     };
+    if let Some(goal) = o.get("justify") {
+        if o.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "justify" | "assertions" | "graph" | "imports" | "mode"
+            )
+        }) || params.0.iter().any(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "graph" | "mode" | "branch" | "timeout" | "at" | "imports" | "assertions"
+            )
+        }) {
+            return Err(bad(
+                "justify takes only an ontology selector and assertions",
+            ));
+        }
+        let goal = onto::wire::axiom_of(
+            goal,
+            "justify",
+            &ds.dataset.prefixes().into_iter().collect::<Vec<_>>(),
+        )?;
+        let assertions = flag_or("assertions", true)?;
+        let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+        let (cancel, _guard) = cancel_on_drop();
+        opts.cancel = Some(cancel);
+        return no_store(
+            blocking(move || {
+                let body = ds
+                    .dataset
+                    .ontology()
+                    .justification_body(&ds.name, &req, &goal, assertions, &opts)?;
+                let commit = body["commit"].as_u64().unwrap();
+                Ok(with_commit(Json(body).into_response(), &ds, commit))
+            })
+            .await,
+        );
+    }
     let flag = |k: &str| flag_or(k, false);
     let number = |k: &str, default: usize, min: usize, max: usize| -> ApiResult<usize> {
         let v = match o.get(k) {
@@ -2433,6 +2564,27 @@ pub(super) async fn classify(
             "format=ofn has no place to say that an answer is partial: leave out 'partial' or 'format'",
         ));
     }
+    let external = match o.get("engine") {
+        None => false,
+        Some(J::String(e)) if e == "external" => true,
+        _ => return Err(bad("engine must be external when supplied")),
+    };
+    if external
+        && (ofn
+            || c.threads != 0
+            || o.contains_key("expansion")
+            || params.has("expansion")
+            || c.el_only
+            || c.partial
+            || c.strict
+            || q.projection.is_some()
+            || q.nodes
+            || c.about.is_some())
+    {
+        return Err(bad(
+            "external DL takes graph selectors, assertions and an optional target",
+        ));
+    }
     let writes = c.target.is_some();
     if writes && ofn {
         return Err(bad(
@@ -2503,6 +2655,29 @@ pub(super) async fn classify(
         opts.write = wopts;
     }
     blocking(move || {
+        if external {
+            let r = ds
+                .dataset
+                .ontology()
+                .external_classification(&req, &c, &opts, external::run);
+            return match (r, dry) {
+                (Err(Error::DryRun(preview)), Some(d)) => Ok(d.respond(&ds, &preview)),
+                (Err(e), _) if writes => Err(write_error(e, restricted)),
+                (Err(e), _) => Err(ontology_error(e)),
+                (Ok((body, Some(e))), _) => Ok(write_response(
+                    &ds,
+                    StatusCode::OK,
+                    Some(body),
+                    &e.receipt,
+                    wanted,
+                    restricted,
+                )),
+                (Ok((body, None)), _) => {
+                    let commit = body["commit"].as_u64().unwrap();
+                    Ok(with_commit(Json(body).into_response(), &ds, commit))
+                }
+            };
+        }
         let r = ds.dataset.ontology().classify(&req, &c, &opts);
         let out = match (r, dry) {
             (Err(Error::DryRun(preview)), Some(d)) => return Ok(d.respond(&ds, &preview)),
@@ -2540,4 +2715,71 @@ pub(super) async fn classify(
     })
     .await
     .map_err(|e| with_timeout(e, timeout))
+}
+
+/// One sequential worker for already open persistent datasets. Keep weak
+/// references so a queued warmup never pins a detached dataset.
+pub(super) fn warm_search(st: &Arc<AppState>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let datasets: Vec<_> = st
+        .datasets_and_branches()
+        .iter()
+        .filter(|d| {
+            d.kind == sparkles_runtime::state::DbType::Persistent && !d.store.snapshot().is_empty()
+        })
+        .map(Arc::downgrade)
+        .collect();
+    if datasets.is_empty() {
+        return;
+    }
+    let state = Arc::downgrade(st);
+    runtime.spawn_blocking(move || {
+        for dataset in datasets {
+            let Some(st) = state.upgrade() else { break };
+            if st.phase() == sparkles_runtime::obs::Phase::Draining {
+                break;
+            }
+            let Some(ds) = dataset.upgrade() else {
+                continue;
+            };
+            let opts = sparkles::sparql::QueryOptions {
+                timeout: Some(std::time::Duration::from_secs(30)),
+                max_memory_bytes: Some(512 << 20),
+                pool: st.catalog.pool().cloned(),
+                ..Default::default()
+            };
+            if let Err(e) = ds.dataset.ontology().warm_search(&opts) {
+                tracing::debug!(dataset = %ds.name, "entity index warmup stopped: {e}");
+            }
+        }
+    });
+}
+
+pub(super) async fn iri_policy(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+) -> ApiResult {
+    let ds = dataset(&st, &name)?;
+    let params = Params::from_query(&uri);
+    history::reject_at(&params)?;
+    if params.all("graph").len() > 1 {
+        return Err(bad("select at most one graph"));
+    }
+    let graph = params.get("graph").map(graph_ref).transpose()?;
+    no_store(
+        blocking(move || {
+            let policies = sparkles_runtime::resources::mint::policies(
+                &st,
+                &ds,
+                &p,
+                graph.as_ref().map(GraphRef::as_str),
+            )?;
+            Ok(Json(policies).into_response())
+        })
+        .await,
+    )
 }

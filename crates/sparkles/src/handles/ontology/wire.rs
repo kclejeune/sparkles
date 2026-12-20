@@ -73,19 +73,23 @@ pub fn read_json(name: &str, o: &ReadView<'_>, req: &OntologyRequest) -> J {
         "warnings": o.warnings,
     });
     if req.inferences {
-        j["inferences"] = match o.inferences {
-            None => json!({ "included": false }),
-            Some(i) => json!({
-                "included": true,
-                "graph": o.graph_name(i.graph),
-                "profile": i.profile,
-                "stale": i.stale,
-                "commitsSince": i.commits_since,
-                "reason": i.reason,
-            }),
-        };
+        j["inferences"] = inference_json(o.inferences, |n| o.graph_name(n));
     }
     j
+}
+
+fn inference_json<'a>(info: Option<&super::Inferences>, graph: impl Fn(u32) -> &'a str) -> J {
+    match info {
+        None => json!({ "included": false }),
+        Some(i) => json!({
+            "included": true,
+            "graph": graph(i.graph),
+            "profile": i.profile,
+            "stale": i.stale,
+            "commitsSince": i.commits_since,
+            "reason": i.reason,
+        }),
+    }
 }
 
 /// The JSON of the summary of an open ontology, as `GET /$/ontology/{ds}` answers it.
@@ -127,6 +131,7 @@ pub fn summary_body(name: &str, o: &Opened, req: &OntologyRequest, r: &Renderer)
 pub enum SummaryView {
     Full,
     Head,
+    Diagram,
 }
 
 /// The view `v` names, `full` when it is absent.
@@ -134,7 +139,10 @@ pub fn summary_view(v: Option<&str>) -> Result<SummaryView> {
     match v {
         None | Some("full") => Ok(SummaryView::Full),
         Some("head") => Ok(SummaryView::Head),
-        Some(v) => Err(bad(format!("view must be full or head, not '{v}'"))),
+        Some("diagram") => Ok(SummaryView::Diagram),
+        Some(v) => Err(bad(format!(
+            "view must be full, diagram or head, not '{v}'"
+        ))),
     }
 }
 
@@ -1413,9 +1421,9 @@ fn members(op: &str) -> &'static [&'static str] {
             "lang",
         ],
         "check" => &["profiles", "assertions", "maxViolations"],
-        "edit" => &["add", "remove", "declare", "target", "message"],
+        "edit" => &["refactor", "add", "remove", "declare", "target", "message"],
         "removeEntity" => &["iri", "message"],
-        "diff" => &["from", "to", "assertions", "limit"],
+        "diff" => &["from", "to", "assertions", "limit", "semantic"],
         "search" => &[
             "q",
             "kind",
@@ -1426,6 +1434,7 @@ fn members(op: &str) -> &'static [&'static str] {
             "definitions",
         ],
         "classify" => &[
+            "justify",
             "assertions",
             "elOnly",
             "target",
@@ -1833,7 +1842,15 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
     match op {
         "summary" => {
             let metrics = boolean(a, "metrics")?.unwrap_or(false);
-            if summary_view(string(a, "view")?)? == SummaryView::Head {
+            let view = summary_view(string(a, "view")?)?;
+            if view == SummaryView::Diagram {
+                if metrics || fetching {
+                    return Err(bad("diagram refuses metrics and imports=fetch"));
+                }
+                let opts = handle.anchored(opts)?;
+                return diagram_body(name, &handle.open(&req, &opts)?, &req, &opts);
+            }
+            if view == SummaryView::Head {
                 if metrics {
                     return Err(bad("metrics needs the full view"));
                 }
@@ -1949,6 +1966,21 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
             })
         }
         "edit" => {
+            if let Some(value) = a.get("refactor") {
+                if ["add", "remove", "target", "declare"]
+                    .iter()
+                    .any(|key| a.contains_key(*key))
+                {
+                    return Err(bad("refactor takes only graph selectors and a message"));
+                }
+                let op = serde_json::from_value(value.clone()).map_err(|e| bad(e.to_string()))?;
+                let mut opts = opts.clone();
+                if let Some(m) = string(a, "message")? {
+                    opts.write.message = Some(std::sync::Arc::from(m));
+                }
+                let receipt = handle.refactor(&req, &op, &opts)?;
+                return Ok(json!({"commit": receipt.commit.seq}));
+            }
             let edit = EditRequest {
                 add: axioms_of(a, "add", &prefixes)?,
                 remove: axioms_of(a, "remove", &prefixes)?,
@@ -1991,10 +2023,30 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
             };
             let assertions = boolean(a, "assertions")?.unwrap_or(false);
             let limit = number(a, "limit", 1, MAX_LIMIT)?.unwrap_or(DIFF_LIMIT);
-            let d = handle.diff(&req, &from, &to, assertions, opts)?;
-            Ok(diff_body(name, &d, &req, assertions, limit, &r))
+            let opts = handle.anchored(opts)?;
+            let d = handle.diff(&req, &from, &to, assertions, &opts)?;
+            let mut body = diff_body(name, &d, &req, assertions, limit, &r);
+            if boolean(a, "semantic")?.unwrap_or(false) {
+                handle.semantic_diff(&req, &mut body, &d, limit, &opts)?;
+            }
+            Ok(body)
         }
         "classify" => {
+            if let Some(goal) = a.get("justify") {
+                if a.keys().any(|k| {
+                    !ONTOLOGY_MEMBERS.contains(&k.as_str())
+                        && !matches!(k.as_str(), "assertions" | "justify")
+                }) {
+                    return Err(bad("justify only takes an ontology and assertions"));
+                }
+                return handle.justification_body(
+                    name,
+                    &req,
+                    &axiom_of(goal, "justify", &prefixes)?,
+                    boolean(a, "assertions")?.unwrap_or(true),
+                    opts,
+                );
+            }
             let about = string(a, "about")?
                 .map(|s| s.trim_start_matches('<').trim_end_matches('>').to_string());
             let c = ClassifyRequest {
@@ -2028,6 +2080,9 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
         "parse" => {
             let text =
                 string(a, "text")?.ok_or_else(|| bad("text: the Manchester text to read"))?;
+            if string(a, "as")? == Some("document") {
+                return document_body(text, &handle.anchored(opts)?);
+            }
             let what = what_of(string(a, "as")?)?;
             let opts = handle.anchored(opts)?;
             let o = handle.open(&req, &opts)?;
@@ -2061,7 +2116,7 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
             let s = search_request_of(a)?;
             if fetching && req.inferences {
                 return Err(bad(
-                    "the entity search reads the asserted triples and does not take inferences",
+                    "the entity search cannot fetch imports with inferences",
                 ));
             }
             read(&|opts| {
@@ -2411,7 +2466,7 @@ pub fn search_hit(h: &search::SearchHit) -> J {
 /// The JSON of a search's answer, as `GET /$/ontology/{ds}/search` answers it.
 pub fn search_body(name: &str, s: &search::SearchRequest, r: &search::SearchResults) -> J {
     let next = s.offset + r.hits.len();
-    json!({
+    let mut body = json!({
         "dataset": name,
         "commit": r.commit,
         "graphs": r.graphs.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
@@ -2429,7 +2484,12 @@ pub fn search_body(name: &str, s: &search::SearchRequest, r: &search::SearchResu
             search::IndexUse::Updated => "updated",
             search::IndexUse::Built => "built",
         },
-    })
+    });
+    if r.inferences_requested {
+        body["inferences"] =
+            inference_json(r.inferences.as_ref(), |n| r.graphs[n as usize].as_str());
+    }
+    body
 }
 
 /// What the answer of a classification lists besides its counts.
@@ -3384,3 +3444,371 @@ fn decode_argument_object(
 #[cfg(test)]
 #[path = "wire_tests.rs"]
 mod tests;
+
+/// A lossless whole-document Manchester parse and strict reformat.
+pub fn document_body(text: &str, opts: &QueryOptions) -> Result<J> {
+    document_bounded(text, opts, 16 << 20)
+}
+
+/// Count the escaped response without allocating another copy. Capture
+/// only the Manchester stream, which has no per-axiom wire representation.
+struct DocumentOutput<'a> {
+    opts: &'a QueryOptions,
+    remaining: usize,
+    capture: Option<Vec<u8>>,
+}
+
+impl std::io::Write for DocumentOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        super::check(self.opts).map_err(std::io::Error::other)?;
+        self.remaining = self.remaining.checked_sub(bytes.len()).ok_or_else(|| {
+            std::io::Error::other("Manchester document response exceeds its byte budget")
+        })?;
+        if let Some(out) = &mut self.capture {
+            out.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn document_bounded(text: &str, opts: &QueryOptions, limit: usize) -> Result<J> {
+    super::check(opts)?;
+    if text.len() > 1 << 20 {
+        return Err(bad("Manchester documents are limited to 1 MiB"));
+    }
+    let mut memory = crate::reasoning::memory::Memory::query(opts);
+    let expanded = memory
+        .remaining()
+        .map_or(4 << 20, |n| (n / 12).min(4 << 20) as usize);
+    // Lexer, expanded tree and the formatter's frame maps coexist.
+    memory.grow((expanded * 8) as u64)?;
+    let active = || super::check(opts).is_ok();
+    let parsed = sparkles_owl::manchester::parse_document_checked(text, expanded, &active);
+    super::check(opts)?;
+    let doc = parsed.map_err(|e| bad(e.to_string()))?;
+    // Never turn a short absolute IRI into an arbitrarily long alias.
+    // Prefixes are optional in both canonical syntaxes.
+    let renderer = Renderer::new(
+        doc.prefixes
+            .into_iter()
+            .filter(|(p, ns)| p.len() <= ns.len()),
+    );
+    let mut out = DocumentOutput {
+        opts,
+        remaining: limit,
+        capture: Some(Vec::new()),
+    };
+    let result = sparkles_owl::manchester::write_document_checked(
+        &mut out,
+        &renderer,
+        &doc.header,
+        &doc.axioms,
+        sparkles_owl::WriteOptions { strict: true },
+        &active,
+    );
+    super::check(opts)?;
+    result.map_err(|e| bad(e.to_string()))?;
+    let formatted =
+        String::from_utf8(out.capture.take().unwrap()).map_err(|e| bad(e.to_string()))?;
+    // Reuse the bounded OFN of each JSON row in the whole document.
+    let mut ofn = sparkles_owl::ofn::document(&renderer, &doc.header, std::iter::empty());
+    let mut body = json!({"as":"document", "axioms":[], "ofn":ofn,
+        "header":header_json(&doc.header, &renderer)});
+    body["manchester"] = formatted.into();
+    out.remaining = limit;
+    let charge = |out: &mut DocumentOutput<'_>, value: &J| -> Result<()> {
+        let result = serde_json::to_writer(out, value);
+        super::check(opts)?;
+        result.map_err(|e| bad(e.to_string()))
+    };
+    charge(&mut out, &body)?;
+    memory.grow((limit - out.remaining) as u64 * 2)?;
+    ofn.truncate(ofn.len() - 2);
+    let mut rows = Vec::new();
+    for ax in &doc.axioms {
+        super::check(opts)?;
+        let before = out.remaining;
+        let row = axiom_json_bounded(ax, None, &renderer, before)
+            .ok_or_else(|| bad("Manchester document response exceeds its byte budget"))?;
+        charge(&mut out, &row)?;
+        // The two quotes of the OFN string cover the escaped newline.
+        charge(&mut out, &row["ofn"])?;
+        if !rows.is_empty() {
+            out.remaining = out
+                .remaining
+                .checked_sub(1)
+                .ok_or_else(|| bad("Manchester document response exceeds its byte budget"))?;
+        }
+        memory.grow(512 + (before - out.remaining) as u64 * 3)?;
+        ofn.push_str(row["ofn"].as_str().unwrap());
+        ofn.push('\n');
+        rows.push(row);
+    }
+    ofn.push_str(")\n");
+    body["ofn"] = ofn.into();
+    body["axioms"] = J::Array(rows);
+    super::check(opts)?;
+    Ok(body)
+}
+
+/// The diagram retains typed, isolated declarations as well as edge endpoints.
+/// Stop at a complete axiom boundary and report truncation to the canvas.
+pub fn diagram_body(
+    name: &str,
+    o: &Opened,
+    req: &OntologyRequest,
+    opts: &QueryOptions,
+) -> Result<J> {
+    use AxiomKind as A;
+    use ClassExpression as C;
+    use std::collections::BTreeMap;
+    let mut body = opened_json(name, o, req);
+    let mut nodes = BTreeMap::<&str, BTreeSet<&str>>::new();
+    let mut edges = Vec::new();
+    let mut truncated = false;
+    let mut memory = crate::reasoning::memory::Memory::query_after(opts, o.request_bytes);
+    for ax in o.ontology.axiom_set() {
+        super::check(opts)?;
+        if nodes.len() + 2 > MAX_LIMIT || edges.len() >= MAX_LIMIT {
+            truncated = true;
+            break;
+        }
+        let mut node = |iri, kind| {
+            nodes.entry(iri).or_default().insert(kind);
+        };
+        let mut count = None;
+        let mut data = None;
+        let mut datatype = false;
+        let (source, target, label, property) = match &ax.kind {
+            A::Declaration(e) if e.kind() != EntityKind::NamedIndividual => {
+                memory.grow(512 + 4 * e.iri().as_str().len() as u64)?;
+                node(e.iri().as_str(), e.kind().name());
+                continue;
+            }
+            A::SubClassOf(C::Class(a), C::Class(b)) => (a.as_str(), b.as_str(), "subClassOf", None),
+            A::EquivalentClasses(cs) if cs.len() == 2 => {
+                let (Some(C::Class(a)), Some(C::Class(b))) = (cs.first(), cs.last()) else {
+                    continue;
+                };
+                (a.as_str(), b.as_str(), "equivalent", None)
+            }
+            A::SubClassOf(
+                C::Class(a),
+                rhs @ (C::ObjectMinCardinality(n, p, b)
+                | C::ObjectMaxCardinality(n, p, b)
+                | C::ObjectExactCardinality(n, p, b)),
+            ) => {
+                let target = match b.as_deref() {
+                    Some(C::Class(c)) => c.as_str(),
+                    None => sparkles_owl::vocab::OWL_THING,
+                    _ => continue,
+                };
+                count = Some(*n);
+                let kind = match rhs {
+                    C::ObjectMinCardinality(..) => "min",
+                    C::ObjectMaxCardinality(..) => "max",
+                    _ => "exactly",
+                };
+                (a.as_str(), target, kind, Some(p))
+            }
+            A::FunctionalObjectProperty(p) => {
+                count = Some(1);
+                (
+                    p.named().as_str(),
+                    sparkles_owl::vocab::OWL_THING,
+                    "functional",
+                    Some(p),
+                )
+            }
+            A::FunctionalDataProperty(p) => {
+                count = Some(1);
+                data = Some(p.as_str());
+                datatype = true;
+                (
+                    p.as_str(),
+                    "http://www.w3.org/2000/01/rdf-schema#Literal",
+                    "functional",
+                    None,
+                )
+            }
+            A::DataPropertyDomain(p, C::Class(c)) => {
+                data = Some(p.as_str());
+                (p.as_str(), c.as_str(), "domain", None)
+            }
+            A::DataPropertyRange(p, sparkles_owl::DataRange::Datatype(d)) => {
+                data = Some(p.as_str());
+                datatype = true;
+                (p.as_str(), d.as_str(), "range", None)
+            }
+            A::SubClassOf(
+                C::Class(a),
+                C::ObjectSomeValuesFrom(p, b) | C::ObjectAllValuesFrom(p, b),
+            ) => {
+                let C::Class(b) = b.as_ref() else { continue };
+                let some = matches!(&ax.kind, A::SubClassOf(_, C::ObjectSomeValuesFrom(..)));
+                (
+                    a.as_str(),
+                    b.as_str(),
+                    if some { "some" } else { "only" },
+                    Some(p),
+                )
+            }
+            A::ObjectPropertyDomain(p, C::Class(c)) | A::ObjectPropertyRange(p, C::Class(c)) => {
+                let domain = matches!(ax.kind, A::ObjectPropertyDomain(..));
+                (
+                    p.named().as_str(),
+                    c.as_str(),
+                    if domain { "domain" } else { "range" },
+                    Some(p),
+                )
+            }
+            _ => continue,
+        };
+        let prop = data.or_else(|| property.map(|p| p.named().as_str()));
+        memory.grow(3072 + 8 * (source.len() + target.len() + prop.map_or(0, str::len)) as u64)?;
+        node(
+            source,
+            if data.is_some() {
+                "DataProperty"
+            } else if matches!(label, "range" | "domain" | "functional") {
+                "ObjectProperty"
+            } else {
+                "Class"
+            },
+        );
+        node(target, if datatype { "Datatype" } else { "Class" });
+        edges.push(
+            json!({"source":source,"target":target,"kind":label,"property":prop,"count":count,
+            "inverse":matches!(property,Some(ObjectPropertyExpression::InverseOf(_)))}),
+        );
+    }
+    body["view"] = json!("diagram");
+    body["nodes"] = J::Array(
+        nodes
+            .into_iter()
+            .map(|(iri, kinds)| json!({"iri":iri,"kinds":kinds}))
+            .collect(),
+    );
+    body["edges"] = J::Array(edges);
+    body["truncated"] = truncated.into();
+    Ok(body)
+}
+
+impl super::Ontologies {
+    /// Render a checked support in both editor syntaxes.
+    pub fn justification_body(
+        &self,
+        name: &str,
+        req: &OntologyRequest,
+        goal: &Axiom,
+        assertions: bool,
+        opts: &QueryOptions,
+    ) -> Result<J> {
+        let (o, support) = self.justify_axiom(req, goal, assertions, opts)?;
+        let mut j = opened_json(name, &o, req);
+        let r = renderer(&self.ds);
+        let m = sparkles_owl::manchester::Renderer::new(self.ds.prefixes());
+        j["goal"] = axiom_json(goal, None, &r);
+        j["support"] = J::Array(
+            support
+                .iter()
+                .map(|a| {
+                    let mut row = axiom_json(a, None, &r);
+                    row["manchester"] = json!(m.axiom(a));
+                    row
+                })
+                .collect(),
+        );
+        Ok(j)
+    }
+
+    /// Compare each changed clause with the opposite, pinned classification.
+    /// A missing consequence of an incomplete run carries no verdict.
+    pub fn semantic_diff(
+        &self,
+        req: &OntologyRequest,
+        body: &mut J,
+        diff: &OntologyDiff,
+        limit: usize,
+        opts: &QueryOptions,
+    ) -> Result<()> {
+        let classify = |commit| {
+            let at = OntologyRequest {
+                at: Some(At::Commit(commit)),
+                ..req.clone()
+            };
+            self.classify(
+                &at,
+                &ClassifyRequest {
+                    assertions: body["assertions"] == true,
+                    ..Default::default()
+                },
+                opts,
+            )
+        };
+        let before = classify(diff.from)?;
+        let after = classify(diff.to)?;
+        let mut hierarchy = json!({});
+        for (side, changes, own, other) in [
+            ("added", &diff.added, &after, &before),
+            ("removed", &diff.removed, &before, &after),
+        ] {
+            let mine = &own.classification.taxonomy;
+            let theirs = &other.classification.taxonomy;
+            let vocab = self.vocabulary_admitted(&own.opened, opts)?;
+            let m = sparkles_owl::manchester::Renderer::of_vocabulary(&vocab);
+            for (index, change) in changes.iter().take(limit).enumerate() {
+                super::check(opts)?;
+                let row = &mut body[side][index];
+                row["manchester"] = json!(m.axiom(&change.axiom));
+                let goal = &change.axiom.kind;
+                row["effect"] = json!(if !other.classification.consistent {
+                    "unknown"
+                } else if other.opened.ontology.contains(&change.axiom) {
+                    "ineffectual"
+                } else {
+                    match sparkles_owl::transform::hierarchy_entails(theirs, goal) {
+                        Some(true) => "ineffectual",
+                        Some(false) if other.complete() => "effectual",
+                        _ => "unknown",
+                    }
+                });
+            }
+            let mut rows = Vec::new();
+            let mut more = false;
+            'nodes: for n in mine.nodes() {
+                super::check(opts)?;
+                let Some(a) = n.classes.first() else { continue };
+                for (kind, b) in n.classes.iter().skip(1).map(|b| ("equivalent", b)).chain(
+                    n.parents
+                        .iter()
+                        .filter_map(|&i| mine.node(i).classes.first().map(|b| ("subClassOf", b))),
+                ) {
+                    if theirs.is_subclass(a, b)
+                        && (kind != "equivalent" || theirs.is_subclass(b, a))
+                    {
+                        continue;
+                    }
+                    if rows.len() == limit {
+                        more = true;
+                        break 'nodes;
+                    }
+                    rows.push(json!({"source":a.as_str(),"target":b.as_str(),"kind":kind}));
+                }
+            }
+            hierarchy[side] = json!({"edges":rows,"truncated":more});
+        }
+        hierarchy["complete"] = json!(
+            before.complete()
+                && after.complete()
+                && before.classification.consistent
+                && after.classification.consistent
+        );
+        body["hierarchy"] = hierarchy;
+        Ok(())
+    }
+}

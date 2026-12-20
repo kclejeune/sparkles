@@ -3528,6 +3528,7 @@ dependencies = [
  "chrono",
  "croner",
  "flate2",
+ "icu_segmenter",
  "levenshtein_automata",
  "libc",
  "oxilangtag",

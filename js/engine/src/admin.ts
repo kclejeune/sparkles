@@ -308,9 +308,11 @@ export interface OntologyInferences {
   reason?: string | null;
 }
 /** What every ontology answer says about the read. */
-export interface OntologyState {
+export interface OntologyFetchReport {
   fetchedImports?: string[];
   fetchWarnings?: string[];
+}
+export interface OntologyState extends OntologyFetchReport {
   dataset: string;
   commit: bigint;
   mode: string;
@@ -384,7 +386,8 @@ export interface OntologySearchHit {
   };
 }
 /** One page of an ontology search. */
-export interface OntologySearchPage {
+export interface OntologySearchPage extends OntologyFetchReport {
+  inferences?: OntologyInferences;
   dataset: string;
   commit: bigint;
   graphs: string[];
@@ -416,7 +419,7 @@ export interface OntologyHierarchyNode extends OntologyName {
   parents: number;
 }
 /** One level of a hierarchy, as `GET /$/ontology/{ds}/hierarchy` answers it. */
-export interface OntologyHierarchy {
+export interface OntologyHierarchy extends OntologyFetchReport {
   inferenceSource?: OntologyMaterializationSource;
   nextAfter?: string | null;
   hierarchyBasis?: 'directEquivalenceGroups';
@@ -445,7 +448,7 @@ export interface OntologyHierarchy {
   };
 }
 /** A lexical page of asserted named individuals or their type buckets. */
-export interface OntologyIndividuals {
+export interface OntologyIndividuals extends OntologyFetchReport {
   inferenceSource?: OntologyMaterializationSource;
   typeBasis?: 'materializedNamedTypes';
   dataset: string;
@@ -466,7 +469,7 @@ export interface OntologyIncoming {
   subjects: string[];
 }
 /** What the graphs say about one entity, as `GET /$/ontology/{ds}/term` answers it. */
-export interface OntologyTerm extends OntologyName {
+export interface OntologyTerm extends OntologyName, OntologyFetchReport {
   inferenceSource?: OntologyMaterializationSource;
   dataset: string;
   commit: bigint;
@@ -663,7 +666,7 @@ export type ClassificationPart =
   | 'types'
   | 'members';
 export type ClassificationName = Pick<OntologyName, 'iri' | 'label' | 'labelLang'>;
-export interface KeptClassification {
+export interface KeptClassification extends OntologyFetchReport {
   dataset: string;
   commit: bigint;
   status: 'available' | 'running' | 'mismatch' | 'unavailable';
@@ -1412,7 +1415,7 @@ export class Administration {
        */
       search: (
         q: string,
-        o: Pick<OntologyRead, 'graph' | 'imports' | 'mode'> &
+        o: OntologyRead &
           OperationOptions & {
             kind?: string | string[];
             lang?: string | string[];
@@ -1425,9 +1428,7 @@ export class Administration {
         readOntology<OntologySearchPage>(
           'ontology.search',
           {
-            graph: o.graph,
-            imports: o.imports,
-            mode: o.mode,
+            ...readSelection(o),
             q,
             kind: Array.isArray(o.kind) ? o.kind.join(',') : o.kind,
             lang: Array.isArray(o.lang) ? o.lang.join(',') : o.lang,

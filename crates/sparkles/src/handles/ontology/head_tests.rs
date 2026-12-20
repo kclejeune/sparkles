@@ -656,13 +656,21 @@ fn the_head_reads_a_past_state() {
 #[test]
 fn the_head_opens_the_ontology_past_its_reified_bound() {
     let mut data = String::from(":o a owl:Ontology . ");
-    for n in 0..=super::head::MAX_REIFIED {
+    for n in 0..super::head::MAX_REIFIED {
         data.push_str(&format!(
             "<http://ex.org/C{n}> a owl:Class . [] a owl:Axiom ; \
              owl:annotatedSource <http://ex.org/C{n}> ; owl:annotatedProperty rdf:type ; \
              owl:annotatedTarget owl:Class ; rdfs:comment \"c\" . "
         ));
     }
+    let ds = dataset(&data);
+    let req = super::OntologyRequest::default();
+    let h = ds.ontology().head(&req, &QueryOptions::default()).unwrap();
+    assert!(
+        !h.opened,
+        "the advertised number of reified declarations fits"
+    );
+    data.push_str(":Extra a owl:Class . [] a owl:Axiom ; owl:annotatedSource :Extra ; owl:annotatedProperty rdf:type ; owl:annotatedTarget owl:Class ; rdfs:comment \"c\" .");
     let ds = dataset(&data);
     let req = super::OntologyRequest::default();
     let h = ds.ontology().head(&req, &QueryOptions::default()).unwrap();

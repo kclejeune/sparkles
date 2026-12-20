@@ -38,6 +38,7 @@ fn with_report(
 
 /// Admin routes that take `branch` (the others refuse one other than `main`).
 const ADMIN_BRANCH_ROUTES: &[&str] = &[
+    "whoami",
     "commits",
     "snapshots",
     "history",

@@ -255,6 +255,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
+    #[cfg(feature = "ontology")]
+    ontology::warm_search(&state);
     sparkles_runtime::obs::register_algo_view_metrics(algo_view_metrics);
     let mcp_mounted = extra.mcp_mounted;
     #[cfg_attr(not(feature = "fmt"), allow(unused_mut))]
@@ -349,6 +351,7 @@ pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
         .route("/$/ontology/{ds}/parse", post(ontology::parse))
         .route("/$/ontology/{ds}/dl-query", post(ontology::dl_query))
         .route("/$/ontology/{ds}/diff", get(ontology::diff))
+        .route("/$/ontology/{ds}/iri-policy", get(ontology::iri_policy))
         .route("/$/ontology/{ds}/search", get(ontology::search))
         .route("/$/ontology/{ds}/hierarchy", get(ontology::hierarchy))
         .route("/$/ontology/{ds}/individuals", get(ontology::individuals))

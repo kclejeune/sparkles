@@ -526,3 +526,58 @@ fn entity_body_asserted_wide_all_different_stops_mid_operand_scan() {
     assert!(wide_polls < full_wide_polls);
     assert_eq!(render_polls, 0);
 }
+
+#[test]
+fn refactor_edits_nested_only_sources_and_rejects_mixed_edits() {
+    for term in [r#""value"^^<urn:old>"#, "<<( <urn:q> <urn:old> <urn:o> )>>"] {
+        let ds = Dataset::memory();
+        ds.load_str(
+            &format!("<urn:s> <urn:p> {term} ."),
+            oxrdfio::RdfFormat::Turtle,
+        )
+        .unwrap();
+        let mut edit =
+            json!({"refactor":{"op":"rename", "iri":"urn:old", "replacement":"urn:new"}});
+        let opts = QueryOptions::default();
+        let reply = call(&ds, "edit", &edit, &opts).unwrap();
+        assert_eq!(reply["commit"], ds.store().snapshot().commit);
+        let expected = term.replace("urn:old", "urn:new");
+        assert!(
+            ds.query(&format!("ASK {{ <urn:s> <urn:p> {expected} }}"))
+                .unwrap()
+                .boolean
+        );
+        edit["add"] = json!([]);
+        assert!(
+            call(&ds, "edit", &edit, &opts)
+                .unwrap_err()
+                .to_string()
+                .contains("only graph selectors")
+        );
+    }
+}
+
+#[test]
+fn document_rendering_obeys_the_combined_escaped_output_budget_and_deadline() {
+    let opts = QueryOptions::default();
+    let text = r#"Class: <urn:A> Annotations: rdfs:label "a \"quote\"" SubClassOf: <urn:B>"#;
+    let body = document_body(text, &opts).unwrap();
+    let size = serde_json::to_vec(&body).unwrap().len();
+    assert_eq!(document_bounded(text, &opts, size).unwrap(), body);
+    assert!(document_bounded(text, &opts, size - 1).is_err());
+    let expired = QueryOptions {
+        deadline: Some(std::time::Instant::now()),
+        ..Default::default()
+    };
+    assert!(matches!(document_body(text, &expired), Err(Error::Timeout)));
+    let cancelled = QueryOptions {
+        cancel: Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        ))),
+        ..Default::default()
+    };
+    assert!(matches!(
+        document_body(text, &cancelled),
+        Err(Error::Cancelled)
+    ));
+}

@@ -2524,6 +2524,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/ontology/{ds}/iri-policy": {
+        parameters: EmptyParameters;
+        /**
+         * Discover vocabulary IRI policies
+         * @description Returns the caller's C30 vocabulary policies and resource IDs for this dataset, optionally filtered to one named graph. Reserve an IRI with mintVocabularyIri on main.
+         */
+        get: operations["getOntologyIriPolicy"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/ontology/{ds}/parse": {
         parameters: EmptyParameters;
         get?: never;
@@ -2573,7 +2588,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Search the entities of an ontology
-         * @description The entities whose labels, synonyms, short forms, IRIs or definitions match `q`, in any language and with typo tolerance, ranked for a typeahead: a label equal to the query first, then labels that start with it, synonyms, short forms and IRIs equal to it or starting with it, labels and then synonyms that contain its words, matches within a few edits, and definitions that contain its words. Within each tier the order is the edits, the field, entities that are not deprecated first, the caller's language, the length of the matched text, the text and the IRI. The search reads the head of the branch from an entity index that each commit's changes keep current, and the caller sees only the graphs their grants allow. A query of 1 to 3 characters takes no edits as typed, 4 to 7 characters take one and longer queries two. `at` and `inferences` are refused.
+         * @description The entities whose labels, synonyms, short forms, IRIs or definitions match `q`, in any language and with typo tolerance, ranked for a typeahead: a label equal to the query first, then labels that start with it, synonyms, short forms and IRIs equal to it or starting with it, labels and then synonyms that contain its words, matches within a few edits, and definitions that contain its words. Within each tier the order is the edits, the field, entities that are not deprecated first, the caller's language, the length of the matched text, the text and the IRI. The search reads the head of the branch from an entity index that each commit's changes keep current, and the caller sees only the graphs their grants allow. A query of 1 to 3 characters takes no edits as typed, 4 to 7 characters take one and longer queries two. Retained revisions use a temporary index.
          */
         get: operations["searchOntology"];
         put?: never;
@@ -4376,7 +4391,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * The caller and its permissions
-         * @description Answers `401` only for invalid credentials.
+         * @description Grants and restrictions apply to the selected branch, defaulting to main. Branch selection does not disclose branch existence.
          */
         get: operations["whoami"];
         put?: never;
@@ -12406,6 +12421,86 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        OntologyExternalClassification: {
+            axioms: string[];
+            commit: number;
+            consistent: boolean;
+            /** @enum {string} */
+            engine: "external";
+            unsatisfiable: string[];
+            written?: {
+                absent: string[];
+                added: number;
+                addedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+                axiomsTruncated: boolean;
+                committed: boolean;
+                declared: string[];
+                deleted: number;
+                inserted: number;
+                kept: number;
+                present: number;
+                removed: number;
+                removedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+            } & {
+                [key: string]: unknown;
+            };
+        };
+        OntologyExternalClassificationReceipt: {
+            axioms: string[];
+            commit: components["schemas"]["Commit"];
+            committed: boolean;
+            consistent: boolean;
+            dataset: string;
+            datasetId: string;
+            /** @enum {string} */
+            engine: "external";
+            unsatisfiable: string[];
+            validation?: components["schemas"]["ValidationSummary"];
+            written: {
+                absent: string[];
+                added: number;
+                addedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+                axiomsTruncated: boolean;
+                committed: boolean;
+                declared: string[];
+                deleted: number;
+                inserted: number;
+                kept: number;
+                present: number;
+                removed: number;
+                removedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+            } & {
+                [key: string]: unknown;
+            };
+        };
         OntologyFrameClassification: {
             classificationSource: components["schemas"]["ClassificationSourceIdentity"];
             commit: number;
@@ -16129,6 +16224,8 @@ export interface components {
         };
         Whoami: {
             authEnabled: boolean;
+            /** @description The branch used to evaluate dataset grants. */
+            branch?: string;
             canMintTokens?: boolean;
             /** @description Session and proxy principals send it as `X-Sparkles-CSRF` on unsafe requests. */
             csrfToken?: string;
@@ -23694,8 +23791,8 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Also read the materialized inferences while the dataset has them, so that the axioms include the materialized closure. The answer's `inferences` says whether they were read and whether they are stale. */
                 inferences?: boolean;
-                /** @description `full` (the default) or `head`. The head answers the header, the counts of declared entities, the graphs read, the imports and the imports closure from bounded index reads, without mapping the whole graph into axioms, and leaves out `axioms`, `axiomCount`, `triples`, `unmapped`, `diagnostics` and `cached`. Its entity tag also names the commit for an edit's `If-Match`. It refuses `metrics`. */
-                view?: "full" | "head";
+                /** @description The diagram returns bounded nodes and labelled edges with a truncation flag. It refuses metrics and fetching imports. `full` (the default) or `head`. The head answers the header, the counts of declared entities, the graphs read, the imports and the imports closure from bounded index reads, without mapping the whole graph into axioms, and leaves out `axioms`, `axiomCount`, `triples`, `unmapped`, `diagnostics` and `cached`. Its entity tag also names the commit for an edit's `If-Match`. It refuses `metrics`. */
+                view?: "full" | "head" | "diagram";
                 /** @description Also stream assertions and return scoped axiom counts, distinct signature entities, a conservative containing DL and bounded EL, QL, RL and DL reports in metrics. Refuses scopes over 1000000 mapped axioms and assertion triples or signature entities. Ordinary summaries omit this work. */
                 metrics?: boolean;
             };
@@ -23713,17 +23810,32 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The summary. */
+            /** @description The summary or the read-only diagram. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": {
-                        /** @description With `imports=fetch`, why each import that could not be fetched was left unresolved. */
+                        commit?: number;
+                        dataset?: string;
+                        edges?: {
+                            count?: number | null;
+                            inverse?: boolean;
+                            kind: string;
+                            property?: string | null;
+                            source: string;
+                            target: string;
+                        }[];
                         fetchWarnings?: string[];
-                        /** @description With `imports=fetch`, the imports fetched, each into its own graph and commit. */
                         fetchedImports?: string[];
+                        graphs?: string[];
+                        nodes?: {
+                            iri: string;
+                            kinds: string[];
+                        }[];
+                        truncated?: boolean;
+                        view?: string;
                     } & {
                         [key: string]: unknown;
                     };
@@ -23994,6 +24106,15 @@ export interface operations {
                     message?: string;
                     /** @enum {string} */
                     mode?: "lenient" | "strict";
+                    /** @description Preview a graph-scoped refactor with dryRun and commit it with If-Match. Move takes a target and axioms. Delete takes an IRI and refuses references. Other operations take an IRI and a replacement. */
+                    refactor?: {
+                        axioms?: unknown[];
+                        iri?: string;
+                        /** @enum {string} */
+                        op: "rename" | "merge" | "deprecate" | "delete" | "move";
+                        replacement?: string;
+                        target?: string;
+                    };
                     remove?: (Record<string, never> | string)[];
                     /** @description The graph that takes the added axioms. */
                     target?: string;
@@ -24020,6 +24141,7 @@ export interface operations {
                         axiomsTruncated?: boolean;
                         /** @description Base commit sequence used for concurrent merge. */
                         baseCommit?: number;
+                        commit?: number;
                         committed?: boolean;
                         declared?: string[];
                         deleted?: number;
@@ -24289,6 +24411,11 @@ export interface operations {
                     /** @description Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL. The dataset keeps EL-only classifications separately from default runs. */
                     elOnly?: boolean;
                     /**
+                     * @description Run the operator-installed sandboxed DL adapter. A target publishes the validated taxonomy.
+                     * @enum {string}
+                     */
+                    engine?: "external";
+                    /**
                      * @description The expansion strategy of the disjunctive rules, `cautious` by default. Both give the same answer.
                      * @enum {string}
                      */
@@ -24296,6 +24423,8 @@ export interface operations {
                     /** @description A graph IRI or `default`, or a list of them. */
                     graph?: unknown;
                     imports?: boolean;
+                    /** @description An OFN string or JSON axiom for a checked minimal support. Only graph selectors and assertions apply. */
+                    justify?: unknown;
                     /** @description Preferred labels for frame projection only. */
                     lang?: string | string[] | null;
                     /** @description The most nodes, unsatisfiable classes, incomplete classes and excluded axioms listed (100 by default). */
@@ -24331,8 +24460,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OntologyClassification"] | components["schemas"]["OntologyFrameClassification"];
-                    "application/x-sparkles+json": components["schemas"]["OntologyClassificationReceipt"];
+                    "application/json": components["schemas"]["OntologyClassification"] | components["schemas"]["OntologyFrameClassification"] | {
+                        commit?: number;
+                        goal: Record<string, never>;
+                        support: Record<string, never>[];
+                    } | components["schemas"]["OntologyExternalClassification"];
+                    "application/x-sparkles+json": components["schemas"]["OntologyClassificationReceipt"] | components["schemas"]["OntologyExternalClassificationReceipt"];
                     "text/owl-functional": string;
                 };
             };
@@ -24546,6 +24679,8 @@ export interface operations {
                 imports?: boolean;
                 /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
                 mode?: "lenient" | "strict";
+                /** @description Classify both revisions and include hierarchy changes, Manchester text and clause effects in JSON. Unsupported effects are unknown. */
+                semantic?: boolean;
                 /** @description The earlier state: a commit number, a timestamp or a named snapshot, as `at` takes them. */
                 from?: string;
                 /** @description The later state (the head by default). */
@@ -25504,6 +25639,51 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getOntologyIriPolicy: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
+                graph?: string;
+                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
+                imports?: boolean;
+                /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
+                mode?: "lenient" | "strict";
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Matching policies. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        dataset?: string;
+                        policies?: {
+                            graphs?: string[];
+                            policy?: Record<string, never>;
+                            resource?: string;
+                        }[];
+                        reservationBranch?: string;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
     parseManchester: {
         parameters: {
             query?: {
@@ -25517,7 +25697,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description The ontology and the text. */
+        /** @description The ontology and the text. Document input uses its own prefixes and returns the header, axioms and both document renderings. */
         requestBody: {
             content: {
                 "application/json": {
@@ -25525,7 +25705,7 @@ export interface operations {
                      * @description What the text is (`classExpression` by default).
                      * @enum {string}
                      */
-                    as?: "classExpression" | "dataRange" | "individual" | "literal" | "axiom";
+                    as?: "classExpression" | "dataRange" | "individual" | "literal" | "axiom" | "document";
                     /** @description A graph IRI or `default`, or a list of them. */
                     graph?: unknown;
                     imports?: boolean;
@@ -25537,13 +25717,22 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The value in its JSON form, `ofn` and `manchester`. */
+            /** @description The parsed value or a Manchester document with its header and axioms. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": {
+                        as?: string;
+                        axioms?: Record<string, never>[];
+                        header?: Record<string, never>;
+                        manchester?: string | null;
+                        ofn?: string;
+                        value?: unknown;
+                    } & {
+                        [key: string]: unknown;
+                    };
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -26028,6 +26217,10 @@ export interface operations {
                 mode?: "lenient" | "strict";
                 /** @description Follow `owl:imports` to graphs of the dataset (`true` or `dataset`, the default), read no import (`false` or `none`), or first fetch each import that resolves to no graph through the outbound policy (`fetch`), which commits the fetched graphs and needs admin access; a session caller sends the CSRF token with it. */
                 imports?: boolean | ("true" | "false" | "dataset" | "none" | "fetch");
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description Include readable materialized types and labels. */
+                inferences?: boolean;
                 /** @description The text searched for. */
                 q?: string;
                 /** @description Entity kinds, comma separated: `class`, `property` (every kind of property), `objectProperty`, `dataProperty`, `annotationProperty`, `individual`, `datatype`, `concept`, `conceptScheme` or `collection` (all kinds by default). */
@@ -26061,12 +26254,22 @@ export interface operations {
                     "application/json": {
                         commit?: number;
                         dataset?: string;
+                        fetchWarnings?: string[];
+                        fetchedImports?: string[];
                         graphs?: string[];
                         /**
                          * @description Whether the index reflected the head, applied the changes of later commits or was built for this search.
                          * @enum {string}
                          */
                         index?: "current" | "updated" | "built";
+                        inferences?: {
+                            commitsSince?: number | null;
+                            graph?: string;
+                            included: boolean;
+                            profile?: string;
+                            reason?: string | null;
+                            stale?: boolean | null;
+                        };
                         limit?: number;
                         more?: boolean;
                         next?: number | null;
@@ -31666,7 +31869,15 @@ export interface operations {
         };
     };
     whoami: {
-        parameters: EmptyParameters;
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
         requestBody?: never;
         responses: {
             /** @description The caller. */

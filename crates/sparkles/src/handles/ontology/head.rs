@@ -43,6 +43,9 @@ pub const MAX_NODES: usize = 1000;
 pub const MAX_FRAGMENT: usize = 100_000;
 /// The most reified declarations the counts map.
 pub const MAX_REIFIED: usize = 10_000;
+// Validate and then collect the fragment. Each declaration also needs
+// target, property and source probes and a reverse link to its reifier.
+const MAX_SCANNED: usize = 2 * MAX_FRAGMENT + 4 * MAX_REIFIED;
 
 /// The types that make an IRI a property of OWL, directly or by the OWL 1 rules.
 const PROPERTY_TYPES: [&str; 11] = [
@@ -349,7 +352,7 @@ impl<'a> Reader<'a> {
     }
 
     fn exhausted(&self) -> bool {
-        self.bounded.get() && self.n.get() > MAX_FRAGMENT
+        self.bounded.get() && self.n.get() > MAX_SCANNED
     }
 
     /// Each quad of the graphs read whose key in `perm` starts with `prefix`, until `f`

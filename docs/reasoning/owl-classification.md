@@ -68,7 +68,9 @@ Large ontologies run as durable `classify` server jobs with lease renewal, and `
 
 ## DL Query and ROBOT commands
 
-Sparkles pairs interactive Manchester DL Query evaluation with single-process ROBOT-compatible release pipelines.
+The [ontology review API](../API.md#ontology-review-and-refactoring) formats whole Manchester documents, checks axiom supports and compares classified hierarchies. An operator-installed sandbox can run an external DL adapter.
+
+DL Query can retain one private RL base per eligible shared ontology and assertion mode. This trades up to 256 MiB of estimated retained memory per mapping for reuse at one commit. The query definition rolls back after each read.
 
 - `ds.ontology().dl_query()`, `POST /$/ontology/{ds}/dl-query`, `sparkles ontology dl-query`, bindings, and MCP `ontology_dl_query` answer Manchester, functional, and JSON class expressions with equivalents, direct or inferred superclasses and subclasses, and instances. OWL 2 EL expressions saturate incrementally against kept taxonomies, while non-EL expressions fall back to demand OWL 2 RL over an in-memory copy unless `elOnly` is set.
 - `sparkles ontology reason`, `reduce`, `relax`, and `materialize` mirror ROBOT 1.9.11 flags, exit codes, and in-process chaining over `--input` files, `--loc` stores or `--server` datasets, writing `.ofn`, `.owx`, `.omn`, `.obo`, `.json`, `.owl`, `.ttl`, or `.nt` (optionally gzipped). `--reasoner ELK` runs EL rules alone, while `--reasoner hermit` or `jfact` enables strict completeness by default.

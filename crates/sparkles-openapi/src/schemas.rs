@@ -173,6 +173,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         }),
     }};
     put_obj! { put, "Whoami" => {
+        "branch": string() => "The branch used to evaluate dataset grants.",
         *"authEnabled": boolean(),
         *"principal": obj_schema! {
             *"kind": string_enum(&["local", "anonymous", "user", "token", "oidc", "proxy"]),

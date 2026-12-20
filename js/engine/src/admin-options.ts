@@ -37,7 +37,7 @@ const keys: Record<string, readonly string[]> = {
   'ontology.axioms': [...read, 'type', 'about', 'assertions', ...page],
   'ontology.entities': [...read, 'kind', ...page],
   'ontology.entity': [...read, 'kind', 'assertions', 'limit'],
-  'ontology.search': [...selection, 'kind', 'lang', ...page, 'fuzzy', 'definitions'],
+  'ontology.search': [...read, 'kind', 'lang', ...page, 'fuzzy', 'definitions'],
   'ontology.hierarchy': [
     ...materialized,
     'iri',

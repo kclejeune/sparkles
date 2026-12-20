@@ -218,8 +218,13 @@ validation reuse Sparkles' own F09, F10, C15 and SHACL implementations.
 
 ## Outcome
 
-Items 1655–1659 track governance extensions. Items 1630 and 1631 cover broader
-co-editing broadcasts and pool admission. The editable schema diagram remains
+Items 1655–1659 track governance extensions. Item 1630 covers broader co-editing broadcasts.
+Historical recomputations acquire a query pool grant under the stream deadline.
+The [review API](../../API.md#ontology-review-and-refactoring) supplies diagram data,
+document conversion, semantic comparisons, checked supports and graph edits.
+The server exposes C30 policy discovery and branch-specific caller levels.
+The RL query path can reuse a private base at one commit, with each definition
+confined to a transaction that rolls back. The editable schema diagram remains
 in [U07](../U07-data-quality-and-schema-diagram.md) and U12.
 
 ### Visual SHACL shape editor
@@ -730,8 +735,8 @@ scratch budget. Masked reads and oversized indexes retain the scan path.
 
 The Individuals filter searches names at the current branch head and reads each candidate's
 memberships at the displayed commit. It skips candidates absent from that revision, keeps
-valid matches and displays hard read failures. Historical name search remains under item
-658.
+valid matches and displays hard read failures. The search API accepts the displayed commit through `at`.
+Part 2 connects the Individuals filter to that selector.
 
 **Reads.** Opening the editor reads the summary and the first level of the tree on screen.
 The other trees read when their tab opens. Names come from the hierarchy answers and from
@@ -874,7 +879,9 @@ beside the ontology's axioms, which it reads in place, saturates again only what
 axiom and any change since its last run reach, and gives the answers from the saturated
 contexts without building a taxonomy. The next run over the kept state lets the axiom go,
 so the ontology's classification is reused and its taxonomy left as it was. Outside EL the OWL 2 RL rules answer by demand reasoning over a copy in
-memory of the terminology, the defining axioms and the assertions. Automatic reasoning
+memory of the terminology and, for instance queries, the assertions. One eligible
+base is retained per mapping, keyed by commit and assertion selection. Each
+definition lives in a private transaction that rolls back. Automatic reasoning
 chooses EL when the expression and every logical axiom are inside it. Explicit
 EL-only refuses an expression outside EL and reports omitted ontology axioms.
 Every answer
@@ -1040,15 +1047,13 @@ appears once, at its best match. The ranking keeps a bounded heap of the best hi
 far and skips candidates that cannot enter it, which keeps typo queries over short
 prefixes within the latency target.
 
-**Maintenance.** Each branch holds its index in its dataset state. The first search
-builds it from the head, and a later search reads the commits since its own through the
+**Maintenance.** Each branch holds its index in its dataset state. The server warms open persistent branches sequentially. The first search builds a missing index, and a later search reads the commits since its own through the
 change ring or the change feed and applies their added and removed triples. A change
 record that is not available, more than 500,000 changed triples, or a head behind the
 index, as after a restore, rebuild it. An aborted transaction leaves no commit and so no
 change. The search's deadline and cancellation stop a build or a wait for another
 caller's update, and a stopped build leaves the previous index in place. Commits do not touch the index, so the write path is
-unchanged. Nothing is persisted, so there is no format to version, and a restart
-rebuilds the index at the first search. Tests compare the index after random commits, SKOS-XL relinks, writes
+unchanged. Nothing is persisted, so there is no format to version, and a restart schedules a fresh build. Tests compare the index after random commits, SKOS-XL relinks, writes
 on a branch, a merge, its revert and a reopen with one built from scratch.
 
 **Measurements.** On atlas, an Intel Core i5-13500, typeahead queries of 1 to 12
@@ -1061,9 +1066,9 @@ small commits applied the commit in under 3 ms with no rebuild. The
 [entity search benchmark](../../benchmarks/entity-search/README.md) records the method
 and the run.
 
-**Remaining work.** A persisted index that avoids the build at the first search after a start is item
-657, searches at a past commit or with inferred kinds are item 658, and
-word segmentation for scripts written without spaces is item 659. The ontology
+Retained commits use temporary indexes. Materialized types and labels obey graph and
+triple restrictions. ICU segments Chinese, Japanese and Thai labels. Item 657 retains
+the comparison of startup and persistence costs. The ontology
 editor's tree filter, the DL Query entity completion and the thesaurus editor's label
 search can move to this search under item 660.
 
@@ -1225,8 +1230,8 @@ own source. The Why drawer requests one verified support for a selected kept cla
 with its revision, slot, result ID, subject, relation, offset and target. A changed
 source or an isolated classification cannot silently switch to a live triple proof.
 
-Search at a past state remains in item 658 and other servers'
-term pages in item 461.
+Item 658 provides search at retained commits. Part 2 connects the Individuals filter.
+Other servers' term pages remain in item 461.
 
 ### Ontology summary head
 
@@ -1436,8 +1441,8 @@ strict `If-Match` preconditions. When `OntoPreview` receives `409 coedit-conflic
 keeps the operation open and offers **Review on latest** to re-run the dry run against
 the conflict's head commit beside **Reload latest**. Live delta broadcasts currently cover
 `POST /$/ontology/{ds}/axioms` and `DELETE /$/ontology/{ds}/entity` while other writes
-reach open pages through the commit feed (roadmap item 1630), and charging historical
-recomputations to the query memory pool grant is tracked in roadmap item 1631. Real-time
+reach open pages through the commit feed under item 1630. A masked or multi-graph
+delta acquires its own query pool grant and holds it through rendering. Real-time
 co-editing for notebooks stays out of scope for
 [U05](../U05-notebooks.md#1-summary-goals-non-goals).
 

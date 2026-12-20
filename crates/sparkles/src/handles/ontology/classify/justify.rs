@@ -3,7 +3,6 @@
 use super::super::kept::{KeptQuery, KeptRead, Part};
 use super::*;
 
-const MAX_AXIOMS: usize = 256;
 const MAX_BYTES: usize = 1 << 20;
 
 impl Ontologies {
@@ -71,46 +70,6 @@ impl Ontologies {
             return Err(unavailable());
         }
         let o = self.open_at(&snap, req, opts)?;
-        let work = working(opts, &o);
-        let too_large = || Error::invalid("justification exceeds 256 logical axioms or 1 MiB");
-        stage_axioms(&work, MAX_AXIOMS)?;
-        let mut axioms = Vec::with_capacity(MAX_AXIOMS);
-        let mut bytes = 0usize;
-        let mut charge = |kind: &AxiomKind| -> Result<()> {
-            check(opts)?;
-            bytes = bytes.saturating_add(sparkles_owl::classify::axiom_copy_bytes(kind));
-            if bytes > MAX_BYTES {
-                return Err(too_large());
-            }
-            Ok(())
-        };
-        for ax in o.ontology.axioms.keys() {
-            check(opts)?;
-            if logical(&ax.kind) {
-                if axioms.len() == MAX_AXIOMS {
-                    return Err(too_large());
-                }
-                charge(&ax.kind)?;
-                axioms.push(&ax.kind);
-            }
-        }
-        let mut assertions = Vec::new();
-        if q.assertions {
-            o.assertions_with_memory(opts, Some(&work), |ax, triple, _| {
-                if let Some(ax) = classified(ax, triple)
-                    && logical(&ax.kind)
-                {
-                    if axioms.len() + assertions.len() == MAX_AXIOMS {
-                        return Err(too_large());
-                    }
-                    charge(&ax.kind)?;
-                    stage_assertion(&work, &ax)?;
-                    assertions.push(ax);
-                }
-                Ok(true)
-            })?;
-            axioms.extend(assertions.iter().map(|a| &a.kind));
-        }
         let request = ClassifyRequest {
             assertions: q.assertions,
             el_only: q.el_only,
@@ -122,28 +81,10 @@ impl Ontologies {
             },
             ..Default::default()
         };
-        let staged = work.lock().bytes();
-        let proves = |input: &[&AxiomKind]| -> Result<bool> {
-            check(opts)?;
-            let mut sat = Saturation::new();
-            let (out, _) = run(
-                &mut sat,
-                ClassifyRun {
-                    axioms: input,
-                    changes: None,
-                    par: admit(1, opts)?,
-                    opts,
-                    request: &request,
-                    dropped: None,
-                    unmapped: &Unmapped::default,
-                    work: &work,
-                    reused_credit: 0,
-                },
-            )?;
-            work.lock().grow(sat.description_memory() as u64)?;
+        let support = minimize(&o, &request, opts, &[], |out, sat, _| {
             let t = &out.taxonomy;
             let class = sparkles_owl::Class::new;
-            let proved = out.consistent
+            out.consistent
                 && match q.part {
                     Part::Status => t.is_unsatisfiable(&class(about)),
                     Part::Parents => t.is_subclass(&class(about), &class(iri)),
@@ -179,34 +120,10 @@ impl Ontologies {
                         });
                         forward && reverse
                     }
-                };
-            drop(out);
-            drop(sat);
-            work.lock().shrink_to(staged);
-            Ok(proved)
-        };
-        if !proves(&axioms)? {
-            return Err(unavailable());
-        }
-        for index in (0..axioms.len()).rev() {
-            let omitted = axioms.remove(index);
-            if !proves(&axioms)? {
-                axioms.insert(index, omitted);
-            }
-        }
-        if !proves(&axioms)? {
-            return Err(unavailable());
-        }
-        work.lock().grow((bytes * 8 + MAX_BYTES) as u64)?;
+                }
+        })?;
         let renderer = sparkles_owl::ofn::Renderer::new(std::iter::empty::<(String, String)>());
-        let mut support = Vec::new();
-        let mut remaining = MAX_BYTES;
-        for ax in axioms {
-            check(opts)?;
-            let text = renderer.axiom(&Axiom::new(ax.clone()));
-            remaining = remaining.checked_sub(text.len()).ok_or_else(too_large)?;
-            support.push(text);
-        }
+        let support = support.iter().map(|a| renderer.axiom(a)).collect();
         if self
             .kept_select(req, &snap, opts, q.result_id, q.assertions, q.el_only)
             .1
@@ -216,4 +133,179 @@ impl Ontologies {
         }
         Ok((reply, support))
     }
+
+    /// Check a requested axiom independently of a kept page. A missing proof
+    /// is never reported as a negative entailment.
+    pub fn justify_axiom(
+        &self,
+        req: &OntologyRequest,
+        goal: &Axiom,
+        assertions: bool,
+        opts: &QueryOptions,
+    ) -> Result<(Opened, Vec<Axiom>)> {
+        if req.inferences || req.imports == ImportMode::Fetch {
+            return Err(Error::invalid("justification needs asserted, local inputs"));
+        }
+        sparkles_owl::validate::axiom(goal).map_err(|e| Error::invalid(e.0))?;
+        let opts = self.anchored(opts)?;
+        let o = self.open(req, &opts)?;
+        if !logical(&goal.kind) && o.ontology.contains(goal) {
+            return Ok((o, vec![goal.clone()]));
+        }
+        let request = ClassifyRequest {
+            assertions,
+            threads: 1,
+            ..Default::default()
+        };
+        let probes = sparkles_owl::transform::entailment_probes(&goal.kind, || {
+            sparkles_owl::Individual::named(format!(
+                "urn:x-sparkles:witness:{}",
+                uuid::Uuid::new_v4()
+            ))
+        });
+        let support = minimize(&o, &request, &opts, &probes, |out, _, input| {
+            input.contains(&&goal.kind)
+                || (!probes.is_empty() && !out.consistent)
+                || sparkles_owl::transform::hierarchy_entails(&out.taxonomy, &goal.kind)
+                    == Some(true)
+        })?;
+        Ok((o, support))
+    }
+}
+
+fn minimize(
+    o: &Opened,
+    request: &ClassifyRequest,
+    opts: &QueryOptions,
+    probes: &[AxiomKind],
+    proved: impl Fn(&Classification, &Saturation, &[&AxiomKind]) -> bool,
+) -> Result<Vec<Axiom>> {
+    let unavailable =
+        || Error::invalid("no checked support for this axiom in the selected classifier fragment");
+    let work = working(opts, o);
+    let too_large = || Error::invalid("justification exceeds the 1 MiB byte budget");
+    let mut axioms = Vec::new();
+    let mut bytes = 0usize;
+    let mut charge = |kind: &AxiomKind| -> Result<()> {
+        check(opts)?;
+        stage_axioms(&work, 1)?;
+        bytes = bytes.saturating_add(sparkles_owl::classify::axiom_copy_bytes(kind));
+        if bytes > MAX_BYTES {
+            return Err(too_large());
+        }
+        Ok(())
+    };
+    for ax in o.ontology.axioms.keys() {
+        check(opts)?;
+        if logical(&ax.kind) {
+            charge(&ax.kind)?;
+            axioms.push(&ax.kind);
+        }
+    }
+    let mut assertions = Vec::new();
+    if request.assertions {
+        o.assertions_with_memory(opts, Some(&work), |ax, triple, _| {
+            if let Some(ax) = classified(ax, triple)
+                && logical(&ax.kind)
+            {
+                charge(&ax.kind)?;
+                stage_assertion(&work, &ax)?;
+                assertions.push(ax);
+            }
+            Ok(true)
+        })?;
+        axioms.extend(assertions.iter().map(|a| &a.kind));
+    }
+    for probe in probes {
+        charge(probe)?;
+    }
+    let staged = work.lock().bytes();
+    let proves = |premises: &[&AxiomKind]| -> Result<bool> {
+        let mut input = premises.to_vec();
+        input.extend(probes);
+        check(opts)?;
+        let mut sat = Saturation::new();
+        let (out, _) = run(
+            &mut sat,
+            ClassifyRun {
+                axioms: &input,
+                changes: None,
+                par: admit(1, opts)?,
+                opts,
+                request,
+                dropped: None,
+                unmapped: &Unmapped::default,
+                work: &work,
+                reused_credit: 0,
+            },
+        )?;
+        work.lock().grow(sat.description_memory() as u64)?;
+        let holds = proved(&out, &sat, premises);
+        drop(out);
+        drop(sat);
+        work.lock().shrink_to(staged);
+        Ok(holds)
+    };
+    if !proves(&axioms)? {
+        return Err(unavailable());
+    }
+    // Drop large irrelevant blocks first. The final singleton pass checks
+    // every surviving premise, including premises at a chunk boundary.
+    let mut width = axioms.len().next_power_of_two();
+    loop {
+        let mut end = axioms.len();
+        while end != 0 {
+            let start = end.saturating_sub(width);
+            let mut trial = Vec::with_capacity(axioms.len());
+            trial.extend_from_slice(&axioms[..start]);
+            trial.extend_from_slice(&axioms[end..]);
+            if proves(&trial)? {
+                axioms = trial;
+            }
+            end = start;
+        }
+        if width == 1 {
+            break;
+        }
+        width /= 2;
+    }
+    if !proves(&axioms)? {
+        return Err(unavailable());
+    }
+    work.lock().grow((bytes * 8 + MAX_BYTES) as u64)?;
+    let renderer = sparkles_owl::ofn::Renderer::new(std::iter::empty::<(String, String)>());
+    let mut remaining = MAX_BYTES;
+    axioms
+        .into_iter()
+        .map(|ax| {
+            check(opts)?;
+            let ax = Axiom::new(ax.clone());
+            let text = renderer
+                .axiom_bounded(&ax, remaining)
+                .ok_or_else(too_large)?;
+            remaining -= text.len();
+            Ok(ax)
+        })
+        .collect()
+}
+
+#[test]
+fn a_small_support_can_be_checked_among_more_than_256_axioms() {
+    let ds = crate::Dataset::memory();
+    let mut update =
+        String::from("PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> INSERT DATA { ");
+    for i in 0..300 {
+        update.push_str(&format!("<urn:C{i}> rdfs:subClassOf <urn:Top> . "));
+    }
+    update.push_str("<urn:Top> rdfs:subClassOf <urn:End> }");
+    ds.update(&update).unwrap();
+    let goal = Axiom::sub_class_of(
+        sparkles_owl::Class::new("urn:C42"),
+        sparkles_owl::Class::new("urn:End"),
+    );
+    let (_, support) = ds
+        .ontology()
+        .justify_axiom(&Default::default(), &goal, false, &Default::default())
+        .unwrap();
+    assert_eq!(support.len(), 2);
 }

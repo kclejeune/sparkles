@@ -212,6 +212,9 @@ pub enum IndexUse {
 pub struct SearchResults {
     /// the commit the index and the answer reflect
     pub commit: u64,
+    /// Requested materialization metadata. A hidden or absent graph has no record.
+    pub inferences: Option<super::Inferences>,
+    pub inferences_requested: bool,
     pub hits: Vec<SearchHit>,
     /// whether hits follow the page
     pub more: bool,
@@ -263,8 +266,9 @@ impl SearchSlot {
     fn current(
         &self,
         store: &Store,
-        check: &dyn Fn() -> Result<()>,
+        opts: &QueryOptions,
     ) -> Result<(RwLockReadGuard<'_, Option<Index>>, Arc<Snapshot>, IndexUse)> {
+        let check = || super::check(opts);
         let snap = store.snapshot();
         {
             let g = self.index.read();
@@ -286,28 +290,44 @@ impl SearchSlot {
         }
         let (snap, used) = match seq {
             Some(s) if s == snap.commit => (snap, IndexUse::Current),
-            Some(s) if s < snap.commit => match self.update_from(store, s) {
+            Some(s) if s < snap.commit => match self.update_from(store, s, opts) {
                 Some(snap) => (snap, IndexUse::Updated),
-                None => (self.build(&snap, check)?, IndexUse::Built),
+                None => (self.build(&snap, opts)?, IndexUse::Built),
             },
-            _ => (self.build(&snap, check)?, IndexUse::Built),
+            _ => (self.build(&snap, opts)?, IndexUse::Built),
         };
         Ok((self.index.read(), snap, used))
     }
 
     /// Apply the changes after commit `seq`, or `None` when they cannot be.
-    fn update_from(&self, store: &Store, seq: u64) -> Option<Arc<Snapshot>> {
+    fn update_from(&self, store: &Store, seq: u64, opts: &QueryOptions) -> Option<Arc<Snapshot>> {
         let d = DeltaSet::read(store, seq, &Control::none());
         if !d.complete || d.added.len() + d.removed.len() > MAX_UPDATE_CHANGES {
             return None;
         }
         let mut w = self.index.write();
         let ix = w.as_mut()?;
-        match ix.apply(&d.snapshot, &d.added, &d.removed) {
+        let mut memory = ix.retained.take()?;
+        match ix.apply(&d.snapshot, &d.added, &d.removed, &mut memory, &|| {
+            super::check(opts)
+        }) {
             Ok(true) => {
+                // Compaction temporarily holds both copies. Defer it if
+                // the query cannot cover the overlap.
                 if ix.wants_compaction() {
-                    *ix = ix.compacted();
+                    let mut scratch = crate::reasoning::memory::Memory::query(opts);
+                    if scratch.grow(memory.bytes()).is_ok() {
+                        *ix = ix.compacted();
+                        memory.shrink_to(ix.bytes() as u64);
+                    }
                 }
+                // Posting lists and table capacity can grow by more than
+                // the per-fact charge. Never publish an uncovered update.
+                if memory.cover(ix.bytes() as u64).is_err() {
+                    *w = None;
+                    return None;
+                }
+                ix.retained = Some(memory);
                 self.updates.fetch_add(1, Ordering::Relaxed);
                 Some(d.snapshot.clone())
             }
@@ -318,9 +338,19 @@ impl SearchSlot {
         }
     }
 
-    fn build(&self, snap: &Arc<Snapshot>, check: &dyn Fn() -> Result<()>) -> Result<Arc<Snapshot>> {
+    fn build(&self, snap: &Arc<Snapshot>, opts: &QueryOptions) -> Result<Arc<Snapshot>> {
         let started = Instant::now();
-        let ix = Index::build(snap, check)?;
+        let mut memory = crate::reasoning::memory::Memory::query(opts);
+        let mut ix = Index::build_charged(snap, &|| super::check(opts), &mut memory)?;
+        memory.cover(ix.bytes() as u64)?;
+        if let Some(pool) = opts
+            .pool
+            .as_ref()
+            .or_else(|| opts.grant.as_ref().map(|g| g.pool()))
+        {
+            super::kept::admit_cached_memory_result(opts, pool, &mut memory)?;
+        }
+        ix.retained = Some(memory);
         let ms = started.elapsed().as_millis() as u64;
         tracing::debug!(
             "entity search index at commit {}: {} entities, {} values in {ms} ms",
@@ -349,25 +379,14 @@ pub(super) fn prefixed(iri: &str, prefixes: &BTreeMap<String, String>) -> Option
 impl Ontologies {
     /// Search the entities of the ontology `req` names for `search`, as the caller of
     /// `opts` may read them: the requested graphs and those their imports resolve to.
-    /// The search reads the head; `req.at` and `req.inferences` are refused.
+    /// Historical and pinned reads build an isolated index. Inferences follow the
+    /// same materialization and graph visibility rules as an ontology read.
     pub fn search(
         &self,
         req: &OntologyRequest,
         search: &SearchRequest,
         opts: &QueryOptions,
     ) -> Result<SearchResults> {
-        self.refuse_pinned("the entity search reads the head")?;
-        // a search of a retained commit or of inferences is roadmap item 658
-        if req.at.is_some() {
-            return Err(Error::invalid(
-                "the entity search reads the head and does not take at",
-            ));
-        }
-        if req.inferences {
-            return Err(Error::invalid(
-                "the entity search reads the asserted triples and does not take inferences",
-            ));
-        }
         search.validate()?;
         if req.imports == sparkles_reasoner::inputs::ImportMode::Fetch {
             return self.with_fetched(req, opts, |effective, controls, _| {
@@ -375,19 +394,53 @@ impl Ontologies {
             });
         }
         req.validate()?;
-        let opts = self.anchored(opts)?;
-        let state = self.ds.state();
-        let (guard, snap, used) = state
-            .entity_search
-            .current(self.ds.store(), &|| super::check(&opts))?;
-        let Some(ix) = guard.as_ref() else {
-            return Err(Error::invalid("the entity search index is not available"));
-        };
-        // the graphs read, through the caller's view
-        let mut opts = opts;
+        let mut temporary_memory;
+        let temporary;
+        let guard;
+        let (ix, snap, used, mut opts) =
+            if req.at.is_some() || self.pin()?.is_some() || opts.no_cache {
+                let (snap, opts) = self.state(req, opts)?;
+                temporary_memory = crate::reasoning::memory::Memory::query(&opts);
+                temporary =
+                    Index::build_charged(&snap, &|| super::check(&opts), &mut temporary_memory)?;
+                (&temporary, snap, IndexUse::Built, opts)
+            } else {
+                let opts = self.anchored(opts)?;
+                let (current, snap, used) = self
+                    .ds
+                    .state()
+                    .entity_search
+                    .current(self.ds.store(), &opts)?;
+                guard = current;
+                let ix = guard
+                    .as_ref()
+                    .ok_or_else(|| Error::invalid("the entity search index is not available"))?;
+                (ix, snap, used, opts)
+            };
         let (access, view, _) = super::read_view(&snap, &mut opts)?;
         let readable = |g: crate::id::Id| access.as_ref().is_none_or(|a| a.readable_id(&snap, g));
-        let (resolved, _) = req.resolve(&view, &readable, &opts)?;
+        let (mut resolved, _) = req.resolve(&view, &readable, &opts)?;
+        let record = if req.inferences {
+            self.ds.reasoning_record_with(&|| super::check(&opts))?
+        } else {
+            None
+        };
+        if record.is_some() {
+            let inferred = GraphRef::Named(super::INFERRED_GRAPH.into());
+            if !resolved.graphs.contains(&inferred) && inferred.id(&view).is_some_and(readable) {
+                resolved.graphs.push(inferred);
+            }
+        }
+        let inferences = if record.is_some() {
+            let ids: Vec<_> = resolved
+                .graphs
+                .iter()
+                .map(|g| g.id(&view).filter(|id| readable(*id)))
+                .collect();
+            self.inferences_of(&resolved.graphs, &ids, &snap, record.as_ref(), &opts)?
+        } else {
+            None
+        };
         let mut graphs = vec![false; ix.graphs.len()];
         for g in &resolved.graphs {
             let Some(id) = g.id(&view) else { continue };
@@ -421,6 +474,8 @@ impl Ontologies {
             ));
         }
         Ok(SearchResults {
+            inferences,
+            inferences_requested: req.inferences,
             commit: snap.commit,
             hits,
             more,
@@ -429,6 +484,19 @@ impl Ontologies {
             warnings,
             index: used,
         })
+    }
+
+    /// Bring the branch index up to date without ranking a dummy query.
+    pub fn warm_search(&self, opts: &QueryOptions) -> Result<()> {
+        self.refuse_pinned("only a live branch has a shared search index")?;
+        let opts = self.anchored(opts)?;
+        drop(
+            self.ds
+                .state()
+                .entity_search
+                .current(self.ds.store(), &opts)?,
+        );
+        Ok(())
     }
 
     /// What this branch's entity index holds, without building it.

@@ -314,9 +314,12 @@ fn skos_xl_labels_follow_their_nodes() {
 
 #[test]
 fn graphs_and_grants_limit_the_hits() {
-    let ds = dataset(
-        ":a a owl:Class ; rdfs:label \"apple\" .
-         GRAPH :g { :b a owl:Class ; rdfs:label \"apricot\" . :a rdfs:label \"apfel\"@de }",
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    update(
+        &ds,
+        "INSERT DATA { :a a owl:Class ; rdfs:label \"apple\" .
+         GRAPH :g { :b a owl:Class ; rdfs:label \"apricot\" . :a rdfs:label \"apfel\"@de } }",
     );
     let req = |g: &str| OntologyRequest {
         graphs: vec![GraphRef::parse(g).unwrap()],
@@ -359,12 +362,19 @@ fn graphs_and_grants_limit_the_hits() {
         )
         .unwrap();
     assert_eq!(r.hits[0].label.as_deref(), Some("apple"));
-    // history is refused
+    // A retained read sees the original graph mask and leaves the live index alone.
     let at = OntologyRequest {
-        at: Some(crate::history::At::Commit(1)),
+        at: Some(crate::history::At::Commit(ds.snapshot().commit)),
         ..Default::default()
     };
-    assert!(ds.ontology().search(&at, &s, &Default::default()).is_err());
+    update(
+        &ds,
+        "INSERT DATA { :c a owl:Class ; rdfs:label 'apartment' }",
+    );
+    assert_eq!(found(&both, &o), ["a", "c"]);
+    let before = ds.ontology().search_stats();
+    assert_eq!(found(&at, &o), ["a"]);
+    assert_eq!(ds.ontology().search_stats(), before);
 }
 
 /// A deterministic sequence of edits over a small vocabulary of entities, labels,
@@ -754,4 +764,167 @@ fn equal_values_of_one_entity_rank_as_a_rebuild_does() {
     );
     let built = search(&fresh, "water");
     assert_eq!(updated.hits, built.hits);
+}
+
+#[test]
+fn segmented_labels_keep_byte_highlights_and_all_kinds() {
+    for (label, query) in [
+        ("東京大学", "大学"),
+        ("中华人民共和国", "共和国"),
+        ("ภาษาไทย", "ไทย"),
+    ] {
+        let ds = dataset(&format!(
+            ":a a owl:Class, skos:Concept ; skos:prefLabel '{label}' ."
+        ));
+        ds.ontology().warm_search(&Default::default()).unwrap();
+        let r = search(&ds, query);
+        assert_eq!(r.index, IndexUse::Current);
+        assert_eq!(iris(&r), ["a"], "{label}");
+        assert_eq!(r.hits[0].kinds, [Kind::Class, Kind::Concept]);
+        let start = label.find(query).unwrap();
+        assert_eq!(r.hits[0].matched.highlight, [start..label.len()]);
+    }
+}
+
+#[test]
+fn materialized_types_and_labels_are_filtered_by_graph_grants() {
+    let ds = dataset(
+        ":Topic rdfs:subClassOf skos:Concept . :title rdfs:subPropertyOf skos:prefLabel .
+            :item a :Topic ; :title 'Mineralogy' .",
+    );
+    ds.reasoning()
+        .run(&crate::reasoning::ReasonRequest {
+            profile: sparkles_reasoner::Profile::Rdfs,
+            ..Default::default()
+        })
+        .unwrap();
+    let req = OntologyRequest {
+        inferences: true,
+        ..Default::default()
+    };
+    let mut q = SearchRequest::new("minera");
+    q.kinds = vec![Kind::Concept];
+    assert!(search_with(&ds, &q).hits.is_empty());
+    let r = ds.ontology().search(&req, &q, &Default::default()).unwrap();
+    assert_eq!(iris(&r), ["item"]);
+    assert_eq!(r.inferences.as_ref().unwrap().stale, Some(false));
+    update(&ds, "INSERT DATA { :item :title 'Geology' }");
+    let stale = ds.ontology().search(&req, &q, &Default::default()).unwrap();
+    let wire = super::super::wire::search_body("test", &q, &stale);
+    assert_eq!(wire["inferences"]["stale"], true);
+    let g = Graphs::Only(GraphRule::new(["default"], &[]));
+    let opts = QueryOptions {
+        graphs: Some(Arc::new(GraphAccess::graphs(g.clone(), g))),
+        ..Default::default()
+    };
+    let hidden = ds.ontology().search(&req, &q, &opts).unwrap();
+    assert!(hidden.hits.is_empty());
+    assert_eq!(
+        super::super::wire::search_body("test", &q, &hidden)["inferences"],
+        serde_json::json!({"included":false})
+    );
+}
+
+#[test]
+fn a_refused_search_build_never_publishes_a_partial_index() {
+    let ds = dataset(":a a owl:Class ; rdfs:label 'alpha' .");
+    let opts = QueryOptions {
+        max_memory_bytes: Some(1),
+        ..Default::default()
+    };
+    assert!(ds.ontology().warm_search(&opts).is_err());
+    assert!(ds.ontology().search_stats().commit.is_none());
+    assert_eq!(iris(&search(&ds, "alpha")), ["a"]);
+    let pinned = ds.ontology().at_snapshot(ds.snapshot());
+    assert!(
+        pinned
+            .search(&Default::default(), &SearchRequest::new("alpha"), &opts)
+            .is_err()
+    );
+    assert_eq!(ds.ontology().search_stats().builds, 1);
+}
+
+#[test]
+fn published_search_credit_lives_until_eviction() {
+    use sparkles_core::sparql::pool::QueryPool;
+    let pool = QueryPool::with_retained_capacity(4 << 20, 4 << 20).unwrap();
+    let opts = QueryOptions {
+        pool: Some(pool.clone()),
+        ..Default::default()
+    };
+    let ds = dataset(
+        ":a a skos:Concept ; skosxl:prefLabel :label . :label skosxl:literalForm 'Alpha' .",
+    );
+    ds.ontology().warm_search(&opts).unwrap();
+    let held = pool.domain_stats().retained_reserved;
+    assert!(held >= ds.ontology().search_stats().bytes as u64 && held > 0);
+    update(&ds, "INSERT DATA { :label skosxl:literalForm 'Beta' }");
+    ds.ontology().warm_search(&opts).unwrap();
+    assert!(pool.domain_stats().retained_reserved >= held);
+    drop(ds.state().entity_search.index.write().take());
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+}
+
+#[test]
+fn shared_xl_forms_refuse_fanout_before_materializing_every_copy() {
+    let mut data = format!(":label skosxl:literalForm '{}' .", "a".repeat(4096));
+    for i in 0..32 {
+        data.push_str(&format!(
+            " :a{i} a skos:Concept ; skosxl:prefLabel :label ."
+        ));
+    }
+    let ds = dataset(&data);
+    let opts = QueryOptions {
+        max_memory_bytes: Some(64 << 10),
+        ..Default::default()
+    };
+    assert!(matches!(
+        ds.ontology().warm_search(&opts),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(ds.ontology().search_stats().commit, None);
+}
+
+#[test]
+fn named_graph_search_admits_both_owned_names_on_build_and_update() {
+    let name = format!("urn:{}", "g".repeat(16 << 10));
+    let data = format!("GRAPH <{name}> {{ :a a owl:Class }}");
+    let ds = dataset(&data);
+    let small = QueryOptions {
+        max_memory_bytes: Some(24 << 10),
+        ..Default::default()
+    };
+    assert!(matches!(
+        ds.ontology().warm_search(&small),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(ds.ontology().search_stats().commit, None);
+    ds.ontology().warm_search(&Default::default()).unwrap();
+    assert!(ds.ontology().search_stats().bytes >= 2 * name.len());
+
+    let ds = dataset(":a a owl:Class .");
+    ds.ontology().warm_search(&small).unwrap();
+    update(&ds, &format!("INSERT DATA {{ {data} }}"));
+    assert!(matches!(
+        ds.ontology().warm_search(&small),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(ds.ontology().search_stats().commit, None);
+    assert_eq!(ds.ontology().search_stats().updates, 0);
+}
+
+#[test]
+fn incremental_search_covers_the_retained_posting_tables() {
+    let ds = dataset(":a a owl:Class .");
+    ds.ontology().warm_search(&Default::default()).unwrap();
+    let words = (0..300)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    update(&ds, &format!("INSERT DATA {{ :a rdfs:label '{words}' }}"));
+    ds.ontology().warm_search(&Default::default()).unwrap();
+    assert_eq!(ds.ontology().search_stats().updates, 1);
+    let slot = ds.state().entity_search.index.read();
+    let index = slot.as_ref().unwrap();
+    assert!(index.retained.as_ref().unwrap().bytes() >= index.bytes() as u64);
 }

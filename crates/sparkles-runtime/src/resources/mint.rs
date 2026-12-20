@@ -297,3 +297,48 @@ pub fn reserve(
         Ok(Reservation { iri, receipt })
     }
 }
+
+/// Discover policies through a dataset grant without exposing the catalog,
+/// other datasets, or other editors' OBO allocations. The graph selector
+/// restricts discovery. Omission lists this dataset's registered policies.
+pub fn policies(
+    st: &AppState,
+    ds: &Dataset,
+    p: &Principal,
+    graph: Option<&str>,
+) -> ApiResult<serde_json::Value> {
+    let view = p.view(&ds.name, Endpoint::Query);
+    let mut policies = Vec::new();
+    let principal = p.id();
+    for resource in &st.resources.read_for_export()?.resources {
+        let Some(mut policy) = resource.input.iri_policy.clone() else {
+            continue;
+        };
+        let graphs: Vec<_> = resource
+            .input
+            .graphs
+            .iter()
+            .filter(|g| {
+                g.dataset == ds.name
+                    && graph.is_none_or(|name| g.graph == name)
+                    && view.as_ref().is_none_or(|v| {
+                        v.readable(Some(&oxrdf::Term::NamedNode(NamedNode::new_unchecked(
+                            g.graph.clone(),
+                        ))))
+                    })
+            })
+            .map(|g| &g.graph)
+            .collect();
+        if graphs.is_empty() {
+            continue;
+        }
+        if let Rule::Obo { ranges, .. } = &mut policy.rule {
+            ranges.retain(|editor, _| editor == &principal);
+            if ranges.is_empty() {
+                continue;
+            }
+        }
+        policies.push(serde_json::json!({"resource":resource.id,"graphs":graphs,"policy":policy}));
+    }
+    Ok(serde_json::json!({"dataset":ds.name,"reservationBranch":"main","policies":policies}))
+}

@@ -88,6 +88,10 @@ test('strict inferred browse retains materialization source and bigint commits',
     ),
   );
   assert.equal((await ds.history.commit()).seq, at);
+  const historical = await ds.ontology.search('urn:A', { at, inferences: true });
+  assert.equal(historical.commit, at);
+  assert(historical.results.some((row) => row.iri === 'urn:A'));
+  assert.equal(historical.inferences.stale, false);
   await ds.reasoning.clear();
   await assert.rejects(ds.ontology.hierarchy(read));
 });
@@ -1512,6 +1516,18 @@ test('the ontology handle lists entities and answers entity accessors', async (t
     ['http://ex.org/A'],
   );
   await assert.rejects(onto.entity('http://ex.org/nothing'), NotFoundError);
+});
+
+test('ontology search accepts a retained commit with inferences', async (t) => {
+  const ds = t.resource(await Dataset.open(join(await temp(), 'db')));
+  await ds.update('INSERT DATA { <urn:Alpha> a <http://www.w3.org/2002/07/owl#Class> }');
+  const at = (await ds.history.commit()).seq;
+  await ds.update('DELETE WHERE { <urn:Alpha> ?p ?o }');
+  const page = await ds.ontology.search('urn:Alpha', { at, inferences: true });
+  assert.equal(page.commit, at);
+  assert.equal(page.results[0].iri, 'urn:Alpha');
+  assert.deepEqual(page.inferences, { included: false });
+  assert.deepEqual((await ds.ontology.search('urn:Alpha')).results, []);
 });
 
 test('the ontology handle searches entities with typos', async (t) => {

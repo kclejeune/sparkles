@@ -3285,7 +3285,7 @@ fn a_sibling_branch_snapshot_with_replaced_branch_id_is_refused() {
 }
 
 #[test]
-fn a_pinned_handle_refuses_diffs_searches_and_reads_at_other_states() {
+fn a_pinned_handle_searches_its_own_state_and_refuses_diffs_and_other_states() {
     let ds = ds(TAXONOMY);
     let held = ds.store().snapshot();
     ds.update(&format!("{BASE} INSERT DATA {{ :F a owl:Class }}"))
@@ -3302,14 +3302,11 @@ fn a_pinned_handle_refuses_diffs_searches_and_reads_at_other_states() {
         ),
         Err(Error::Invalid(_))
     ));
-    assert!(matches!(
-        pinned.search(
-            &req(),
-            &super::super::search::SearchRequest::new("A"),
-            &opts()
-        ),
-        Err(Error::Invalid(_))
-    ));
+    let search = super::super::search::SearchRequest::new("F");
+    let found = pinned.search(&req(), &search, &opts()).unwrap();
+    assert_eq!(found.commit, held.commit);
+    assert!(found.hits.is_empty());
+    assert!(ds.ontology().search_stats().commit.is_none());
     assert!(matches!(
         pinned.open_at(&head, &req(), &opts()),
         Err(Error::Invalid(_))
