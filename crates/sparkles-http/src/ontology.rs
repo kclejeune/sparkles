@@ -937,8 +937,19 @@ pub(super) async fn parse(
         _ => return Err(bad("text: the Manchester text to read")),
     };
     if o.get("as").and_then(J::as_str) == Some("document") {
+        let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+        let (cancel, _guard) = cancel_on_drop();
+        opts.cancel = Some(cancel);
+        let opts = ds
+            .dataset
+            .ontology()
+            .anchored(&opts)
+            .map_err(ontology_error)?;
         return blocking(move || {
-            Ok(Json(onto::wire::document_body(&text).map_err(ontology_error)?).into_response())
+            Ok(
+                Json(onto::wire::document_body(&text, &opts).map_err(ontology_error)?)
+                    .into_response(),
+            )
         })
         .await;
     }

@@ -1,11 +1,23 @@
 //! A fail-closed, operator-installed OWL DL adapter. The bundle is a
 //! self-contained read-only root filesystem with /reasoner as entrypoint.
+use sparkles::handles::ontology::classify::{EXTERNAL_DL_ADDRESS_SPACE, EXTERNAL_DL_TMPFS};
 use sparkles::{Error, Result};
 use std::io::{Read, Seek, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+const MAX_ADAPTERS: usize = 2;
+static ADAPTERS: Semaphore = Semaphore::const_new(MAX_ADAPTERS);
+
+fn admit(slots: &Semaphore) -> Result<SemaphorePermit<'_>> {
+    slots
+        .try_acquire()
+        .map_err(|_| Error::Conflict("external DL adapters are busy".into()))
+}
 
 pub(super) fn run(input: &[u8], check: &dyn Fn() -> Result<()>) -> Result<Vec<u8>> {
+    let _permit = admit(&ADAPTERS)?;
     let unavailable =
         || Error::invalid("external DL requires an installed sandbox and SPARKLES_DL_ROOT");
     let root = std::env::var_os("SPARKLES_DL_ROOT").ok_or_else(unavailable)?;
@@ -19,9 +31,24 @@ pub(super) fn run(input: &[u8], check: &dyn Fn() -> Result<()>) -> Result<Vec<u8
     let mut output = tempfile::tempfile()?;
     check()?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut child = Command::new("prlimit")
+    // RLIMIT_NPROC counts every task of the host user. Enforce the
+    // tighter per-run process and aggregate memory limits on the scope.
+    // Scope mode execs the command, so kill/wait still own the sandbox.
+    let mut child = Command::new("systemd-run")
         .args([
-            "--as=1073741824",
+            "--user",
+            "--scope",
+            "--quiet",
+            "--property=TasksMax=64",
+            &format!(
+                "--property=MemoryMax={}",
+                EXTERNAL_DL_ADDRESS_SPACE + EXTERNAL_DL_TMPFS
+            ),
+            "--property=MemorySwapMax=0",
+            "--",
+            "prlimit",
+            &format!("--as={EXTERNAL_DL_ADDRESS_SPACE}"),
+            "--nproc=4096",
             "--fsize=4194304",
             "--cpu=30",
             "--core=0",
@@ -44,6 +71,8 @@ pub(super) fn run(input: &[u8], check: &dyn Fn() -> Result<()>) -> Result<Vec<u8
             "/proc",
             "--dev",
             "/dev",
+            "--size",
+            &EXTERNAL_DL_TMPFS.to_string(),
             "--tmpfs",
             "/tmp",
             "--chdir",
@@ -78,4 +107,14 @@ pub(super) fn run(input: &[u8], check: &dyn Fn() -> Result<()>) -> Result<Vec<u8
     let mut bytes = Vec::new();
     output.take((4 << 20) + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+#[test]
+fn adapter_slots_are_exclusive_and_reusable() {
+    let slots = Semaphore::new(MAX_ADAPTERS);
+    let first = admit(&slots).unwrap();
+    let _second = admit(&slots).unwrap();
+    assert!(matches!(admit(&slots), Err(Error::Conflict(_))));
+    drop(first);
+    assert!(admit(&slots).is_ok());
 }

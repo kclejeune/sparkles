@@ -24843,6 +24843,315 @@
         ],
         "type": "object"
       },
+      "OntologyExternalClassification": {
+        "properties": {
+          "axioms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "commit": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "consistent": {
+            "type": "boolean"
+          },
+          "engine": {
+            "enum": [
+              "external"
+            ],
+            "type": "string"
+          },
+          "unsatisfiable": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "written": {
+            "additionalProperties": true,
+            "properties": {
+              "absent": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "added": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "addedAxioms": {
+                "items": {
+                  "properties": {
+                    "axiom": {
+                      "additionalProperties": true,
+                      "description": "An OWL axiom in the public structural JSON form.",
+                      "type": "object"
+                    },
+                    "ofn": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "ofn",
+                    "axiom"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "axiomsTruncated": {
+                "type": "boolean"
+              },
+              "committed": {
+                "type": "boolean"
+              },
+              "declared": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "deleted": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inserted": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kept": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "present": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "removed": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "removedAxioms": {
+                "items": {
+                  "properties": {
+                    "axiom": {
+                      "additionalProperties": true,
+                      "description": "An OWL axiom in the public structural JSON form.",
+                      "type": "object"
+                    },
+                    "ofn": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "ofn",
+                    "axiom"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "added",
+              "present",
+              "removed",
+              "absent",
+              "declared",
+              "addedAxioms",
+              "removedAxioms",
+              "axiomsTruncated",
+              "inserted",
+              "deleted",
+              "kept",
+              "committed"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "engine",
+          "consistent",
+          "axioms",
+          "unsatisfiable",
+          "commit"
+        ],
+        "type": "object"
+      },
+      "OntologyExternalClassificationReceipt": {
+        "properties": {
+          "axioms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "commit": {
+            "$ref": "#/components/schemas/Commit"
+          },
+          "committed": {
+            "type": "boolean"
+          },
+          "consistent": {
+            "type": "boolean"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "datasetId": {
+            "type": "string"
+          },
+          "engine": {
+            "enum": [
+              "external"
+            ],
+            "type": "string"
+          },
+          "unsatisfiable": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "validation": {
+            "$ref": "#/components/schemas/ValidationSummary"
+          },
+          "written": {
+            "additionalProperties": true,
+            "properties": {
+              "absent": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "added": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "addedAxioms": {
+                "items": {
+                  "properties": {
+                    "axiom": {
+                      "additionalProperties": true,
+                      "description": "An OWL axiom in the public structural JSON form.",
+                      "type": "object"
+                    },
+                    "ofn": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "ofn",
+                    "axiom"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "axiomsTruncated": {
+                "type": "boolean"
+              },
+              "committed": {
+                "type": "boolean"
+              },
+              "declared": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "deleted": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inserted": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kept": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "present": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "removed": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "removedAxioms": {
+                "items": {
+                  "properties": {
+                    "axiom": {
+                      "additionalProperties": true,
+                      "description": "An OWL axiom in the public structural JSON form.",
+                      "type": "object"
+                    },
+                    "ofn": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "ofn",
+                    "axiom"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "added",
+              "present",
+              "removed",
+              "absent",
+              "declared",
+              "addedAxioms",
+              "removedAxioms",
+              "axiomsTruncated",
+              "inserted",
+              "deleted",
+              "kept",
+              "committed"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "engine",
+          "consistent",
+          "axioms",
+          "unsatisfiable",
+          "commit",
+          "dataset",
+          "datasetId",
+          "committed",
+          "written"
+        ],
+        "type": "object"
+      },
       "OntologyFrameClassification": {
         "properties": {
           "classificationSource": {
@@ -55687,43 +55996,21 @@
                       "type": "object"
                     },
                     {
-                      "properties": {
-                        "axioms": {
-                          "items": {
-                            "type": "string"
-                          },
-                          "type": "array"
-                        },
-                        "commit": {
-                          "type": "integer"
-                        },
-                        "consistent": {
-                          "type": "boolean"
-                        },
-                        "engine": {
-                          "enum": [
-                            "external"
-                          ],
-                          "type": "string"
-                        },
-                        "unsatisfiable": {
-                          "items": {
-                            "type": "string"
-                          },
-                          "type": "array"
-                        }
-                      },
-                      "required": [
-                        "engine"
-                      ],
-                      "type": "object"
+                      "$ref": "#/components/schemas/OntologyExternalClassification"
                     }
                   ]
                 }
               },
               "application/x-sparkles+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OntologyClassificationReceipt"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/OntologyClassificationReceipt"
+                    },
+                    {
+                      "$ref": "#/components/schemas/OntologyExternalClassificationReceipt"
+                    }
+                  ]
                 }
               },
               "text/owl-functional": {
@@ -60837,6 +61124,41 @@
                         "built"
                       ],
                       "type": "string"
+                    },
+                    "inferences": {
+                      "properties": {
+                        "commitsSince": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "graph": {
+                          "type": "string"
+                        },
+                        "included": {
+                          "type": "boolean"
+                        },
+                        "profile": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "stale": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "included"
+                      ],
+                      "type": "object"
                     },
                     "limit": {
                       "type": "integer"

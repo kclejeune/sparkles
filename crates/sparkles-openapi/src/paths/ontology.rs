@@ -348,8 +348,8 @@ pub(super) fn ontology(p: &mut Paths) {
                 "expansion": string_enum(&["cautious", "eager"]) => "The expansion strategy of the disjunctive rules, `cautious` by default. Both give the same answer.",
             })
             .resp("200", "The classification, or the receipt-bearing classification under `application/x-sparkles+json` when a `target` write asks for a receipt.", Some(media_content([
-                ("application/json", one_of([sref("OntologyClassification"), sref("OntologyFrameClassification"), obj_schema! { *"support": array(any_obj()), *"goal": any_obj(), "commit":int() }, obj_schema! { *"engine":string_enum(&["external"]), "consistent":boolean(), "axioms":strings(), "unsatisfiable":strings(), "commit":int() }])),
-                ("application/x-sparkles+json", sref("OntologyClassificationReceipt")),
+                ("application/json", one_of([sref("OntologyClassification"), sref("OntologyFrameClassification"), obj_schema! { *"support": array(any_obj()), *"goal": any_obj(), "commit":int() }, sref("OntologyExternalClassification")])),
+                ("application/x-sparkles+json", one_of([sref("OntologyClassificationReceipt"), sref("OntologyExternalClassificationReceipt")])),
                 ("text/owl-functional", string()),
             ])))
             .errors(&[400, 403, 404, 408, 409, 422, 507]);
@@ -449,6 +449,10 @@ pub(super) fn ontology(p: &mut Paths) {
                 "limit": int(),
                 "more": boolean(),
                 "next": nullable("integer"),
+                "inferences": obj_schema! {
+                    *"included": boolean(), "graph": string(), "profile": string(),
+                    "stale": nullable("boolean"), "commitsSince": nullable("integer"), "reason": nullable("string"),
+                },
                 "index": string_enum(&["current", "updated", "built"]) => "Whether the index reflected the head, applied the changes of later commits or was built for this search.",
             })
             .errors(&[400, 404, 408, 409]);

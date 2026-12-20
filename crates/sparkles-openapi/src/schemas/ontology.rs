@@ -227,6 +227,34 @@ pub(super) fn put_all(put: &mut impl FnMut(&str, J)) {
         *"kept": n(),
         *"committed": boolean(),
     };
+    let external = props! {
+        "engine": string_enum(&["external"]),
+        "consistent": boolean(),
+        "axioms": strings(),
+        "unsatisfiable": strings(),
+        "commit": n(),
+        "written": written_obj.clone(),
+    };
+    let mut required = vec!["engine", "consistent", "axioms", "unsatisfiable", "commit"];
+    put(
+        "OntologyExternalClassification",
+        obj(&required, external.clone()),
+    );
+    required.extend(["dataset", "datasetId", "committed", "written"]);
+    put(
+        "OntologyExternalClassificationReceipt",
+        obj(
+            &required,
+            props! {
+                ..external,
+                "dataset": string(),
+                "datasetId": string(),
+                "committed": boolean(),
+                "commit": sref("Commit"),
+                "validation": sref("ValidationSummary"),
+            },
+        ),
+    );
     let classification_required = [
         "dataset",
         "commit",

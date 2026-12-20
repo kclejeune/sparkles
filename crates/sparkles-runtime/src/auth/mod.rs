@@ -1172,7 +1172,10 @@ impl Principal {
             .filter(|e| self.can_at(ds, *e, Level::Read))
             .collect();
         let views: Vec<_> = allowed.iter().filter_map(|e| self.view(ds, *e)).collect();
-        let graphs = allowed.iter().any(|e| self.access.graphs_limited(ds, *e));
+        let qualified = self.qualified(ds);
+        let graphs = allowed
+            .iter()
+            .any(|e| self.access.graphs_limited(&qualified, *e));
         let triples = views.iter().any(|v| v.triples.is_some());
         let endpoints = (allowed.len() < Endpoint::ALL.len()).then_some(allowed);
         (graphs || triples || endpoints.is_some()).then_some(Limits {

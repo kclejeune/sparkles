@@ -807,17 +807,21 @@ fn materialized_types_and_labels_are_filtered_by_graph_grants() {
     assert!(search_with(&ds, &q).hits.is_empty());
     let r = ds.ontology().search(&req, &q, &Default::default()).unwrap();
     assert_eq!(iris(&r), ["item"]);
+    assert_eq!(r.inferences.as_ref().unwrap().stale, Some(false));
+    update(&ds, "INSERT DATA { :item :title 'Geology' }");
+    let stale = ds.ontology().search(&req, &q, &Default::default()).unwrap();
+    let wire = super::super::wire::search_body("test", &q, &stale);
+    assert_eq!(wire["inferences"]["stale"], true);
     let g = Graphs::Only(GraphRule::new(["default"], &[]));
     let opts = QueryOptions {
         graphs: Some(Arc::new(GraphAccess::graphs(g.clone(), g))),
         ..Default::default()
     };
-    assert!(
-        ds.ontology()
-            .search(&req, &q, &opts)
-            .unwrap()
-            .hits
-            .is_empty()
+    let hidden = ds.ontology().search(&req, &q, &opts).unwrap();
+    assert!(hidden.hits.is_empty());
+    assert_eq!(
+        super::super::wire::search_body("test", &q, &hidden)["inferences"],
+        serde_json::json!({"included":false})
     );
 }
 
@@ -838,4 +842,45 @@ fn a_refused_search_build_never_publishes_a_partial_index() {
             .is_err()
     );
     assert_eq!(ds.ontology().search_stats().builds, 1);
+}
+
+#[test]
+fn published_search_credit_lives_until_eviction() {
+    use sparkles_core::sparql::pool::QueryPool;
+    let pool = QueryPool::with_retained_capacity(4 << 20, 4 << 20).unwrap();
+    let opts = QueryOptions {
+        pool: Some(pool.clone()),
+        ..Default::default()
+    };
+    let ds = dataset(
+        ":a a skos:Concept ; skosxl:prefLabel :label . :label skosxl:literalForm 'Alpha' .",
+    );
+    ds.ontology().warm_search(&opts).unwrap();
+    let held = pool.domain_stats().retained_reserved;
+    assert!(held >= ds.ontology().search_stats().bytes as u64 && held > 0);
+    update(&ds, "INSERT DATA { :label skosxl:literalForm 'Beta' }");
+    ds.ontology().warm_search(&opts).unwrap();
+    assert!(pool.domain_stats().retained_reserved >= held);
+    drop(ds.state().entity_search.index.write().take());
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+}
+
+#[test]
+fn shared_xl_forms_refuse_fanout_before_materializing_every_copy() {
+    let mut data = format!(":label skosxl:literalForm '{}' .", "a".repeat(4096));
+    for i in 0..32 {
+        data.push_str(&format!(
+            " :a{i} a skos:Concept ; skosxl:prefLabel :label ."
+        ));
+    }
+    let ds = dataset(&data);
+    let opts = QueryOptions {
+        max_memory_bytes: Some(64 << 10),
+        ..Default::default()
+    };
+    assert!(matches!(
+        ds.ontology().warm_search(&opts),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(ds.ontology().search_stats().commit, None);
 }

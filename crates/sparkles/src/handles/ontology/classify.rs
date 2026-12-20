@@ -4027,4 +4027,5 @@ fn retained_saturation_shrinks_to_its_current_size() {
 }
 
 mod external;
+pub use external::{EXTERNAL_DL_ADDRESS_SPACE, EXTERNAL_DL_TMPFS};
 mod justify;

@@ -735,8 +735,8 @@ scratch budget. Masked reads and oversized indexes retain the scan path.
 
 The Individuals filter searches names at the current branch head and reads each candidate's
 memberships at the displayed commit. It skips candidates absent from that revision, keeps
-valid matches and displays hard read failures. Historical name search remains under item
-658.
+valid matches and displays hard read failures. The search API accepts the displayed commit through `at`.
+Part 2 connects the Individuals filter to that selector.
 
 **Reads.** Opening the editor reads the summary and the first level of the tree on screen.
 The other trees read when their tab opens. Names come from the hierarchy answers and from
@@ -1230,8 +1230,8 @@ own source. The Why drawer requests one verified support for a selected kept cla
 with its revision, slot, result ID, subject, relation, offset and target. A changed
 source or an isolated classification cannot silently switch to a live triple proof.
 
-Search at a past state remains in item 658 and other servers'
-term pages in item 461.
+Item 658 provides search at retained commits. Part 2 connects the Individuals filter.
+Other servers' term pages remain in item 461.
 
 ### Ontology summary head
 

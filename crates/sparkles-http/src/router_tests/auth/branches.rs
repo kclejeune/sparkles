@@ -549,6 +549,13 @@ branches = ["dev*"]
             String::from_utf8_lossy(&r.body)
         );
         assert_eq!(r.json()["branch"], branch);
+        assert_eq!(
+            r.json()["restricted"]["br"]["graphs"]
+                .as_bool()
+                .unwrap_or(false),
+            branch == "dev2"
+        );
+        assert!(!r.text().contains("urn:allowed"));
     }
 }
 
@@ -1523,6 +1530,7 @@ datasets = {{ br = "read" }}
 dataset = "br"
 level = "write"
 branches = ["dev*"]
+graphs = ["urn:allowed"]
 "#,
         user_pw("editor")
     ));

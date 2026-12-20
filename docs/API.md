@@ -2100,6 +2100,10 @@ graphs, imports and branch are chosen as for the other routes, and the caller se
 the graphs and triples their grants allow. A search with `at` builds a temporary
 index at that retained revision. The branch index remains at the head.
 `inferences=true` includes readable types and labels in the materialized graph.
+The `inferences` object reports `included` and, when included, `graph`, `profile`,
+`stale`, `commitsSince` and `reason`. A null `stale` means freshness is unknown.
+The live branch index keeps its server memory reservation until replacement
+or eviction. Historical searches release their temporary index after the read.
 The same search covers OWL and SKOS, with ICU dictionary segmentation for scripts
 such as Chinese, Japanese and Thai. An IRI prefix ranks at most the first 10,000 matching IRIs
 that the caller can see, in IRI order, and the answer warns when it matched more.
@@ -2423,7 +2427,10 @@ commit with the same graph selector. The diagram refuses `metrics` and remote fe
 
 `POST /parse` accepts `{"as":"document","text":"Ontology: <urn:o> Class: <urn:C>"}`.
 It uses the document's prefixes and returns `header`, `axioms`, `ofn` and
-`manchester`. The input limit is 1 MiB and the prefix expansion budget is 4 MiB.
+`manchester`. Input is limited to 1 MiB. Expanded names and the estimated
+size of generated axioms each have a 4 MiB ceiling. Every repeated frame
+subject counts. The complete escaped JSON response is limited to 16 MiB.
+Smaller request memory budgets can lower these limits.
 
 `GET /iri-policy?graph=urn:terms` lists visible vocabulary resources and their
 IRI policies. Omit `graph` to list policies across the dataset. Only the caller's
@@ -2462,11 +2469,16 @@ This request does not require a kept classification or publish trial results.
 
 `POST /classify` with `{"engine":"external"}` runs the operator's adapter in
 a private Linux sandbox. Set `SPARKLES_DL_ROOT` to a self-contained root
-filesystem containing an executable `/reasoner`. The host needs `prlimit`
-and `bwrap`. The sandbox has a read-only root, temporary storage, isolated
+filesystem containing an executable `/reasoner`. The host needs `prlimit`, `bwrap` and
+a systemd user manager that can enforce memory and task limits for scopes. The sandbox has a read-only root, temporary storage, isolated
 network and no inherited environment. It reads a flattened functional-syntax
 ontology of at most 16 MiB from standard input and writes one JSON object to
-standard output. It has 30 seconds, 1 GiB of address space and 4 MiB of output.
+standard output. Each run has 30 seconds, 1 GiB of address space, 64 MiB of
+temporary storage and 4 MiB of output. A dedicated scope limits the process tree
+to 64 tasks and 1,088 MiB without swap. The additional process limit of 4,096
+counts all tasks of the real user ID. Admission reserves the address space and temporary storage
+plus 32 MiB for reply processing before launch. Each server process allows
+two concurrent adapters and returns HTTP 409 while both slots are occupied.
 
 ```json
 {"format":1,"consistent":true,"axioms":["SubClassOf(<urn:A> <urn:B>)"],"unsatisfiable":[]}
@@ -2475,7 +2487,9 @@ standard output. It has 30 seconds, 1 GiB of address space and 4 MiB of output.
 Only named taxonomy axioms and unsatisfiable class IRIs are accepted.
 An unknown format, failed adapter or invalid reply leaves the target unchanged.
 A consistent result may replace the taxonomy of a separate named `target`
-under the usual write grants and revision checks.
+under the usual write grants and revision checks. The response then includes
+`written` with the edit counts and bounded axiom lists. With `receipt=true`,
+`commit` is the commit record and the response includes `datasetId` and `committed`.
 
 ### Reading a kept classification
 
@@ -2588,8 +2602,8 @@ dataset or branch before it reads a cache, and `Ontologies::open_at` and
 `Ontologies::kept_entity_at_opened` refuse a snapshot or an opened ontology of another
 state. Pinned or not, `open_at` and `head_at` refuse a state of another dataset, branch or
 separately opened copy before they read a cache, and `kept_entity_at_opened` and
-`dl_query_opened` refuse an ontology opened from one. A pinned handle refuses diffs and entity searches, which read
-other states. A classification through a handle pinned to a commit older than the head
+`dl_query_opened` refuse an ontology opened from one. A pinned handle refuses diffs. Entity search on a pinned Rust handle
+uses a temporary index at that revision. A classification through a handle pinned to a commit older than the head
 reuses that commit's kept result while the dataset holds it, and otherwise classifies
 without replacing the head's kept result. The FFI's `FfiReadTxn::ontology_call` answers
 only `keptClassification`, `axioms` and `entity` with `classification=kept`,

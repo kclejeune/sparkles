@@ -139,9 +139,8 @@ impl Ontologies {
         }
         txn.check_precondition()?;
         let head = txn.base().clone();
-        let source = head
-            .lookup_iri(iri)
-            .ok_or_else(|| Error::invalid("unknown source IRI"))?;
+        // Datatypes and IRIs inside triple terms need not have standalone IDs.
+        let source = head.lookup_iri(iri);
         let mut used = false;
         let mut destination_used = false;
         let mut memory = crate::reasoning::memory::Memory::query(&opts);
@@ -154,7 +153,7 @@ impl Ontologies {
                 let mut next = *quad;
                 let mut changed = false;
                 for i in 0..3 {
-                    if quad[i] != source
+                    if Some(quad[i]) != source
                         && i < 2
                         && !to
                             .as_ref()
@@ -194,6 +193,7 @@ impl Ontologies {
             })?;
             used |= here;
             if here && let Refactor::Deprecate { .. } = op {
+                let source = txn.intern(&Term::NamedNode(from.clone()))?;
                 let deprecated = txn.intern(&Term::NamedNode(NamedNode::new_unchecked(
                     "http://www.w3.org/2002/07/owl#deprecated",
                 )))?;

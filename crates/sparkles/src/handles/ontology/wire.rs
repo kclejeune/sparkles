@@ -73,19 +73,23 @@ pub fn read_json(name: &str, o: &ReadView<'_>, req: &OntologyRequest) -> J {
         "warnings": o.warnings,
     });
     if req.inferences {
-        j["inferences"] = match o.inferences {
-            None => json!({ "included": false }),
-            Some(i) => json!({
-                "included": true,
-                "graph": o.graph_name(i.graph),
-                "profile": i.profile,
-                "stale": i.stale,
-                "commitsSince": i.commits_since,
-                "reason": i.reason,
-            }),
-        };
+        j["inferences"] = inference_json(o.inferences, |n| o.graph_name(n));
     }
     j
+}
+
+fn inference_json<'a>(info: Option<&super::Inferences>, graph: impl Fn(u32) -> &'a str) -> J {
+    match info {
+        None => json!({ "included": false }),
+        Some(i) => json!({
+            "included": true,
+            "graph": graph(i.graph),
+            "profile": i.profile,
+            "stale": i.stale,
+            "commitsSince": i.commits_since,
+            "reason": i.reason,
+        }),
+    }
 }
 
 /// The JSON of the summary of an open ontology, as `GET /$/ontology/{ds}` answers it.
@@ -1392,7 +1396,7 @@ fn members(op: &str) -> &'static [&'static str] {
             "lang",
         ],
         "check" => &["profiles", "assertions", "maxViolations"],
-        "edit" => &["add", "remove", "declare", "target", "message"],
+        "edit" => &["refactor", "add", "remove", "declare", "target", "message"],
         "removeEntity" => &["iri", "message"],
         "diff" => &["from", "to", "assertions", "limit", "semantic"],
         "search" => &[
@@ -1937,6 +1941,21 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
             })
         }
         "edit" => {
+            if let Some(value) = a.get("refactor") {
+                if ["add", "remove", "target", "declare"]
+                    .iter()
+                    .any(|key| a.contains_key(*key))
+                {
+                    return Err(bad("refactor takes only graph selectors and a message"));
+                }
+                let op = serde_json::from_value(value.clone()).map_err(|e| bad(e.to_string()))?;
+                let mut opts = opts.clone();
+                if let Some(m) = string(a, "message")? {
+                    opts.write.message = Some(std::sync::Arc::from(m));
+                }
+                let receipt = handle.refactor(&req, &op, &opts)?;
+                return Ok(json!({"commit": receipt.commit.seq}));
+            }
             let edit = EditRequest {
                 add: axioms_of(a, "add", &prefixes)?,
                 remove: axioms_of(a, "remove", &prefixes)?,
@@ -2037,7 +2056,7 @@ fn call_on(handle: &super::Ontologies, op: &str, args: &J, opts: &QueryOptions) 
             let text =
                 string(a, "text")?.ok_or_else(|| bad("text: the Manchester text to read"))?;
             if string(a, "as")? == Some("document") {
-                return document_body(text);
+                return document_body(text, &handle.anchored(opts)?);
             }
             let what = what_of(string(a, "as")?)?;
             let opts = handle.anchored(opts)?;
@@ -2422,7 +2441,7 @@ pub fn search_hit(h: &search::SearchHit) -> J {
 /// The JSON of a search's answer, as `GET /$/ontology/{ds}/search` answers it.
 pub fn search_body(name: &str, s: &search::SearchRequest, r: &search::SearchResults) -> J {
     let next = s.offset + r.hits.len();
-    json!({
+    let mut body = json!({
         "dataset": name,
         "commit": r.commit,
         "graphs": r.graphs.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
@@ -2440,7 +2459,12 @@ pub fn search_body(name: &str, s: &search::SearchRequest, r: &search::SearchResu
             search::IndexUse::Updated => "updated",
             search::IndexUse::Built => "built",
         },
-    })
+    });
+    if r.inferences_requested {
+        body["inferences"] =
+            inference_json(r.inferences.as_ref(), |n| r.graphs[n as usize].as_str());
+    }
+    body
 }
 
 /// What the answer of a classification lists besides its counts.
@@ -3397,26 +3421,113 @@ fn decode_argument_object(
 mod tests;
 
 /// A lossless whole-document Manchester parse and strict reformat.
-pub fn document_body(text: &str) -> Result<J> {
+pub fn document_body(text: &str, opts: &QueryOptions) -> Result<J> {
+    document_bounded(text, opts, 16 << 20)
+}
+
+/// Count the escaped response without allocating another copy. Capture
+/// only the Manchester stream, which has no per-axiom wire representation.
+struct DocumentOutput<'a> {
+    opts: &'a QueryOptions,
+    remaining: usize,
+    capture: Option<Vec<u8>>,
+}
+
+impl std::io::Write for DocumentOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        super::check(self.opts).map_err(std::io::Error::other)?;
+        self.remaining = self.remaining.checked_sub(bytes.len()).ok_or_else(|| {
+            std::io::Error::other("Manchester document response exceeds its byte budget")
+        })?;
+        if let Some(out) = &mut self.capture {
+            out.extend_from_slice(bytes);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn document_bounded(text: &str, opts: &QueryOptions, limit: usize) -> Result<J> {
+    super::check(opts)?;
     if text.len() > 1 << 20 {
         return Err(bad("Manchester documents are limited to 1 MiB"));
     }
-    let doc = sparkles_owl::manchester::parse_document_bounded(text, 4 << 20)
-        .map_err(|e| bad(e.to_string()))?;
-    let renderer = Renderer::new(doc.prefixes);
-    let (formatted, _) = sparkles_owl::manchester::document(
+    let mut memory = crate::reasoning::memory::Memory::query(opts);
+    let expanded = memory
+        .remaining()
+        .map_or(4 << 20, |n| (n / 12).min(4 << 20) as usize);
+    // Lexer, expanded tree and the formatter's frame maps coexist.
+    memory.grow((expanded * 8) as u64)?;
+    let active = || super::check(opts).is_ok();
+    let parsed = sparkles_owl::manchester::parse_document_checked(text, expanded, &active);
+    super::check(opts)?;
+    let doc = parsed.map_err(|e| bad(e.to_string()))?;
+    // Never turn a short absolute IRI into an arbitrarily long alias.
+    // Prefixes are optional in both canonical syntaxes.
+    let renderer = Renderer::new(
+        doc.prefixes
+            .into_iter()
+            .filter(|(p, ns)| p.len() <= ns.len()),
+    );
+    let mut out = DocumentOutput {
+        opts,
+        remaining: limit,
+        capture: Some(Vec::new()),
+    };
+    let result = sparkles_owl::manchester::write_document_checked(
+        &mut out,
         &renderer,
         &doc.header,
         &doc.axioms,
         sparkles_owl::WriteOptions { strict: true },
-    )
-    .map_err(|e| bad(e.to_string()))?;
-    Ok(
-        json!({"as":"document", "header":header_json(&doc.header, &renderer),
-        "axioms":doc.axioms.iter().map(|a| axiom_json(a,None,&renderer)).collect::<Vec<_>>(),
-        "ofn":sparkles_owl::ofn::document(&renderer, &doc.header, &doc.axioms),
-        "manchester":formatted}),
-    )
+        &active,
+    );
+    super::check(opts)?;
+    result.map_err(|e| bad(e.to_string()))?;
+    let formatted =
+        String::from_utf8(out.capture.take().unwrap()).map_err(|e| bad(e.to_string()))?;
+    // Reuse the bounded OFN of each JSON row in the whole document.
+    let mut ofn = sparkles_owl::ofn::document(&renderer, &doc.header, std::iter::empty());
+    let mut body = json!({"as":"document", "axioms":[], "ofn":ofn,
+        "header":header_json(&doc.header, &renderer)});
+    body["manchester"] = formatted.into();
+    out.remaining = limit;
+    let charge = |out: &mut DocumentOutput<'_>, value: &J| -> Result<()> {
+        let result = serde_json::to_writer(out, value);
+        super::check(opts)?;
+        result.map_err(|e| bad(e.to_string()))
+    };
+    charge(&mut out, &body)?;
+    memory.grow((limit - out.remaining) as u64 * 2)?;
+    ofn.truncate(ofn.len() - 2);
+    let mut rows = Vec::new();
+    for ax in &doc.axioms {
+        super::check(opts)?;
+        let before = out.remaining;
+        let row = axiom_json_bounded(ax, None, &renderer, before)
+            .ok_or_else(|| bad("Manchester document response exceeds its byte budget"))?;
+        charge(&mut out, &row)?;
+        // The two quotes of the OFN string cover the escaped newline.
+        charge(&mut out, &row["ofn"])?;
+        if !rows.is_empty() {
+            out.remaining = out
+                .remaining
+                .checked_sub(1)
+                .ok_or_else(|| bad("Manchester document response exceeds its byte budget"))?;
+        }
+        memory.grow(512 + (before - out.remaining) as u64 * 3)?;
+        ofn.push_str(row["ofn"].as_str().unwrap());
+        ofn.push('\n');
+        rows.push(row);
+    }
+    ofn.push_str(")\n");
+    body["ofn"] = ofn.into();
+    body["axioms"] = J::Array(rows);
+    super::check(opts)?;
+    Ok(body)
 }
 
 /// The diagram retains typed, isolated declarations as well as edge endpoints.

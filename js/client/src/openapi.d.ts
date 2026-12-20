@@ -12387,6 +12387,86 @@ export interface components {
                 [key: string]: unknown;
             };
         };
+        OntologyExternalClassification: {
+            axioms: string[];
+            commit: number;
+            consistent: boolean;
+            /** @enum {string} */
+            engine: "external";
+            unsatisfiable: string[];
+            written?: {
+                absent: string[];
+                added: number;
+                addedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+                axiomsTruncated: boolean;
+                committed: boolean;
+                declared: string[];
+                deleted: number;
+                inserted: number;
+                kept: number;
+                present: number;
+                removed: number;
+                removedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+            } & {
+                [key: string]: unknown;
+            };
+        };
+        OntologyExternalClassificationReceipt: {
+            axioms: string[];
+            commit: components["schemas"]["Commit"];
+            committed: boolean;
+            consistent: boolean;
+            dataset: string;
+            datasetId: string;
+            /** @enum {string} */
+            engine: "external";
+            unsatisfiable: string[];
+            validation?: components["schemas"]["ValidationSummary"];
+            written: {
+                absent: string[];
+                added: number;
+                addedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+                axiomsTruncated: boolean;
+                committed: boolean;
+                declared: string[];
+                deleted: number;
+                inserted: number;
+                kept: number;
+                present: number;
+                removed: number;
+                removedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+            } & {
+                [key: string]: unknown;
+            };
+        };
         OntologyFrameClassification: {
             classificationSource: components["schemas"]["ClassificationSourceIdentity"];
             commit: number;
@@ -24289,15 +24369,8 @@ export interface operations {
                         commit?: number;
                         goal: Record<string, never>;
                         support: Record<string, never>[];
-                    } | {
-                        axioms?: string[];
-                        commit?: number;
-                        consistent?: boolean;
-                        /** @enum {string} */
-                        engine: "external";
-                        unsatisfiable?: string[];
-                    };
-                    "application/x-sparkles+json": components["schemas"]["OntologyClassificationReceipt"];
+                    } | components["schemas"]["OntologyExternalClassification"];
+                    "application/x-sparkles+json": components["schemas"]["OntologyClassificationReceipt"] | components["schemas"]["OntologyExternalClassificationReceipt"];
                     "text/owl-functional": string;
                 };
             };
@@ -26094,6 +26167,14 @@ export interface operations {
                          * @enum {string}
                          */
                         index?: "current" | "updated" | "built";
+                        inferences?: {
+                            commitsSince?: number | null;
+                            graph?: string;
+                            included: boolean;
+                            profile?: string;
+                            reason?: string | null;
+                            stale?: boolean | null;
+                        };
                         limit?: number;
                         more?: boolean;
                         next?: number | null;

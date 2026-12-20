@@ -387,6 +387,7 @@ export interface OntologySearchHit {
 }
 /** One page of an ontology search. */
 export interface OntologySearchPage extends OntologyFetchReport {
+  inferences?: OntologyInferences;
   dataset: string;
   commit: bigint;
   graphs: string[];

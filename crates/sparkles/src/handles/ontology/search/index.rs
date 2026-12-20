@@ -5,6 +5,7 @@ use super::text::{name_words, normalize, words};
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::index::Perm;
+use crate::reasoning::memory::Memory;
 use crate::store::{Chunk, Snapshot};
 use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -247,6 +248,8 @@ pub(super) type Texts = BTreeMap<Box<[u8]>, SmallVec<[u32; 2]>>;
 /// The entity index of one state of a branch.
 #[derive(Default)]
 pub(super) struct Index {
+    /// A published index owns its admission until replacement or eviction.
+    pub(super) retained: Option<Memory>,
     /// the commit it reflects
     pub seq: u64,
     /// graph names (`""` for the default graph)
@@ -327,26 +330,38 @@ struct Lit {
     datatype: String,
 }
 
-fn literal(snap: &Snapshot, id: Id) -> Option<Lit> {
-    match snap.term(id)? {
-        Term::Literal(l) => {
-            let lang = l
-                .language()
-                .map(str::to_ascii_lowercase)
-                .unwrap_or_default();
-            let datatype = if lang.is_empty() && l.datatype().as_str() != XSD_STRING {
-                l.datatype().as_str().to_string()
-            } else {
-                String::new()
-            };
-            Some(Lit {
-                text: l.value().to_string(),
-                lang,
-                datatype,
-            })
-        }
-        _ => None,
-    }
+// Admit vocabulary reconstruction before decoding, then exchange the
+// scratch credit for the bytes of any retained SKOS-XL form. Linked
+// values are charged separately, once for each entity that uses them.
+fn literal(g: &mut Graphs<'_>, id: Id, retain_form: bool) -> Result<Option<Lit>> {
+    let base = g.memory.bytes();
+    let decoded = crate::reasoning::memory::term(g.snap, id, g.memory, &mut || (g.check)())?;
+    let Some(Term::Literal(l)) = decoded else {
+        g.memory.shrink_to(base);
+        return Ok(None);
+    };
+    let bytes = 128
+        + l.value().len() as u64
+        + l.language().map_or(0, str::len) as u64
+        + l.datatype().as_str().len() as u64;
+    g.memory.cover(base.saturating_add(bytes))?;
+    let lang = l
+        .language()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let datatype = if lang.is_empty() && l.datatype().as_str() != XSD_STRING {
+        l.datatype().as_str().to_string()
+    } else {
+        String::new()
+    };
+    let text = l.destruct().0;
+    g.memory
+        .shrink_to(if retain_form { base + bytes } else { base });
+    Ok(Some(Lit {
+        text,
+        lang,
+        datatype,
+    }))
 }
 
 /// Whether a literal says `true`, as `owl:deprecated` takes it.
@@ -402,6 +417,8 @@ fn remove_sorted(list: &mut Vec<u32>, v: u32) {
 
 /// The graph id of a stored graph, memoized per build or update.
 struct Graphs<'a> {
+    memory: &'a mut Memory,
+    check: &'a dyn Fn() -> Result<()>,
     snap: &'a Snapshot,
     memo: FxHashMap<Id, u32>,
 }
@@ -680,11 +697,17 @@ impl Index {
 
     /// Link entity `e` to label node `n` through `prop` in `graph`, with a value for
     /// each of the node's forms.
-    fn link(&mut self, e: u32, prop: u8, graph: u32, n: u32) {
+    fn link(&mut self, e: u32, prop: u8, graph: u32, n: u32, g: &mut Graphs<'_>) -> Result<()> {
+        g.memory.grow(64)?;
         self.entities[e as usize].links.push((prop, graph, n));
         self.nodes[n as usize].links.push((e, prop, graph));
-        let forms = self.nodes[n as usize].forms.clone();
-        for (text, lang, dt, _) in forms {
+        // A single shared label can fan out to many entities. Admit
+        // one copy at a time before cloning or indexing the text.
+        for i in 0..self.nodes[n as usize].forms.len() {
+            (g.check)()?;
+            let form = &self.nodes[n as usize].forms[i];
+            g.memory.grow(256 + form.0.len() as u64 * 8)?;
+            let (text, lang, dt, _) = form.clone();
             self.add_value(ValueSpec {
                 entity: e,
                 prop,
@@ -695,6 +718,7 @@ impl Index {
                 datatype: dt,
             });
         }
+        Ok(())
     }
 
     fn unlink(&mut self, e: u32, prop: u8, graph: u32, n: u32) {
@@ -721,30 +745,42 @@ impl Index {
     }
 
     /// Read the literal forms of node `n` from the snapshot.
-    fn load_forms(&mut self, snap: &Snapshot, g: &mut Graphs<'_>, voc: &Vocab, id: Id, n: u32) {
+    fn load_forms(
+        &mut self,
+        snap: &Snapshot,
+        g: &mut Graphs<'_>,
+        voc: &Vocab,
+        id: Id,
+        n: u32,
+    ) -> Result<()> {
         let Some(lf) = voc
             .preds
             .iter()
             .find(|(_, w)| **w == Watch::LiteralForm)
             .map(|(id, _)| *id)
         else {
-            return;
+            return Ok(());
         };
         let mut quads: Vec<[Id; 4]> = Vec::new();
-        let _ = snap.scan(Perm::Spo, &[id.0, lf.0], |c| {
+        snap.scan_checked(Perm::Spo, &[id.0, lf.0], g.check, |c| {
+            quads.clear();
             push_quads(Perm::Spo, c, &mut quads);
+            for q in &quads {
+                let Some(gr) = self.graph(g, q[3]) else {
+                    continue;
+                };
+                let Some(l) = literal(g, q[2], true)? else {
+                    continue;
+                };
+                let lang = self.lang(&l.lang);
+                let dt = self.datatype(&l.datatype);
+                self.nodes[n as usize]
+                    .forms
+                    .push((l.text.into(), lang, dt, gr));
+            }
             Ok(true)
-        });
-        for q in quads {
-            let (Some(l), Some(gr)) = (literal(snap, q[2]), self.graph(g, q[3])) else {
-                continue;
-            };
-            let lang = self.lang(&l.lang);
-            let dt = self.datatype(&l.datatype);
-            self.nodes[n as usize]
-                .forms
-                .push((l.text.into(), lang, dt, gr));
-        }
+        })?;
+        Ok(())
     }
 
     /// Read every fact of the new entity `e` (the IRI with id `s`) from the snapshot.
@@ -777,7 +813,7 @@ impl Index {
                     add: true,
                 },
                 fresh_nodes,
-            );
+            )?;
         }
         Ok(())
     }
@@ -790,7 +826,8 @@ impl Index {
         voc: &Vocab,
         update: FactUpdate<'_>,
         fresh_nodes: &mut FxHashSet<u32>,
-    ) {
+    ) -> Result<()> {
+        (g.check)()?;
         let FactUpdate {
             quad: q,
             watch: w,
@@ -798,12 +835,12 @@ impl Index {
             add,
         } = update;
         let Some(graph) = self.graph(g, q[3]) else {
-            return;
+            return Ok(());
         };
         match w {
             Watch::Type => {
                 let Some(&t) = voc.types.get(&q[2]) else {
-                    return;
+                    return Ok(());
                 };
                 let types = &mut self.entities[e as usize].types;
                 if add {
@@ -816,7 +853,7 @@ impl Index {
             }
             Watch::Deprecated => {
                 let Some(lit) = truthy(snap, q[2]) else {
-                    return;
+                    return Ok(());
                 };
                 let d = &mut self.entities[e as usize].deprecated;
                 if add {
@@ -827,22 +864,22 @@ impl Index {
             }
             Watch::Prop(p) if PROPS[p as usize].xl => {
                 let Some(key) = node_key(snap, q[2]) else {
-                    return;
+                    return Ok(());
                 };
                 if add {
                     let (n, created) = self.node(&key);
                     if created {
-                        self.load_forms(snap, g, voc, q[2], n);
+                        self.load_forms(snap, g, voc, q[2], n)?;
                         fresh_nodes.insert(n);
                     }
-                    self.link(e, p, graph, n);
+                    self.link(e, p, graph, n, g)?;
                 } else if let Some(&n) = self.node_ids.get(key.as_str()) {
                     self.unlink(e, p, graph, n);
                 }
             }
             Watch::Prop(p) => {
-                let Some(l) = literal(snap, q[2]) else {
-                    return;
+                let Some(l) = literal(g, q[2], false)? else {
+                    return Ok(());
                 };
                 let lang = self.lang(&l.lang);
                 let dt = self.datatype(&l.datatype);
@@ -856,6 +893,7 @@ impl Index {
                     datatype: dt,
                 };
                 if add {
+                    g.memory.grow(256 + spec.text.len() as u64 * 8)?;
                     self.add_value(spec);
                 } else {
                     self.remove_value(spec);
@@ -863,21 +901,27 @@ impl Index {
             }
             Watch::LiteralForm => {}
         }
+        Ok(())
     }
 
     /// A literal form of a known node added or removed.
-    fn form(&mut self, snap: &Snapshot, g: &mut Graphs<'_>, q: &[Id; 4], add: bool) {
+    fn form(&mut self, snap: &Snapshot, g: &mut Graphs<'_>, q: &[Id; 4], add: bool) -> Result<()> {
         let Some(key) = node_key(snap, q[0]) else {
-            return;
+            return Ok(());
         };
         let Some(&n) = self.node_ids.get(key.as_str()) else {
-            return;
+            return Ok(());
         };
-        let (Some(l), Some(graph)) = (literal(snap, q[2]), self.graph(g, q[3])) else {
-            return;
+        let (Some(l), Some(graph)) = (literal(g, q[2], add)?, self.graph(g, q[3])) else {
+            return Ok(());
         };
         let lang = self.lang(&l.lang);
         let dt = self.datatype(&l.datatype);
+        let count = self.nodes[n as usize].links.len() as u64;
+        if add {
+            g.memory
+                .grow((256 + l.text.len() as u64 * 8).saturating_mul(count))?;
+        }
         let links = self.nodes[n as usize].links.clone();
         if add {
             self.nodes[n as usize]
@@ -900,7 +944,7 @@ impl Index {
                 .iter()
                 .position(|f| *f.0 == *l.text && f.1 == lang && f.2 == dt && f.3 == graph)
             else {
-                return;
+                return Ok(());
             };
             forms.remove(i);
             for (e, p, lg) in links {
@@ -915,6 +959,7 @@ impl Index {
                 });
             }
         }
+        Ok(())
     }
 
     /// The index of `snap`, read from its type facts and then the watched properties.
@@ -938,6 +983,8 @@ impl Index {
         ix.seq = snap.commit;
         let voc = Vocab::of(snap);
         let mut g = Graphs {
+            memory,
+            check,
             snap,
             memo: FxHashMap::default(),
         };
@@ -959,7 +1006,6 @@ impl Index {
             snap.scan_checked(Perm::Pos, &[rdf_type.0, tid.0], check, |c| {
                 quads.clear();
                 push_quads(Perm::Pos, c, &mut quads);
-                let before = ix.values.len();
                 for q in &quads {
                     let e = match ids.get(&q[0]) {
                         Some(&e) => e,
@@ -967,7 +1013,7 @@ impl Index {
                             let Some(iri) = iri_of(snap, q[0]) else {
                                 continue;
                             };
-                            memory.grow(512 + iri.len() as u64 * 2)?;
+                            g.memory.grow(512 + iri.len() as u64 * 2)?;
                             let (e, _) = ix.entity(&iri)?;
                             ids.insert(q[0], e);
                             e
@@ -980,9 +1026,6 @@ impl Index {
                     if !ts.contains(&(graph, t)) {
                         ts.push((graph, t));
                     }
-                }
-                for value in &ix.values[before..] {
-                    memory.grow(256 + value.text.len() as u64 * 8)?;
                 }
                 Ok(true)
             })?;
@@ -1004,7 +1047,6 @@ impl Index {
             snap.scan_checked(Perm::Pos, &[pid.0], check, |c| {
                 quads.clear();
                 push_quads(Perm::Pos, c, &mut quads);
-                let before = ix.values.len();
                 for q in &quads {
                     if let Some(&e) = ids.get(&q[0]) {
                         ix.fact(
@@ -1018,11 +1060,8 @@ impl Index {
                                 add: true,
                             },
                             &mut fresh,
-                        );
+                        )?;
                     }
-                }
-                for value in &ix.values[before..] {
-                    memory.grow(256 + value.text.len() as u64 * 8)?;
                 }
                 Ok(true)
             })?;
@@ -1037,9 +1076,13 @@ impl Index {
         snap: &Snapshot,
         added: &[[Id; 4]],
         removed: &[[Id; 4]],
+        memory: &mut Memory,
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<bool> {
         let voc = Vocab::of(snap);
         let mut g = Graphs {
+            memory,
+            check,
             snap,
             memo: FxHashMap::default(),
         };
@@ -1075,7 +1118,7 @@ impl Index {
                     add: false,
                 },
                 &mut fresh_nodes,
-            );
+            )?;
             if self.entities[e as usize].types.is_empty() {
                 emptied.push(e);
             }
@@ -1083,7 +1126,7 @@ impl Index {
         for q in &removed {
             match voc.preds[&q[1]] {
                 Watch::Type => {}
-                Watch::LiteralForm => self.form(snap, &mut g, q, false),
+                Watch::LiteralForm => self.form(snap, &mut g, q, false)?,
                 w => {
                     let Some(s) = iri(snap, q[0]) else { continue };
                     if let Some(&e) = self.by_iri.get(s.as_str()) {
@@ -1098,7 +1141,7 @@ impl Index {
                                 add: false,
                             },
                             &mut fresh_nodes,
-                        );
+                        )?;
                     }
                 }
             }
@@ -1115,6 +1158,9 @@ impl Index {
                 continue;
             }
             let Some(s) = iri(snap, q[0]) else { continue };
+            if !self.by_iri.contains_key(s.as_str()) {
+                g.memory.grow(512 + s.len() as u64 * 2)?;
+            }
             let (e, created) = self.entity(&s)?;
             if created {
                 fresh.insert(e);
@@ -1131,7 +1177,7 @@ impl Index {
                         add: true,
                     },
                     &mut fresh_nodes,
-                );
+                )?;
             }
         }
         // links before forms: a new node reads its forms, an old one takes them below
@@ -1152,7 +1198,7 @@ impl Index {
                     continue;
                 };
                 match self.node_ids.get(key.as_str()) {
-                    Some(n) if !fresh_nodes.contains(n) => self.form(snap, &mut g, q, true),
+                    Some(n) if !fresh_nodes.contains(n) => self.form(snap, &mut g, q, true)?,
                     _ => {}
                 }
                 continue;
@@ -1173,7 +1219,7 @@ impl Index {
                         add: true,
                     },
                     &mut fresh_nodes,
-                );
+                )?;
             }
         }
         self.seq = snap.commit;
@@ -1280,6 +1326,7 @@ impl Index {
             b += k.len() + ALLOC + 16 + 24 + v.capacity() * 4 + ALLOC + BTREE;
         }
         for n in &self.nodes {
+            b += n.forms.iter().map(|form| form.0.len()).sum::<usize>();
             b += n.key.len() + n.forms.capacity() * 32 + n.links.capacity() * 12 + 3 * ALLOC;
         }
         b += self.node_ids.capacity() * 24;

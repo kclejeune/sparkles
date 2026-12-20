@@ -5,6 +5,10 @@ use super::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+/// Limits shared by the sandbox launcher and pre-spawn memory admission.
+pub const EXTERNAL_DL_ADDRESS_SPACE: u64 = 1 << 30;
+pub const EXTERNAL_DL_TMPFS: u64 = 64 << 20;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Response {
@@ -92,14 +96,17 @@ impl Ontologies {
             })?;
         }
         input.push_str(")\n");
-        work.lock().grow(32 << 20)?;
+        // Hold admission through the child lifetime, including its writable
+        // filesystem and the parent's reply decoding allowance.
+        work.lock()
+            .grow(EXTERNAL_DL_ADDRESS_SPACE + EXTERNAL_DL_TMPFS + (32 << 20))?;
         let bytes = run_adapter(input.as_bytes(), &|| check(&opts))?;
         check(&opts)?;
         if bytes.len() > 4 << 20 {
             return Err(Error::invalid("external DL output exceeds 4 MiB"));
         }
         let (reply, axioms) = decode(&bytes)?;
-        let body = json!({"engine":"external","commit":o.snapshot.commit,"consistent":reply.consistent,
+        let mut body = json!({"engine":"external","commit":o.snapshot.commit,"consistent":reply.consistent,
             "axioms":reply.axioms,"unsatisfiable":reply.unsatisfiable});
         check(&opts)?;
         let written = if let Some(target) = &c.target {
@@ -110,6 +117,9 @@ impl Ontologies {
         } else {
             None
         };
+        if let Some(e) = &written {
+            body["written"] = super::super::wire::edit_body_bounded(e, &renderer, 4 << 20);
+        }
         Ok((body, written))
     }
 }
@@ -159,6 +169,28 @@ fn adapter_receives_a_flat_ontology_and_only_valid_results_publish() {
     assert_eq!(ds.store().snapshot().commit, commit);
     let (reply, receipt) = classify(1).unwrap();
     assert_eq!(reply["commit"], commit);
+    assert_eq!(
+        reply["written"]["inserted"],
+        receipt.as_ref().unwrap().inserted
+    );
     assert!(receipt.unwrap().inserted > 0);
     assert_eq!(ds.store().snapshot().commit, commit + 1);
+}
+
+#[test]
+fn external_admission_covers_the_child_and_tmpfs_before_spawn() {
+    let ds = crate::Dataset::memory();
+    let opts = QueryOptions {
+        max_memory_bytes: Some(EXTERNAL_DL_ADDRESS_SPACE + (32 << 20)),
+        ..Default::default()
+    };
+    let result = ds.ontology().external_classification(
+        &Default::default(),
+        &Default::default(),
+        &opts,
+        |_, _| panic!("unadmitted child"),
+    );
+    assert!(
+        matches!(result, Err(Error::BudgetExceeded(b)) if b.requested >= EXTERNAL_DL_ADDRESS_SPACE + EXTERNAL_DL_TMPFS)
+    );
 }

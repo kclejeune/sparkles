@@ -647,6 +647,28 @@ pub fn write_document<'a>(
     axioms: impl IntoIterator<Item = &'a Axiom>,
     options: WriteOptions,
 ) -> Result<WriteReport, WriteError> {
+    write_document_checked(w, ofn, header, axioms, options, &|| true)
+}
+
+/// Poll cancellation during the frame-building passes before any output is written.
+pub fn write_document_checked<'a>(
+    w: &mut dyn Write,
+    ofn: &OfnRenderer,
+    header: &Header,
+    axioms: impl IntoIterator<Item = &'a Axiom>,
+    options: WriteOptions,
+    active: &dyn Fn() -> bool,
+) -> Result<WriteReport, WriteError> {
+    let poll = || {
+        if active() {
+            Ok(())
+        } else {
+            Err(WriteError::Io(std::io::Error::other(
+                "Manchester rendering cancelled",
+            )))
+        }
+    };
+    poll()?;
     let axioms: Vec<&'a Axiom> = axioms.into_iter().collect();
     check_header_depth(header, "Manchester")?;
 
@@ -670,6 +692,7 @@ pub fn write_document<'a>(
 
     let mut kept_header_annotations: Vec<&Annotation> = Vec::new();
     for a in &header.annotations {
+        poll()?;
         if ann_has_invalid_anon(a) {
             report.skip_header_or_err(
                 options,
@@ -694,6 +717,7 @@ pub fn write_document<'a>(
 
     // First pass: check depth, record all entity kind IRIs, and collect declarations.
     for &ax in &axioms {
+        poll()?;
         check_axiom_depth(ax, "Manchester")?;
         collect_axiom_entity_refs(&ax.kind, &mut all_refs);
         if let AxiomKind::Declaration(e) = &ax.kind {
@@ -750,6 +774,7 @@ pub fn write_document<'a>(
     // Second pass: classify remaining axioms into entity frames or misc frames.
     let mut written_refs = AxiomEntityRefs::default();
     for &ax in &axioms {
+        poll()?;
         if matches!(ax.kind, AxiomKind::Declaration(_)) {
             continue;
         }
@@ -1355,6 +1380,7 @@ pub fn write_document<'a>(
     // Attach AnnotationAssertions to an existing frame for their subject, or to an
     // anonymous Individual frame (which does not emit a Declaration).
     for ax in pending_ann_assertions {
+        poll()?;
         let AxiomKind::AnnotationAssertion(_, subj, _) = &ax.kind else {
             unreachable!()
         };
@@ -1940,6 +1966,24 @@ pub fn parse_document(text: &str) -> Result<Document, ParseError> {
 /// Bound the document including each prefix expansion before constructing
 /// frames. A short prefix can name a long namespace many times.
 pub fn parse_document_bounded(text: &str, max_bytes: usize) -> Result<Document, ParseError> {
+    parse_document_checked(text, max_bytes, &|| true)
+}
+
+/// Bound source expansion and generated axioms independently. Poll while
+/// tokenizing, resolving declarations and constructing each frame.
+pub fn parse_document_checked(
+    text: &str,
+    max_bytes: usize,
+    active: &dyn Fn() -> bool,
+) -> Result<Document, ParseError> {
+    let poll = || {
+        if active() {
+            Ok(())
+        } else {
+            Err(document_error("Manchester parsing cancelled"))
+        }
+    };
+    poll()?;
     if text.len() > max_bytes {
         return Err(ParseError {
             line: 1,
@@ -1948,7 +1992,14 @@ pub fn parse_document_bounded(text: &str, max_bytes: usize) -> Result<Document, 
         });
     }
     let cleaned = strip_comments(text);
-    let toks = lex::tokens(&cleaned).map_err(|e| {
+    let mut token_bytes = max_bytes.saturating_mul(4);
+    let toks = lex::tokens_with(&cleaned, poll, |bytes| {
+        token_bytes = token_bytes
+            .checked_sub(bytes)
+            .ok_or_else(|| document_error("Manchester tokens exceed their byte budget"))?;
+        Ok(())
+    })?
+    .map_err(|e| {
         let (line, column) = line_col(text, e.span.start);
         ParseError {
             line,
@@ -1957,6 +2008,12 @@ pub fn parse_document_bounded(text: &str, max_bytes: usize) -> Result<Document, 
         }
     })?;
     let mut p = DocParser {
+        control: ExpressionControl {
+            active,
+            remaining: max_bytes.saturating_mul(2),
+            exhausted: false,
+        },
+        poll: &poll,
         text,
         toks,
         pos: 0,
@@ -1966,7 +2023,64 @@ pub fn parse_document_bounded(text: &str, max_bytes: usize) -> Result<Document, 
     p.parse(max_bytes)
 }
 
+fn document_error(message: &str) -> ParseError {
+    ParseError {
+        line: 1,
+        column: 1,
+        message: message.into(),
+    }
+}
+
+struct FrameAxioms<'a> {
+    items: Vec<Axiom>,
+    remaining: usize,
+    poll: &'a dyn Fn() -> Result<(), ParseError>,
+}
+
+impl FrameAxioms<'_> {
+    fn push(&mut self, ax: Axiom) -> Result<(), ParseError> {
+        (self.poll)()?;
+        if self.remaining != usize::MAX {
+            // Includes repeated subjects, nested expressions and annotations.
+            let bytes = crate::write::axiom_projection_cost(&ax)
+                .1
+                .max(std::mem::size_of::<Axiom>());
+            self.remaining = self.remaining.checked_sub(bytes).ok_or_else(|| {
+                document_error("expanded Manchester axioms exceed their byte budget")
+            })?;
+        }
+        self.items.push(ax);
+        Ok(())
+    }
+}
+
+// An expression can use a short local name for a long IRI declared
+// elsewhere. Charge resolution before building even a single large axiom.
+struct ExpressionControl<'a> {
+    active: &'a dyn Fn() -> bool,
+    remaining: usize,
+    exhausted: bool,
+}
+
+impl super::parse::Control for ExpressionControl<'_> {
+    fn check(&mut self) -> bool {
+        (self.active)()
+    }
+
+    fn admit(&mut self, bytes: usize) -> bool {
+        if let Some(remaining) = self.remaining.checked_sub(bytes) {
+            self.remaining = remaining;
+            true
+        } else {
+            self.exhausted = true;
+            false
+        }
+    }
+}
+
 struct DocParser<'a> {
+    control: ExpressionControl<'a>,
+    poll: &'a dyn Fn() -> Result<(), ParseError>,
     text: &'a str,
     toks: Vec<(Tok, Span)>,
     pos: usize,
@@ -1976,6 +2090,12 @@ struct DocParser<'a> {
 
 impl<'a> DocParser<'a> {
     fn err_at(&self, span: Span, msg: impl Into<String>) -> ParseError {
+        if self.control.exhausted {
+            return document_error("expanded Manchester expressions exceed their byte budget");
+        }
+        if !(self.control.active)() {
+            return document_error("Manchester parsing cancelled");
+        }
         let (line, column) = line_col(self.text, span.start);
         ParseError {
             line,
@@ -2028,6 +2148,7 @@ impl<'a> DocParser<'a> {
         let mut prefixes: Vec<(String, String)> = Vec::new();
         // 1. Read leading Prefix: declarations.
         while self.peek_word() == Some("Prefix:") {
+            (self.poll)()?;
             self.bump();
             let (pname_tok, pspan) = self
                 .bump()
@@ -2053,12 +2174,15 @@ impl<'a> DocParser<'a> {
             }
         }
         if max_bytes != usize::MAX {
+            // Vocabulary::expand_parts resolves the first declaration.
             let namespaces: BTreeMap<_, _> = prefixes
                 .iter()
+                .rev()
                 .map(|(p, ns)| (p.as_str(), ns.len()))
                 .collect();
             let mut remaining = max_bytes - self.text.len();
             for (tok, span) in &self.toks[self.pos..] {
+                (self.poll)()?;
                 let name = match tok {
                     Tok::Name(Name::Word(w))
                     | Tok::Str {
@@ -2118,6 +2242,7 @@ impl<'a> DocParser<'a> {
         let mut i = body_start;
         let mut depth = 0i32;
         while i < self.toks.len() {
+            (self.poll)()?;
             match &self.toks[i].0 {
                 Tok::LParen | Tok::LBrace | Tok::LBracket => depth += 1,
                 Tok::RParen | Tok::RBrace | Tok::RBracket => depth -= 1,
@@ -2145,7 +2270,11 @@ impl<'a> DocParser<'a> {
         }
 
         // 4. Parse all frames in document order.
-        let mut axioms = Vec::new();
+        let mut axioms = FrameAxioms {
+            items: Vec::new(),
+            remaining: max_bytes,
+            poll: self.poll,
+        };
         while self.pos < self.toks.len() {
             let Some(kw) = self.peek_word().map(str::to_string) else {
                 return Err(self.err_here("expected Manchester frame keyword"));
@@ -2169,7 +2298,9 @@ impl<'a> DocParser<'a> {
             }
         }
 
+        let axioms = axioms.items;
         for ax in &axioms {
+            (self.poll)()?;
             validate::axiom(ax).map_err(|e| self.err_here(e.0))?;
         }
 
@@ -2244,6 +2375,7 @@ impl<'a> DocParser<'a> {
             Tok::Str { .. } | Tok::Number(_) => {
                 self.bump();
                 let lit = Parser::from_tokens(vec![(tok, span)], self.text.len(), &self.vocab)
+                    .with_control(&mut self.control)
                     .whole(Parser::literal)
                     .map_err(|e| self.err_at(e.span, e.message))?;
                 Ok(AnnotationValue::Literal(lit))
@@ -2275,6 +2407,7 @@ impl<'a> DocParser<'a> {
         }
         let mut out = BTreeSet::new();
         loop {
+            (self.poll)()?;
             let nested = if self.peek_word() == Some("Annotations:") {
                 self.bump();
                 self.parse_annotations_list(depth + 1)?
@@ -2329,31 +2462,37 @@ impl<'a> DocParser<'a> {
     }
 
     fn parse_ce_item(&mut self) -> Result<ClassExpression, ParseError> {
+        (self.poll)()?;
         let toks = self.collect_item_tokens();
         if toks.is_empty() {
             return Err(self.err_here("expected class expression"));
         }
         Parser::from_tokens(toks, self.text.len(), &self.vocab)
+            .with_control(&mut self.control)
             .whole(Parser::description)
             .map_err(|e| self.err_at(e.span, e.message))
     }
 
     fn parse_dr_item(&mut self) -> Result<DataRange, ParseError> {
+        (self.poll)()?;
         let toks = self.collect_item_tokens();
         if toks.is_empty() {
             return Err(self.err_here("expected data range"));
         }
         Parser::from_tokens(toks, self.text.len(), &self.vocab)
+            .with_control(&mut self.control)
             .whole(Parser::data_range)
             .map_err(|e| self.err_at(e.span, e.message))
     }
 
     fn parse_ope_item(&mut self) -> Result<ObjectPropertyExpression, ParseError> {
+        (self.poll)()?;
         let toks = self.collect_item_tokens();
         if toks.is_empty() {
             return Err(self.err_here("expected object property expression"));
         }
         Parser::from_tokens(toks, self.text.len(), &self.vocab)
+            .with_control(&mut self.control)
             .whole(Parser::ope)
             .map_err(|e| self.err_at(e.span, e.message))
     }
@@ -2361,22 +2500,22 @@ impl<'a> DocParser<'a> {
     fn parse_frame_annotations_section(
         &mut self,
         subj: AnnotationSubject,
-        axioms: &mut Vec<Axiom>,
+        axioms: &mut FrameAxioms<'_>,
     ) -> Result<(), ParseError> {
         let anns = self.parse_annotations_list(0)?;
         for a in anns {
             axioms.push(Axiom {
                 kind: AxiomKind::AnnotationAssertion(a.property, subj.clone(), a.value),
                 annotations: a.annotations,
-            });
+            })?;
         }
         Ok(())
     }
 
-    fn parse_ann_prop_frame(&mut self, axioms: &mut Vec<Axiom>) -> Result<(), ParseError> {
+    fn parse_ann_prop_frame(&mut self, axioms: &mut FrameAxioms<'_>) -> Result<(), ParseError> {
         self.bump();
         let p = AnnotationProperty(self.read_iri()?);
-        axioms.push(Axiom::declaration(Entity::AnnotationProperty(p.clone())));
+        axioms.push(Axiom::declaration(Entity::AnnotationProperty(p.clone())))?;
         while !self.is_frame_header(self.pos) && self.pos < self.toks.len() {
             let Some(sec) = self.peek_word().map(str::to_string) else {
                 return Err(self.err_here("expected section keyword in AnnotationProperty frame"));
@@ -2399,7 +2538,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind,
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2416,10 +2555,10 @@ impl<'a> DocParser<'a> {
         Ok(())
     }
 
-    fn parse_datatype_frame(&mut self, axioms: &mut Vec<Axiom>) -> Result<(), ParseError> {
+    fn parse_datatype_frame(&mut self, axioms: &mut FrameAxioms<'_>) -> Result<(), ParseError> {
         self.bump();
         let d = Datatype(self.read_iri()?);
-        axioms.push(Axiom::declaration(Entity::Datatype(d.clone())));
+        axioms.push(Axiom::declaration(Entity::Datatype(d.clone())))?;
         while !self.is_frame_header(self.pos) && self.pos < self.toks.len() {
             let Some(sec) = self.peek_word().map(str::to_string) else {
                 return Err(self.err_here("expected section keyword in Datatype frame"));
@@ -2434,7 +2573,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::DatatypeDefinition(d.clone(), dr),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2451,10 +2590,10 @@ impl<'a> DocParser<'a> {
         Ok(())
     }
 
-    fn parse_obj_prop_frame(&mut self, axioms: &mut Vec<Axiom>) -> Result<(), ParseError> {
+    fn parse_obj_prop_frame(&mut self, axioms: &mut FrameAxioms<'_>) -> Result<(), ParseError> {
         self.bump();
         let p = ObjectProperty(self.read_iri()?);
-        axioms.push(Axiom::declaration(Entity::ObjectProperty(p.clone())));
+        axioms.push(Axiom::declaration(Entity::ObjectProperty(p.clone())))?;
         while !self.is_frame_header(self.pos) && self.pos < self.toks.len() {
             let Some(sec) = self.peek_word().map(str::to_string) else {
                 return Err(self.err_here("expected section keyword in ObjectProperty frame"));
@@ -2474,7 +2613,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind,
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2508,7 +2647,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind,
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2524,7 +2663,7 @@ impl<'a> DocParser<'a> {
                             sup,
                         ),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2540,7 +2679,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::EquivalentObjectProperties(set),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2555,7 +2694,7 @@ impl<'a> DocParser<'a> {
                             vec![ObjectPropertyExpression::Property(p.clone()), other].into(),
                         ),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2568,7 +2707,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::InverseObjectProperties(p.clone().into(), other),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2577,6 +2716,7 @@ impl<'a> DocParser<'a> {
                 },
                 "SubPropertyChain:" => {
                     let anns = self.maybe_annotations()?;
+                    (self.poll)()?;
                     let toks = self.collect_item_tokens();
                     if toks.is_empty() {
                         return Err(
@@ -2596,6 +2736,7 @@ impl<'a> DocParser<'a> {
                                 self.text.len(),
                                 &self.vocab,
                             )
+                            .with_control(&mut self.control)
                             .whole(Parser::ope)
                             .map_err(|e| self.err_at(e.span, e.message))?;
                             chain.push(ope);
@@ -2609,6 +2750,7 @@ impl<'a> DocParser<'a> {
                         ));
                     }
                     let ope = Parser::from_tokens(part, self.text.len(), &self.vocab)
+                        .with_control(&mut self.control)
                         .whole(Parser::ope)
                         .map_err(|e| self.err_at(e.span, e.message))?;
                     chain.push(ope);
@@ -2618,7 +2760,7 @@ impl<'a> DocParser<'a> {
                             p.clone().into(),
                         ),
                         annotations: anns,
-                    });
+                    })?;
                 }
                 other => {
                     return Err(self.err_here(format!(
@@ -2630,10 +2772,10 @@ impl<'a> DocParser<'a> {
         Ok(())
     }
 
-    fn parse_data_prop_frame(&mut self, axioms: &mut Vec<Axiom>) -> Result<(), ParseError> {
+    fn parse_data_prop_frame(&mut self, axioms: &mut FrameAxioms<'_>) -> Result<(), ParseError> {
         self.bump();
         let p = DataProperty(self.read_iri()?);
-        axioms.push(Axiom::declaration(Entity::DataProperty(p.clone())));
+        axioms.push(Axiom::declaration(Entity::DataProperty(p.clone())))?;
         while !self.is_frame_header(self.pos) && self.pos < self.toks.len() {
             let Some(sec) = self.peek_word().map(str::to_string) else {
                 return Err(self.err_here("expected section keyword in DataProperty frame"));
@@ -2648,7 +2790,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::DataPropertyDomain(p.clone(), ce),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2661,7 +2803,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::DataPropertyRange(p.clone(), dr),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2680,7 +2822,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::FunctionalDataProperty(p.clone()),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2703,7 +2845,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind,
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2720,10 +2862,10 @@ impl<'a> DocParser<'a> {
         Ok(())
     }
 
-    fn parse_class_frame(&mut self, axioms: &mut Vec<Axiom>) -> Result<(), ParseError> {
+    fn parse_class_frame(&mut self, axioms: &mut FrameAxioms<'_>) -> Result<(), ParseError> {
         self.bump();
         let c = Class(self.read_iri()?);
-        axioms.push(Axiom::declaration(Entity::Class(c.clone())));
+        axioms.push(Axiom::declaration(Entity::Class(c.clone())))?;
         while !self.is_frame_header(self.pos) && self.pos < self.toks.len() {
             let Some(sec) = self.peek_word().map(str::to_string) else {
                 return Err(self.err_here("expected section keyword in Class frame"));
@@ -2738,7 +2880,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::SubClassOf(ClassExpression::Class(c.clone()), sup),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2754,7 +2896,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::EquivalentClasses(set),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2769,7 +2911,7 @@ impl<'a> DocParser<'a> {
                             vec![ClassExpression::Class(c.clone()), dj].into(),
                         ),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2780,6 +2922,7 @@ impl<'a> DocParser<'a> {
                     let anns = self.maybe_annotations()?;
                     let mut members = Vec::new();
                     loop {
+                        (self.poll)()?;
                         members.push(self.parse_ce_item()?);
                         if self.peek() == Some(&Tok::Comma) {
                             self.bump();
@@ -2790,7 +2933,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::DisjointUnion(c.clone(), members.into()),
                         annotations: anns,
-                    });
+                    })?;
                 }
                 "HasKey:" => {
                     let anns = self.maybe_annotations()?;
@@ -2825,6 +2968,7 @@ impl<'a> DocParser<'a> {
                                 toks.push(prop_tok);
                             }
                             let ope = Parser::from_tokens(toks, self.text.len(), &self.vocab)
+                                .with_control(&mut self.control)
                                 .whole(Parser::ope)
                                 .map_err(|e| self.err_at(e.span, e.message))?;
                             ops.insert(ope);
@@ -2843,6 +2987,7 @@ impl<'a> DocParser<'a> {
                                     self.text.len(),
                                     &self.vocab,
                                 )
+                                .with_control(&mut self.control)
                                 .whole(Parser::data_property)
                                 .map_err(|e| self.err_at(e.span, e.message))?;
                                 dps.insert(dp);
@@ -2852,6 +2997,7 @@ impl<'a> DocParser<'a> {
                                     self.text.len(),
                                     &self.vocab,
                                 )
+                                .with_control(&mut self.control)
                                 .whole(Parser::ope)
                                 .map_err(|e| self.err_at(e.span, e.message))?;
                                 ops.insert(ope);
@@ -2864,7 +3010,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::HasKey(ClassExpression::Class(c.clone()), ops, dps),
                         annotations: anns,
-                    });
+                    })?;
                 }
                 other => {
                     return Err(
@@ -2876,11 +3022,11 @@ impl<'a> DocParser<'a> {
         Ok(())
     }
 
-    fn parse_individual_frame(&mut self, axioms: &mut Vec<Axiom>) -> Result<(), ParseError> {
+    fn parse_individual_frame(&mut self, axioms: &mut FrameAxioms<'_>) -> Result<(), ParseError> {
         self.bump();
         let ind = self.read_individual()?;
         if let Individual::Named(n) = &ind {
-            axioms.push(Axiom::declaration(Entity::NamedIndividual(n.clone())));
+            axioms.push(Axiom::declaration(Entity::NamedIndividual(n.clone())))?;
         }
         let ann_subj = match &ind {
             Individual::Named(n) => AnnotationSubject::Iri(n.0.clone()),
@@ -2899,7 +3045,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::ClassAssertion(ce, ind.clone()),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2921,6 +3067,7 @@ impl<'a> DocParser<'a> {
                         let (tok, span) = self.bump().expect("peeked");
                         let lit =
                             Parser::from_tokens(vec![(tok, span)], self.text.len(), &self.vocab)
+                                .with_control(&mut self.control)
                                 .whole(Parser::literal)
                                 .map_err(|e| self.err_at(e.span, e.message))?;
                         if neg {
@@ -2948,7 +3095,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind,
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2964,7 +3111,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::SameIndividual(set),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2977,7 +3124,7 @@ impl<'a> DocParser<'a> {
                     axioms.push(Axiom {
                         kind: AxiomKind::DifferentIndividuals(vec![ind.clone(), other].into()),
                         annotations: anns,
-                    });
+                    })?;
                     if self.peek() == Some(&Tok::Comma) {
                         self.bump();
                         continue;
@@ -2997,12 +3144,13 @@ impl<'a> DocParser<'a> {
     fn parse_misc_classes(
         &mut self,
         equiv: bool,
-        axioms: &mut Vec<Axiom>,
+        axioms: &mut FrameAxioms<'_>,
     ) -> Result<(), ParseError> {
         self.bump();
         let anns = self.maybe_annotations()?;
         let mut items = Vec::new();
         loop {
+            (self.poll)()?;
             items.push(self.parse_ce_item()?);
             if self.peek() == Some(&Tok::Comma) {
                 self.bump();
@@ -3018,19 +3166,21 @@ impl<'a> DocParser<'a> {
         axioms.push(Axiom {
             kind,
             annotations: anns,
-        });
+        })?;
         Ok(())
     }
 
     fn parse_misc_properties(
         &mut self,
         equiv: bool,
-        axioms: &mut Vec<Axiom>,
+        axioms: &mut FrameAxioms<'_>,
     ) -> Result<(), ParseError> {
         self.bump();
         let anns = self.maybe_annotations()?;
         let mut raw_items = Vec::new();
         loop {
+            (self.poll)()?;
+            (self.poll)()?;
             let toks = self.collect_item_tokens();
             if toks.is_empty() {
                 return Err(self.err_here("expected property in misc frame"));
@@ -3054,6 +3204,7 @@ impl<'a> DocParser<'a> {
             let mut dps = Vec::new();
             for toks in raw_items {
                 let dp = Parser::from_tokens(toks, self.text.len(), &self.vocab)
+                    .with_control(&mut self.control)
                     .whole(Parser::data_property)
                     .map_err(|e| self.err_at(e.span, e.message))?;
                 dps.push(dp);
@@ -3067,6 +3218,7 @@ impl<'a> DocParser<'a> {
             let mut ops = Vec::new();
             for toks in raw_items {
                 let ope = Parser::from_tokens(toks, self.text.len(), &self.vocab)
+                    .with_control(&mut self.control)
                     .whole(Parser::ope)
                     .map_err(|e| self.err_at(e.span, e.message))?;
                 ops.push(ope);
@@ -3080,19 +3232,20 @@ impl<'a> DocParser<'a> {
         axioms.push(Axiom {
             kind,
             annotations: anns,
-        });
+        })?;
         Ok(())
     }
 
     fn parse_misc_individuals(
         &mut self,
         same: bool,
-        axioms: &mut Vec<Axiom>,
+        axioms: &mut FrameAxioms<'_>,
     ) -> Result<(), ParseError> {
         self.bump();
         let anns = self.maybe_annotations()?;
         let mut items = Vec::new();
         loop {
+            (self.poll)()?;
             items.push(self.read_individual()?);
             if self.peek() == Some(&Tok::Comma) {
                 self.bump();
@@ -3108,7 +3261,7 @@ impl<'a> DocParser<'a> {
         axioms.push(Axiom {
             kind,
             annotations: anns,
-        });
+        })?;
         Ok(())
     }
 }
@@ -3137,4 +3290,51 @@ fn prefixed_header_round_trip_and_expansion_budget() {
     assert_eq!(round.header, doc.header);
     assert_eq!(round.axioms, doc.axioms);
     assert!(parse_document_bounded(text, text.len() + 30).is_err());
+}
+
+#[test]
+fn long_frame_subject_is_charged_for_every_generated_axiom() {
+    let text = format!(
+        "Class: <urn:{}> SubClassOf: {}",
+        "s".repeat(4096),
+        vec!["<urn:T>"; 128].join(", ")
+    );
+    assert!(text.len() < 8192);
+    let error = parse_document_bounded(&text, 65536).unwrap_err();
+    assert!(
+        error.message.contains("expanded Manchester axioms"),
+        "{error}"
+    );
+    let polls = std::cell::Cell::new(0);
+    let error = parse_document_checked(&text, 1 << 20, &|| {
+        polls.set(polls.get() + 1);
+        polls.get() < 32
+    })
+    .unwrap_err();
+    assert!(error.message.contains("cancelled"));
+}
+
+#[test]
+fn document_resolution_checks_short_local_names_and_redeclared_prefixes() {
+    let long = "a".repeat(4096);
+    let local = format!(
+        "Class: <urn:{long}#A> Class: <urn:B> SubClassOf: {}",
+        vec!["A"; 64].join(" and ")
+    );
+    assert!(
+        parse_document_bounded(&local, 32768)
+            .unwrap_err()
+            .message
+            .contains("budget")
+    );
+    let duplicate = format!(
+        "Prefix: x: <urn:{long}#> Prefix: x: <urn:s> Class: <urn:B> SubClassOf: {}",
+        vec!["x:A"; 64].join(" and ")
+    );
+    assert!(
+        parse_document_bounded(&duplicate, 32768)
+            .unwrap_err()
+            .message
+            .contains("budget")
+    );
 }

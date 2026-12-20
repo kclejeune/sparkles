@@ -212,6 +212,9 @@ pub enum IndexUse {
 pub struct SearchResults {
     /// the commit the index and the answer reflect
     pub commit: u64,
+    /// Requested materialization metadata. A hidden or absent graph has no record.
+    pub inferences: Option<super::Inferences>,
+    pub inferences_requested: bool,
     pub hits: Vec<SearchHit>,
     /// whether hits follow the page
     pub more: bool,
@@ -287,7 +290,7 @@ impl SearchSlot {
         }
         let (snap, used) = match seq {
             Some(s) if s == snap.commit => (snap, IndexUse::Current),
-            Some(s) if s < snap.commit => match self.update_from(store, s) {
+            Some(s) if s < snap.commit => match self.update_from(store, s, opts) {
                 Some(snap) => (snap, IndexUse::Updated),
                 None => (self.build(&snap, opts)?, IndexUse::Built),
             },
@@ -297,18 +300,28 @@ impl SearchSlot {
     }
 
     /// Apply the changes after commit `seq`, or `None` when they cannot be.
-    fn update_from(&self, store: &Store, seq: u64) -> Option<Arc<Snapshot>> {
+    fn update_from(&self, store: &Store, seq: u64, opts: &QueryOptions) -> Option<Arc<Snapshot>> {
         let d = DeltaSet::read(store, seq, &Control::none());
         if !d.complete || d.added.len() + d.removed.len() > MAX_UPDATE_CHANGES {
             return None;
         }
         let mut w = self.index.write();
         let ix = w.as_mut()?;
-        match ix.apply(&d.snapshot, &d.added, &d.removed) {
+        let mut memory = ix.retained.take()?;
+        match ix.apply(&d.snapshot, &d.added, &d.removed, &mut memory, &|| {
+            super::check(opts)
+        }) {
             Ok(true) => {
+                // Compaction temporarily holds both copies. Defer it if
+                // the query cannot cover the overlap.
                 if ix.wants_compaction() {
-                    *ix = ix.compacted();
+                    let mut scratch = crate::reasoning::memory::Memory::query(opts);
+                    if scratch.grow(memory.bytes()).is_ok() {
+                        *ix = ix.compacted();
+                        memory.shrink_to(ix.bytes() as u64);
+                    }
                 }
+                ix.retained = Some(memory);
                 self.updates.fetch_add(1, Ordering::Relaxed);
                 Some(d.snapshot.clone())
             }
@@ -322,7 +335,16 @@ impl SearchSlot {
     fn build(&self, snap: &Arc<Snapshot>, opts: &QueryOptions) -> Result<Arc<Snapshot>> {
         let started = Instant::now();
         let mut memory = crate::reasoning::memory::Memory::query(opts);
-        let ix = Index::build_charged(snap, &|| super::check(opts), &mut memory)?;
+        let mut ix = Index::build_charged(snap, &|| super::check(opts), &mut memory)?;
+        memory.cover(ix.bytes() as u64)?;
+        if let Some(pool) = opts
+            .pool
+            .as_ref()
+            .or_else(|| opts.grant.as_ref().map(|g| g.pool()))
+        {
+            super::kept::admit_cached_memory_result(opts, pool, &mut memory)?;
+        }
+        ix.retained = Some(memory);
         let ms = started.elapsed().as_millis() as u64;
         tracing::debug!(
             "entity search index at commit {}: {} entities, {} values in {ms} ms",
@@ -392,17 +414,27 @@ impl Ontologies {
         let (access, view, _) = super::read_view(&snap, &mut opts)?;
         let readable = |g: crate::id::Id| access.as_ref().is_none_or(|a| a.readable_id(&snap, g));
         let (mut resolved, _) = req.resolve(&view, &readable, &opts)?;
-        if req.inferences
-            && self
-                .ds
-                .reasoning_record_with(&|| super::check(&opts))?
-                .is_some()
-        {
+        let record = if req.inferences {
+            self.ds.reasoning_record_with(&|| super::check(&opts))?
+        } else {
+            None
+        };
+        if record.is_some() {
             let inferred = GraphRef::Named(super::INFERRED_GRAPH.into());
             if !resolved.graphs.contains(&inferred) && inferred.id(&view).is_some_and(readable) {
                 resolved.graphs.push(inferred);
             }
         }
+        let inferences = if record.is_some() {
+            let ids: Vec<_> = resolved
+                .graphs
+                .iter()
+                .map(|g| g.id(&view).filter(|id| readable(*id)))
+                .collect();
+            self.inferences_of(&resolved.graphs, &ids, &snap, record.as_ref(), &opts)?
+        } else {
+            None
+        };
         let mut graphs = vec![false; ix.graphs.len()];
         for g in &resolved.graphs {
             let Some(id) = g.id(&view) else { continue };
@@ -436,6 +468,8 @@ impl Ontologies {
             ));
         }
         Ok(SearchResults {
+            inferences,
+            inferences_requested: req.inferences,
             commit: snap.commit,
             hits,
             more,

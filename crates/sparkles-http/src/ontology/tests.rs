@@ -6055,4 +6055,58 @@ async fn external_dl_adapter_round_trip() {
         a.as_str()
             .is_some_and(|text| text.contains("Professor") && text.contains("Person"))
     }));
+    let r = post(
+        &s.app,
+        "/$/ontology/t/classify?receipt=true",
+        json!({"engine":"external","target":"urn:dl"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert!(
+        j["written"]["inserted"].is_number() && j["commit"].is_object(),
+        "{j}"
+    );
+    assert!(
+        j["datasetId"].is_string() && j["committed"].is_boolean(),
+        "{j}"
+    );
+}
+
+#[tokio::test]
+async fn semantic_diff_recognizes_an_empty_subclass_of_a_new_class() {
+    let s = persistent();
+    let r = post(
+        &s.app,
+        "/$/ontology/h/axioms",
+        json!({"add":[sub("urn:Empty",json!("http://www.w3.org/2002/07/owl#Nothing"))]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let rev = s._state.get("h").unwrap().store.head_commit().seq;
+    let r = post(
+        &s.app,
+        "/$/ontology/h/axioms",
+        json!({"add":[sub("urn:Empty",json!("urn:New"))]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = get(
+        &s.app,
+        &format!("/$/ontology/h/diff?semantic=true&from={rev}"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    assert!(
+        j["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["effect"] == "ineffectual"
+                && row["ofn"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("SubClassOf"))),
+        "{j}"
+    );
 }

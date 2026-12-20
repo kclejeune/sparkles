@@ -140,6 +140,7 @@ pub fn hierarchy_entails(t: &Taxonomy, goal: &A) -> Option<bool> {
         A::SubClassOf(C::Class(a), C::Class(b)) => Some(
             a == b
                 || a == &crate::Class::nothing()
+                || t.is_unsatisfiable(a)
                 || b == &crate::Class::thing()
                 || t.is_subclass(a, b),
         ),
