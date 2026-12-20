@@ -1683,7 +1683,7 @@ impl Store {
             ctl.check()?;
         }
         if let Some(root) = &self.root {
-            if let Err(f) = self.switch_generation(record.writer, root, &name) {
+            if let Err(f) = self.switch_generation(record.writer, root, &gen_) {
                 if f.maybe_switched {
                     // CURRENT may name it: its record stays
                     record.dir = None;
@@ -1925,7 +1925,7 @@ impl Store {
         {
             self.require_tier()?;
         } else if source.generation.meta.directory.is_some() {
-            self.require_format6()?;
+            self.require_generation_reader(crate::format6::READER)?;
         }
         let changes = main.toggles(
             main.owned_set()?,
@@ -2153,14 +2153,14 @@ impl Store {
         }
     }
 
-    pub(super) fn require_format6(&self) -> Result<()> {
+    pub(super) fn require_generation_reader(&self, reader: u32) -> Result<()> {
         if let Some(root) = self.managed_root() {
-            commit::require_reader(&root, crate::format6::READER)?;
+            commit::require_reader(&root, reader)?;
         }
         if self.is_branch()
             && let Some(root) = &self.root
         {
-            commit::require_reader(root, crate::format6::READER)?;
+            commit::require_reader(root, reader)?;
         }
         Ok(())
     }
@@ -2193,7 +2193,7 @@ impl Store {
         write_snapshot(&builder, snap, None, |_| Ok(true), &[])?;
         builder.add_prefixes(self.prefixes());
         let meta = if o.format6 {
-            self.require_format6()?;
+            self.require_generation_reader(crate::format6::READER)?;
             let number =
                 commit::generation_number(dir.file_name().and_then(|n| n.to_str()).unwrap_or(""));
             builder.finish_format6(self.dataset_id(), number)?

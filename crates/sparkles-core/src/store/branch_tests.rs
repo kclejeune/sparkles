@@ -4554,7 +4554,7 @@ fn r5_p31_merges_of_until_respects_no_wait_and_deadline_under_merges_lock() {
 #[test]
 fn format6_relink_raises_the_existing_branch_reader_floor() {
     let (dir, main) = setup();
-    main.compact().unwrap();
+    // Link to the initial inline generation so the relink must raise the reader.
     main.create_branch("dev", &Default::default()).unwrap();
     let dev = main.branch("dev").unwrap();
     apply(&dev, "+<urn:dev> <urn:p> <urn:d> .");
@@ -4580,7 +4580,7 @@ fn format6_relink_raises_the_existing_branch_reader_floor() {
             .unwrap()
             .unwrap()
             .minimum_reader
-            >= 15
+            >= crate::builder::binary::READER
     );
     assert_eq!(dump(&dev), expected);
     assert_eq!(dev.compact_with(&o).unwrap().mode, "partial");

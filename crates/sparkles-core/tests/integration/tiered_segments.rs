@@ -162,7 +162,7 @@ fn switch_upload_receipt_evict_reopen_plan_write_and_fetch() {
             .unwrap()
             .unwrap()
             .minimum_reader,
-        16
+        17
     );
     for (name, _) in store
         .snapshot()
@@ -257,7 +257,7 @@ fn interrupted_transfer_retries_without_losing_local_data() {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            15
+            17
         );
         drop(store);
         backend.fault.store(0, SeqCst);
@@ -381,7 +381,7 @@ fn partially_transferred_branch_inherits_only_cold_receipts() {
             .unwrap()
             .unwrap()
             .minimum_reader,
-        16
+        17
     );
     assert_eq!(dev.compact_with(&compact()).unwrap().mode, "partial");
     let after = current(dev.root().unwrap());

@@ -12,6 +12,8 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 const MAGIC: &[u8; 8] = b"SPKSETS\0";
+/// Older readers can silently omit the sidecar when copying a generation.
+pub(crate) const READER: u32 = 17;
 pub(crate) const VERSION: u32 = 1;
 pub(crate) const BUFFER: usize = 64 << 10;
 const HEADER: usize = 40;
@@ -159,7 +161,12 @@ impl Row<'_> {
         false
     }
     fn decode(self) -> CharSet {
-        let (preds, triples) = self.pairs().unzip();
+        let mut preds = Vec::with_capacity(self.len());
+        let mut triples = Vec::with_capacity(self.len());
+        for (pred, count) in self.pairs() {
+            preds.push(pred);
+            triples.push(count);
+        }
         CharSet {
             preds,
             triples,
@@ -186,9 +193,11 @@ impl Sets {
             .chain(std::iter::from_fn(move || take(&mut bytes)))
     }
     pub fn len(&self) -> usize {
-        self.mapped
-            .as_ref()
-            .map_or(self.owned.len(), |m| m.file.counts[m.index])
+        match &self.mapped {
+            None => self.owned.len(),
+            Some(m) if m.file.verify().is_ok() => m.file.counts[m.index],
+            Some(_) => 0,
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -212,11 +221,14 @@ impl Sets {
                         .sum::<u64>()
             })
     }
+    fn decode(&self) -> Vec<CharSet> {
+        let mut rows = Vec::with_capacity(self.len());
+        rows.extend(self.rows().map(Row::decode));
+        rows
+    }
     pub(crate) fn into_vec(self) -> Vec<CharSet> {
         if self.mapped.is_some() {
-            let mut rows = Vec::with_capacity(self.len());
-            rows.extend(self.rows().map(Row::decode));
-            rows
+            self.decode()
         } else {
             self.owned
         }
@@ -241,9 +253,7 @@ impl std::ops::Deref for Sets {
     fn deref(&self) -> &[CharSet] {
         match &self.mapped {
             None => &self.owned,
-            Some(m) => m
-                .decoded
-                .get_or_init(|| self.rows().map(Row::decode).collect()),
+            Some(m) => m.decoded.get_or_init(|| self.decode()),
         }
     }
 }
@@ -281,6 +291,10 @@ impl<'de> Deserialize<'de> for Sets {
 }
 
 impl Stats {
+    pub(crate) fn has_mapped_sets(&self) -> bool {
+        self.charsets.mapped.is_some()
+    }
+
     pub(crate) fn verify_sets(&self) -> Result<()> {
         if let Some(m) = &self.charsets.mapped {
             m.file.verify()?;
@@ -396,6 +410,10 @@ impl Stats {
         {
             return Err(bad());
         }
+        // Keep an empty generation readable at the existing dataset floor.
+        if subjects.is_empty() && nodes.is_empty() {
+            return self.write_summary(dir);
+        }
         let split = HEADER as u64
             + subjects
                 .rows()
@@ -431,8 +449,12 @@ impl Stats {
             bytes,
             sha256: crate::format6::key_hex(&hash.finalize()),
         });
+        self.write_summary(dir)
+    }
+
+    fn write_summary(&self, dir: &Path) -> Result<()> {
         let mut json = BufWriter::with_capacity(BUFFER, File::create(dir.join("stats.json"))?);
-        serde_json::to_writer(&mut json, &self).map_err(std::io::Error::from)?;
+        serde_json::to_writer(&mut json, self).map_err(std::io::Error::from)?;
         json.flush()?;
         json.get_ref().sync_all()?;
         Ok(())
@@ -496,6 +518,26 @@ mod tests {
     }
 
     #[test]
+    fn narrow_sets_fit_the_decoding_charge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut stats = fixture(3);
+        let mut sets = stats.charsets.into_vec();
+        for row in &mut sets {
+            row.preds.truncate(1);
+            row.triples.truncate(1);
+        }
+        stats.charsets = sets.into();
+        stats.write_files(tmp.path()).unwrap();
+        let sets = read(tmp.path()).unwrap().charsets;
+        let budget = sets.copy_bytes();
+        let initial = sets.heap_bytes();
+        assert_eq!(sets[..].len(), 3);
+        assert!(sets.heap_bytes() - initial <= budget);
+        let decoded = Sets::from(sets.into_vec());
+        assert!(decoded.heap_bytes() <= budget);
+    }
+
+    #[test]
     fn refuses_future_versions_and_rejects_corruption_before_using_any_row() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -509,6 +551,16 @@ mod tests {
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&path, &bytes).unwrap();
         let stats = read(dir).unwrap();
+        for sets in [
+            &stats.charsets,
+            &stats.correlations.get().unwrap().node_sets,
+        ] {
+            if !sets.is_empty() {
+                let _ = &sets[0];
+            }
+            assert_eq!(sets.len(), sets[..].len());
+            assert!(sets.is_empty());
+        }
         assert!(stats.verify_sets().is_err());
         assert_eq!(stats.charsets.rows().count(), 0);
         assert!(serde_json::to_vec(&stats).is_err());

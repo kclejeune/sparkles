@@ -1463,21 +1463,26 @@ const OPTIONAL_META: [&str; 17] = [
 
 // A prune can install a checkpoint after the capture read dataset.json.
 // Fence the actual file set, including materialized and memory snapshots.
-fn protect_source_checkpoint(files: &mut [CapturedFile]) -> Result<()> {
-    if files
+fn protect_capture_reader(files: &mut [CapturedFile]) -> Result<()> {
+    let reader = if files.iter().any(|f| f.path.ends_with("/stats.bin")) {
+        crate::builder::binary::READER
+    } else if files
         .iter()
         .any(|f| f.path == super::source_manifests::CURRENT)
     {
-        let dataset = files
-            .iter_mut()
-            .find(|f| f.path == "dataset.json")
-            .expect("dataset metadata");
-        let FileSource::Bytes(bytes) = &mut dataset.src else {
-            unreachable!("dataset metadata is captured in memory")
-        };
-        *bytes = crate::commit::with_reader(bytes, super::source_manifests::READER)?.into();
-        dataset.len = bytes.len() as u64;
-    }
+        super::source_manifests::READER
+    } else {
+        return Ok(());
+    };
+    let dataset = files
+        .iter_mut()
+        .find(|f| f.path == "dataset.json")
+        .expect("dataset metadata");
+    let FileSource::Bytes(bytes) = &mut dataset.src else {
+        unreachable!("dataset metadata is captured in memory")
+    };
+    *bytes = crate::commit::with_reader(bytes, reader)?.into();
+    dataset.len = bytes.len() as u64;
     Ok(())
 }
 
@@ -2316,7 +2321,7 @@ impl Store {
                 ));
             }
         }
-        protect_source_checkpoint(&mut files)?;
+        protect_capture_reader(&mut files)?;
         report(1.0, "built");
         check_preparation()?;
         Ok((
@@ -2826,7 +2831,7 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
-        protect_source_checkpoint(&mut files)?;
+        protect_capture_reader(&mut files)?;
         control.check()?;
         check_preparation()?;
         if !self.same_managed_state(&managed_state) {
@@ -5864,7 +5869,9 @@ mod tests {
             &wal[..super::super::WAL_REC],
             &super::super::wal::header_record()
         );
-        assert!(json("dataset.json")["minimumReader"].as_u64().unwrap() < 8);
+        let dataset = json("dataset.json");
+        assert_eq!(dataset["minimumReader"], crate::builder::binary::READER);
+        assert_eq!(dataset["configurationRequirement"], "none");
         assert!(!out.join("evidence-history").exists());
         drop(Store::open(&out, StoreOptions::default()).unwrap());
     }

@@ -475,7 +475,7 @@ pub(in crate::store) fn compact(
     let quads = (g.meta.quads + snap.delta.inserts() as u64)
         .checked_sub(snap.delta.deletes() as u64)
         .ok_or_else(|| bad("negative row count"))?;
-    store.require_format6()?;
+    store.require_generation_reader(crate::format6::READER)?;
     fs::create_dir_all(dir)?;
     let scratch = tempfile::tempdir_in(dir)?;
     let c = Candidate {
@@ -528,7 +528,11 @@ pub(in crate::store) fn compact(
         return Err(bad("partial build counts"));
     }
     stats.write(dir)?;
-    d.stats_binary = Some(Descriptor::read(&dir.join("stats.bin"), &**interrupt)?);
+    let binary = dir.join("stats.bin");
+    d.stats_binary = binary
+        .try_exists()?
+        .then(|| Descriptor::read(&binary, &**interrupt))
+        .transpose()?;
     d.stats = Descriptor::read(&dir.join("stats.json"), &**interrupt)?;
     let patterns = if patterns {
         crate::patterns::rewrite(snap, dir, &|| interrupt())?

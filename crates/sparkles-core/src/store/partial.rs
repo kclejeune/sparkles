@@ -164,6 +164,12 @@ fn new_terms(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<std::result::Result<Option<Extension>, String>> {
     let g = &snap.generation;
+    // Both index formats plan the vocabulary extension before writing any
+    // output. Decline incremental statistics here so a full build can repair them.
+    check()?;
+    if g.stats.verify_sets().is_err() {
+        return Ok(Err("stats.bin failed validation".into()));
+    }
     let mut ids = FxHashMap::default();
     let mut entries = Vec::new();
     let mut last = None;

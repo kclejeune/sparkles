@@ -307,7 +307,10 @@ Both generation formats write the summary, predicate counts, classes, graphs and
 remainders to `stats.json`. Its optional `binary` member records the length and SHA-256
 of `stats.bin`. Without this member, the reader takes both set arrays from JSON.
 Format 6 also lists the file in `stats_binary` in the generation directory. The
-descriptors must agree. The index writer still defaults to Format 5.
+descriptors must agree. The index writer still defaults to Format 5. A generation
+without sets keeps the empty arrays inline. Before a generation with binary sets
+becomes current, the dataset and its branch family require reader 17. This keeps
+older readers from omitting the file during a backup or clone.
 
 Version 1 starts with the seven ASCII bytes `SPKSETS` and a zero byte, then four
 little-endian 32-bit integers for the version, subject set count, node set count and
@@ -319,7 +322,9 @@ little-endian integers. The subject records start at byte 40.
 Open checks the header and file length and refuses unknown versions. The first set
 access verifies the digest and record boundaries once for the shared mapping.
 The planner reads pairs in place. Invalid sets contribute no rows to estimates or
-exact answers. Offline checking and partial compaction require valid sets.
+exact answers. Offline checking reports damage. A failed checksum or record
+validation makes partial compaction fall back to a full build. Retained backups
+check each referenced file against the summary before publication.
 Partial compaction reserves space for mutable arrays before decoding them. An
 explicit Rust slice access also materializes the requested family, while planning
 and cold-open accounting need no owned copy of the records.

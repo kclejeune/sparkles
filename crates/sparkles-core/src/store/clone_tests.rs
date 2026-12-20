@@ -121,6 +121,13 @@ fn shared_files_match_a_rebuild() {
         assert_eq!(dump(&c), want, "{mode:?}");
         assert_eq!(gens(&out), ["gen-0001"]);
         assert!(out.join("gen-0001/stats.bin").is_file());
+        assert_eq!(
+            crate::commit::read_dataset_versions(&out)
+                .unwrap()
+                .unwrap()
+                .minimum_reader,
+            crate::builder::binary::READER
+        );
         c.snapshot().generation.stats.verify_sets().unwrap();
         assert_eq!(c.head_commit().seq, 0);
         assert_eq!(c.head_commit().quads, 7);
@@ -512,7 +519,7 @@ fn format6_roundtrip() {
                 .unwrap()
                 .unwrap()
                 .minimum_reader
-                >= 15
+                >= crate::builder::binary::READER
         );
     }
 }
@@ -692,6 +699,13 @@ fn format5_copies_require_the_mapped_file_at_its_declared_path() {
     let store = source(&root);
     let snap = store.snapshot();
     assert_eq!(snap.generation.meta.format_version, 5);
+    let dataset: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("dataset.json")).unwrap()).unwrap();
+    assert!(matches!(
+        crate::commit::check_dataset_value_as(&dataset, 16),
+        Err(crate::Error::Unsupported(_))
+    ));
+    crate::commit::check_dataset_value_as(&dataset, 17).unwrap();
     let path = root.join(&snap.generation.name).join("stats.bin");
     let held = temp.path().join("original");
     std::fs::rename(&path, &held).unwrap();

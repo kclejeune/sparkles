@@ -260,7 +260,9 @@ impl Store {
         } else {
             commit::clone_dataset_file_bytes(id, now, forked_from)
         };
-        let dataset_bytes = if built.meta.directory.is_some() {
+        let dataset_bytes = if gdir.join("stats.bin").try_exists()? {
+            commit::with_reader(&dataset_bytes, crate::builder::binary::READER)?
+        } else if built.meta.directory.is_some() {
             commit::with_reader(&dataset_bytes, crate::format6::READER)?
         } else if cap.sources.is_some() {
             commit::with_reader(&dataset_bytes, super::source_manifests::READER)?

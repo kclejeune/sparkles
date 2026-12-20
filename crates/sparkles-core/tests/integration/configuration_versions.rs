@@ -1,6 +1,6 @@
 //! The file versions a store writes depend on whether its configuration history is
-//! activated. A store that never activates keeps the versions that older releases read,
-//! and an activated store records versions that they refuse cleanly.
+//! activated. Binary statistics raise the reader independently of the versions
+//! of the WAL, generation commit and managed registry.
 
 use sparkles_core::access::Preparation;
 use sparkles_core::formats::{DATASET, FileKind, WAL};
@@ -100,7 +100,7 @@ fn activate(root: &Path) {
 }
 
 #[test]
-fn a_store_that_never_activates_keeps_the_older_versions() {
+fn binary_statistics_do_not_activate_configuration_history() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("db");
     let store = ordinary(&root);
@@ -117,23 +117,23 @@ fn a_store_that_never_activates_keeps_the_older_versions() {
             .get("configurationBinding")
             .is_none()
     );
-    // the managed reader stays what managed graphs need, below configuration history
-    assert!(
-        reader(&root) >= PLAIN_READER && reader(&root) < 8,
-        "{}",
-        reader(&root)
+    assert_eq!(reader(&root), 17);
+    assert_eq!(
+        json(&root.join("dataset.json"))["configurationRequirement"],
+        "none"
     );
     let managed = json(&root.join("managed.json"));
     assert_eq!(managed["format"].as_u64(), Some(PLAIN_MANAGED));
     assert!(managed.get("configurationHistory").is_none());
     assert!(!root.join("evidence-history").exists());
-    // an older release reads every version this store records
+    // The log alone is still readable by an older release.
     OLDER_WAL
         .check("wal", wal_version(&generation), None)
         .unwrap();
-    OLDER_DATASET
-        .check("dataset", reader(&root) as u32, None)
-        .unwrap();
+    assert!(matches!(
+        OLDER_DATASET.check("dataset", reader(&root) as u32, None),
+        Err(sparkles_core::Error::Unsupported(_))
+    ));
 }
 
 #[test]
@@ -229,6 +229,10 @@ fn an_activated_store_without_its_registry_root_refuses_to_open() {
     // admitted, and its history directory records activation
     let mut versions = json(&root.join("dataset.json"));
     versions["minimumReader"] = PLAIN_READER.into();
+    versions
+        .as_object_mut()
+        .unwrap()
+        .remove("configurationRequirement");
     std::fs::write(
         root.join("dataset.json"),
         serde_json::to_vec_pretty(&versions).unwrap(),
@@ -299,7 +303,10 @@ fn migration_and_activation_refuse_a_version_the_reader_does_not_admit() {
         matches!(refused, Err(sparkles_core::Error::Unsupported(_))),
         "{refused:?}"
     );
-    assert!(reader(&root) < 8);
+    assert_eq!(
+        json(&root.join("dataset.json"))["configurationRequirement"],
+        "none"
+    );
     assert!(!root.join("evidence-history").exists());
 }
 
@@ -324,7 +331,7 @@ fn a_symlinked_generation_is_checked_as_the_generation_it_names() {
 
 /// Cloning an activated store establishes a fresh destination configuration-history
 /// lineage with a format 2 `evidence-history/origin.json` provenance closure and
-/// records reader 11, while keeping the source unchanged and independent.
+/// records the imported requirement independently of the statistics reader.
 #[test]
 fn cloning_an_activated_store_establishes_destination_root_and_provenance() {
     let temporary = tempfile::tempdir().unwrap();
@@ -342,7 +349,11 @@ fn cloning_an_activated_store_establishes_destination_root_and_provenance() {
     std::fs::create_dir(&empty).unwrap();
     for destination in [&absent, &empty] {
         let report = store.clone_to(destination, &Default::default()).unwrap();
-        assert_eq!(reader(destination), 11);
+        assert_eq!(reader(destination), 17);
+        assert_eq!(
+            json(&destination.join("dataset.json"))["configurationRequirement"],
+            "imported"
+        );
         assert!(destination.join("evidence-history/origin.json").is_file());
         let origin = json(&destination.join("evidence-history/origin.json"));
         assert_eq!(origin["format"].as_u64(), Some(2));

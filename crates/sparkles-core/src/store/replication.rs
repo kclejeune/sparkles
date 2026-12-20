@@ -2400,10 +2400,7 @@ impl Store {
         let staged_meta = crate::builder::read_index_meta(&staged_gen_dir, None)?;
         if let Some(d) = &staged_meta.directory {
             d.verify(&staged_gen_dir, true, || Ok(()))?;
-            if let Some(family) = self.managed_root() {
-                commit::require_reader(&family, crate::format6::READER)?;
-            }
-            commit::require_reader(root, crate::format6::READER)?;
+            self.require_generation_reader(crate::format6::READER)?;
         }
         let staged_catalog = commit::read_catalog(&staged.join("commits.bin"))?
             .ok_or_else(|| Error::Corrupt("staged copy missing valid commits.bin".into()))?;
@@ -2910,7 +2907,7 @@ impl Store {
             }
         }
 
-        if let Err(f) = self.switch_generation(&mut w, root, &local_gen_name) {
+        if let Err(f) = self.switch_generation(&mut w, root, &gen_) {
             if f.maybe_switched {
                 w.poisoned = true;
                 if same_head_guard.is_none() {
@@ -3568,13 +3565,13 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            15
+            crate::builder::binary::READER
         );
     }
 
     #[test]
     fn streamed_source_bindings_survive_prune_promotion_and_clone_without_sidecars() {
-        use crate::store::source_manifests::{ANNOTATION, CURRENT, READER};
+        use crate::store::source_manifests::{ANNOTATION, CURRENT};
         let dir = TempDir::new().unwrap();
         let primary = Store::open(&dir.path().join("primary"), StoreOptions::default()).unwrap();
         let root = dir.path().join("replica");
@@ -3633,7 +3630,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            READER
+            crate::builder::binary::READER
         );
         replica.compact().unwrap();
         replica
@@ -3650,7 +3647,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .minimum_reader,
-            READER
+            crate::builder::binary::READER
         );
         replica.promote().unwrap();
         insert_test_quad(&replica, &make_quad("third", "p", "v"), None);
