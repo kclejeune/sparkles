@@ -23,8 +23,8 @@
 //! (membership in the data graph's nodes then decides).
 //!
 //! Shapes this cannot localize are validated in full: shapes with SHACL-SPARQL
-//! constraints or components whose queries may read anything, and shapes that reach a
-//! reference cycle (recursive shapes).
+//! constraints or components whose queries may read anything. Recursive references
+//! close their read paths when the analysis returns to the repeated shape.
 
 mod affected;
 mod analysis_control;
@@ -67,7 +67,7 @@ pub enum Fallback {
     /// a shape has a SHACL-SPARQL constraint or component whose query is not anchored at
     /// the focus node, or a node expression that reads the graph away from it
     Sparql,
-    /// a shape reaches a reference cycle
+    /// retained for validation summaries written before recursive path analysis
     Recursive,
     /// a bulk write, whose new generation renumbers terms
     Bulk,
@@ -129,6 +129,10 @@ impl Default for Tuning {
 pub(crate) enum Dir {
     Out,
     In,
+    // Unsolved reference to an ancestor during path elimination.
+    Cycle(ShapeId),
+    // A disconnected SPARQL pattern, indexed in the analyzer's watches.
+    Watch(usize),
 }
 
 /// One read of a shape's evaluation, relative to its focus node.
@@ -567,6 +571,8 @@ pub struct Model {
     /// the localized groups by what they read (`None`: every group is checked against
     /// every change, as an analysis under admission control leaves it)
     dispatch: Option<Dispatch>,
+    watches: Vec<query_reads::Watch>,
+    watched: FxHashMap<NamedNode, Vec<(ShapeId, usize)>>,
 }
 
 /// Dependencies of one shape past which it is validated in full (a shapes graph whose
@@ -584,9 +590,25 @@ struct Analyzer<'a, 'c> {
     control: Option<&'c mut dyn FnMut() -> Result<(), Fallback>>,
     memo: Vec<Option<Result<Vec<Dep>, Fallback>>>,
     on_stack: Vec<bool>,
+    watches: Vec<query_reads::Watch>,
+    depth: usize,
+    expansions: usize,
     uses_classes: bool,
     /// steps of `expr_deps` taken for the shape being analyzed
     expr_steps: usize,
+}
+
+// Bound expansion even for a dense SCC whose eliminated paths double in size.
+fn charge_tree(p: &PropertyPath, left: &mut usize) -> Result<(), Fallback> {
+    *left = left.checked_sub(1).ok_or(Fallback::Budget)?;
+    use PropertyPath as P;
+    match p {
+        P::Predicate(_) => Ok(()),
+        P::Sequence(v) | P::Alternative(v) => v.iter().try_for_each(|p| charge_tree(p, left)),
+        P::Inverse(p) | P::ZeroOrMore(p) | P::OneOrMore(p) | P::ZeroOrOne(p) => {
+            charge_tree(p, left)
+        }
+    }
 }
 
 impl Analyzer<'_, '_> {
@@ -603,9 +625,10 @@ impl Analyzer<'_, '_> {
         anchors: &[(&str, Vec<PropertyPath>)],
     ) -> Result<Vec<Dep>, Fallback> {
         if self.control.is_none() {
-            return crate::localize::reads(query, anchors)
-                .map(|reads| reads.into_iter().map(Dep::from).collect())
-                .ok_or(Fallback::Sparql);
+            if let Some(reads) = crate::localize::reads(query, anchors) {
+                return Ok(reads.into_iter().map(Dep::from).collect());
+            }
+            return query_reads::split(query, anchors, &mut self.watches);
         }
         match query_reads::reads(query, anchors, &mut self.control)? {
             query_reads::Reads::Local(reads) => {
@@ -641,16 +664,60 @@ impl Analyzer<'_, '_> {
             return analysis_control::result(d, &mut self.control);
         }
         if self.on_stack[si] {
-            return Err(Fallback::Recursive);
+            return Ok(vec![Dep {
+                prefix: Vec::new(),
+                pred: None,
+                dir: Dir::Cycle(si),
+            }]);
         }
+        if self.depth == 0 {
+            self.expansions = 0;
+        }
+        self.expansions += 1;
+        if self.depth >= 128 || self.expansions > MAX_EXPR_STEPS {
+            return Err(Fallback::Budget);
+        }
+        self.depth += 1;
         self.on_stack[si] = true;
         // the walk of this shape must not refresh the budget of the walk that reached it
         let saved = std::mem::replace(&mut self.expr_steps, 0);
         let r = self.compute(si);
         self.expr_steps = saved;
         self.on_stack[si] = false;
-        self.memo[si] = Some(analysis_control::result(&r, &mut self.control));
-        r
+        self.depth -= 1;
+        let mut reads = r?;
+        // Solve X = L | P.X by P*.L. Empty loops add no reads. A reference
+        // to a different ancestor is still an exit and gets the same prefix.
+        // Caching an open equation would reuse that ancestor in another root.
+        let mut loops = Vec::new();
+        let mut exits = Vec::new();
+        let mut open = false;
+        for d in reads.drain(..) {
+            self.check()?;
+            if d.dir == Dir::Cycle(si) {
+                if !d.prefix.is_empty() {
+                    loops.push(PropertyPath::Sequence(d.prefix));
+                }
+            } else {
+                open |= matches!(d.dir, Dir::Cycle(_));
+                exits.push(d);
+            }
+        }
+        if !loops.is_empty() {
+            let repeat = PropertyPath::ZeroOrMore(Box::new(PropertyPath::Alternative(loops)));
+            let mut left = MAX_EXPR_STEPS;
+            for d in &mut exits {
+                if !matches!(d.dir, Dir::Watch(_)) {
+                    charge_tree(&repeat, &mut left)?;
+                    analysis_control::admit_path(&repeat, &mut self.control)?;
+                    d.prefix.insert(0, repeat.clone());
+                }
+            }
+        }
+        if !open {
+            self.memo[si] = Some(Ok(analysis_control::deps(&exits, &mut self.control)?));
+        }
+        Ok(exits)
     }
 
     fn compute(&mut self, si: ShapeId) -> Result<Vec<Dep>, Fallback> {
@@ -1160,10 +1227,14 @@ impl Model {
             control,
             memo: vec![None; n],
             on_stack: vec![false; n],
+            watches: Vec::new(),
+            depth: 0,
+            expansions: 0,
             uses_classes: false,
             expr_steps: 0,
         };
         let mut plans = vec![None; n];
+        let mut watched: FxHashMap<_, Vec<_>> = FxHashMap::default();
         // per shape: its class targets, when they are its only read of `rdf:type` at the
         // focus node
         let mut class_only: Vec<Option<Vec<NamedNode>>> = vec![None; n];
@@ -1293,6 +1364,20 @@ impl Model {
                                         .count();
                                     class_only[si] = classes
                                         .filter(|cs| !cs.is_empty() && cs.len() == focus_types);
+                                    deps.retain(|d| {
+                                        if let Dir::Watch(i) = d.dir {
+                                            watched
+                                                .entry(a.watches[i].predicate.clone())
+                                                .or_default()
+                                                .push((si, i));
+                                            if let Some(set) = &mut reads {
+                                                set.insert(a.watches[i].predicate.clone());
+                                            }
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    });
                                     Plan::Local(group(deps, &mut reads))
                                 }
                                 Err(f) => Plan::Global(f),
@@ -1319,6 +1404,8 @@ impl Model {
             reads,
             uses_classes: a.uses_classes,
             dispatch,
+            watched,
+            watches: a.watches,
         }
     }
 
@@ -1416,12 +1503,52 @@ impl Model {
             check()?;
             out.push(matches!(plan, Some(Plan::Local(_))).then(Vec::new));
         }
+        // A disconnected pattern can change the result for every target, but
+        // only when the delta matches it. Resolve constants in the post vocabulary
+        // (it includes deleted terms), without scanning either data graph.
+        if !self.watched.is_empty() {
+            for &[s, p, o] in changes {
+                check()?;
+                let Some(Term::NamedNode(name)) = view.term(p) else {
+                    return Err(
+                        sparkles_core::Error::invalid("invalid SHACL change predicate").into(),
+                    );
+                };
+                let Some(indices) = self.watched.get(&name) else {
+                    continue;
+                };
+                for &(si, index) in indices {
+                    check()?;
+                    if visited >= tuning.max_visit {
+                        return Ok(Err(Fallback::Budget));
+                    }
+                    visited += 1;
+                    if out[si].is_none() {
+                        continue;
+                    }
+                    let watch = &self.watches[index];
+                    let matches = |node: &Option<NamedNode>, id| -> sparkles_core::Result<bool> {
+                        let Some(n) = node else { return Ok(true) };
+                        Ok(view
+                            .lookup_iri_controlled(n.as_str(), &mut |_| Ok(()), &mut || Ok(()))?
+                            == Some(id))
+                    };
+                    if matches(&watch.subject, s)? && matches(&watch.object, o)? {
+                        out[si] = None;
+                    }
+                }
+            }
+        }
         let mut reached = reached.peekable();
         while let Some(&(si, _)) = reached.peek() {
             let Some(Plan::Local(groups)) = &self.plans[si] else {
                 reached.next();
                 continue;
             };
+            if out[si].is_none() {
+                reached.next();
+                continue;
+            }
             let classes = d.and_then(|d| d.shape_classes[si].as_deref());
             let share_limit = last_focus
                 .get(si)
@@ -1622,6 +1749,7 @@ fn group(deps: Vec<Dep>, reads: &mut Option<FxHashSet<NamedNode>>) -> Vec<Group>
         let preds = match d.dir {
             Dir::Out => &mut g.out,
             Dir::In => &mut g.inn,
+            Dir::Watch(_) | Dir::Cycle(_) => unreachable!("unresolved read in local dispatch"),
         };
         match d.pred {
             None => {
@@ -1733,14 +1861,8 @@ mod tests {
             panic!("local")
         };
         assert_eq!(groups[0].out.set.len(), 1, "{groups:?}");
-        assert!(matches!(
-            plan_of(&s, &m, "http://ex.org/R"),
-            Plan::Global(Fallback::Recursive)
-        ));
-        assert!(matches!(
-            plan_of(&s, &m, "http://ex.org/Q"),
-            Plan::Global(Fallback::Sparql)
-        ));
+        assert!(matches!(plan_of(&s, &m, "http://ex.org/R"), Plan::Local(_)));
+        assert!(matches!(plan_of(&s, &m, "http://ex.org/Q"), Plan::Local(_)));
         assert!(matches!(plan_of(&s, &m, "http://ex.org/Z"), Plan::Local(_)));
         assert!(m.reads.is_none());
     }

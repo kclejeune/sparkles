@@ -42,8 +42,8 @@ This page consolidates the current technical and operational boundaries across a
 - Large RDF lists can exceed ontology read row limits.
 - Sparkles lacks textual OML syntax and closed-world cardinality checks, and Jena `@prefix` IRIs must be enclosed in angle brackets.
 - Datatype bounds fail when axioms distinguish undefined datatypes, valueless literals, or regex patterns; failed checks still charge budget, patterns lack automata, and datatype edits force full reclassification.
-- `shacl-af` updates recompute each focus node in full and lack query-time reasoning, explanations, and witnesses.
-- Recursive SHACL shapes and unanchored SHACL-SPARQL constraints force full checks per write, and only standalone ShEx guards with copied schemas restore cached typing after clean shutdown.
+- `shacl-af` replays whole orders for nonlocal rules and lacks query-time reasoning, explanations, and witnesses.
+- A matching disconnected SHACL-SPARQL read can require a full shape check. Only standalone ShEx guards with copied schemas restore cached typing after clean shutdown.
 - Validation endpoints refuse callers with graph or triple restrictions.
 
 ## Search and AI

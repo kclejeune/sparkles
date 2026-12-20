@@ -861,7 +861,7 @@ fn warn_mode_counts_and_results_equal_full_validation() {
         t.strategies.get("Incremental").copied().unwrap_or(0) > t.writes / 4,
         "{t:?}"
     );
-    for f in ["baseline", "sparql", "recursive", "budget"] {
+    for f in ["baseline", "sparql", "budget"] {
         assert!(t.fallbacks.contains_key(f), "fallback {f} not hit: {t:?}");
     }
     assert!(t.subclass_incremental > 0, "{t:?}");

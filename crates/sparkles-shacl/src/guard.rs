@@ -18,8 +18,8 @@
 //! difference, and the decision is the one a full validation would make. It falls back
 //! to a full validation when the state of the head is unknown, the shapes change,
 //! `rdfs:subClassOf` changes while shapes read classes, the write is a bulk rebuild, or
-//! too many focus nodes are affected; shapes with SHACL-SPARQL constraints and recursive
-//! shapes are validated in full on every write.
+//! too many focus nodes are affected. A disconnected SPARQL pattern can invalidate
+//! all targets of its shape when a matching triple changes.
 
 use crate::data::DataGraph;
 use crate::incremental::{Fallback, Model, Tuning};
@@ -689,7 +689,13 @@ impl ShaclEngine {
             fallback.get_or_insert(f);
         }
         for (si, nodes) in affected.into_iter().enumerate() {
-            if let Some(nodes) = nodes
+            if nodes.is_none() && model.validated(si) && matches!(sel_post[si], Sel::Skip) {
+                // A watched pattern changed. Local writes since the last such
+                // change may have moved the counts, so always run both states.
+                sel_pre[si] = Sel::All;
+                sel_post[si] = Sel::All;
+                fallback.get_or_insert(Fallback::Sparql);
+            } else if let Some(nodes) = nodes
                 && !nodes.is_empty()
             {
                 sel_pre[si] = Sel::Nodes(nodes.clone());

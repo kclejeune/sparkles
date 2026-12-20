@@ -51,6 +51,11 @@ Rules evaluate on target nodes passing `sh:condition` (skipping deactivated shap
 
 Named shapes graphs track staleness automatically. `spin:rule` requires an outer `CONSTRUCT` and translates `sp:text`, `sp:Construct`, and SPIN templates (`spin:Template`, `spin:ConstructTemplate` with `spl:Argument` defaults and inheritance; blank-node arguments are refused) binding `?this`. Fuseki `ja:reasonerURL sh:Rules`, `sh:shapesGraph`, and `tosh:maxIterations` map directly.
 
+Maintained runs update local rules at affected nodes. They replay an order group when
+its rules read farther, use SPIN or property functions, or depend on an absence that
+the same group can change. A shape edit rebuilds the orders. Each group passes its
+net changes to the next one. The cache holds up to 64 orders per program.
+
 ## ShEx
 
 The default `shex` feature validates ShEx 2.2 schemas in ShExC, ShExJ, and ShExR across any RDF syntax, supporting `EXTENDS`, `ABSTRACT`, `EXTERNAL`, annotations, Test semantic actions, and inline, `--load-dir`, or outbound-policy HTTP imports ([API.md](../API.md#shex-validation)). Shape maps evaluate `{FOCUS p o}` and budgeted `SPARQL` selectors (without `SERVICE`) via stratified greatest-fixed-point typing, exposed at `POST /{ds}/shex` and `sparkles shex validate|parse`.
@@ -93,6 +98,11 @@ flowchart TD
 ```
 
 With `--grandfather`, unrelated edits commit cleanly when an existing person lacks a label, while adding a second unlabeled person fails in `reject` mode or logs a warning in `warn` mode.
+
+The SHACL guard follows recursive references through both versions of the graph.
+A disconnected SPARQL pattern such as `ex:config ex:limit ?n` invalidates all targets
+of its shape when the limit changes. A write to another subject's limit leaves that
+pattern unchanged. Unsupported reads retain full checks.
 
 Guards fail closed when a schema cannot load, localize affected focus nodes and typings on ordinary writes, and fall back to full validation on shape edits, unlocalizable predicates, or wide impact. Copied ShEx schemas verify digests before install or reuse, and local `--no-validate` writes flag the individual commit as `unvalidated`. Validation emits `sparkles_validation_*` metrics, access logs, and `sparkles stats` entries. Shape forms edit nested blank nodes, SHACL 1.2 lists, and `sh:or`/`sh:xone` atomically ([nested forms](../visualization/ontology-workbench.md#nested-forms-lists-and-alternatives)), while Explore badges violations and previews dry-run fixes ([USAGE.md](../USAGE.md#the-validation-overlay)).
 

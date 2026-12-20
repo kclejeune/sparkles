@@ -561,6 +561,19 @@ Phase 1 extends the `why` mode of `POST /$/reason/{ds}/explain` shipped first wi
 [U10 Phase 3](U10-canvas-lenses.md#phase-3-2026-10-24), and Phase 3 remains
 [ROADMAP](../ROADMAP.md) item 18.
 
+### Demand table provenance
+
+`sparkles_reasoner::explain::why_demand` returns one positive F13 witness in input
+quad keys. The demand session prepares the caller's graph and triple restrictions
+before deriving any rows. The witness walk skips internal demand predicates and
+checks each asserted leaf in the selected graphs of the caller's snapshot. A missing
+or cyclic record, or specialization that could omit a schema premise, sends the
+request through the original rule search. A cut tree supplies no witness. The tree
+API retains its depth and alternative-proof semantics. No new HTTP fields are needed.
+
+The demand tests warm the unrestricted cache, deny the premise by predicate and by
+graph, replace both edges of the proof and remove its final support.
+
 ### Phase 1, 2026-10-24
 
 The existing explanation route and response gain demand derivations, bounded why-not,

@@ -20,17 +20,10 @@
 //! nodes the rules produce, so the profile suits rule sets over data that fits a SHACL
 //! validation.
 //!
-//! An incremental run with a [`crate::Cache`] maintains the inferences of the previous
-//! run when its rules read only the edges of their focus nodes, evaluating the rules
-//! again only at the nodes whose edges changed, and otherwise materializes in full with
-//! the reason. The state a maintained run starts from lives in the cache, charged to
-//! the cache's retained budget with the parsed shapes it holds, and a run that cannot
-//! use it materializes in full. A full run charges the state it builds to its own
-//! budget as each group of rules ends, until the cache admits it. Rules that call
-//! property functions, a group of rules of one `sh:order` that infers the class
-//! hierarchy it reads, a change of the shapes (their nodes, their RDF lists or
-//! `rdfs:subPropertyOf`), an input triple that names a blank node the rules made and a
-//! deletion past its visit or memory bound materialize in full.
+//! Maintenance keeps outputs per order group. Focus-local groups use counts and
+//! backward deletion. Other groups replay their rounds from the new lower orders,
+//! publishing only their net difference. Program edits and collisions with generated
+//! blank nodes invalidate all orders and rebuild their ownership in the same pass.
 
 use crate::budget::{Budget, Held, WorkingWarnings, table_bytes, table_grown};
 use crate::contract::FallbackReason;
@@ -42,7 +35,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_budget::sizes::vec_grown;
 use sparkles_core::id::Id;
 use sparkles_core::sparql::ctx::DEFAULT_GRAPH_IRI;
-use sparkles_core::store::{Chunk, Snapshot, WriteTxn, parse_bnode_label};
+use sparkles_core::store::{Snapshot, WriteTxn, parse_bnode_label};
 use sparkles_shacl::rules::{Maintenance, Node, RuleData, RuleSchema};
 use sparkles_shacl::{Shapes, ValidateOptions};
 use std::mem::size_of;
@@ -251,8 +244,6 @@ struct Program {
     /// the ids of the properties declared subproperties of `spin:rule`, used or not, when
     /// the shapes are read from the input graphs
     rule_properties: FxHashSet<u64>,
-    /// a digest of the shapes graphs, when they are not the input graphs
-    shapes_digest: Option<u64>,
     /// the heap the parsed shapes, the plan and the IRIs hold, estimated when read
     shapes_bytes: usize,
 }
@@ -282,7 +273,7 @@ fn program(snap: &Snapshot, cfg: &ShaclAf, graphs: &[Id]) -> Result<Program> {
         .context("reading the shapes")?;
     let rules = shapes.rules().context("reading the SHACL rules")?;
     let plan = Plan::new(&shapes, rules, cfg, schema.spin);
-    let (schema_nodes, rule_properties, shapes_digest) = if cfg.shapes.is_empty() {
+    let (schema_nodes, rule_properties) = if cfg.shapes.is_empty() {
         let ids = schema
             .nodes
             .iter()
@@ -294,13 +285,9 @@ fn program(snap: &Snapshot, cfg: &ShaclAf, graphs: &[Id]) -> Result<Program> {
             .iter()
             .filter_map(|p| snap.lookup_term(&Term::NamedNode(p.clone())).map(|id| id.0))
             .collect();
-        (ids, props, None)
+        (ids, props)
     } else {
-        (
-            FxHashSet::default(),
-            FxHashSet::default(),
-            Some(shapes_digest(snap, &cfg.shapes)?),
-        )
+        (FxHashSet::default(), FxHashSet::default())
     };
     let shapes_bytes = shapes.heap_bytes()
         + plan.groups.capacity() * size_of::<GroupPlan>()
@@ -315,34 +302,8 @@ fn program(snap: &Snapshot, cfg: &ShaclAf, graphs: &[Id]) -> Result<Program> {
         iris,
         schema_nodes,
         rule_properties,
-        shapes_digest,
         shapes_bytes,
     })
-}
-
-/// A digest of the triples of the shapes graphs `graphs`, in a canonical order.
-fn shapes_digest(snap: &Snapshot, graphs: &[String]) -> Result<u64> {
-    use std::hash::{Hash, Hasher};
-    let mut lines = Vec::new();
-    for iri in graphs {
-        let Some(g) = sparkles_core::validation::graph_id(snap, iri) else {
-            lines.push(format!("absent {iri}"));
-            continue;
-        };
-        snap.scan(sparkles_core::index::Perm::Gspo, &[g.0], |c| {
-            match c {
-                Chunk::Block(b, s, e) => lines.extend((s..e).map(|i| {
-                    format!("{} {} {} {}", g.0, b.cols[1][i], b.cols[2][i], b.cols[3][i])
-                })),
-                Chunk::Row(k) => lines.push(format!("{} {} {} {}", g.0, k[1], k[2], k[3])),
-            }
-            Ok(true)
-        })?;
-    }
-    lines.sort_unstable();
-    let mut h = rustc_hash::FxHasher::default();
-    lines.hash(&mut h);
-    Ok(h.finish())
 }
 
 /// Derive as [`derive_for_cache`] does, without the reason.
@@ -434,8 +395,10 @@ pub(crate) fn derive_for_cache(
             format!("{} of shapes of order {}", key.1, key.0)
         };
         let mut round = 0usize;
-        // the inferences of each rule and focus node in the group's last round, with
-        // their charge
+        // Non-monotone groups can lose solutions in later rounds. Their
+        // conclusions, like the overlay, are the union of all rounds.
+        let replay = keep && program.plan.groups[kept_groups.len()].replay;
+        let mut union = FxHashSet::default();
         let mut last: Outputs = FxHashMap::default();
         let mut last_held = Held::new(&budget);
         loop {
@@ -485,7 +448,16 @@ pub(crate) fn derive_for_cache(
                             interner.id(rounds, ri, &p)?,
                             interner.id(rounds, ri, &o)?,
                         ];
-                        if keep {
+                        if replay {
+                            if crate::incremental::insert_set_charged(
+                                &mut union,
+                                (ri, f.0, t),
+                                &mut last_held,
+                            )? {
+                                last_held.try_grow(OUTPUT_BYTES)?;
+                                last.entry((ri as u32, f.0)).or_default().push(t);
+                            }
+                        } else if keep {
                             outs_held.try_grow(OUTPUT_BYTES)?;
                             outs.entry((ri as u32, f.0)).or_default().push(t);
                         }
@@ -521,7 +493,7 @@ pub(crate) fn derive_for_cache(
                 overlay = Arc::new(overlay.with_overlay(&quads, false)?);
             }
             drop(found_held);
-            if keep {
+            if keep && !replay {
                 last = outs;
                 last_held = outs_held;
             }
@@ -623,6 +595,7 @@ pub(crate) struct Plan {
     groups: Vec<GroupPlan>,
     /// why the rules cannot be maintained, when they cannot
     pub(crate) reason: Option<String>,
+    spin: bool,
     /// some rule reads the class hierarchy
     classes: bool,
 }
@@ -633,6 +606,7 @@ struct GroupPlan {
     /// the group's rules read what they infer, so the group is evaluated to its fixed
     /// point; otherwise once, over what the earlier groups left
     recursive: bool,
+    replay: bool,
 }
 
 /// The most groups a maintained run keeps apart.
@@ -649,57 +623,33 @@ impl Plan {
             groups: Vec::new(),
             reason: None,
             classes: false,
+            spin,
         };
-        if spin {
-            plan.reason =
-                Some("SPIN rules are translated with the types of the data graph".to_string());
-            return plan;
-        }
-        let mut found = Vec::with_capacity(rules.len());
-        for r in rules {
-            match r.maintenance(shapes) {
-                Ok(m) => {
-                    plan.classes |= m.classes;
-                    found.push(m);
-                }
-                Err(e) => {
-                    plan.reason = Some(format!("the SHACL rule {}: {e}", r.node));
-                    return plan;
-                }
-            }
-        }
         let mut at = 0usize;
         while at < rules.len() {
             let key = rules[at].key();
             let end = at + rules[at..].iter().take_while(|r| r.key() == key).count();
-            let ms = &found[at..end];
+            let mut ms = Vec::new();
+            let mut replay = spin;
+            for r in &rules[at..end] {
+                match r.maintenance(shapes) {
+                    Ok(m) => ms.push(m),
+                    Err(_) => replay = true,
+                }
+            }
+            let classes = ms.iter().any(|m| m.classes);
+            plan.classes |= classes;
             let feeds = !cfg.one_pass
                 && ms
                     .iter()
                     .any(|w| ms.iter().any(|r| Maintenance::feeds(w, r)));
-            // a rule of the group that infers the class hierarchy changes the nodes of
-            // every class the group's rules read, beyond the edges of a changed node
-            if !cfg.one_pass
-                && ms.iter().any(|m| m.classes)
-                && ms.iter().any(Maintenance::writes_class_hierarchy)
-            {
-                plan.reason = Some(format!(
-                    "the SHACL rules of order {} infer rdfs:subClassOf triples and read the \
-                     class hierarchy",
-                    key.1
-                ));
-                return plan;
-            }
-            if feeds && ms.iter().any(|m| !m.monotone) {
-                plan.reason = Some(format!(
-                    "the SHACL rules of order {} read what they infer and are not monotonic",
-                    key.1
-                ));
-                return plan;
-            }
+            replay |=
+                !cfg.one_pass && classes && ms.iter().any(Maintenance::writes_class_hierarchy);
+            replay |= feeds && ms.iter().any(|m| !m.monotone);
             plan.groups.push(GroupPlan {
                 rules: at..end,
                 recursive: feeds,
+                replay,
             });
             at = end;
         }
@@ -1062,8 +1012,6 @@ pub(crate) struct Fallback(pub(crate) String, pub(crate) Option<FallbackReason>)
 const OPTIONS_CHANGED: &str = "the profile's options changed";
 const GRAPHS_CHANGED: &str = "the input graphs changed";
 const STORE_REWRITTEN: &str = "the store was rewritten since the previous run";
-const SHAPES_CHANGED: &str = "the shapes changed";
-const GENERATED_BLANK: &str = "an input triple names a blank node the rules made";
 
 impl Fallback {
     fn text(m: impl Into<String>) -> Fallback {
@@ -1081,7 +1029,7 @@ impl Fallback {
             return r;
         }
         match self.0.as_str() {
-            OPTIONS_CHANGED | SHAPES_CHANGED => FallbackReason::ProgramChanged,
+            OPTIONS_CHANGED => FallbackReason::ProgramChanged,
             GRAPHS_CHANGED => FallbackReason::InputsChanged,
             _ => FallbackReason::Other(self.0),
         }
@@ -1102,6 +1050,7 @@ pub(crate) struct Admitted {
 /// The changes of the union of the input graphs since the kept state, as triples.
 #[derive(Default, Debug)]
 pub(crate) struct BaseChanges {
+    pub(crate) reset: bool,
     pub(crate) added: Vec<[u64; 3]>,
     pub(crate) removed: Vec<[u64; 3]>,
 }
@@ -1137,7 +1086,7 @@ pub(crate) fn check(
     snap: &Snapshot,
     cfg: &ShaclAf,
     graphs: &[Id],
-    changes: &BaseChanges,
+    changes: &mut BaseChanges,
     opts: &ReasonOptions,
     budget: &Arc<Budget>,
 ) -> Result<Option<Fallback>> {
@@ -1154,10 +1103,54 @@ pub(crate) fn check(
     if let Some(r) = &kept.program.plan.reason {
         return fallback(r.as_str());
     }
-    if let Some(d) = kept.program.shapes_digest
-        && shapes_digest(snap, &cfg.shapes)? != d
-    {
-        return fallback(SHAPES_CHANGED);
+    changes.reset |= needs_reset(kept, snap, cfg, changes, opts, budget)?;
+    Ok(None)
+}
+
+fn needs_reset(
+    kept: &Kept,
+    snap: &Snapshot,
+    cfg: &ShaclAf,
+    changes: &BaseChanges,
+    opts: &ReasonOptions,
+    budget: &Arc<Budget>,
+) -> Result<bool> {
+    let check = || {
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            bail!("reasoning cancelled");
+        }
+        budget.check()?;
+        Ok(())
+    };
+    check()?;
+    // The two snapshots share their generation. Compare the persistent deltas
+    // directly, including graphs that were absent when the program was read.
+    if !cfg.shapes.is_empty() {
+        let mut ids = FxHashSet::default();
+        let mut held = Held::new(budget);
+        for name in &cfg.shapes {
+            check()?;
+            if let Some(id) = sparkles_core::validation::graph_id(snap, name)
+                .or_else(|| sparkles_core::validation::graph_id(&kept.snap, name))
+            {
+                crate::incremental::insert_set_charged(&mut ids, id, &mut held)?;
+            }
+        }
+        let clean = snap.delta.changes_since(&kept.snap.delta, |q| {
+            !ids.contains(&q[3])
+                && !opts
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Relaxed))
+        });
+        check()?;
+        if !clean {
+            return Ok(true);
+        }
     }
     let all = {
         let mut s = snap.clone();
@@ -1167,18 +1160,19 @@ pub(crate) fn check(
     let changed = || changes.added.iter().chain(&changes.removed);
     if cfg.shapes.is_empty() {
         for t in changed() {
+            check()?;
             // a triple with a subproperty of `spin:rule` attaches a SPIN rule, even when
             // the property had no use when the shapes were read
             if kept.program.schema_nodes.contains(&t[0])
                 || kept.program.rule_properties.contains(&t[1])
             {
-                return fallback(SHAPES_CHANGED);
+                return Ok(true);
             }
             // the predicate decides first: only an `rdf:type` triple reads its object,
             // and only an IRI object can make it schema, so that a large literal or
             // triple term an added data triple holds is never decoded here
             let Some(Term::NamedNode(p)) = all.term(Id(t[1])) else {
-                continue;
+                bail!("invalid SHACL change predicate");
             };
             let schema = if p.as_str() == oxrdf::vocab::rdf::TYPE.as_str() {
                 matches!(all.term_kind(Id(t[2])), sparkles_core::store::TermKind::Iri)
@@ -1188,13 +1182,15 @@ pub(crate) fn check(
                 RuleSchema::schema_predicate(p.as_str())
             };
             if schema {
-                return fallback(SHAPES_CHANGED);
+                return Ok(true);
             }
         }
     }
-    let sub_class_of = sub_class_of_id(&all);
-    if kept.program.plan.classes && changed().any(|t| Some(t[1]) == sub_class_of) {
-        return fallback("the class hierarchy changed");
+    if kept.program.plan.spin {
+        let ty = all.lookup_iri(oxrdf::vocab::rdf::TYPE.as_str());
+        if changed().any(|t| Some(Id(t[1])) == ty) {
+            return Ok(true);
+        }
     }
     // a full run names the blank nodes of its rules afresh, so that an input triple that
     // names one the rules made here is about a node a full run does not make
@@ -1203,7 +1199,7 @@ pub(crate) fn check(
         .iter()
         .any(|t| kept.generated.contains(&t[0]) || kept.generated.contains(&t[2]))
     {
-        return fallback(GENERATED_BLANK);
+        return Ok(true);
     }
     // and so is an input triple that names one inside an RDF 1.2 triple term, at any
     // depth, which the stored key of the triple term says without decoding it
@@ -1213,12 +1209,12 @@ pub(crate) fn check(
                 if snap.generation.is_triple_term(Id(n))?
                     && triple_names_generated(&all, Id(n), &kept.generated, budget, opts)?
                 {
-                    return fallback(GENERATED_BLANK);
+                    return Ok(true);
                 }
             }
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 /// Whether the stored triple term `id` names a blank node of `generated` as the subject
@@ -1368,12 +1364,17 @@ pub(crate) fn maintain_bounded(
     bounds: DeletionBounds,
 ) -> Result<std::result::Result<Maintained, Fallback>> {
     let budget = Budget::for_run(opts.max_memory, opts.memory_parent.clone());
-    if let Some(f) = check(&kept, &snap, cfg, graphs, changes, opts, &budget)? {
+    let mut changes = BaseChanges {
+        added: changes.added.clone(),
+        removed: changes.removed.clone(),
+        reset: false,
+    };
+    if let Some(f) = check(&kept, &snap, cfg, graphs, &mut changes, opts, &budget)? {
         return Ok(Err(f));
     }
     let mut work = DeletionWork::default();
     maintain_checked(
-        txn, snap, kept, cfg, graphs, changes, opts, bounds, None, &mut work,
+        txn, snap, kept, cfg, graphs, &changes, opts, bounds, None, &mut work,
     )
 }
 
@@ -1415,7 +1416,6 @@ pub(crate) fn maintain_checked(
         // no inferred triple had the predicate when the state was kept
         kept.sub_class_of = sub_class_of;
     }
-    let classes = kept.program.plan.classes;
     progress(opts, 0.1, "maintaining the SHACL rules");
     // the state the run updates in place is charged to it while it runs, and after it
     // until the cache admits it
@@ -1432,6 +1432,42 @@ pub(crate) fn maintain_checked(
         }
     };
     kept.changed = Some(FxHashMap::default());
+    if changes.reset {
+        // Rule positions and template labels can acquire new meanings. Seed the
+        // delta with the old ownership, then readmit only the new derivations.
+        let new = program(&snap, cfg, graphs)?;
+        if let Some(reason) = &new.plan.reason {
+            return fallback(reason.clone());
+        }
+        kept_held.try_grow(
+            new.heap_bytes()
+                + table_bytes(crate::budget::table_capacity(kept.owners.len()), CHANGE),
+        )?;
+        let mut changed =
+            FxHashMap::with_capacity_and_hasher(kept.owners.len(), Default::default());
+        for &t in kept.owners.keys() {
+            if opts
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                bail!("reasoning cancelled");
+            }
+            changed.insert(t, true);
+        }
+        kept.changed = Some(changed);
+        kept.groups = vec![GroupState::default(); new.plan.groups.len()];
+        kept.program = Arc::new(new);
+        kept.owners.clear();
+        kept.adj.clear();
+        kept.adj_bytes = 0;
+        kept.subclass.clear();
+        kept.blanks.clear();
+        kept.generated.clear();
+        kept.blank_bytes = 0;
+        kept_held.try_set(kept.heap_bytes())?;
+    }
+    let classes = kept.program.plan.classes;
     let base = Arc::new(facts::Base::new(snap.clone(), graphs)?);
     let Some(&first) = graphs.first() else {
         bail!("the shacl-af profile has no input graph to read");
@@ -1494,7 +1530,15 @@ pub(crate) fn maintain_checked(
             bail!("reasoning cancelled");
         }
         budget.check()?;
-        let r = if gp.recursive {
+        let hierarchy = classes
+            && ins
+                .iter()
+                .chain(&del)
+                .any(|t| Some(t[1]) == cx.kept.sub_class_of);
+        let r = if changes.reset || hierarchy || (gp.replay && !(ins.is_empty() && del.is_empty()))
+        {
+            Ok(cx.replay(&mut interner, gi, gp)?)
+        } else if gp.recursive {
             cx.recursive(&mut interner, gi, gp, &ins, &del)?
         } else {
             cx.once(&mut interner, gi, gp, &ins, &del)?
@@ -1504,11 +1548,19 @@ pub(crate) fn maintain_checked(
             Ok(r) => r,
             Err(f) => return Ok(Err(f)),
         };
+        if cx.kept.sub_class_of.is_none()
+            && let Some(p) = sub_class_of_id(&snap)
+        {
+            cx.kept.sub_class_of = Some(p);
+            cx.kept.subclass.extend(
+                changed
+                    .keys()
+                    .filter(|t| t[1] == p && cx.kept.owners.contains_key(*t))
+                    .copied(),
+            );
+        }
         // the state grew or shrank with the group's inferences
         cx.kept_held.try_set(cx.kept.heap_bytes())?;
-        if classes && changed.keys().any(|t| Some(t[1]) == sub_class_of) {
-            return fallback("the rules changed the class hierarchy".into());
-        }
         // the state after this group: the input graphs, the earlier groups' inferences
         // and this group's
         let lower = (1u64 << gi) - 1;
@@ -1921,6 +1973,144 @@ impl Maint<'_, '_> {
                 .insert(key, new.into_boxed_slice());
         }
         Ok(old)
+    }
+
+    /// Evaluate one order without any of its old support, including facts it
+    /// shares with later orders. A round reads only the preceding round's
+    /// overlay. Absence tests can fire once and then cease to match.
+    fn replay(
+        &mut self,
+        interner: &mut Interner<'_, '_>,
+        gi: usize,
+        gp: &GroupPlan,
+    ) -> Result<GroupChange> {
+        let mut scratch = Held::new(self.budget);
+        let lower = (1u64 << gi) - 1;
+        let mut visible = FxHashSet::default();
+        let mut batch = Vec::new();
+        let first = self.first;
+        let quad = |[s, p, o]: [u64; 3]| [Id(s), Id(p), Id(o), first];
+        let opts = self.opts;
+        let check = || {
+            if opts
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                bail!("reasoning cancelled");
+            }
+            Ok(())
+        };
+        if lower != 0 {
+            for (&t, &owners) in &self.kept.owners {
+                check()?;
+                if owners & lower != 0 && !self.in_base(&t)? {
+                    scratch.try_grow(OVERLAY_FACT_BYTES)?;
+                    visible.insert(t);
+                    batch.push(quad(t));
+                }
+            }
+        }
+        let mut overlay = self.snap.clone();
+        let mut outs = Outputs::default();
+        let mut union = FxHashSet::default();
+        let mut rounds = 0;
+        loop {
+            check()?;
+            if rounds >= self.cfg.max_rounds || self.rounds >= opts.max_iterations {
+                bail!(
+                    "SHACL rules of order {} did not reach a fixed point within the iteration limit",
+                    self.rules[gp.rules.start].key().1
+                );
+            }
+            if !batch.is_empty() {
+                sparkles_budget::sort_checked(&mut batch, check)?;
+                overlay = Arc::new(overlay.with_overlay(&batch, false)?);
+                batch.clear();
+            }
+            let data = RuleData::new(
+                overlay.clone(),
+                self.shapes,
+                Some(&self.iris[0]),
+                &self.iris[1..],
+                self.vopts,
+            )?;
+            let session = data.session(self.shapes)?;
+            for ri in gp.rules.clone() {
+                let rule = &self.rules[ri];
+                session
+                    .run_focused(rule, &mut |f, [s, p, o]| {
+                        check()?;
+                        let t = [
+                            interner.id(self.rounds, ri, &s)?,
+                            interner.id(self.rounds, ri, &p)?,
+                            interner.id(self.rounds, ri, &o)?,
+                        ];
+                        if !crate::incremental::insert_set_charged(
+                            &mut union,
+                            (ri, f.0, t),
+                            &mut scratch,
+                        )? {
+                            return Ok(());
+                        }
+                        scratch.try_grow(OUTPUT_BYTES)?;
+                        outs.entry((ri as u32, f.0)).or_default().push(t);
+                        if !visible.contains(&t) && !self.in_base(&t)? {
+                            if visible.len() >= opts.max_inferred {
+                                return Err(InferredLimitExceeded {
+                                    limit: opts.max_inferred,
+                                    context: " (SHACL rule replay)".into(),
+                                }
+                                .into());
+                            }
+                            scratch.try_grow(OVERLAY_FACT_BYTES)?;
+                            visible.insert(t);
+                            batch.push(quad(t));
+                        }
+                        Ok(())
+                    })
+                    .with_context(|| format!("the SHACL rule {}", rule.node))?;
+            }
+            self.rounds += 1;
+            rounds += 1;
+            if batch.is_empty() || self.cfg.one_pass {
+                break;
+            }
+        }
+        scratch.try_grow(GroupState::estimate(&outs))?;
+        let next = GroupState::from_outputs(outs);
+        let old = std::mem::replace(&mut self.kept.groups[gi], next);
+        let mut held = Held::new(self.budget);
+        let mut changed = FxHashMap::default();
+        for (source, other, before) in [
+            (&old, &self.kept.groups[gi], true),
+            (&self.kept.groups[gi], &old, false),
+        ] {
+            for t in source.counts.keys() {
+                check()?;
+                if !other.counts.contains_key(t) {
+                    let grown =
+                        crate::room_for_key(&mut held, changed.capacity(), changed.len(), CHANGE)?;
+                    changed.insert(*t, before);
+                    grown.release(&mut held);
+                }
+            }
+        }
+        // The first use of the hierarchy predicate may be a rule head.
+        if self.kept.sub_class_of.is_none() {
+            self.kept.sub_class_of = sub_class_of_id(self.snap);
+        }
+        scratch.try_grow(Kept::index_estimate(changed.len()))?;
+        for (&t, &before) in &changed {
+            check()?;
+            self.admit_change(&t, gi, !before)?;
+            if before {
+                self.kept.disown(t, gi);
+            } else {
+                self.kept.own(t, gi);
+            }
+        }
+        Ok((changed, rounds, held))
     }
 
     /// Maintain a group that does not read what it infers: evaluate it again, over what

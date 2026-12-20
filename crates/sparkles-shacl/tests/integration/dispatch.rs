@@ -264,9 +264,7 @@ fn ten_thousand_disjoint_local_shapes_dispatch_one_shape() {
     check("disjoint", &shapes, &data, &writes, None);
 }
 
-/// Local shapes beside global ones (a recursive shape and one with an unanchored
-/// SPARQL constraint): the global shapes are validated in full on every relevant write,
-/// the local ones only where the write reaches them.
+/// Recursive and disconnected reads coexist with local shapes.
 #[test]
 fn mixed_global_and_local_shapes() {
     let shapes = r#"
@@ -288,7 +286,7 @@ ex:Email a sh:NodeShape ; sh:targetObjectsOf ex:email ;
         format!("{} {} \"al@ex\"", ex("al"), ex("email")),
     ];
     let writes = [
-        // local only, but the global shapes are validated in full on every write
+        // Only the class target changes.
         {
             let mut w = write(&[], &[format!("{} {RDF_TYPE} {}", ex("bo"), ex("Person"))]);
             w.strategy = Some(Strategy::Incremental);
@@ -464,8 +462,7 @@ ex:DShape a sh:NodeShape ; sh:targetClass ex:D ;
     check("two-branches", shapes, &data, &writes, None);
 }
 
-/// A recursive shape is validated in full; the local shapes beside it stay
-/// incremental.
+/// A change at the tail reaches the target through the recursive path.
 #[test]
 fn recursive_shapes() {
     let shapes = r#"
@@ -481,7 +478,7 @@ ex:Item a sh:NodeShape ; sh:targetSubjectsOf ex:value ;
     ];
     let writes = [
         write(&[], &[format!("{} {} {}", ex("e2"), ex("next"), ex("e3"))])
-            .expect(Strategy::Incremental, Some("recursive")),
+            .expect(Strategy::Incremental, None),
         write(&[], &[format!("{} {} {}", ex("e2"), ex("next"), ex("e4"))]),
         write(
             &[],
@@ -602,4 +599,88 @@ ex:S a sh:NodeShape ; sh:targetObjectsOf ex:select ;
     ];
     let writes = writes.map(|write| write.expect(Strategy::Incremental, None));
     check("target and inverse path", shapes, &data, &writes, None);
+}
+
+#[test]
+fn mutual_recursion_closes_cycles_in_both_states() {
+    let shapes = r#"
+ex:A a sh:NodeShape ; sh:targetNode ex:a, ex:isolated ;
+  sh:property [ sh:path ex:left ; sh:node ex:B ] .
+ex:B a sh:NodeShape ; sh:property [ sh:path ex:right ; sh:node ex:A ] ;
+  sh:property [ sh:path ex:name ; sh:maxCount 1 ] .
+"#;
+    let edge = |s, p, o| format!("{} {} {}", ex(s), ex(p), ex(o));
+    let data = [
+        edge("a", "left", "b"),
+        edge("b", "right", "c"),
+        edge("c", "left", "d"),
+        edge("d", "right", "a"),
+        edge("d", "name", "one"),
+    ];
+    let writes = [
+        write(&[], &[edge("d", "name", "two")]),
+        write(&[edge("b", "right", "c")], &[edge("b", "right", "a")]),
+        write(&[], &[edge("b", "right", "c")]),
+        write(&[edge("d", "name", "one")], &[]),
+    ]
+    .map(|w| w.expect(Strategy::Incremental, None));
+    check("mutual recursion", shapes, &data, &writes, None);
+}
+
+#[test]
+fn disconnected_sparql_watches_only_matching_deltas() {
+    let shapes = r#"
+ex:S a sh:NodeShape ; sh:targetNode ex:a, ex:b ;
+ sh:sparql [ sh:select "SELECT $this WHERE { $this <http://ex.org/v> ?v . <http://ex.org/config> <http://ex.org/limit> ?m . FILTER (?v > ?m) }" ] .
+"#;
+    let value = |s, p, n| {
+        format!(
+            "{} {} \"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            ex(s),
+            ex(p)
+        )
+    };
+    let data = [
+        value("a", "v", 3),
+        value("b", "v", 6),
+        value("config", "limit", 4),
+    ];
+    let writes = [
+        write(&[], &[value("other", "limit", 0)]).incremental(0),
+        write(&[value("a", "v", 3)], &[value("a", "v", 5)]).incremental(1),
+        write(
+            &[value("config", "limit", 4)],
+            &[value("config", "limit", 7)],
+        )
+        .expect(Strategy::Incremental, Some("sparql")),
+        write(
+            &[value("config", "limit", 7)],
+            &[value("config", "limit", 2), value("b", "v", 1)],
+        ),
+        write(&[value("config", "limit", 2)], &[]),
+    ];
+    check("disconnected join", shapes, &data, &writes, None);
+}
+
+#[test]
+fn recursive_negation_uses_the_full_validators_cycle_rule() {
+    let shapes = r#"
+ex:S a sh:NodeShape ; sh:targetNode ex:a ;
+  sh:property [ sh:path ex:next ; sh:not ex:S ] ;
+  sh:property [ sh:path ex:error ; sh:maxCount 0 ] .
+"#;
+    let edge = |s, p, o| format!("{} {} {}", ex(s), ex(p), ex(o));
+    let data = [
+        edge("a", "next", "b"),
+        edge("b", "next", "c"),
+        edge("c", "next", "a"),
+    ];
+    let writes = [
+        write(&[], &[edge("c", "error", "one")]),
+        write(&[edge("c", "next", "a")], &[]),
+        write(&[edge("c", "error", "one")], &[edge("c", "next", "b")]),
+        write(&[edge("b", "next", "c")], &[]),
+    ]
+    .map(|w| w.expect(Strategy::Incremental, None));
+    check("negative cycle", shapes, &data, &writes, None);
 }

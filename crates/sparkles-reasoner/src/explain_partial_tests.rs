@@ -102,8 +102,7 @@ fn proof_triple_admits_the_second_literal_while_the_first_is_live() {
         geo: None,
         relations: None,
     };
-    let mut graph = Graph::with_capacity(0);
-    let plans = Plans::new(&mut graph, &[]).unwrap();
+    let graph = Graph::with_capacity(0);
     const LIMIT: usize = 96 * 1024;
     let budget = Budget::new(Some(LIMIT));
     let search = Search {
@@ -111,7 +110,6 @@ fn proof_triple_admits_the_second_literal_while_the_first_is_live() {
         g: &graph,
         terms: &terms,
         rs: &rs,
-        plans: &plans,
         inputs: &[],
         extra: &FxHashSet::default(),
         budget: &budget,
@@ -194,8 +192,7 @@ fn proof_leaf_classification_keeps_large_delta_object_within_budget() {
         geo: None,
         relations: None,
     };
-    let mut graph = Graph::with_capacity(0);
-    let plans = Plans::new(&mut graph, &[]).unwrap();
+    let graph = Graph::with_capacity(0);
     const LIMIT: usize = 96 * 1024;
     let budget = Budget::new(Some(LIMIT));
     let search = Search {
@@ -203,7 +200,6 @@ fn proof_leaf_classification_keeps_large_delta_object_within_budget() {
         g: &graph,
         terms: &terms,
         rs: &rs,
-        plans: &plans,
         inputs: &[Id::DEFAULT_GRAPH],
         extra: &FxHashSet::default(),
         budget: &budget,
@@ -1761,8 +1757,7 @@ fn partial_tree_after_expansion_has_depth_entries_for_new_premises() {
         geo: None,
         relations: None,
     };
-    let mut g = Graph::with_capacity(0);
-    let plans = Plans::new(&mut g, rules).unwrap();
+    let g = Graph::with_capacity(0);
     let extra = FxHashSet::from_iter([premise]);
     let opts = ExplainOptions::default();
     let mut search = Search {
@@ -1770,7 +1765,6 @@ fn partial_tree_after_expansion_has_depth_entries_for_new_premises() {
         g: &g,
         terms: &terms,
         rs: &rs,
-        plans: &plans,
         inputs: &[],
         extra: &extra,
         budget: &budget,
@@ -1821,8 +1815,7 @@ fn with_settlement_search(run: impl FnOnce(Search<'_>)) {
     let store = sparkles_core::store::Store::in_memory(Default::default());
     let snap = store.snapshot();
     let terms = Terms::new(snap.clone());
-    let mut graph = Graph::default();
-    let plans = Plans::new(&mut graph, &[]).unwrap();
+    let graph = Graph::default();
     let budget = Budget::new(Some(1 << 20));
     let s = Search {
         snap: &snap,
@@ -1835,7 +1828,6 @@ fn with_settlement_search(run: impl FnOnce(Search<'_>)) {
             geo: None,
             relations: None,
         },
-        plans: &plans,
         inputs: &[],
         extra: &FxHashSet::default(),
         budget: &budget,

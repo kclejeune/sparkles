@@ -139,8 +139,8 @@ shared maintenance core of Phase 4 is built in exact mode under item 837, includ
 second half of item 521 for incremental closure operators, while derivation records remain
 for item 836 and stratified maintenance for `noValue` and negated atoms waits on item 839's
 strata. The SHACL-AF and SPIN frontend of Phase 5 is built under item 838, with SPIN's RDF
-syntax and template calls built under item 959 and incremental maintenance remaining in
-item 958. The rule IR of the n-ary core is built under item 839, with its evaluation by
+syntax and template calls built under item 959 and incremental maintenance under item
+958. The rule IR of the n-ary core is built under item 839, with its evaluation by
 strata, maintenance, explanations, witnesses, demand and the rule frontend, and its
 restricted chase and planner over relations remain. Demand binds the later columns of
 relations under item 1102, so a chain queried from its object derives 7 facts instead of
@@ -488,27 +488,35 @@ and the SPARQL rules whose `WHERE` clause is a basic graph pattern anchored at `
 with filters and bindings that read nothing else, under targets and conditions of the
 same kind. A full run with a cache keeps the inferences of each rule at each focus node
 by group, charged to its budget as each group ends and to the cache's retained budget
-with the parsed shapes after the commit. A maintained run evaluates each group again at
+with the parsed shapes after the commit. A maintained run evaluates each local group at
 the nodes whose edges changed, counting the rules and nodes that infer each triple, and a
 group that reads what it infers deletes what removed triples may support and derives it
 again (DRed) within the request's deletion visit and memory bounds. The run checks only
 the triples whose presence changed against the input graphs, and keeps the count of
-inferred triples from their transitions. Rules that call property functions or read
-GeoSPARQL relations or metric properties, a group of
-one order that infers `rdfs:subClassOf` and reads the class hierarchy, SPIN rules,
-recursive groups that are not monotonic and other reads beyond the focus node block
-maintenance with a `RuleBlocker` reason. A change of the shapes, including their named
-and blank RDF lists, `rdfs:subPropertyOf` and a use of a declared subproperty of
-`spin:rule` when the shapes are read from the input graphs, a change of the class
-hierarchy that rules read, and an input triple that names a blank node the rules made,
-directly or inside a triple term, run in full. Under `IncrementalOnly` the checks run before the
+inferred triples from their transitions.
+
+For a rule that reads beyond the focus node, maintenance recomputes its order group
+over the new input and the outputs of earlier orders. This covers multi-step paths,
+property functions, SPIN and other SPARQL bodies. The same evaluation handles a group
+that infers class hierarchy facts it reads or whose recursive conditions can cease to
+hold. Each round reads the preceding round's facts. The group retains the union of
+outputs across rounds, including a fact that makes its own absence test false. Only
+changes in the union seen by the next order propagate. Replay costs a second set of
+outputs and a temporary overlay charged to the run.
+
+A change to a separate shapes graph is detected from the two snapshot deltas. Program
+edits, moves between input graphs and new references to generated blank nodes rebuild
+the orders and compare their ownership with the previous outputs. The comparison
+includes blank nodes inside triple terms. Changes to the class hierarchy invalidate
+the orders that use it. The retained representation supports up to 64 order groups.
+
+Under `IncrementalOnly` the checks run before the
 kept state changes, and a strict run maintains a copy that shares the parsed shapes and
 is admitted to its budget before it is made, so that a refusal, a failure or an abort
 before the commit leaves the kept state for the next run. The deletion walk admits its
 scratch against its bound and the run's budget before it grows, a refusal of the memory
 that prepares the write takes the request's fallback policy, and the report keeps the
-deletion's work across a fallback. Item 958 holds the
-remaining cases. The SHACL-AF 2017 node expressions map
+deletion's work across a fallback. The SHACL-AF 2017 node expressions map
 onto the SHACL 1.2 expression tree, with a new `SparqlCall` node for `sh:SPARQLFunction`
 calls over the combinations of their arguments. TopBraid's seven rule tests pass and are
 vendored with their licence. SPIN rules require an outer `CONSTRUCT` query and run from

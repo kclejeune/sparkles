@@ -1366,3 +1366,138 @@ fn explanations_from_cached_equality_keep_generalized_premises() {
         }
     }
 }
+
+#[test]
+fn why_demand_rechecks_graph_and_triple_visibility_after_cache_warmup() {
+    use sparkles_core::access::{GraphAccess, Graphs, Protection, Rule, TripleRules};
+    use sparkles_incremental::{FactKey, prov::Atom};
+    use sparkles_reasoner::explain::why_demand;
+    use std::sync::Arc;
+
+    let s = store("ex:a ex:p ex:b . ex:b ex:p ex:c .");
+    let qr = reasoner(&Profile::Rules(
+        "@prefix ex: <http://ex.org/> .
+        [chain: (?x ex:p ?y) (?y ex:p ?z) -> (?x ex:q ?z)]"
+            .into(),
+    ));
+    let t = [ex("a"), ex("q"), ex("c")];
+    let opts = ExplainOptions::default();
+    let input = |readable| DemandInput {
+        reasoner: &qr,
+        snap: s.snapshot(),
+        readable,
+    };
+    let edge = |a, b| Atom::Fact(FactKey::of_terms(&ex(a), &ex("p"), &ex(b), None));
+    for _ in 0..2 {
+        let w = why_demand(&input(None), &t, &opts).unwrap().unwrap();
+        assert_eq!(w.len(), 2);
+        assert!(w.atoms().contains(&edge("a", "b")));
+        assert!(w.atoms().contains(&edge("b", "c")));
+    }
+    let masked = GraphAccess::with_triples(
+        Graphs::All,
+        Graphs::none(),
+        TripleRules {
+            rules: vec![Rule {
+                protection: Arc::new(Protection {
+                    name: "hidden".into(),
+                    predicates: Some(vec![format!("{EX}p")]),
+                    classes: None,
+                    subclasses: false,
+                    graphs: None,
+                    pattern: None,
+                    prefixes: Default::default(),
+                    hide_inferences: false,
+                }),
+                read: Graphs::none(),
+                write: Graphs::none(),
+            }],
+            caller: Default::default(),
+            limits: Default::default(),
+        },
+    );
+    for policy in [masked, GraphAccess::graphs(Graphs::none(), Graphs::none())] {
+        let read = input(Some(Arc::new(policy)));
+        assert!(why_demand(&read, &t, &opts).unwrap().is_none());
+        assert!(matches!(
+            explain_demand(&read, &t, &opts).unwrap(),
+            Explained::NotFound
+        ));
+    }
+    sparkles_core::sparql::update::update(
+        &s,
+        "PREFIX ex: <http://ex.org/>
+        DELETE DATA {ex:b ex:p ex:c}; INSERT DATA {ex:a ex:p ex:d . ex:d ex:p ex:c}",
+        &Default::default(),
+    )
+    .unwrap();
+    let w = why_demand(&input(None), &t, &opts).unwrap().unwrap();
+    assert_eq!(w.len(), 2);
+    assert!(w.atoms().contains(&edge("a", "d")));
+    assert!(w.atoms().contains(&edge("d", "c")));
+    sparkles_core::sparql::update::update(
+        &s,
+        "PREFIX ex: <http://ex.org/> DELETE DATA {ex:d ex:p ex:c}",
+        &Default::default(),
+    )
+    .unwrap();
+    assert!(why_demand(&input(None), &t, &opts).unwrap().is_none());
+}
+
+#[test]
+fn why_demand_includes_schema_and_moves_between_selected_graphs() {
+    use sparkles_incremental::{FactKey, prov::Atom};
+    use sparkles_reasoner::explain::why_demand;
+    use sparkles_reasoner::inputs::GraphRef;
+    let s = store("ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
+    let update = |u: &str| {
+        sparkles_core::sparql::update::update(
+            &s,
+            &format!("PREFIX ex: <http://ex.org/> {u}"),
+            &Default::default(),
+        )
+        .unwrap();
+    };
+    update("INSERT DATA { GRAPH ex:other { ex:x a ex:C } }");
+    let qr = QueryReasoner::new(
+        Profile::RdfsSimple,
+        &Extras::default(),
+        Inputs {
+            data_graphs: vec![GraphRef::Default, GraphRef::Named(format!("{EX}other"))],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let witness = || {
+        why_demand(
+            &DemandInput {
+                reasoner: &qr,
+                snap: s.snapshot(),
+                readable: None,
+            },
+            &[ex("x"), a(), ex("B")],
+            &ExplainOptions::default(),
+        )
+        .unwrap()
+    };
+    let schema = Atom::Fact(FactKey::of_terms(
+        &ex("C"),
+        &n(&format!("{RDFS}subClassOf")),
+        &ex("B"),
+        None,
+    ));
+    let w = witness().unwrap();
+    assert!(w.atoms().contains(&schema));
+    assert_eq!(w.len(), 2);
+    update("DELETE DATA { ex:x a ex:C }");
+    let w = witness().unwrap();
+    assert!(w.atoms().contains(&schema));
+    assert!(w.atoms().contains(&Atom::Fact(FactKey::of_terms(
+        &ex("x"),
+        &a(),
+        &ex("C"),
+        Some(&ex("other"))
+    ))));
+    update("DELETE DATA { GRAPH ex:other { ex:x a ex:C } }");
+    assert!(witness().is_none());
+}

@@ -1410,10 +1410,12 @@ schemas, relative base IRIs, prefix preservation, memory copies, clones and reop
 
 ### Roadmap follow-ups (2026-10-12)
 
+#### Original proposal for item 78
+
 **Item 78 (Tier 4, [ROADMAP](../ROADMAP.md)): incremental validation of recursive shapes
 and of SHACL-SPARQL constraints whose queries are not anchored at the focus node.**
 
-* **What is missing today.** Phase 2 and Phase 3 above keep two fallbacks that validate a
+* **Original motivation.** Phases 2 and 3 kept two fallbacks that validated a
   shape in full on every write that its relevance filter lets through. F5: a shape that
   reaches a reference cycle is planned as `Plan::Global(Fallback::Recursive)`, because
   `Analyzer::deps` in `crates/sparkles-shacl/src/incremental.rs` returns
@@ -1470,3 +1472,30 @@ and of SHACL-SPARQL constraints whose queries are not anchored at the focus node
   fallback counters must show `recursive` and `sparql` only for the cases the design
   still refuses. `bench:shacl-write` gains a recursive shape and a constraint with a
   constant anchor, at 1.05M and 10.5M triples.
+
+#### Outcome for recursive shapes and disconnected SHACL-SPARQL reads
+
+Item 78 closes recursive reads while analyzing the shape graph. A reference to an
+ancestor stands for an open path equation. On returning to that shape the analyzer
+prefixes every exit with zero or more repetitions of the alternative return paths.
+It memoizes only closed equations. Empty cycles add no edges. The reverse walk over
+both states reaches the same candidates for positive and negative references. The
+validator then evaluates the candidates with its usual rule for a repeated shape and
+node pair. Analysis and reverse traversal have separate bounds. Exceeding either
+selects full validation with reason `budget`.
+
+For queries that the path localizer cannot connect, the guard separates direct focus
+reads from disconnected patterns. A disconnected pattern watches its predicate and
+constant IRI endpoints. A changed triple that matches such a pattern can affect every
+target of the shape. The guard validates that shape on both states with reason
+`sparql`, even when a later join or filter might produce the same answer. The
+original proposal compared digests of the global relation after every relevant write.
+The guard uses a conservative check that needs no saved query results. A change at
+a different constant leaves the watch untouched. The watch scan shares the write's
+visit limit. Queries with unknown reads, including computed predicates and patterns
+that can depend on the existence of an empty graph, retain full evaluation.
+
+The dispatch tests compare counts, decisions and introduced violations with full
+validation in warning and grandfather modes. They change a tail behind a mutual
+cycle, remove and restore the connecting path, and mix local edits with a change
+to a global limit. The guard continues to read only the configured data graphs.

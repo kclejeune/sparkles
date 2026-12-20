@@ -449,9 +449,9 @@ SPARQL rules, a maintained `shacl-af` run equals a full run on the differential 
 and the W3C and Nemo gates are unchanged.
 
 Item 838 built the `shacl-af` profile as an evaluator that runs the rules per focus node,
-and TopBraid's rule tests pass. The compiled triple and SPARQL rules, their maintenance
-and the gate that a maintained run equals a full run are item 958, and SPIN's RDF syntax
-and template calls are item 959. The [design's outcome](SPEC.md#shacl-rules-and-spin)
+and TopBraid's rule tests pass. Item 958 maintains local rules by focus node and
+replays other order groups against the updated lower orders. Its differential tests
+compare both paths with full runs. Item 959 added SPIN RDF syntax and template calls. The [design's outcome](SPEC.md#shacl-rules-and-spin)
 describes what the profile does.
 
 ### Phase 6, the native n-ary Datalog core, item 839

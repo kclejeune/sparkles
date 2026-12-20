@@ -137,6 +137,11 @@ Query-time modes evaluate rules or rewrite queries without maintaining a materia
 - `reasoning=demand` derives only the RDFS, OWL 2 RL, or Jena backward-rule facts each query pattern needs, respecting caller graph and triple restrictions ([API.md](../API.md#query-time-reasoning)). `reasoning=auto` reads a fresh materialization when available and falls back to demand otherwise. Derived tables charge the query memory pool and cache across unrelated commits within `--derived-table-cache-mb` (256 MiB default, 64 MiB under `--memory-profile small`, `0` disables).
 - `reasoningProfile=owl-ql` rewrites basic graph patterns over named graphs into unions over asserted facts, supporting reflexive properties, `owl:Thing` left-hand inclusions, and datatype existentials, and falling back to QL demand past `budget.maxUnion` ([API.md](../API.md#owl-2-ql-rewriting)). `reasoningProfile=auto` evaluates `owl-ql` alongside `rdfs-simple`, `rdfs`, and `owl-rl` ([API.md](../API.md#automatic-choice)).
 
+For positive rules with stable demand seeds, the next query can advance a cached
+table through intervening inserts and deletes. Intermediate facts and proof records
+share the cache limit. A masked request derives from the caller's visible inputs.
+Eviction, changed rules or a changed set of seeds can require a fresh derivation.
+
 ```sh
 curl -G http://localhost:3030/ds/sparql \
   --data-urlencode 'query=PREFIX ex: <https://example.org/> SELECT ?x { ?x a ex:Person }' \

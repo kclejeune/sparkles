@@ -3948,13 +3948,6 @@ fn maintain_shacl_af(
             };
         }
     };
-    if !changes.base_moved.is_empty() {
-        unchanged(taken);
-        return Ok(Err(Reason::Other(
-            "a triple moved between input graphs, which a maintained shacl-af run does not follow"
-                .into(),
-        )));
-    }
     let local = |t: &[u64; 3]| t.iter().any(|&x| Id(x).tag() == Tag::Local);
     if changes
         .base_added
@@ -3970,6 +3963,7 @@ fn maintain_shacl_af(
         )));
     }
     let mut base = shacl_af::BaseChanges {
+        reset: !changes.base_moved.is_empty(),
         added: std::mem::take(&mut changes.base_added),
         removed: std::mem::take(&mut changes.base_removed),
     };
@@ -3980,7 +3974,7 @@ fn maintain_shacl_af(
     base.removed.dedup();
     // the options, the shapes, the class hierarchy and the blank nodes of the changes
     // the check's scratch is admitted beside the resolved changes, on their budget
-    match shacl_af::check(taken.kept(), snap, cfg, ids, &base, opts, held.budget()) {
+    match shacl_af::check(taken.kept(), snap, cfg, ids, &mut base, opts, held.budget()) {
         Ok(None) => {}
         Ok(Some(f)) => {
             unchanged(taken);

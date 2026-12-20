@@ -7,6 +7,7 @@ use oxrdf::graph::CanonicalizationAlgorithm;
 use oxrdf::{Graph, NamedNode, NamedOrBlankNode, Triple};
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::sparql::QueryOptions;
+use sparkles_core::store::Chunk;
 use sparkles_core::store::{Store, StoreOptions};
 
 const PREFIXES: &str = "@prefix ex: <http://ex.org/> .
@@ -179,6 +180,7 @@ impl Harness {
             b.extend(triples_of(new, g));
         }
         let mut c = BaseChanges {
+            reset: false,
             added: b.difference(&a).copied().collect(),
             removed: a.difference(&b).copied().collect(),
         };
@@ -493,41 +495,41 @@ fn rule_order_groups_see_only_earlier_groups() {
         assert_eq!(h.step("INSERT DATA { ex:b a ex:Person }"), Ran::Maintained);
         assert_eq!(h.step("DELETE DATA { ex:b a ex:Agent }"), Ran::Maintained);
         assert_eq!(h.step("DELETE DATA { ex:a a ex:Person }"), Ran::Maintained);
-        // changing a rule's order changes the shapes: the run falls back and keeps the
+        // changing a rule's order changes the shapes: the run installs the
         // new state
         let ran = h.step(
             "DELETE { ?r sh:order 0 } INSERT { ?r sh:order 3 }
              WHERE { ex:ThirdShape sh:rule ?r . ?r sh:order 0 }",
         );
-        assert_eq!(ran, Ran::Fallback("the shapes changed".into()));
+        assert_eq!(ran, Ran::Maintained);
         assert_eq!(h.step("INSERT DATA { ex:c a ex:Agent }"), Ran::Maintained);
         assert_eq!(h.step("DELETE DATA { ex:c a ex:Agent }"), Ran::Maintained);
     }
 }
 
 #[test]
-fn schema_mutations_fall_back() {
+fn schema_mutations_are_maintained() {
     let mut h = Harness::new(&format!("{TYPES} ex:a a ex:Person ."), fixpoint());
     assert_eq!(
         h.step("INSERT DATA { ex:PersonShape sh:targetClass ex:Robot }"),
-        Ran::Fallback("the shapes changed".into())
+        Ran::Maintained
     );
     assert_eq!(h.step("INSERT DATA { ex:r a ex:Robot }"), Ran::Maintained);
     assert_eq!(h.inferred().len(), 4);
     assert_eq!(
         h.step("INSERT DATA { ex:Robot rdfs:subClassOf ex:Agent }"),
-        Ran::Fallback("the class hierarchy changed".into())
+        Ran::Maintained
     );
     // a new shape typed as one
     assert_eq!(
         h.step("INSERT DATA { ex:New a sh:NodeShape }"),
-        Ran::Fallback("the shapes changed".into())
+        Ran::Maintained
     );
     assert_eq!(h.step("DELETE DATA { ex:r a ex:Robot }"), Ran::Maintained);
 }
 
 #[test]
-fn separate_shapes_graph_changes_fall_back() {
+fn separate_shapes_graph_changes_are_maintained() {
     let store_ttl = "ex:a a ex:Person .";
     let cfg = ShaclAf {
         shapes: vec!["http://ex.org/shapes".into()],
@@ -561,7 +563,7 @@ fn separate_shapes_graph_changes_fall_back() {
         h.step(
             "INSERT DATA { GRAPH <http://ex.org/shapes> { ex:AgentShape sh:targetClass ex:Robot } }"
         ),
-        Ran::Fallback("the shapes changed".into())
+        Ran::Maintained
     );
     assert_eq!(h.step("INSERT DATA { ex:r a ex:Robot }"), Ran::Maintained);
 }
@@ -592,7 +594,7 @@ fn conditions_and_non_monotone_rules_outside_recursion_are_maintained() {
 }
 
 #[test]
-fn unsupported_rules_say_why() {
+fn broad_reads_and_nonmonotone_orders_match_full_histories() {
     let cases = [
         (
             "ex:S a sh:NodeShape ; sh:targetClass ex:Person ;
@@ -643,9 +645,13 @@ fn unsupported_rules_say_why() {
             &format!("{ttl} ex:a a ex:Person ; ex:parent ex:b ."),
             fixpoint(),
         );
-        assert!(h.kept.is_none(), "{ttl}");
-        let reason = h.full_and_keep().unwrap();
-        assert!(reason.contains(why), "{reason} does not say {why}");
+        for change in [
+            "INSERT DATA { ex:b ex:parent ex:c . ex:a ex:friend ex:b ; ex:tag 1 }",
+            "DELETE DATA { ex:a ex:tag 1 } ; INSERT DATA { ex:b a ex:Person }",
+            "DELETE DATA { ex:b ex:parent ex:c . ex:a ex:friend ex:b }",
+        ] {
+            assert_eq!(h.step(change), Ran::Maintained, "{why}");
+        }
     }
     // the same non-monotonic rule run once per group does not read what it infers
     let mut h = Harness::new(
@@ -716,9 +722,9 @@ fn random_histories_match_full_runs() {
 }
 
 /// A rule whose query calls a property function reads the cells of a list beyond the
-/// edges of its focus node, so its rules are not maintained.
+/// edges of its focus node, so the order replays.
 #[test]
-fn property_functions_block_maintenance() {
+fn property_functions_are_maintained() {
     let ttl = "ex:S a sh:NodeShape ; sh:targetNode ex:head ;
          sh:rule [ a sh:SPARQLRule ; sh:construct '''
             PREFIX ex: <http://ex.org/>
@@ -726,15 +732,16 @@ fn property_functions_block_maintenance() {
             CONSTRUCT { $this ex:has ?v } WHERE { $this list:member ?v }''' ] .
          ex:head rdf:first ex:x ; rdf:rest ex:cell2 . ex:cell2 rdf:first ex:y ; rdf:rest rdf:nil .";
     let mut h = Harness::new(ttl, fixpoint());
-    assert!(h.kept.is_none());
-    let reason = h.full_and_keep().unwrap();
-    assert!(reason.contains("property function"), "{reason}");
+    assert_eq!(
+        h.step("DELETE DATA { ex:cell2 rdf:first ex:y } ; INSERT DATA { ex:cell2 rdf:first ex:z }"),
+        Ran::Maintained
+    );
 }
 
 /// A group of rules of one order that infers a subclass and reads the class hierarchy
-/// sees that subclass at nodes no changed edge touches, so it is not maintained.
+/// sees that subclass at nodes no changed edge touches, so the order replays.
 #[test]
-fn subclass_feedback_within_a_group_blocks_maintenance() {
+fn subclass_feedback_within_a_group_is_maintained() {
     let ttl = "ex:S1 a sh:NodeShape ; sh:targetNode ex:Child ;
          sh:rule [ a sh:TripleRule ; sh:subject sh:this ; sh:predicate rdfs:subClassOf ;
             sh:object ex:Parent ] .
@@ -743,9 +750,7 @@ fn subclass_feedback_within_a_group_blocks_maintenance() {
             sh:object true ] .
          ex:old a ex:Child .";
     let mut h = Harness::new(ttl, fixpoint());
-    assert!(h.kept.is_none());
-    let reason = h.full_and_keep().unwrap();
-    assert!(reason.contains("rdfs:subClassOf"), "{reason}");
+    assert_eq!(h.step("INSERT DATA { ex:new a ex:Child }"), Ran::Maintained);
     // one pass: the rules do not see each other's inferences, and are maintained
     let mut h = Harness::new(ttl, one_pass());
     assert!(h.kept.is_some());
@@ -753,9 +758,9 @@ fn subclass_feedback_within_a_group_blocks_maintenance() {
 }
 
 /// A named RDF list the shapes read, here the values of `sh:in`, belongs to the shapes,
-/// and a change of one of its cells falls back.
+/// and a change to a cell invalidates the program.
 #[test]
-fn named_lists_of_the_shapes_fall_back() {
+fn named_lists_of_the_shapes_are_maintained() {
     let ttl = "ex:Allowed a sh:NodeShape ;
              sh:property [ sh:path ex:color ; sh:in ex:allowed ] .
          ex:allowed rdf:first ex:red ; rdf:rest ex:allowed2 .
@@ -774,7 +779,7 @@ fn named_lists_of_the_shapes_fall_back() {
             "DELETE DATA { ex:allowed rdf:first ex:red } ;
              INSERT DATA { ex:allowed rdf:first ex:blue }"
         ),
-        Ran::Fallback("the shapes changed".into())
+        Ran::Maintained
     );
     assert_eq!(h.inferred().len(), 2);
     // a cell after the head
@@ -783,7 +788,7 @@ fn named_lists_of_the_shapes_fall_back() {
             "DELETE DATA { ex:allowed2 rdf:first ex:green } ;
              INSERT DATA { ex:allowed2 rdf:first ex:red }"
         ),
-        Ran::Fallback("the shapes changed".into())
+        Ran::Maintained
     );
     assert_eq!(h.inferred().len(), 2);
     assert_eq!(
@@ -793,29 +798,29 @@ fn named_lists_of_the_shapes_fall_back() {
     assert_eq!(h.inferred().len(), 3);
 }
 
-/// `rdfs:subPropertyOf` can make a property a SPIN rule property, so a change of it falls
-/// back when the shapes are read from the input graphs.
+/// `rdfs:subPropertyOf` can make a property a SPIN rule property, so a change invalidates the program
+/// when the shapes are read from the input graphs.
 #[test]
-fn sub_property_changes_fall_back() {
+fn sub_property_changes_are_maintained() {
     let mut h = Harness::new(&format!("{TYPES} ex:a a ex:Person ."), fixpoint());
     assert_eq!(
         h.step("INSERT DATA { ex:customRule rdfs:subPropertyOf ex:otherRule }"),
-        Ran::Fallback("the shapes changed".into())
+        Ran::Maintained
     );
     assert_eq!(h.step("INSERT DATA { ex:b a ex:Person }"), Ran::Maintained);
 }
 
 /// An input triple that names a blank node the rules made, here a copy of the inferred
-/// graph, falls back: a full run names its blank nodes afresh.
+/// graph, requires new labels: a full run names its blank nodes afresh.
 #[test]
-fn input_triples_naming_generated_blank_nodes_fall_back() {
+fn input_triples_naming_generated_blank_nodes_are_maintained() {
     let mut h = Harness::new(&format!("{BLANKS} ex:a ex:city \"Paris\" ."), fixpoint());
     assert_eq!(h.inferred().len(), 4);
     assert_eq!(
         h.step(&format!(
             "INSERT {{ ?s ?p ?o }} WHERE {{ GRAPH <{INFERRED}> {{ ?s ?p ?o }} }}"
         )),
-        Ran::Fallback("an input triple names a blank node the rules made".into())
+        Ran::Maintained
     );
     assert_eq!(
         h.step("INSERT DATA { ex:b ex:city \"Lyon\" }"),
@@ -940,14 +945,14 @@ fn deletion_bounds_stop_maintenance() {
         let kept = h.kept.take().unwrap();
         let mut txn = h.store.write();
         let snap = txn.base().clone();
-        let changes = h.changes(&kept.snap, &snap);
+        let mut changes = h.changes(&kept.snap, &snap);
         assert!(
             check(
                 &kept,
                 &snap,
                 &h.cfg,
                 &h.graphs,
-                &changes,
+                &mut changes,
                 &h.opts,
                 &Budget::new(None)
             )
@@ -1007,11 +1012,11 @@ fn deletion_bounds_stop_maintenance() {
     );
 }
 
-/// A SPARQL rule that reads a GeoSPARQL metric property blocks maintenance: with query
+/// A SPARQL rule that reads a GeoSPARQL metric property requires replay: with query
 /// rewriting the property is computed from the serialization of a separate geometry
 /// node, so a change of that node's WKT changes the rule's answer at the feature.
 #[test]
-fn metric_properties_block_maintenance() {
+fn metric_properties_are_maintained() {
     let ttl = r#"ex:S a sh:NodeShape ; sh:targetClass ex:Feature ;
          sh:rule [ a sh:SPARQLRule ; sh:construct '''
             PREFIX ex: <http://ex.org/>
@@ -1022,25 +1027,19 @@ fn metric_properties_block_maintenance() {
          ex:g <http://www.opengis.net/ont/geosparql#asWKT>
             "LINESTRING(0 0, 0 1)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> ."#;
     let mut h = Harness::new(ttl, fixpoint());
-    assert!(h.kept.is_none());
-    let reason = h.full_and_keep().unwrap();
-    assert!(reason.contains("property function"), "{reason}");
-    h.update(
+    let ran = h.step(
         r#"DELETE WHERE { ex:g <http://www.opengis.net/ont/geosparql#asWKT> ?w } ;
          INSERT DATA { ex:g <http://www.opengis.net/ont/geosparql#asWKT>
             "LINESTRING(0 0, 0 2)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> }"#,
     );
-    assert!(
-        h.full_and_keep().is_some(),
-        "a full run again, never a maintained one"
-    );
+    assert_eq!(ran, Ran::Maintained);
 }
 
 /// An input triple that names a blank node the rules made only inside a nested RDF 1.2
-/// triple term falls back, as one that names it directly does: the triple term fixes the
+/// triple term requires new labels, as one that names it directly does: the triple term fixes the
 /// node's identity, which a full run does not keep.
 #[test]
-fn generated_blank_nodes_inside_triple_terms_fall_back() {
+fn generated_blank_nodes_inside_triple_terms_are_maintained() {
     let mut h = Harness::new(&format!("{BLANKS} ex:a ex:city \"Paris\" ."), fixpoint());
     assert_eq!(h.inferred().len(), 4);
     assert_eq!(
@@ -1048,7 +1047,7 @@ fn generated_blank_nodes_inside_triple_terms_fall_back() {
             "INSERT {{ ex:x ex:says <<( ex:y ex:about <<( ?s ex:address ?o )>> )>> }}
              WHERE {{ GRAPH <{INFERRED}> {{ ?s ex:address ?o }} }}"
         )),
-        Ran::Fallback("an input triple names a blank node the rules made".into())
+        Ran::Maintained
     );
     assert_eq!(
         h.step("INSERT DATA { ex:b ex:city \"Lyon\" }"),
@@ -1225,11 +1224,19 @@ fn schema_check_does_not_decode_changed_objects() {
     ));
     let kept = h.kept.take().unwrap();
     let snap = h.store.snapshot();
-    let changes = h.changes(&kept.snap, &snap);
+    let mut changes = h.changes(&kept.snap, &snap);
     assert_eq!(changes.added.len(), 4);
     let budget = Budget::new(None);
     let (r, _, largest) = crate::alloc_probe::peak_and_largest_of(|| {
-        check(&kept, &snap, &h.cfg, &h.graphs, &changes, &h.opts, &budget)
+        check(
+            &kept,
+            &snap,
+            &h.cfg,
+            &h.graphs,
+            &mut changes,
+            &h.opts,
+            &budget,
+        )
     });
     assert!(r.unwrap().is_none());
     assert!(
@@ -1240,7 +1247,7 @@ fn schema_check_does_not_decode_changed_objects() {
     h.kept = Some(kept);
     assert_eq!(
         h.step("INSERT DATA { ex:New a sh:NodeShape }"),
-        Ran::Fallback(SHAPES_CHANGED.into())
+        Ran::Maintained
     );
 }
 
@@ -1257,7 +1264,7 @@ fn generated_blank_check_charges_the_given_budget() {
     let kept = h.kept.take().unwrap();
     assert!(!kept.generated.is_empty());
     let snap = h.store.snapshot();
-    let changes = h.changes(&kept.snap, &snap);
+    let mut changes = h.changes(&kept.snap, &snap);
     let term = changes
         .added
         .iter()
@@ -1270,8 +1277,17 @@ fn generated_blank_check_charges_the_given_budget() {
         "the triple term is a key of the base vocabulary"
     );
     const LIMIT: usize = 1 << 20;
-    let run =
-        |budget: &Arc<Budget>| check(&kept, &snap, &h.cfg, &h.graphs, &changes, &h.opts, budget);
+    let mut run = |budget: &Arc<Budget>| {
+        check(
+            &kept,
+            &snap,
+            &h.cfg,
+            &h.graphs,
+            &mut changes,
+            &h.opts,
+            budget,
+        )
+    };
     assert!(run(&Budget::new(Some(LIMIT))).unwrap().is_none());
     // the same limit, all but a byte of it held by the resolved changes
     let shared = Budget::new(Some(LIMIT));

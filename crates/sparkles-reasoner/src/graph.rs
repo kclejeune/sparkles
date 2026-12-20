@@ -281,6 +281,12 @@ impl Graph {
         Ok(())
     }
 
+    pub(crate) fn discard_records(&mut self) {
+        if let Some(records) = self.tier.records.take() {
+            self.held.shrink(records.bytes());
+        }
+    }
+
     pub(crate) fn record(&self, t: &Triple) -> Option<(&crate::tier::records::Schema, &[u64])> {
         let records = self.tier.records.as_ref()?;
         let row = self.position(t)?;

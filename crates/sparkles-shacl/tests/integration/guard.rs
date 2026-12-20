@@ -609,13 +609,13 @@ fn anchored_sparql_constraints_are_validated_incrementally() {
         ),
         (Strategy::Incremental, 2, Some(2))
     );
-    // a query that is not anchored is validated in full on every write
+    // A disconnected read is watched by predicate.
     let global = UNIQUE_SPARQL.replace("$this <http://ex.org/key> ?value .", "");
     let g = match guard::set_config(&s, Some(inline(GuardMode::Warn, &global))).unwrap() {
         SetOutcome::Installed(g, _) => g,
         _ => panic!("installed"),
     };
-    assert_eq!(g.status().incremental.full_shapes[0].reason, "sparql");
+    assert!(g.status().incremental.full_shapes.is_empty());
 }
 
 #[test]

@@ -89,6 +89,11 @@ impl Records {
         ))
     }
 
+    pub(crate) fn instance(&self, row: usize) -> Option<(usize, &[u64])> {
+        let (_, bindings) = self.get(row)?;
+        Some((usize::from(self.rules[row]), bindings))
+    }
+
     pub fn resize(&mut self, rows: usize, held: &mut Held) -> Result<(), BudgetFailure> {
         if rows > self.rules.len() {
             reserve(&mut self.rules, rows, held)?;

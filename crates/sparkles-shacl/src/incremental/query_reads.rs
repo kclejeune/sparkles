@@ -1,4 +1,4 @@
-//! Bounded dependency production for directly anchored SHACL-SPARQL patterns.
+//! Bounded dependency analysis for local and disconnected SHACL-SPARQL patterns.
 
 use super::analysis_control::{self as admission, charge};
 use super::{Dir, Fallback, PropertyPath};
@@ -275,12 +275,198 @@ fn analyze(
     })
 }
 
+/// A necessary condition for a change to affect a disconnected pattern.
+/// A matching delta invalidates the shape even if a later join filters it out.
+#[derive(Clone, Debug)]
+pub(super) struct Watch {
+    pub predicate: oxrdf::NamedNode,
+    pub subject: Option<oxrdf::NamedNode>,
+    pub object: Option<oxrdf::NamedNode>,
+}
+
+/// Split only after the connected-path analysis failed. Scope boundaries clear
+/// anchors: a subquery variable with the same spelling need not be correlated.
+pub(super) fn split(
+    query: &Query,
+    anchors: &[(&str, Vec<PropertyPath>)],
+    watches: &mut Vec<Watch>,
+) -> Result<Vec<super::Dep>, Fallback> {
+    let (Query::Select {
+        pattern,
+        dataset: None,
+        ..
+    }
+    | Query::Ask {
+        pattern,
+        dataset: None,
+        ..
+    }) = query
+    else {
+        return Err(Fallback::Sparql);
+    };
+    let mut root = pattern;
+    while let GraphPattern::Project { inner, .. }
+    | GraphPattern::Distinct { inner }
+    | GraphPattern::Reduced { inner }
+    | GraphPattern::Slice { inner, .. } = root
+    {
+        root = inner;
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(root, anchors)];
+    let mut left = super::MAX_DEPS;
+    while let Some((g, scope)) = stack.pop() {
+        left = left.checked_sub(1).ok_or(Fallback::Budget)?;
+        use GraphPattern as G;
+        match g {
+            G::Bgp { patterns } => {
+                for t in patterns {
+                    left = left.checked_sub(1).ok_or(Fallback::Budget)?;
+                    let NamedNodePattern::NamedNode(p) = &t.predicate else {
+                        return Err(Fallback::Sparql);
+                    };
+                    if crate::predicate_reads::computed(p.as_str()) {
+                        return Err(Fallback::Sparql);
+                    }
+                    let constant = |t: &TermPattern| match t {
+                        TermPattern::NamedNode(n) => Some(n.clone()),
+                        _ => None,
+                    };
+                    let (prefix, dir) = if let Some(path) = anchor(&t.subject, scope) {
+                        (path.to_vec(), Dir::Out)
+                    } else if let Some(path) = anchor(&t.object, scope) {
+                        (path.to_vec(), Dir::In)
+                    } else {
+                        let index = watches.len();
+                        watches.push(Watch {
+                            predicate: p.clone(),
+                            subject: constant(&t.subject),
+                            object: constant(&t.object),
+                        });
+                        (Vec::new(), Dir::Watch(index))
+                    };
+                    out.push(super::Dep {
+                        prefix,
+                        pred: Some(p.clone()),
+                        dir,
+                    });
+                }
+            }
+            G::Path { path: expr, .. } => match analyze(g, scope, &mut None, 0)? {
+                Reads::Local(reads) => out.extend(reads.into_iter().map(super::Dep::from)),
+                Reads::Unsupported => return Err(Fallback::Sparql),
+                Reads::Global => {
+                    // A disconnected zero-length path can gain a node when
+                    // any predicate changes. Only watch non-nullable paths.
+                    let mut paths = vec![expr];
+                    while let Some(e) = paths.pop() {
+                        left = left.checked_sub(1).ok_or(Fallback::Budget)?;
+                        use PropertyPathExpression as P;
+                        match e {
+                            P::NamedNode(n) if !crate::predicate_reads::computed(n.as_str()) => {
+                                let index = watches.len();
+                                watches.push(Watch {
+                                    predicate: n.clone(),
+                                    subject: None,
+                                    object: None,
+                                });
+                                out.push(super::Dep {
+                                    prefix: Vec::new(),
+                                    pred: Some(n.clone()),
+                                    dir: Dir::Watch(index),
+                                });
+                            }
+                            P::Sequence(a, b) | P::Alternative(a, b) => {
+                                paths.extend([a.as_ref(), b.as_ref()])
+                            }
+                            P::Reverse(p) | P::OneOrMore(p) => paths.push(p),
+                            _ => return Err(Fallback::Sparql),
+                        }
+                    }
+                }
+            },
+            G::Join { left, right } | G::Union { left, right } | G::Minus { left, right } => {
+                stack.extend([(left.as_ref(), scope), (right.as_ref(), scope)]);
+            }
+            G::LeftJoin {
+                left,
+                right,
+                expression: None,
+            } => stack.extend([(left.as_ref(), scope), (right.as_ref(), scope)]),
+            G::Filter { expr, inner }
+            | G::Extend {
+                expression: expr,
+                inner,
+                ..
+            } => {
+                stack.push((inner, scope));
+                match expr {
+                    Expression::Exists(sub) => stack.push((sub, scope)),
+                    Expression::Not(e) if matches!(**e, Expression::Exists(_)) => {
+                        if let Expression::Exists(sub) = &**e {
+                            stack.push((sub, scope));
+                        }
+                    }
+                    e if pure(e, &mut None, 0)? => {}
+                    _ => return Err(Fallback::Sparql),
+                }
+            }
+            G::Project { inner, .. } => stack.push((inner, &[])),
+            G::Reduced { inner } | G::Distinct { inner } | G::Slice { inner, .. } => {
+                stack.push((inner, scope))
+            }
+            G::Group {
+                inner, aggregates, ..
+            } => {
+                use spargebra::algebra::AggregateExpression as A;
+                for (_, a) in aggregates {
+                    match a {
+                        A::CountSolutions { .. } => {}
+                        A::FunctionCall { expr, .. } if pure(expr, &mut None, 0)? => {}
+                        _ => return Err(Fallback::Sparql),
+                    }
+                }
+                stack.push((inner, scope));
+            }
+            G::Values { .. } => {}
+            // An empty or optional body can observe the existence of the
+            // graph itself. Even an unrelated predicate can create it.
+            G::Graph {
+                name: NamedNodePattern::NamedNode(_),
+                inner,
+            } if matches!(inner.as_ref(), G::Bgp { patterns } if !patterns.is_empty()) => {
+                stack.push((inner, &[]))
+            }
+            _ => return Err(Fallback::Sparql),
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn parse(text: &str) -> Query {
         spargebra::SparqlParser::new().parse_query(text).unwrap()
+    }
+
+    #[test]
+    fn graph_existence_cannot_be_decided_by_a_predicate_watch() {
+        for body in ["", "OPTIONAL { ?s <urn:p> ?o }"] {
+            let query = parse(&format!(
+                "SELECT $this WHERE {{ GRAPH <urn:g> {{ {body} }} }}"
+            ));
+            assert!(matches!(
+                split(&query, &[("this", Vec::new())], &mut Vec::new()),
+                Err(Fallback::Sparql)
+            ));
+        }
+        let query = parse("SELECT $this WHERE { GRAPH <urn:g> { $this <urn:p> ?o } }");
+        let mut watches = Vec::new();
+        split(&query, &[("this", Vec::new())], &mut watches).unwrap();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].predicate.as_str(), "urn:p");
     }
 
     #[test]

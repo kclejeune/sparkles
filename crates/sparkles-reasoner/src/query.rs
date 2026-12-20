@@ -10,6 +10,8 @@
 //! calls build on what earlier calls derived. Each derivation runs under the query's
 //! deadline, cancellation and memory budget and a limit of derived facts.
 
+mod checkpoint;
+
 use crate::budget::{Budget, BudgetFailure, Held, WorkingWarnings, table_bytes, table_capacity};
 use crate::demand::{self, ConeStats, Key, KeyP, Pass, Program, TransformError, Vocab};
 use crate::engine::{self, Atom, CHead, CRule, Slot};
@@ -625,13 +627,6 @@ impl QueryReasoner {
         Ok((Arc::new(shared), Fallback { rules_held, budget }))
     }
 
-    /// A session for an explanation (spec F18 §3.1). Linear recursion is not rewritten,
-    /// so every fact it derives has an instance of an original rule among the facts
-    /// derived. Its demands neither read nor fill the table cache, since a table's facts
-    /// go to a query and not into the session's graph, which the search reads. With
-    /// `cached` set it reads and fills the schema's table, whose facts join the graph, and
-    /// without it not even that, since facts added to the session (a why-not hypothesis)
-    /// change the schema.
     /// A query's session, with linear recursion rewritten or not, for tests.
     #[cfg(test)]
     pub(crate) fn test_session(&self, req: SessionRequest, linear: bool) -> Result<Session> {
@@ -640,10 +635,19 @@ impl QueryReasoner {
         Ok(s)
     }
 
+    /// F18 needs all intermediate rows and original premises. Skip filtered
+    /// result tables and linear rewriting. The schema and complete stage
+    /// checkpoints remain usable unless a hypothesis changes the inputs.
     /// Under `owl-ql` the explanation's program is the query's, of the OWL 2 QL axioms
     /// alone, so it proves no fact that a query omits (spec F18 §3.1).
     pub(crate) fn explain_session(&self, req: SessionRequest, cached: bool) -> Result<Session> {
-        let mut req = SessionRead::from(&req);
+        // Graph-only policies are applied by resolve_session_inputs_controlled,
+        // which skips denied roots before even probing their imports.
+        let mut req = if req.readable.as_ref().is_some_and(|a| a.hides_triples()) {
+            req.prepare_read_only()?
+        } else {
+            SessionRead::from(&req)
+        };
         let (shared, fallback) = self.session_config(&req)?;
         req.no_cache = true;
         let mut s = Session::new_in(shared, req, fallback)?;
@@ -1024,6 +1028,9 @@ pub(crate) struct Session {
     anchor_key: Option<(String, u64)>,
     /// the cache keys come from an anchor of another commit, whose tables answer this one
     anchored: bool,
+    previous: Option<Arc<crate::reuse::Anchor>>,
+    #[cfg(test)]
+    advanced: bool,
     /// under such an anchor, the length of its commit's delta vocabulary: a table with a
     /// later term is not kept under the anchor's key
     publish_limit: Option<u64>,
@@ -1265,7 +1272,7 @@ impl Session {
         let view = schema_view.clone().filter(|_| !req.no_cache);
         Ok(Session {
             shared,
-            snap,
+            snap: snap.clone(),
             terms,
             compiled,
             rewrite_linear: true,
@@ -1276,8 +1283,14 @@ impl Session {
             budget,
             view,
             schema_view,
+            previous: anchor_key
+                .as_ref()
+                .filter(|_| publish_limit.is_none() && tables::capacity() > 0)
+                .and_then(|key| crate::reuse::previous(key, &snap)),
             anchor_key,
             anchored: publish_limit.is_some(),
+            #[cfg(test)]
+            advanced: false,
             publish_limit,
             warnings,
             demands: Vec::new(),
@@ -1768,6 +1781,7 @@ impl Session {
         Some((
             Table {
                 lease: Default::default(),
+                records: None,
                 chunks: vec![Arc::new(facts)],
                 keys,
                 overlay: None,
@@ -1976,6 +1990,10 @@ impl Session {
             return Ok(());
         }
         self.specialized = true;
+        if let Some(g) = &mut self.graph {
+            // Record indices belong to the previous demand transformation.
+            g.discard_records();
+        }
         self.equality_cacheable = false;
         self.cached_equality = false;
         if self.compact_done {
@@ -2382,6 +2400,23 @@ impl Session {
         Ok(self.graph.as_mut().expect("graph made"))
     }
 
+    pub(crate) fn original_premises(&self) -> bool {
+        !self.equality_cacheable || self.compact
+    }
+
+    pub(crate) fn positive_support(&self) -> bool {
+        self.compiled.rules().iter().all(|r| {
+            !engine::reads_lists(r)
+                && !r.builtins.iter().any(|b| {
+                    matches!(
+                        b.kind,
+                        crate::builtins::BuiltinKind::NoValue
+                            | crate::builtins::BuiltinKind::RelAbsent
+                    )
+                })
+        })
+    }
+
     pub(crate) fn graph(&self) -> Option<&Graph> {
         self.graph.as_ref()
     }
@@ -2506,6 +2541,7 @@ impl Session {
             key,
             Arc::new(Table {
                 lease: Default::default(),
+                records: None,
                 chunks: vec![Arc::new(facts)],
                 keys,
                 overlay: None,
@@ -2638,6 +2674,7 @@ impl Session {
         let exact_count = t.exact_count;
         Ok(Arc::new(Table {
             lease: Default::default(),
+            records: None,
             chunks: vec![Arc::new(facts)],
             keys: Vec::new(),
             overlay: None,
@@ -2900,6 +2937,7 @@ impl Session {
             Some(exact_count),
             Some(Arc::new(Table {
                 lease: Default::default(),
+                records: None,
                 chunks,
                 keys,
                 overlay,
@@ -3261,7 +3299,18 @@ impl ReasoningSession for Session {
                 memory_error(e, &what)
             })?;
             let t0 = std::time::Instant::now();
-            self.run(false, 0, start, RunWhat::Demands(&miss_ids))?;
+            let checkpoint = self.checkpoint_key(start)?;
+            let restored = if let Some(key) = &checkpoint {
+                self.restore_stage(key)?
+            } else {
+                false
+            };
+            if !restored {
+                self.run(false, 0, start, RunWhat::Demands(&miss_ids))?;
+            }
+            if let Some(key) = checkpoint {
+                self.save_stage(key)?;
+            }
             if tracing::enabled!(target: "sparkles_reasoner::demand", tracing::Level::DEBUG) {
                 let what = format_what(
                     RunWhat::Demands(&miss_ids),
@@ -3910,6 +3959,7 @@ mod proof_cache_tests {
     fn table() -> Arc<Table> {
         Arc::new(Table {
             lease: Default::default(),
+            records: None,
             chunks: vec![Arc::new(vec![[1, 2, 3]])],
             keys: Vec::new(),
             overlay: None,
@@ -4333,6 +4383,64 @@ mod owl_ql_session_tests {
         session
             .graph()
             .is_some_and(|g| g.contains(&[id(t[0]), id(t[1]), id(t[2])]))
+    }
+
+    #[test]
+    fn demand_table_advances_through_cycles_and_mixed_commits() {
+        let store = store("ex:a ex:p ex:b . ex:b ex:p ex:a . ex:b ex:p ex:c . ex:c ex:q ex:d .");
+        let rules = "@prefix ex: <http://ex.org/> .
+            [reach: (?x ex:p ?y) -> (?x ex:q ?y)]
+            [step: (?x ex:q ?y) (?y ex:p ?z) -> (?x ex:q ?z)]";
+        let qr = QueryReasoner::new(
+            Profile::Rules(rules.into()),
+            &Extras::default(),
+            Inputs::default(),
+        )
+        .unwrap();
+        let demand = Demand {
+            s: DemandTerm::Var,
+            p: DemandTerm::Const(iri("q")),
+            o: DemandTerm::Var,
+        };
+        for (change, expected) in [
+            ("", true),
+            ("DELETE DATA { ex:b ex:p ex:c }", false),
+            ("INSERT DATA { ex:a ex:p ex:c }", true),
+            (
+                "DELETE DATA { ex:a ex:p ex:c }; INSERT DATA { ex:b ex:p ex:c }",
+                true,
+            ),
+            ("INSERT DATA { ex:a ex:q ex:c }", true),
+            ("DELETE DATA { ex:a ex:p ex:b }", true),
+            ("DELETE DATA { ex:a ex:q ex:c }", false),
+        ] {
+            if !change.is_empty() {
+                sparkles_core::sparql::update::update(
+                    &store,
+                    &format!("PREFIX ex: <http://ex.org/> {change}"),
+                    &Default::default(),
+                )
+                .unwrap();
+            }
+            let mut request = req(&store);
+            request.no_cache = false;
+            let mut session = Session::new(qr.shared.clone(), request).unwrap();
+            session.derive_all(std::slice::from_ref(&demand)).unwrap();
+            assert_eq!(holds(&session, [&iri("a"), &iri("q"), &iri("c")]), expected);
+            assert!(
+                session.graph().unwrap().tier().records.is_some(),
+                "no checkpoint for {change}"
+            );
+            assert_eq!(session.advanced, !change.is_empty(), "{change}");
+            let mut cold = Session::new(qr.shared.clone(), req(&store)).unwrap();
+            cold.derive_all(std::slice::from_ref(&demand)).unwrap();
+            for x in ["a", "b", "c"] {
+                for y in ["a", "b", "c"] {
+                    let t = [&iri(x), &iri("q"), &iri(y)];
+                    assert_eq!(holds(&session, t), holds(&cold, t), "{change} {x} {y}");
+                }
+            }
+        }
     }
 
     const TRANSITIVE: &str = "ex:p a owl:ObjectProperty , owl:TransitiveProperty . \
