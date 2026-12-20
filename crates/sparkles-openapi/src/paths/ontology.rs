@@ -241,10 +241,11 @@ pub(super) fn ontology(p: &mut Paths) {
             .q_enum("format", &["json", "ofn"], "`json` (the default) or `ofn`.")
             .q_int("limit", "The most axioms listed, from 1 to 10,000 (100 by default), or to 1,000 with `classification=kept`.")
             .q_int("offset", "The axioms skipped. With `classification=kept`, a nonzero offset needs `resultId` and `at=commit:N`.")
+            .q_str("pageGeneration", "Echo the first asserted page's Sparkles-Ontology-Generation alongside If-Match. A change of storage generation returns 412. Unavailable with fetching or kept classification.")
             .q_enum("classification", &["kept"], "`kept` lists the axioms that the dataset's kept classification infers instead of the asserted axioms, without classifying on a miss. Each group of several equivalent classes gives an `EquivalentClasses` axiom and each direct parent group a `SubClassOf` axiom between the groups' first classes. The answer has the kept read's `status`, `reason`, `result` and `outcome`, and `axioms` and `total` are null unless the status is `available`. It is `Cache-Control: no-store` and refuses `inferences`, `assertions` and `format=ofn`.")
             .q_bool("elOnly", "With `classification=kept`, read the kept EL-only classification.")
             .query("resultId", uuid(), "With `classification=kept`, the immutable result to read.")
-            .resp_h("200", "One page of axioms.", Some(media_content([("application/json", any_obj()), ("text/owl-functional", string())])), commit_headers().extra("Sparkles-Ontology-ETag", hdr_str("The summary validator for this asserted page, covering the commit and import targets.")))
+            .resp_h("200", "One page of axioms.", Some(media_content([("application/json", any_obj()), ("text/owl-functional", string())])), commit_headers().extra("Sparkles-Ontology-ETag", hdr_str("The summary validator for this asserted page, covering the commit and import targets.")).extra("Sparkles-Ontology-Generation", hdr_str("The storage generation token for asserted pages without fetching imports.")))
             .errors(&[400, 404, 408, 412, 503, 507]);
 
         GET "/$/ontology/{ds}/entities" => "listOntologyEntities", "Ontology entities"

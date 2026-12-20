@@ -477,6 +477,12 @@ async fn axioms_read(
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     let (mut req, fetch, _fetch_guard) = fetching_read(&st, &ds, &p, &method, &params, &headers)?;
+    let page_generation = params.get("pageGeneration").map(str::to_owned);
+    if page_generation.is_some() && (fetch.is_some() || kept_requested(&uri)) {
+        return Err(bad(
+            "pageGeneration requires an asserted listing without fetching imports",
+        ));
+    }
     if let Some(a) = kept_args(&params, &headers, &["type", "about", "limit", "offset"])? {
         if params.get("format").is_some_and(|f| f != "json") {
             return Err(bad("classification=kept answers JSON: leave out 'format'"));
@@ -565,6 +571,19 @@ async fn axioms_read(
                 "the ontology commit or import targets changed",
             ));
         }
+        // Assertion offsets follow GSPO IDs. Compaction can reorder them
+        // without changing the summary tag. Scope the generation UID to
+        // this process so a restart cannot accidentally reuse a token.
+        static PROCESS: std::sync::LazyLock<uuid::Uuid> =
+            std::sync::LazyLock::new(uuid::Uuid::new_v4);
+        let generation = format!("{}-{}", PROCESS.simple(), o.snapshot.generation.uid);
+        if page_generation.as_ref().is_some_and(|g| g != &generation) {
+            return Err(err_code(
+                StatusCode::PRECONDITION_FAILED,
+                "precondition-failed",
+                "the ontology storage generation changed, restart pagination",
+            ));
+        }
         let respond = |mut resp: axum::response::Response| {
             // This is the summary validator, not a cache validator for
             // this particular page or its serialization.
@@ -572,6 +591,10 @@ async fn axioms_read(
                 resp.headers_mut().insert(
                     "sparkles-ontology-etag",
                     tag.parse().expect("generated entity tag"),
+                );
+                resp.headers_mut().insert(
+                    "sparkles-ontology-generation",
+                    generation.parse().expect("generated generation token"),
                 );
             }
             with_commit(resp, &ds, seq)

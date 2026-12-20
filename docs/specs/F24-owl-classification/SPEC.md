@@ -12126,7 +12126,9 @@ and `obographs`.
 
 **Server chains (item 685).** A chain reads a server dataset with `--server URL --dataset NAME` on its first
 command. It pages the structural axioms with assertions, checking the dataset,
-branch, commit and import targets on every page. The first JSON page reports
+branch, commit, import targets and storage generation on every page.
+Compaction can reorder assertions, so a generation change stops the chain
+before write-back. Retry the chain from the start. The first JSON page reports
 unmapped triples, including assertions, so strict mode rejects the same
 incomplete input as a local read. The chain runs locally and `--output` writes
 local files. The first command can also specify `--write-back`. After every step

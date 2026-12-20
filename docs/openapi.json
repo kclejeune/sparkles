@@ -54355,6 +54355,14 @@
             }
           },
           {
+            "description": "Echo the first asserted page's Sparkles-Ontology-Generation alongside If-Match. A change of storage generation returns 412. Unavailable with fetching or kept classification.",
+            "in": "query",
+            "name": "pageGeneration",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "`kept` lists the axioms that the dataset's kept classification infers instead of the asserted axioms, without classifying on a miss. Each group of several equivalent classes gives an `EquivalentClasses` axiom and each direct parent group a `SubClassOf` axiom between the groups' first classes. The answer has the kept read's `status`, `reason`, `result` and `outcome`, and `axioms` and `total` are null unless the status is `available`. It is `Cache-Control: no-store` and refuses `inferences`, `assertions` and `format=ofn`.",
             "in": "query",
             "name": "classification",
@@ -54425,6 +54433,12 @@
               },
               "Sparkles-Ontology-ETag": {
                 "description": "The summary validator for this asserted page, covering the commit and import targets.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Ontology-Generation": {
+                "description": "The storage generation token for asserted pages without fetching imports.",
                 "schema": {
                   "type": "string"
                 }

@@ -23795,6 +23795,8 @@ export interface operations {
                 limit?: number;
                 /** @description The axioms skipped. With `classification=kept`, a nonzero offset needs `resultId` and `at=commit:N`. */
                 offset?: number;
+                /** @description Echo the first asserted page's Sparkles-Ontology-Generation alongside If-Match. A change of storage generation returns 412. Unavailable with fetching or kept classification. */
+                pageGeneration?: string;
                 /** @description `kept` lists the axioms that the dataset's kept classification infers instead of the asserted axioms, without classifying on a miss. Each group of several equivalent classes gives an `EquivalentClasses` axiom and each direct parent group a `SubClassOf` axiom between the groups' first classes. The answer has the kept read's `status`, `reason`, `result` and `outcome`, and `axioms` and `total` are null unless the status is `available`. It is `Cache-Control: no-store` and refuses `inferences`, `assertions` and `format=ofn`. */
                 classification?: "kept";
                 /** @description With `classification=kept`, read the kept EL-only classification. */
@@ -23827,6 +23829,8 @@ export interface operations {
                     "Sparkles-Dataset-Id"?: string;
                     /** @description The summary validator for this asserted page, covering the commit and import targets. */
                     "Sparkles-Ontology-ETag"?: string;
+                    /** @description The storage generation token for asserted pages without fetching imports. */
+                    "Sparkles-Ontology-Generation"?: string;
                     [name: string]: unknown;
                 };
                 content: {

@@ -1593,8 +1593,14 @@ pub(super) fn read_chain(
     }
     let mut unmapped = None;
     query.push(("assertions".into(), "true".into()));
-    let page = |offset: usize, limit: usize, format: &str| {
+    // Pin the OFN header and all JSON pages to one storage generation.
+    // The commit and import tag alone survive a reordering compaction.
+    let mut generation = None::<String>;
+    let mut page = |offset: usize, limit: usize, format: &str| {
         let mut q = query.clone();
+        if let Some(token) = &generation {
+            q.push(("pageGeneration".into(), token.clone()));
+        }
         q.push(("format".into(), format.into()));
         q.push(("offset".into(), offset.to_string()));
         q.push(("limit".into(), limit.to_string()));
@@ -1612,6 +1618,15 @@ pub(super) fn read_chain(
         {
             bail!("the dataset or import map changed while reading its axioms, retry the command");
         }
+        let token = response
+            .headers()
+            .get("sparkles-ontology-generation")
+            .context("missing ontology page generation")?
+            .to_str()?;
+        if token.is_empty() || generation.as_deref().is_some_and(|g| g != token) {
+            bail!("the storage generation changed while reading axioms, retry the command");
+        }
+        generation.get_or_insert_with(|| token.to_owned());
         Ok(response)
     };
     let header = owl::ofn_read::parse(&page(0, 1, "ofn")?.text()?)?;

@@ -2039,8 +2039,13 @@ With `assertions=true`, the first unfiltered asserted JSON page includes
 `unmapped`, the number of triples the ontology reader could not map, and
 `unmappedTriples`, up to 100 samples as N-Triples strings. The count includes
 unmapped assertions. Unless the read fetches imports, asserted pages return
-the summary validator in `Sparkles-Ontology-ETag`. Send the summary's ETag in
-`If-Match` on each page to receive `412` if the commit or import targets change.
+the summary validator in `Sparkles-Ontology-ETag` and an opaque storage token
+in `Sparkles-Ontology-Generation`. Send the summary's ETag in `If-Match` on each
+page and the first page's token in `pageGeneration` on subsequent pages.
+Compaction can reorder assertions without changing the commit. A changed
+commit, import target or storage generation returns `412` with these checks.
+Restart at offset zero with a fresh summary and token after a refusal.
+The token is local to one server process and expires on restart.
 
 With `classification=kept` the listing reads the axioms that the dataset's kept
 classification infers instead of the asserted axioms, without classifying, mapping or

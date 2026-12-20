@@ -215,6 +215,90 @@ async fn the_summary_head_answers_the_header_and_counts() {
 }
 
 #[tokio::test]
+async fn assertion_pages_refuse_compaction_across_the_hundred_row_boundary() {
+    use sparkles::store::{CompactOptions, PartialMode};
+    use std::collections::BTreeSet;
+
+    let s = persistent();
+    let ds = s._state.get("h").unwrap();
+    // Insert in reverse lexical order into the delta. Full compaction
+    // remaps the subjects into sorted base vocabulary order.
+    ds.dataset
+        .transaction(|tx| {
+            for i in (0..125).rev() {
+                tx.insert(
+                    oxrdf::Quad::new(
+                        oxrdf::NamedNode::new(format!("http://ex.org/i{i:03}")).unwrap(),
+                        oxrdf::vocab::rdf::TYPE,
+                        oxrdf::NamedNode::new("http://ex.org/Professor").unwrap(),
+                        oxrdf::GraphName::DefaultGraph,
+                    )
+                    .as_ref(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let summary = get(&s.app, "/$/ontology/h").await;
+    let tag = summary.headers[header::ETAG].to_str().unwrap();
+    let headers = [("if-match", tag)];
+    let path = "/$/ontology/h/axioms?assertions=true&limit=100";
+    let first = send(&s.app, "GET", path, &headers, "").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert_eq!(first.json()["next"], 100);
+    let token = first.headers["sparkles-ontology-generation"]
+        .to_str()
+        .unwrap();
+    let next = |token: &str| format!("{path}&offset=100&pageGeneration={token}");
+    let before = send(&s.app, "GET", &next(token), &headers, "").await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.text());
+
+    ds.store
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        get(&s.app, "/$/ontology/h").await.headers[header::ETAG],
+        tag
+    );
+    let stale = send(&s.app, "GET", &next(token), &headers, "").await;
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.text()
+    );
+
+    // Restarting at zero recovers every assertion. Mixing the original
+    // first page with the new tail would actually have lost assertions.
+    let fresh = send(&s.app, "GET", path, &headers, "").await;
+    let new_token = fresh.headers["sparkles-ontology-generation"]
+        .to_str()
+        .unwrap();
+    assert_ne!(new_token, token);
+    let after = send(&s.app, "GET", &next(new_token), &headers, "").await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.text());
+    assert!(after.json()["next"].is_null());
+    let assertions = |a: &Resp, b: &Resp| {
+        let mut seen = BTreeSet::new();
+        for page in [a, b] {
+            for row in page.json()["axioms"].as_array().unwrap() {
+                if row["type"] == "ClassAssertion" {
+                    seen.insert(row["ofn"].as_str().unwrap().to_owned());
+                }
+            }
+        }
+        seen
+    };
+    let expected = assertions(&first, &before);
+    assert_eq!(expected.len(), 126); // the 125 individuals and :ada
+    assert_ne!(assertions(&first, &after), expected);
+    assert_eq!(assertions(&fresh, &after), expected);
+}
+
+#[tokio::test]
 async fn axioms_page_and_filter() {
     let s = server();
     let r = get(&s.app, "/$/ontology/t/axioms?type=SubClassOf").await;
