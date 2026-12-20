@@ -124,6 +124,9 @@ pub struct AskOptions {
     /// the branch the tools read
     pub branch: Option<String>,
     pub reasoning: Option<bool>,
+    /// Query tools also support demand and auto, with an optional profile.
+    pub reasoning_mode: Option<String>,
+    pub reasoning_profile: Option<String>,
     /// also return the result in the `application/x-sparkles+json` form of
     /// `/{ds}/sparql` as `result.results`, which the UI renders
     pub full_results: bool,
@@ -186,6 +189,8 @@ impl Default for AskOptions {
             at: None,
             branch: None,
             reasoning: None,
+            reasoning_mode: None,
+            reasoning_profile: None,
             full_results: false,
             cancel: None,
             grant: None,

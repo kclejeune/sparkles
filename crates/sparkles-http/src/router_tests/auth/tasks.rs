@@ -158,3 +158,86 @@ async fn server_scoped_tasks_are_for_server_admins() {
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     assert_eq!(wait_done(&s.state, &id).await.state, "cancelled");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_queries_follow_the_owner_and_the_stream_lifetime() {
+    let s = auth_server();
+    // A real scan larger than the stream queue keeps both response bodies live.
+    let payload = "x".repeat(4096);
+    let data: String = (0..800)
+        .map(|n| format!(r#"<urn:s{n}> <urn:p> "{payload}-{n}" ."#))
+        .collect();
+    s.state
+        .get("wiki")
+        .unwrap()
+        .store
+        .load(&[sparkles::io::Source::from_bytes(
+            data.into_bytes(),
+            oxrdfio::RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let query = "SELECT ?s ?o WHERE { ?s <urn:p> ?o }";
+    let start = |user: &str| {
+        let req = Request::post("/wiki/sparql?execution=streaming")
+            .extension(ConnectInfo(default_peer()))
+            .header("authorization", b(user))
+            .header("x-request-id", "running-a")
+            .header("content-type", "application/sparql-query")
+            .body(Body::from(query))
+            .unwrap();
+        s.app.clone().oneshot(req)
+    };
+    let r = start("bob").await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let uri = "/$/running/running-a";
+    let list = get_as(&s.app, "/$/running?dataset=wiki", Some(&b("bob"))).await;
+    assert_eq!(ids(&list), ["running-a"]);
+    assert_eq!(list.json()[0]["principal"], "user:bob");
+    assert!(ids(&get_as(&s.app, "/$/running?dataset=public", Some(&b("bob"))).await).is_empty());
+    for user in [None, Some(b("carol"))] {
+        assert!(ids(&get_as(&s.app, "/$/running", user.as_deref()).await).is_empty());
+        assert_eq!(
+            get_as(&s.app, uri, user.as_deref()).await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        delete_as(&s.app, uri, &b("carol")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(start("bob").await.unwrap().status(), StatusCode::CONFLICT);
+    let other = start("carol").await.unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+    assert_eq!(
+        delete_as(&s.app, uri, &b("alice")).await.status,
+        StatusCode::CONFLICT
+    );
+    let stopped = delete_as(&s.app, uri, &b("bob")).await;
+    assert_eq!(stopped.status, StatusCode::ACCEPTED);
+    assert_eq!(stopped.json()["state"], "cancelling");
+    assert_eq!(
+        get_as(&s.app, uri, Some(&b("carol"))).await.json()["state"],
+        "running"
+    );
+    assert_eq!(
+        delete_as(
+            &s.app,
+            "/$/running/running-a?principal=user:carol",
+            &b("alice")
+        )
+        .await
+        .status,
+        StatusCode::ACCEPTED
+    );
+    // A cancellation after headers aborts the stream, never a complete result.
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(r.into_body(), usize::MAX),
+    )
+    .await
+    .expect("cancelled stream stayed open");
+    assert!(body.is_err());
+    drop(other);
+    assert!(ids(&get_as(&s.app, "/$/running", Some(&b("alice"))).await).is_empty());
+}

@@ -151,14 +151,16 @@ smaller `QueryOptions::max_memory_bytes` lowers that allowance by dividing its v
 128. Field views generated again after another declaration joins a shared child use
 the same cumulative allowance. Cancellation or exhaustion refuses the whole model.
 Complex nested paths and matching composite range comparisons refuse before their
-uncontrolled producers run. Visible blank-named graph contexts also refuse until the
-form graph representation supports them. No truncated nested model is returned as complete.
+uncontrolled producers run. Visible blank graph names retain the stored `_:label` on
+values, anchors and targets. These graph contexts are read-only. No truncated nested model is returned as complete.
 
 This admission covers layout preparation and adapter-owned traversal and retention.
 Raw scan work consumes units even when the caller's view filters out a row. Physical
 column and dictionary decoding, permission masks and historical selection share the
 [C29 preparation](../C29-bounded-view-preparation/README.md) with these units.
-Source-shape parsing and prefix metadata admission remain under item 614. The preparation allowance is not a total model heap bound.
+The model charges stored shape triples, SHACL parsing and prefix metadata against
+the same allowance. It checks the size of each prefix before copying it. This allowance
+does not bound the entire model heap.
 
 `GET /$/forms/{ds}?nested=true` and Python's `ds.forms.model(…, nested=True)` return the
 same model. A refused nested model answers the flat model with `nested.refused` set to
@@ -486,7 +488,8 @@ capabilities and remaining work are described by the spec status and Outcome.
 ## Outcome
 
 A form can now select one stored data graph for its model, check and save.
-The scoped routes require the model's branch and head tag on check and save.
+Scoped forms require the model's branch and head tag on check and save.
+Unscoped requests can supply the same tag in `If-Match`.
 The writer verifies that condition alongside field conflicts, including for nested
 nodes and lists. The [editing forms API](../../API.md#editing-forms) describes the request.
 
@@ -501,8 +504,10 @@ as one guarded commit, as §2.3.2 describes. HTTP, the Rust library and Python s
 nested model and change entries. The [delivery record](OUTCOME.md#nested-list-and-alternative-editing)
 describes this phase.
 
-Node-level alternatives with their own properties, nested values through complex paths,
-blank-named graph contexts with model-source admission and the remaining target and
-query producers are follow-ups under roadmap items 612 to 615. Strict
+The model describes node-level `sh:or` and `sh:xone` choices whose branches have
+property fields. Each option retains its constraints and refers to the ordinary fields
+by ID. A single change can remove values from one option and add values to another.
+Browser selection and checks remain under item 612. Nested values through complex
+paths and the remaining target and query producers belong to items 613 and 615. Strict
 physical reader admission uses the bounded-read preparation work of item 395, and the
 discovery allowance is not a total SHACL heap limit.

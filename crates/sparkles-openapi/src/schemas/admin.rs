@@ -145,6 +145,15 @@ fn history(put: &mut dyn FnMut(&str, J)) {
 // ---------------------------------------------------------- stored queries --
 
 fn queries(put: &mut dyn FnMut(&str, J)) {
+    put_obj! { put, "RunningQuery", "One active query.", "datasets-admin" => {
+        *"id": string() => "The X-Request-Id of the query.",
+        *"principal": string(),
+        *"dataset": string(),
+        *"branch": string(),
+        *"startedAt": string(),
+        *"elapsedMs": int(),
+        *"state": string_enum(&["running", "cancelling"]),
+    }};
     let version = obj_schema! {
         *"version": int(),
         *"created": string(),

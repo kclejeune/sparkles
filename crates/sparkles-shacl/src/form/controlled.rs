@@ -28,13 +28,34 @@ pub fn form_layout_with(
             shapes,
             visited: FxHashSet::default(),
             out: FormLayout::default(),
+            choices: Vec::new(),
         },
         check,
     };
     for &shape in node_shapes {
         builder.shape(shape, None, 0)?;
     }
-    Ok(builder.walk.out)
+    builder.walk.finish(Some(builder.check))
+}
+
+pub(super) fn branch<'s>(walk: Walk<'s>, shape: ShapeId, check: Control<'_>) -> Result<Walk<'s>> {
+    let mut builder = Controlled { walk, check };
+    builder.shape(shape, None, 0)?;
+    Ok(builder.walk)
+}
+
+pub(super) fn admit_copy(shapes: &Shapes, field: &FormField, mut check: Control<'_>) -> Result<()> {
+    field_path(&field.path, &mut check)?;
+    for &source in &field.sources {
+        admit_property(
+            shapes,
+            source,
+            field.group.as_ref().map(|g| g.node()),
+            None,
+            &mut check,
+        )?;
+    }
+    Ok(())
 }
 
 struct Controlled<'s, 'c> {
@@ -148,6 +169,7 @@ impl Controlled<'_, '_> {
                         depth + 1,
                     )?;
                 }
+                Constraint::Or(_) | Constraint::Xone(_) => self.walk.choice(constraint),
                 Constraint::And(nodes) => {
                     for &node in nodes {
                         self.shape(node, via, depth + 1)?;

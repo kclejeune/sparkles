@@ -624,3 +624,34 @@ ex:M sh:memberShape ex:M ; sh:minListLength 1 ; sh:datatype xsd:integer .
         );
     }
 }
+
+#[test]
+fn node_choices_keep_shared_paths_and_branch_constraints_separate() {
+    let text = r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <http://ex.org/> .
+ex:S a sh:NodeShape ; sh:property [ sh:path ex:p ; sh:maxCount 2 ] ;
+  sh:xone ( [ sh:property [ sh:path ex:p ; sh:minCount 1 ] ]
+            [ sh:property [ sh:path ex:p ; sh:maxCount 0 ] ] ) .
+"#;
+    let shapes = Shapes::parse(text, RdfFormat::Turtle, None).unwrap();
+    let s = shapes.shape_id(&Term::NamedNode(ex("S"))).unwrap();
+    let mut units = 0;
+    let controlled = form_layout_with(&shapes, &[s], &mut || {
+        units += 1;
+        Ok(())
+    })
+    .unwrap();
+    for layout in [form_layout(&shapes, &[s]), controlled] {
+        assert_eq!(layout.fields.len(), 1);
+        assert_eq!(layout.common_fields, 1);
+        assert_eq!(layout.fields[0].constraints.max_count, Some(2));
+        assert_eq!(layout.fields[0].constraints.min_count, None);
+        let choice = &layout.choices[0];
+        assert_eq!(choice.kind.name(), "xone");
+        let first = &choice.options[0].fields[0].constraints;
+        let second = &choice.options[1].fields[0].constraints;
+        assert_eq!((first.min_count, first.max_count), (Some(1), None));
+        assert_eq!((second.min_count, second.max_count), (None, Some(0)));
+    }
+    assert!(controlled_with_allowance(&shapes, &[s], units - 1).is_err());
+}

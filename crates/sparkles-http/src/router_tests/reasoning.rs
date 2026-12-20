@@ -2859,3 +2859,53 @@ async fn derived_layer_is_discarded_on_write_and_rerun_keeps_storage() {
         }
     }
 }
+
+#[tokio::test]
+async fn demand_construct_and_lens_membership_use_the_same_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = open(dir.path(), None, false);
+    st.create("t", DbType::Persistent).unwrap();
+    load(&st, "t", "ex:C rdfs:subClassOf ex:B . ex:x a ex:C .");
+    let app = router(st);
+    let demand = "reasoning=demand&reasoningProfile=rdfs-simple";
+    let run = |params: &str, accept: &str, query: &'static str| {
+        let app = app.clone();
+        let request = Request::post(format!("/t/sparql?{params}"))
+            .header(header::ACCEPT, accept)
+            .header(header::CONTENT_TYPE, "application/sparql-query")
+            .body(Body::from(query))
+            .unwrap();
+        async move { send(&app, request).await }
+    };
+    let graph = run(
+        demand,
+        "application/n-triples",
+        "CONSTRUCT { ?s a <http://ex.org/B> } WHERE { ?s a <http://ex.org/B> }",
+    )
+    .await;
+    assert_eq!(graph.status, StatusCode::OK, "{}", graph.text());
+    assert!(
+        graph.text().contains("<http://ex.org/x>"),
+        "{}",
+        graph.text()
+    );
+    let membership = "SELECT * WHERE { VALUES (?s ?p ?o) { (<http://ex.org/x> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/B>) } ?s ?p ?o }";
+    for (params, expected) in [("reasoning=false", 0), (demand, 1), ("reasoning=false", 0)] {
+        let r = run(params, "application/sparql-results+json", membership).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(
+            r.json()["results"]["bindings"].as_array().unwrap().len(),
+            expected,
+            "{}",
+            r.text()
+        );
+        let facets = post_json(
+            &app,
+            &format!("/$/graph/t/facets?{params}"),
+            r#"{"within":{"class":"http://ex.org/B"},"facets":[{"property":"http://ex.org/p"}]}"#,
+        )
+        .await;
+        assert_eq!(facets.status, StatusCode::OK, "{}", facets.text());
+        assert_eq!(facets.json()["size"], expected, "{}", facets.text());
+    }
+}

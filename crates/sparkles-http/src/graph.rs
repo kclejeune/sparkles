@@ -92,6 +92,9 @@ pub(super) async fn groups(
     }
     let params = Params::from_query(&uri);
     let mut opts = super::CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    super::query_reasoning(&st, &ds, &params, &mut opts)?;
+    // Profiles and rule sources can change independently of a data commit.
+    let cacheable = opts.reasoning.is_none();
     // one deadline for every query of the answer
     let timeout = opts.timeout.unwrap_or(st.default_timeout);
     opts.deadline = Some(Instant::now() + timeout);
@@ -109,24 +112,26 @@ pub(super) async fn groups(
             // the dataset a request names with default-graph-uri and named-graph-uri,
             // the inferred overlay, and any active evidence projection visibility config
             extra: format!(
-                "{:?}|{:?}|{:?}|{}|{}",
+                "{:?}|{:?}|{:?}|{}|{}|{}",
                 opts.default_graph_uris,
                 opts.named_graph_uris,
                 opts.default_graph_extra,
+                opts.exclude_inferred_from_union,
                 rdfs_key(opts.rdfs.as_deref()),
                 ev_key.as_deref().unwrap_or("")
             ),
             request: req.key(),
         };
-        if let Some(hit) = cache::get(&key) {
+        if cacheable && let Some(hit) = cache::get(&key) {
             return Ok(Json((*hit).clone()).into_response());
         }
         let answer = sparkles::overview::groups_at(snap, &req, &opts)
             .map_err(|e| super::with_timeout(e.into(), Some(timeout)))?;
         tracing::debug!(target: "sparkles::http::graph", "/{}: groups answered in {:?}", ds.name, started.elapsed());
-        let answer = Arc::new(answer);
-        cache::put(key, answer.clone());
-        Ok(Json((*answer).clone()).into_response())
+        if cacheable {
+            cache::put(key, Arc::new(answer.clone()));
+        }
+        Ok(Json(answer).into_response())
     })
     .await
 }
@@ -150,6 +155,9 @@ pub(super) async fn facets(
     let req = FacetsRequest::from_json(&j)?;
     let params = Params::from_query(&uri);
     let mut opts = super::CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    super::query_reasoning(&st, &ds, &params, &mut opts)?;
+    // Profiles and rule sources can change independently of a data commit.
+    let cacheable = opts.reasoning.is_none();
     let timeout = opts.timeout.unwrap_or(st.default_timeout);
     opts.deadline = Some(Instant::now() + timeout);
     let (cancel, _cancel_on_drop) = super::cancel_on_drop();
@@ -165,10 +173,11 @@ pub(super) async fn facets(
             // a query set reads the prefixes and base the request's options give it,
             // plus any active evidence projection visibility config
             extra: format!(
-                "{:?}|{:?}|{:?}|{}|{:?}|{:?}|{}",
+                "{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{}",
                 opts.default_graph_uris,
                 opts.named_graph_uris,
                 opts.default_graph_extra,
+                opts.exclude_inferred_from_union,
                 rdfs_key(opts.rdfs.as_deref()),
                 opts.base_iri,
                 opts.prefixes,
@@ -176,15 +185,16 @@ pub(super) async fn facets(
             ),
             request: req.key(),
         };
-        if let Some(hit) = cache::get(&key) {
+        if cacheable && let Some(hit) = cache::get(&key) {
             return Ok(Json((*hit).clone()).into_response());
         }
         let answer = sparkles::overview::facets_at(snap, &req, &opts)
             .map_err(|e| super::with_timeout(e.into(), Some(timeout)))?;
         tracing::debug!(target: "sparkles::http::graph", "/{}: facets answered in {:?}", ds.name, started.elapsed());
-        let answer = Arc::new(answer);
-        cache::put(key, answer.clone());
-        Ok(Json((*answer).clone()).into_response())
+        if cacheable {
+            cache::put(key, Arc::new(answer.clone()));
+        }
+        Ok(Json(answer).into_response())
     })
     .await
 }

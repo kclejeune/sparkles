@@ -8502,6 +8502,21 @@ impl Store {
         self.prefixes.lock().clone()
     }
 
+    /// Copy the dataset prefixes under the caller's preparation controls.
+    /// Admission runs before each copy while the prefix map is locked.
+    pub fn prefixes_with(
+        &self,
+        preparation: &crate::access::Preparation,
+        mut admit: impl FnMut(&str, &str) -> Result<()>,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        for (name, iri) in preparation.lock(&self.prefixes)?.iter() {
+            admit(name, iri)?;
+            out.insert(name.clone(), iri.clone());
+        }
+        Ok(out)
+    }
+
     /// Copy query parameter prefixes under the same admission as the bindings.
     pub(crate) fn binding_prefixes(
         &self,

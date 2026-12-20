@@ -317,3 +317,62 @@ async fn update_grants_decide_what_the_form_may_change() {
     let r = post(&s.app, "fsplit", "save", &name_change()).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reviewed_forms_check_unscoped_heads_and_scoped_skos_grants() {
+    let s = server().await;
+    let writer = b("fgraph");
+    let old = get_as(
+        &s.app,
+        "/$/forms/ppl?focus=http://example.org/alice",
+        Some(&writer),
+    )
+    .await
+    .header("etag");
+    let r = update_as(&s.app, "ppl", &b("fadmin"), r#"PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+        INSERT DATA { <urn:c> a skos:Concept . GRAPH <urn:hidden> { <urn:c> a skos:Concept ; skos:note "secret" } }"#).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let url = "/$/forms/ppl?focus=urn:c&shapes=skos&graph=";
+    let model = get_as(&s.app, &format!("{url}default"), Some(&writer)).await;
+    assert_eq!(model.status, StatusCode::OK, "{}", model.text());
+    assert!(!model.text().contains("secret"));
+    let tag = model.header("etag");
+    let id = "<http://www.w3.org/2004/02/skos/core#note>";
+    let body = json!({"focus":"urn:c", "shapes":"skos", "graph":"default",
+        "changes":[{"field":id,"add":[{"type":"literal","value":"visible"}]}],"expect":{id:[]}})
+    .to_string();
+    for op in ["check", "save"] {
+        let uri = format!("/$/forms/ppl/{op}");
+        for (etag, change, status) in [
+            (
+                &old,
+                name_change().to_string(),
+                StatusCode::PRECONDITION_FAILED,
+            ),
+            (
+                &tag,
+                body.replace("default", "urn:hidden"),
+                StatusCode::NOT_FOUND,
+            ),
+            (&tag, body.clone(), StatusCode::OK),
+        ] {
+            let r = call(
+                &s.app,
+                "POST",
+                &uri,
+                &[
+                    ("authorization", &writer),
+                    ("content-type", "application/json"),
+                    ("if-match", etag),
+                ],
+                &change,
+            )
+            .await;
+            assert_eq!(r.status, status, "{op}: {}", r.text());
+            assert!(!r.text().contains("secret"));
+            if status.is_success() && op == "check" {
+                assert_eq!(r.json()["validation"]["withheld"], true);
+            }
+        }
+    }
+}

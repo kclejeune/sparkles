@@ -19,6 +19,7 @@ pub use sparkles::reasoning::{
 };
 
 mod residency;
+pub mod running;
 pub use residency::{Lease as ResidencyLease, Residency};
 
 /// What [`AppState::lookup`] finds.
@@ -520,6 +521,7 @@ pub struct AppState {
     /// Kept independently so completed workers release server ownership before
     /// publishing their terminal task status.
     pub tasks: Arc<Mutex<Vec<Task>>>,
+    pub running: Arc<running::RunningQueries>,
     task_counter: AtomicU64,
     pub started: Instant,
     pub started_at: String,
@@ -1439,6 +1441,7 @@ impl AppState {
             lifecycle: AtomicU64::new(0),
             swapping: Default::default(),
             tasks: Arc::new(Mutex::new(Vec::new())),
+            running: Default::default(),
             task_counter: AtomicU64::new(1),
             started: Instant::now(),
             started_at: now(),
@@ -1534,6 +1537,7 @@ impl AppState {
             lifecycle: AtomicU64::new(0),
             swapping: Default::default(),
             tasks: Arc::new(Mutex::new(Vec::new())),
+            running: Default::default(),
             task_counter: AtomicU64::new(1),
             started: Instant::now(),
             started_at: now(),

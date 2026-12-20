@@ -848,6 +848,9 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | GET    | `/$/aggregate-errors/{ds}`   | *Extension.* How the dataset's aggregates read errors. See [Aggregate errors](#aggregate-errors). |
 | PUT    | `/$/aggregate-errors/{ds}`   | *Extension.* Sets the dataset's reading from the JSON object's `mode`, which is `jena`, `sparkles` or `spec`. Needs `admin`. `400` for a malformed body, `403` on a read-only server. |
 | DELETE | `/$/aggregate-errors/{ds}`   | *Extension.* Removes the dataset's reading, so that it follows the server's default. Needs `admin`. |
+| GET    | `/$/running?dataset=NAME`     | Lists the caller’s active queries. The dataset filter is optional. Server administrators see all callers. |
+| GET    | `/$/running/{id}`             | Returns one active query by its `X-Request-Id`. An unknown or inaccessible query returns `404`. |
+| DELETE | `/$/running/{id}`             | The owner or a server administrator can request cancellation. A successful request returns `202` with the query in the `cancelling` state. |
 | GET    | `/$/tasks`                   | `[Task]` |
 | GET    | `/$/tasks/{id}`              | `Task` |
 | DELETE | `/$/tasks/{id}`              | *Extension.* Cancels a task that accepts cancellation: a queued task, a clone until it is in place, an N-Quads backup, a reasoning run or a vector projection. Returns `202` with the `Task`, which ends `cancelled`. Other tasks and finished ones get `409 {code: "not-cancellable"}`. Needs `admin` on the task's dataset, `read` on the whole dataset for a `vector-projection`, or `server-admin` for a server-wide task. The caller that started a background view-only algorithm run (`algo-view`) may also cancel it. |
@@ -923,6 +926,16 @@ type DatasetQuota = {
   usedBytes: number;                // on-disk bytes of the dataset directory
 };
 
+type RunningQuery = {
+  id: string;
+  principal: string;
+  dataset: string;
+  branch: string;
+  startedAt: string;
+  elapsedMs: number;
+  state: "running" | "cancelling";
+};
+
 type Task = {
   id: string;
   kind: "compact" | "backup" | "reason" | "load" | "clone" | "text-rebuild" | "geo-index"
@@ -944,6 +957,13 @@ type Task = {
   success?: boolean;        // once the task has ended: true when it is done
 };
 ```
+
+Running queries disappear when execution and response streaming finish. An authenticated
+owner needs current query access to the branch. Anonymous callers have no private
+query inventory. Two principals can use the same request ID. If an administrator
+sees more than one match, inspection and cancellation return `409` until the request
+includes `?principal=` with the identity from the list. A second active query with
+the same principal and ID returns `409`.
 
 **Task slots.** At most `sparkles serve --max-tasks` background tasks run at once (default
 4, `0` for no limit). Background tasks are compaction, clones, reasoning, full-text and
@@ -11684,6 +11704,20 @@ type FormModel = {
   };
   groups: { iri: string | null; label: string; order: number | null }[];
   fields: FormField[];
+  alternatives?: {
+    kind: "or" | "xone";
+    options: {
+      shape: string;
+      label: string | null;
+      fields: {
+        id: string;
+        common: boolean;
+        widget: string;
+        label: string | null;
+        constraints: FormField["constraints"];
+      }[];
+    }[];
+  }[];
   other: { predicate: string; values: FormValue[] }[];  // triples no field covers
   graph: string | null;             // where new values go, null for the default graph
   closed: boolean;                  // a shape is sh:closed, so other properties violate it
@@ -11741,6 +11775,19 @@ is `or` or `xone`, and each option is `{shape, label, widget, constraints}`. The
 the member's `sh:name`, else the local name of its class, datatype or node kind. Other
 `sh:or` and `sh:xone` constraints stay in `server`.
 
+A node-level `sh:or` or `sh:xone` whose branches describe properties adds an
+entry to `alternatives`. Its `kind` is `or` or `xone`. Each entry in `options` has a
+`shape`, a nullable `label` and `fields`. A field references the model's values by
+`id` and supplies the option's `label`, `widget` and `constraints`. A field with
+`common: true` also has unconditional constraints in the main field list. Submit
+the removals and additions for a switch in one ordinary change. The server checks
+the full shape and the configured write guard decides whether the save commits.
+
+Blank graph names in values, nested anchors and targets use the stored `_:label`.
+Forms display these graphs read-only. A scoped request still selects an IRI or
+`default`. Graph grants permit edits to the selected graph when the caller can
+read and write it. A restricted view withholds validation results.
+
 A predicate path and an inverse path are editable. Sequence, alternative and repetition
 paths are read-only with `reason: "complex-path"` and show no values. A field is also
 read-only when its shape has `dash:readOnly true`, when a protection of the caller's grants
@@ -11777,8 +11824,9 @@ child's `id`. Shared children appear once, and a cycle refers to a child already
 The model admits at most 64 children, 512 field views, 512 anchors and a first-discovery
 depth of 16, and its preparation shares 65,536 units, as
 [the nested form model](specs/U02-shape-driven-forms/SPEC.md#231-nested-read-models-in-the-rust-library)
-describes. Past one of them, and for complex nested paths or blank-named graph contexts,
-the answer is the flat model with `nested: {refused}` set to the reason. A template is the
+describes. Source shape parsing and dataset prefix metadata share that allowance.
+If the model exceeds a limit or encounters a complex nested path, the answer is
+the flat model with `nested: {refused}` set to the reason. A template is the
 empty form of a new child under a field whose `constraints.node` is its `node`, one
 for each distinct set that the root, the children and the templates declare.
 
@@ -14712,6 +14760,11 @@ the tool's HTTP status and `{error, code, hint?}`. The routes need `read` on the
 dataset, they are rate-limited as queries, and they read the `main` branch only, so a
 request for another branch gets `400` with code `invalid-branch`. They exist in builds
 with the `mcp` feature.
+
+The JSON bodies of `/{ds}/check`, `/{ds}/sparql/diagnose` and `/{ds}/ask` accept
+`reasoning` as a boolean or as `materialized`, `demand` or `auto`. The latter two
+accept `reasoningProfile`. The graph groups and facets routes take these controls
+as query parameters, as do SPARQL reads of a graph lens.
 
 **`POST /{ds}/check`** runs `check_query`. With `"terms": true` the answer also lists
 the terms of the query for the question header of the UI.

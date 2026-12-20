@@ -1081,6 +1081,17 @@ ex:Cat rdfs:subClassOf ex:Animal . ex:tom a ex:Cat .
     let dataset = srv.state.get("t").unwrap();
     let mut c = Client::start(srv);
     let q = "SELECT ?x { ?x a ex:Animal }";
+    for mode in ["demand", "auto"] {
+        let args = json!({"query":q, "reasoning":mode, "reasoningProfile":"rdfs-simple"});
+        let checked = c.structured("check_query", args.clone()).await;
+        assert_eq!(checked["ok"], true, "{checked}");
+        let diagnosis = c.structured("why_empty", args).await;
+        assert_eq!(diagnosis["empty"], false, "{diagnosis}");
+    }
+    let asserted = c
+        .structured("why_empty", json!({"query": q, "reasoning":false}))
+        .await;
+    assert_eq!(asserted["empty"], true, "{asserted}");
     let t = c
         .text(
             "sparql_query",

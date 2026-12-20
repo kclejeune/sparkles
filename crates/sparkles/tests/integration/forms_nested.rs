@@ -334,7 +334,7 @@ fn predicate_protections_hide_nested_anchors_in_both_principal_orders() {
 }
 
 #[test]
-fn visible_blank_named_graphs_refuse_instead_of_returning_an_incomplete_model() {
+fn visible_blank_named_graphs_retain_identity_and_respect_grants() {
     use oxrdf::{BlankNode, GraphName, Literal, NamedNode, Quad};
     let (ds, req) = dataset(
         "ex:R sh:targetNode ex:root ; sh:property [ sh:path ex:p ; sh:node ex:S ] . ex:S sh:property [ sh:path ex:name ] .",
@@ -364,14 +364,16 @@ fn visible_blank_named_graphs_refuse_instead_of_returning_an_incomplete_model() 
         Ok(())
     })
     .unwrap();
-    let error = ds
-        .forms()
-        .nested_model(&req, &Default::default())
-        .unwrap_err();
-    assert!(
-        error.to_string().contains("blank-named graph context"),
-        "{error}"
-    );
+    let model = ds.forms().nested_model(&req, &Default::default()).unwrap();
+    let edge = &model.root.fields[0].values[0];
+    let graph = edge.graph.as_deref().unwrap();
+    assert!(graph.starts_with("_:"));
+    assert!(edge.read_only);
+    let child = &model.nested_nodes[0];
+    assert_eq!(child.anchors[0].graph, edge.graph);
+    assert_eq!(child.model.graph, edge.graph);
+    assert_eq!(child.model.fields[0].values[0].graph, edge.graph);
+    assert!(!child.model.editable);
     let restricted = QueryOptions {
         graphs: Some(Arc::new(GraphAccess::graphs(
             Graphs::Only(GraphRule::new(["urn:shapes"], &[])),

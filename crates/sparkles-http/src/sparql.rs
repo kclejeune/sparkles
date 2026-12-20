@@ -421,6 +421,15 @@ async fn run_query_text(
     {
         *algo::probe::current().cancel.lock() = Some(cancel.clone());
     }
+    let id = headers
+        .get(&sparkles_runtime::obs::X_REQUEST_ID)
+        .and_then(|h| h.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(sparkles_runtime::obs::new_request_id);
+    let _cancel_on_drop = st
+        .running
+        .register(&p, &ds, id, _cancel_on_drop)
+        .ok_or_else(|| err(StatusCode::CONFLICT, "request id already running"))?;
     opts.cancel = Some(cancel);
     let limit = asked.result_limit(st.limits.max_result_bytes);
     let formats = negotiation::Formats::new(&params, &headers);

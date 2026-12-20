@@ -1000,12 +1000,12 @@ pub fn tools(cfg: &McpConfig) -> Vec<ToolDef> {
             "check_query",
             "Check a SPARQL query against the schema",
             "Parse a SPARQL query and compare its terms with what your view of the dataset contains, without running it. Reports syntax errors with line and column, unknown predicates and classes (errors, with suggestions from the schema), and warnings for unknown terms, class and predicate mismatches, literals without the usual language tag or datatype, and projected variables the pattern never binds. ok is false only when an issue is an error. Call it before sparql_query when you wrote the query yourself.",
-            input_obj("query")
+            rq(input_obj("query")
                 .with_read_snapshot(cfg)
                 .p("query", query_str().desc("A SPARQL query; the dataset prefixes are predeclared"))
                 .bd("explain", false, "Add the plan's estimated rows and the no-limit and large-estimate warnings of explain_query")
                 .p("maxSuggestions", int_range(0, 10).def(3).desc("Suggestions per issue"))
-                .bd("terms", false, "List every constant IRI of the query with its kind, label, count and whether it occurs"),
+                .bd("terms", false, "List every constant IRI of the query with its kind, label, count and whether it occurs")),
             out_ds_commit("ok issues")
                 .bools("ok")
                 .a(
@@ -1138,9 +1138,9 @@ pub fn tools(cfg: &McpConfig) -> Vec<ToolDef> {
             "why_empty",
             "Explain an empty result",
             "For a query that returned no rows, check each triple pattern alone, then the patterns joined in order with the filters in place, and report the first pattern, join or filter without solutions: its text, whether its constants occur in your view at all, and the check_query issues about them. Each check is an ASK under a tenth of the timeout. Use it after sparql_query returns nothing, then fix the query.",
-            input_obj("query")
+            rq(input_obj("query")
                 .with_read_snapshot(cfg)
-                .p("query", query_str().desc("The SPARQL query that returned no rows; the dataset prefixes are predeclared")),
+                .p("query", query_str().desc("The SPARQL query that returned no rows; the dataset prefixes are predeclared"))),
             why_empty_output(),
         ),
         super::ask::tool_def(cfg),

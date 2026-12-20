@@ -86,7 +86,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "check_query",
-        "f01082db80586ba5293c891f6bf288d9c4e33cbc7e2cf83316db2e1d880051cc",
+        "cad134a6a1030b6911c13a32bfbaf71d793c9b45f2a7e3962c5d8a479a830336",
     ),
     (
         "similar_queries",
@@ -106,7 +106,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "why_empty",
-        "d11b31b09ff61dd48bcf657b8444f9dc23db8ccd4c55df79e3ae6d87bacf3a41",
+        "46594b55995fad0ef77be344c0e126c52771b1e157a03855b63bed8e1a43ba3b",
     ),
     (
         "ask",

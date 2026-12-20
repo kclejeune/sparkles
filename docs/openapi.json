@@ -2070,7 +2070,24 @@
             "type": "string"
           },
           "reasoning": {
-            "type": "boolean"
+            "oneOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "enum": [
+                  "true",
+                  "false",
+                  "materialized",
+                  "demand",
+                  "auto"
+                ],
+                "type": "string"
+              }
+            ]
+          },
+          "reasoningProfile": {
+            "type": "string"
           },
           "reviewPolicy": {
             "description": "A review policy of the dataset's evidence settings. In local answers, the summary reads the claim occurrences about the linked entities with their state under the policy and may cite them in `claimCitations`. In global answers, only community reports built under that policy are selected.",
@@ -5845,6 +5862,9 @@
             "description": "Add the plan's estimated rows and its warnings.",
             "type": "boolean"
           },
+          "maxDerived": {
+            "type": "integer"
+          },
           "maxSuggestions": {
             "description": "Suggestions per issue, 0 to 10. 3 by default.",
             "type": "integer"
@@ -5854,8 +5874,24 @@
             "type": "string"
           },
           "reasoning": {
-            "description": "Include materialized inferences (default: true when the dataset has them).",
-            "type": "boolean"
+            "oneOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "enum": [
+                  "true",
+                  "false",
+                  "materialized",
+                  "demand",
+                  "auto"
+                ],
+                "type": "string"
+              }
+            ]
+          },
+          "reasoningProfile": {
+            "type": "string"
           },
           "terms": {
             "description": "List every constant IRI of the query.",
@@ -8851,13 +8887,32 @@
             "description": "Read the snapshot of this commit.",
             "type": "integer"
           },
+          "maxDerived": {
+            "type": "integer"
+          },
           "query": {
             "description": "The query that returned no rows.",
             "type": "string"
           },
           "reasoning": {
-            "description": "Include materialized inferences (default: true when the dataset has them).",
-            "type": "boolean"
+            "oneOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "enum": [
+                  "true",
+                  "false",
+                  "materialized",
+                  "demand",
+                  "auto"
+                ],
+                "type": "string"
+              }
+            ]
+          },
+          "reasoningProfile": {
+            "type": "string"
           },
           "timeoutSeconds": {
             "description": "At most the server's query timeout. 30 by default.",
@@ -30461,6 +30516,50 @@
         ],
         "type": "object"
       },
+      "RunningQuery": {
+        "description": "One active query.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
+        },
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "elapsedMs": {
+            "type": "integer"
+          },
+          "id": {
+            "description": "The X-Request-Id of the query.",
+            "type": "string"
+          },
+          "principal": {
+            "type": "string"
+          },
+          "startedAt": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "running",
+              "cancelling"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "principal",
+          "dataset",
+          "branch",
+          "startedAt",
+          "elapsedMs",
+          "state"
+        ],
+        "type": "object"
+      },
       "SchedulePreview": {
         "description": "The next runs of a schedule.",
         "externalDocs": {
@@ -44458,6 +44557,79 @@
               "application/json": {
                 "schema": {
                   "properties": {
+                    "alternatives": {
+                      "description": "Node choices refer to the model's fields by id. Common fields also apply outside the choice.",
+                      "items": {
+                        "properties": {
+                          "kind": {
+                            "enum": [
+                              "or",
+                              "xone"
+                            ],
+                            "type": "string"
+                          },
+                          "options": {
+                            "items": {
+                              "properties": {
+                                "fields": {
+                                  "items": {
+                                    "properties": {
+                                      "common": {
+                                        "type": "boolean"
+                                      },
+                                      "constraints": {
+                                        "type": "object"
+                                      },
+                                      "id": {
+                                        "type": "string"
+                                      },
+                                      "label": {
+                                        "type": [
+                                          "string",
+                                          "null"
+                                        ]
+                                      },
+                                      "widget": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "id",
+                                      "common",
+                                      "widget",
+                                      "constraints"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "type": "array"
+                                },
+                                "label": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "shape": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "shape",
+                                "fields"
+                              ],
+                              "type": "object"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "options"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
                     "branch": {
                       "type": "string"
                     },
@@ -44495,7 +44667,7 @@
                       "type": "integer"
                     },
                     "graph": {
-                      "description": "The graph new values go into, `null` for the default graph.",
+                      "description": "The target graph, or `null` for the default graph. A blank graph name starts with `_:` and is read-only.",
                       "type": [
                         "string",
                         "null"
@@ -44617,7 +44789,7 @@
             "$ref": "#/components/parameters/ds"
           },
           {
-            "description": "The form model's branch UUID and head tag. Required with graph. A stale tag returns 412.",
+            "description": "The form model's branch UUID and head tag. Required with graph and optional otherwise. A stale tag returns 412.",
             "in": "header",
             "name": "If-Match",
             "schema": {
@@ -44898,7 +45070,7 @@
             "$ref": "#/components/parameters/ds"
           },
           {
-            "description": "The form model's branch UUID and head tag. Required with graph. A stale tag returns 412.",
+            "description": "The form model's branch UUID and head tag. Required with graph and optional otherwise. A stale tag returns 412.",
             "in": "header",
             "name": "If-Match",
             "schema": {
@@ -46150,7 +46322,13 @@
             "$ref": "#/components/parameters/timeout"
           },
           {
-            "$ref": "#/components/parameters/reasoning"
+            "$ref": "#/components/parameters/queryReasoningCompat"
+          },
+          {
+            "$ref": "#/components/parameters/reasoningProfile"
+          },
+          {
+            "$ref": "#/components/parameters/maxDerived"
           }
         ],
         "requestBody": {
@@ -46312,7 +46490,13 @@
             "$ref": "#/components/parameters/timeout"
           },
           {
-            "$ref": "#/components/parameters/reasoning"
+            "$ref": "#/components/parameters/queryReasoningCompat"
+          },
+          {
+            "$ref": "#/components/parameters/reasoningProfile"
+          },
+          {
+            "$ref": "#/components/parameters/maxDerived"
           }
         ],
         "requestBody": {
@@ -66968,6 +67152,214 @@
           "Branches"
         ],
         "x-sparkles-permission": "read"
+      }
+    },
+    "/$/running": {
+      "get": {
+        "description": "Lists the caller's active queries. Server administrators see all active queries. Query text and bindings are omitted.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
+        },
+        "operationId": "listRunningQueries",
+        "parameters": [
+          {
+            "description": "Restrict the list to this dataset.",
+            "in": "query",
+            "name": "dataset",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RunningQuery"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Active queries."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "List running queries",
+        "tags": [
+          "Tasks"
+        ],
+        "x-sparkles-permission": "any caller"
+      }
+    },
+    "/$/running/{id}": {
+      "delete": {
+        "description": "The owner or a server administrator can request cancellation. Other callers receive 404.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
+        },
+        "operationId": "cancelRunningQuery",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "Disambiguate an id reused by several principals.",
+            "in": "query",
+            "name": "principal",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunningQuery"
+                }
+              }
+            },
+            "description": "Cancellation requested."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Cancel a running query",
+        "tags": [
+          "Tasks"
+        ],
+        "x-sparkles-permission": "any caller"
+      },
+      "get": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
+        },
+        "operationId": "getRunningQuery",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "Disambiguate an id reused by several principals.",
+            "in": "query",
+            "name": "principal",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunningQuery"
+                }
+              }
+            },
+            "description": "The active query."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Inspect a running query",
+        "tags": [
+          "Tasks"
+        ],
+        "x-sparkles-permission": "any caller"
       }
     },
     "/$/schema/{ds}": {

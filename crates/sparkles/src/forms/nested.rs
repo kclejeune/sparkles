@@ -131,7 +131,7 @@ impl Forms {
     ///
     /// All expansions share one preparation allowance and cancellation/deadline.
     /// Refusal discards the whole result. Physical reads and masks use the same
-    /// request budget. Shape parsing and source metadata remain separate.
+    /// request budget, including source shape compilation and prefix metadata.
     pub fn nested_model(&self, req: &FormRequest, opts: &QueryOptions) -> Result<NestedFormModel> {
         let preparation = Preparation::of(opts);
         let built = self.prepare_model(req, opts, Some(preparation))?;
@@ -496,7 +496,7 @@ impl Built {
             return Ok(());
         }
         self.limits.unit()?;
-        for (prefix, iri) in &self.prefixes {
+        for (prefix, iri) in self.prefixes.iter() {
             self.limits.lexical(prefix)?;
             self.limits.lexical(iri)?;
         }
@@ -600,10 +600,6 @@ impl Built {
         self.limits.retained_term(focus)?;
         for _ in shapes {
             self.limits.unit()?;
-        }
-        for (prefix, iri) in &self.prefixes {
-            self.limits.lexical(prefix)?;
-            self.limits.lexical(iri)?;
         }
         if let Some(lang) = &self.lang {
             self.limits.lexical(lang)?;

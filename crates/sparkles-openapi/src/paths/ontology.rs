@@ -866,8 +866,22 @@ pub(super) fn forms(p: &mut Paths) {
                 *"shapes": any_obj() => "`{source, nodeShapes, missing?, unknownHints}`.",
                 *"groups": array(any_obj().desc("`{iri, label, order}`.")),
                 *"fields": array(any_obj().desc("`{id, path, inverse, editable, reason?, label, description?, group, order, widget, editor?, viewer?, constraints, sources, values}`, where each value is `{term, graph, label?, readOnly?, items?}` and `items` lists the members of a list field's `rdf:List`. `constraints.list` holds a list field's lengths and member constraints, and `constraints.or` the options of `sh:or` or `sh:xone` over value shapes.")),
+                "alternatives": array(obj_schema! {
+                    *"kind": string_enum(&["or", "xone"]),
+                    *"options": array(obj_schema! {
+                        *"shape": string(),
+                        "label": nullable("string"),
+                        *"fields": array(obj_schema! {
+                            *"id": string(),
+                            *"common": boolean(),
+                            *"widget": string(),
+                            "label": nullable("string"),
+                            *"constraints": any_obj(),
+                        }),
+                    }),
+                }) => "Node choices refer to the model's fields by id. Common fields also apply outside the choice.",
                 *"other": array(any_obj().desc("`{predicate, values}`.")),
-                *"graph": nullable("string") => "The graph new values go into, `null` for the default graph.",
+                *"graph": nullable("string") => "The target graph, or `null` for the default graph. A blank graph name starts with `_:` and is read-only.",
                 *"closed": boolean(),
                 *"save": any_obj() => "`{to, branch, exists, mainProtected}`: `to` is `main` or `branch`.",
                 "guard": nullable("object") => "`{language, mode}` of the write guard.",
@@ -884,7 +898,7 @@ pub(super) fn forms(p: &mut Paths) {
 
         POST "/$/forms/{ds}/check" => "checkForm", "Check a form's changes"
             .doc("Turns the changes, with those of nested children, into the quads one update deletes and inserts, runs it as a dry run and validates the nodes it touches at the state it would make against the form's shapes, whether or not the dataset has a guard. The answer is `200` with the write preview, the update, the fields another commit changed since the form loaded them (`conflicts`, which a save would refuse), and the validation results, each with the `field` it belongs to or `null`. A check of a session branch that does not exist yet previews its first commit on `main`'s head, which `main`'s protection does not refuse. A caller whose view hides part of the data gets no validation (`withheld`), as the validation routes refuse such callers. It needs write on the branch, through the update endpoint.")
-            .hdr_str("If-Match", "The form model's branch UUID and head tag. Required with graph. A stale tag returns 412.")
+            .hdr_str("If-Match", "The form model's branch UUID and head tag. Required with graph and optional otherwise. A stale tag returns 412.")
             .json_inline_body(true, "The changes.", change.clone())
             .ok_inline("The preview and the validation.", obj_schema! {
                 *"branch": string(),
@@ -897,7 +911,7 @@ pub(super) fn forms(p: &mut Paths) {
 
         POST "/$/forms/{ds}/save" => "saveForm", "Save a form's changes"
             .doc("Commits the changes, with those of nested children, as one update with the message, when the stored values of every changed field are still those `expect` names and every stored child still hangs from its parent, compared under the writer lock. Otherwise it answers `409` with code `form-conflict` and the fields with their stored values `now` and nested `node`. The write guard runs as for any write. A save of a form opened on `main` while the `forms` setting sends saves to a branch creates the caller's session branch from `main`'s head when it does not exist.")
-            .hdr_str("If-Match", "The form model's branch UUID and head tag. Required with graph. A stale tag returns 412.")
+            .hdr_str("If-Match", "The form model's branch UUID and head tag. Required with graph and optional otherwise. A stale tag returns 412.")
             .json_inline_body(true, "The changes.", change)
             .ok_inline("The commit receipt.", obj_schema! {
                 *"committed": boolean(),

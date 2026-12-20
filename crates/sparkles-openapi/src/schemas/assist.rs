@@ -217,7 +217,8 @@ fn asking(put: &mut dyn FnMut(&str, J)) {
         "clarification": one_of([closed_schema! { "id": string(), *"value": string() }, string()]) => "The chosen value of a `clarify` event, as `{id, value}` or as the value alone.",
         "at": any() => "A commit or time to read, as for `/{ds}/sparql`.",
         "branch": string(),
-        "reasoning": boolean(),
+        "reasoning": query_mode(),
+        "reasoningProfile": string(),
         "run": boolean() => "Whether to run the checked query. `true` by default.",
         "summary": boolean() => "Whether to summarize the rows. `true` by default when the dataset sends rows.",
         "maxRows": int() => "The rows returned in `result`, 1000 by default.",
@@ -364,6 +365,21 @@ fn read_args() -> J {
     }
 }
 
+fn query_mode() -> J {
+    one_of([
+        boolean(),
+        string_enum(&["true", "false", "materialized", "demand", "auto"]),
+    ])
+}
+
+fn query_read_args() -> J {
+    let mut args = read_args();
+    args["reasoning"] = query_mode();
+    args["reasoningProfile"] = string();
+    args["maxDerived"] = int();
+    args
+}
+
 fn tools(put: &mut dyn FnMut(&str, J)) {
     let a = "checking-and-explaining-queries";
     let issue = obj_schema! {
@@ -376,7 +392,7 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
         "suggestions": array(obj_schema! { *"term": string(), "label": string(), *"count": int(), *"why": string() }),
     };
     put_closed! { put, "CheckRequest", "The arguments of `check_query` without `dataset`.", a => {
-        ..read_args(),
+        ..query_read_args(),
         *"query": string() => "A SPARQL query. The dataset's prefixes are predeclared.",
         "explain": boolean() => "Add the plan's estimated rows and its warnings.",
         "maxSuggestions": int() => "Suggestions per issue, 0 to 10. 3 by default.",
@@ -400,7 +416,7 @@ fn tools(put: &mut dyn FnMut(&str, J)) {
         *"prefixes": any_object("The prefixes the compact terms use."),
     }};
     put_closed! { put, "DiagnoseRequest", "The arguments of `why_empty` without `dataset`.", a => {
-        ..read_args(),
+        ..query_read_args(),
         *"query": string() => "The query that returned no rows.",
     }};
     let step = obj_schema! {

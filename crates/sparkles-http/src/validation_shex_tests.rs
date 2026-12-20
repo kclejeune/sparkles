@@ -504,6 +504,22 @@ async fn combined_guards_return_ordered_reports_and_keep_both_validation_routes(
     let r = put_config(&app, &conf).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["config"]["guards"][0]["language"], "shex");
+    let mut edited = conf.clone();
+    edited["guards"][1]["baseline"] = json!("grandfather");
+    let r = put_config(&app, &edited).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let status = get(&app, "/$/validation/v").await.json();
+    let guards = &status["config"]["guards"];
+    assert_eq!(guards[0]["mode"], "warn");
+    assert_ne!(guards[0]["baseline"], "grandfather");
+    assert_eq!(guards[0]["schema"]["inline"], SCHEMA);
+    assert_eq!(guards[1]["mode"], "reject");
+    assert_eq!(guards[1]["baseline"], "grandfather");
+    assert_eq!(
+        guards[1]["shapes"]["inline"],
+        conf["guards"][1]["shapes"]["inline"]
+    );
+    assert_eq!(put_config(&app, &conf).await.status, StatusCode::OK);
 
     let r = send(
         &app,

@@ -2081,3 +2081,48 @@ ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
         .await;
     }
 }
+
+#[cfg(feature = "shacl")]
+#[tokio::test]
+async fn focused_preview_reports_all_remaining_findings_before_rollback() {
+    let s = server();
+    let shapes = r#"@prefix sh: <http://www.w3.org/ns/shacl#> .
+        <urn:Person> sh:targetClass <urn:C> ;
+            sh:property [ sh:path <urn:name> ; sh:minCount 1 ],
+                        [ sh:path <urn:email> ; sh:minCount 1 ] ."#;
+    let cfg = json!({"mode":"warn", "shapes":{"inline":shapes}});
+    let r = call(
+        &s.app,
+        "PUT",
+        "/$/validation/d",
+        &[("content-type", "application/json")],
+        &cfg.to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let before = s.head();
+    let preview = json!({"previewUpdate":r#"INSERT DATA { <urn:a> a <urn:C> ; <urn:name> "A" . <urn:b> a <urn:C> }"#,
+        "focus":["<urn:a>", "<urn:b>"]});
+    let r = call(
+        &s.app,
+        "POST",
+        "/d/update",
+        &[("content-type", UPDATE_PREVIEW)],
+        &preview.to_string(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    let report = &j["validation"]["focused"];
+    assert_eq!(report["nodes"].as_array().unwrap().len(), 2);
+    let results = report["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3, "{j}");
+    assert_eq!(
+        results
+            .iter()
+            .filter(|v| v["focusNode"]["value"] == "urn:a")
+            .count(),
+        1
+    );
+    assert_eq!(before, s.head());
+}

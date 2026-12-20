@@ -3488,6 +3488,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/running": {
+        parameters: EmptyParameters;
+        /**
+         * List running queries
+         * @description Lists the caller's active queries. Server administrators see all active queries. Query text and bindings are omitted.
+         */
+        get: operations["listRunningQueries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/running/{id}": {
+        parameters: EmptyParameters;
+        /** Inspect a running query */
+        get: operations["getRunningQuery"];
+        put?: never;
+        post?: never;
+        /**
+         * Cancel a running query
+         * @description The owner or a server administrator can request cancellation. Other callers receive 404.
+         */
+        delete: operations["cancelRunningQuery"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/schema/{ds}": {
         parameters: EmptyParameters;
         /**
@@ -5440,7 +5471,8 @@ export interface components {
             query?: string;
             /** @description At most 2000 characters. */
             question: string;
-            reasoning?: boolean;
+            reasoning?: boolean | ("true" | "false" | "materialized" | "demand" | "auto");
+            reasoningProfile?: string;
             /** @description A review policy of the dataset's evidence settings. In local answers, the summary reads the claim occurrences about the linked entities with their state under the policy and may cite them in `claimCitations`. In global answers, only community reports built under that policy are selected. */
             reviewPolicy?: string;
             /** @description Hide the agent memory graphs of the dataset from the query, and use only reviewed community reports. */
@@ -6536,12 +6568,13 @@ export interface components {
             atCommit?: number;
             /** @description Add the plan's estimated rows and its warnings. */
             explain?: boolean;
+            maxDerived?: number;
             /** @description Suggestions per issue, 0 to 10. 3 by default. */
             maxSuggestions?: number;
             /** @description A SPARQL query. The dataset's prefixes are predeclared. */
             query: string;
-            /** @description Include materialized inferences (default: true when the dataset has them). */
-            reasoning?: boolean;
+            reasoning?: boolean | ("true" | "false" | "materialized" | "demand" | "auto");
+            reasoningProfile?: string;
             /** @description List every constant IRI of the query. */
             terms?: boolean;
             /** @description At most the server's query timeout. 30 by default. */
@@ -7387,10 +7420,11 @@ export interface components {
             at?: number | string;
             /** @description Read the snapshot of this commit. */
             atCommit?: number;
+            maxDerived?: number;
             /** @description The query that returned no rows. */
             query: string;
-            /** @description Include materialized inferences (default: true when the dataset has them). */
-            reasoning?: boolean;
+            reasoning?: boolean | ("true" | "false" | "materialized" | "demand" | "auto");
+            reasoningProfile?: string;
             /** @description At most the server's query timeout. 30 by default. */
             timeoutSeconds?: number;
         };
@@ -14052,6 +14086,18 @@ export interface components {
             /** @enum {string} */
             status: "ok" | "unavailable";
         };
+        /** @description One active query. */
+        RunningQuery: {
+            branch: string;
+            dataset: string;
+            elapsedMs: number;
+            /** @description The X-Request-Id of the query. */
+            id: string;
+            principal: string;
+            startedAt: string;
+            /** @enum {string} */
+            state: "running" | "cancelling";
+        };
         /** @description The next runs of a schedule. */
         SchedulePreview: {
             /** @example at 02:30 every day (Europe/Berlin) */
@@ -19493,6 +19539,22 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        /** @description Node choices refer to the model's fields by id. Common fields also apply outside the choice. */
+                        alternatives?: {
+                            /** @enum {string} */
+                            kind: "or" | "xone";
+                            options: {
+                                fields: {
+                                    common: boolean;
+                                    constraints: Record<string, never>;
+                                    id: string;
+                                    label?: string | null;
+                                    widget: string;
+                                }[];
+                                label?: string | null;
+                                shape: string;
+                            }[];
+                        }[];
                         branch: string;
                         closed: boolean;
                         commit: number;
@@ -19504,7 +19566,7 @@ export interface operations {
                         focus: string | null;
                         /** @enum {integer} */
                         formFormat: 1;
-                        /** @description The graph new values go into, `null` for the default graph. */
+                        /** @description The target graph, or `null` for the default graph. A blank graph name starts with `_:` and is read-only. */
                         graph: string | null;
                         groups: Record<string, never>[];
                         /** @description `{language, mode}` of the write guard. */
@@ -19537,7 +19599,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description The form model's branch UUID and head tag. Required with graph. A stale tag returns 412. */
+                /** @description The form model's branch UUID and head tag. Required with graph and optional otherwise. A stale tag returns 412. */
                 "If-Match"?: string;
             };
             path: {
@@ -19637,7 +19699,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
-                /** @description The form model's branch UUID and head tag. Required with graph. A stale tag returns 412. */
+                /** @description The form model's branch UUID and head tag. Required with graph and optional otherwise. A stale tag returns 412. */
                 "If-Match"?: string;
             };
             path: {
@@ -20177,8 +20239,12 @@ export interface operations {
             query?: {
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
-                reasoning?: components["parameters"]["reasoning"];
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
+                reasoning?: components["parameters"]["queryReasoningCompat"];
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
+                reasoningProfile?: components["parameters"]["reasoningProfile"];
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
+                maxDerived?: components["parameters"]["maxDerived"];
             };
             header?: never;
             path: {
@@ -20237,8 +20303,12 @@ export interface operations {
             query?: {
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
-                reasoning?: components["parameters"]["reasoning"];
+                /** @description Omission inherits the current dataset policy, including on historical reads. `true` or `materialized` reads materialized inferences. `demand` derives facts from rules. `auto` chooses per pattern between materialization and derivation, independently of profile selection and ontology classification. `false` disables materialized inferences and RDFS on read. */
+                reasoning?: components["parameters"]["queryReasoningCompat"];
+                /** @description The rule profile for demand or auto reasoning. Omission inherits the dataset setting, then the last materialization. The profile `auto` selects rules from the visible schema. */
+                reasoningProfile?: components["parameters"]["reasoningProfile"];
+                /** @description A positive fact limit for demand or auto reasoning, capped at the server's `--reason-max-derived`. Omission inherits the configured budget. */
+                maxDerived?: components["parameters"]["maxDerived"];
             };
             header?: never;
             path: {
@@ -28835,6 +28905,94 @@ export interface operations {
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["Unprocessable"];
             507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listRunningQueries: {
+        parameters: {
+            query?: {
+                /** @description Restrict the list to this dataset. */
+                dataset?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active queries. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunningQuery"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getRunningQuery: {
+        parameters: {
+            query?: {
+                /** @description Disambiguate an id reused by several principals. */
+                principal?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The active query. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunningQuery"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    cancelRunningQuery: {
+        parameters: {
+            query?: {
+                /** @description Disambiguate an id reused by several principals. */
+                principal?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancellation requested. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunningQuery"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             default: components["responses"]["Error"];
         };
     };
