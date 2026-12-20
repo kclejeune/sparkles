@@ -6,6 +6,7 @@
 //! (`Planner::subst`), so blank node focus nodes work too. `$PATH` is replaced
 //! textually with the SPARQL form of the shape's path before parsing.
 
+use crate::constraints::Charge;
 use crate::nodeexpr::Expr;
 use crate::path::{PropertyPath, append_checked};
 use crate::shapes::{Constraint, G, ShapeId, Shapes};
@@ -13,7 +14,7 @@ use crate::validate::{Engine, Out, RPath};
 use crate::vocab::{owl, sh};
 use anyhow::{Context as _, Result, anyhow, bail};
 use oxrdf::vocab::xsd;
-use oxrdf::{Literal, NamedNode, NamedNodeRef, Term, TermRef};
+use oxrdf::{Literal, NamedNode, NamedNodeRef, NamedOrBlankNodeRef, Term, TermRef};
 use rustc_hash::FxHashSet;
 use spargebra::Query;
 use spargebra::algebra::GraphPattern;
@@ -92,25 +93,61 @@ pub(crate) fn prefixes(
     node: &Term,
     deadline: Option<Instant>,
 ) -> Result<Vec<(String, String)>> {
+    let Some(node) = crate::shapes::as_subject(node) else {
+        return Ok(Vec::new());
+    };
+    prefixes_with(g, node, deadline, &|_| Ok(()))
+}
+
+fn subject_ref(value: TermRef<'_>) -> Option<NamedOrBlankNodeRef<'_>> {
+    match value {
+        TermRef::NamedNode(n) => Some(n.into()),
+        TermRef::BlankNode(b) => Some(b.into()),
+        _ => None,
+    }
+}
+
+// Traverse borrowed references. A shared declaration can be reached by many
+// validators, each of which retains its own prefix strings.
+fn prefixes_with(
+    g: &G<'_>,
+    node: NamedOrBlankNodeRef<'_>,
+    deadline: Option<Instant>,
+    admit: &Charge<'_>,
+) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     let mut seen = FxHashSet::default();
-    let mut stack = g.objects_until(node, sh::PREFIXES, deadline)?;
-    while let Some(p) = stack.pop() {
-        crate::data::check_deadline(deadline)?;
-        if !seen.insert(p.clone()) {
-            continue;
-        }
-        for d in g.values_until(&p, sh::DECLARE, deadline) {
-            let d = d?;
-            if let (Some(pre), Some(ns)) = (g.object(&d, sh::PREFIX), g.object(&d, sh::NAMESPACE))
-                && let (Some(pre), Some(ns)) = (literal_text(&pre), literal_text(&ns))
-            {
-                out.push((pre.to_string(), ns.to_string()));
+    let mut stack = Vec::new();
+    let enqueue = |stack: &mut Vec<_>, node, predicate| -> Result<()> {
+        for value in g.g.objects_for_subject_predicate(node, predicate) {
+            crate::data::check_deadline(deadline)?;
+            if let Some(subject) = subject_ref(value) {
+                admit((4 * size_of::<NamedOrBlankNodeRef<'_>>()) as u64)?;
+                stack.push(subject);
             }
         }
-        for import in g.values_until(&p, owl::IMPORTS, deadline) {
-            stack.push(import?);
+        Ok(())
+    };
+    enqueue(&mut stack, node, sh::PREFIXES)?;
+    while let Some(p) = stack.pop() {
+        crate::data::check_deadline(deadline)?;
+        if !seen.insert(p) {
+            continue;
         }
+        for declaration in g.g.objects_for_subject_predicate(p, sh::DECLARE) {
+            crate::data::check_deadline(deadline)?;
+            let Some(d) = subject_ref(declaration) else {
+                continue;
+            };
+            if let (Some(TermRef::Literal(pre)), Some(TermRef::Literal(ns))) = (
+                g.g.object_for_subject_predicate(d, sh::PREFIX),
+                g.g.object_for_subject_predicate(d, sh::NAMESPACE),
+            ) {
+                admit((4 * size_of::<String>() + pre.value().len() + ns.value().len()) as u64)?;
+                out.push((pre.value().to_owned(), ns.value().to_owned()));
+            }
+        }
+        enqueue(&mut stack, p, owl::IMPORTS)?;
     }
     Ok(out)
 }
@@ -141,7 +178,7 @@ fn substitute_path_with(
     text: &str,
     path: Option<&PropertyPath>,
     deadline: Option<Instant>,
-    admit: &crate::constraints::Charge<'_>,
+    admit: &Charge<'_>,
 ) -> Result<String> {
     admit(text.len() as u64)?;
     let check = || crate::data::check_deadline(deadline);
@@ -449,9 +486,29 @@ pub(crate) fn parse(
     prefixes: &[(String, String)],
     prebound: &[String],
 ) -> Result<Query> {
-    let q = parse_query(text, None, prefixes)
-        .map_err(|e| anyhow!("{e}"))
-        .with_context(|| format!("invalid SHACL-SPARQL query:\n{text}"))?;
+    parse_with(text, prefixes, prebound, None)
+}
+
+fn parse_with(
+    text: &str,
+    prefixes: &[(String, String)],
+    prebound: &[String],
+    charge: Option<&Charge<'_>>,
+) -> Result<Query> {
+    let q = if let Some(admit) = charge {
+        // Reserve the usual plan estimate and cap cumulative IRI expansion
+        // at that reservation. The parser also copies the supplied prefix map.
+        let bytes = text.len().saturating_mul(8).max(crate::rules::PARSED_QUERY);
+        admit(bytes as u64)?;
+        for (name, namespace) in prefixes {
+            admit((4 * size_of::<String>() + name.len() + namespace.len()) as u64)?;
+        }
+        sparkles_core::sparql::parse_query_with_max_resolved_iri_bytes(text, None, prefixes, bytes)
+    } else {
+        parse_query(text, None, prefixes)
+    }
+    .map_err(|e| anyhow!("{e}"))
+    .with_context(|| format!("invalid SHACL-SPARQL query:\n{text}"))?;
     check_pattern(query_pattern(&q), Some(prebound))?;
     Ok(q)
 }
@@ -509,20 +566,46 @@ fn local_name(iri: &str) -> &str {
     &iri[i..]
 }
 
-fn parse_validator(g: &G<'_>, node: &Term, deadline: Option<Instant>) -> Result<Option<Validator>> {
-    let (ask, query) = match (g.object(node, sh::ASK), g.object(node, sh::SELECT)) {
+fn component_messages(
+    g: &G<'_>,
+    node: NamedOrBlankNodeRef<'_>,
+    deadline: Option<Instant>,
+    admit: &Charge<'_>,
+) -> Result<Vec<Literal>> {
+    let mut messages = Vec::new();
+    for value in g.g.objects_for_subject_predicate(node, sh::MESSAGE) {
+        crate::data::check_deadline(deadline)?;
+        if let TermRef::Literal(message) = value {
+            admit((2 * size_of::<Literal>() + binding_payload(value)) as u64)?;
+            messages.push(message.into_owned());
+        }
+    }
+    Ok(messages)
+}
+
+fn parse_validator(
+    g: &G<'_>,
+    node: NamedOrBlankNodeRef<'_>,
+    deadline: Option<Instant>,
+    admit: &Charge<'_>,
+) -> Result<Option<Validator>> {
+    let (ask, query) = match (
+        g.g.object_for_subject_predicate(node, sh::ASK),
+        g.g.object_for_subject_predicate(node, sh::SELECT),
+    ) {
         (Some(a), _) => (true, a),
         (None, Some(s)) => (false, s),
         _ => return Ok(None),
     };
-    let Some(text) = literal_text(&query) else {
+    let TermRef::Literal(text) = query else {
         return Ok(None);
     };
+    admit(text.value().len() as u64)?;
     Ok(Some(Validator {
         ask,
-        text: text.to_owned(),
-        prefixes: prefixes(g, node, deadline)?,
-        messages: g.literals_until(node, sh::MESSAGE, deadline)?,
+        text: text.value().to_owned(),
+        prefixes: prefixes_with(g, node, deadline, admit)?,
+        messages: component_messages(g, node, deadline, admit)?,
     }))
 }
 
@@ -530,54 +613,70 @@ fn parse_validator(g: &G<'_>, node: &Term, deadline: Option<Instant>) -> Result<
 pub(crate) fn parse_components(
     g: &G<'_>,
     deadline: Option<Instant>,
+    charge: Option<&Charge<'_>>,
 ) -> Result<Vec<Arc<SparqlComponent>>> {
+    let admit = charge.unwrap_or(&|_| Ok(()));
     let mut out = Vec::new();
-    let mut cands: Vec<Term> = Vec::new();
     let mut seen = FxHashSet::default();
     for t in g.g.triples_for_predicate(sh::PARAMETER) {
         crate::data::check_deadline(deadline)?;
-        if seen.insert(t.subject) {
-            cands.push(Term::from(t.subject.into_owned()));
-        }
-    }
-    for c in cands {
-        crate::data::check_deadline(deadline)?;
-        let Term::NamedNode(iri) = &c else { continue };
-        if iri.as_str().starts_with(crate::vocab::SH_NS)
-            || !g.is_instance_until(&c, sh::CONSTRAINT_COMPONENT, deadline)?
-        {
+        let NamedOrBlankNodeRef::NamedNode(iri) = t.subject else {
+            continue;
+        };
+        if iri.as_str().starts_with(crate::vocab::SH_NS) || seen.contains(&iri) {
             continue;
         }
+        admit((4 * size_of::<NamedNodeRef<'_>>() + iri.as_str().len()) as u64)?;
+        seen.insert(iri);
+        let c = Term::NamedNode(iri.into_owned());
+        if !g.is_instance_until(&c, sh::CONSTRAINT_COMPONENT, deadline)? {
+            continue;
+        }
+        admit((size_of::<SparqlComponent>() + 4 * size_of::<usize>()) as u64)?;
         let mut params = Vec::new();
-        for p in g.values_until(&c, sh::PARAMETER, deadline) {
-            let p = p?;
-            let Some(Term::NamedNode(path)) = g.object(&p, sh::PATH) else {
-                bail!("parameter {p} of {c} has no IRI sh:path");
+        for p in g.g.objects_for_subject_predicate(iri, sh::PARAMETER) {
+            crate::data::check_deadline(deadline)?;
+            let invalid_path = || anyhow!("parameter {p} of {c} has no IRI sh:path");
+            let parameter = subject_ref(p).ok_or_else(invalid_path)?;
+            let Some(TermRef::NamedNode(path)) =
+                g.g.object_for_subject_predicate(parameter, sh::PATH)
+            else {
+                return Err(invalid_path());
             };
             let mut optional = false;
-            for value in g.values_until(&p, sh::OPTIONAL, deadline) {
-                if literal_text(&value?) == Some("true") {
+            for value in g.g.objects_for_subject_predicate(parameter, sh::OPTIONAL) {
+                crate::data::check_deadline(deadline)?;
+                if matches!(value, TermRef::Literal(l) if l.value() == "true") {
                     optional = true;
                     break;
                 }
             }
+            let var = local_name(path.as_str());
+            admit((2 * size_of::<Parameter>() + var.len() + path.as_str().len()) as u64)?;
             params.push(Parameter {
-                var: local_name(path.as_str()).to_string(),
-                path,
+                var: var.to_owned(),
+                path: path.into_owned(),
                 optional,
             });
         }
-        let validator = |p| match g.object(&c, p) {
-            Some(node) => parse_validator(g, &node, deadline),
+        let validator = |p| match g
+            .g
+            .object_for_subject_predicate(iri, p)
+            .and_then(subject_ref)
+        {
+            Some(node) => parse_validator(g, node, deadline, admit),
             None => Ok(None),
         };
+        let Term::NamedNode(component) = c else {
+            unreachable!()
+        };
         out.push(Arc::new(SparqlComponent {
-            iri: iri.clone(),
+            iri: component,
             params,
             validator: validator(sh::VALIDATOR)?,
             node_validator: validator(sh::NODE_VALIDATOR)?,
             property_validator: validator(sh::PROPERTY_VALIDATOR)?,
-            messages: g.literals_until(&c, sh::MESSAGE, deadline)?,
+            messages: component_messages(g, iri.into(), deadline, admit)?,
         }));
     }
     Ok(out)
@@ -638,7 +737,7 @@ impl SparqlComponent {
         node: &Term,
         path: Option<&PropertyPath>,
         deadline: Option<Instant>,
-        charge: Option<&crate::constraints::Charge<'_>>,
+        charge: Option<&Charge<'_>>,
     ) -> Result<Vec<ComponentConstraint>> {
         let admit = charge.unwrap_or(&|_| Ok(()));
         // Retain one axis per parameter, never the intermediate products. The
@@ -684,9 +783,7 @@ impl SparqlComponent {
         }
         crate::data::check_deadline(deadline)?;
         let text = substitute_path_with(&validator.text, path, deadline, admit)?;
-        // Match the query estimate used for compiled SHACL rules.
-        admit(text.len().saturating_mul(8).max(crate::rules::PARSED_QUERY) as u64)?;
-        let parsed = parse(&text, &validator.prefixes, &prebound);
+        let parsed = parse_with(&text, &validator.prefixes, &prebound, charge);
         crate::data::check_deadline(deadline)?;
         let parsed = Arc::new(parsed.with_context(|| format!("validator of {}", self.iri))?);
         let messages = if validator.messages.is_empty() {

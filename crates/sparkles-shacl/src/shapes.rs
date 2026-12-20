@@ -1011,7 +1011,7 @@ impl<'g> Parser<'g> {
             }
             crate::sparql::check_gate_declarations(&self.g, self.deadline)?;
         }
-        self.components = crate::sparql::parse_components(&self.g, self.deadline)?;
+        self.components = crate::sparql::parse_components(&self.g, self.deadline, self.charge)?;
         self.check_deadline()?;
         self.parse_functions()?;
         self.check_deadline()?;
