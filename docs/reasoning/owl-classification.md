@@ -71,8 +71,27 @@ Large ontologies run as durable `classify` server jobs with lease renewal, and `
 Sparkles pairs interactive Manchester DL Query evaluation with single-process ROBOT-compatible release pipelines.
 
 - `ds.ontology().dl_query()`, `POST /$/ontology/{ds}/dl-query`, `sparkles ontology dl-query`, bindings, and MCP `ontology_dl_query` answer Manchester, functional, and JSON class expressions with equivalents, direct or inferred superclasses and subclasses, and instances. OWL 2 EL expressions saturate incrementally against kept taxonomies, while non-EL expressions fall back to demand OWL 2 RL over an in-memory copy unless `elOnly` is set.
-- `sparkles ontology reason`, `reduce`, `relax`, and `materialize` mirror ROBOT 1.9.11 flags, exit codes, and in-process chaining over `--input` files or `--loc` stores, writing `.ofn`, `.owx`, `.omn`, `.obo`, `.json`, `.owl`, `.ttl`, or `.nt` (optionally gzipped). `--reasoner ELK` runs EL rules alone, while `--reasoner hermit` or `jfact` enables strict completeness by default.
+- `sparkles ontology reason`, `reduce`, `relax`, and `materialize` mirror ROBOT 1.9.11 flags, exit codes, and in-process chaining over `--input` files, `--loc` stores or `--server` datasets, writing `.ofn`, `.owx`, `.omn`, `.obo`, `.json`, `.owl`, `.ttl`, or `.nt` (optionally gzipped). `--reasoner ELK` runs EL rules alone, while `--reasoner hermit` or `jfact` enables strict completeness by default.
 - `/ui/workbench/ontology` combines asserted and inferred trees, Manchester frames, DL Query, diff previews, and session branches ([Ontology workbench](../visualization/ontology-workbench.md#ontology-editor)).
+
+A chain reads a server dataset with `--server URL --dataset NAME` on its first
+command. It pages the structural axioms with assertions, checking the dataset,
+branch, commit, import targets and storage generation on every page.
+Compaction can reorder assertions, so a generation change stops the chain
+before write-back. Retry the chain from the start. The first JSON page reports
+unmapped triples, including assertions, so strict mode rejects the same
+incomplete input as a local read. The chain runs locally and `--output` writes
+local files. The first command can also specify `--write-back`. After every step
+succeeds, Sparkles sends the final added and removed axioms to the ontology
+edit endpoint in one request with the original `If-Match` validator. An unchanged
+result sends no edit. A stale head, changed import map, header replacement
+or oversized edit prevents publication. If the server reports a missing
+removal or a different removal count, the command fails after the edit.
+Inspect the dataset before retrying.
+
+```sh
+sparkles ontology reason --server http://localhost:3030 --dataset vocab --write-back relax reduce --output release.ofn
+```
 
 ```sh
 curl -X POST http://localhost:3030/$/ontology/ds/dl-query \

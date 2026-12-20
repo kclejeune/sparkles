@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Wave F
+
+- Git sync supports exclusive per-dataset repository roots, limits new webhook
+  deliveries per remote and keeps the newest queued delivery for each ref.
+  Imports compare graphs incrementally, and fast-forward checks fold repeated
+  changes by key. Clones and restores can start tracking with an empty Git
+  base. Remote configuration remains local to the deployment (1601–1604).
+- ROBOT-compatible ontology chains read server datasets with assertions. An
+  optional `--write-back` applies the final axiom difference in a single
+  conditional edit (685).
+
 ### Wave E
 
 All twelve Wave E implementation workstreams (`E1` Part 1 through `E12`) have

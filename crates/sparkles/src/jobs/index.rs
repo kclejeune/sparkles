@@ -37,6 +37,9 @@ pub(super) struct Index {
     reconciled: Option<Instant>,
     entries: HashMap<Uuid, Entry>,
     pub newest: BTreeSet<Order>,
+    // Queued-only scans (notably webhook coalescing) must not walk
+    // retained terminal runs, retry waits or active leases.
+    pub queued: BTreeSet<Order>,
     ready: HashMap<String, BTreeSet<Order>>,
     delayed: BTreeSet<(i64, Uuid)>,
     retry_deadlines: BTreeSet<(i64, Uuid)>,
@@ -63,6 +66,9 @@ impl Index {
         }
         let order = (old.seq, id);
         self.newest.remove(&order);
+        if old.state == State::Queued {
+            self.queued.remove(&order);
+        }
         let counts = self.counts.get_mut(&old.principal).unwrap();
         counts.retained -= 1;
         match old.state {
@@ -106,6 +112,9 @@ impl Index {
         }
         let order = (run.submitted_seq, id);
         self.newest.insert(order);
+        if run.state == State::Queued {
+            self.queued.insert(order);
+        }
         let counts = self.counts.entry(run.principal.clone()).or_default();
         counts.retained += 1;
         let due = run.terminal_ms.or(run.next_eligible_ms).unwrap_or(i64::MIN);

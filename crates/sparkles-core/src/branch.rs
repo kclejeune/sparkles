@@ -383,9 +383,8 @@ pub struct MergeOptions {
     /// read. Otherwise the changes of both chains since the commit they share are read
     /// as stored keys, even for a merge with nothing new, which holds about the keys of
     /// the two chains' largest states, added together. Where the change log supplies an
-    /// interval that the generations no longer hold, the read buffers one entry per
-    /// logged change of that interval, so a history with much churn costs memory in
-    /// proportion to it. It cannot be combined with `squash` or `replay`.
+    /// interval that the generations no longer hold, the read folds opposite changes to the same key
+    /// during the scan. It cannot be combined with `squash` or `replay`.
     pub require_unchanged_target: bool,
     /// apply the source's changes as one commit that records no second parent, so the
     /// target does not descend from the source afterwards

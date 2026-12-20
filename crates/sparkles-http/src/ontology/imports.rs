@@ -153,7 +153,7 @@ fn write_map(st: &AppState, ds: &Arc<Dataset>, m: &MapFile) -> anyhow::Result<()
 }
 
 /// The import-map lock of a dataset (by its main dataset's name).
-fn lock(ds: &Arc<Dataset>) -> Arc<parking_lot::Mutex<()>> {
+pub(super) fn lock(ds: &Arc<Dataset>) -> Arc<parking_lot::Mutex<()>> {
     static LOCKS: LazyLock<parking_lot::Mutex<HashMap<String, Arc<parking_lot::Mutex<()>>>>> =
         LazyLock::new(Default::default);
     LOCKS

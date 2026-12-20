@@ -440,6 +440,39 @@ pub(crate) fn visible_key(
     }
 }
 
+/// Provisional change-log toggles. The admission callback reserves a peak
+/// and cannot refund. Reuse both vacant slots and released key payload credit.
+#[derive(Default)]
+struct LogStaging {
+    keys: FxHashMap<QuadKey, bool>,
+    peak_slots: usize,
+    live_bytes: usize,
+    peak_bytes: usize,
+}
+
+impl LogStaging {
+    fn toggle(&mut self, k: &QuadKey, added: bool, net: &Net<'_>) -> Result<()> {
+        let bytes = k.iter().map(|part| part.len()).sum::<usize>();
+        if self.keys.remove(k).is_some() {
+            self.live_bytes -= bytes;
+            return Ok(());
+        }
+        let slots = self.keys.len() + 1;
+        let live = self.live_bytes + bytes;
+        net.grow(
+            256 * slots.saturating_sub(self.peak_slots) + live.saturating_sub(self.peak_bytes),
+        )?;
+        self.peak_slots = self.peak_slots.max(slots);
+        self.peak_bytes = self.peak_bytes.max(live);
+        self.live_bytes = live;
+        self.keys.insert(k.clone(), added);
+        if slots & 0xFFFF == 0 {
+            net.opts.over(slots as u64)?;
+        }
+        Ok(())
+    }
+}
+
 impl Net<'_> {
     fn grow(&self, bytes: usize) -> Result<()> {
         self.grow_u64(bytes as u64)
@@ -3560,7 +3593,12 @@ impl Store {
         if let Some(g) = &o.graph {
             filter.keys[0] = Some(vec![graph_key(g)]);
         }
-        let mut found: Vec<(QuadKey, bool)> = Vec::new();
+        // A complete interval alternates adds and removes for each stored key.
+        // Fold while scanning, but keep the result private until we know there
+        // are no gaps. A partial interval need not alternate and must leave
+        // the fallback comparison's Net untouched.
+        let mut found = LogStaging::default();
+        let mut changes = 0u64;
         let mut n = 0u64;
         let mut check = || {
             n += 1;
@@ -3578,19 +3616,15 @@ impl Store {
             &mut check,
             None,
             &mut |_, add, k| {
-                net.grow(160 + k.iter().map(|key| key.len()).sum::<usize>())?;
-                found.push((k.clone(), add));
-                if found.len() & 0xFFFF == 0 {
-                    o.over(found.len() as u64)?;
-                }
+                changes += 1;
+                found.toggle(k, add, net)?;
                 Ok(true)
             },
         )?;
         if !holes.is_empty() {
             return Ok(None);
         }
-        let changes = found.len() as u64;
-        for (k, add) in found {
+        for (k, add) in found.keys {
             net.toggle(k, add)?;
         }
         Ok(Some(changes))
@@ -4480,6 +4514,29 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_log_keys_reuse_admission_across_churn() {
+        let charged = std::cell::Cell::new(0);
+        let admit = |bytes| {
+            charged.set(charged.get() + bytes);
+            Ok(())
+        };
+        let net = Net {
+            admission: Some(&admit),
+            map: Default::default(),
+            opts: &DiffOptions::default(),
+            readable: Default::default(),
+        };
+        let mut staging = LogStaging::default();
+        for i in 1..=100u8 {
+            let key: QuadKey = std::array::from_fn(|_| Arc::from([i]));
+            staging.toggle(&key, true, &net).unwrap();
+            staging.toggle(&key, false, &net).unwrap();
+        }
+        assert!(staging.keys.is_empty());
+        assert_eq!(charged.get(), 256 + 4);
+    }
 
     #[test]
     fn plans_follow_the_logs() {

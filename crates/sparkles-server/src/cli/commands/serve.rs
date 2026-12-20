@@ -188,9 +188,17 @@ pub struct ServeArgs {
     #[arg(long, value_name = "DIR", help_heading = "Datasets and storage")]
     pub load_dir: Option<PathBuf>,
     /// Let datasets sync from the Git repositories under this directory (and nothing
-    /// else); without it, the server refuses Git sync remotes
+    /// else), shared by all datasets
     #[arg(long, value_name = "DIR", help_heading = "Datasets and storage")]
     pub git_sync_root: Option<PathBuf>,
+    /// Allow Git sync only for mapped datasets. Repeat for each dataset.
+    #[arg(
+        long,
+        value_name = "DATASET=DIR",
+        conflicts_with = "git_sync_root",
+        help_heading = "Datasets and storage"
+    )]
+    pub git_sync_dataset_root: Vec<String>,
     /// Return free heap memory to the OS after this many idle milliseconds (0: never)
     #[arg(
         long,
@@ -1016,6 +1024,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         ask_history_days,
         load_dir,
         git_sync_root,
+        git_sync_dataset_root,
         idle_release_ms,
         no_warm_up,
         no_code_prefault,
@@ -1348,6 +1357,10 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
             bail!("--git-sync-root {} is not a directory", dir.display());
         }
         st.git_sync.set_root(Some(canonical));
+    } else if !git_sync_dataset_root.is_empty() {
+        st.git_sync
+            .set_dataset_roots(&git_sync_dataset_root)
+            .map_err(|e| anyhow::anyhow!("--git-sync-dataset-root {e}"))?;
     }
     // the model configuration is the `models` settings kind (spec C19 §11): the
     // declared --model-config, the runtime layer of the data directory and the

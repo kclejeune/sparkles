@@ -1538,6 +1538,226 @@ fn remote_prefixes(at: &Target) -> Result<std::collections::BTreeMap<String, Str
     }
 }
 
+/// Read a single committed ontology. Pin every request to the summary
+/// validator. OFN preserves the header, while the first JSON page includes
+/// unmapped assertions and terminology from the same scan as the axioms.
+#[cfg(feature = "auth")]
+pub(super) fn read_chain(
+    at: &Target,
+    read: &Read,
+) -> Result<(onto::transform::WorkingOntology, String)> {
+    use crate::cli::common::{encode_query_pairs, open_remote_dataset};
+    use crate::remote::JsonBody;
+    let (client, ds) = open_remote_dataset(
+        at.server.as_deref(),
+        at.dataset.as_deref(),
+        at.insecure_http,
+    )?;
+    if !sparkles::catalog::valid_name(ds) {
+        bail!("invalid --dataset {ds:?}");
+    }
+    let mut query = read.query();
+    let path = |suffix: &str, query: &[(String, String)]| {
+        format!("/$/ontology/{ds}{suffix}?{}", encode_query_pairs(query))
+    };
+    let response = client.check(
+        client.req(reqwest::Method::GET, &path("", &query)).send(),
+        Some(ds),
+    )?;
+    let etag = response
+        .headers()
+        .get("etag")
+        .context("missing ontology ETag")?
+        .to_str()?
+        .to_owned();
+    let identity = |r: &reqwest::blocking::Response| -> Result<_> {
+        let headers = r.headers();
+        Ok((
+            headers
+                .get("sparkles-dataset-id")
+                .context("missing dataset identity")?
+                .clone(),
+            headers.get("sparkles-branch-id").cloned(),
+            headers
+                .get("sparkles-commit")
+                .context("missing commit")?
+                .to_str()?
+                .parse::<u64>()?,
+        ))
+    };
+    let source = identity(&response)?;
+    let summary = response.json_value()?;
+    let commit = source.2;
+    if summary["commit"].as_u64() != Some(commit) {
+        bail!("inconsistent ontology summary");
+    }
+    let mut unmapped = None;
+    query.push(("assertions".into(), "true".into()));
+    // Pin the OFN header and all JSON pages to one storage generation.
+    // The commit and import tag alone survive a reordering compaction.
+    let mut generation = None::<String>;
+    let mut page = |offset: usize, limit: usize, format: &str| {
+        let mut q = query.clone();
+        if let Some(token) = &generation {
+            q.push(("pageGeneration".into(), token.clone()));
+        }
+        q.push(("format".into(), format.into()));
+        q.push(("offset".into(), offset.to_string()));
+        q.push(("limit".into(), limit.to_string()));
+        let request = client
+            .req(reqwest::Method::GET, &path("/axioms", &q))
+            .header("if-match", &etag);
+        let response = client.check(request.send(), Some(ds))?;
+        if identity(&response)? != source
+            || response
+                .headers()
+                .get("sparkles-ontology-etag")
+                .context("missing ontology page validator")?
+                .to_str()?
+                != etag
+        {
+            bail!("the dataset or import map changed while reading its axioms, retry the command");
+        }
+        let token = response
+            .headers()
+            .get("sparkles-ontology-generation")
+            .context("missing ontology page generation")?
+            .to_str()?;
+        if token.is_empty() || generation.as_deref().is_some_and(|g| g != token) {
+            bail!("the storage generation changed while reading axioms, retry the command");
+        }
+        generation.get_or_insert_with(|| token.to_owned());
+        Ok(response)
+    };
+    let header = owl::ofn_read::parse(&page(0, 1, "ofn")?.text()?)?;
+    let mut doc = owl::transform::Document::new(header.header, []);
+    let mut offset = 0;
+    let mut total = None;
+    loop {
+        let j = page(offset, onto::wire::DEFAULT_LIMIT, "json")?.json_value()?;
+        let count = usize::try_from(j["total"].as_u64().context("missing axiom total")?)?;
+        let rows = j["axioms"].as_array().context("missing axioms")?;
+        let next = offset
+            .checked_add(rows.len())
+            .context("axiom offset overflow")?;
+        if j["commit"].as_u64() != Some(commit)
+            || j["offset"].as_u64() != Some(offset as u64)
+            || total.is_some_and(|n| n != count)
+            || next > count
+            || (next < count && (next == offset || j["next"].as_u64() != Some(next as u64)))
+            || (next == count && !j["next"].is_null())
+        {
+            bail!("inconsistent ontology page at offset {offset}");
+        }
+        if offset == 0 {
+            let count = usize::try_from(j["unmapped"].as_u64().context("missing unmapped count")?)?;
+            let triples = j["unmappedTriples"]
+                .as_array()
+                .context("missing unmapped samples")?
+                .iter()
+                .map(|v| -> Result<_> {
+                    Ok(v.as_str()
+                        .context("invalid unmapped sample")?
+                        .parse::<sparkles::oxrdf::Triple>()?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if triples.len() > count {
+                bail!("inconsistent unmapped count");
+            }
+            unmapped = Some(owl::classify::Unmapped::from_sample(count, triples));
+        }
+        for row in rows {
+            doc.axioms
+                .insert(onto::wire::axiom_of(&row["axiom"], "axioms", &[])?);
+        }
+        if next == count {
+            break;
+        }
+        offset = next;
+        total = Some(count);
+    }
+    Ok((
+        onto::transform::WorkingOntology {
+            name: ds.to_owned(),
+            doc,
+            prefixes: header.prefixes.into_iter().collect(),
+            unmapped: unmapped.context("missing assertion diagnostics")?,
+        },
+        etag,
+    ))
+}
+
+/// Publish only after the last successful step, as one conditional axiom edit.
+#[cfg(feature = "auth")]
+pub(super) fn write_chain(
+    at: &Target,
+    read: &Read,
+    etag: &str,
+    before: &owl::transform::Document,
+    after: &owl::transform::Document,
+) -> Result<()> {
+    if before.header != after.header {
+        bail!("--write-back cannot replace an ontology header. Use --output instead");
+    }
+    if before.axioms == after.axioms {
+        return Ok(());
+    }
+    let mut body = read.body();
+    body["declare"] = json!(false);
+    body["add"] = J::Array(
+        after
+            .axioms
+            .difference(&before.axioms)
+            .map(owl::json::axiom)
+            .collect(),
+    );
+    let remove: Vec<_> = before
+        .axioms
+        .difference(&after.axioms)
+        .map(owl::json::axiom)
+        .collect();
+    let expected = remove.len();
+    body["remove"] = J::Array(remove);
+    let (client, ds) = crate::cli::common::open_remote_dataset(
+        at.server.as_deref(),
+        at.dataset.as_deref(),
+        at.insecure_http,
+    )?;
+    let request = client
+        .req(reqwest::Method::POST, &format!("/$/ontology/{ds}/axioms"))
+        .header("if-match", etag)
+        .header("content-type", "application/json")
+        .body(body.to_string());
+    use crate::remote::JsonBody;
+    let result = client.check(request.send(), Some(ds))?.json_value()?;
+    check_chain_edit(&result, expected)
+}
+
+#[cfg(feature = "auth")]
+fn check_chain_edit(result: &J, expected: usize) -> Result<()> {
+    let removed = result["removed"]
+        .as_u64()
+        .context("missing removed axiom count")?;
+    let absent = result["absent"]
+        .as_array()
+        .context("missing absent axiom list")?;
+    if removed != expected as u64 || !absent.is_empty() {
+        bail!(
+            "server edit removed {removed} of {expected} expected axioms and reported {} absent. Check the dataset before retrying",
+            absent.len()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "auth"))]
+#[test]
+fn chain_edit_detects_missing_removals_even_when_the_list_is_truncated() {
+    assert!(check_chain_edit(&json!({"removed": 1, "absent": []}), 1).is_ok());
+    assert!(check_chain_edit(&json!({"removed": 1, "absent": ["missing"]}), 1).is_err());
+    assert!(check_chain_edit(&json!({"removed": 0, "absent": []}), 1).is_err());
+}
+
 fn remote_get(at: &Target, path: &str, query: &[(String, String)]) -> Result<J> {
     Ok(serde_json::from_str(
         &remote_text_with_inferences(at, path, query)?.0,

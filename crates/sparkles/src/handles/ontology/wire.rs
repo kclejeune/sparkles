@@ -214,7 +214,30 @@ fn axiom_page_with_poll(
     o: &Opened,
     q: &AxiomQuery,
     opts: &QueryOptions,
+    poll: impl FnMut() -> Result<()>,
+) -> Result<Page> {
+    scan_axiom_page(o, q, opts, poll, |_| {})
+}
+
+/// Collect the same bounded diagnostics as a local working ontology while
+/// scanning the assertions for the page. No second assertion walk is needed.
+pub fn axiom_page_with_unmapped(
+    o: &Opened,
+    q: &AxiomQuery,
+    opts: &QueryOptions,
+) -> Result<(Page, sparkles_owl::classify::Unmapped)> {
+    let mut unread = sparkles_owl::classify::Unmapped::default();
+    let page = scan_axiom_page(o, q, opts, || super::check(opts), |t| unread.push(t))?;
+    let unmapped = super::classify::unmapped_of(&o.ontology, &unread, &Default::default());
+    Ok((page, unmapped))
+}
+
+fn scan_axiom_page(
+    o: &Opened,
+    q: &AxiomQuery,
+    opts: &QueryOptions,
     mut poll: impl FnMut() -> Result<()>,
+    mut unread: impl FnMut(&oxrdf::Triple),
 ) -> Result<Page> {
     let keep = |ax: &Axiom| {
         q.types
@@ -240,10 +263,12 @@ fn axiom_page_with_poll(
         .as_ref()
         .is_none_or(|t| t.iter().any(|t| t.is_assertion()));
     if q.assertions && wants_assertions {
-        o.assertions(opts, |ax, _, g| {
-            if let Some(ax) = ax
-                && keep(&ax)
-            {
+        o.assertions(opts, |ax, triple, g| {
+            let Some(ax) = ax else {
+                unread(triple);
+                return Ok(true);
+            };
+            if keep(&ax) {
                 if total >= q.offset && items.len() < q.limit {
                     items.push((ax, Some(g)));
                 }

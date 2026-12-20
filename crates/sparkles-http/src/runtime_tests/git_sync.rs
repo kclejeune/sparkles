@@ -744,7 +744,7 @@ async fn repository_policy_diagnostics_and_two_definitions() {
     assert!(!path.exists(), "a refused config is not written");
 }
 
-/// Without `--git-sync-root`, no remote can be configured.
+/// Without a configured root, no remote can be configured.
 #[tokio::test]
 async fn sync_is_off_without_a_root() {
     let srv = server();
@@ -967,5 +967,116 @@ async fn the_lease_hook_renews_and_checks_without_writing() {
     for stage in [GitImportStage::Publish, GitImportStage::Merge] {
         let e = (hook.0)(stage).unwrap_err();
         assert_eq!(e.code(), "aborted", "{stage:?}: {e}");
+    }
+}
+
+#[tokio::test]
+async fn dataset_roots_are_exclusive_and_checked_again_by_the_worker() {
+    let srv = server();
+    let roots = &srv.state.git_sync;
+    let repo = Source::new(srv.root.path(), "one/repo", &[quad("urn:a", "one")]);
+    let other = Source::new(srv.root.path(), "two/private", &[quad("urn:b", "two")]);
+    let mapping = |name: &str, dir: &str| format!("{name}={}", srv.root.path().join(dir).display());
+    assert!(
+        roots
+            .set_dataset_roots(&[mapping("../vocab", "one")])
+            .is_err()
+    );
+    assert!(
+        roots
+            .set_dataset_roots(&[mapping("vocab", "one"), mapping("vocab", "two")])
+            .is_err()
+    );
+    roots.set_dataset_roots(&[mapping("other", "two")]).unwrap();
+    let config = || json!({"origin": remote("repo")});
+    assert_eq!(
+        put_config(&srv.app, config()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    roots
+        .set_dataset_roots(&[mapping("vocab", "one"), mapping("other", "two")])
+        .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other.repo, srv.root.path().join("one/link")).unwrap();
+    for path in [
+        "link",
+        "../two/private",
+        "repo/./x",
+        "private",
+        other.repo.to_str().unwrap(),
+    ] {
+        assert_eq!(
+            put_config(&srv.app, json!({"origin":remote(path)})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(put_config(&srv.app, config()).await.0, StatusCode::OK);
+    let (_, _, loc) = push(&srv.app, "origin", &run_git_head(&repo.repo), "a").await;
+    roots.set_dataset_roots(&[mapping("other", "two")]).unwrap();
+    spawn(&srv.state);
+    let run = wait_run(&srv.app, &loc.unwrap()).await;
+    assert_eq!(run["state"], "failed", "{run}");
+}
+
+#[tokio::test]
+async fn webhook_limit_is_per_remote_and_only_queued_deliveries_of_one_ref_coalesce() {
+    let srv = server();
+    let _src = Source::new(srv.root.path(), "repo", &[quad("urn:a", "one")]);
+    let mut config = remote("repo");
+    config["allowedRefs"] = json!(["main", "dev"]);
+    let (status, body) =
+        put_config(&srv.app, json!({"origin":config,"other":remote("repo")})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let dev = json!({"ref":"refs/heads/dev","after":"a".repeat(40)})
+        .to_string()
+        .into_bytes();
+    let (s, _, dev_loc) = call(
+        &srv.app,
+        "POST",
+        "/$/git-sync/vocab/webhook/origin",
+        &github_headers(&dev, "dev"),
+        dev,
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let mut locations = vec![];
+    for i in 1..WEBHOOK_LIMIT {
+        let (s, j, loc) = push(&srv.app, "origin", &format!("{i:040x}"), "push").await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+        locations.push(loc.unwrap());
+    }
+    let sha = "f".repeat(40);
+    let (s, j, _) = push(&srv.app, "origin", &sha, "limited").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{j}");
+    assert_eq!(j["code"], "webhook-rate-limit");
+    assert_eq!(
+        push(&srv.app, "other", &sha, "other").await.0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        push(&srv.app, "origin", &format!("{:040x}", 1), "again")
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // The same signed delivery under a different job definition would
+    // make a new run. It cannot spend the original receipt's exemption.
+    config["webhook"]["jobDefinition"] = json!("git-sync-other");
+    let (status, body) = put_config(&srv.app, json!({"origin":config})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body, _) = push(&srv.app, "origin", &format!("{:040x}", 1), "again").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let latest = locations.pop().unwrap();
+    for loc in locations {
+        assert_eq!(
+            call(&srv.app, "GET", &loc, &[], vec![]).await.1["state"],
+            "cancelled"
+        );
+    }
+    for loc in [latest, dev_loc.unwrap()] {
+        assert_eq!(
+            call(&srv.app, "GET", &loc, &[], vec![]).await.1["state"],
+            "queued"
+        );
     }
 }

@@ -18,7 +18,7 @@ fn git_sync(put: &mut dyn FnMut(&str, J)) {
         "jobDefinition": string() => "The durable job definition of the remote's runs (default `git-sync`).",
     }};
     put_closed! { put, "GitSyncRemote", "One remote of a dataset's Git sync configuration.", a => {
-        *"repoPath": string() => "The repository, relative to the server's `--git-sync-root`, without `.` or `..`.",
+        *"repoPath": string() => "The repository, relative to the Git sync root assigned to this dataset, without `.` or `..`.",
         "fetchRemote": string() => "The name of a remote configured in that repository, fetched before each import. URLs are refused.",
         "defaultRef": string() => "The ref a trigger imports when it names none (default `main`, meaning `refs/heads/main`).",
         "allowedRefs": strings() => "The refs triggers may import. A trailing `*` makes a prefix. When empty, only `defaultRef`.",

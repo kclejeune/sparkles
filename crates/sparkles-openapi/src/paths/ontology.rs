@@ -231,7 +231,8 @@ pub(super) fn ontology(p: &mut Paths) {
 
         GET "/$/ontology/{ds}/axioms" => "getOntologyAxioms", "Ontology axioms"
             .requery("imports", fetching_imports(), fetching_imports_doc)
-            .doc("The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. In an asserted listing, `about` an IRI that the ontology neither declares nor uses is `404`. A `classification=kept` listing instead answers `200` with `entity.present: false` and no axioms for a class the kept result does not hold. A kept listing is admitted to the server's query memory pool and counts the rows it builds against the request's memory limit and the pool. A page past the request's limit or the whole pool is `507`, and one that the busy pool cannot take is `503`.")
+            .doc("The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. The first unfiltered JSON page with assertions includes the classification count `unmapped` and up to 100 `unmappedTriples` in N-Triples syntax. Asserted pages without fetching honor the ontology summary tag in `If-Match` and refuse a changed commit or import resolution with `412`. In an asserted listing, `about` an IRI that the ontology neither declares nor uses is `404`. A `classification=kept` listing instead answers `200` with `entity.present: false` and no axioms for a class the kept result does not hold. A kept listing is admitted to the server's query memory pool and counts the rows it builds against the request's memory limit and the pool. A page past the request's limit or the whole pool is `507`, and one that the busy pool cannot take is `503`.")
+            .param("ifMatch")
             .param("at")
             .q_bool("inferences", "Also read the materialized inferences while the dataset has them, so that the axioms include the materialized closure. The answer's `inferences` says whether they were read and whether they are stale.")
             .q_str("type", "Axiom types, comma separated, such as `SubClassOf,EquivalentClasses`.")
@@ -240,11 +241,12 @@ pub(super) fn ontology(p: &mut Paths) {
             .q_enum("format", &["json", "ofn"], "`json` (the default) or `ofn`.")
             .q_int("limit", "The most axioms listed, from 1 to 10,000 (100 by default), or to 1,000 with `classification=kept`.")
             .q_int("offset", "The axioms skipped. With `classification=kept`, a nonzero offset needs `resultId` and `at=commit:N`.")
+            .q_str("pageGeneration", "Echo the first asserted page's Sparkles-Ontology-Generation alongside If-Match. A change of storage generation returns 412. Unavailable with fetching or kept classification.")
             .q_enum("classification", &["kept"], "`kept` lists the axioms that the dataset's kept classification infers instead of the asserted axioms, without classifying on a miss. Each group of several equivalent classes gives an `EquivalentClasses` axiom and each direct parent group a `SubClassOf` axiom between the groups' first classes. The answer has the kept read's `status`, `reason`, `result` and `outcome`, and `axioms` and `total` are null unless the status is `available`. It is `Cache-Control: no-store` and refuses `inferences`, `assertions` and `format=ofn`.")
             .q_bool("elOnly", "With `classification=kept`, read the kept EL-only classification.")
             .query("resultId", uuid(), "With `classification=kept`, the immutable result to read.")
-            .resp("200", "One page of axioms.", Some(media_content([("application/json", any_obj()), ("text/owl-functional", string())])))
-            .errors(&[400, 404, 408, 503, 507]);
+            .resp_h("200", "One page of axioms.", Some(media_content([("application/json", any_obj()), ("text/owl-functional", string())])), commit_headers().extra("Sparkles-Ontology-ETag", hdr_str("The summary validator for this asserted page, covering the commit and import targets.")).extra("Sparkles-Ontology-Generation", hdr_str("The storage generation token for asserted pages without fetching imports.")))
+            .errors(&[400, 404, 408, 412, 503, 507]);
 
         GET "/$/ontology/{ds}/entities" => "listOntologyEntities", "Ontology entities"
             .requery("imports", fetching_imports(), fetching_imports_doc)
@@ -562,7 +564,7 @@ pub(super) fn ontology(p: &mut Paths) {
     routes! { p, tag = "Ontology", see = "ontology" => {
         POST "/$/ontology/{ds}/axioms" => "editOntology", "Add and remove axioms"
             .pipe(write_params)
-            .doc("Adds and removes axioms, each in its JSON form or in functional-style syntax with the dataset's prefixes, as one commit. The ontology is read from the head under the writer lock. A removed axiom takes its triples with it, except those another axiom or triple still uses, and removing an axiom the ontology does not hold is not an error. An added axiom goes to `target` (the first graph read by default) with the declarations of the entities it uses that the ontology lacks, unless `declare` is false. An axiom the forward mapping cannot write is `400` with code `invalid-axiom`.")
+            .doc("Adds and removes axioms, each in its JSON form or in functional-style syntax with the dataset's prefixes, as one commit. The ontology is read from the head under the writer lock. For a non-merge edit, the summary tag in `If-Match` also pins import targets. A removed axiom takes its triples with it, except those another axiom or triple still uses, and removing an axiom the ontology does not hold is not an error. An added axiom goes to `target` (the first graph read by default) with the declarations of the entities it uses that the ontology lacks, unless `declare` is false. An axiom the forward mapping cannot write is `400` with code `invalid-axiom`.")
             .param("ifMatch")
             .json_inline_body(true, "The axioms.", closed_schema! {
                 ..sel_props.clone(),

@@ -215,6 +215,112 @@ async fn the_summary_head_answers_the_header_and_counts() {
 }
 
 #[tokio::test]
+async fn assertion_pages_refuse_compaction_across_the_hundred_row_boundary() {
+    check_assertion_pages_after_compaction("default", 126).await;
+}
+
+#[tokio::test]
+async fn warm_named_graph_pages_recover_all_assertions_after_compaction() {
+    check_assertion_pages_after_compaction("urn:faculty", 125).await;
+}
+
+async fn check_assertion_pages_after_compaction(graph: &str, expected_count: usize) {
+    use sparkles::store::{CompactOptions, PartialMode};
+    use std::collections::BTreeSet;
+
+    let s = persistent();
+    let ds = s._state.get("h").unwrap();
+    let name = if graph == "default" {
+        oxrdf::GraphName::DefaultGraph
+    } else {
+        oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new(graph).unwrap())
+    };
+    // Insert in reverse lexical order into the delta. Full compaction
+    // remaps the subjects into sorted base vocabulary order.
+    ds.dataset
+        .transaction(|tx| {
+            for i in (0..125).rev() {
+                tx.insert(
+                    oxrdf::Quad::new(
+                        oxrdf::NamedNode::new(format!("http://ex.org/i{i:03}")).unwrap(),
+                        oxrdf::vocab::rdf::TYPE,
+                        oxrdf::NamedNode::new("http://ex.org/Professor").unwrap(),
+                        name.clone(),
+                    )
+                    .as_ref(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let graph_id = || ds.dataset.snapshot().lookup_iri(graph).unwrap();
+    let old_id = (graph != "default").then(graph_id);
+    let summary_path = format!("/$/ontology/h?graph={graph}");
+    let summary = get(&s.app, &summary_path).await;
+    assert_eq!(get(&s.app, &summary_path).await.json()["cached"], true);
+    let tag = summary.headers[header::ETAG].to_str().unwrap();
+    let headers = [("if-match", tag)];
+    let path = format!("/$/ontology/h/axioms?graph={graph}&assertions=true&limit=100");
+    let first = send(&s.app, "GET", &path, &headers, "").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text());
+    assert_eq!(first.json()["next"], 100);
+    let token = first.headers["sparkles-ontology-generation"]
+        .to_str()
+        .unwrap();
+    let next = |token: &str| format!("{path}&offset=100&pageGeneration={token}");
+    let before = send(&s.app, "GET", &next(token), &headers, "").await;
+    assert_eq!(before.status, StatusCode::OK, "{}", before.text());
+
+    ds.store
+        .compact_with(&CompactOptions {
+            partial: Some(PartialMode::Off),
+            ..Default::default()
+        })
+        .unwrap();
+    if let Some(old) = old_id {
+        assert_ne!(
+            graph_id(),
+            old,
+            "full compaction must remap the named graph"
+        );
+    }
+    let stale = send(&s.app, "GET", &next(token), &headers, "").await;
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.text()
+    );
+
+    // Restarting at zero recovers every assertion. Mixing the original
+    // first page with the new tail would actually have lost assertions.
+    assert_eq!(get(&s.app, &summary_path).await.headers[header::ETAG], tag);
+    let fresh = send(&s.app, "GET", &path, &headers, "").await;
+    let new_token = fresh.headers["sparkles-ontology-generation"]
+        .to_str()
+        .unwrap();
+    assert_ne!(new_token, token);
+    let after = send(&s.app, "GET", &next(new_token), &headers, "").await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.text());
+    assert!(after.json()["next"].is_null());
+    let assertions = |a: &Resp, b: &Resp| {
+        let mut seen = BTreeSet::new();
+        for page in [a, b] {
+            for row in page.json()["axioms"].as_array().unwrap() {
+                if row["type"] == "ClassAssertion" {
+                    seen.insert(row["ofn"].as_str().unwrap().to_owned());
+                }
+            }
+        }
+        seen
+    };
+    let expected = assertions(&first, &before);
+    assert_eq!(expected.len(), expected_count);
+    assert_ne!(assertions(&first, &after), expected);
+    assert_eq!(assertions(&fresh, &after), expected);
+}
+
+#[tokio::test]
 async fn axioms_page_and_filter() {
     let s = server();
     let r = get(&s.app, "/$/ontology/t/axioms?type=SubClassOf").await;
@@ -2947,6 +3053,39 @@ async fn the_import_map_resolves_imports_and_changes_the_tags() {
     );
     // an edit's If-Match takes the digest-bearing tag of the head
     let body = json!({"add": [sub("http://ex.org/Lecturer", json!("http://ex.org/Person"))]});
+    // A pager pinned to the previous summary cannot mix the two maps,
+    // even though neither the dataset identity nor its commit moved.
+    for format in ["json", "ofn"] {
+        let path = format!("/$/ontology/t/axioms?assertions=true&format={format}&offset=1");
+        let page = send(&s.app, "GET", &path, &[("if-match", &tag)], "").await;
+        assert_eq!(
+            page.status,
+            StatusCode::PRECONDITION_FAILED,
+            "{}",
+            page.text()
+        );
+        let page = send(&s.app, "GET", &path, &[("if-match", &mapped)], "").await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+        assert_eq!(page.headers["sparkles-ontology-etag"], mapped);
+    }
+    let stale = send(
+        &s.app,
+        "POST",
+        "/$/ontology/t/axioms",
+        &[ct, ("if-match", &tag)],
+        &body.to_string(),
+    )
+    .await;
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.text()
+    );
+    assert_eq!(
+        get(&s.app, "/$/ontology/t").await.json()["commit"],
+        before["commit"]
+    );
     let r = send(
         &s.app,
         "POST",

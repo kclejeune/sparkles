@@ -903,3 +903,166 @@ fn materialize_errors_and_exit_statuses() {
     }
     assert!(!dir.join("y.ofn").exists());
 }
+
+#[cfg(feature = "auth")]
+#[test]
+fn server_chain_pages_assertions_and_writes_only_the_final_delta() {
+    use crate::common::{ServerProcess, serve, wait_ready};
+    let d = setup();
+    let dir = d.path();
+    let (_server, port) = ServerProcess::start(
+        serve()
+            .current_dir(dir)
+            .args(["--data", "data", "--git-sync-dataset-root", "onto=."]),
+        &dir.join("server.log"),
+    );
+    wait_ready(port);
+    let url = format!("http://127.0.0.1:{port}");
+    let ok = |args: &[&str]| {
+        let o = sparkles(dir, args);
+        assert!(o.status.success(), "{args:?} {}", err(&o));
+        out(&o)
+    };
+    ok(&["dataset", "create", "onto", "--server", &url]);
+    let mut ttl = String::from(
+        r#"@prefix : <http://ex.org/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+:o a owl:Ontology .
+:A a owl:Class ; rdfs:subClassOf :B, :C .
+:B a owl:Class ; rdfs:subClassOf :C .
+:C a owl:Class .
+"#,
+    );
+    for i in 0..125 {
+        ttl.push_str(&format!(":individual{i} a :A .\n"));
+    }
+    std::fs::write(dir.join("input.ttl"), ttl).unwrap();
+    ok(&["load", "--server", &url, "--dataset", "onto", "input.ttl"]);
+    let summary = || -> serde_json::Value {
+        serde_json::from_str(&ok(&[
+            "ontology",
+            "summary",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--format",
+            "json",
+        ]))
+        .unwrap()
+    };
+    let before = summary();
+    ok(&[
+        "ontology",
+        "reduce",
+        "--server",
+        &url,
+        "--dataset",
+        "onto",
+        "-o",
+        "read.ofn",
+    ]);
+    let doc = std::fs::read_to_string(dir.join("read.ofn")).unwrap();
+    assert_eq!(doc.matches("ClassAssertion(").count(), 125);
+    assert!(doc.contains("Ontology(<http://ex.org/o>"));
+    assert_eq!(summary()["commit"], before["commit"]);
+    let failed = sparkles(
+        dir,
+        &[
+            "ontology",
+            "reduce",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--write-back",
+            "relax",
+            "--input",
+            "o.ofn",
+        ],
+    );
+    assert!(!failed.status.success());
+    assert_eq!(summary()["commit"], before["commit"]);
+    ok(&[
+        "ontology",
+        "reason",
+        "--server",
+        &url,
+        "--dataset",
+        "onto",
+        "--write-back",
+        "--exclude-owl-thing",
+        "true",
+        "relax",
+        "reduce",
+        "-o",
+        "final.ofn",
+    ]);
+    let after = summary();
+    assert_eq!(
+        after["commit"].as_u64(),
+        Some(before["commit"].as_u64().unwrap() + 1)
+    );
+    assert_eq!(after["axioms"]["SubClassOf"], 2);
+    ok(&[
+        "ontology",
+        "relax",
+        "--server",
+        &url,
+        "--dataset",
+        "onto",
+        "--write-back",
+    ]);
+    assert_eq!(summary()["commit"], after["commit"]);
+    ok(&[
+        "ontology",
+        "reason",
+        "--server",
+        &url,
+        "--dataset",
+        "onto",
+        "--write-back",
+        "--include-indirect",
+        "true",
+        "--exclude-owl-thing",
+        "true",
+        "--remove-redundant-subclass-axioms",
+        "false",
+    ]);
+    let inferred = summary();
+    assert_eq!(
+        inferred["commit"].as_u64(),
+        Some(after["commit"].as_u64().unwrap() + 1)
+    );
+    assert_eq!(inferred["axioms"]["SubClassOf"], 3);
+
+    std::fs::write(
+        dir.join("missing.ttl"),
+        "@prefix : <http://ex.org/> . :x a _:missing .",
+    )
+    .unwrap();
+    ok(&["load", "--server", &url, "--dataset", "onto", "missing.ttl"]);
+    let head = summary()["commit"].clone();
+    let strict = sparkles(
+        dir,
+        &[
+            "ontology",
+            "reason",
+            "--server",
+            &url,
+            "--dataset",
+            "onto",
+            "--strict",
+            "true",
+            "--write-back",
+        ],
+    );
+    assert!(!strict.status.success(), "{}", out(&strict));
+    assert!(
+        err(&strict).contains("<http://ex.org/x>"),
+        "{}",
+        err(&strict)
+    );
+    assert_eq!(summary()["commit"], head);
+}
