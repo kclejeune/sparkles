@@ -12,8 +12,8 @@
 //!   HMAC-SHA256 (`X-Hub-Signature-256` or Standard Webhooks `webhook-signature`) and
 //!   enqueues the same job, deduplicated by a key derived from the signed content.
 //!
-//! Repositories are read only under the operator's `serve --git-sync-root` directory, and a
-//! remote fetches only from a remote name configured in that repository.
+//! Each dataset reads repositories only under its assigned directory. Fetches
+//! use only remote names configured in those repositories.
 
 use crate::auth::{Endpoint, Level, Principal};
 use crate::http::{AdminBody, ApiResult, blocking, err, err_code, main_dataset};
@@ -48,7 +48,7 @@ use std::io::Write;
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 type St = State<Arc<AppState>>;
@@ -74,14 +74,34 @@ pub const GIT_TIMEOUT: Duration = Duration::from_secs(240);
 /// How often the dispatcher looks for due runs when nothing wakes it.
 const TICK: Duration = Duration::from_secs(2);
 
+/// Distinct webhook admissions per remote in a rolling minute.
+pub const WEBHOOK_LIMIT: usize = 30;
+const WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+enum Roots {
+    #[default]
+    Disabled,
+    Shared(PathBuf),
+    Datasets(HashMap<String, PathBuf>),
+}
+
+#[derive(Default)]
+struct Admissions {
+    recent: HashMap<(Uuid, String), HashMap<String, Instant>>,
+}
+
 /// Process-local state of Git sync: the operator's repository root, the config of
 /// in-memory datasets, and the dispatcher's wake-up and in-flight datasets.
 #[derive(Default)]
 pub struct GitSyncState {
     /// Config of in-memory datasets by dataset id (persistent ones use `<root>/git-sync.json`).
     memory_configs: Mutex<HashMap<Uuid, GitSyncConfig>>,
-    /// The canonical `serve --git-sync-root` directory (`None`: server-side sync is off).
-    root: RwLock<Option<PathBuf>>,
+    /// Canonical repository directories selected by the operator.
+    root: RwLock<Roots>,
+    // Serialize admissions and claims for the same dataset. Never hold a lock
+    // across a Git command, an import, or a network call.
+    admissions: [Mutex<Admissions>; 32],
     /// Wakes the dispatcher after a submission.
     wake: Arc<tokio::sync::Notify>,
     /// Datasets whose runs this process is executing.
@@ -91,11 +111,41 @@ pub struct GitSyncState {
 impl GitSyncState {
     /// Set the directory under which server-side imports may read repositories.
     pub fn set_root(&self, root: Option<PathBuf>) {
-        *self.root.write() = root;
+        *self.root.write() = root.map_or(Roots::Disabled, Roots::Shared);
     }
 
-    fn root(&self) -> Option<PathBuf> {
-        self.root.read().clone()
+    /// Install an exclusive allowlist. Several datasets can share a tenant directory.
+    pub fn set_dataset_roots(&self, mappings: &[String]) -> Result<(), String> {
+        let mut roots = HashMap::new();
+        for mapping in mappings {
+            let Some((name, dir)) = mapping.split_once('=') else {
+                return Err("expected DATASET=DIR".into());
+            };
+            if !crate::state::valid_name(name) || dir.is_empty() {
+                return Err(format!("invalid Git sync mapping {mapping:?}"));
+            }
+            let path = fs::canonicalize(dir).map_err(|e| format!("{dir}: {e}"))?;
+            if !path.is_dir() {
+                return Err(format!("{dir} is not a directory"));
+            }
+            if roots.insert(name.to_string(), path).is_some() {
+                return Err(format!("duplicate Git sync root for {name}"));
+            }
+        }
+        *self.root.write() = Roots::Datasets(roots);
+        Ok(())
+    }
+
+    fn root(&self, name: &str) -> Option<PathBuf> {
+        match &*self.root.read() {
+            Roots::Shared(path) => Some(path.clone()),
+            Roots::Datasets(roots) => roots.get(name).cloned(),
+            Roots::Disabled => None,
+        }
+    }
+
+    fn admissions(&self, id: Uuid) -> &Mutex<Admissions> {
+        &self.admissions[usize::from(id.as_bytes()[0]) % self.admissions.len()]
     }
 }
 
@@ -195,7 +245,7 @@ impl From<SyncConflictRule> for Take {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GitSyncRemoteConfig {
-    /// The repository (normal or bare), relative to the server's `--git-sync-root`.
+    /// The repository (normal or bare), relative to the dataset's Git root.
     pub repo_path: PathBuf,
     /// Optional name of a remote configured in that repository, fetched before importing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -385,11 +435,13 @@ fn relative_repo_path(repo_path: &FsPath) -> Result<(), &'static str> {
     if repo_path.to_str().is_none_or(|s| s.len() > 1024) {
         return Err("must be UTF-8 of at most 1024 bytes");
     }
-    if !repo_path
+    if repo_path.to_str().is_some_and(|s| {
+        s.contains('\\') || s.split('/').any(|part| matches!(part, "" | "." | ".."))
+    }) || !repo_path
         .components()
         .all(|c| matches!(c, Component::Normal(_)))
     {
-        return Err("must be relative to the server's --git-sync-root, without '.' or '..'");
+        return Err("must be relative to the dataset's Git root, without '.' or '..'");
     }
     Ok(())
 }
@@ -397,14 +449,27 @@ fn relative_repo_path(repo_path: &FsPath) -> Result<(), &'static str> {
 /// The repository `repo_path` names under `root`: canonical, and inside the root.
 fn resolve_repo(root: &FsPath, repo_path: &FsPath) -> Result<PathBuf, String> {
     relative_repo_path(repo_path).map_err(|why| format!("repoPath {why}"))?;
-    let root = fs::canonicalize(root).map_err(|e| format!("the git-sync root: {e}"))?;
+    if fs::canonicalize(root).ok().as_deref() != Some(root) {
+        return Err("the configured Git sync root moved or is unavailable".into());
+    }
     let repo = fs::canonicalize(root.join(repo_path))
         .map_err(|_| format!("repository {} does not exist", repo_path.display()))?;
-    if !repo.starts_with(&root) || repo == root {
+    if !repo.starts_with(root) || repo == root {
         return Err(format!(
             "repository {} is outside the git-sync root",
             repo_path.display()
         ));
+    }
+    // Worktree gitfiles, symlinked Git directories and commondir can
+    // otherwise select a repository outside the operator's directory.
+    let dot = repo.join(".git");
+    let git = match fs::symlink_metadata(&dot) {
+        Ok(m) if m.is_dir() => dot,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => repo.clone(),
+        _ => return Err("the repository needs a private Git directory".into()),
+    };
+    if git.join("commondir").exists() {
+        return Err("shared Git directories are refused".into());
     }
     Ok(repo)
 }
@@ -664,11 +729,11 @@ async fn put_config(
         ));
     }
     if !cfg.remotes.is_empty() {
-        let Some(root) = st.git_sync.root() else {
+        let Some(root) = st.git_sync.root(&name) else {
             return Err(err_code(
                 StatusCode::FORBIDDEN,
                 "git-sync-disabled",
-                "server-side Git sync needs the operator to start the server with --git-sync-root",
+                "the operator has not configured a Git sync root for this dataset",
             ));
         };
         for (remote, r) in &cfg.remotes {
@@ -852,6 +917,13 @@ async fn trigger_sync(
             .map_err(|e| err_code(StatusCode::BAD_REQUEST, e.code(), e.to_string()))?;
         let target = remote_cfg.target_branch.as_deref().unwrap_or(MAIN);
         authorize_trigger(&p, &name_clone, &tracking, target, remote_cfg.merge_policy)?;
+        if st_clone.git_sync.root(&name_clone).is_none() {
+            return Err(err_code(
+                StatusCode::FORBIDDEN,
+                "git-sync-disabled",
+                "Git sync is disabled for this dataset",
+            ));
+        }
         let idem_key = match req.idempotency_key {
             Some(k) if k.is_empty() || k.len() > MAX_IDEMPOTENCY_KEY_BYTES => {
                 return Err(err_code(
@@ -1258,8 +1330,39 @@ async fn inbound_webhook(
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut submission = Submission::new(remote_cfg.job_definition(), payload, &idem_key);
     submission.message = Some(format!("git webhook {remote} {full}"));
-    let submitted =
-        blocking(move || Ok(ds.dataset.jobs().submit(&submission, &submitter())?)).await?;
+    if st.git_sync.root(&name).is_none() {
+        return Err(err_code(
+            StatusCode::FORBIDDEN,
+            "git-sync-disabled",
+            "Git sync is disabled for this dataset",
+        ));
+    }
+    let state = Arc::clone(&st);
+    let limit_remote = remote.clone();
+    let submitted = blocking(move || {
+        let id = ds.dataset.dataset_id();
+        let mut admissions = state.git_sync.admissions(id).lock();
+        let now = Instant::now();
+        admissions.recent.retain(|_, keys| {
+            keys.retain(|_, at| now.duration_since(*at) < WINDOW);
+            !keys.is_empty()
+        });
+        let keys = admissions.recent.entry((id, limit_remote)).or_default();
+        if keys.len() >= WEBHOOK_LIMIT && !keys.contains_key(&idem_key) {
+            return Err(err_code(
+                StatusCode::TOO_MANY_REQUESTS,
+                "webhook-rate-limit",
+                format!("at most {WEBHOOK_LIMIT} Git sync deliveries per remote per minute"),
+            ));
+        }
+        let submitted = ds.dataset.jobs().submit(&submission, &submitter())?;
+        if !submitted.replayed {
+            keys.insert(idem_key, now);
+            coalesce(&ds.dataset)?;
+        }
+        Ok(submitted)
+    })
+    .await?;
 
     if !submitted.replayed {
         st.git_sync.wake.notify_one();
@@ -1358,19 +1461,65 @@ fn due_definitions(ds: &sparkles::Dataset) -> sparkles::Result<Vec<String>> {
     Ok(Vec::new())
 }
 
+/// Keep the newest queued webhook for each remote and canonical ref. The
+/// ledger orders submissions across restarts and retains cancelled replay keys.
+/// Only the Git dispatcher claims these jobs, under the same admission lock.
+fn coalesce(ds: &sparkles::Dataset) -> sparkles::Result<()> {
+    let jobs = ds.jobs();
+    let caller = submitter();
+    let filter = sparkles::jobs::ListFilter {
+        state: Some(sparkles::jobs::State::Queued),
+        ..Default::default()
+    };
+    let mut seen = HashSet::new();
+    let mut cursor = None;
+    loop {
+        let page = jobs.list_page(&filter, &caller, cursor)?;
+        for run in page.runs {
+            if run.kind != KIND_GIT_IMPORT || run.principal != GIT_IMPORT_SUBMITTER {
+                continue;
+            }
+            let Some(p) = jobs
+                .payload(run.id, &caller)?
+                .and_then(|v| serde_json::from_value::<GitImportJobPayload>(v).ok())
+            else {
+                continue;
+            };
+            if p.requested_by.is_none() && !seen.insert((p.remote, p.git_ref)) {
+                jobs.cancel(run.id, &caller)?;
+            }
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(());
+        }
+    }
+}
+
 /// Claim and run `defs`' runs of `ds` until none is due.
 fn drain(st: &Arc<AppState>, name: &str, ds: &sparkles::Dataset, defs: &[String]) {
     let w = worker();
+    let mut recovering = true;
     loop {
         if st.phase() != crate::obs::Phase::Ready {
             return;
         }
-        match ds.jobs().claim_with_fence(defs, &w, false, |_, _| {
+        let guard = st.git_sync.admissions(ds.dataset_id()).lock();
+        if recovering {
+            if let Err(e) = coalesce(ds) {
+                tracing::warn!(dataset = %name, error = %e, "git sync: could not coalesce queued deliveries");
+                return;
+            }
+            recovering = false;
+        }
+        let claimed = ds.jobs().claim_with_fence(defs, &w, false, |_, _| {
             if st.phase() != crate::obs::Phase::Ready {
                 return Err(sparkles::Error::Cancelled);
             }
             Ok(Some(()))
-        }) {
+        });
+        drop(guard);
+        match claimed {
             Ok(Some(job)) => execute_claimed_job(st, name, ds, job),
             Ok(None) | Err(sparkles::Error::Cancelled) => return,
             Err(e) => {
@@ -1506,8 +1655,8 @@ fn run_job(
             return fail_now("the requester no longer holds the grants this sync needs");
         }
     }
-    let Some(root) = st.git_sync.root() else {
-        return fail_now("server-side Git sync is off (no --git-sync-root)");
+    let Some(root) = st.git_sync.root(name) else {
+        return fail_now("Git sync is disabled for this dataset");
     };
     let repo = match resolve_repo(&root, &remote_cfg.repo_path) {
         Ok(r) => r,

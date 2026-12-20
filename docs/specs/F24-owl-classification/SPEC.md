@@ -12124,7 +12124,16 @@ warning to stderr whenever a lossy format skips axioms or header annotations. `s
 ontology axioms` and `sparkles ontology classify` also accept `--format owx`, `omn`, `obo`
 and `obographs`.
 
-**Limits.** The commands read no dataset on a server (item 685) and refuse
+**Server chains (item 685).** A chain reads a server dataset with `--server URL --dataset NAME` on its first
+command. It pages the structural axioms with assertions, checking the dataset,
+branch and commit on every page. The chain runs locally and `--output` writes
+local files. The first command can also specify `--write-back`. After every step
+succeeds, Sparkles sends the final added and removed axioms to the ontology
+edit endpoint in one request with the original `If-Match` validator. An unchanged
+result sends no edit. A stale head, header replacement or oversized edit fails
+without splitting the change across commits.
+
+**Limits.** The commands refuse
 `--prevent-invalid-references true` (item 687). `reason --reasoner emr` asserts
 named superclasses only, as ELK does, not the class expressions that ROBOT's expression
 materializing reasoner adds, which item 691 follows.

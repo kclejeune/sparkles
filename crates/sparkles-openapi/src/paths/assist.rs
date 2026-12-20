@@ -231,7 +231,7 @@ pub(super) fn assist(p: &mut Paths) {
             .errors(&[403, 404, 503]);
 
         PUT "/$/git-sync/{ds}/config" => "putGitSyncConfig", "Set git sync configuration"
-            .doc("Needs `admin` on every branch and graph of the dataset, since webhook runs write the tracking and target branches under Git sync's own authority. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need the server's `--git-sync-root`, and a saved file of an unknown version is not replaced.")
+            .doc("Needs `admin` on every branch and graph of the dataset, since webhook runs write the tracking and target branches under Git sync's own authority. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need a shared or dataset-specific Git sync root, and a saved file of an unknown version is not replaced.")
             .see("git-sync")
             .json_req("GitSyncConfig")
             .ok("The saved git sync configuration.", "GitSyncConfig")
@@ -253,7 +253,7 @@ pub(super) fn assist(p: &mut Paths) {
             .errors(&[404, 503]);
 
         POST "/$/git-sync/{ds}/webhook/{remote}" => "gitSyncWebhook", "Inbound git sync webhook"
-            .doc("Authenticated by HMAC-SHA256: GitHub's `X-Hub-Signature-256` over the body, or Standard Webhooks' `webhook-id`, `webhook-timestamp` and `webhook-signature` within the configured timestamp window. Every failure before a verified signature answers the same `401`. A delivery is deduplicated by a key derived from what its signature covers. An allowed push enqueues a `git-import` run of the ref's current tip.")
+            .doc("Authenticated by HMAC-SHA256: GitHub's `X-Hub-Signature-256` over the body, or Standard Webhooks' `webhook-id`, `webhook-timestamp` and `webhook-signature` within the configured timestamp window. Every failure before a verified signature answers the same `401`. A delivery is deduplicated by a key derived from what its signature covers. A remote accepts 30 new deliveries per rolling minute per process, then answers `429`. The newest delivery supersedes older queued webhooks for that remote and ref. Its `git-import` run reads the current tip.")
             .see("git-sync")
             .hdr_str("X-Hub-Signature-256", "GitHub's `sha256=` HMAC of the body.")
             .hdr_str("X-GitHub-Event", "GitHub's event. A GitHub delivery makes a run only as `push`.")

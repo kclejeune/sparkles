@@ -589,6 +589,45 @@ impl Store {
                     return Err(Error::Branch(Box::new(e)));
                 }
             };
+            // A Git branch forked from a populated clone or restored head
+            // clears its inherited data before importing. Until the target
+            // descends from a tracking commit, those removals are private to
+            // the fork. Express the logical empty base as a virtual change
+            // from the real ancestor, so F09 still handles conflicts, gates,
+            // second parents and retries. Later merges use the real Git base.
+            let mut empty_git_base = false;
+            if branch::is_git_tracking_name(source)
+                && base.branch_id != sid
+                && virtual_base.is_none()
+                && base != sc
+            {
+                let owner = self.branch_by_id(base.branch_id)?;
+                let at = At::Commit(base.seq);
+                if self.resolve_following(&owner, &at)?.0.commit.quads > 0 {
+                    let (snap, _) = owner.snapshot_at(&at, &Default::default()).map_err(gone)?;
+                    let mut keys = diff::Keys::new(&snap.generation);
+                    let mut changes = Toggles::default();
+                    let limits = DiffOptions {
+                        max_quads: o.max_quads,
+                        cancel: o.cancel.clone(),
+                        deadline: o.deadline,
+                        ..Default::default()
+                    };
+                    snap.for_each_quad(|q| {
+                        changes.insert(keys.quad(q)?, false);
+                        if changes.len() & 255 == 0 {
+                            check_toggle_budget(&changes, &limits)?;
+                        }
+                        Ok(())
+                    })?;
+                    check_toggle_budget(&changes, &limits)?;
+                    virtual_base = Some(VirtualBase {
+                        anchor: base,
+                        changes,
+                    });
+                    empty_git_base = true;
+                }
+            }
             let mut report = MergeReport::new(
                 NamedCommitRef {
                     branch: Some(source.to_string()),
@@ -620,6 +659,7 @@ impl Store {
                     .0
                     .commit
                     .quads;
+                let base_quads = if empty_git_base { 0 } else { base_quads };
                 if base_quads != target_quads {
                     return Err(changed_target(
                         target,
@@ -784,7 +824,7 @@ impl Store {
         };
         let t_o = if virtual_base.is_none() && base == tc {
             Toggles::default()
-        } else if o.require_unchanged_target {
+        } else if o.require_unchanged_target && virtual_base.is_none() {
             unchanged_target_toggles(self, set, base, tc, &dopts, &report)?
         } else {
             changes_to(tc)?
@@ -1413,8 +1453,8 @@ fn changed_target(target: &str, why: &str) -> Error {
 /// it does. Both walks run from the newest commit the two chains share, and each holds at
 /// most about as many keys as the largest net change of its chain from that commit,
 /// which for a chain that starts empty is the largest state it has had. An interval that
-/// only the change log supplies buffers one entry per logged change before it folds
-/// them, so there the cost follows the interval's churn. A bound is not applied here,
+/// only the change log supplies folds opposite changes as it scans and publishes
+/// the result only when coverage is complete. No additional cap is applied here,
 /// since a chain that once held many more quads than it does now would trip it on
 /// every later merge. The caller's `max_quads` still applies.
 fn unchanged_target_toggles(

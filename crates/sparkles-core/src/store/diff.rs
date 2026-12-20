@@ -3560,7 +3560,12 @@ impl Store {
         if let Some(g) = &o.graph {
             filter.keys[0] = Some(vec![graph_key(g)]);
         }
-        let mut found: Vec<(QuadKey, bool)> = Vec::new();
+        // A complete interval alternates adds and removes for each stored key.
+        // Fold while scanning, but keep the result private until we know there
+        // are no gaps. A partial interval need not alternate and must leave
+        // the fallback comparison's Net untouched.
+        let mut found = FxHashMap::default();
+        let mut changes = 0u64;
         let mut n = 0u64;
         let mut check = || {
             n += 1;
@@ -3578,10 +3583,13 @@ impl Store {
             &mut check,
             None,
             &mut |_, add, k| {
-                net.grow(160 + k.iter().map(|key| key.len()).sum::<usize>())?;
-                found.push((k.clone(), add));
-                if found.len() & 0xFFFF == 0 {
-                    o.over(found.len() as u64)?;
+                changes += 1;
+                if found.remove(k).is_none() {
+                    net.grow(256 + k.iter().map(|key| key.len()).sum::<usize>())?;
+                    found.insert(k.clone(), add);
+                    if found.len() & 0xFFFF == 0 {
+                        o.over(found.len() as u64)?;
+                    }
                 }
                 Ok(true)
             },
@@ -3589,7 +3597,6 @@ impl Store {
         if !holes.is_empty() {
             return Ok(None);
         }
-        let changes = found.len() as u64;
         for (k, add) in found {
             net.toggle(k, add)?;
         }

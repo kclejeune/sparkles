@@ -635,7 +635,8 @@ grandfather baseline can retain existing violations.
 | `--shex-max-import-mb N` | `16` | Most schema text that the imports of one ShEx schema may read, from files and the network together. `shex validate` and `validation` take it too. |
 | `--shex-import-timeout S` | `10` | Time that one http(s) import may take. The import is also held to `--outbound-timeout` and the request's budget. |
 | `--load-dir DIR` | | Let `LOAD <file:…>` read the regular files under `DIR`, with symbolic links resolved and nothing outside it. Without this flag, the server refuses file loads. |
-| `--git-sync-root DIR` | | Let datasets sync from the Git repositories under `DIR`, each named relative to it in the dataset's `git-sync.json`. Without this flag, the server refuses Git sync remotes. |
+| `--git-sync-root DIR` | | Share one operator-managed directory of Git repositories across all datasets. Git sync is disabled without a shared root or dataset mappings. |
+| `--git-sync-dataset-root DATASET=DIR` | | Restrict Git sync to mapped datasets. Repeat for each dataset. This option conflicts with `--git-sync-root`. |
 | `--embedding-secret NAME=SOURCE` | | A secret that vector indexes may name as their embedding API key: `NAME=env:VARIABLE` or `NAME=file:PATH`, read when a request is made. Repeatable. See [Embeddings computed on write](#embeddings-computed-on-write). |
 | `--no-embedding` | | Compute no embeddings. No worker sends text to a provider, and searches cannot pass text. The configurations are kept. |
 
@@ -1304,6 +1305,8 @@ operations pass their result to the next operation in the same process.
 ```sh
 sparkles ontology reason --input go.owl --output go-reasoned.ofn   # robot reason: writes .ofn, .owx, .omn, .obo, .json, .owl, .ttl or .nt (optional .gz)
 sparkles ontology reason --input go.owl --reasoner ELK --output go-elk.obo   # OWL 2 EL rules alone, writing OBO 1.4
+sparkles ontology reason --server http://localhost:3030 --dataset vocab relax reduce --output release.ofn
+sparkles ontology reduce --server http://localhost:3030 --dataset vocab --write-back
 sparkles ontology reduce --input x.owl --output y.json   # robot reduce: without the entailed subclass axioms, writing OBO Graphs JSON
 sparkles ontology relax  --input x.owl --output y.owx    # robot relax: subclass axioms from equivalences, writing OWL/XML
 sparkles ontology reason --input x.owl relax reduce --output y.omn   # a chain in one process, writing Manchester OWL syntax

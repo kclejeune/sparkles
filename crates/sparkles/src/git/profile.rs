@@ -1202,7 +1202,6 @@ fn scan_git_tree_with(
 
     let mut total_quads = 0u64;
     for entry in &manifest.graphs {
-        let expected_graph = entry.graph_name()?;
         let full_path = resolve_safe_path(&clean_dir, &entry.path)?;
         let (file, file_len) = open_regular_file_no_symlink(&full_path, &entry.path)?;
         if file_len > options.max_graph_file_bytes {
@@ -1220,80 +1219,16 @@ fn scan_git_tree_with(
             )));
         }
 
-        let mut reader = BoundedHashingReader::new(file, read_cap, entry.path.clone());
-        let mut graph_quad_count = 0u64;
-        // Track per-graph quad uniqueness using 256-bit hashes of canonical quad strings
-        // when strict_layout is enabled, keeping verification memory compact.
-        let mut seen_hashes: Option<HashSet<[u8; 32]>> = options.strict_layout.then(HashSet::new);
-
-        match manifest.syntax {
-            CanonicalSyntax::Turtle => {
-                let parser = RdfParser::from_format(RdfFormat::Turtle);
-                for parsed in parser.for_reader(BufReader::new(&mut reader)) {
-                    let q = parsed.map_err(|e| map_parse_or_limit_err(&entry.path, e))?;
-                    let quad = Quad::new(q.subject, q.predicate, q.object, expected_graph.clone());
-                    check_quad_limits_and_uniqueness(
-                        &quad,
-                        &entry.path,
-                        &mut total_quads,
-                        options.max_quads,
-                        seen_hashes.as_mut(),
-                    )?;
-                    on_quad(quad)?;
-                    graph_quad_count += 1;
-                }
-            }
-            CanonicalSyntax::NQuads => {
-                let parser = RdfParser::from_format(RdfFormat::NQuads);
-                for parsed in parser.for_reader(BufReader::new(&mut reader)) {
-                    let q = parsed.map_err(|e| map_parse_or_limit_err(&entry.path, e))?;
-                    if q.graph_name != expected_graph {
-                        return Err(GitError::RdfParse {
-                            path: entry.path.clone(),
-                            message: format!(
-                                "quad graph {} does not match manifest graph {}",
-                                q.graph_name, expected_graph
-                            ),
-                        });
-                    }
-                    check_quad_limits_and_uniqueness(
-                        &q,
-                        &entry.path,
-                        &mut total_quads,
-                        options.max_quads,
-                        seen_hashes.as_mut(),
-                    )?;
-                    on_quad(q)?;
-                    graph_quad_count += 1;
-                }
-            }
-        }
-
-        // Drain any trailing bytes (e.g. comments or trailing whitespace) so the SHA-256
-        // covers the entire file.
-        reader.drain_to_eof()?;
-        let (bytes_read, actual_sha) = reader.finish();
-        total_bytes = total_bytes.saturating_add(bytes_read);
-
-        if options.verify_checksums {
-            if actual_sha != entry.sha256 {
-                return Err(GitError::InvalidManifest(format!(
-                    "checksum mismatch for {}: expected {}, got {}",
-                    entry.path, entry.sha256, actual_sha
-                )));
-            }
-            if graph_quad_count != entry.quads {
-                return Err(GitError::InvalidManifest(format!(
-                    "quad count mismatch for {}: manifest declares {}, file parsed {}",
-                    entry.path, entry.quads, graph_quad_count
-                )));
-            }
-        } else if options.strict_layout && graph_quad_count == 0 {
-            return Err(GitError::InvalidManifest(format!(
-                "graph file {} contains zero quads",
-                entry.path
-            )));
-        }
+        let read = scan_graph(
+            file,
+            read_cap,
+            entry,
+            manifest.syntax,
+            options,
+            &mut total_quads,
+            &mut on_quad,
+        )?;
+        total_bytes = total_bytes.saturating_add(read);
     }
 
     let graph_count = manifest.graphs.len();
@@ -1304,6 +1239,94 @@ fn scan_git_tree_with(
         quad_count: total_quads,
         prefix_count,
     })
+}
+
+/// The directory reader and the Git blob reader enforce exactly the same
+/// syntax, count, digest, graph identity and uniqueness checks.
+pub(super) fn scan_graph(
+    file: impl Read,
+    read_cap: u64,
+    entry: &CanonicalGraphEntry,
+    syntax: CanonicalSyntax,
+    options: &ReadOptions,
+    total_quads: &mut u64,
+    mut on_quad: impl FnMut(Quad) -> GitResult<()>,
+) -> GitResult<u64> {
+    let expected_graph = entry.graph_name()?;
+    let mut reader = BoundedHashingReader::new(file, read_cap, entry.path.clone());
+    let mut graph_quad_count = 0u64;
+    // Track per-graph quad uniqueness using 256-bit hashes of canonical quad strings
+    // when strict_layout is enabled, keeping verification memory compact.
+    let mut seen_hashes: Option<HashSet<[u8; 32]>> = options.strict_layout.then(HashSet::new);
+
+    match syntax {
+        CanonicalSyntax::Turtle => {
+            let parser = RdfParser::from_format(RdfFormat::Turtle);
+            for parsed in parser.for_reader(BufReader::new(&mut reader)) {
+                let q = parsed.map_err(|e| map_parse_or_limit_err(&entry.path, e))?;
+                let quad = Quad::new(q.subject, q.predicate, q.object, expected_graph.clone());
+                check_quad_limits_and_uniqueness(
+                    &quad,
+                    &entry.path,
+                    total_quads,
+                    options.max_quads,
+                    seen_hashes.as_mut(),
+                )?;
+                on_quad(quad)?;
+                graph_quad_count += 1;
+            }
+        }
+        CanonicalSyntax::NQuads => {
+            let parser = RdfParser::from_format(RdfFormat::NQuads);
+            for parsed in parser.for_reader(BufReader::new(&mut reader)) {
+                let q = parsed.map_err(|e| map_parse_or_limit_err(&entry.path, e))?;
+                if q.graph_name != expected_graph {
+                    return Err(GitError::RdfParse {
+                        path: entry.path.clone(),
+                        message: format!(
+                            "quad graph {} does not match manifest graph {}",
+                            q.graph_name, expected_graph
+                        ),
+                    });
+                }
+                check_quad_limits_and_uniqueness(
+                    &q,
+                    &entry.path,
+                    total_quads,
+                    options.max_quads,
+                    seen_hashes.as_mut(),
+                )?;
+                on_quad(q)?;
+                graph_quad_count += 1;
+            }
+        }
+    }
+
+    // Drain any trailing bytes (e.g. comments or trailing whitespace) so the SHA-256
+    // covers the entire file.
+    reader.drain_to_eof()?;
+    let (bytes_read, actual_sha) = reader.finish();
+
+    if options.verify_checksums {
+        if actual_sha != entry.sha256 {
+            return Err(GitError::InvalidManifest(format!(
+                "checksum mismatch for {}: expected {}, got {}",
+                entry.path, entry.sha256, actual_sha
+            )));
+        }
+        if graph_quad_count != entry.quads {
+            return Err(GitError::InvalidManifest(format!(
+                "quad count mismatch for {}: manifest declares {}, file parsed {}",
+                entry.path, entry.quads, graph_quad_count
+            )));
+        }
+    } else if options.strict_layout && graph_quad_count == 0 {
+        return Err(GitError::InvalidManifest(format!(
+            "graph file {} contains zero quads",
+            entry.path
+        )));
+    }
+    Ok(bytes_read)
 }
 
 fn map_parse_or_limit_err(path: &str, err: oxrdfio::RdfParseError) -> GitError {
@@ -2642,7 +2665,7 @@ fn is_sha256_hex(s: &str) -> bool {
 /// decomposed into order-independent auxiliary quads before RDFC-1.0 runs so cross-graph
 /// blank-node identity between ordinary RDF positions and composite literals is preserved
 /// losslessly and deterministically.
-fn canonicalize_dataset_bounded(
+pub(super) fn canonicalize_dataset_bounded(
     quads: impl IntoIterator<Item = Quad>,
     max_quads: usize,
     max_blank_nodes: usize,
@@ -3151,7 +3174,7 @@ fn c14n_sort_key(label: &str) -> (u8, u64, &str) {
     (1, 0, label)
 }
 
-fn collect_quad_bnodes(q: &Quad, out: &mut HashSet<String>) {
+pub(super) fn collect_quad_bnodes(q: &Quad, out: &mut HashSet<String>) {
     if let NamedOrBlankNode::BlankNode(b) = &q.subject {
         out.insert(b.as_str().to_string());
     }

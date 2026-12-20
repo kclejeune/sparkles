@@ -33,6 +33,18 @@ pub struct Io {
     /// A database directory to read the ontology from, on the first command of a chain
     #[arg(long, conflicts_with = "input")]
     pub loc: Option<PathBuf>,
+    /// Read a server dataset on the first command of a chain
+    #[arg(long, requires = "dataset", conflicts_with_all = ["input", "loc"])]
+    pub server: Option<String>,
+    /// The dataset on --server
+    #[arg(long, requires = "server")]
+    pub dataset: Option<String>,
+    /// Allow plain HTTP to a server other than localhost
+    #[arg(long, requires = "server")]
+    pub insecure_http: bool,
+    /// Apply the final axiom changes to the server in one conditional edit
+    #[arg(long, requires = "server")]
+    pub write_back: bool,
     /// Write the ontology to this file after the command, in the syntax its extension
     /// names: .ofn, .owl (RDF/XML), .ttl, .nt, .owx (OWL/XML), .omn (Manchester),
     /// .obo (OBO 1.4) or .json (OBO Graphs JSON), each optionally .gz (repeatable)
@@ -267,10 +279,38 @@ impl Step {
 pub fn run(first: Step, opts: StoreOptions) -> Result<()> {
     let mut state: Option<WorkingOntology> = None;
     let rest = first.io().rest.clone();
+    let io = first.io();
+    #[cfg(feature = "auth")]
+    let mut edit = None;
+    if io.server.is_some() {
+        #[cfg(not(feature = "auth"))]
+        return crate::cli::common::remote_unavailable();
+        #[cfg(feature = "auth")]
+        {
+            io.read.request()?;
+            let at = super::ontology::Target {
+                loc: None,
+                server: io.server.clone(),
+                dataset: io.dataset.clone(),
+                insecure_http: io.insecure_http,
+            };
+            let (w, tag) = super::ontology::read_chain(&at, &io.read)?;
+            if io.write_back {
+                edit = Some((at, io.read.clone(), tag, w.doc.clone()));
+            }
+            state = Some(w);
+        }
+    }
     if !run_step(first, &mut state, &opts)? {
         std::process::exit(1);
     }
-    follow(state, rest, &opts)
+    follow(&mut state, rest, &opts)?;
+    #[cfg(feature = "auth")]
+    if let Some((at, read, tag, before)) = edit {
+        let after = &state.context("missing chain result")?.doc;
+        super::ontology::write_chain(&at, &read, &tag, &before, after)?;
+    }
+    Ok(())
 }
 
 /// Continue a chain whose first command, `classify FILE` or `check FILE`, has answered
@@ -297,12 +337,12 @@ pub fn resume(
     for o in &output {
         write_working(&w, o)?;
     }
-    follow(Some(w), rest, &opts)
+    follow(&mut Some(w), rest, &opts)
 }
 
 /// Run the commands of `rest` on the working ontology, one after another.
 fn follow(
-    mut state: Option<WorkingOntology>,
+    state: &mut Option<WorkingOntology>,
     mut rest: Vec<String>,
     opts: &StoreOptions,
 ) -> Result<()> {
@@ -313,7 +353,10 @@ fn follow(
             Err(e) => e.exit(),
         };
         rest = step.io().rest.clone();
-        if !run_step(step, &mut state, opts)? {
+        if step.io().server.is_some() {
+            bail!("CHAINED INPUT ERROR use --server only on the first command");
+        }
+        if !run_step(step, state, opts)? {
             std::process::exit(1);
         }
     }
@@ -531,7 +574,9 @@ fn read_input(io: &Io, opts: &StoreOptions, q: &QueryOptions) -> Result<WorkingO
         );
         return Ok(WorkingOntology::from_opened(name, &o, ds.prefixes(), q)?);
     }
-    bail!("name the ontology to read: --input FILE or --loc DIR on the first command")
+    bail!(
+        "name the ontology to read: --input FILE, --loc DIR or --server URL --dataset NAME on the first command"
+    )
 }
 
 /// ROBOT's `OptionsHelper.optionIsTrue`: `true` or `yes` in any case.

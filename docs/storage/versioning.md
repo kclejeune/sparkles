@@ -88,9 +88,20 @@ Sparkles serializes datasets to `sparkles-git-v1` layout and syncs with Git repo
 
 - **`sparkles git write-tree` / `verify`:** Writes `.sparkles-git/manifest.json` and sorted per-graph Turtle/N-Quads with dataset-wide RDFC-1.0 blank nodes (byte-identical across builds); `verify` stream-checks manifests, digests, counts, and syntax.
 - **`sparkles git export` / `import`:** Exports commits individually or squashed to a non-bare repo with provenance trailers and commit-to-SHA map. Import updates `git/<remote>/<ref>` without modifying the working tree; [merging](#branches-and-merges) is optional.
-- **`/$/git-sync`:** Configures remotes under `--git-sync-root` and runs webhook/manual imports as durable jobs ([API.md](../API.md#git-sync)).
+- **`/$/git-sync`:** Configures remotes under shared or dataset-specific roots and runs webhook and manual imports as durable jobs ([API.md](../API.md#git-sync)).
 
-Serialization preserves cross-graph blank nodes (including `cdt:List`/`cdt:Map`; RDF 1.2 triple terms keep oxrdf labels). Exports refuse bare repos, linked worktrees, and dirty tracked files, staging via a temporary index and v5 journal. Tracking branches need a readable empty genesis commit.
+Serialization preserves cross-graph blank nodes (including `cdt:List`/`cdt:Map`; RDF 1.2 triple terms keep oxrdf labels). Exports refuse bare repos, linked worktrees, and dirty tracked files, staging via a temporary index and v5 journal.
+Imports validate the whole listing and compare graphs against the last verified
+tracking snapshot. A changed file can also affect graphs linked by blank nodes.
+The first merge uses an empty Git base even when a clone or restore already
+contains local data. Clones and backups omit `git-sync.json`, so the destination
+operator controls which repositories and webhook secrets are available.
+
+For separate tenants, start the server with
+`--git-sync-dataset-root vocab=/srv/git/team-a --git-sync-dataset-root terms=/srv/git/team-b`.
+Only mapped datasets can sync. Several datasets can share a tenant directory.
+The shared `--git-sync-root` mode gives every dataset access to the same set
+of repositories.
 
 ## Configuration and usage
 

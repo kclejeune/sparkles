@@ -64,7 +64,13 @@ Include the text index when the query uses full-text search.
 enforce logical transaction ownership across bindings, while `sparkles check` retries
 live integrity checks across compaction switches and history retirement.
 Compare the graphs before merging, follow the [change feed](storage/versioning.md#diffs-change-feeds-and-history-queries)
-or [export to Git](storage/versioning.md#git-serialization-and-export).
+or [sync with Git](storage/versioning.md#git-serialization-and-export).
+Each dataset can use its own repository root. Signed webhooks queue the newest
+push for each ref, subject to a per-remote delivery limit.
+
+[ROBOT-compatible chains](reasoning/owl-classification.md#dl-query-and-robot-commands)
+read files, local stores or server datasets. A chain can publish its final
+axiom changes as one conditional server edit.
 Account for retained data when setting [storage quotas](storage/README.md#dataset-storage-quotas).
 The [storage guide](storage/README.md#storage-and-indexes) covers loading,
 [adaptive and embedded compaction](USAGE.md#automatic-compaction), ordered IRI tail extension, sparse vocabulary digest

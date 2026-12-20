@@ -1084,7 +1084,7 @@ export interface paths {
         get: operations["getGitSyncConfig"];
         /**
          * Set git sync configuration
-         * @description Needs `admin` on every branch and graph of the dataset, since webhook runs write the tracking and target branches under Git sync's own authority. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need the server's `--git-sync-root`, and a saved file of an unknown version is not replaced.
+         * @description Needs `admin` on every branch and graph of the dataset, since webhook runs write the tracking and target branches under Git sync's own authority. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need a shared or dataset-specific Git sync root, and a saved file of an unknown version is not replaced.
          */
         put: operations["putGitSyncConfig"];
         post?: never;
@@ -1130,7 +1130,7 @@ export interface paths {
         put?: never;
         /**
          * Inbound git sync webhook
-         * @description Authenticated by HMAC-SHA256: GitHub's `X-Hub-Signature-256` over the body, or Standard Webhooks' `webhook-id`, `webhook-timestamp` and `webhook-signature` within the configured timestamp window. Every failure before a verified signature answers the same `401`. A delivery is deduplicated by a key derived from what its signature covers. An allowed push enqueues a `git-import` run of the ref's current tip.
+         * @description Authenticated by HMAC-SHA256: GitHub's `X-Hub-Signature-256` over the body, or Standard Webhooks' `webhook-id`, `webhook-timestamp` and `webhook-signature` within the configured timestamp window. Every failure before a verified signature answers the same `401`. A delivery is deduplicated by a key derived from what its signature covers. A remote accepts 30 new deliveries per rolling minute per process, then answers `429`. The newest delivery supersedes older queued webhooks for that remote and ref. Its `git-import` run reads the current tip.
          */
         post: operations["gitSyncWebhook"];
         delete?: never;
@@ -9342,7 +9342,7 @@ export interface components {
              * @enum {string}
              */
             onConflict?: "ours" | "theirs" | "union";
-            /** @description The repository, relative to the server's `--git-sync-root`, without `.` or `..`. */
+            /** @description The repository, relative to the Git sync root assigned to this dataset, without `.` or `..`. */
             repoPath: string;
             /** @description The Sparkles branch merged into (default `main`, and `null` also means `main`). It cannot be a `git/` branch. */
             targetBranch?: string | null;

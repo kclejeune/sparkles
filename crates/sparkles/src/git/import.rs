@@ -7,23 +7,16 @@
 //! branch into a target Sparkles branch using [F09](crate::branch) with a fast-forward or
 //! three-way merge policy.
 //!
-//! A tracking branch starts at the genesis commit of its target branch, so it holds only
-//! what the repository holds. A first import is therefore additive on the target: data
-//! the repository does not hold stays, and later imports delete only what the repository
-//! itself deleted.
-//!
-//! The importer reads the tracking branch's quads and the repository's tree into memory
-//! to compute the net change, so an import holds about three copies of the larger of the
-//! two. [`ReadOptions`] bounds the repository side.
+//! Tracking branches have an empty Git base even on populated clones and
+//! restores. Imports validate the listing first, then compare individual
+//! graphs and their connected blank-node partitions against a pinned head.
 
 use crate::Dataset;
 use crate::branch::{
     BranchOptions, ConflictScope, MAIN, MergeOptions, MergeOutcome, Take,
     valid_name as valid_branch_name,
 };
-use crate::git::profile::{
-    ReadOptions, read_git_tree_with, try_datasets_isomorphic, validate_relative_path,
-};
+use crate::git::profile::{self, ReadOptions, validate_relative_path};
 use crate::git::{GitError, GitResult};
 use crate::guard::{Precondition, WriteOptions};
 use crate::history::At;
@@ -33,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -157,7 +152,7 @@ pub struct GitImportOptions {
     /// fetch writes a private ref for this import only.
     pub fetch_remote: Option<String>,
     /// Target Sparkles branch for the F09 merge (default: `Some("main")`). A new tracking
-    /// branch starts at this branch's genesis commit.
+    /// branch starts with an empty Git base, even on a restored dataset.
     pub target_branch: Option<String>,
     /// Merge policy after updating the tracking branch (default: [`GitMergePolicy::None`]).
     pub merge_policy: GitMergePolicy,
@@ -431,12 +426,7 @@ pub fn import_git_ref(
         drop(fetched);
         lease.call(GitImportStage::Prepare)?;
 
-        // Extract the canonical tree from the commit into a private temp directory
-        // without touching the repository's working tree or index.
-        let tmp = tempfile::tempdir().map_err(|e| GitError::io(repo_dir, e))?;
-        extract_canonical_tree_from_commit(&repo, &meta.sha, tmp.path(), options)?;
-        let tree = read_git_tree_with(tmp.path(), &options.read_options)?;
-        drop(tmp);
+        let tree = list_tree(&repo, &meta.sha, options)?;
         Ok((meta, tree))
     })?;
     lease.call(GitImportStage::Prepare)?;
@@ -444,12 +434,26 @@ pub fn import_git_ref(
     let lock = import_lock(dataset.store().dataset_id(), &tracking_branch);
     let _held = lock.lock();
 
-    // A new tracking branch starts at the target's genesis commit, so it holds only what
-    // the repository holds and its first merge into the target adds and never deletes.
+    let mut initial = None;
     let (tracking_info, branch_created) = match dataset.branch_info(&tracking_branch) {
         Ok(info) => (info, false),
         Err(crate::Error::Branch(ref b)) if b.code == "no-such-branch" => {
-            require_empty_base(dataset, target_branch, &tracking_branch)?;
+            // Validate every blob before creating a branch. Reuse the
+            // resulting inserts once its empty base is established.
+            initial = Some(lease.during(&repo.stop, || {
+                tree.compare(&repo, &Dataset::memory().snapshot(), &options.read_options)
+            })?);
+            // Prefer the empty genesis when retained. A populated or
+            // unavailable genesis needs a private empty commit on the fork.
+            let at = match dataset.store().branch_snapshot_at(
+                target_branch,
+                &At::Commit(0),
+                &Default::default(),
+            ) {
+                Ok((snap, _)) if snap.is_empty() => At::Commit(0),
+                Ok(_) | Err(crate::Error::HistoryGone(_)) => At::Head,
+                Err(e) => return Err(GitError::Store(e)),
+            };
             hook(options, GitImportStage::TrackingBranch)?;
             let _effect = effect_gate(dataset, options);
             if _effect.is_some() {
@@ -460,7 +464,7 @@ pub fn import_git_ref(
                     &tracking_branch,
                     &BranchOptions {
                         from: target_branch.to_string(),
-                        at: At::Commit(0),
+                        at,
                         note: Some(format!(
                             "Git tracking branch for {} {full_ref}",
                             options.remote
@@ -471,7 +475,7 @@ pub fn import_git_ref(
                 .map_err(|e| match e {
                     crate::Error::Branch(_) => GitError::Store(e),
                     other => GitError::HistoryUnavailable(format!(
-                        "the genesis commit of {target_branch} cannot be read to start {tracking_branch}: {other}"
+                        "the fork of {target_branch} cannot be read to start {tracking_branch}: {other}"
                     )),
                 })?;
             (info, true)
@@ -479,7 +483,36 @@ pub fn import_git_ref(
         Err(e) => return Err(GitError::Store(e)),
     };
 
-    let tracking_ds = dataset.branch(&tracking_branch)?;
+    let tracking_ds = dataset.branch_with_id(&tracking_branch, tracking_info.id)?;
+    // A stop immediately after branch creation is recoverable. Only clear
+    // inherited quads, never an independent tracking write.
+    if let Some(from) = &tracking_info.from {
+        let inherited = tracking_ds.snapshot();
+        let seq = from.seq;
+        if inherited.commit == seq && !inherited.is_empty() {
+            hook(options, GitImportStage::TrackingCommit)?;
+            let refusal = PublishCheck::new(options);
+            let opts = WriteOptions {
+                before_publish: refusal.hook(),
+                precondition: Some(Precondition::new(move |s| {
+                    if s.commit != seq {
+                        return Err(crate::Error::PreconditionFailed(
+                            "the Git fork moved".into(),
+                        ));
+                    }
+                    Ok(())
+                })),
+                message: Some("Initialize empty Git tracking base".into()),
+                ..Default::default()
+            };
+            let _effect = effect_gate(dataset, options);
+            let result = tracking_ds.transaction_receipt_with(opts, |tx| {
+                inherited.for_each_quad(|q| tx.remove_ids(*q).map(|_| ()))
+            });
+            refusal.take()?;
+            result?;
+        }
+    }
     let author = Some(
         options
             .author
@@ -525,16 +558,23 @@ pub fn import_git_ref(
     for _attempt in 0..3 {
         let snap = tracking_ds.snapshot();
         let head = snap.commit;
-        let current_quads = snapshot_quads(&snap)?;
-        drop(snap);
-        let same_quads =
-            try_datasets_isomorphic(current_quads.iter().cloned(), tree.quads.iter().cloned())?;
-        if same_quads {
+        let change = match initial.take() {
+            Some(change) if snap.is_empty() => change,
+            _ => lease.during(&repo.stop, || {
+                tree.compare(&repo, &snap, &options.read_options)
+            })?,
+        };
+        let NetChange {
+            to_delete,
+            to_insert,
+            mut verified,
+        } = change;
+        if to_delete.is_empty() && to_insert.is_empty() {
+            verified.remember(&snap);
             outcome = Some((true, head, 0, 0));
             break;
         }
-        let (to_delete, to_insert) = compute_net_change(&current_quads, &tree.quads)?;
-        drop(current_quads);
+        drop(snap);
         hook(options, GitImportStage::TrackingCommit)?;
         let mut opts = write_opts.clone();
         let refusal = PublishCheck::new(options);
@@ -553,14 +593,19 @@ pub fn import_git_ref(
         let _effect = effect_gate(dataset, options);
         match tracking_ds.transaction_receipt_with(opts, |tx| {
             for q in &to_delete {
-                tx.remove(q.as_ref())?;
+                tx.remove_ids(*q)?;
             }
             for q in &to_insert {
                 tx.insert(q.as_ref())?;
             }
+            verified.inserted(&tx.labels);
             Ok(())
         }) {
             Ok((_, receipt)) => {
+                let current = tracking_ds.snapshot();
+                if current.commit == receipt.commit.seq {
+                    verified.remember(&current);
+                }
                 outcome = Some((false, receipt.commit.seq, ins, del));
                 break;
             }
@@ -584,18 +629,22 @@ pub fn import_git_ref(
     // Each prefix operation publishes on its own, so each is preceded by a `Publish`
     // check, and a stop between two of them leaves the rest for the next import.
     let current_prefixes = tracking_ds.prefixes();
-    let same_prefixes = current_prefixes == tree.prefixes;
+    let same_prefixes = current_prefixes == tree.manifest.prefixes;
     let mut prefixes_updated = 0usize;
     if !same_prefixes {
         if same_quads {
             hook(options, GitImportStage::TrackingCommit)?;
         }
-        prefixes_updated =
-            replace_prefixes(&tracking_ds, &current_prefixes, &tree.prefixes, || {
+        prefixes_updated = replace_prefixes(
+            &tracking_ds,
+            &current_prefixes,
+            &tree.manifest.prefixes,
+            || {
                 let effect = effect_gate(dataset, options);
                 hook(options, GitImportStage::Publish)?;
                 Ok(effect)
-            })?;
+            },
+        )?;
     }
     let already_imported = same_quads && same_prefixes;
 
@@ -630,39 +679,6 @@ pub fn import_git_ref(
         merge_policy: options.merge_policy,
         merge: merge_summary,
     })
-}
-
-/// Refuse to start `tracking` when `target`'s first commit holds quads, as it does in a
-/// clone of a populated dataset: the tracking branch would start with the target's data,
-/// and the import's deletions of it would merge into the target. A first commit that
-/// cannot be read is refused as unavailable history.
-fn require_empty_base(dataset: &Dataset, target: &str, tracking: &str) -> GitResult<()> {
-    let unreadable = |e: crate::Error| {
-        GitError::HistoryUnavailable(format!(
-            "the genesis commit of {target} cannot be read to start {tracking}: {e}"
-        ))
-    };
-    let (snap, resolved) = dataset
-        .store()
-        .branch_snapshot_at(target, &At::Commit(0), &Default::default())
-        .map_err(unreadable)?;
-    let mut any = false;
-    let scan = snap.for_each_quad(|_| {
-        any = true;
-        Err(crate::Error::invalid("a quad was found"))
-    });
-    if !any {
-        scan.map_err(unreadable)?;
-    }
-    if any || resolved.commit.quads > 0 {
-        return Err(GitError::TrackingBaseNotEmpty(format!(
-            "the first commit of {target} already holds {} quads, as a clone of a populated \
-             dataset does, so {tracking} cannot start empty and its first merge could delete \
-             them",
-            resolved.commit.quads.max(1)
-        )));
-    }
-    Ok(())
 }
 
 // Lock before any branch or main writer. The last Publish check remains
@@ -772,17 +788,6 @@ fn single_line(s: &str) -> String {
         .join(" ")
 }
 
-fn snapshot_quads(snap: &crate::store::Snapshot) -> GitResult<Vec<Quad>> {
-    let mut quads = Vec::new();
-    snap.for_each_quad(|q| {
-        if let Some(quad) = snap.quad_to_terms(q) {
-            quads.push(quad);
-        }
-        Ok(())
-    })?;
-    Ok(quads)
-}
-
 /// Replace the prefixes `current` of `ds` with `target`, calling `check` before each
 /// operation, since each one publishes on its own. A rebind is two operations.
 fn replace_prefixes<G>(
@@ -827,6 +832,8 @@ type RemoteSeam = Option<Box<dyn FnOnce(&Path)>>;
 
 #[cfg(test)]
 thread_local! {
+    static CANONICALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GRAPH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// A test seam that runs between the lookup of a configured remote and its fetch.
     static REMOTE_LOOKED_UP: std::cell::RefCell<RemoteSeam> =
         const { std::cell::RefCell::new(None) };
@@ -1132,6 +1139,8 @@ impl GitRepo {
             }
         }
         cmd.env("GIT_TERMINAL_PROMPT", "0");
+        // Cached checksums refer to the listed objects themselves.
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
         if let Some(c) = &self.ceiling {
             cmd.env("GIT_CEILING_DIRECTORIES", c);
         }
@@ -2483,15 +2492,12 @@ fn parse_tree_entry(record: &[u8]) -> GitResult<TreeEntry<'_>> {
     })
 }
 
-/// Extract `.sparkles-git/` and `graphs/` from `commit_sha` into `dest_dir` with
-/// `git ls-tree` and `git cat-file blob`, refusing non-directory roots, symlinks,
-/// submodules, path traversal, too many entries and oversized trees.
-fn extract_canonical_tree_from_commit(
+/// Check every tree entry and limit even when its blob can be skipped.
+fn list_tree(
     repo: &GitRepo,
     commit_sha: &str,
-    dest_dir: &Path,
     options: &GitImportOptions,
-) -> GitResult<()> {
+) -> GitResult<ImportTree> {
     let read_options = &options.read_options;
     // The two roots themselves must be directories when present.
     let roots = repo.run(
@@ -2534,7 +2540,7 @@ fn extract_canonical_tree_from_commit(
         max_listing,
     )?;
     let mut total_bytes: u64 = 0;
-    let mut saw_manifest = false;
+    let mut blobs = HashMap::new();
     let mut entries = 0usize;
 
     for record in listing.split(|&b| b == 0).filter(|r| !r.is_empty()) {
@@ -2576,7 +2582,6 @@ fn extract_canonical_tree_from_commit(
             GitError::InvalidManifest(format!("invalid blob size {:?} for {rel_path}", e.size))
         })?;
         if rel_path == ".sparkles-git/manifest.json" {
-            saw_manifest = true;
             if blob_size > read_options.max_manifest_bytes {
                 return Err(GitError::InvalidManifest(format!(
                     "manifest exceeds max_manifest_bytes ({blob_size} > {})",
@@ -2598,34 +2603,47 @@ fn extract_canonical_tree_from_commit(
                 read_options.max_total_bytes
             )));
         }
-        let blob = repo.run(
-            &["cat-file", "blob", e.oid],
-            usize::try_from(blob_size).unwrap_or(usize::MAX),
-        )?;
-        if blob.len() as u64 != blob_size {
+        if blobs
+            .insert(
+                rel_path.to_owned(),
+                Blob {
+                    oid: e.oid.to_owned(),
+                    size: blob_size,
+                },
+            )
+            .is_some()
+        {
             return Err(GitError::InvalidManifest(format!(
-                "git blob size mismatch for {rel_path}"
+                "duplicate tree path {rel_path}"
             )));
         }
-        let out_path = dest_dir.join(rel_path);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| GitError::io(parent, e))?;
-        }
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&out_path)
-            .map_err(|e| GitError::io(&out_path, e))?;
-        f.write_all(&blob).map_err(|e| GitError::io(&out_path, e))?;
     }
-
-    if !saw_manifest {
-        return Err(GitError::InvalidManifest(format!(
-            "commit {commit_sha} does not contain .sparkles-git/manifest.json"
-        )));
+    let raw = blobs
+        .remove(profile::MANIFEST_REL_PATH)
+        .ok_or_else(|| {
+            GitError::InvalidManifest(format!(
+                "commit {commit_sha} does not contain .sparkles-git/manifest.json"
+            ))
+        })?
+        .read(repo)?;
+    let manifest = profile::parse_and_validate_manifest(&raw, read_options.strict_layout)?;
+    let mut graphs = HashMap::new();
+    for entry in &manifest.graphs {
+        let blob = blobs
+            .remove(&entry.path)
+            .ok_or_else(|| GitError::InvalidManifest(format!("missing graph {}", entry.path)))?;
+        graphs.insert(entry.path.clone(), blob);
     }
-    Ok(())
+    if read_options.strict_layout
+        && let Some(path) = blobs.keys().find(|p| p.starts_with("graphs/"))
+    {
+        return Err(GitError::InvalidManifest(format!("unlisted graph {path}")));
+    }
+    Ok(ImportTree { manifest, graphs })
 }
+
+mod change;
+use change::{Blob, ImportTree, NetChange};
 
 fn term_has_blank_node(term: &Term) -> bool {
     match term {
@@ -2645,54 +2663,10 @@ fn quad_has_blank_node(quad: &Quad) -> bool {
         || matches!(&quad.graph_name, GraphName::BlankNode(_))
 }
 
-/// Compute the minimal net change `(to_delete, to_insert)` from `current` to `target`.
-/// Ground quads use exact set difference. Quads that name blank nodes, directly or inside
-/// composite literals, are kept when their subsets are isomorphic and otherwise replaced
-/// as one set, which preserves blank-node identity across graphs and literals.
-fn compute_net_change(current: &[Quad], target: &[Quad]) -> GitResult<(Vec<Quad>, Vec<Quad>)> {
-    let mut cur_ground = HashSet::new();
-    let mut cur_bnode = Vec::new();
-    for q in current {
-        if quad_has_blank_node(q) {
-            cur_bnode.push(q.clone());
-        } else {
-            cur_ground.insert(q.clone());
-        }
-    }
-
-    let mut tgt_ground = HashSet::new();
-    let mut tgt_bnode = Vec::new();
-    for q in target {
-        if quad_has_blank_node(q) {
-            tgt_bnode.push(q.clone());
-        } else {
-            tgt_ground.insert(q.clone());
-        }
-    }
-
-    let mut to_delete: Vec<Quad> = cur_ground.difference(&tgt_ground).cloned().collect();
-    let mut to_insert: Vec<Quad> = tgt_ground.difference(&cur_ground).cloned().collect();
-
-    let bnodes_same = if cur_bnode.is_empty() && tgt_bnode.is_empty() {
-        true
-    } else if cur_bnode.len() != tgt_bnode.len() {
-        false
-    } else {
-        try_datasets_isomorphic(cur_bnode.iter().cloned(), tgt_bnode.iter().cloned())?
-    };
-
-    if !bnodes_same {
-        to_delete.extend(cur_bnode);
-        to_insert.extend(tgt_bnode);
-    }
-
-    Ok((to_delete, to_insert))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::profile::collect_dataset_quads;
+    use crate::git::profile::{collect_dataset_quads, try_datasets_isomorphic};
     use crate::git::{
         CanonicalSyntax, GitExportMode, GitExportOptions, datasets_isomorphic, export_branch_to_git,
     };
@@ -3440,6 +3414,108 @@ mod tests {
         (s, src, repo)
     }
 
+    #[test]
+    fn a_ground_edit_skips_linked_blobs_and_unchanged_blank_partitions() {
+        let b = BlankNode::new_unchecked("shared");
+        let (_s, src, repo) = exported_repo(&[
+            Quad::new(
+                b.clone(),
+                NamedNode::new_unchecked("urn:p"),
+                NamedNode::new_unchecked("urn:o"),
+                GraphName::DefaultGraph,
+            ),
+            Quad::new(
+                NamedNode::new_unchecked("urn:s"),
+                NamedNode::new_unchecked("urn:p"),
+                b,
+                NamedNode::new_unchecked("urn:other"),
+            ),
+        ]);
+        let (_d, dst) = open_temp_dataset();
+        let opts = GitImportOptions::default();
+        dst.import_git_ref(repo.path(), &opts).unwrap();
+        let tracking = dst.branch("git/origin/main").unwrap();
+        let before = quad_set(&tracking);
+        let added = ground("urn:new", "urn:value");
+        insert_all(&src, std::slice::from_ref(&added));
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        GRAPH_READS.set(0);
+        CANONICALIZATIONS.set(0);
+        let report = dst.import_git_ref(repo.path(), &opts).unwrap();
+        assert_eq!((report.quads_inserted, report.quads_deleted), (1, 0));
+        assert_eq!(GRAPH_READS.replace(0), 1);
+        assert_eq!(CANONICALIZATIONS.replace(0), 0);
+        assert_eq!(
+            quad_set(&tracking),
+            before.into_iter().chain([added]).collect()
+        );
+
+        // The same unchanged blob must also participate in a real change
+        // to the connected component, without breaking its shared node.
+        let removed: Vec<_> = quad_set(&src)
+            .into_iter()
+            .filter(|q| matches!(q.subject, NamedOrBlankNode::BlankNode(_)))
+            .collect();
+        remove_all(&src, &removed);
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        dst.import_git_ref(repo.path(), &opts).unwrap();
+        assert_eq!(GRAPH_READS.replace(0), 1);
+        assert!(datasets_isomorphic(quad_set(&src), quad_set(&tracking)));
+    }
+
+    #[test]
+    fn only_changed_graph_blobs_are_read_and_stale_digests_fail_closed() {
+        let (_s, src, repo) = exported_repo(&[
+            ground("urn:default", "urn:value"),
+            q("urn:s", "urn:p", "urn:o", Some("urn:other")),
+        ]);
+        let (_d, dst) = open_temp_dataset();
+        let mut opts = GitImportOptions {
+            merge_policy: GitMergePolicy::None,
+            ..ff_opts()
+        };
+        GRAPH_READS.set(0);
+        dst.import_git_ref(repo.path(), &opts).unwrap();
+        assert_eq!(GRAPH_READS.replace(0), 2);
+        dst.import_git_ref(repo.path(), &opts).unwrap();
+        assert_eq!(GRAPH_READS.replace(0), 0);
+        insert_all(&src, &[ground("urn:new", "urn:value")]);
+        export_branch_to_git(&src, repo.path(), &GitExportOptions::default()).unwrap();
+        let report = dst.import_git_ref(repo.path(), &opts).unwrap();
+        assert_eq!((report.quads_inserted, report.quads_deleted), (1, 0));
+        assert_eq!(GRAPH_READS.replace(0), 1);
+        opts.read_options.max_quads = 2;
+        assert!(dst.import_git_ref(repo.path(), &opts).is_err());
+        opts.read_options = ReadOptions::default();
+        let manifest = profile::verify_git_tree(repo.path()).unwrap().manifest;
+        let path = &manifest.graphs[0].path;
+        fs::write(repo.path().join(path), "<urn:s> <urn:p> <urn:corrupt> .\n").unwrap();
+        run_git(repo.path(), &["add", path]).unwrap();
+        run_git(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "stale checksum",
+            ],
+        )
+        .unwrap();
+        assert!(
+            dst.import_git_ref(repo.path(), &opts)
+                .unwrap_err()
+                .to_string()
+                .contains("checksum mismatch")
+        );
+        let (_new, fresh) = open_temp_dataset();
+        assert!(fresh.import_git_ref(repo.path(), &opts).is_err());
+        assert!(fresh.branch_info("git/origin/main").is_err());
+    }
+
     /// Sol 5: an import interrupted between the tracking commit and the merge finishes
     /// the merge on retry, and a write to the tracking branch is undone by the next
     /// import (Sol 7).
@@ -3636,54 +3712,53 @@ mod tests {
         collect_dataset_quads(ds).unwrap().into_iter().collect()
     }
 
-    /// Astra r2 1: a clone's first commit holds the source's data, so a tracking branch
-    /// started there would delete it on merge. The import refuses before creating it.
     #[test]
-    fn r2_a_populated_clone_refuses_an_empty_base() {
+    fn clone_starts_empty_and_only_merges_repository_deletions() {
         let local = ground("http://example.org/local", "http://example.org/keep");
+        let git = ground("http://example.org/git", "http://example.org/1");
         let (_s, src) = open_temp_dataset();
         insert_all(&src, std::slice::from_ref(&local));
-        let repo = tempfile::tempdir().unwrap();
-        exported(
-            &[ground("http://example.org/git", "http://example.org/1")],
-            repo.path(),
-        );
+        fs::write(src.store().root().unwrap().join("git-sync.json"), "{}").unwrap();
+        let (_r, upstream, repo) = exported_repo(std::slice::from_ref(&git));
         let out = tempfile::tempdir().unwrap();
         let clone_dir = out.path().join("clone");
         src.store()
             .clone_to(&clone_dir, &crate::store::CloneOptions::default())
             .unwrap();
+        assert!(!clone_dir.join("git-sync.json").exists());
         let clone = Dataset::from_store(Store::open(&clone_dir, StoreOptions::default()).unwrap());
         assert_eq!(clone.store().head_commit().seq, 0);
         clone
             .create_branch("dev", &BranchOptions::default())
             .unwrap();
-        let tracking = tracking_branch_name("origin", "refs/heads/main").unwrap();
-        for policy in [
-            GitMergePolicy::FastForward,
-            GitMergePolicy::Merge,
-            GitMergePolicy::None,
-        ] {
-            for target in [MAIN, "dev"] {
-                let opts = GitImportOptions {
-                    merge_policy: policy,
-                    target_branch: Some(target.into()),
-                    ..ff_opts()
-                };
-                let err = clone.import_git_ref(repo.path(), &opts).unwrap_err();
-                assert_eq!(
-                    err.code(),
-                    "tracking-base-not-empty",
-                    "{policy:?} {target}: {err}"
-                );
-                assert!(clone.branch_info(&tracking).is_err(), "{policy:?} {target}");
-            }
-        }
-        assert_eq!(quad_set(&clone), HashSet::from([local.clone()]));
         assert_eq!(
-            quad_set(&clone.branch("dev").unwrap()),
-            HashSet::from([local])
+            clone
+                .import_git_ref(repo.path(), &ff_opts())
+                .unwrap_err()
+                .code(),
+            "not-fast-forward"
         );
+        let tracking = clone.branch("git/origin/main").unwrap();
+        assert_eq!(quad_set(&tracking), HashSet::from([git.clone()]));
+        let opts = GitImportOptions {
+            merge_policy: GitMergePolicy::Merge,
+            ..ff_opts()
+        };
+        for target in [MAIN, "dev"] {
+            let mut o = opts.clone();
+            o.target_branch = Some(target.into());
+            let report = clone.import_git_ref(repo.path(), &o).unwrap();
+            assert!(report.already_imported);
+            assert_eq!(
+                quad_set(&clone.branch(target).unwrap()),
+                HashSet::from([local.clone(), git.clone()])
+            );
+        }
+        remove_all(&upstream, &[git]);
+        export_branch_to_git(&upstream, repo.path(), &GitExportOptions::default()).unwrap();
+        clone.import_git_ref(repo.path(), &opts).unwrap();
+        assert_eq!(quad_set(&clone), HashSet::from([local]));
+        assert!(quad_set(&tracking).is_empty());
     }
 
     /// A target branch forked from a populated `main` of an ordinary dataset starts at
@@ -4887,10 +4962,8 @@ mod tests {
         assert!(err.to_string().contains("-- up +refs/heads/main"), "{err}");
     }
 
-    /// Astra r4 10: a restored dataset whose first commit cannot be read refuses to start
-    /// a tracking branch, as unavailable history.
     #[test]
-    fn r4_a_restore_without_its_first_commit_is_history_unavailable() {
+    fn a_restore_without_its_first_commit_keeps_local_data() {
         let (_s, src) = open_temp_dataset();
         src.store()
             .set_retention(crate::history::Retention {
@@ -4919,6 +4992,7 @@ mod tests {
             !genesis(&src),
             "the source's first commit is still readable"
         );
+        fs::write(src.store().root().unwrap().join("git-sync.json"), "{}").unwrap();
         let capture = src.store().backup_capture("r4").unwrap();
         let out = tempfile::tempdir().unwrap();
         let restored_dir = out.path().join("restored");
@@ -4936,10 +5010,17 @@ mod tests {
             merge_policy: GitMergePolicy::Merge,
             ..ff_opts()
         };
-        let err = restored.import_git_ref(repo.path(), &opts).unwrap_err();
-        assert_eq!(err.code(), "history-unavailable", "{err}");
-        assert!(restored.branch_info("git/origin/main").is_err());
-        assert_eq!(quad_set(&restored), before);
+        assert!(!restored_dir.join("git-sync.json").exists());
+        let report = restored.import_git_ref(repo.path(), &opts).unwrap();
+        assert!(report.branch_created);
+        let imported = quad_set(&restored.branch("git/origin/main").unwrap());
+        assert_eq!(imported.len(), 1);
+        assert_eq!(
+            quad_set(&restored),
+            before.union(&imported).cloned().collect()
+        );
+        let retry = restored.import_git_ref(repo.path(), &opts).unwrap();
+        assert!(retry.merge.unwrap().up_to_date);
     }
 
     /// Astra r4 1 and 3: a repeat sync of an unchanged ref still answers up to date once

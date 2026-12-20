@@ -17555,33 +17555,35 @@ active captures, applied commits, bytes transferred, errors by kind, reseeds and
 
 A dataset imports a canonical Git tree onto a `git/<remote>/<ref>` tracking branch as a
 net-change commit and can [merge](#merges) it into a target branch. The tracking branch
-starts at the target's empty genesis commit, so it holds only what the repository holds,
-and a first merge into a populated target adds the repository's data. Later imports
-delete what the repository deleted. A merge with `onConflict: theirs` also replaces the
-target's own values in the cells where they conflict with the repository's. A tracking branch
-starts only from a first commit of the target that the import can read and that holds no
-quads. A first commit that holds quads, as a clone's does, refuses with
-`tracking-base-not-empty`, and one that history can no longer reconstruct refuses with
-`history-unavailable`, both before the branch is created. A restore keeps its commit
-sequence, so it starts a tracking branch only when its first commit is still readable and
-empty. The `fast-forward` policy merges while the target holds exactly the quads of the
+starts with an empty Git base, including on clones and restores whose first
+commit holds data or has expired. The first merge adds repository data and
+preserves local data except where `onConflict: theirs` resolves a conflict.
+Later imports delete what the repository deleted. Clones and backups omit
+`git-sync.json`. Configure remotes at the destination before syncing.
+The `fast-forward` policy merges while the target holds exactly the quads of the
 last import, compared by stored identity, which suits a dataset that mirrors its
 repository. A target that replaced a blank node, even with an isomorphic copy, has changed
 and refuses with `not-fast-forward`. The `merge` policy runs a three-way merge, which suits a target
 that also takes other writes. Prefixes stay on the tracking branch, since a merge copies
 quads only.
 
-The server reads repositories only under the directory that the operator names with
-`serve --git-sync-root`, and without that flag it refuses remotes. A remote's `repoPath`
-is relative to that directory and must be a repository's top level, and `fetchRemote`
+The server accepts either one shared `serve --git-sync-root DIR` or repeated
+`--git-sync-dataset-root DATASET=DIR` mappings. Unmapped datasets have no Git
+access in mapped mode. With neither option Git sync is disabled. Each remote's
+`repoPath` must resolve below its assigned directory at configuration and
+execution. Gitfiles and shared Git directories are refused. The operator
+controls each repository and its Git configuration. The `fetchRemote` setting
 must name a remote that the operator configured in that repository. A name that is not
 one of its remotes is refused, even when a directory or URL has that spelling. The fetch resolves the remote's effective URL and transport settings from the
 configuration snapshot it reads and pins them through Git's environment rather than
 `git fetch` process arguments, so a relative URL that matches another remote's name still names a
-directory and later configuration or URL rewrite changes cannot redirect the fetch. Every repository under
-the directory is visible to each dataset administrator who configures a remote, so an
-operator who serves several tenants gives each one its own server or keeps their
-repositories apart.
+directory and later configuration or URL rewrite changes cannot redirect the fetch.
+
+Each server process admits 30 new signed pushes per dataset and remote in a
+rolling minute. Excess pushes receive `429` with code `webhook-rate-limit`.
+The newest delivery cancels older queued webhook runs for the same remote
+and canonical ref. Their receipts remain available for replay. Manual runs,
+leased attempts and scheduled retries remain independent.
 
 Each persistent dataset keeps its configuration in `git-sync.json`. The file has
 `formatVersion` 1, and a server that finds another version refuses to read it and does
@@ -17589,7 +17591,7 @@ not replace it. It holds a `remotes` object of at most 64 remotes, each with the
 
 | Member | Default | Meaning |
 |---|---|---|
-| `repoPath` | | The repository, relative to `--git-sync-root`. |
+| `repoPath` | | The repository, relative to the root assigned to this dataset. |
 | `fetchRemote` | none | A remote of that repository to fetch before each import. URLs are refused. |
 | `defaultRef` | `main` | The ref a trigger imports when it names none. A short name means `refs/heads/<name>`. |
 | `allowedRefs` | `defaultRef` only | The refs triggers may import. A trailing `*` makes a prefix. |
