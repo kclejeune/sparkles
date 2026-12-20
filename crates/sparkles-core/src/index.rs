@@ -1273,11 +1273,15 @@ impl Segments {
         perm: Perm,
         blocks: &[BlockMeta],
         control: &mut C,
+        descriptor: Option<&crate::format6::File>,
     ) -> Result<Segments> {
         control.check(0)?;
         let bad = |m: String| Error::Corrupt(format!("{}.seg: {m}", perm.name()));
-        let f = File::open(path)?;
-        let map = map_random(&f)?;
+        let map = if let Some(file) = descriptor {
+            crate::format6::mappings::acquire(path, file, false)?
+        } else {
+            Arc::new(map_random(&File::open(path)?)?)
+        };
         if map.len() < SEG_HEADER || &map[..8] != SEG_MAGIC {
             return Err(bad("not a segment directory".into()));
         }
@@ -1508,7 +1512,7 @@ impl PermIndex {
                     perm.name()
                 )));
             }
-            Segments::open_with(&path, perm, blocks, control)
+            Segments::open_with(&path, perm, blocks, control, None)
         })
     }
 

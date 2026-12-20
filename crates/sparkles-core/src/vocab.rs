@@ -220,8 +220,13 @@ impl Sparse {
         Ok(out)
     }
 
-    fn open<C: BudgetControl>(path: &Path, vocab: &Vocab, control: &mut C) -> Result<Self> {
-        let wire = Bytes::open(path, false).map_err(|error| match error {
+    fn open<C: BudgetControl>(
+        path: &Path,
+        vocab: &Vocab,
+        control: &mut C,
+        descriptor: Option<&crate::format6::File>,
+    ) -> Result<Self> {
+        let wire = Bytes::open(path, false, descriptor).map_err(|error| match error {
             crate::Error::Io(e) => missing_index(path, &e),
             other => other,
         })?;
@@ -408,7 +413,7 @@ pub(crate) fn read_varint(buf: &[u8], pos: &mut usize) -> u64 {
 }
 
 pub(crate) enum Bytes {
-    Map(Mmap),
+    Map(Arc<Mmap>),
     Vec(Vec<u8>),
 }
 impl Bytes {
@@ -419,18 +424,23 @@ impl Bytes {
         }
     }
     /// Map the file, for random access when `random` (see [`crate::index::io_hints`]).
-    fn open(path: &Path, random: bool) -> Result<Bytes> {
+    fn open(path: &Path, random: bool, descriptor: Option<&crate::format6::File>) -> Result<Bytes> {
+        if let Some(file) = descriptor {
+            return Ok(Bytes::Map(crate::format6::mappings::acquire(
+                path, file, false,
+            )?));
+        }
         let f = File::open(path)?;
         if f.metadata()?.len() == 0 {
             return Ok(Bytes::Vec(Vec::new()));
         }
         if random {
-            return Ok(Bytes::Map(crate::index::map_random(&f)?));
+            return Ok(Bytes::Map(Arc::new(crate::index::map_random(&f)?)));
         }
         // SAFETY: Sparkles publishes index and vocabulary generation files once and never
         // modifies them in place; this read-only mapping assumes no external process
         // modifies or truncates the file while mapped.
-        Ok(Bytes::Map(unsafe { Mmap::map(&f)? }))
+        Ok(Bytes::Map(Arc::new(unsafe { Mmap::map(&f)? })))
     }
 
     /// Ask for bytes `[start, end)` to be read ahead (a mapped file only).
@@ -745,6 +755,7 @@ fn compare_bytes_with<S: BlockScratch<E>, E>(
 
 /// Sorted, front-coded, memory-mapped vocabulary.
 pub struct Vocab {
+    metadata: crate::format6::mappings::Metadata,
     labels: Option<VocabIds>,
     parts: Vec<partition::Part>,
     data: Bytes,
@@ -827,6 +838,7 @@ impl Vocab {
     }
     pub fn empty() -> Vocab {
         Vocab {
+            metadata: Default::default(),
             data: Bytes::Vec(Vec::new()),
             offsets: Bytes::Vec(Vec::new()),
             len: 0,
@@ -988,7 +1000,7 @@ impl Vocab {
         fsst: bool,
         control: &mut C,
     ) -> crate::error::Result<crate::store::cold::Loaded<Vocab>> {
-        Self::open_local(&dir.join("vocab"), fsst, true, false, control)
+        Self::open_local(&dir.join("vocab"), fsst, true, false, None, control)
     }
 
     fn open_local<C: BudgetControl>(
@@ -996,6 +1008,7 @@ impl Vocab {
         fsst: bool,
         numeric: bool,
         partition: bool,
+        member: Option<&crate::format6::Partition>,
         control: &mut C,
     ) -> Result<crate::store::cold::Loaded<Vocab>> {
         use crate::error::Error;
@@ -1029,9 +1042,9 @@ impl Vocab {
         // one range of the offsets, which are mapped for random access too. Without it, a
         // binary search steps through the whole offsets file, which is small next to the
         // data and read in windows.
-        let data = Bytes::open(&stem.with_extension("dat"), true)?;
+        let data = Bytes::open(&stem.with_extension("dat"), true, member.map(|p| &p.dat))?;
         let off_path = stem.with_extension("off");
-        let offsets = Bytes::open(&off_path, true)?;
+        let offsets = Bytes::open(&off_path, true, member.map(|p| &p.off))?;
         let off = offsets.as_slice();
         if off.is_empty() || !off.len().is_multiple_of(8) {
             return Err(Error::Corrupt("vocabulary offset length".into()));
@@ -1063,6 +1076,7 @@ impl Vocab {
         }
         let prefetched = control.filled(blocks.div_ceil(64))?;
         let mut vocab = Vocab {
+            metadata: Default::default(),
             data,
             offsets,
             len,
@@ -1076,7 +1090,12 @@ impl Vocab {
             fsst: tables,
             max_block_bytes: std::sync::OnceLock::new(),
         };
-        vocab.sparse = Sparse::open(&stem.with_extension("idx"), &vocab, control)?;
+        vocab.sparse = Sparse::open(
+            &stem.with_extension("idx"),
+            &vocab,
+            control,
+            member.map(|p| &p.idx),
+        )?;
         if C::ACCOUNTS || partition {
             // Type boundaries need one byte, not a reconstructed giant literal.
             vocab.first_iri = vocab.boundary_with(b'<', control)?;
@@ -1089,6 +1108,7 @@ impl Vocab {
                     vocab.first_triple,
                     control,
                     before,
+                    member.and_then(|p| p.num.as_ref()),
                 )
             } else {
                 Ok(None)
@@ -3614,7 +3634,7 @@ pub(crate) fn verify_numeric_column(
     if !dir.with_extension("num").exists() {
         return None;
     }
-    let v = match Vocab::open_local(dir, coded, true, true, &mut Unlimited) {
+    let v = match Vocab::open_local(dir, coded, true, true, None, &mut Unlimited) {
         Ok(v) => v.value,
         Err(e) => return Some(Err((true, e.to_string()))),
     };

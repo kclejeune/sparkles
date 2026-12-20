@@ -28,7 +28,6 @@ struct Physical {
     descriptor: Range,
     shift: u8,
     uid: u64,
-    map: Mutex<Weak<Mmap>>,
 }
 type Identity = (uuid::Uuid, u32, Perm);
 static SHARED: LazyLock<Mutex<HashMap<Identity, Weak<Physical>>>> = LazyLock::new(Default::default);
@@ -37,39 +36,76 @@ struct Member {
     start: usize,
     path: PathBuf,
     physical: Arc<Physical>,
+    lock: Mutex<Weak<Mmap>>,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        // A retired inode must not keep consuming space through a cache
+        // reference after the last logical reader has disappeared.
+        crate::format6::mappings::release_warm(self.lock.get_mut());
+    }
 }
 
 pub(super) struct Ranges {
     members: Vec<Member>,
-    // One warm mapping per permutation. Concurrent readers keep their own
-    // leases while the next range replaces this one.
-    warm: Mutex<Option<(usize, Arc<Mmap>)>>,
+    _metadata: crate::format6::mappings::Metadata,
+    retired: std::sync::OnceLock<Vec<Arc<Mmap>>>,
 }
+
+// Collection may unlink a generation before an existing snapshot first visits
+// its last range. Convert live path dependencies to mapping leases before the
+// rename. A failed reservation leaves the directory in place for a later GC.
+static LIVE: LazyLock<Mutex<Vec<Weak<Ranges>>>> = LazyLock::new(Default::default);
+
+pub(crate) fn pin_before_unlink(dir: &Path) -> Result<()> {
+    let readers: Vec<_> = {
+        let mut live = LIVE.lock();
+        live.retain(|w| w.strong_count() != 0);
+        if live.is_empty() {
+            return Ok(());
+        }
+        let dir = dir.canonicalize()?;
+        live.iter()
+            .filter_map(Weak::upgrade)
+            .filter(|r| {
+                r.retired.get().is_none()
+                    && r.members.first().is_some_and(|m| m.path.starts_with(&dir))
+            })
+            .collect()
+    };
+    for reader in readers {
+        let maps = reader
+            .members
+            .iter()
+            .map(|m| reader.acquire(m.start))
+            .collect::<Result<Vec<_>>>()?;
+        let _ = reader.retired.set(maps);
+    }
+    Ok(())
+}
+
 impl Ranges {
+    fn position(&self, b: usize) -> usize {
+        self.members.partition_point(|m| m.start <= b) - 1
+    }
     fn member(&self, b: usize) -> &Member {
-        &self.members[self.members.partition_point(|m| m.start <= b) - 1]
+        &self.members[self.position(b)]
     }
     fn acquire(&self, b: usize) -> Result<Arc<Mmap>> {
-        let member = self.member(b);
-        if let Some((start, map)) = &*self.warm.lock()
-            && *start == member.start
-        {
-            return Ok(map.clone());
+        let i = self.position(b);
+        if let Some(maps) = self.retired.get() {
+            return Ok(maps[i].clone());
         }
-        let mut weak = member.physical.map.lock();
-        let data = if let Some(map) = weak.upgrade() {
-            map
-        } else {
-            let file = File::open(&member.path)?;
-            if file.metadata()?.len() != member.physical.descriptor.dat.bytes {
-                return Err(bad("range data length"));
-            }
-            let map = Arc::new(map_random(&file)?);
-            *weak = Arc::downgrade(&map);
-            map
-        };
-        *self.warm.lock() = Some((member.start, data.clone()));
-        Ok(data)
+        let member = &self.members[i];
+        let mut weak = member.lock.lock();
+        if let Some(map) = weak.upgrade() {
+            return Ok(map);
+        }
+        let map =
+            crate::format6::mappings::acquire(&member.path, &member.physical.descriptor.dat, true)?;
+        *weak = Arc::downgrade(&map);
+        Ok(map)
     }
 }
 
@@ -80,10 +116,22 @@ impl PermIndex {
         d: &Directory,
         control: &mut C,
     ) -> Result<Self> {
+        let dir = dir.canonicalize()?;
+        let mut metadata = crate::format6::mappings::Metadata::default();
         let mut blocks: Vec<BlockMeta> = Vec::new();
         let mut segments = Segments::empty();
         let mut members = Vec::new();
         let ranges = d.permutations.get(perm);
+        let range_bytes = (size_of::<Member>()
+            + size_of::<Physical>()
+            + size_of::<Segments>()
+            + dir.as_os_str().len()
+            + 512) as u64;
+        metadata.reserve(range_bytes * ranges.len() as u64)?;
+        control.charge(
+            (range_bytes - size_of::<Member>() as u64 - size_of::<Segments>() as u64)
+                * ranges.len() as u64,
+        )?;
         control.reserve(&mut members, ranges.len())?;
         control.reserve(&mut segments.children, ranges.len())?;
         let mut rows = 0;
@@ -91,6 +139,9 @@ impl PermIndex {
             control.check(0)?;
             let stem = dir.join(r.owner.stem(perm.name()));
             let start = blocks.len();
+            metadata.reserve(
+                u64::from(r.blocks) * (size_of::<BlockMeta>() + size_of::<usize>() + 8) as u64,
+            )?;
             let raw = control.read_file(&stem.with_extension("meta"))?;
             if raw.len() != r.blocks as usize * META_BYTES {
                 return Err(bad("range metadata size"));
@@ -127,8 +178,13 @@ impl PermIndex {
             {
                 return Err(bad("range endpoints or length"));
             }
-            let child =
-                Segments::open_with(&stem.with_extension("seg"), perm, &blocks[start..], control)?;
+            let child = Segments::open_with(
+                &stem.with_extension("seg"),
+                perm,
+                &blocks[start..],
+                control,
+                Some(&r.seg),
+            )?;
             if start == 0 {
                 segments.seg_rows = child.seg_rows;
             }
@@ -176,7 +232,6 @@ impl PermIndex {
                     descriptor: r.clone(),
                     shift: d.shift,
                     uid: next_uid(),
-                    map: Mutex::default(),
                 });
                 table.insert(id, Arc::downgrade(&p));
                 p
@@ -185,14 +240,23 @@ impl PermIndex {
                 start,
                 path: stem.with_extension("dat"),
                 physical,
+                lock: Mutex::default(),
             });
         }
         segments.hinted = control.filled(blocks.len().div_ceil(64))?;
         segments.sparse_reads = control.filled(blocks.len())?;
-        let ranges = Ranges {
+        let ranges = Arc::new(Ranges {
             members,
-            warm: Mutex::default(),
-        };
+            _metadata: metadata,
+            retired: Default::default(),
+        });
+        if !ranges.members.is_empty() {
+            let mut live = LIVE.lock();
+            if live.len() >= live.capacity() {
+                live.retain(|w| w.strong_count() != 0);
+            }
+            live.push(Arc::downgrade(&ranges));
+        }
         Ok(Self {
             perm,
             rows,
@@ -201,7 +265,7 @@ impl PermIndex {
             data: None,
             uid: next_uid(),
             shift: d.shift,
-            ranges: Some(Arc::new(ranges)),
+            ranges: Some(ranges),
         })
     }
     pub(super) fn mapping(&self, b: usize) -> Result<Arc<Mmap>> {

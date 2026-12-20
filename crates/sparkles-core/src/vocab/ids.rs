@@ -77,7 +77,11 @@ impl Labels {
             entries: usize::try_from(entries).map_err(|_| bad("ids count"))?,
         };
         if let Some(file) = &p.ids {
-            let table = Bytes::open(&dir.join(p.owner.stem("v")).with_extension("ids"), true)?;
+            let table = Bytes::open(
+                &dir.join(p.owner.stem("v")).with_extension("ids"),
+                true,
+                Some(file),
+            )?;
             let b = table.as_slice();
             if b.len() < 24 || &b[..8] != b"SPKVIDS\0" {
                 return Err(bad("vocab-ids header"));

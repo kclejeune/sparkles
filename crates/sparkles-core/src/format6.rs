@@ -15,6 +15,7 @@ use std::{collections::HashSet, fmt, fs, io::Read, path::Path};
 use uuid::Uuid;
 type Result<T, E = Error> = std::result::Result<T, E>;
 
+pub(crate) mod mappings;
 pub(crate) mod writer;
 pub const LIMIT: u64 = 64 << 20;
 pub const READER: u32 = 15;

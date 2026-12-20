@@ -1773,7 +1773,12 @@ impl Store {
                     bytes: 0,
                 },
             );
-            retired = self.retire_locked(&mut h, new_no, view.commit);
+            // Do not force a late mapping of every old range just to retire
+            // our own temporary snapshot references.
+            let head = view.commit;
+            drop(view);
+            drop(snap0);
+            retired = self.retire_locked(&mut h, new_no, head);
         }
         let lock = tl.elapsed();
         drop(w);

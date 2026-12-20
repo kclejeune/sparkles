@@ -16,6 +16,10 @@ impl Vocab {
         let start = control.used();
         let mut v = Vocab::empty();
         let mut maps = Vec::new();
+        let mut metadata = crate::format6::mappings::Metadata::default();
+        metadata.reserve(
+            (d.partitions.len() * (size_of::<Part>() + size_of::<ids::Labels>())) as u64,
+        )?;
         control.reserve(&mut v.parts, d.partitions.len())?;
         control.reserve(&mut maps, d.partitions.len())?;
         for p in &d.partitions {
@@ -27,8 +31,15 @@ impl Vocab {
             if version != 2 {
                 return Err(bad("partition needs SPKVIDX2"));
             }
-            let local =
-                Self::open_local(&path, p.fsst.is_some(), p.num.is_some(), true, control)?.value;
+            let local = Self::open_local(
+                &path,
+                p.fsst.is_some(),
+                p.num.is_some(),
+                true,
+                Some(p),
+                control,
+            )?
+            .value;
             if local.len != p.terms {
                 return Err(bad("partition term count"));
             }
@@ -44,6 +55,7 @@ impl Vocab {
             }
             control.charge(last.capacity() as u64)?;
             maps.push(ids::Labels::open(dir, p, v.len, d.shift, control)?);
+            metadata.reserve(local.resident_bytes() + last.capacity() as u64)?;
             v.parts.push(Part {
                 base: v.len,
                 last,
@@ -70,6 +82,7 @@ impl Vocab {
             columns.extend(v.parts.iter_mut().map(|p| (p.base, p.vocab.num.take())));
             v.num = numeric::NumColumn::combine(columns, v.first_triple);
         }
+        v.metadata = metadata;
         v.labels = Some(labels);
         Ok(crate::store::cold::Loaded {
             value: v,

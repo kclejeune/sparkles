@@ -359,7 +359,7 @@ impl NumColumn {
     ) -> Result<Option<crate::store::cold::Loaded<NumColumn>>> {
         control.check(0)?;
         let start = control.used();
-        Self::open_path(&dir.join(FILE), len, literals, control, start)
+        Self::open_path(&dir.join(FILE), len, literals, control, start, None)
     }
 
     pub(super) fn open_path<C: crate::budgeted::BudgetControl>(
@@ -368,6 +368,7 @@ impl NumColumn {
         literals: u64,
         control: &mut C,
         start: u64,
+        descriptor: Option<&crate::format6::File>,
     ) -> Result<Option<crate::store::cold::Loaded<NumColumn>>> {
         let mut failure = None;
         macro_rules! admit {
@@ -384,7 +385,7 @@ impl NumColumn {
         let value = (|| {
             let mut f = File::open(path).ok()?;
             let bytes = match f.metadata() {
-                Ok(m) if m.len() >= HEADER as u64 => Bytes::open(path, true).ok()?,
+                Ok(m) if m.len() >= HEADER as u64 => Bytes::open(path, true, descriptor).ok()?,
                 _ => return None,
             };
             let b = bytes.as_slice();

@@ -2649,6 +2649,7 @@ pub(crate) fn retire_generation(root: &Path, dir: &Path) -> Result<Option<PathBu
         return Ok(None);
     };
     let doomed = root.join(format!("{}.deleting", name.to_string_lossy()));
+    crate::index::ranges::pin_before_unlink(dir)?;
     std::fs::rename(dir, &doomed)?;
     crate::store::sync_dir(root)?;
     Ok(Some(doomed))
