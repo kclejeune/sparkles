@@ -88,6 +88,18 @@ fn archive_round_trip_keeps_the_cut_and_rejects_damaged_streams() {
     let dst = dir.path().join("archive");
     let import =
         |bytes: &[u8]| Store::import_archive(bytes, &dst, &Default::default(), &Default::default());
+    assert!(
+        import(b"not data")
+            .unwrap_err()
+            .to_string()
+            .contains("missing SPKX")
+    );
+    assert!(
+        import(b"SPKX\0\0\0\x02")
+            .unwrap_err()
+            .to_string()
+            .contains("version 2")
+    );
     for offset in [7, archive.len() - 1] {
         archive[offset] ^= 1;
         assert!(import(&archive).is_err());
@@ -95,6 +107,43 @@ fn archive_round_trip_keeps_the_cut_and_rejects_damaged_streams() {
         archive[offset] ^= 1;
     }
     assert!(import(&archive[..archive.len() - 4]).is_err());
+    assert!(!dst.exists());
+    let pool = sparkles_core::sparql::pool::QueryPool::new(1 << 20);
+    for wire in [b"SPKX\0\0\0\x01\x04\0\0\0".as_slice(), archive.as_slice()] {
+        let err = Store::import_archive_with(
+            wire,
+            &dst,
+            &Default::default(),
+            &Default::default(),
+            Some(&pool),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, sparkles_core::Error::BudgetExceeded(_)),
+            "{err}"
+        );
+        assert_eq!(pool.granted(), 0);
+        assert!(!dst.exists());
+    }
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let opts = CloneOptions {
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let result = Store::import_archive_with(
+        archive.as_slice(),
+        &dst,
+        &Default::default(),
+        &opts,
+        None,
+        || {
+            assert!(!dst.exists());
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(sparkles_core::Error::Cancelled)));
     assert!(!dst.exists());
     let report = import(&archive).unwrap();
     assert_eq!(report.forked_from.id, src.dataset_id());

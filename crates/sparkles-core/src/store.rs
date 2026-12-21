@@ -5640,6 +5640,16 @@ impl Store {
             store.refresh_follower_holds(store.opts.replication_hold_ttl_ms);
         }
         if collect_on_open {
+            // Only the exclusive writer opening this store can discard an
+            // interrupted rebase. Read-only historical opens share its root.
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                if entry.file_name().to_string_lossy().starts_with(".rebase-")
+                    && entry.file_type()?.is_dir()
+                {
+                    std::fs::remove_dir_all(entry.path())?;
+                }
+            }
             store.collect_history(gen_no, head.seq);
         }
         if store.branching.ident.is_none()
@@ -11611,24 +11621,19 @@ impl Store {
         let rows = existing
             .saturating_add(incoming)
             .saturating_add(estimated_quads(extra));
+        let preview_limit = o.dry_run.as_ref().and(o.max_bulk_preview_quads);
         let admit = |count: u64| -> std::result::Result<(), SparqlLoadError> {
-            if o.dry_run.is_some()
-                && let Some(limit) = o.max_bulk_preview_quads
+            if let Some(limit) = preview_limit
                 && count > limit
             {
-                return Err(SparqlLoadError::Store(Error::Component(Box::new(
-                    crate::error::ComponentError::new(
-                        "preview",
-                        "preview-too-large",
-                        format!(
-                            "bulk preview exceeds {limit} quads. Use dryRun=estimate or a clone"
-                        ),
-                    ),
-                ))));
+                return Err(SparqlLoadError::Store(crate::builder::preview_too_large(
+                    limit,
+                )));
             }
             Ok(())
         };
-        // A stream may have no size estimate. Check again before sorting its rows.
+        // Reject known oversize inputs before staging. Unknown streams are
+        // checked in the parser sink before each row reaches the encoder.
         admit(rows)?;
         // Even an in-memory dataset builds in a real temporary directory.
         let volume = crate::disk::Reservation::new(
@@ -11720,6 +11725,10 @@ impl Store {
                 drop(extra_quads);
             }
             let before = builder.input_quads();
+            admit(before)?;
+            if let Some(limit) = preview_limit {
+                builder.cap_preview(limit);
+            }
             builder
                 .add_sources_classified(extra)
                 .map_err(|(index, e)| match e {
@@ -11877,7 +11886,7 @@ impl Store {
     ) -> Result<IndexMeta> {
         let mut bopts = self.build_options(&snap.generation);
         bopts.first_bnode = next_bnode;
-        let mut builder = Builder::new(gdir, bopts)?;
+        let mut builder = Builder::admitted(gdir, bopts, self.bulk_pool())?;
         let floor = reserve.unwrap_or(0);
         let need = compaction::rebuild_disk_need(
             snap.generation.disk_bytes(),
@@ -16586,6 +16595,43 @@ mod tests {
             // a rebuild leaves the quads in the base, a transaction in the delta
             assert_eq!(!snap.delta.is_empty(), transactional, "{n}");
         }
+    }
+
+    #[test]
+    fn unknown_length_bulk_preview_stops_before_the_tail() {
+        use std::io::Read;
+        struct LongStream(std::io::Cursor<Vec<u8>>, Arc<AtomicBool>);
+        impl Read for LongStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                if n == 0 {
+                    self.1.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        let exhausted = Arc::new(AtomicBool::new(false));
+        let data = b"<urn:s> <urn:p> <urn:o> .\n".repeat(500_000);
+        let src = Source::from_reader(
+            LongStream(std::io::Cursor::new(data), exhausted.clone()),
+            RdfFormat::NTriples,
+            None,
+        );
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        });
+        let opts = crate::guard::WriteOptions {
+            dry_run: Some(Default::default()),
+            max_bulk_preview_quads: Some(2),
+            ..Default::default()
+        };
+        let err = store
+            .load_with(&[src], CommitKind::Load, &opts)
+            .unwrap_err();
+        assert_eq!(err.code(), "preview-too-large", "{err}");
+        assert!(!exhausted.load(Ordering::Relaxed));
+        assert!(store.snapshot().is_empty());
     }
 
     #[test]

@@ -791,6 +791,69 @@
         },
         "description": "The request conflicts with the current state."
       },
+      "DeleteDone": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/WriteCount"
+                },
+                {
+                  "$ref": "#/components/schemas/Receipt"
+                },
+                {
+                  "$ref": "#/components/schemas/DryRunReport"
+                }
+              ]
+            }
+          },
+          "application/rdf-patch": {
+            "schema": {
+              "type": "string"
+            }
+          },
+          "application/x-sparkles+json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/WriteCount"
+                },
+                {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              ]
+            }
+          }
+        },
+        "description": "The write's count, with a receipt when asked, or a dry run's report. A dry run with `Accept: application/rdf-patch` gets the change as RDF Patch.",
+        "headers": {
+          "Sparkles-Branch": {
+            "description": "The branch, when it is not `main`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          "Sparkles-Branch-Id": {
+            "description": "The branch's id, when it is not `main`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          "Sparkles-Commit": {
+            "description": "The commit a read saw, or a write produced.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          "Sparkles-Dataset-Id": {
+            "description": "The dataset id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "Error": {
         "content": {
           "application/json": {
@@ -1200,6 +1263,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/DryRunReport"
+                },
+                {
+                  "$ref": "#/components/schemas/DryRunEstimate"
                 }
               ]
             }
@@ -9528,6 +9594,44 @@
           "object",
           "added",
           "removed"
+        ],
+        "type": "object"
+      },
+      "DryRunEstimate": {
+        "description": "The size estimate for an RDF upload with `dryRun=estimate`. The server reads the declared length and leaves the dataset unchanged.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#write-previews"
+        },
+        "properties": {
+          "bulk": {
+            "type": "boolean"
+          },
+          "dryRun": {
+            "enum": [
+              "estimate"
+            ],
+            "type": "string"
+          },
+          "estimatedBuildQuads": {
+            "type": "integer"
+          },
+          "estimatedDiskBytes": {
+            "type": "integer"
+          },
+          "estimatedMillis": {
+            "type": "integer"
+          },
+          "estimatedQuads": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dryRun",
+          "estimatedQuads",
+          "estimatedBuildQuads",
+          "estimatedDiskBytes",
+          "estimatedMillis",
+          "bulk"
         ],
         "type": "object"
       },
@@ -74890,7 +74994,7 @@
         ],
         "responses": {
           "200": {
-            "$ref": "#/components/responses/WriteDone"
+            "$ref": "#/components/responses/DeleteDone"
           },
           "201": {
             "description": "Created."
@@ -75233,9 +75337,6 @@
             "$ref": "#/components/parameters/timeout"
           },
           {
-            "$ref": "#/components/parameters/dryRun"
-          },
-          {
             "$ref": "#/components/parameters/changes"
           },
           {
@@ -75328,6 +75429,24 @@
             "name": "threads",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "description": "Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large.",
+            "in": "query",
+            "name": "dryRun",
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "enum": [
+                    "estimate"
+                  ],
+                  "type": "string"
+                }
+              ]
             }
           },
           {
@@ -75590,6 +75709,9 @@
                     },
                     {
                       "$ref": "#/components/schemas/DryRunReport"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DryRunEstimate"
                     }
                   ]
                 }
@@ -75719,6 +75841,9 @@
           "408": {
             "$ref": "#/components/responses/Timeout"
           },
+          "411": {
+            "description": "An estimate needs the request size."
+          },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
           },
@@ -75792,9 +75917,6 @@
           },
           {
             "$ref": "#/components/parameters/timeout"
-          },
-          {
-            "$ref": "#/components/parameters/dryRun"
           },
           {
             "$ref": "#/components/parameters/changes"
@@ -75890,6 +76012,24 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "description": "Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large.",
+            "in": "query",
+            "name": "dryRun",
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "enum": [
+                    "estimate"
+                  ],
+                  "type": "string"
+                }
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -75919,6 +76059,9 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "411": {
+            "description": "An estimate needs the request size."
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
@@ -77016,7 +77159,7 @@
         },
         "responses": {
           "200": {
-            "$ref": "#/components/responses/WriteDone"
+            "$ref": "#/components/responses/DeleteDone"
           },
           "204": {
             "description": "The graph was deleted."
@@ -84799,7 +84942,7 @@
         },
         "responses": {
           "200": {
-            "$ref": "#/components/responses/WriteDone"
+            "$ref": "#/components/responses/DeleteDone"
           },
           "204": {
             "description": "The graph was deleted."

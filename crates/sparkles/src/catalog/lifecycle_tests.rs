@@ -1724,3 +1724,13 @@ fn attach_existing_does_not_recreate_a_removed_database() {
     assert_eq!(ds.store().root(), Some(saved.as_path()));
     assert!(cat.get("local").is_some());
 }
+
+#[test]
+fn interrupted_archive_staging_is_removed_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Catalog::open(dir.path(), Default::default()).unwrap());
+    let stage = dir.path().join("databases/.archive-interrupted");
+    std::fs::create_dir_all(stage.join("gen-0001")).unwrap();
+    let _catalog = Catalog::open(dir.path(), Default::default()).unwrap();
+    assert!(!stage.exists());
+}

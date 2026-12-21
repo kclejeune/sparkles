@@ -1510,3 +1510,35 @@ branches = ["dev*"]
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
+
+#[tokio::test]
+async fn archive_import_requires_admin_on_destination_main() {
+    let s = br_server(&format!(
+        r#"
+[[users]]
+name = "keeper"
+password = "{}"
+datasets = {{ br = "admin" }}
+[[users.grants]]
+dataset = "copy"
+level = "admin"
+branches = ["dev"]
+"#,
+        user_pw("keeper")
+    ));
+    create_branches(&s.app, &["dev"]).await;
+    let r = post_json(
+        &s.app,
+        "keeper",
+        "/$/datasets/br/clone?branch=dev",
+        r#"{"name":"copy","remote":{"url":"http://127.0.0.1:1/br"}}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert!(
+        r.text().contains("target admin access required"),
+        "{}",
+        r.text()
+    );
+    assert!(s.state.get("copy").is_none());
+}

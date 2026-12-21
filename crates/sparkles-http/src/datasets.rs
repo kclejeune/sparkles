@@ -1091,7 +1091,7 @@ async fn transfer(
     if !sparkles_runtime::state::valid_name(&name) {
         return Err(err(StatusCode::BAD_REQUEST, "invalid target name"));
     }
-    if p.level(&name) != Some(Level::Admin) {
+    if p.level(&format!("{name}@main")) != Some(Level::Admin) {
         return Err(err(StatusCode::FORBIDDEN, "target admin access required"));
     }
     task_start_check(&st, None, &source)?;
@@ -1142,13 +1142,12 @@ async fn transfer(
             Spooled::Memory(bytes, _) => Box::new(bytes.as_slice()),
             Spooled::File(file) => Box::new(std::io::BufReader::new(file.reopen()?)),
         };
-        let result = server.catalog.import_archive_reserved(&mut reader, reservation, &server.store_opts, &ctl);
+        let result = server.catalog.import_archive_reserved(&mut reader, reservation, &server.store_opts, &ctl, || handle.begin_publication());
         let (created, report) = match result {
             Ok(result) => result,
             Err(e) => { audit.failed(e.code()); return Err(e.into()); }
         };
         audit.completed(created.dataset_id(), &from, &report);
-        handle.set_cancellable(false);
         handle.set_detail(json!({"method":"rebuild","type":"persistent","quads":report.quads,
             "graphs":report.graphs,"bytes":report.bytes,"millis":report.millis,"forkedFrom":report.forked_from}));
         Ok(format!("imported {} quads", report.quads))

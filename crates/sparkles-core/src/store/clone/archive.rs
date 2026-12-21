@@ -3,6 +3,7 @@
 use super::*;
 use crate::builder::Builder;
 use crate::jena_formats::{DecodeError, JenaFormat, RdfWriter};
+use crate::sparql::pool::QueryPool;
 use crate::store::{DefinitionFile, definitions};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -55,18 +56,38 @@ fn write_block(out: &mut impl Write, hash: &mut Sha256, data: &[u8]) -> Result<(
     Ok(())
 }
 
-fn read_block(input: &mut impl Read, hash: &mut Sha256, data: &mut Vec<u8>) -> Result<()> {
+// Pay for both the wire bytes and the decoded statement or owned metadata.
+// Small map entries have much more overhead per byte than a Thrift block.
+fn read_block(
+    input: &mut impl Read,
+    hash: &mut Sha256,
+    pool: Option<&Arc<QueryPool>>,
+    metadata: bool,
+) -> Result<(Vec<u8>, Option<sparkles_budget::MemoryLease>)> {
     let mut length = [0; 4];
     input.read_exact(&mut length)?;
     let size = u32::from_be_bytes(length) as usize;
     if size > MAX_BLOCK {
         return Err(Error::invalid("archive block exceeds 64 MiB"));
     }
-    data.resize(size, 0);
-    input.read_exact(data)?;
+    let requested = size as u64 * if metadata { 32 } else { 4 };
+    let lease = pool
+        .filter(|_| size != 0)
+        .map(|pool| {
+            pool.work_parent().reserve(requested).map_err(|_| {
+                Error::BudgetExceeded(crate::error::Budget {
+                    kind: crate::error::BudgetKind::ServerMemory,
+                    limit: pool.capacity(),
+                    requested,
+                })
+            })
+        })
+        .transpose()?;
+    let mut data = vec![0; size];
+    input.read_exact(&mut data)?;
     hash.update(length);
-    hash.update(data);
-    Ok(())
+    hash.update(&data);
+    Ok((data, lease))
 }
 
 impl Store {
@@ -114,7 +135,7 @@ impl Store {
         let snap = cap.snap;
         let header = Header {
             source: ForkedFrom {
-                id: self.dataset_id(),
+                id: self.owner_dataset_id(),
                 seq: snap.commit,
             },
             branch_id: self.branch_id(),
@@ -174,10 +195,24 @@ impl Store {
     /// Rebuild an archive under a private directory. Only a verified, complete
     /// generation may replace the absent or empty destination.
     pub fn import_archive(
+        input: impl Read,
+        dst: &Path,
+        options: &StoreOptions,
+        opts: &CloneOptions,
+    ) -> Result<CloneReport> {
+        Self::import_archive_with(input, dst, options, opts, None, || Ok(()))
+    }
+
+    /// A server supplies the catalog's shared pool and closes admission to
+    /// cancellation before the first externally visible change.
+    #[doc(hidden)]
+    pub fn import_archive_with(
         mut input: impl Read,
         dst: &Path,
         options: &StoreOptions,
         opts: &CloneOptions,
+        pool: Option<&Arc<QueryPool>>,
+        before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<CloneReport> {
         let started = std::time::Instant::now();
         check_control(opts)?;
@@ -190,16 +225,25 @@ impl Store {
         }
         let mut magic = [0; 8];
         input.read_exact(&mut magic)?;
+        if magic[..4] != MAGIC[..4] {
+            return Err(Error::invalid(
+                "not a Sparkles archive (missing SPKX signature)",
+            ));
+        }
         if &magic != MAGIC {
-            return Err(Error::unsupported("unknown Sparkles archive format"));
+            let version = u32::from_be_bytes(magic[4..].try_into().unwrap());
+            return Err(Error::unsupported(format!(
+                "unsupported SPKX archive version {version}"
+            )));
         }
         let mut hash = Sha256::new();
         hash.update(magic);
-        let mut block = Vec::new();
-        read_block(&mut input, &mut hash, &mut block)?;
+        let (block, _metadata) = read_block(&mut input, &mut hash, pool, true)?;
         let h: Header =
             serde_json::from_slice(&block).map_err(|e| Error::invalid(e.to_string()))?;
+        drop(block);
         if h.source.id.is_nil()
+            || h.branch_id.is_nil()
             || h.next_bnode >= Id::LOCAL_BNODE_BIT
             || !(1..=u16::MAX as u64 + 1).contains(&h.next_ordinal)
             || h.settings.keys().any(|n| !settings().any(|file| n == file))
@@ -226,14 +270,14 @@ impl Store {
         let mut build = options.build.clone();
         build.first_bnode = h.next_bnode;
         let interrupt = opts.clone();
-        let builder = Builder::new(&gen_dir, build)?
+        let builder = Builder::admitted(&gen_dir, build, pool)?
             .with_interrupt(Arc::new(move || check_control(&interrupt)));
         builder.add_prefixes(h.prefixes.clone());
         let mut encoder = builder.archive_encoder(h.next_ordinal);
         let mut count = 0u64;
         loop {
             check_control(opts)?;
-            read_block(&mut input, &mut hash, &mut block)?;
+            let (block, _credit) = read_block(&mut input, &mut hash, pool, false)?;
             if block.is_empty() {
                 break;
             }
@@ -281,6 +325,19 @@ impl Store {
             dataset = commit::with_reader(&dataset, crate::builder::binary::READER)?;
         }
         write_atomic(&dir.join("dataset.json"), &dataset)?;
+        // Keep the fork pointer compatible with other clones. The informational
+        // origin also identifies the branch whose sequence number it names.
+        let origin = serde_json::json!({
+            "originFormat": 1, "clonedAt": crate::builder::now_rfc3339(),
+            "source": {"name": h.source.id.to_string(), "id": h.source.id,
+                "branchId": h.branch_id, "version": h.version,
+                "generation": h.generation, "quads": h.quads},
+            "forkedFrom": h.source, "inferences": "copy", "method": "rebuild",
+        });
+        write_atomic(
+            &dir.join("origin.json"),
+            &serde_json::to_vec_pretty(&origin).expect("origin serializes"),
+        )?;
         write_synced(
             &gen_dir.join("commit.json"),
             &commit::gen_commit_bytes(id, "clone", &root),
@@ -311,6 +368,8 @@ impl Store {
         if options.max_disk_bytes.is_some_and(|limit| bytes > limit) {
             return Err(Error::invalid("archive exceeds the destination disk quota"));
         }
+        check_control(opts)?;
+        before_publish()?;
         check_control(opts)?;
         std::fs::rename(dir, dst)?;
         sync_dir(parent)?;

@@ -2381,7 +2381,8 @@ impl Store {
                 requested: limit.saturating_add(1),
             }));
         }
-        let mut builder = Builder::new(dir, bopts)?.with_interrupt(interrupt.clone());
+        let mut builder =
+            Builder::admitted(dir, bopts, self.bulk_pool())?.with_interrupt(interrupt.clone());
         if let Some(p) = &o.progress {
             builder = builder.with_progress(p.clone());
         }

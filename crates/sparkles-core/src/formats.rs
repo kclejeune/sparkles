@@ -975,7 +975,7 @@ const fn named(f: SettingsFile, member: &'static str) -> SettingsFile {
 /// [`check_settings`]. Files that cannot carry a member are in [`UNMARKED_SETTINGS`].
 pub const SETTINGS: &[SettingsFile] = &[
     // a dataset's directory
-    ds("describe.json", 1),
+    ds("describe.json", 2),
     ds("aggregate-errors.json", 1),
     ds("service-cache.json", 1),
     ds("compaction.json", 1),
@@ -2050,7 +2050,7 @@ mod tests {
         let name = "describe.json";
         let b = settings_to_vec(name, &serde_json::json!({"a": 1})).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(v["format"], 1);
+        assert_eq!(v["format"], 2);
         // absent is 1
         let (v, f): (serde_json::Value, u32) =
             settings_from_slice_with_format(name, br#"{"a": 1}"#).unwrap();

@@ -7611,6 +7611,16 @@ export interface components {
             /** @description The class of the subject, an IRI, read at the `to` state for an added quad and at the `from` state for a removed one. `null` for a subject without a class the caller can read. */
             subjectClass: string | null;
         };
+        /** @description The size estimate for an RDF upload with `dryRun=estimate`. The server reads the declared length and leaves the dataset unchanged. */
+        DryRunEstimate: {
+            bulk: boolean;
+            /** @enum {string} */
+            dryRun: "estimate";
+            estimatedBuildQuads: number;
+            estimatedDiskBytes: number;
+            estimatedMillis: number;
+            estimatedQuads: number;
+        };
         /** @description The preview of a write run with `dryRun=true`: the commit it would make, its changes, validation, preconditions and storage. */
         DryRunReport: {
             /** @description The branch serving the preview. */
@@ -16232,6 +16242,25 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description The write's count, with a receipt when asked, or a dry run's report. A dry run with `Accept: application/rdf-patch` gets the change as RDF Patch. */
+        DeleteDone: {
+            headers: {
+                /** @description The branch, when it is not `main`. */
+                "Sparkles-Branch"?: string;
+                /** @description The branch's id, when it is not `main`. */
+                "Sparkles-Branch-Id"?: string;
+                /** @description The commit a read saw, or a write produced. */
+                "Sparkles-Commit"?: number;
+                /** @description The dataset id. */
+                "Sparkles-Dataset-Id"?: string;
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["WriteCount"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"];
+                "application/rdf-patch": string;
+                "application/x-sparkles+json": components["schemas"]["WriteCount"] & components["schemas"]["Receipt"];
+            };
+        };
         /** @description An error. Every error has this body. */
         Error: {
             headers: {
@@ -16470,7 +16499,7 @@ export interface components {
                 [name: string]: unknown;
             };
             content: {
-                "application/json": components["schemas"]["WriteCount"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"];
+                "application/json": components["schemas"]["WriteCount"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"] | components["schemas"]["DryRunEstimate"];
                 "application/rdf-patch": string;
                 "application/x-sparkles+json": components["schemas"]["WriteCount"] & components["schemas"]["Receipt"];
             };
@@ -32323,8 +32352,6 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
-                dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
                 /** @description Add a commit receipt to the body. */
@@ -32351,6 +32378,8 @@ export interface operations {
                 maxInferred?: number;
                 /** @description HTTP uses the server reasoning pool. */
                 threads?: number;
+                /** @description Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large. */
+                dryRun?: boolean | "estimate";
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -32390,6 +32419,13 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            /** @description An estimate needs the request size. */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
@@ -32410,8 +32446,6 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
-                dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
                 /** @description Add a commit receipt to the body. */
@@ -32438,6 +32472,8 @@ export interface operations {
                 maxInferred?: number;
                 /** @description HTTP uses the server reasoning pool. */
                 threads?: number;
+                /** @description Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large. */
+                dryRun?: boolean | "estimate";
                 /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
                 provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
@@ -32556,7 +32592,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UpdateResult"] | components["schemas"]["WriteCount"] | components["schemas"]["PatchResult"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"];
+                    "application/json": components["schemas"]["UpdateResult"] | components["schemas"]["WriteCount"] | components["schemas"]["PatchResult"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"] | components["schemas"]["DryRunEstimate"];
                     "application/ld+json": string;
                     "application/n-quads": string;
                     "application/n-triples": string;
@@ -32586,6 +32622,13 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            /** @description An estimate needs the request size. */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
@@ -32653,7 +32696,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            200: components["responses"]["WriteDone"];
+            200: components["responses"]["DeleteDone"];
             /** @description Created. */
             201: {
                 headers: {
@@ -33415,7 +33458,7 @@ export interface operations {
             };
         };
         responses: {
-            200: components["responses"]["WriteDone"];
+            200: components["responses"]["DeleteDone"];
             /** @description The graph was deleted. */
             204: {
                 headers: {
@@ -36505,7 +36548,7 @@ export interface operations {
             };
         };
         responses: {
-            200: components["responses"]["WriteDone"];
+            200: components["responses"]["DeleteDone"];
             /** @description The graph was deleted. */
             204: {
                 headers: {

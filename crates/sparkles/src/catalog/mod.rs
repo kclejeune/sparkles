@@ -541,7 +541,11 @@ impl Catalog {
         )?;
         for e in std::fs::read_dir(databases.path())? {
             let e = e?;
-            if e.file_name().to_string_lossy().starts_with(".clone-") {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if e.file_type()?.is_dir()
+                && (name.starts_with(".clone-") || name.starts_with(".archive-"))
+            {
                 std::fs::remove_dir_all(e.path())?;
             }
         }
@@ -2361,11 +2365,25 @@ impl Catalog {
         reservation: Reservation,
         options: &crate::store::StoreOptions,
         ctl: &crate::task::Control,
+        before_publish: impl FnOnce() -> crate::Result<()>,
     ) -> Result<(Dataset, crate::store::CloneReport)> {
         self.check_reservation(&reservation)?;
         self.check_manageable()?;
         let dst = self.database_dir(reservation.name())?;
-        let report = crate::cloning::import_archive(input, &dst, options, ctl)?;
+        ctl.check()?;
+        let report = crate::store::Store::import_archive_with(
+            input,
+            &dst,
+            options,
+            &crate::store::CloneOptions {
+                cancel: Some(ctl.cancel.flag()),
+                deadline: ctl.deadline,
+                progress: ctl.progress.as_fn(),
+                ..Default::default()
+            },
+            self.inner.pool.as_ref(),
+            before_publish,
+        )?;
         Ok((self.adopt(reservation)?, report))
     }
 

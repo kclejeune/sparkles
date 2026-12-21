@@ -288,15 +288,21 @@ pub(super) fn shared_responses() -> Map<String, J> {
             "content": rdf(),
         },
     );
-    m.insert("WriteDone".into(), props! {
-        "description": "The write's count, with a receipt when asked, or a dry run's report. A dry run with `Accept: application/rdf-patch` gets the change as RDF Patch.".into(),
-        "headers": commit_headers(),
-        "content": media_content([
-            ("application/json", any_of([sref("WriteCount"), sref("Receipt"), sref("DryRunReport")])),
-            ("application/x-sparkles+json", all_of([sref("WriteCount"), sref("Receipt")])),
-            ("application/rdf-patch", string()),
-        ]),
-    });
+    for (name, estimate) in [("WriteDone", true), ("DeleteDone", false)] {
+        let mut replies = vec![sref("WriteCount"), sref("Receipt"), sref("DryRunReport")];
+        if estimate {
+            replies.push(sref("DryRunEstimate"));
+        }
+        m.insert(name.into(), props! {
+            "description": "The write's count, with a receipt when asked, or a dry run's report. A dry run with `Accept: application/rdf-patch` gets the change as RDF Patch.".into(),
+            "headers": commit_headers(),
+            "content": media_content([
+                ("application/json", any_of(replies)),
+                ("application/x-sparkles+json", all_of([sref("WriteCount"), sref("Receipt")])),
+                ("application/rdf-patch", string()),
+            ]),
+        });
+    }
     m.insert(
         "TaskStarted".into(),
         props! {
@@ -446,7 +452,7 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
                 ]))
                 .pipe(table_params)
                 .pipe(selector)
-                .pipe(|o| write_ok(o, "200"))
+                .resp_ref("200", "DeleteDone")
                 .resp("204", "The graph was deleted.", None)
                 .pipe(write_params)
                 .pipe(write_errors),
@@ -582,7 +588,7 @@ fn protocol(p: &mut Paths) {
         .see("per-dataset-sparql-protocol-fuseki-compatible")
         .params(&["gspGraph", "gspDefault"])
         .body(true, "A query, an update or RDF data.", J::Object(post_body));
-    let mut o = query_params(write_params(o));
+    let mut o = query_params(bulk_params(o));
     // This endpoint accepts queries and writes. Its single profile parameter names
     // either query I/O profiling or the preview's reasoning program.
     o.params
@@ -593,7 +599,7 @@ fn protocol(p: &mut Paths) {
             "The results, the update's statistics or the write's count.",
             Some(query_results().extra(
                 "application/json",
-                props! { "schema": any_of([sref("UpdateResult"), sref("WriteCount"), sref("PatchResult"), sref("Receipt"), sref("DryRunReport")]) },
+                props! { "schema": any_of([sref("UpdateResult"), sref("WriteCount"), sref("PatchResult"), sref("Receipt"), sref("DryRunReport"), sref("DryRunEstimate")]) },
             )),
             commit_headers(),
         )
@@ -609,13 +615,13 @@ fn protocol(p: &mut Paths) {
             .see("per-dataset-sparql-protocol-fuseki-compatible")
             .params(&["gspGraph", "gspDefault", "ifMatch", "ifNoneMatch"]);
         if m == PUT {
-            o = o.body_ref("RdfData");
+            o = write_ok(o.body_ref("RdfData"), "200").pipe(bulk_params);
+        } else {
+            o = o.resp_ref("200", "DeleteDone").pipe(write_params);
         }
         p.add(
-            write_ok(o, "200")
-                .resp("201", "Created.", None)
+            o.resp("201", "Created.", None)
                 .resp("204", "Deleted.", None)
-                .pipe(write_params)
                 .pipe(write_errors),
         );
     }
@@ -900,6 +906,12 @@ mod tests {
         let upload = &paths.entries["/{ds}/upload"]["post"]["responses"]["200"];
         assert_eq!(upload["$ref"], "#/components/responses/WriteDone");
         let shared = shared_responses();
+        for (name, expected) in [("WriteDone", true), ("DeleteDone", false)] {
+            let choices = shared[name]["content"]["application/json"]["schema"]["anyOf"]
+                .as_array()
+                .unwrap();
+            assert_eq!(choices.contains(&sref("DryRunEstimate")), expected);
+        }
         for (response, result) in [
             (update, "UpdateResult"),
             (&shared["WriteDone"], "WriteCount"),

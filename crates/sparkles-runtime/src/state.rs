@@ -3035,6 +3035,21 @@ impl TaskHandle {
         self.update(|t| t.state = state.to_string());
     }
 
+    /// Close cancellation before publishing a completed build. The same
+    /// lock serializes this decision with cancel_task and server shutdown.
+    pub fn begin_publication(&self) -> sparkles::Result<()> {
+        let mut tasks = self.state.tasks.lock();
+        let task = tasks
+            .iter_mut()
+            .find(|t| t.id == self.id && t.active())
+            .ok_or(sparkles::Error::Cancelled)?;
+        if task.cancel.load(Ordering::Relaxed) {
+            return Err(sparkles::Error::Cancelled);
+        }
+        task.cancellable = false;
+        Ok(())
+    }
+
     /// Whether a cancel request is accepted from now on (e.g. no longer once a restore
     /// has started to swap directories).
     pub fn set_cancellable(&self, cancellable: bool) {

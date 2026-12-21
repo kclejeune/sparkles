@@ -997,6 +997,25 @@ fn history_performance() {
 }
 
 #[test]
+fn rebase_refuses_an_unadmitted_build_and_cleans_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path(), Default::default());
+    let (old, _) = s.create_snapshot("mid", &At::Commit(2), None).unwrap();
+    let pool = sparkles_core::sparql::pool::QueryPool::new(1 << 20);
+    s.bind_bulk_pool(&pool);
+    assert!(matches!(
+        s.rebase_snapshot("mid", &Default::default()),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(s.named_snapshot("mid").unwrap().generation, old.generation);
+    drop(s);
+    let orphan = dir.path().join(".rebase-interrupted");
+    std::fs::create_dir(&orphan).unwrap();
+    let _s = open(dir.path(), Default::default());
+    assert!(!orphan.exists());
+}
+
+#[test]
 fn rebase_releases_wal_and_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let s = setup(dir.path(), Default::default());

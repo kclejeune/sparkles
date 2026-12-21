@@ -115,7 +115,7 @@ pub struct Target {
     #[arg(long, required_unless_present = "server")]
     pub loc: Option<PathBuf>,
     /// A server to ask instead of a local database (with --dataset)
-    #[arg(long, env = "SPARKLES_SERVER", requires = "dataset")]
+    #[arg(long, env = "SPARKLES_SERVER")]
     pub server: Option<String>,
     /// The dataset on --server
     #[arg(long, requires = "server")]
@@ -135,7 +135,6 @@ pub enum RelinkFormat {
 #[derive(Subcommand, Debug)]
 pub enum BranchCmd {
     /// Relink a persistent linked branch to main's current index, preserving its state
-    #[command(group(clap::ArgGroup::new("relink_target").args(["loc", "server"]).required(true)))]
     Relink {
         #[command(flatten)]
         target: Target,

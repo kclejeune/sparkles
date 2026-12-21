@@ -80,6 +80,64 @@ pub struct Dataset {
     pub(crate) alias: Option<Arc<str>>,
 }
 
+// Query options are sampled before the statement is parsed. Resolve a named
+// handler only when a DESCRIBE actually requests a resource.
+struct LazyDescribe {
+    mode: String,
+    dataset: Dataset,
+    resolved: std::sync::OnceLock<Arc<dyn crate::sparql::describe::DescribeHandler>>,
+}
+
+impl std::fmt::Debug for LazyDescribe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LazyDescribe")
+    }
+}
+
+impl crate::sparql::describe::DescribeHandler for LazyDescribe {
+    fn construct(&self, mode: &str, resource: &Term) -> Result<Arc<spargebra::Query>> {
+        if mode != self.mode {
+            return Err(Error::invalid("unregistered DESCRIBE mode"));
+        }
+        if let Some(handler) = self.resolved.get() {
+            return handler.construct(mode, resource);
+        }
+        let mode_key = crate::sparql::describe::DescribeMode::Query(mode.to_string());
+        let handler = self
+            .dataset
+            .describe_handler(&mode_key)?
+            .ok_or_else(|| Error::invalid("unavailable DESCRIBE handler"))?;
+        self.resolved
+            .get_or_init(|| handler)
+            .construct(mode, resource)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn named_describe_does_not_disable_select_or_ask_caching() {
+    use crate::sparql::describe::{DescribeMode, DescribeOptions};
+    let ds = Dataset::from_store(Store::in_memory(StoreOptions {
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    }));
+    ds.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+    ds.store()
+        .set_describe_settings(Some(DescribeOptions {
+            mode: DescribeMode::Query("query:missing".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert!(!ds.query_options().no_cache);
+    for query in ["SELECT ?s WHERE { ?s <urn:p> ?o }", "ASK { ?s <urn:p> ?o }"] {
+        ds.query(query).unwrap();
+        let hits = ds.store().result_cache().hits();
+        ds.query(query).unwrap();
+        assert!(ds.store().result_cache().hits() > hits, "{query}");
+    }
+    assert!(ds.query("DESCRIBE <urn:s>").is_err());
+}
+
 impl AsRef<Store> for Dataset {
     fn as_ref(&self) -> &Store {
         self.store()
@@ -1806,11 +1864,16 @@ impl Dataset {
         QueryOptions {
             rdfs,
             default_graph_extra,
-            describe_handler: self.describe_handler(&describe.mode).ok().flatten(),
-            no_cache: matches!(
-                describe.mode,
-                crate::sparql::describe::DescribeMode::Query(_)
-            ),
+            describe_handler: match &describe.mode {
+                crate::sparql::describe::DescribeMode::Query(mode) => {
+                    Some(Arc::new(LazyDescribe {
+                        mode: mode.clone(),
+                        dataset: self.clone(),
+                        resolved: Default::default(),
+                    }))
+                }
+                _ => None,
+            },
             describe,
             aggregate_errors: Some(aggregate_errors),
             pool: state.pool.clone(),
@@ -1872,7 +1935,6 @@ impl Dataset {
         if o.describe_handler.is_none() && o.describe.mode == defaults.describe.mode {
             o.describe_handler = defaults.describe_handler;
         }
-        o.no_cache |= o.describe_handler.is_some();
         o.defaults_applied = true;
         Cow::Owned(o)
     }

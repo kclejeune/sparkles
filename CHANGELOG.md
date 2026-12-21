@@ -4367,7 +4367,10 @@ each evaluation child.
 DESCRIBE status can return `query:NAME` for a registered handler. Clients that
 match a closed set of modes must accept those names. The Rust `DescribeMode`
 now owns a handler name and no longer implements `Copy`. RDF upload and Graph
-Store write routes accept `dryRun=estimate` alongside the existing boolean values.
+Store POST and PUT routes accept `dryRun=estimate` alongside the existing boolean
+values. Only that new request returns the `DryRunEstimate` JSON shape. Generated
+clients matching the response union exhaustively need to handle that variant.
+Persisted query handlers use `describe.json` format 2. Built-in modes retain format 1.
 Rust callers that construct query or write options exhaustively must supply
 the new handler or bulk preview limit, or use the defaults.
 

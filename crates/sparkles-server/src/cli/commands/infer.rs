@@ -650,9 +650,15 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             },
         );
         if dry_run {
-            let error = result.err().context("inference produced no preview")?;
-            let error = error.downcast::<sparkles::Error>()?;
-            let report = sparkles::preview::catch::<()>(Err(error))?;
+            let report = match result {
+                // Incremental inference can finish without opening a write.
+                Ok(_) => store
+                    .write_as(sparkles::commit::CommitKind::Reason)
+                    .preview(Default::default())?,
+                Err(error) => {
+                    sparkles::preview::catch::<()>(Err(error.downcast::<sparkles::Error>()?))?
+                }
+            };
             return super::update::local_preview(&loc, &store, &report);
         }
         let r = result?;

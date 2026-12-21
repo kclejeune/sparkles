@@ -94,6 +94,14 @@ fn previews(put: &mut dyn FnMut(&str, J)) {
         "head": int() => "Rejections: the commit the write ran against.",
         "kind": string() => "Rejections: the kind of the commit the write would have made.",
     }};
+    put_obj! { put, "DryRunEstimate", "The size estimate for an RDF upload with `dryRun=estimate`. The server reads the declared length and leaves the dataset unchanged.", "write-previews" => {
+        *"dryRun": string_enum(&["estimate"]),
+        *"estimatedQuads": int(),
+        *"estimatedBuildQuads": int(),
+        *"estimatedDiskBytes": int(),
+        *"estimatedMillis": int(),
+        *"bulk": boolean(),
+    }};
     put_obj! { put, "DryRunReport", "The preview of a write run with `dryRun=true`: the commit it would make, its changes, validation, preconditions and storage.", "write-previews" => {
         *"dryRun": const_val(true),
         *"dataset": string(),

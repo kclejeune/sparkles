@@ -24,6 +24,7 @@ use super::ctx::Ctx;
 use super::cursor::collect_plan;
 use super::exec::join_tables;
 use super::plan::{ActiveGraph, Kind, Node, Planner, collect_pattern_vars, join_est};
+use super::query_memory::QueryMemoryLease;
 use super::table::{Table, VarId};
 use crate::error::Result;
 use crate::id::Id;
@@ -335,8 +336,16 @@ pub(super) fn run(
                     .map(|key| {
                         ctx.with_group_plans(|| {
                             let mut rows = Table::new(vars.to_vec());
-                            let n = run_group(ctx, spec, l, key, &groups[key], vars, &mut rows)?;
-                            let hold = ctx.memory_lease(rows.mem_bytes())?;
+                            let (n, hold) = run_group_into(
+                                ctx,
+                                spec,
+                                l,
+                                key,
+                                &groups[key],
+                                vars,
+                                &mut rows,
+                                true,
+                            )?;
                             Ok((rows, n, hold))
                         })
                     })
@@ -376,6 +385,27 @@ pub(super) fn run_group(
     vars: &[VarId],
     out: &mut Table,
 ) -> Result<usize> {
+    run_group_into(ctx, spec, l, key, group_rows, vars, out, false).map(|(n, _)| n)
+}
+
+// Sibling workers retain their results until the ordered merge. Admit the
+// product before joining, while the right plan's own leases are still held.
+fn reserve_group(ctx: &Ctx, left: usize, right: usize, width: usize) -> Result<QueryMemoryLease> {
+    let bytes = super::ctx::table_bytes(left.saturating_mul(right), width);
+    ctx.memory_lease(bytes.saturating_add(64))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_group_into(
+    ctx: &Ctx,
+    spec: &LateralSpec,
+    l: &Table,
+    key: &[Id],
+    group_rows: &[usize],
+    vars: &[VarId],
+    out: &mut Table,
+    parallel: bool,
+) -> Result<(usize, Option<QueryMemoryLease>)> {
     ctx.check()?;
     let calls_extensions = ctx
         .extensions
@@ -412,6 +442,9 @@ pub(super) fn run_group(
     let (input, _) = collect_plan(ctx, &node)?;
     let r = input.as_table();
     let solutions = r.len();
+    let hold = parallel
+        .then(|| reserve_group(ctx, group_rows.len(), solutions, vars.len()))
+        .transpose()?;
     let rows = l.take_rows(group_rows);
     let joined = match &spec.optional {
         Some(expr) => {
@@ -419,12 +452,16 @@ pub(super) fn run_group(
             let mut note = None;
             super::exec::left_join(ctx, &rows, r, expr.as_ref(), &mut note)?
         }
-        None if r.is_empty() => return Ok(solutions),
+        None if r.is_empty() => return Ok((solutions, hold)),
         None => join_tables(ctx, &rows, r, &[], false)?,
     };
     ctx.check_output(out.len() + joined.len(), vars.len())?;
-    out.append(joined.project(vars));
-    Ok(solutions)
+    if parallel {
+        *out = joined.project(vars);
+    } else {
+        out.append(joined.project(vars));
+    }
+    Ok((solutions, hold))
 }
 
 struct LeaseGuard<'a>(&'a Ctx, usize);
@@ -433,4 +470,17 @@ impl Drop for LeaseGuard<'_> {
     fn drop(&mut self) {
         self.0.truncate_plan_leases(self.1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn parallel_group_credit_precedes_the_join_and_lasts_until_merge() {
+    let store = crate::store::Store::in_memory(Default::default());
+    let mut ctx = Ctx::new(store.snapshot());
+    ctx.mem_limit = 25_000;
+    let first = reserve_group(&ctx, 32, 32, 2).unwrap();
+    assert!(reserve_group(&ctx, 32, 32, 2).is_err());
+    drop(first);
+    assert!(reserve_group(&ctx, 32, 32, 2).is_ok());
+    assert!(reserve_group(&ctx, usize::MAX, 2, 1).is_err());
 }

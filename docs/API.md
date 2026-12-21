@@ -1847,9 +1847,20 @@ hex SHA-256 of `archive:`, the name, a newline and the normalized source dataset
 URL, followed by `.bearer`. Authenticated downloads use verified HTTPS or
 loopback and refuse redirects. The outbound policy and upload size limits apply.
 
-Archive imports verify the version, digest and counts before publishing a new
-persistent dataset. They preserve blank node identities, prefixes and source
-lineage. Managed graphs, source manifests, archived merge proposals and failed
+Export uses the source server's default timeout and export byte limit. A
+`timeout` query parameter does not extend the deadline. For a remote clone,
+the receiving server applies the shortest of its default timeout,
+`--outbound-timeout` and `--outbound-request-timeout` to the download.
+The smaller of `--outbound-max-mb` and `--outbound-request-max-mb` caps the
+archive response. The per-response default is 256 MiB and 60 seconds. The
+aggregate defaults are four times those limits.
+
+Archive imports require admin access to the destination's main branch. They
+verify the version, digest and counts before publishing a new persistent
+dataset. Cancellation closes before publication. The clone preserves blank
+node identities and prefixes. The `forkedFrom` record names the owning
+dataset UUID and commit sequence. The origin's `source.branchId` identifies
+the branch whose sequence was copied. Managed graphs, source manifests, archived merge proposals and failed
 view definitions require a local copy or backup.
 
 **How the copy is made.** A source whose quads are all in its current generation has had
