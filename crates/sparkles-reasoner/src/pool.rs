@@ -44,6 +44,7 @@ use std::time::Duration;
 static RUN_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// The threads of runs' own pools that are working now, see [`RUN_THREADS`].
+#[cfg(any(test, feature = "bench-internals"))]
 pub(crate) fn run_pool_threads() -> usize {
     RUN_THREADS.load(Ordering::SeqCst)
 }

@@ -76,17 +76,21 @@ struct CacheSlot {
 ///
 /// The closure keeps its derived facts in memory and reads the explicit facts from the
 /// snapshot of its commit. A run that updates the closure takes it out and puts the new
-/// one back after its commit. Only closures of at most `max_triples` derived facts are
-/// kept.
+/// one back after its commit. Retention is bounded by both `max_bytes`
+/// ([`DEFAULT_CACHE_BYTES`] by default) and `max_triples` ([`DEFAULT_CACHE_TRIPLES`]).
 pub struct Cache {
     kept: Arc<ProofSlot>,
     max_triples: AtomicUsize,
+    max_bytes: AtomicUsize,
     retained_parent: Option<crate::ParentHandle>,
     #[cfg(test)]
     on_take_detached: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// Default of [`Cache::new`]'s limit.
+/// Default byte budget for retained closures in [`Cache`] (256 MiB).
+pub const DEFAULT_CACHE_BYTES: usize = 256 << 20;
+
+/// Default triple-count ceiling of [`Cache::new`].
 pub const DEFAULT_CACHE_TRIPLES: usize = 10_000_000;
 
 /// The witnesses of one fact of a kept closure (spec F18 §7.1).
@@ -117,7 +121,7 @@ impl Default for Cache {
 
 impl Cache {
     /// A cache that keeps closures of at most `max_triples` derived facts (0 keeps
-    /// none).
+    /// none), additionally bounded by [`DEFAULT_CACHE_BYTES`].
     pub fn new(max_triples: usize) -> Cache {
         Cache {
             kept: Arc::new(ProofSlot(Mutex::new(CacheSlot {
@@ -126,10 +130,32 @@ impl Cache {
                 generation: 0,
             }))),
             max_triples: AtomicUsize::new(max_triples),
+            max_bytes: AtomicUsize::new(DEFAULT_CACHE_BYTES),
             retained_parent: None,
             #[cfg(test)]
             on_take_detached: Mutex::new(None),
         }
+    }
+
+    /// Set the retained byte ceiling for this cache (0 keeps none).
+    pub fn with_max_bytes(self, max_bytes: usize) -> Cache {
+        self.max_bytes.store(max_bytes, Ordering::Relaxed);
+        self
+    }
+
+    /// Update the retained byte ceiling (a kept closure over it is dropped on the next run).
+    pub fn set_max_bytes(&self, bytes: usize) {
+        self.max_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The largest closure kept, in estimated heap bytes.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    fn fits(&self, live: usize, heap_bytes: usize) -> bool {
+        let max_bytes = self.max_bytes.load(Ordering::Relaxed);
+        live <= self.max_triples.load(Ordering::Relaxed) && max_bytes > 0 && heap_bytes <= max_bytes
     }
 
     #[cfg(test)]
@@ -467,7 +493,7 @@ impl Cache {
     }
 
     fn restore_at_generation_inner(&self, k: Kept, expected_gen: u64, check_limit: bool) -> bool {
-        if check_limit && k.closure.graph.live() > self.max_triples.load(Ordering::Relaxed) {
+        if check_limit && !self.fits(k.closure.graph.live(), k.closure.heap_bytes()) {
             drop(k);
             return false;
         }
@@ -486,7 +512,7 @@ impl Cache {
     }
 
     fn put(&self, k: Kept) {
-        if k.closure.graph.live() > self.max_triples.load(Ordering::Relaxed) {
+        if !self.fits(k.closure.graph.live(), k.closure.heap_bytes()) {
             drop(k);
             return;
         }
@@ -682,13 +708,13 @@ pub(crate) fn keep_shacl(
     }
     let held = match &mut state {
         ShaclState::Kept(k) => {
-            if k.inferred_len() > cache.limit() {
+            if !cache.fits(k.inferred_len(), k.heap_bytes()) {
                 return false;
             }
             k.snap = snap.clone();
             // drop a stale entry first, so that replacing it does not hold both
             cache.clear();
-            let retained = Budget::retained(None, cache.retained_parent());
+            let retained = Budget::retained(Some(cache.max_bytes()), cache.retained_parent());
             match Held::try_new_exact(&retained, k.heap_bytes()) {
                 Ok(h) => {
                     // the cache's charge takes over from the run's
@@ -1949,7 +1975,7 @@ pub(crate) fn keep(
     let Some(cache) = cache else {
         return Ok(false);
     };
-    if closure.graph.live() > cache.max_triples.load(Ordering::Relaxed) {
+    if !cache.fits(closure.graph.live(), closure.heap_bytes()) {
         return Ok(false);
     }
     // As in keep_shacl, retain the store view even when the run wrote nothing.
@@ -2005,7 +2031,7 @@ pub(crate) fn keep(
     // finishing a materialization returns work-pool credit to exact 0 and the next
     // incremental run does not double-charge the closure across two work budgets.
     // The run that evicts or takes the closure releases it under its own deferral.
-    let kept_budget = Budget::retained(None, cache.retained_parent());
+    let kept_budget = Budget::retained(Some(cache.max_bytes()), cache.retained_parent());
     let closure_plan = match closure.plan_budget_transfer(&kept_budget) {
         Ok(plan) => plan,
         Err(e) => {

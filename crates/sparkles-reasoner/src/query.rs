@@ -78,7 +78,7 @@ struct Shared {
     /// rules as the profile path does and only the rules with relations as a program
     split: Option<Arc<Split>>,
     /// whether the sessions close the adorned copies of transitive rules with closure
-    /// operators (spec F23 Phase 2); `SPARKLES_DEMAND_CLOSURES=0` turns them off
+    /// operators (spec F23 Phase 2)
     closures: bool,
     /// the server/dataset query pool used when a caller passes no explicit parent handle
     pool: Option<Arc<sparkles_core::sparql::pool::QueryPool>>,
@@ -180,12 +180,11 @@ impl QueryReasoner {
             let _ = slot.set(Self::build(profile, extras, Inputs::default())?);
         }
         let mut r = slot.get().expect("built-in initialized").clone();
-        let closures = std::env::var("SPARKLES_DEMAND_CLOSURES").map_or(true, |v| v != "0");
         // Options belong to one reasoner. Only the immutable program and
         // the profile's parsed rule and source arrays are shared.
         let shared = Arc::make_mut(&mut r.shared);
         shared.inputs = inputs;
-        shared.closures = closures;
+        shared.closures = true;
         Ok(r)
     }
 
@@ -239,7 +238,7 @@ impl QueryReasoner {
                 program,
                 direct_program: false,
                 split,
-                closures: std::env::var("SPARKLES_DEMAND_CLOSURES").map_or(true, |v| v != "0"),
+                closures: true,
                 pool: None,
                 memory_parent: None,
             }),

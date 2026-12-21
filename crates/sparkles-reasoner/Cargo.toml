@@ -11,6 +11,9 @@ license.workspace = true
 plan-probe = []
 # Deterministic fault injection for this crate's integration tests.
 failpoints = []
+# Internal benchmark and differential-testing hooks (`bench_*`, `dred_overdeletion`,
+# `set_closure_batch`, `run_pool_threads`, and internal `ReasonOptions` optimization toggles).
+bench-internals = []
 
 [dependencies]
 sparkles-core.workspace = true
@@ -37,7 +40,7 @@ smallvec.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-sparkles-reasoner = { workspace = true, features = ["failpoints"] }
+sparkles-reasoner = { workspace = true, features = ["failpoints", "bench-internals"] }
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 

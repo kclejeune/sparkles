@@ -160,6 +160,9 @@ impl CompiledRules {
     pub fn as_slice(&self) -> &[CRule] {
         &self.rules
     }
+    pub fn into_parts(self) -> (Vec<CRule>, Held) {
+        (self.rules, self._held)
+    }
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn iter(&self) -> std::slice::Iter<'_, CRule> {
         self.rules.iter()

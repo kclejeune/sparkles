@@ -90,6 +90,7 @@ static CHOSEN_BATCH: AtomicUsize = AtomicUsize::new(0);
 
 /// Merge the operators' pairs into the graph every `n` pairs, or every [`BATCH`] with
 /// zero. For tests and measurements; it applies to every run of the process.
+#[cfg(any(test, feature = "bench-internals"))]
 #[doc(hidden)]
 pub fn set_batch(n: usize) {
     CHOSEN_BATCH.store(n, Ordering::Relaxed);

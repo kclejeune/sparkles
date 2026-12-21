@@ -109,15 +109,9 @@ fn fixed_witness_check() -> Option<bool> {
 /// anti-join's key set.
 const PER_ROW_FRACTION: f64 = 0.1;
 
+#[cfg(test)]
 fn factoring_enabled() -> bool {
-    #[cfg(test)]
-    {
-        !DISABLE_FACTORING.get()
-    }
-    #[cfg(not(test))]
-    {
-        true
-    }
+    !DISABLE_FACTORING.get()
 }
 
 /// The most axioms outside the profile that a TBox names in its warnings.
@@ -2445,6 +2439,7 @@ impl Bgp<'_> {
     /// occur nowhere else, if it has any: the branch of an unnamed individual, which the
     /// domain always holds. It gives a row only where no named individual does, since its
     /// group takes the anti-join against the wider group of `q`.
+    #[cfg(test)]
     fn unnamed_witness(&self, q: &Cq) -> Option<Cq> {
         let lone = |t: T| match t {
             T::Var(v) => {
@@ -2488,6 +2483,7 @@ impl Bgp<'_> {
 
     /// The atoms that imply `a` under one inclusion (`gr` of PerfectRef), where `unbound`
     /// holds the terms of the query that an existential can stand for.
+    #[cfg(test)]
     fn implied(&self, a: Atom, unbound: &FxHashSet<T>, out: &mut Vec<Atom>) {
         let t = self.tbox;
         let from_basic = |b: Basic, x: T, out: &mut Vec<Atom>| match b {
@@ -2611,12 +2607,14 @@ impl Bgp<'_> {
 
     /// The most general unifier of the pairs of terms, as a substitution and the bindings
     /// of `q` with the distinguished variables it binds, if the pairs unify.
+    #[cfg(test)]
     fn unify(&self, q: &Cq, pairs: &[(T, T)]) -> Option<Unifier> {
         self.unify_binds(&q.binds, pairs)
     }
 
     /// `q` with atom `i` replaced by `unified` and atom `j`, if any, left out, under the
     /// substitution `sub` and with the bindings `binds`.
+    #[cfg(test)]
     fn substituted(
         &self,
         q: &Cq,
@@ -2641,6 +2639,7 @@ impl Bgp<'_> {
     /// The query with atoms `i` and `j` unified by their most general unifier, if they
     /// unify (`reduce` of PerfectRef). Individual and datatype atoms are not unified:
     /// no inclusion reads a term of theirs as one an existential can stand for.
+    #[cfg(test)]
     fn reduce(&self, q: &Cq, i: usize, j: usize) -> Option<Cq> {
         let (a, b) = (q.atoms[i], q.atoms[j]);
         let pairs: Vec<(T, T)> = match (a, b) {
@@ -2665,6 +2664,7 @@ impl Bgp<'_> {
     /// The query with atom `i`, `P(s, o)` of a reflexive property `P`, replaced by
     /// `owl:Thing(s)` with `s` and `o` unified, if they unify: every individual is
     /// related to itself.
+    #[cfg(test)]
     fn reflexive(&self, q: &Cq, i: usize) -> Option<Cq> {
         let Atom::R(_, s, o) = q.atoms[i] else {
             return None;
@@ -2679,6 +2679,7 @@ impl Bgp<'_> {
     /// queries it keeps are charged to `budget` while it runs; on success the surviving
     /// queries' credit is returned in `Held` so they stay charged while rendered, and on
     /// bound overflow or error all credit is released on unwind/return.
+    #[cfg(test)]
     fn perfect_ref(
         &self,
         q0: Cq,
@@ -2697,6 +2698,7 @@ impl Bgp<'_> {
         Ok(Some((out, held)))
     }
 
+    #[cfg(test)]
     fn perfect_ref_charged(
         &self,
         q0: Cq,
@@ -2818,6 +2820,7 @@ impl Bgp<'_> {
 }
 
 /// An estimate of the bytes one query of the rewriting holds.
+#[cfg(test)]
 fn cq_bytes(q: &Cq) -> usize {
     q.atoms.len() * std::mem::size_of::<Atom>()
         + q.binds.len() * std::mem::size_of::<(u32, T)>()
@@ -4557,7 +4560,11 @@ impl Rewriter<'_> {
             binds: Vec::new(),
         };
         let start = bgp.normalize(q0.clone());
-        let (branches, branches_held) = if factoring_enabled() {
+        #[cfg(test)]
+        let use_factored = factoring_enabled();
+        #[cfg(not(test))]
+        let use_factored = true;
+        let (branches, branches_held) = if use_factored {
             let single = if let [atom] = start.atoms.as_slice() {
                 Some(factored::Single::expand(&bgp, &start, *atom, self)?)
             } else {
@@ -4579,13 +4586,19 @@ impl Rewriter<'_> {
                 }
             }
         } else {
-            let Some(flat) = bgp.perfect_ref(q0, self.max_union, self.stop, &self.budget)? else {
-                return Ok(Outcome::Derive(format!(
-                    "its rewriting passed budget.maxUnion ({} branches)",
-                    self.max_union
-                )));
-            };
-            flat
+            #[cfg(test)]
+            {
+                let Some(flat) = bgp.perfect_ref(q0, self.max_union, self.stop, &self.budget)?
+                else {
+                    return Ok(Outcome::Derive(format!(
+                        "its rewriting passed budget.maxUnion ({} branches)",
+                        self.max_union
+                    )));
+                };
+                flat
+            }
+            #[cfg(not(test))]
+            unreachable!("factored rewriting is always enabled in non-test builds")
         };
         if branches.len() == 1 && branches[0] == start {
             return Ok(Outcome::Unchanged);

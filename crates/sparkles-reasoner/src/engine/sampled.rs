@@ -117,6 +117,7 @@ static SEARCH_ALL: AtomicBool = AtomicBool::new(false);
 /// Sample and search every body of [`MIN_ATOMS`] atoms or more in the runs of this
 /// process, whatever its plan costs. Tests on small inputs set it, since their plans
 /// are all below [`LARGE_COST`] and [`MIN_COST`].
+#[cfg(any(test, feature = "bench-internals"))]
 pub(crate) fn search_all(on: bool) {
     SEARCH_ALL.store(on, Ordering::Relaxed);
 }
@@ -126,6 +127,7 @@ pub(crate) fn search_all(on: bool) {
 static CHANGED: AtomicU64 = AtomicU64::new(0);
 
 /// The plans of this process that took the sampled order so far.
+#[cfg(any(test, feature = "bench-internals"))]
 pub(crate) fn changed_plans() -> u64 {
     CHANGED.load(Ordering::Relaxed)
 }

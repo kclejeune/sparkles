@@ -14,7 +14,9 @@ pub enum Storage {
     Layer,
 }
 
-/// Explicit choice of equality implementation. Both produce the same RDF answers.
+/// Internal equality implementation switch kept as a temporary compatibility bridge for
+/// downstream server/HTTP/CLI callers before v1 removal. Both modes produce identical RDF answers.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Equality {
@@ -23,6 +25,7 @@ pub enum Equality {
 }
 
 impl Equality {
+    #[doc(hidden)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Rules => "rules",
@@ -285,9 +288,8 @@ pub(crate) fn independent(
 }
 
 pub(crate) fn omit_replacement(compiled: &mut RunRules) -> anyhow::Result<()> {
-    let RunRules::Program { rules, .. } = compiled else {
-        anyhow::bail!("expected the RL program")
-    };
+    anyhow::ensure!(compiled.has_relations(), "expected the RL program");
+    let rules = compiled.rules_mut();
     let before = rules.len();
     rules.retain(|r| {
         !matches!(

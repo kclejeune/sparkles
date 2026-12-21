@@ -2215,6 +2215,7 @@ fn grounded(c: &Closure, body: &[Triple], limits: &Limits, bound: &Bound) -> any
 /// How many facts DRed would delete before deriving the survivors again: every fact with
 /// a derivation that uses a removed explicit fact, transitively. For measurements; the
 /// closure is unusable afterwards.
+#[cfg(any(test, feature = "bench-internals"))]
 pub(crate) fn dred_overdeletion(
     c: &mut Closure,
     rules: &[CRule],
