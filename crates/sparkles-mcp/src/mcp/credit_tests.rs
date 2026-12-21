@@ -474,20 +474,7 @@ async fn http_stateless_response_holds_credit_until_body_drained_or_dropped() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn http_legacy_session_replay_holds_credit_and_releases_on_delivery_ttl_and_delete() {
-    let ttl = big_turtle(180, 900);
-    let cfg = McpConfig {
-        max_bytes: 1 << 20,
-        http: true,
-        ..Default::default()
-    };
-    let (_dir, state, pool) = pooled_state(32 << 20, &ttl, cfg, 16);
-    let mut session_cfg = SessionConfig::default();
-    session_cfg.completed_cache_ttl = Duration::from_millis(1500);
-    let app = mcp_http_router(state, session_cfg, None);
-
-    // 1. Open legacy session via `initialize`.
+async fn open_legacy_session(app: &Router) -> String {
     let init = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -522,19 +509,50 @@ async fn http_legacy_session_replay_holds_credit_and_releases_on_delivery_ttl_an
     });
     let init_ack = app
         .clone()
-        .oneshot(http_req(
-            "POST",
-            &[
-                ACCEPT,
-                JSON_CT,
-                ("mcp-protocol-version", "2025-11-25"),
-                ("mcp-session-id", sid.as_str()),
-            ],
-            &initialized.to_string(),
-        ))
+        .oneshot(legacy_post(&sid, initialized))
         .await
         .unwrap();
     assert_eq!(init_ack.status(), StatusCode::ACCEPTED);
+    sid
+}
+
+// Extract the priming event ID from the first SSE frame, then drop the body
+// before reading the terminal response so the worker retains it in the replay cache.
+async fn start_and_disconnect(app: &Router, req: Request<Body>) -> String {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body();
+    let first = tokio::time::timeout(Duration::from_secs(15), body.frame())
+        .await
+        .unwrap()
+        .expect("priming frame")
+        .unwrap()
+        .into_data()
+        .unwrap();
+    let text = String::from_utf8_lossy(&first);
+    let event_id = text
+        .lines()
+        .find_map(|l| l.strip_prefix("id: "))
+        .unwrap_or_else(|| panic!("expected priming id in {text:?}"))
+        .to_string();
+    drop(body);
+    event_id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_legacy_session_replay_holds_credit_and_releases_on_delivery_ttl_and_delete() {
+    let ttl = big_turtle(180, 900);
+    let cfg = McpConfig {
+        max_bytes: 1 << 20,
+        http: true,
+        ..Default::default()
+    };
+    let (_dir, state, pool) = pooled_state(32 << 20, &ttl, cfg, 16);
+    let mut session_cfg = SessionConfig::default();
+    session_cfg.completed_cache_ttl = Duration::from_millis(1500);
+    let app = mcp_http_router(state, session_cfg, None);
+
+    let sid = open_legacy_session(&app).await;
 
     let post_large = |id: u64| {
         let body = json!({
@@ -557,29 +575,6 @@ async fn http_legacy_session_replay_holds_credit_and_releases_on_delivery_ttl_an
             &body.to_string(),
         )
     };
-
-    // Helper: extract the priming event `id:` from the first SSE frame, then drop the body
-    // before reading the terminal response so the worker retains it in the replay cache.
-    async fn start_and_disconnect(app: &Router, req: Request<Body>) -> String {
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let mut body = resp.into_body();
-        let first = tokio::time::timeout(Duration::from_secs(15), body.frame())
-            .await
-            .unwrap()
-            .expect("priming frame")
-            .unwrap()
-            .into_data()
-            .unwrap();
-        let text = String::from_utf8_lossy(&first);
-        let event_id = text
-            .lines()
-            .find_map(|l| l.strip_prefix("id: "))
-            .unwrap_or_else(|| panic!("expected priming id in {text:?}"))
-            .to_string();
-        drop(body);
-        event_id
-    }
 
     // 2. Disconnect after priming, verify credit stays held in replay cache, then replay via
     //    `GET /$/mcp` with `Last-Event-ID` and verify credit returns to 0 after delivery.
@@ -1980,4 +1975,185 @@ async fn many_small_completed_tasks_trim_grants_and_never_starve_pool() {
         pool.granted()
     );
     assert_eq!(task_ids.len(), 20);
+}
+
+fn legacy_post(sid: &str, body: Value) -> Request<Body> {
+    http_req(
+        "POST",
+        &[
+            ACCEPT,
+            JSON_CT,
+            ("mcp-protocol-version", "2025-11-25"),
+            ("mcp-session-id", sid),
+        ],
+        &body.to_string(),
+    )
+}
+
+fn live_watch(sid: &str, id: u64) -> Request<Body> {
+    legacy_post(
+        sid,
+        json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":"watch_query","arguments":{
+                "dataset":"t", "query":"SELECT ?s WHERE { ?s <http://ex.org/v> ?v }"
+            }}
+        }),
+    )
+}
+
+async fn cancel_legacy(app: &Router, sid: &str, id: u64) {
+    let req = legacy_post(
+        sid,
+        json!({
+            "jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":id}
+        }),
+    );
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+}
+
+async fn legacy_reply(app: &Router, req: Request<Body>) -> Value {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&raw).unwrap();
+    let payload = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .find(|line| line.starts_with('{'))
+        .unwrap_or_else(|| panic!("no reply in {text:?}"));
+    let reply: Value = serde_json::from_str(payload).unwrap();
+    assert!(reply.get("error").is_none(), "{reply}");
+    reply["result"].clone()
+}
+
+fn legacy_resume(sid: &str, priming: &str) -> Request<Body> {
+    http_req(
+        "GET",
+        &[
+            ("accept", "text/event-stream"),
+            ("mcp-protocol-version", "2025-11-25"),
+            ("mcp-session-id", sid),
+            ("last-event-id", priming),
+        ],
+        "",
+    )
+}
+
+fn live_session(cancel: bool) -> (tempfile::TempDir, Arc<AppState>, Arc<QueryPool>, Router) {
+    let cfg = McpConfig {
+        http: true,
+        ..Default::default()
+    };
+    let (dir, state, pool) = pooled_state(32 << 20, &big_turtle(2, 8), cfg, 16);
+    let mut session = SessionConfig::default();
+    // Expiry must not mask a broken explicit cancellation path.
+    session.completed_cache_ttl = if cancel {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_millis(1500)
+    };
+    let app = mcp_http_router(state.clone(), session, None);
+    (dir, state, pool, app)
+}
+
+// Wait for the response to reach the replay cache, after releasing the
+// untrimmed request grant. A queued snapshot may have its own lease.
+async fn await_cached_frame(pool: &QueryPool, before: u64) {
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            let granted = pool.granted();
+            granted > before && granted < before + (4 << 20)
+        })
+        .await,
+        "no cached response, granted={}, before={before}",
+        pool.granted()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_legacy_live_undelivered_watch_releases_permit_on_cancel_or_expiry() {
+    for (id, cancel) in [(71, true), (72, false)] {
+        let (_dir, state, pool, app) = live_session(cancel);
+        let sid = open_legacy_session(&app).await;
+        let ds = state.get("t").unwrap();
+        let free = || {
+            state
+                .admission
+                .subscribe(Principal::local().rate_key(), 1)
+                .is_ok()
+        };
+        assert!(free());
+        let baseline = pool.granted();
+        start_and_disconnect(&app, live_watch(&sid, id)).await;
+        await_cached_frame(&pool, baseline).await;
+        let held = pool.granted();
+        assert!(!free(), "a replayable watch must still own its permit");
+        if cancel {
+            cancel_legacy(&app, &sid, id).await;
+        }
+        // The incremental runtime can keep a circuit after the last reader
+        // leaves. Check both subscriber limits and the release of frame credit.
+        assert!(
+            wait_for(Duration::from_secs(5), || free()
+                && ds.dataset.inner_state().views.live_count() == 0
+                && pool.granted() < held)
+            .await,
+            "undelivered watch {id} retained a subscription or its replay frame"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_legacy_live_snapshot_survives_cancel_and_expiry_and_commits_on_replay() {
+    for (id, cancel) in [(81, true), (82, false)] {
+        let (_dir, state, pool, app) = live_session(cancel);
+        let sid = open_legacy_session(&app).await;
+        let priming = start_and_disconnect(&app, live_watch(&sid, 80)).await;
+        let watch = legacy_reply(&app, legacy_resume(&sid, &priming)).await;
+        let uri = watch["structuredContent"]["uri"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{watch}"));
+        let read = |id: u64| {
+            legacy_post(
+                &sid,
+                json!({
+                    "jsonrpc":"2.0", "id":id, "method":"resources/read", "params":{"uri":uri}
+                }),
+            )
+        };
+        // Evict the already delivered URI. The watch itself must survive.
+        let held = pool.granted();
+        cancel_legacy(&app, &sid, 80).await;
+        assert!(wait_for(Duration::from_secs(5), || pool.granted() < held).await);
+        let baseline = pool.granted();
+        start_and_disconnect(&app, read(id)).await;
+        await_cached_frame(&pool, baseline).await;
+        if cancel {
+            cancel_legacy(&app, &sid, id).await;
+        }
+        assert!(wait_for(Duration::from_secs(5), || pool.granted() <= baseline).await);
+        // Only consuming the replayed terminal frame can advance this page.
+        let priming = start_and_disconnect(&app, read(83)).await;
+        let page = legacy_reply(&app, legacy_resume(&sid, &priming)).await;
+        assert_eq!(
+            legacy_reply(&app, legacy_resume(&sid, &priming)).await,
+            page
+        );
+        let events: Value =
+            serde_json::from_str(page["contents"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(events["events"][0]["event"], "snapshot", "{events}");
+        assert_eq!(events["events"][0]["rows"].as_array().unwrap().len(), 2);
+        let next = legacy_reply(&app, read(84)).await;
+        assert_eq!(next["contents"][0]["text"], r#"{"events":[]}"#);
+        assert!(
+            state
+                .admission
+                .subscribe(Principal::local().rate_key(), 1)
+                .is_err()
+        );
+    }
 }

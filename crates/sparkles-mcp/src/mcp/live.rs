@@ -33,9 +33,9 @@ pub(super) struct Watch {
     generation: u64,
 }
 
-// A resource read keeps queue leases until the response is admitted and
-// encoded. A watch whose URI never makes it to the client must be retired.
-// The stdio writer holds a reference until it commits or cancels the frame.
+// Encoding alone does not commit delivery. The stdio writer or the shared
+// SSE frame hook holds a reference until handoff or cancellation. Dropping
+// an undelivered response preserves the page or retires the unseen watch.
 pub(super) struct Delivery {
     watches: Watches,
     action: Mutex<Option<Action>>,
