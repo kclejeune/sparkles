@@ -332,4 +332,53 @@ class SparklesHttpClientTest {
         assertFalse(rows.hasNext());
         assertTrue(disconnected.await(5, TimeUnit.SECONDS));
     }
+
+    @Test void concurrent_capabilities_and_refresh_serialize_without_stale_overwrite() throws Exception {
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        var srv = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        srv.setExecutor(pool);
+        var firstEntered = new CountDownLatch(1);
+        var releaseFirst = new CountDownLatch(1);
+        var hits = new AtomicInteger();
+        var body = new java.util.concurrent.atomic.AtomicReference<>(DOC);
+        srv.createContext("/$/openapi.json", ex -> {
+            try (ex) {
+                int n = hits.incrementAndGet();
+                if (n == 1) {
+                    firstEntered.countDown();
+                    try {
+                        assertTrue(releaseFirst.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException(e);
+                    }
+                    send(ex, 200, JSON, DOC);
+                } else {
+                    send(ex, 200, JSON, body.get());
+                }
+            }
+        });
+        srv.start();
+        try {
+            var local = new SparklesHttpClient(URI.create("http://127.0.0.1:" + srv.getAddress().getPort()), "demo");
+            var initialA = pool.submit(local::capabilities);
+            assertTrue(firstEntered.await(5, TimeUnit.SECONDS));
+            var initialB = pool.submit(local::capabilities);
+
+            body.set("{}");
+            var refresh = pool.submit(local::refreshCapabilities);
+            Thread.sleep(100);
+            assertEquals(1, hits.get(), "concurrent miss and refresh must wait on capabilitiesLock");
+
+            releaseFirst.countDown();
+            assertTrue(initialA.get(5, TimeUnit.SECONDS).preview());
+            initialB.get(5, TimeUnit.SECONDS);
+            assertFalse(refresh.get(5, TimeUnit.SECONDS).preview());
+            assertFalse(local.capabilities().preview(), "newer refresh must not be overwritten by older discovery");
+            assertEquals(2, hits.get(), "two initial misses share one fetch, followed by one explicit refresh");
+        } finally {
+            srv.stop(0);
+            pool.shutdownNow();
+        }
+    }
 }

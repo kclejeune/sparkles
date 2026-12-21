@@ -50,6 +50,7 @@ public final class SparklesHttpClient {
     private final String dataset;
     private final String name;
     private final String branch;
+    private final Object capabilitiesLock = new Object();
     private volatile Capabilities cachedCapabilities;
 
     public enum Execution { AUTO, EAGER, STREAMING }
@@ -198,11 +199,21 @@ public final class SparklesHttpClient {
     public Capabilities capabilities() throws IOException, InterruptedException {
         Capabilities cached = cachedCapabilities;
         if (cached != null) return cached;
-        return refreshCapabilities();
+        synchronized (capabilitiesLock) {
+            cached = cachedCapabilities;
+            if (cached != null) return cached;
+            return fetchCapabilitiesLocked();
+        }
     }
 
     /** Re-fetch `/$/openapi.json` and replace the cached capabilities for this client. */
     public Capabilities refreshCapabilities() throws IOException, InterruptedException {
+        synchronized (capabilitiesLock) {
+            return fetchCapabilitiesLocked();
+        }
+    }
+
+    private Capabilities fetchCapabilitiesLocked() throws IOException, InterruptedException {
         var response = send(HttpRequest.newBuilder(URI.create(root + "/$/openapi.json"))
                 .header("Cache-Control", "no-store"), JSON);
         Capabilities discovered;

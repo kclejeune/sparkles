@@ -90,6 +90,49 @@ impl DeleteIntent {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum DiskIntentState {
+    Prepared,
+    Committed,
+    PreparedV3,
+    Legacy,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiskIntent {
+    name: String,
+    id: Uuid,
+    token: Uuid,
+    state: DiskIntentState,
+}
+
+impl DiskIntent {
+    fn into_current(self) -> Result<DeleteIntent> {
+        let state = match self.state {
+            DiskIntentState::Prepared => IntentState::Prepared,
+            DiskIntentState::Committed => IntentState::Committed,
+            DiskIntentState::PreparedV3 => {
+                return Err(Error::Unsupported(format!(
+                    "{INTENT_FILE} has unsupported historical delete state `prepared-v3`; Sparkles requires prepared or committed"
+                )));
+            }
+            DiskIntentState::Legacy => {
+                return Err(Error::Unsupported(format!(
+                    "{INTENT_FILE} has unsupported historical delete state `legacy`; Sparkles requires prepared or committed"
+                )));
+            }
+        };
+        Ok(DeleteIntent {
+            name: self.name,
+            id: self.id,
+            token: self.token,
+            state,
+        })
+    }
+}
+
+#[derive(Deserialize)]
 struct IntentHeader {
     format: serde_json::Value,
 }
@@ -138,7 +181,8 @@ pub(super) fn read_intents_at(catalog: &RecoveryDir) -> Result<Vec<DeleteIntent>
     let mut tokens = BTreeSet::new();
     let mut intents = Vec::with_capacity(file.intents.len());
     for record in file.intents {
-        let intent: DeleteIntent = parse_object(record.get().as_bytes())?;
+        let intent: DeleteIntent =
+            parse_object::<DiskIntent>(record.get().as_bytes())?.into_current()?;
         check_name(&intent.name).map_err(corrupt)?;
         if !tokens.insert(intent.token) {
             return Err(corrupt(format!("duplicate delete token {}", intent.token)));
@@ -1465,6 +1509,28 @@ mod tests {
                 "format {version} should be refused"
             );
             assert!(kept.exists());
+        }
+
+        // Historical format-4 states are refused with Unsupported without altering disk contents.
+        let id = Uuid::new_v4();
+        let token = Uuid::new_v4();
+        for state in ["prepared-v3", "legacy"] {
+            let bytes = format!(
+                r#"{{"format": 4, "intents": [{{"name": "ghost", "id": "{id}", "token": "{token}", "state": "{state}"}}]}}"#
+            );
+            std::fs::write(dir.path().join(INTENT_FILE), &bytes).unwrap();
+            assert!(
+                matches!(
+                    Catalog::open(dir.path(), Default::default()),
+                    Err(Error::Unsupported(_))
+                ),
+                "format 4 state {state} should be refused as Unsupported"
+            );
+            assert!(kept.exists());
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(INTENT_FILE)).unwrap(),
+                bytes
+            );
         }
 
         // Delete refuses before closing a dataset if delete.json has an unknown version.

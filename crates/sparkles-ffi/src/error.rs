@@ -27,8 +27,6 @@ pub enum ErrorKind {
     Poisoned,
     StorageFull,
     Io,
-    /// a backup repository failure
-    Backup,
     /// the database directory is locked by another process
     Locked,
     /// a write transaction was aborted by an earlier failure, or has ended
@@ -36,6 +34,8 @@ pub enum ErrorKind {
     /// a batch that does not follow the encoding (a bug in the binding)
     Malformed,
     Other,
+    /// a backup repository failure (appended to preserve existing wire ordinals)
+    Backup,
 }
 
 #[derive(Debug, uniffi::Error)]
