@@ -9,6 +9,7 @@ mod cli_docs;
 mod openapi;
 mod tools;
 mod ui;
+mod version;
 
 pub(crate) use cli::{Cli, Cmd};
 
@@ -103,7 +104,15 @@ pub unsafe fn main() -> Result<ExitCode> {
 
 fn run() -> Result<ExitCode> {
     let mut command = cli::command();
-    let mut matches = command.get_matches_mut();
+    // clap exits immediately on --version. Parse the verbose spelling as
+    // the version subcommand so extra options are still validated.
+    let mut args: Vec<_> = std::env::args_os().collect();
+    if args.len() >= 3 && args[1] == "--version" && args[2] == "--verbose" {
+        args[1] = "version".into();
+    }
+    let mut matches = command
+        .try_get_matches_from_mut(args)
+        .unwrap_or_else(|err| err.exit());
     #[cfg(any(feature = "shacl", feature = "shex"))]
     let settings_server_explicit = {
         use clap::parser::ValueSource;
@@ -321,6 +330,7 @@ fn run_command(
         Cmd::Lint(args) => fmt::lint::run(args),
         #[cfg(feature = "fmt")]
         Cmd::Lsp(args) => lsp::run(args, sparkles::io::well_known_prefixes),
+        Cmd::Version { verbose, format } => version::print(verbose, format == "json"),
         Cmd::Openapi { format } => openapi::print(format),
         Cmd::Completions(args) => cli_docs::completions(args, cli::command()),
         Cmd::Man(args) => cli_docs::man(args, cli::man_command()),

@@ -8,6 +8,20 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(sparkles_ui_built)");
     println!("cargo:rerun-if-changed=build.rs");
 
+    let mut features: Vec<_> = std::env::vars_os()
+        .filter_map(|(key, _)| {
+            key.to_str()?
+                .strip_prefix("CARGO_FEATURE_")
+                .map(|name| name.to_ascii_lowercase().replace('_', "-"))
+        })
+        .collect();
+    features.sort_unstable();
+    println!("cargo:rustc-env=SPARKLES_FEATURES={}", features.join(","));
+    println!(
+        "cargo:rustc-env=SPARKLES_PROFILE={}",
+        std::env::var("PROFILE").unwrap()
+    );
+
     let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui");
     let build_dir = ui_dir.join("build");
     if build_dir.join("index.html").is_file() {

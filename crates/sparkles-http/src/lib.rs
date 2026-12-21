@@ -25,6 +25,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+/// Source revision of this build, or `unknown` for archives without metadata.
+pub const BUILD_COMMIT: &str = env!("SPARKLES_BUILD_COMMIT");
+/// Cargo target triple of this build.
+pub const BUILD_TARGET: &str = env!("SPARKLES_TARGET");
+
 mod aggerrors;
 pub mod algo;
 pub mod branches;

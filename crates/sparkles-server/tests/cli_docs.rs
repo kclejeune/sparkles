@@ -191,7 +191,7 @@ fn help_and_unknown_option_exit_codes() {
     assert!(!serve.contains("--outbound-block-private"), "{serve}");
     assert!(!serve.contains("--auto-compact-ratio"), "{serve}");
     assert!(serve.contains("--no-auto-compact"), "{serve}");
-    for command in ["ping", "fmt", "openapi"] {
+    for command in ["ping", "fmt", "openapi", "version"] {
         let help = run(&[command, "--help"]);
         if help.status.success() {
             let help = out(&help);
@@ -361,4 +361,62 @@ fn shacl_validate_refuses_a_build_without_shacl() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn version_output_and_exit_status() {
+    let success = |args: &[&str]| {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        out(&output)
+    };
+    let concise = format!("sparkles {}\n", env!("CARGO_PKG_VERSION"));
+    for args in [["--version"], ["-V"], ["version"]] {
+        assert_eq!(success(&args), concise);
+    }
+    let verbose = success(&["version", "--verbose"]);
+    assert_eq!(verbose, success(&["--version", "--verbose"]));
+    assert!(verbose.starts_with(&concise));
+    let json = success(&["version", "--format", "json"]);
+    assert_eq!(
+        json,
+        success(&["--version", "--verbose", "--format", "json"])
+    );
+    let info: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(info["target"], sparkles_http::BUILD_TARGET);
+    assert!(!sparkles_http::BUILD_TARGET.is_empty());
+    assert_eq!(info["commit"], sparkles_http::BUILD_COMMIT);
+    assert_eq!(info["formats"], sparkles::formats::report());
+    let allocator = if cfg!(feature = "mimalloc") {
+        "mimalloc"
+    } else {
+        "system"
+    };
+    assert_eq!(info["allocator"], allocator);
+    for field in ["commit", "target", "profile", "allocator"] {
+        assert!(verbose.contains(&format!("{field}: {}\n", info[field].as_str().unwrap())));
+    }
+    let features = info["features"].as_array().unwrap();
+    for (feature, enabled) in [
+        ("default", cfg!(feature = "default")),
+        ("mimalloc", cfg!(feature = "mimalloc")),
+        ("backup-encryption", cfg!(feature = "backup-encryption")),
+    ] {
+        assert_eq!(features.iter().any(|v| v == feature), enabled);
+    }
+    assert!(verbose.contains("features: "));
+    for kind in sparkles::formats::KINDS {
+        assert!(verbose.contains(&format!(
+            "  {}: reads {}, writes {}\n",
+            kind.id,
+            kind.readable(),
+            kind.writes
+        )));
+    }
+    assert!(verbose.contains("settings:\n"));
+    let bad = run(&["version", "--format", "unknown"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(bad.stdout.is_empty() && !bad.stderr.is_empty());
 }

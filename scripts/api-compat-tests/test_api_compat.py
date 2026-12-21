@@ -936,6 +936,10 @@ class CliContracts(unittest.TestCase):
         self.new['command']['flags']['--new'] = {'required': False}
         self.assertEqual(self.rules(), set())
 
+    def test_root_rename(self):
+        self.new['command']['name'] = 'renamed'
+        self.assertIn('command-renamed', self.rules())
+
     def test_removed_global_flag(self):
         del self.new['command']['flags']['--cache']
         self.assertIn('flag-removed', self.rules())
@@ -1098,6 +1102,69 @@ class ExceptionPolicy(unittest.TestCase):
             api.apply_entries([], self.data, {'schema_version': 99}, '0.2.0', self.log)
 
 
+class CoreContracts(unittest.TestCase):
+    def test_operation_id_is_a_generated_client_contract(self):
+        before, after = document(), document()
+        before['paths']['/books']['post']['operationId'] = 'createBook'
+        after['paths']['/books']['post']['operationId'] = 'insertBook'
+        self.assertEqual([d.rule for d in api.compare_http(before, after)], ['operation-id-changed'])
+
+    def test_public_facade_exports_include_aliases_and_grouped_reexports(self):
+        source = '''pub mod query;
+pub use foo::{Dataset, Summary as Report,};
+pub use another::thing as Thing;
+// pub use hidden::Private;
+pub(crate) use foo::NotPublic;
+'''
+        self.assertEqual(api.rust_exports(source), {'query', 'Dataset', 'Report', 'Thing'})
+
+    def test_parity_macros_include_feature_gated_and_library_only_keys(self):
+        source = '''
+        op!("get", "dataset.get", |ds| ds.get()),
+        op_if!("geo", "places", "geo.places", |ds| ds.places()),
+        server_only!("login", Credentials),
+        const EXTRA_KEYS: &[&str] = &["catalog.open"];
+        '''
+        operations, keys = api.parity_keys(source)
+        self.assertEqual(operations, {'get': 'dataset.get', 'places': 'geo.places', 'login': None})
+        self.assertEqual(keys, {'dataset.get', 'geo.places', 'catalog.open'})
+        with self.assertRaisesRegex(api.InputError, 'duplicate.*get'):
+            api.parity_keys(source + 'server_only!("get", Process),')
+
+    def test_shipped_names_cannot_be_renamed_or_return_to_planned(self):
+        before = {'dataset.query': {'python': 'Dataset.query', 'node': 'Dataset.query', 'jvm': 'planned: later'}}
+        after = copy.deepcopy(before)
+        after['dataset.query']['jvm'] = 'Dataset.query'
+        self.assertFalse(api.compare_bindings(before, after))
+        for language in ('python', 'node'):
+            for name in ('Dataset.queryV2', 'planned: later', 'skip: later'):
+                changed = copy.deepcopy(after)
+                changed['dataset.query'][language] = name
+                diagnostic, = api.compare_bindings(before, changed)
+                self.assertEqual(diagnostic.pointer, '/' + language)
+                self.assertIn('Dataset.query', diagnostic.rule)
+        self.assertEqual(api.compare_bindings(before, {})[0].rule, 'surface-key-removed')
+
+    def test_python_signature_follows_properties_to_the_named_handle(self):
+        stub = '''
+class Dataset:
+    @property
+    def jobs(self) -> "Jobs": ...
+class Jobs:
+    def run(self, name: str) -> int: ...
+class Other:
+    def run(self, name: str) -> int: ...
+'''
+        names = {'Dataset.jobs.run'}
+        original = api.python_signatures(stub, names)
+        changed = api.python_signatures(stub.replace('name: str', 'id: int', 1), names)
+        self.assertNotEqual(original, changed)
+        with self.assertRaisesRegex(api.InputError, 'Dataset.jobs.run'):
+            api.python_signatures(stub.replace('def run', 'def runV2', 1), names)
+        with self.assertRaisesRegex(api.InputError, 'handle return'):
+            api.python_signatures(stub.replace('"Jobs"', 'Unknown'), names)
+
+
 class InventoryIntegrity(unittest.TestCase):
     def setUp(self):
         import tempfile
@@ -1110,8 +1177,8 @@ class InventoryIntegrity(unittest.TestCase):
         for surface, value in [('http', document()), ('cli', cli())]:
             (self.root / f'docs/{surface}.json').write_text(json.dumps(value))
         self.text = '''schema_version = 1
-enforced = ["http", "cli"]
-pending = ["rust", "bindings", "mcp", "metrics", "cli-json-exit", "deprecation", "release-install"]
+enforced = ["http", "cli", "rust", "bindings", "cli-json-exit"]
+pending = ["mcp", "metrics", "deprecation", "release-install"]
 [baseline]
 id = "bootstrap-abcdef"
 kind = "bootstrap"
@@ -1124,6 +1191,7 @@ features = ["auth", "mcp"]
         for surface in ('http', 'cli'):
             digest = hashlib.sha256((self.root / f'docs/{surface}.json').read_bytes()).hexdigest()
             self.text += f'\n[{surface}]\npath = "docs/{surface}.json"\nsha256 = "{digest}"\n'
+        self.text += f'\n[core]\nsource = "{api.CORE_SOURCE}"\ncli_path = "docs/cli.json"\ncli_sha256 = "{digest}"\n'
         self.path.write_text(self.text)
 
     def check(self):
@@ -1131,6 +1199,13 @@ features = ["auth", "mcp"]
 
     def test_inventory_valid(self):
         self.assertEqual(self.check()['baseline']['kind'], 'bootstrap')
+
+    def test_v1_source_and_capture_cannot_be_substituted(self):
+        for replacement in [self.text.replace(api.CORE_SOURCE, 'b' * 40),
+                            self.text.replace('cli_sha256 = "', 'cli_sha256 = "00')]:
+            self.path.write_text(replacement)
+            with self.assertRaisesRegex(api.InputError, 'v1'):
+                self.check()
 
     def test_inventory_missing_digest_or_file_fails(self):
         (self.root / 'docs/http.json').unlink()
@@ -1155,7 +1230,7 @@ features = ["auth", "mcp"]
             self.check()
 
     def test_path_traversal_and_unknown_schema_and_no_surface_fail(self):
-        for old, new in [('docs/http.json', '../http.json'), ('schema_version = 1', 'schema_version = 9'), ('["http", "cli"]', '[]')]:
+        for old, new in [('docs/http.json', '../http.json'), ('schema_version = 1', 'schema_version = 9'), ('["http", "cli", "rust", "bindings", "cli-json-exit"]', '[]')]:
             with self.subTest(new=new):
                 self.path.write_text(self.text.replace(old, new))
                 with self.assertRaises(api.InputError):

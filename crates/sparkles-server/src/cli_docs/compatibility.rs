@@ -143,6 +143,7 @@ fn standard_profile() -> bool {
         cfg!(feature = "default"),
         cfg!(all(
             feature = "reasoning",
+            feature = "ontology",
             feature = "shacl",
             feature = "shex",
             feature = "mimalloc",
@@ -350,4 +351,20 @@ fn command_walk_refuses_excessive_width_instead_of_truncating() {
         .subcommand(Command::new("one"))
         .subcommand(Command::new("two"));
     command_contract_with_limits(&command, 3, 2);
+}
+
+/// The server already links the client as a dev dependency. Keep these public
+/// call shapes type-checked without sending a request or starting a runtime.
+#[test]
+fn client_facade_signatures() {
+    use sparkles_client::{Client, Dataset, QueryResults, Receipt, Result};
+    async fn calls(base: &str) -> Result<()> {
+        let client: Client = Client::new(base)?;
+        let dataset: Dataset = client.dataset("demo");
+        let _: QueryResults = dataset.query("SELECT * WHERE {}").await?;
+        let _: bool = dataset.ask("ASK {}").await?;
+        let _: Receipt = dataset.update("CLEAR DEFAULT").await?;
+        Ok(())
+    }
+    drop(calls("http://localhost"));
 }

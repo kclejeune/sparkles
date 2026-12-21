@@ -15,6 +15,10 @@ Sparkles is built to feel cohesive end to end, pairing semantic web standards wi
 
 ## Status, compatibility and gaps
 
+[Inspect a build](USAGE.md#inspect-a-build) to see the enabled features and
+readable file versions. The [compatibility checks](DEVELOPMENT.md#implemented-compatibility-checks)
+cover HTTP, command lines, Rust exports and the binding names for library calls.
+
 Review the [capability matrix](CAPABILITIES.md#capability-status), [compatibility boundaries](CAPABILITIES.md#compatibility-boundaries), and [known gaps](CAPABILITIES.md#known-gaps) before migrating a workload. Planned work is tracked in the [roadmap](ROADMAP.md) and [design specifications](specs/README.md).
 
 ## Querying

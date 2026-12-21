@@ -1516,6 +1516,20 @@ fn every_operation_maps_to_a_library_call_or_a_reason() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+/// Check return types as well as the call shapes in the operation table.
+#[test]
+fn embedded_facade_signatures() {
+    use sparkles::{
+        QueryResult, Result, Solutions, sparql::QueryOptions, sparql::update::UpdateStats,
+    };
+    let _: fn() -> Dataset = Dataset::memory;
+    let _: fn(&Dataset, &str) -> Result<QueryResult> = Dataset::query;
+    let _: fn(&Dataset, &str, &QueryOptions) -> Result<QueryResult> = Dataset::query_with;
+    let _: fn(&Dataset, &str) -> Result<Solutions> = Dataset::select;
+    let _: fn(&Dataset, &str) -> Result<bool> = Dataset::ask;
+    let _: fn(&Dataset, &str) -> Result<UpdateStats> = Dataset::update;
+}
+
 /// Library calls with no HTTP operation. Keep their binding decisions explicit too.
 const EXTRA_KEYS: &[&str] = &[
     "algorithms.query_text",

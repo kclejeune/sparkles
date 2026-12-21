@@ -178,7 +178,7 @@ mise run lint:features  # clippy -D warnings over feature combinations (opt-in)
 mise run test:features  # stripped-server compatibility matrix (opt-in)
 mise run lint:shell     # formatting and ShellCheck for maintained shell scripts (in ci)
 mise run lint:doc-paths # cited source paths and public entry-page doc links (in ci)
-mise run api:check      # HTTP API compatibility inventory and fixtures (in ci)
+mise run api:check      # HTTP, CLI and library compatibility inventory and fixtures
 mise run client:types:check # verify Rust client OpenAPI models are current (client:types regenerates)
 mise run fmt:wasm       # clippy and node runtime tests for the formatter's wasm32 build (in ci)
 mise run fmt:fuzz       # fuzz the formatter with cargo-fuzz (needs nightly; not in ci)
@@ -2076,6 +2076,7 @@ mbx test -p sparkles-server --no-default-features --test cli_docs scenarios::
 
 | Command | Captured outcomes |
 |---|---|
+| `version` | The concise, verbose and JSON reports return 0 on stdout. An unsupported format returns 2 with a diagnostic on stderr. |
 | `query` | Results go to stdout and optional timing goes to stderr. Empty SELECT and false ASK succeed with status 0. A remote response can leave partial data on stdout and return 1 with a stderr diagnostic. |
 | `update` | Local commits and no-change receipts go to stderr with status 0. A local validation refusal returns 3. Successful remote response bodies go to stdout, and a remote write refusal returns 1 with a stderr diagnostic. |
 | `check --format json` | A completed report goes to stdout with status 0 for clean, 2 for warnings only or 1 for errors. A failure to open the target returns 1 and prints a diagnostic on stderr. |
@@ -2090,8 +2091,27 @@ a fictitious published 0.1.0 API. CI checks baseline immutability against its ex
 base revision. Initial trust requires the fixed approved bootstrap source and digest,
 that source in the current history, and a trusted base on the same ancestor chain.
 Shallow or missing history fails proof. The checker never fetches missing Git objects. Missing files, bad versions and an unavailable source commit fail.
-They do not become successful comparisons. The cheap task compares HTTP only.
-The standard CLI comparison requires the generated tree from the Rust test.
+The second development baseline at `513dc1c37706` protects additions since
+the original bootstrap. The checker reads that commit's HTTP description,
+Rust facade exports, parity mappings, binding names and Python stub from Git.
+It verifies the digest of the compressed standard CLI capture and checks
+the original CLI exceptions against it. The Rust tests compare the live
+command tree to both captures. An exception against the older baseline
+cannot waive a change to the newer one.
+
+The source check reads the public modules and reexports in the two Rust
+facade roots. It matches each OpenAPI operation ID to the literal P06 macros
+in `crates/sparkles/tests/integration/parity.rs` and protects each library key
+and concrete language name in `crates/sparkles/bindings.toml`. A planned
+binding may gain a name. Removing a shipped name or marking it as planned
+fails. The checker follows Python handle properties to compare the mapped
+stub signatures and checks the exemptions in the native parity test.
+
+Rust tests compile the mapped calls under their features, check core embedded
+and client signatures and look for the declared JVM and Node names in source.
+The Python suite resolves the same names on the native extension. The JVM and
+Node source checks look for declarations by identifier and cannot prove member
+ownership or binary compatibility.
 
 The checker rejects removed operations, statuses, content types, parameters and members,
 newly required inputs, narrowed input types or enums, widened response types or enums, and
@@ -2138,8 +2158,8 @@ profile). Review the source diff and captured file before installing it into the
 inventory, and hold the managed-target lease if a capture launches compiled binaries
 outside `mbx test`.
 
-Current enforcement covers the HTTP and standard CLI development baselines and the
-CLI scenarios above. Rust and binding release comparisons, wider CLI output and status
-coverage, MCP and metrics guards, deprecation headers and installed-artifact checks
-remain open in [ROADMAP.md](ROADMAP.md) under item 60. Items 58 and 59 cover publication
-and additional platforms.
+The development baselines precede the first published artifacts. Release
+comparisons against published Rust crates, declarations and JARs need those
+artifacts. Items 58 and 59 cover publication and installed artifacts. Item 60
+retains deprecation signals and MCP and metrics compatibility checks in
+[Wave G](ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation).

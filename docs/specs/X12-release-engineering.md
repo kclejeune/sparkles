@@ -1,6 +1,6 @@
 # X12: Distribution and format compatibility
 
-> **Status:** implemented in part. Server distribution workflows cover Phases 1 and 2. Phase 3 and Phase 4a are implemented.
+> **Status:** implemented in part. Server distribution workflows cover Phases 1 and 2. Phase 3 and the v1 core of Phase 4 are implemented.
 >
 > **Phases:** Phase 3 shipped: the on-disk format policy with older-format fixtures,
 > in-place upgrades and `sparkles migrate`. Phase 1 is one release workflow for every
@@ -8,8 +8,7 @@
 > with checksums and provenance attestations, and published container images. Phase 2
 > widens the platform matrix to Windows, Intel macOS, musl for the JVM, and PyPy and
 > free-threaded CPython wheels. Phase 4 is the HTTP, CLI and library compatibility
-> policy with its checks. Phase 4a supplies the policy and HTTP and standard CLI
-> development-baseline guards. Library, remaining surface and deprecation checks remain.
+> policy with its checks. Deprecation signals and MCP and metrics checks follow in Wave G.
 >
 > **User docs:** [USAGE: Upgrading databases](../USAGE.md#upgrading-databases) and
 > [DEVELOPMENT: Changing an on-disk format](../DEVELOPMENT.md#changing-an-on-disk-format).
@@ -927,6 +926,30 @@ bootstrap source, full file digest, JSON pointer and expected schema digest in t
 compatibility inventory. Current descriptions must use the valid media-type layout.
 Changed old bytes, another malformed location or extra old schema annotations do not
 qualify for the rule. The historical baseline itself remains byte-preserved.
+
+### Phase 4b. Core API compatibility and build reporting
+
+The v1 core of item 60 adds a second unpublished baseline from
+`513dc1c377067b6dead335db34b4037f1c0ae22a`. The [development checks](../DEVELOPMENT.md#implemented-compatibility-checks)
+retain the original HTTP and CLI comparisons. Five paired HTTP exceptions
+now have separate TOML entries, each with its original reason. The newer
+baseline protects operations and command lines added since Phase 4a,
+including the current default profile with ontology support.
+
+The same source pins the public exports of `sparkles` and `sparkles-client`,
+the P06 operation mappings, concrete binding names and mapped Python stub
+signatures. The compiler checks core call and return types. These are source
+checks before publication. Section 5.3 comparisons with published crates,
+declarations and JARs first apply once the release artifacts exist.
+
+Section 2.4's build details appear in [verbose and JSON reports](../USAGE.md#inspect-a-build).
+The one-line version stays compatible with installed-artifact checks.
+The reports use the format registry from Phase 3. The server exposes the
+commit and target to callers who receive the version and formats. Anonymous
+callers with authentication enabled receive none of those fields.
+
+Items 58 and 59 own package and installed-artifact work. Item 60 retains the
+extended deprecation signals and metric and MCP compatibility checks in Wave G.
 
 ### Roadmap follow-ups
 

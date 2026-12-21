@@ -133,7 +133,7 @@ The server exposes [health checks and metrics](specs/C01-observability-and-budge
 | GET    | `/$/ping`     | Liveness check. Returns a plain-text timestamp with `200` whenever the process serves HTTP. |
 | GET    | `/$/ready`    | Readiness check. Returns `200` when the server is ready and `503` otherwise. The body is always `ReadyInfo`, sent with `Cache-Control: no-store`. |
 | GET    | `/$/ready/{ds}` | Readiness of one dataset. `datasets` has one entry, and `ready` is false while the dataset is opening or failed. `404` if the dataset is unknown. |
-| GET    | `/$/server`   | `{ "version", "startedAt", "uptimeSeconds", "readOnly", "datasets": [DatasetInfo], "limits": Limits, "auth": { "enabled": boolean } }`. When auth is on, anonymous callers get no `version` or `limits`. |
+| GET    | `/$/server`   | `{ "version", "startedAt", "uptimeSeconds", "readOnly", "datasets": [DatasetInfo], "limits": Limits, "auth": { "enabled": boolean } }`. Anonymous callers receive no `version`, `commit`, `target`, `formats` or `limits` when authentication is enabled. |
 | GET    | `/$/whoami`   | The caller and its permissions. See [whoami](#whoami). |
 | GET    | `/$/openapi.json`, `/$/openapi.yaml` | The OpenAPI 3.1 description of the API. See [OpenAPI description](#openapi-description). |
 | POST   | `/$/format`   | Formats a SPARQL query or update, or a Turtle, TriG, N-Triples, N-Quads or JSON-LD document. See [Formatting](#formatting). |
@@ -1099,7 +1099,9 @@ compaction of its dataset.
 
 The request counters behind `FusekiCounters`, which also feed the `fuseki_requests*`
 families of `--metrics-fuseki-names`, are kept while metrics are on. With `--no-metrics`
-they stay empty. `GET /$/server` also has Fuseki's `startDateTime`, and `uptime` in
+they stay empty. The `commit` and `target` fields of `GET /$/server` identify the server
+[build](USAGE.md#inspect-a-build). Its `formats` field lists the file versions
+the server reads and writes. The response also has Fuseki's `startDateTime`, and `uptime` in
 seconds.
 
 ### Assembler bodies

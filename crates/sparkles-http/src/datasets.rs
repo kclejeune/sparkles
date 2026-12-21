@@ -156,6 +156,8 @@ pub(super) async fn server_info(State(st): St, Extension(p): Extension<Principal
     });
     if !p.is_anonymous() {
         doc["version"] = env!("CARGO_PKG_VERSION").into();
+        doc["commit"] = crate::BUILD_COMMIT.into();
+        doc["target"] = crate::BUILD_TARGET.into();
         doc["limits"] = st.limits.json(st.default_timeout);
         // the file versions this build writes and reads, so an operator can see which
         // databases it opens

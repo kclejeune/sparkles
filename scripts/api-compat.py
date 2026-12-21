@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""X12 HTTP/CLI compatibility checks. Read-only; Python 3.11+, standard library only.
+"""X12 HTTP, CLI and core library compatibility checks. Read-only; Python 3.11+, standard library only.
 
 Schema implication is deliberately bounded. Unsupported changed constraints and
 ambiguous unions need explicit review. X12 also protects deletion of documented
@@ -8,8 +8,10 @@ response values, beyond formal response subtyping.
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
 from dataclasses import dataclass
+import gzip
 import hashlib
 import json
 import os
@@ -572,6 +574,8 @@ class HttpDiff:
                     self.add(at, 'operation-removed')
                     continue
                 new = new_item[method]
+                if 'operationId' in old and old['operationId'] != new.get('operationId'):
+                    self.add(pointer(at, 'operationId'), 'operation-id-changed')
                 for k in ('security', 'x-sparkles-permission'):
                     if old.get(k) != new.get(k):
                         self.add(pointer(at, k), 'security-review', 'review')
@@ -648,6 +652,8 @@ def compare_cli(old, new):
     if old.get('profile') != new.get('profile'):
         raise InputError('CLI feature profiles differ; compare like artifacts')
     out = set()
+    if old['command']['name'] != new['command']['name']:
+        out.add(Diagnostic('cli', old['command']['name'], '/name', 'command-renamed'))
     def walk(a, b, path):
         def add(at, rule):
             out.add(Diagnostic('cli', path, at, rule))
@@ -689,7 +695,10 @@ def load_json(path):
         return out
     def invalid_constant(value):
         raise InputError('non-finite JSON constant ' + value)
-    return json.loads(Path(path).read_text(), object_pairs_hook=unique, parse_constant=invalid_constant)
+    raw = Path(path).read_bytes()
+    if Path(path).suffix == '.gz':
+        raw = gzip.decompress(raw)
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
 
 
 def version(value):
@@ -717,11 +726,21 @@ def read_toml(path):
 
 def inventory(path, root=ROOT):
     data = read_toml(path)
-    if set(data) != {'schema_version', 'enforced', 'pending', 'baseline', 'http', 'cli'}:
+    if set(data) != {'schema_version', 'enforced', 'pending', 'baseline', 'http', 'cli', 'core'}:
         raise InputError('unknown or missing inventory fields')
-    expected_pending = {'rust', 'bindings', 'mcp', 'metrics', 'cli-json-exit', 'deprecation', 'release-install'}
-    if data.get('enforced') != ['http', 'cli'] or not isinstance(data.get('pending'), list) or set(data['pending']) != expected_pending:
-        raise InputError('expected explicit Phase 4a enforced and pending surfaces')
+    expected_pending = {'mcp', 'metrics', 'deprecation', 'release-install'}
+    if data.get('enforced') != ['http', 'cli', 'rust', 'bindings', 'cli-json-exit'] or not isinstance(data.get('pending'), list) or set(data['pending']) != expected_pending:
+        raise InputError('expected explicit v1 enforced and pending surfaces')
+    core = data['core']
+    if set(core) != {'source', 'cli_path', 'cli_sha256'} or core['source'] != CORE_SOURCE:
+        raise InputError('v1 core must name the approved source and CLI capture')
+    path = safe_path(root, core['cli_path'])
+    if hashlib.sha256(path.read_bytes()).hexdigest() != core['cli_sha256']:
+        raise InputError('v1 CLI baseline digest mismatch')
+    tree = load_json(path)
+    validate_cli(tree)
+    if tree.get('profile') != 'standard':
+        raise InputError('v1 CLI baseline must use the standard profile')
     b = data.get('baseline', {})
     if b.get('kind') not in {'bootstrap', 'release'} or not re.fullmatch(r'[0-9a-f]{40}', b.get('source', '')):
         raise InputError('baseline needs a kind and exact source commit')
@@ -780,7 +799,7 @@ def apply_entries(diagnostics, data, breaks, target, changelog):
         seen.add(key)
         diagnostic = Diagnostic(*key)
         if diagnostic not in remaining:
-            raise InputError('stale or unmatched compatibility entry')
+            raise InputError(f'stale or unmatched compatibility entry: {diagnostic}')
         # Require a real Compatibility subsection, not a substring in arbitrary prose.
         anchor = entry['changelog']
         if anchor not in {'unreleased-compatibility', target + '-compatibility'}:
@@ -812,6 +831,152 @@ def git_run(root, *args, **kwargs):
     # A read/check command must not silently fetch objects in a partial clone.
     return subprocess.run(['git', '-C', str(root), *args], capture_output=True,
                           env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'}, **kwargs)
+
+
+# The v1 floor is an unpublished source commit. Use its own files, independently
+# of the earlier HTTP/CLI bootstrap and its reviewed development exceptions.
+CORE_SOURCE = '513dc1c377067b6dead335db34b4037f1c0ae22a'
+
+
+def core_source(path, root=ROOT):
+    result = git_run(root, 'show', CORE_SOURCE + ':' + path)
+    if result.returncode:
+        raise InputError(f'v1 source unavailable: {CORE_SOURCE}:{path}; fetch its history explicitly')
+    return result.stdout.decode()
+
+
+def rust_exports(source):
+    """The two facade roots use public modules and simple, optionally grouped reexports."""
+    source = re.sub(r'//[^\n]*', '', source)
+    names = set(re.findall(r'^pub\s+mod\s+(\w+)', source, re.M))
+    for declaration in re.findall(r'^pub\s+use\s+([^;]+);', source, re.M):
+        group = declaration.split('{', 1)[-1].removesuffix('}')
+        for item in group.rstrip().removesuffix(',').split(','):
+            match = re.fullmatch(r'\s*(?:\w+::)*(?:\w+\s+as\s+)?(\w+)\s*', item)
+            if not match:
+                raise InputError(f'unsupported Rust facade export: {item!r}')
+            names.add(match[1])
+    return names
+
+
+def parity_keys(source):
+    """Read only P06's literal macro arguments. Rust still type-checks the closures."""
+    source = re.sub(r'//[^\n]*', '', source)
+    operations = {}
+    # op_if! takes a feature before the operation ID. server_only! has no key.
+    for macro, arguments in re.findall(r'\b(op_if|op|server_only)!\(([^|)]*)', source):
+        literals = re.findall(r'"([^"]+)"', arguments)
+        if macro == 'op_if':
+            literals = literals[1:]
+        if len(literals) != (1 if macro == 'server_only' else 2):
+            raise InputError(f'unsupported parity entry: {macro}!({arguments}')
+        identity = literals[0]
+        key = None if macro == 'server_only' else literals[1]
+        if identity in operations:
+            raise InputError(f'duplicate parity.rs operation: {identity}')
+        operations[identity] = key
+    extra = re.search(r'const EXTRA_KEYS:[^=]+=\s*&\[(.*?)\];', source, re.S)
+    if not operations or not extra:
+        raise InputError('missing parity.rs operations or EXTRA_KEYS')
+    keys = set(re.findall(r'"([^"]+)"', extra[1]))
+    keys.update(key for key in operations.values() if key)
+    return operations, keys
+
+
+def python_signatures(source, names):
+    """Follow handle properties just as the native test_parity.py check does."""
+    tree = ast.parse(source)
+    classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    signatures = {}
+    for name in names:
+        scope = tree
+        parts = name.split('.')
+        for index, part in enumerate(parts):
+            matches = [n for n in scope.body if getattr(n, 'name', None) == part]
+            if not matches:
+                raise InputError(f'Python stub has no {part!r} in binding {name}')
+            node = matches[0]
+            if isinstance(node, ast.ClassDef):
+                scope = node
+                if index == len(parts) - 1:
+                    matches = [n for n in node.body if getattr(n, 'name', None) in ('__init__', '__new__')]
+            elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                raise InputError(f'unsupported Python binding declaration: {name}')
+            elif index < len(parts) - 1:
+                annotation = node.returns
+                result = annotation.id if isinstance(annotation, ast.Name) else getattr(annotation, 'value', None)
+                if result not in classes:
+                    raise InputError(f'Python binding {name} has no handle return type for {part}')
+                scope = classes[result]
+        signatures[name] = {
+            (type(n).__name__, n.name, ast.unparse(n.args), ast.unparse(n.returns) if n.returns else '',
+             tuple(ast.unparse(d) for d in n.decorator_list if ast.unparse(d) != 'overload'))
+            for n in matches
+        }
+    return signatures
+
+
+def compare_bindings(old, new):
+    diagnostics = []
+    for key, values in old.items():
+        if key not in new:
+            diagnostics.append(Diagnostic('rust', key, '/bindings.toml', 'surface-key-removed'))
+            continue
+        for language, name in values.items():
+            if not name.startswith(('skip:', 'planned:')) and new[key].get(language) != name:
+                diagnostics.append(Diagnostic('bindings', key, '/' + language, f'binding-removed: {name}'))
+    return diagnostics
+
+
+def compare_core(doc, root=ROOT):
+    diagnostics = []
+    manifest = 'crates/sparkles-server/Cargo.toml'
+    standard = tomllib.loads(core_source(manifest, root))['features']['default']
+    current = tomllib.loads((root / manifest).read_text())['features']['default']
+    for feature in set(standard) - set(current):
+        diagnostics.append(Diagnostic('cli', 'sparkles', '/features/' + feature, 'default-feature-removed'))
+
+    for crate in ('sparkles', 'sparkles-client'):
+        path = f'crates/{crate}/src/lib.rs'
+        missing = rust_exports(core_source(path, root)) - rust_exports((root / path).read_text())
+        for name in missing:
+            diagnostics.append(Diagnostic('rust', f'{crate}::{name}', '/lib.rs', 'export-removed'))
+
+    parity = 'crates/sparkles/tests/integration/parity.rs'
+    old_ops, _ = parity_keys(core_source(parity, root))
+    operations, keys = parity_keys((root / parity).read_text())
+    ids = {op['operationId'] for path in doc['paths'].values()
+           for method, op in path.items() if method in METHODS}
+    for identity in ids ^ operations.keys():
+        missing = 'parity.rs' if identity in ids else 'openapi.json'
+        diagnostics.append(Diagnostic('rust', identity, '/' + missing, 'missing-operation'))
+    for identity, key in old_ops.items():
+        if key and operations.get(identity) != key:
+            diagnostics.append(Diagnostic('rust', identity, '/parity.rs', f'mapping-removed: {key}'))
+
+    path = 'crates/sparkles/bindings.toml'
+    old = tomllib.loads(core_source(path, root))
+    new = tomllib.loads((root / path).read_text())
+    diagnostics.extend(compare_bindings(old, new))
+    for key in keys ^ new.keys():
+        missing = 'bindings.toml' if key in keys else 'parity.rs'
+        diagnostics.append(Diagnostic('bindings', key, '/' + missing, 'missing-key'))
+    for key, values in new.items():
+        if set(values) != {'python', 'node', 'jvm'} or any(
+            not isinstance(v, str) or not v.strip() or v.strip() in ('planned:', 'skip:')
+            for v in values.values()
+        ):
+            raise InputError(f'{key} requires explicit python, node and jvm binding decisions')
+
+    stub = 'crates/sparkles-py/python/sparkles/_sparkles.pyi'
+    def shipped(table):
+        return {v['python'] for v in table.values() if not v['python'].startswith(('planned:', 'skip:'))}
+    before = python_signatures(core_source(stub, root), shipped(old))
+    after = python_signatures((root / stub).read_text(), shipped(new))
+    for name in before.keys() & after.keys():
+        if before[name] - after[name]:
+            diagnostics.append(Diagnostic('bindings', name, '/_sparkles.pyi', 'signature-changed'))
+    return diagnostics
 
 
 def check_pinned_source(data, root=ROOT):
@@ -852,6 +1017,9 @@ def check_base_inventory(data, base_ref, root=ROOT):
         if previous.returncode:
             raise InputError('trusted base inventory unavailable; initial trust cannot replace missing proof')
         prior = tomllib.loads(previous.stdout.decode())
+        # The first v1 comparison adds a second floor without replacing the bootstrap.
+        if 'core' in prior and prior['core'] != data['core']:
+            raise InputError('v1 core inventory changed from trusted base')
         for key in ('baseline', 'http', 'cli'):
             if prior.get(key) != data.get(key):
                 raise InputError('baseline inventory changed from trusted base; release baseline updates require the release workflow')
@@ -902,30 +1070,51 @@ def main(argv=None):
         for entry in breaks.get('entry', []):
             if entry.get('surface') not in {'http', 'cli'}:
                 raise InputError('unknown compatibility entry surface')
-        surfaces = [args.surface] if args.surface else ['http']
+        if args.check_manifest and (args.current or args.baseline or args.surface):
+            raise InputError('--check-manifest checks all surfaces and does not take comparison overrides')
+        surfaces = ['http', 'cli'] if args.check_manifest else [args.surface or 'http']
         diagnostics = []
+        core_diagnostics = []
         for surface in surfaces:
             baseline = args.baseline or safe_path(ROOT, data[surface]['path'])
             if baseline.resolve() != safe_path(ROOT, data[surface]['path']):
                 raise InputError('explicit baseline differs from inventory')
             current = args.current or (ROOT / 'docs/openapi.json' if surface == 'http' else None)
-            if current is None:
-                raise InputError('CLI comparison requires generated --current tree')
-            compare = compare_http if surface == 'http' else compare_cli
-            previous = load_json(baseline)
-            if surface == 'http':
-                previous = normalize_baseline_http(previous, data)
-            diagnostics.extend(compare(previous, load_json(current)))
+            if surface == 'cli':
+                captured = load_json(safe_path(ROOT, data['core']['cli_path']))
+                if not args.check_manifest and current is None:
+                    raise InputError('CLI comparison requires generated --current tree')
+                # The cheap task checks the captured tree against the old exceptions.
+                # Rust supplies the live tree for comparison against both captures.
+                tree = captured if args.check_manifest else load_json(current)
+                diagnostics.extend(compare_cli(load_json(baseline), tree))
+                if not args.check_manifest:
+                    core_diagnostics.extend(compare_cli(captured, tree))
+            else:
+                doc = load_json(current)
+                previous = normalize_baseline_http(load_json(baseline), data)
+                diagnostics.extend(compare_http(previous, doc))
+                if args.check_manifest:
+                    core_diagnostics.extend(compare_core(doc))
+                # Generated descriptions are tested even in shallow Rust CI jobs.
+                # Only the manifest job needs history to verify the checked-in copy.
+                if args.current:
+                    core_doc = load_json(ROOT / 'docs/openapi.json')
+                else:
+                    core_doc = json.loads(core_source('docs/openapi.json'))
+                core_diagnostics.extend(compare_http(core_doc, doc))
         # Entries for another surface are checked by its generated comparison.
         selected = {**breaks, 'entry': [e for e in breaks.get('entry', []) if e.get('surface') in surfaces]}
         diagnostics = apply_entries(diagnostics, data, selected, target, (ROOT / 'CHANGELOG.md').read_text())
+        for diagnostic in sorted(set(core_diagnostics)):
+            print(f'v1 core: {diagnostic}')
         for diagnostic in diagnostics:
             print(diagnostic)
-        if diagnostics:
+        if diagnostics or core_diagnostics:
             return 1
-        print('API compatibility passed against ' + data['baseline']['kind'] + ' ' + data['baseline']['id'])
+        print(f"API compatibility passed against {data['baseline']['id']} and v1 core {CORE_SOURCE[:12]}")
         return 0
-    except (InputError, OSError, ValueError, KeyError, TypeError) as error:
+    except (InputError, OSError, ValueError, KeyError, TypeError, SyntaxError, EOFError) as error:
         print('API compatibility input error: ' + str(error), file=sys.stderr)
         return 2
 

@@ -31490,6 +31490,10 @@
             },
             "type": "object"
           },
+          "commit": {
+            "description": "Source revision or `unknown`. Omitted for anonymous callers.",
+            "type": "string"
+          },
           "datasets": {
             "items": {
               "$ref": "#/components/schemas/DatasetInfo"
@@ -31647,6 +31651,10 @@
           },
           "startedAt": {
             "format": "date-time",
+            "type": "string"
+          },
+          "target": {
+            "description": "Build target triple. Omitted for anonymous callers.",
             "type": "string"
           },
           "uptime": {

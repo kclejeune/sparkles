@@ -14397,6 +14397,8 @@ export interface components {
                     resolve: string;
                 };
             };
+            /** @description Source revision or `unknown`. Omitted for anonymous callers. */
+            commit?: string;
             datasets: components["schemas"]["DatasetInfo"][];
             /** @description The on-disk file kinds and settings files, with the version this build writes and the versions it reads (`sparkles migrate --check` prints the same registry). Left out for anonymous callers when auth is on. */
             formats?: {
@@ -14437,6 +14439,8 @@ export interface components {
             startDateTime?: string;
             /** Format: date-time */
             startedAt: string;
+            /** @description Build target triple. Omitted for anonymous callers. */
+            target?: string;
             /** @description Fuseki's uptime in seconds. */
             uptime?: number;
             uptimeSeconds: number;

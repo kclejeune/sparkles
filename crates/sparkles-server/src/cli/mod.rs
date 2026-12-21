@@ -96,6 +96,7 @@ const NO_STORE_COMMANDS: &[&[&str]] = &[
     &["source"],
     &["text-dict"],
     &["uparse"],
+    &["version"],
 ];
 
 /// The command line definition as `sparkles` parses it and prints its help: [`Cli`]
@@ -366,6 +367,15 @@ pub(crate) struct StoreArgs {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
+    /// Print the server version, build details and compatible file formats
+    Version {
+        /// Include the build identity, enabled features, allocator and format versions
+        #[arg(long)]
+        verbose: bool,
+        /// JSON always includes the complete report
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+        format: String,
+    },
     /// Run the SPARQL server with the web UI
     Serve(Box<commands::serve::ServeArgs>),
     /// Authentication: hashes, tokens, configuration checks

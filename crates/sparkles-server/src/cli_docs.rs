@@ -16,7 +16,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Load and export data",
-        &["load", "dump", "patch", "csv", "map"],
+        &["load", "dump", "export", "patch", "csv", "map"],
     ),
     (
         "Datasets and history",
@@ -96,6 +96,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "lint",
             "lsp",
             "openapi",
+            "version",
             "completions",
             "man",
         ],
