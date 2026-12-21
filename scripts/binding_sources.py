@@ -77,37 +77,54 @@ def normalized(text):
 
 def kotlin(sources):
     declarations = defaultdict(set)
-    returns = {}
+    # outer() masks annotation arguments. Use its offsets to recover the actual
+    # Java names and arguments without confusing them with method parameters.
+    annotation = re.compile(r'@([\w.]+)(?:\s*\( *\))?')
     method_pattern = re.compile(
-        r'\b(?:public |override )+(?:suspend )?fun (?:<[^>]+>\s*)?(\w+)'
-        r'\s*\( *\)(?:\s*:\s*([^={\n}]+))?'
+        r'(?P<attributes>(?:@[\w.]+(?:\s*\( *\))?\s*)*)'
+        r'(?P<method>\b(?:public |override )+(?:suspend )?fun (?:<[^>]+>\s*)?(?P<name>\w+)'
+        r'\s*\( *\)(?:\s*:\s*(?P<result>[^={\n}]+))?)'
     )
     for source in sources:
-        for match in re.finditer(r'(?m)^public (?:open )?(?:class|object|interface) (\w+)[^{}]*?\{', outer(source)):
-            owner = match[1]
+        for match in re.finditer(r'(?m)^public (?:open )?(class|object|interface) (\w+)[^{}]*?\{', outer(source)):
+            owner = match[2]
             body, _ = block(source, match.end()-1)
-            scopes = [body]
-            for companion in re.finditer(r'\bpublic companion object\s*\{', outer(body)):
-                scopes.append(block(body, companion.end()-1)[0])
-            for scope in scopes:
-                for method in method_pattern.finditer(outer(scope)):
-                    name = owner, method[1]
-                    declarations[name].add(normalized(scope[method.start():method.end()]))
-                    if method[2]:
-                        returns[name] = method[2].strip()
+            scopes = [(match[1], body)]
+            for companion in re.finditer(r'(?m)^\s*(?:public )?companion object(?:\s+(\w+))?\s*\{', outer(body)):
+                scopes.append(('companion ' + (companion[1] or 'Companion'), block(body, companion.end()-1)[0]))
+            for kind, scope in scopes:
+                flat = outer(scope)
+                for method in method_pattern.finditer(flat):
+                    interop = []
+                    for attr in annotation.finditer(flat, *method.span('attributes')):
+                        label = attr[1].removeprefix('kotlin.jvm.')
+                        if label.startswith('Jvm') or label == 'Throws':
+                            interop.append((label, scope[attr.end(1):attr.end()].strip()))
+                    name = owner, method['name']
+                    signature = normalized(scope[method.start('method'):method.end()])
+                    result = (method['result'] or '').strip()
+                    declarations[name].add((kind, tuple(sorted(interop)), signature, result))
 
     def resolve(path):
         owner, *members = path.split('.')
         result = set()
-        for member in members:
+        for depth, member in enumerate(members):
             # The APIs returned by Jena Graph and PrefixMap belong to Jena.
             if (owner, member) in {('Graph', 'clear'), ('Graph', 'find'), ('PrefixMap', 'add'), ('PrefixMap', 'delete')}:
                 continue
-            name = owner, member
-            if not declarations[name]:
+            # An intermediate handle is a value. Its companion cannot supply
+            # a missing instance member or redirect the next lookup.
+            methods = declarations[owner, member]
+            if depth:
+                methods = {m for m in methods if not m[0].startswith('companion ')}
+            if not methods:
                 return set()
-            result.update((owner, signature) for signature in declarations[name])
-            owner = returns.get(name)
+            result.update((owner, signature) for signature in methods)
+            if depth + 1 < len(members):
+                targets = {m[3] for m in methods}
+                if len(targets) != 1:
+                    raise ValueError(f'ambiguous Kotlin handle return type for {path}')
+                owner, = targets
         return result
 
     return resolve

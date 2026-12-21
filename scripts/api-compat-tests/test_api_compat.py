@@ -1115,6 +1115,75 @@ class ExceptionPolicy(unittest.TestCase):
 
 
 class CoreContracts(unittest.TestCase):
+    def test_client_default_keeps_blocking_available(self):
+        before = {'default': ['blocking'], 'blocking': ['tokio/rt-multi-thread']}
+        after = {**before, 'default': []}
+        changes = api.compare_library_features('sparkles-client', before, after)
+        self.assertIn(api.Diagnostic('rust', 'sparkles-client', '/features/default/blocking',
+                                     'feature-activation-removed'), changes)
+
+    def test_library_feature_profiles_follow_aliases_and_dependency_forwarding(self):
+        before = {'full': ['backup-s3'], 'backup-s3': ['backup', 'sparkles-backup/s3'],
+                  'backup': ['dep:sparkles-backup']}
+        # Equivalent indirection, including a cycle, preserves old callers.
+        after = {**before, 'full': ['storage'], 'storage': ['full', 'backup-s3']}
+        self.assertFalse(api.compare_library_features('sparkles', before, after))
+        after['backup-s3'] = ['backup']
+        changes = api.compare_library_features('sparkles', before, after)
+        self.assertEqual({d.pointer for d in changes},
+                         {'/features/full/sparkles-backup~1s3', '/features/backup-s3/sparkles-backup~1s3'})
+        after['full'] = []
+        changes = api.compare_library_features('sparkles', before, after)
+        self.assertIn('/features/full/backup', {d.pointer for d in changes})
+        del after['backup-s3']
+        changes = api.compare_library_features('sparkles', before, after)
+        self.assertIn('feature-removed', {d.rule for d in changes})
+
+    def test_jvm_interop_annotations_are_part_of_the_call_signature(self):
+        source = '''
+public class SparklesCatalog {
+    public companion object {
+        @JvmStatic
+        @Suppress("unused")
+        @JvmOverloads @JvmName("openCatalog")
+        public fun open(path: Path, options: Options = Options()): SparklesCatalog { TODO() }
+    }
+}
+'''
+        def signature(code):
+            return api.binding_sources.signatures('jvm', [code], {'SparklesCatalog.open'})['SparklesCatalog.open']
+
+        before = signature(source)
+        self.assertTrue(before)
+        for annotation in ['@JvmStatic', '@JvmOverloads', '@JvmName("openCatalog")']:
+            with self.subTest(annotation=annotation):
+                self.assertTrue(before - signature(source.replace(annotation, '')))
+        self.assertTrue(before - signature(source.replace('openCatalog', 'renamed')))
+        reordered = source.replace('@JvmStatic', '@kotlin.jvm.JvmOverloads').replace('@JvmOverloads', '@JvmStatic')
+        self.assertEqual(before, signature(reordered))
+
+    def test_jvm_companion_and_instance_methods_have_distinct_signatures(self):
+        method = 'public fun open(path: Path): Catalog = TODO()'
+        def signature(body):
+            return api.binding_sources.signatures('jvm', ['public class Catalog { ' + body + ' }'],
+                                                  {'Catalog.open'})['Catalog.open']
+        companion = 'public companion object { ' + method + ' }'
+        self.assertTrue(signature(companion) - signature(method))
+        self.assertTrue(signature(method) - signature(companion))
+        self.assertTrue(signature(companion + '\n' + method) - signature(companion))
+
+    def test_companion_cannot_supply_an_instance_handle_method(self):
+        source = """
+public class Dataset { public fun jobs(): Jobs = Jobs() }
+public class Jobs {
+    companion object { @JvmStatic public fun get(name: String): Int = 1 }
+}
+"""
+        names = {'Dataset.jobs.get', 'Jobs.get'}
+        resolved = api.binding_sources.signatures('jvm', [source], names)
+        self.assertTrue(resolved['Jobs.get'])
+        self.assertFalse(resolved['Dataset.jobs.get'])
+
     def test_nested_binding_handles_do_not_share_leaf_names(self):
         for language, source in [
             ('jvm', '''

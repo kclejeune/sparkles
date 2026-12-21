@@ -932,6 +932,31 @@ def rust_exports(source):
     return exports
 
 
+def compare_library_features(crate, old, new):
+    """Protect each selectable Cargo feature, including the default profile."""
+    def enabled(features, profile):
+        # Expand local aliases, keeping dep:pkg and pkg/feature edges as leaves.
+        # A cycle in a feature group must not hide its other outgoing edges.
+        seen = set()
+        pending = [profile]
+        while pending:
+            name = pending.pop()
+            if name not in seen:
+                seen.add(name)
+                pending.extend(features.get(name, ()))
+        return seen
+
+    diagnostics = []
+    for profile in old:
+        at = pointer('/features', profile)
+        if profile not in new:
+            diagnostics.append(Diagnostic('rust', crate, at, 'feature-removed'))
+            continue
+        for feature in enabled(old, profile) - enabled(new, profile):
+            diagnostics.append(Diagnostic('rust', crate, pointer(at, feature), 'feature-activation-removed'))
+    return diagnostics
+
+
 def compare_exports(crate, old, new):
     out = []
     for name, features in old.items():
@@ -1060,6 +1085,10 @@ def compare_core(doc, root=ROOT):
         diagnostics.append(Diagnostic('cli', 'sparkles', '/features/' + feature, 'default-feature-removed'))
 
     for crate in ('sparkles', 'sparkles-client'):
+        manifest = f'crates/{crate}/Cargo.toml'
+        before = tomllib.loads(core_source(manifest, root))
+        after = tomllib.loads((root / manifest).read_text())
+        diagnostics.extend(compare_library_features(crate, before['features'], after.get('features', {})))
         path = f'crates/{crate}/src/lib.rs'
         diagnostics.extend(compare_exports(crate, rust_exports(core_source(path, root)),
                                            rust_exports((root / path).read_text())))
