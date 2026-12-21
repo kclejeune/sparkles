@@ -1027,6 +1027,11 @@ impl McpServer {
         // a dataset deleted and created again under its name is another one
         let instance = Arc::as_ptr(&ds) as usize;
         match kind {
+            Kind::Live => self
+                .live_resource(uri, p, &ds, false)
+                .map_or(ResourcePoll::Unavailable, |(generation, _)| {
+                    ResourcePoll::State(hash(&(instance, generation)))
+                }),
             Kind::Schema => {
                 let Some(head) = head_commit_bounded(&ds.store, ctrl) else {
                     return ResourcePoll::TransientError;

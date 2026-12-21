@@ -664,6 +664,20 @@ public class DatasetGraphSparkles internal constructor(
         checkNoTxn("runMapping")
         return document(ffi { handle.ffi.runMapping(text, kind, inputs.native(), graph, operation.native) }).asObject
     }
+    public fun jobs(): SparklesJobs = SparklesJobs(this)
+    public fun gate(): SparklesGate = SparklesGate(this)
+    public fun views(): SparklesViews = SparklesViews(this)
+    private val liveQueries = mutableSetOf<LiveQuery>()
+
+    @JvmOverloads
+    public fun live(query: String, after: Long? = null): LiveQuery = synchronized(liveQueries) {
+        checkCapture("live")
+        require(after == null || after >= 0)
+        LiveQuery(ffi { handle.ffi.live(query, after?.toULong()) }) { q ->
+            synchronized(liveQueries) { liveQueries.remove(q) }
+        }.also { liveQueries.add(it) }
+    }
+
     public fun queries(): SparklesQueries = SparklesQueries(this)
     public fun algorithms(): SparklesAlgorithms = SparklesAlgorithms(this)
     public fun schema(): SparklesSchema = SparklesSchema(this)
@@ -852,7 +866,10 @@ public class DatasetGraphSparkles internal constructor(
         handle.closeSinksFor(this)
         if (pinned != null) txns.get()?.let { finish(it) }
         pinned?.close()
-        closed = true
+        synchronized(liveQueries) {
+            closed = true
+            liveQueries.toList().forEach { it.close() }
+        }
         Registry.release(handle)
     }
 

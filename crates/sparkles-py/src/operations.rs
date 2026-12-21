@@ -1,0 +1,202 @@
+//! Durable job and protected merge handles for trusted local datasets.
+use crate::{admin, errors::EngineResult, handles::handle};
+use pyo3::prelude::*;
+use serde_json::{Value, json};
+
+handle!(PyJobs, "Jobs");
+impl PyJobs {
+    fn call<'py>(&self, py: Python<'py>, op: &str, args: Value) -> PyResult<Bound<'py, PyAny>> {
+        let ds = if crate::services::writes(op) {
+            self.write(py)?
+        } else {
+            self.ds(py)?
+        };
+        crate::dataset::check_family_transactions(py, &ds)?;
+        let result = py
+            .detach(|| crate::services::run(&ds, op, &args, &Default::default()))
+            .py(py)?;
+        admin::to_py(py, &result)
+    }
+}
+#[pymethods]
+impl PyJobs {
+    fn settings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.call(py, "jobs.settings", json!({}))
+    }
+    #[pyo3(signature=(settings))]
+    fn configure<'py>(
+        &self,
+        py: Python<'py>,
+        settings: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(
+            py,
+            "jobs.configure",
+            json!({"settings":admin::from_py::<Value>(settings,"settings")?}),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(definition,payload,idempotency_key,*,checkpoint=None,inputs=None,message=None))]
+    fn submit<'py>(
+        &self,
+        py: Python<'py>,
+        definition: &str,
+        payload: &Bound<'py, PyAny>,
+        idempotency_key: &str,
+        checkpoint: Option<&str>,
+        inputs: Option<&Bound<'py, PyAny>>,
+        message: Option<&str>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let payload = admin::from_py::<Value>(payload, "payload")?;
+        let inputs = inputs
+            .map(|v| admin::from_py::<Value>(v, "inputs"))
+            .transpose()?;
+        self.call(
+            py,
+            "jobs.submit",
+            json!({
+                "definition": definition, "payload": payload, "idempotencyKey": idempotency_key,
+                "checkpoint":checkpoint, "inputs":inputs, "message":message
+            }),
+        )
+    }
+    #[pyo3(signature=(state=None,definition=None,limit=None,cursor=None))]
+    fn list<'py>(
+        &self,
+        py: Python<'py>,
+        state: Option<&str>,
+        definition: Option<&str>,
+        limit: Option<u64>,
+        cursor: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(
+            py,
+            "jobs.list",
+            json!({"state":state,"definition":definition,"limit":limit,"cursor":cursor}),
+        )
+    }
+    #[pyo3(signature=(run))]
+    fn get<'py>(&self, py: Python<'py>, run: &str) -> PyResult<Bound<'py, PyAny>> {
+        self.call(py, "jobs.get", json!({"run":run}))
+    }
+    #[pyo3(signature=(run))]
+    fn cancel<'py>(&self, py: Python<'py>, run: &str) -> PyResult<Bound<'py, PyAny>> {
+        self.call(py, "jobs.cancel", json!({"run":run}))
+    }
+    #[pyo3(signature=(run,idempotency_key))]
+    fn retry<'py>(
+        &self,
+        py: Python<'py>,
+        run: &str,
+        idempotency_key: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(
+            py,
+            "jobs.retry",
+            json!({"run":run,"idempotencyKey":idempotency_key}),
+        )
+    }
+    #[pyo3(signature=(after=None,limit=None))]
+    fn deliveries<'py>(
+        &self,
+        py: Python<'py>,
+        after: Option<&str>,
+        limit: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(py, "jobs.deliveries", json!({"after":after,"limit":limit}))
+    }
+    fn recurring<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.call(py, "jobs.recurring", json!({}))
+    }
+    #[pyo3(signature=(name,definition))]
+    fn put_recurring<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        definition: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(
+            py,
+            "jobs.putRecurring",
+            json!({"name":name,"definition":admin::from_py::<Value>(definition,"definition")?}),
+        )
+    }
+    #[pyo3(signature=(name,paused))]
+    fn pause_recurring<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        paused: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(
+            py,
+            "jobs.pauseRecurring",
+            json!({"name":name,"paused":paused}),
+        )
+    }
+    #[pyo3(signature=(name))]
+    fn delete_recurring<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        self.call(py, "jobs.deleteRecurring", json!({"name":name}))
+    }
+}
+handle!(PyGate, "Gate");
+impl PyGate {
+    fn call<'py>(&self, py: Python<'py>, op: &str, args: Value) -> PyResult<Bound<'py, PyAny>> {
+        let ds = if crate::services::writes(op) {
+            self.write(py)?
+        } else {
+            self.ds(py)?
+        };
+        crate::dataset::check_family_transactions(py, &ds)?;
+        let result = py
+            .detach(|| crate::services::run(&ds, op, &args, &Default::default()))
+            .py(py)?;
+        admin::to_py(py, &result)
+    }
+}
+#[pymethods]
+impl PyGate {
+    #[pyo3(signature=(branch))]
+    fn get<'py>(&self, py: Python<'py>, branch: &str) -> PyResult<Bound<'py, PyAny>> {
+        self.call(py, "gate.get", json!({"branch":branch}))
+    }
+    #[pyo3(signature=(branch,suites))]
+    fn set<'py>(
+        &self,
+        py: Python<'py>,
+        branch: &str,
+        suites: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(py, "gate.set", json!({"branch":branch,"suites":suites}))
+    }
+    #[pyo3(signature=(branch,after=None,limit=None))]
+    fn runs<'py>(
+        &self,
+        py: Python<'py>,
+        branch: &str,
+        after: Option<u64>,
+        limit: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(
+            py,
+            "gate.runs",
+            json!({"branch":branch,"after":after,"limit":limit}),
+        )
+    }
+    #[pyo3(signature=(request))]
+    fn merge<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.call(
+            py,
+            "gate.merge",
+            admin::from_py::<Value>(request, "request")?,
+        )
+    }
+}
+pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyJobs>()?;
+    m.add_class::<PyGate>()
+}

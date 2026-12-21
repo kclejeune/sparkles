@@ -24,6 +24,7 @@ pub const SCHEME: &str = "sparkles://";
 /// What a resource is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    Live,
     Schema,
     Prefixes,
     /// a stored query definition (`queries/{name}`)
@@ -55,6 +56,7 @@ impl Kind {
     /// The path after the dataset name (for a stored query, graph or entity, before its key).
     pub fn path(self) -> &'static str {
         match self {
+            Kind::Live => "live",
             Kind::Schema => "schema",
             Kind::Prefixes => "prefixes",
             Kind::Query => "queries",
@@ -74,6 +76,7 @@ impl Kind {
             | Kind::Graph
             | Kind::Entity
             | Kind::Review
+            | Kind::Live
             | Kind::Branches => "application/json",
             Kind::Prefixes => "application/sparql-query",
         }
@@ -81,6 +84,7 @@ impl Kind {
 
     pub fn title(self) -> &'static str {
         match self {
+            Kind::Live => "Live query",
             Kind::Schema => "Schema summary",
             Kind::Prefixes => "Prefixes",
             Kind::Query => "Stored query",
@@ -94,6 +98,7 @@ impl Kind {
 
     pub fn description(self) -> &'static str {
         match self {
+            Kind::Live => "Unread live query events for this session.",
             Kind::Schema => {
                 "The describe_schema summary of the dataset at its head commit: totals, the largest classes and predicates, with labels and declarations."
             }
@@ -239,6 +244,10 @@ pub(super) fn caller_reads_graph(
 /// A resource URI: its dataset name, kind and, for a stored query, graph or entity, its key.
 pub fn parse_uri(uri: &str) -> Option<(&str, Kind, Option<&str>)> {
     let (name, path) = uri.strip_prefix(SCHEME)?.split_once('/')?;
+    if let Some(id) = path.strip_prefix("live/") {
+        uuid::Uuid::parse_str(id).ok()?;
+        return Some((name, Kind::Live, Some(id)));
+    }
     if let Some(q) = path.strip_prefix("queries/") {
         if let Some(q_name) = q.strip_suffix("/results") {
             return (!q_name.is_empty() && !q_name.contains('/')).then_some((
@@ -353,6 +362,18 @@ impl McpServer {
             self.resource_dataset(&call, name)?
         };
         match kind {
+            Kind::Live => {
+                let server = self.clone();
+                let key = uri.to_string();
+                tokio::task::spawn_blocking(move || {
+                    server.live_resource(&key, &call.principal, &ds, true)
+                })
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, body)| (kind, body))
+                .ok_or_else(unknown)
+            }
             Kind::Prefixes => Ok((kind, prefix_lines(&ds))),
             Kind::Query => {
                 let t = self.stored(&call, &ds, query.unwrap_or_default())?;

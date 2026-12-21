@@ -190,7 +190,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "ontology_axioms",
-        "47caacf9a3ddf94a9a7e9e474a3b262bb49446ee2c3b47a64aa317b589c43a8a",
+        "8e58cfba821ab11f1325b2e83d590c37fe9d206d7dd57b99968d20b91a649b18",
     ),
     (
         "ontology_entities",
@@ -198,7 +198,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "ontology_entity",
-        "cd7349c994525a7219e4ed64d5a3581793c8413548cd76dd6aff42fd588098c8",
+        "ca83703fe866dce066f5c4d5d04e38db93f6298db36f6581b023001fbadb15d7",
     ),
     (
         "ontology_classify",
@@ -246,7 +246,7 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
     ),
     (
         "merge_branch",
-        "c5880bf9c8886e81ae09d8feb70e7fa6ffbf129c9a301a7d594b9f3ce8c729f5",
+        "8504cacd128061eb5c67a7f5032df130396e753366c53a421850f8473fbbae25",
     ),
     (
         "delete_branch",
@@ -288,6 +288,86 @@ const READ_WRITE_TOOL_DIGESTS: &[(&str, &str)] = &[
         "catalog_mint_iri",
         "127ed54c2153e16a10f4e8c6ca9ad1316a46c368caa8f795af570b75ab5f4f29",
     ),
+    (
+        "list_views",
+        "6182a15b16a5840c876bfd3686b29e11df664aab06544295aceaa27ae92218fb",
+    ),
+    (
+        "read_view",
+        "47321f6ef4bbc71acd55f7bd6e5aeb87891fdcce8dfb39223d63694d192f249d",
+    ),
+    (
+        "watch_query",
+        "d95033280322fe31aefc3f0b309faedd64f0f1ff602adc857ac875d9a32a5055",
+    ),
+    (
+        "put_view",
+        "c4c9a0b10cd6d0ece7ba06126bc24cae2a830b3f413e28604ca81d19feb4f6ee",
+    ),
+    (
+        "rebuild_view",
+        "c8d5e7f02838cf93e901339eb5452f5f303d89c659668909004fa072e2d2dff6",
+    ),
+    (
+        "delete_view",
+        "42f78c5b2e97295a1a625416859b4a261db3c9c205b0a3dcd9824f5a35d06541",
+    ),
+    (
+        "list_jobs",
+        "b8e4815638f1641e9cb84dd698127eae7e7433d1e5f34a780f00268915972d44",
+    ),
+    (
+        "get_job",
+        "a6812cb44d343dcd5773a1bc73bf500d97ad89b3bb783528a9f07703a86ad8dd",
+    ),
+    (
+        "submit_job",
+        "1297d877389a3e0c89aa0247eb43721f7ab506feff4fa13c5d1b6b8b97be559a",
+    ),
+    (
+        "cancel_job",
+        "b8bf6f840e87791c65489a774a2e0283a108f60a05015c103d71f6cb76f0e29b",
+    ),
+    (
+        "list_deliveries",
+        "3ff35b0de02b1207b626a69c022f24afd394cc3ec0d195edb0c0ddc074bcc2af",
+    ),
+    (
+        "list_recurring_jobs",
+        "e71011fdca132fdb4c2f035ce9af5a543658e4f9c6e1d79f16aadbc8fea811b8",
+    ),
+    (
+        "put_recurring_job",
+        "5463083eeb4030080c2018e367bc160e1d5edea5a743561812831db7a812c395",
+    ),
+    (
+        "pause_recurring_job",
+        "1d3d1b3da85c132f218671114500f0d45ec8833bf7430cc4e77c49e44ab3dc7d",
+    ),
+    (
+        "delete_recurring_job",
+        "32b2e9b1ceec85542875c099cdb470679a505bc139c60c555fc86da3013310b2",
+    ),
+    (
+        "get_query_reasoning",
+        "631962c10f4661f8a8f194c50de461a1310ca215c996cd3dcb8d76e9ad418eb3",
+    ),
+    (
+        "set_query_reasoning",
+        "fb7dd3814a0b0463f0b3a3d6a657602fde2c893ba886d20bbc15f2b969be9575",
+    ),
+    (
+        "get_gate",
+        "d19de93ce03fdff18c77ec407121f957f68a8ef1b7d4923db3038413c9a085c8",
+    ),
+    (
+        "set_gate",
+        "a639bc962c4dd67779206379760268809d441c1ebbfc871dd6a68d3e977e7766",
+    ),
+    (
+        "gate_runs",
+        "e02f2fb23c5900066e6315767028f1c859df0132a2c81d6b2879249d9a80a2d8",
+    ),
 ];
 
 /// Pinned set of write tools excluded when `allow_update` is false.
@@ -306,6 +386,16 @@ const EXPECTED_WRITE_TOOLS: &[&str] = &[
     "catalog_reload",
     "catalog_install_bundle",
     "catalog_mint_iri",
+    "put_view",
+    "rebuild_view",
+    "delete_view",
+    "submit_job",
+    "cancel_job",
+    "put_recurring_job",
+    "pause_recurring_job",
+    "delete_recurring_job",
+    "set_query_reasoning",
+    "set_gate",
 ];
 
 /// `sparql_query` canonical digest when `allow_service` is false (`open_world: false`).
@@ -316,7 +406,7 @@ const SPARQL_QUERY_NO_SERVICE_SHA256: &str =
 const NO_UPDATE_OVERRIDES: &[(&str, &str)] = &[
     (
         "ontology_axioms",
-        "91035318d4598ff8a314a7be8d5051ca8a640fe3aa054822c985d47147b27e2d",
+        "17470787a380656b53ff6a46ad8a406281eb989e4d0c85d9e31ece3966689d61",
     ),
     (
         "ontology_classify",
@@ -371,7 +461,7 @@ fn expected_tools(allow_update: bool, allow_service: bool) -> Vec<(&'static str,
 
 #[test]
 fn all_tool_schemas_match_canonical_baseline() {
-    assert_eq!(READ_WRITE_TOOL_DIGESTS.len(), 65);
+    assert_eq!(READ_WRITE_TOOL_DIGESTS.len(), 85);
     let unique_baseline: BTreeSet<&str> = READ_WRITE_TOOL_DIGESTS.iter().map(|(n, _)| *n).collect();
     assert_eq!(unique_baseline.len(), READ_WRITE_TOOL_DIGESTS.len());
 
@@ -391,10 +481,10 @@ fn all_tool_schemas_match_canonical_baseline() {
         feature = "ontology"
     ))]
     {
-        assert_eq!(expected_tools(false, false).len(), 51);
-        assert_eq!(expected_tools(false, true).len(), 51);
-        assert_eq!(expected_tools(true, false).len(), 65);
-        assert_eq!(expected_tools(true, true).len(), 65);
+        assert_eq!(expected_tools(false, false).len(), 61);
+        assert_eq!(expected_tools(false, true).len(), 61);
+        assert_eq!(expected_tools(true, false).len(), 85);
+        assert_eq!(expected_tools(true, true).len(), 85);
     }
 
     for (allow_update, allow_service) in

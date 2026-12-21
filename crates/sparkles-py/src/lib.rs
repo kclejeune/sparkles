@@ -30,6 +30,7 @@ mod mappings;
 mod memory;
 #[cfg(feature = "ontology")]
 mod ontology;
+mod operations;
 mod overview;
 mod prepared;
 mod queries;
@@ -39,6 +40,7 @@ mod rdflib_nodes;
 mod reasoning;
 mod results;
 mod schema;
+mod services;
 mod terms;
 mod txn;
 mod utilities;
@@ -84,6 +86,7 @@ fn _sparkles(m: &Bound<'_, PyModule>) -> PyResult<()> {
     reasoning::register(m)?;
     querybuilder::register(m)?;
     mappings::register(m)?;
+    operations::register(m)?;
     #[cfg(feature = "ontology")]
     ontology::register(m)?;
     queries::register(m)?;

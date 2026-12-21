@@ -39,6 +39,7 @@ fn full_sse_queue_closes_without_blocking_and_teardown_discards_buffered_frames(
         index: idx,
         bytes: Bytes::from_static(b"data: {}\n\n"),
         terminal: false,
+        on_cancel: None,
     };
     assert!(queue.try_push(mk(0)));
     assert!(queue.try_push(mk(1)));
@@ -126,6 +127,7 @@ fn stale_last_event_id_does_not_poison_common_or_disrupt_inflight_request() {
             index: idx,
             bytes: Bytes::from(format!("data: {{\"n\":{i}}}\nid: {eid}\n\n")),
             terminal: false,
+            on_cancel: None,
         };
         assert!(ch.channel.send_event(ev));
         // Drain live queue so it stays open and active.
@@ -188,6 +190,7 @@ fn sse_overflow_preserves_replay_and_recovers_terminal_response() {
             index: idx,
             bytes: Bytes::from(format!("data: {{\"step\":{i}}}\nid: {eid}\n\n")),
             terminal: false,
+            on_cancel: None,
         }));
     }
     // Terminal response (index 3) overflows the stalled 2-slot live queue and closes it.
@@ -230,6 +233,7 @@ fn sse_overflow_preserves_replay_and_recovers_terminal_response() {
             index: idx,
             bytes: Bytes::from(format!("data: {{\"step\":{i}}}\nid: {eid}\n\n")),
             terminal: false,
+            on_cancel: None,
         });
     }
     worker
@@ -379,6 +383,7 @@ fn replacement_sse_queues_stay_aligned_with_replay_ring_on_overflow() {
             index: idx,
             bytes: Bytes::from(format!("data: {{\"step\":{step}}}\nid: {eid}\n\n")),
             terminal: false,
+            on_cancel: None,
         });
         assert_eq!(pushed, step < 3);
     }
@@ -401,6 +406,7 @@ fn replacement_sse_queues_stay_aligned_with_replay_ring_on_overflow() {
             index: idx,
             bytes: Bytes::from(format!("data: {{\"step\":{step}}}\nid: {eid}\n\n")),
             terminal: false,
+            on_cancel: None,
         });
         assert_eq!(
             pushed,
@@ -523,6 +529,7 @@ fn replacement_sse_preserves_replay_when_live_events_arrive_before_or_mid_read()
             index: idx,
             bytes: Bytes::from(format!("data: {{\"step\":{step}}}\nid: {eid}\n\n")),
             terminal: false,
+            on_cancel: None,
         });
         assert_eq!(pushed, step < 3);
     }
@@ -541,6 +548,7 @@ fn replacement_sse_preserves_replay_when_live_events_arrive_before_or_mid_read()
             index: idx,
             bytes: Bytes::from(format!("data: {{\"step\":{step}}}\nid: {eid}\n\n")),
             terminal: false,
+            on_cancel: None,
         });
         assert_eq!(pushed, step < 6);
     }
@@ -578,6 +586,7 @@ fn replacement_sse_preserves_replay_when_live_events_arrive_before_or_mid_read()
             index: idx,
             bytes: Bytes::from(format!("data: {{\"step\":{step}}}\nid: {eid}\n\n")),
             terminal: false,
+            on_cancel: None,
         }));
     }
     assert!(!rq_mid.is_closed());

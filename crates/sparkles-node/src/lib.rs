@@ -12,9 +12,13 @@ mod catalog;
 mod credit;
 mod environment;
 mod input;
+#[path = "../../sparkles-py/src/live_wire.rs"]
+mod live_wire;
 mod prepared;
 mod progress;
 mod rdf;
+#[path = "../../sparkles-py/src/services.rs"]
+mod services;
 mod streams;
 mod terms;
 mod utilities;

@@ -1877,8 +1877,27 @@ read, as the server does. A repeated `--set` gives a list parameter its values, 
 stored update runs through the update engine and prints its counts and commit. `list`,
 `get` and `versions` read the stored queries without locking the database, so they also
 work while a server has it open. `put`, `delete` and `run` need the database to
-themselves. The command works on the dataset-visible queries, and private queries are
-reached through the server.
+themselves when using `--loc`. Local commands use dataset-visible queries.
+
+All six commands accept `--server URL --dataset NAME`. The server authenticates
+the caller, resolves private definitions and enforces the dataset's access rules.
+For example, the following command requests the first version as JSON.
+
+```sh
+sparkles queries run adults --server http://localhost:3030 --dataset people \
+    --version 1 --set minAge=40 --results json
+```
+
+The optional `--owner NAME` selects a private definition for a named operation.
+A remote `put` keeps that definition private unless the JSON input explicitly
+sets `"visibility": "dataset"`. Without `--owner`, an edit with no visibility
+uses the current definition's visibility and checks its version before saving.
+The list includes only definitions visible to the caller. A remote run streams the
+server response to standard output. JSON definitions can specify `"kind": "update"`.
+In Python and Node.js, `ds.queries.update(name, params)` runs a stored update.
+The JVM equivalent is `ds.queries().update(name, params)`. Python's embedded
+catalog takes `owner=` for private definitions. JVM query parameters accept
+JSON arrays for list variables.
 
 On a server, `PUT /$/queries/{ds}/{name}` stores a definition, which needs `admin`
 unless it is a private query of the caller's own, and
@@ -3225,6 +3244,19 @@ enables jobs through `PUT /$/jobs/{ds}/settings`. The worker claims a run and pu
 its changes and checkpoint under the lease. A worker retries an interrupted
 publication with the same UUID. A committed publication returns its original receipt.
 [Durable jobs API](API.md#durable-jobs)
+
+The embedded Python and Node.js handles are `ds.jobs` and `ds.gate`. The JVM
+handles are `ds.jobs()` and `ds.gate()`. These local handles have administrator
+authority. The jobs handle takes a versioned settings document and submits a
+definition name, payload and idempotency key. It lists runs, inspects one run by
+UUID, requests cancellation, reads deliveries and manages recurring definitions.
+A replay with the same key and payload returns the original run.
+
+The gate handle reads and sets required suite IRIs by branch and pages through
+previous runs. A gate override through `gate.merge` requires `source`, `target`,
+`expectSource`, `expectTarget`, `expectSourceId`, `expectTargetId`, a nonempty
+`reason` and the blocking check IRIs in `checks`. The two IDs pin branch identity
+and the two commit numbers pin the compared heads.
 
 A profile 2 jobs destination references a signed webhook channel from
 [Notifications](#sending-notifications). Its recipient needs query access to the
@@ -4787,7 +4819,21 @@ with the list of valid names.
 | `all` | Every tool. This is the default. |
 | `explore` | Discovery, schema, querying, search, paths, algorithms, history and query diagnostics, with no write tool. |
 | `memory` | Agent memory, which is `recall`, `link_entities`, `assert_facts`, the search tools, document sources and the claim proposal tools. |
-| `admin` | Updates, branches, validation, formatting, ontology axioms, reviews, history and [resource catalog tools](API.md#tool-profiles). |
+| `admin` | Updates, branches, validation, formatting, ontology axioms, reviews, history, [catalog tools](API.md#tool-profiles), views, jobs, query reasoning and merge gates. |
+
+`watch_query` returns a session resource URI. Each read consumes the pending
+snapshot, reset or changes. A reset replaces the previous answer. The session
+owns the subscription, so stateless HTTP clients must use a live HTTP endpoint
+instead. `list_views` and `read_view` check the caller's access. The write tools
+`put_view`, `rebuild_view` and `delete_view` require administrator access.
+
+`list_jobs` and `get_job` return redacted run records. `submit_job` takes a
+definition, payload and idempotency key. `cancel_job` takes the returned run UUID.
+`list_deliveries` and `list_recurring_jobs` inspect delivery and schedule state.
+`get_query_reasoning` reads the query policy and `set_query_reasoning` accepts
+a setting or null. `get_gate`, `set_gate` and `gate_runs` take a branch name.
+An administrator overriding a merge supplies `gateOverride.reason`,
+`gateOverride.checks` and both branch IDs and heads in `expect`.
 
 A profile only narrows the tools. Write tools still need `--allow-update`, a read-only
 server offers none, `--disable-tool` removes a tool from any profile, and every caller

@@ -252,6 +252,7 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
         "memory_consolidation_scan" => t.memory_consolidation_scan(args),
         "memory_retention_scan" => t.memory_retention_scan(args),
         // a stored query of a dataset (`<dataset>__<query>`)
+        name if super::services::NAMES.contains(&name) => t.service(name, args),
         name => t.stored_query(name, args),
     }
 }

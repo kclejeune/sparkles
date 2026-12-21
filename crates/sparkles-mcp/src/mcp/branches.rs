@@ -39,7 +39,17 @@ use std::time::{Duration, Instant};
 /// The tools that write: offered only with `--mcp-allow-update` (`--allow-update` over
 /// stdio), never on a read-only server, and listed only for a caller who may write to
 /// some dataset.
-pub const WRITE_TOOLS: [&str; 14] = [
+pub const WRITE_TOOLS: [&str; 24] = [
+    "put_view",
+    "rebuild_view",
+    "delete_view",
+    "submit_job",
+    "cancel_job",
+    "put_recurring_job",
+    "pause_recurring_job",
+    "delete_recurring_job",
+    "set_query_reasoning",
+    "set_gate",
     "propose_claims",
     "review_claims",
     "withdraw_claims",
@@ -112,7 +122,8 @@ fn branch_schema() -> Value {
 /// `def` with the `branch` argument when it reads or writes a dataset: when it takes
 /// `dataset` and is not a branch tool.
 pub(super) fn with_branch_argument(mut def: ToolDef) -> ToolDef {
-    if BRANCH_TOOLS.contains(&def.name)
+    if super::services::NAMES.contains(&def.name)
+        || BRANCH_TOOLS.contains(&def.name)
         || super::catalog::READ.contains(&def.name)
         || super::catalog::WRITE.contains(&def.name)
     {
@@ -143,7 +154,10 @@ pub(super) fn branch_call(
     args: &mut Map<String, Value>,
     call: &Call,
 ) -> Result<Option<Call>, ToolError> {
-    if BRANCH_TOOLS.contains(&name) || !args.contains_key("branch") {
+    if super::services::NAMES.contains(&name)
+        || BRANCH_TOOLS.contains(&name)
+        || !args.contains_key("branch")
+    {
         return Ok(None);
     }
     let takes = match server.tools().iter().find(|t| t.name == name) {
@@ -313,6 +327,10 @@ struct CreateArgs {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Expect {
+    #[serde(rename = "sourceId")]
+    source_id: Option<uuid::Uuid>,
+    #[serde(rename = "targetId")]
+    target_id: Option<uuid::Uuid>,
     source: Option<u64>,
     target: Option<u64>,
 }
@@ -327,6 +345,7 @@ struct MergeArgs {
     message: Option<String>,
     squash: Option<bool>,
     expect: Option<Expect>,
+    gate_override: Option<Value>,
     changes: Option<usize>,
     timeout_seconds: Option<f64>,
 }
@@ -915,6 +934,39 @@ impl Tools<'_> {
         let expect = a.expect.unwrap_or_default();
         o.expect_source = expect.source;
         o.expect_target = expect.target;
+        if let Some(id) = expect.source_id {
+            if id != source_info.id {
+                return Err(ToolError::new("stale-source", 409, "source branch changed"));
+            }
+            o.expect_source_id = Some(id);
+        }
+        o.expect_target_id = expect.target_id;
+        if let Some(v) = a.gate_override {
+            if restricted || !p.can(&tq, Level::Admin) {
+                tracing::warn!(target:"sparkles::audit",event="gate_override_refused",principal=%p.id(),dataset=%ds.name,target_branch=%target,code="forbidden");
+                return Err(forbidden(
+                    "gate override requires administrator access on the target",
+                ));
+            }
+            if expect.source_id.is_none()
+                || expect.target_id.is_none()
+                || expect.source.is_none()
+                || expect.target.is_none()
+            {
+                return Err(ToolError::bad_argument(
+                    "gate override needs both expected branch IDs and head commits",
+                ));
+            }
+            let request = json!({"source":source,"target":target,"gateOverride":v});
+            let mut gate =
+                crate::http::branches::merge_options(&self.server.state, &request, false)
+                    .map_err(ToolError::from_api)?
+                    .o
+                    .gate_override
+                    .ok_or_else(|| ToolError::bad_argument("invalid gate override"))?;
+            gate.principal = p.log_name().unwrap_or_else(|| "local".into());
+            o.gate_override = Some(gate);
+        }
         let refused = |e: Error| match e {
             Error::NotPermitted(msg) if restricted => {
                 if msg.contains("revoked") || msg.contains("reviewer") {
@@ -997,7 +1049,10 @@ impl Tools<'_> {
                 .store
                 .preview_merge(&source, &target, &bound)
                 .map_err(refused)?;
-            out["expect"] = json!({ "source": fields.source.seq, "target": fields.target.seq });
+            out["expect"] = json!({
+                "source": fields.source.seq, "target": fields.target.seq,
+                "sourceId": fields.source.branch_id, "targetId": fields.target.branch_id
+            });
             let mut m = crate::http::branches::merge_json(&fields, None);
             if restricted && let Some(obj) = m.as_object_mut() {
                 obj.retain(|k, _| !matches!(k.as_str(), "cells" | "graphs" | "inferences"));
@@ -1012,6 +1067,13 @@ impl Tools<'_> {
             .hint("call merge_branch with dryRun true first"));
         }
         let out = ds.store.merge(&source, &target, &o);
+        if let Some(gate) = &o.gate_override {
+            if let Ok(MergeOutcome::Merged(r)) = &out {
+                crate::http::branches::audit_gate_override(&ds.name, r);
+            } else if let Some(code) = override_refusal(&out) {
+                tracing::warn!(target:"sparkles::audit",event="gate_override_refused",principal=%gate.principal,dataset=%ds.name,target_branch=%target,%code);
+            }
+        }
         let secs = t0.elapsed().as_secs_f64();
         match &out {
             Ok(o) => crate::http::branches::count_outcome(st, &ds.name, o, secs),
@@ -1324,7 +1386,8 @@ pub fn tool_defs(cfg: &McpConfig) -> Vec<ToolDef> {
                 .s("source", "The branch to merge")
                 .s("target", "The branch to merge into (default main)")
                 .bd("dryRun", true, "Preview the merge without writing (the default)")
-                .p("expect", input_obj("").desc("The heads a preview returned; required with dryRun false").p("source", int().min(0)).p("target", int().min(0)))
+                .p("expect", input_obj("").desc("The heads a preview returned; required with dryRun false").p("source", int().min(0)).p("target", int().min(0)).strs("sourceId targetId"))
+                .p("gateOverride",input_obj("reason checks").strs("reason").str_arrs("checks"))
                 .p("message", s().max_len(1024).desc("The merge commit's message"))
                 .bd("squash", false, "Make one commit without a second parent")
                 .p("changes", int_range(0, super::update::MAX_CHANGES).desc("With dryRun, list up to this many changed quads"))
@@ -2081,4 +2144,20 @@ pub fn metrics(out: &mut String) {
 #[cfg(test)]
 pub fn expired_total() -> u64 {
     EXPIRED.load(Ordering::Relaxed)
+}
+
+/// Keep the engine's specific refusal in the audit record, including for
+/// gate failures whose public tool error has been redacted.
+fn override_refusal(outcome: &sparkles::Result<MergeOutcome>) -> Option<&str> {
+    match outcome {
+        Err(error) => Some(error.code()),
+        Ok(MergeOutcome::Conflicts(_)) => Some("merge-conflict"),
+        Ok(MergeOutcome::UpToDate(_) | MergeOutcome::Merged(_)) => None,
+    }
+}
+
+#[test]
+fn gate_override_audit_preserves_the_refusal_code() {
+    let missing = Err(Error::GateMissing("missing pinned suite".into()));
+    assert_eq!(override_refusal(&missing), Some("gate-missing"));
 }

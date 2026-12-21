@@ -35,7 +35,9 @@ tracks changes to table queries across branches and inferred data with
 exact IRI-pattern grant containment and explicit `view:{name}` grants. The server streams live
 queries over SSE and WebSocket under global live-query caps and streams Rust
 library reads in bounded chunks. A live query resumes from its last complete
-answer even when a replacement spans several pages.
+answer even when a replacement spans several pages. Python, Node.js and JVM
+clients can manage views and follow live changes. MCP sessions can watch
+queries and read the resulting resources.
 Check [standards coverage](querying/README.md#standards-conformance)
 and [aggregate errors](querying/README.md#aggregate-errors) when porting a query.
 The [command-line tools](querying/formats-and-tooling.md#command-line) and
@@ -153,7 +155,8 @@ and SPIN rules derive and update additional triples.
 
 Existing SPARQL and Graph Store clients can reuse the HTTP endpoint after checking
 the [Fuseki migration checklist](COMPARISON.md#fuseki-migration-checklist). The
-[server](server/README.md#server-and-protocols) also offers stored queries and
+[server](server/README.md#server-and-protocols) also offers
+[stored queries and updates](USAGE.md#stored-queries) and
 read-only GraphQL. Configure [access grants](server/README.md#access-control-and-security)
 before exposing a dataset beyond loopback.
 

@@ -52,6 +52,12 @@ test('strict inferred browse retains materialization source and bigint commits',
   await ds.ontology.classify({ threads: 1, assertions: false });
   const classified = (await ds.history.commit()).seq;
   const roots = await ds.ontology.keptClassification({ part: 'roots', at: classified });
+  const pin = { classification: 'kept', at: classified, resultId: roots.result.resultId };
+  const axioms = await ds.ontology.axiomPage(pin);
+  assert.equal(axioms.source, 'keptClassification');
+  assert.equal(axioms.result.resultId, pin.resultId);
+  const entity = await ds.ontology.entity('urn:A', pin);
+  assert.equal(entity.classification.status, 'available');
   const children = await ds.ontology.keptClassification({
     part: 'children',
     about: 'urn:C',
@@ -942,7 +948,14 @@ test('the ontology handle reads, checks, edits and diffs axioms', async (t) => {
   const onto = ds.ontology;
   const summary = await onto.summary();
   assert.equal(summary.header.iri, 'http://ex.org/o');
-  assert.deepEqual((await onto.summary({ imports: 'fetch' })).fetchedImports, []);
+  for (const report of [
+    await onto.summary({ imports: 'fetch' }),
+    await onto.axiomPage({ imports: 'fetch', classification: 'kept' }),
+    await onto.entity('http://ex.org/A', { imports: 'fetch', classification: 'kept' }),
+  ]) {
+    assert.deepEqual(report.fetchedImports, []);
+    assert.deepEqual(report.fetchWarnings, []);
+  }
   await assert.rejects(onto.summary({ imports: 'fetch', at: summary.commit }));
   assert.equal(Number(summary.axioms.SubClassOf), 1);
   const page = await onto.axiomPage({ type: ['SubClassOf'] });

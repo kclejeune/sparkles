@@ -191,7 +191,13 @@ fn submit(job: Job) -> std::io::Result<()> {
             while let Ok(Job { run, answer }) = recv_spin(&rx, WORKER_SPIN) {
                 match std::panic::catch_unwind(AssertUnwindSafe(run)) {
                     Ok(reply) => answer.send(reply),
-                    Err(_) => {
+                    Err(payload) => {
+                        // A callback's panic payload can itself panic on drop.
+                        if let Err(nested) =
+                            std::panic::catch_unwind(AssertUnwindSafe(|| drop(payload)))
+                        {
+                            std::mem::forget(nested);
+                        }
                         // The queue closes before the panic is answered, so a request
                         // posted once the caller hears of it starts a new helper thread
                         // instead of waiting on this one. Requests already queued here
@@ -841,8 +847,17 @@ mod tests {
         };
         post(&tx, || Ok(42u64)).unwrap();
         assert_eq!(answer::<u64>(Some(reply())).unwrap().unwrap(), 42);
+        struct PanickingDrop;
+        impl Drop for PanickingDrop {
+            fn drop(&mut self) {
+                panic!("test payload destructor")
+            }
+        }
         for round in 0..8 {
-            post(&tx, || -> sparkles::Result<()> {
+            post(&tx, move || -> sparkles::Result<()> {
+                if round == 0 {
+                    std::panic::panic_any(PanickingDrop);
+                }
                 panic!("a test request panicked on purpose")
             })
             .unwrap();

@@ -502,10 +502,7 @@ pub(crate) enum Cmd {
         cmd: commands::ontology::OntologyCmd,
     },
     /// Stored, parameterized queries of a database: list, get, put, delete and run them
-    Queries {
-        #[command(subcommand)]
-        cmd: commands::queries::QueriesCmd,
-    },
+    Queries(commands::queries::QueriesArgs),
     /// GraphQL over a database: run a document, and print, install, delete or draft
     /// the mapping schema
     #[cfg(feature = "graphql")]

@@ -859,6 +859,8 @@ cancel work and retry a job or delivery. The UI derives the retry key from the
 failed or cancelled run ID. Retrying that run after a lost response or page reload
 uses the same key. A new run has its own retry key.
 
+Embedded Python, Node.js and JVM handles submit and cancel jobs, inspect runs and deliveries and manage recurring definitions. MCP routes the corresponding operations through the authenticated caller. Worker leases and publication remain separate operations.
+
 Item 339 delivered the generic durable ledger, transactional delivery outbox
 and recurring definitions. [Ontology classification](../API.md#automatic-classification)
 and [Git sync](F25-git-sync-and-remotes/SPEC.md#outcome) are built-in consumers.

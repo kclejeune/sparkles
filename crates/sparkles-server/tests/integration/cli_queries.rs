@@ -307,3 +307,51 @@ fn stored_update_receipt_names_the_database_and_branch() {
         "{run:?}"
     );
 }
+
+#[cfg(feature = "auth")]
+#[test]
+fn stored_queries_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let (_server, port) = common::ServerProcess::start(
+        common::serve()
+            .args(["--mem", "ds", "--data"])
+            .arg(d.join("data"))
+            .env_remove("SPARKLES_SERVER"),
+        &d.join("server.log"),
+    );
+    common::wait_ready(port);
+    let url = format!("http://127.0.0.1:{port}");
+    let remote = |args: &[&str]| {
+        let mut a = vec!["queries"];
+        a.extend_from_slice(args);
+        a.extend(["--server", &url, "--dataset", "ds"]);
+        out(&expect(d, &a, 0))
+    };
+    std::fs::write(d.join("q.rq"), "SELECT (?value AS ?n) WHERE {}").unwrap();
+    remote(&[
+        "put",
+        "number",
+        "--query",
+        "q.rq",
+        "--param",
+        "value:integer",
+    ]);
+    assert!(remote(&["list"]).contains("number"));
+    assert!(remote(&["get", "number", "--version", "1"]).contains("?value"));
+    assert!(remote(&["versions", "number"]).contains("versions"));
+    let result = remote(&[
+        "run",
+        "number",
+        "--set",
+        "value=42",
+        "--version",
+        "1",
+        "--results",
+        "json",
+    ]);
+    let body: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(body["results"]["bindings"][0]["n"]["value"], "42");
+    remote(&["delete", "number"]);
+    assert!(!remote(&["list"]).contains("number"));
+}

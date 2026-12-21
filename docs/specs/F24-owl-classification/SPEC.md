@@ -91,6 +91,8 @@ syntax input and the classified OWL/XML hierarchy. The HTTP test checked
 consistency, the Professor to Person relationship and a write receipt for
 the selected graph.
 
+Python, Node.js and MCP accept kept classification selectors for entity and axiom reads. A result ID pins the classification across pages. A miss does not start a classification.
+
 Wave D8 (`ffc36d281`: `ae022f2db`, `9bf121efe`, `f39eb7155`) closed items 1264, 1299,
 1309, 1496, 1498, 1598 and 1746 and delivered the off-writer publication path of item
 1497:
@@ -4457,8 +4459,7 @@ variants. Route tests cover both selectors, their refusals and `no-store`, inclu
 authentication and pool-admission refusals, strict selectors, and pool admission with its
 `503` and `507`, and the JVM's `OntologyTest`
 covers pinned views and read transactions after a later commit and the refusal in a write
-transaction without a flush. The Python and Node.js bindings do not take the selector
-and are item 1339.
+transaction without a flush. Python and Node.js also cover kept entity and inferred axiom selectors with a pinned result ID.
 
 ### XML literal values (item 663)
 

@@ -14,7 +14,7 @@ const MARK: &str = r#"{
 }"#;
 
 /// A writable server with dataset `t`, its branch `dev`, and the stored update `mark`.
-fn writable() -> McpServer {
+pub(super) fn writable() -> McpServer {
     let cfg = McpConfig {
         allow_update: true,
         ..McpConfig::default()
@@ -37,7 +37,7 @@ fn writable() -> McpServer {
     McpServer::new(st, cfg)
 }
 
-fn user(name: &str, grants: Vec<Restricted>) -> Principal {
+pub(super) fn user(name: &str, grants: Vec<Restricted>) -> Principal {
     let access = Access::of(Grants {
         restricted: grants,
         ..Default::default()
@@ -45,7 +45,7 @@ fn user(name: &str, grants: Vec<Restricted>) -> Principal {
     Principal::new(PrincipalKind::User, name, Scheme::Basic, access)
 }
 
-fn grant(level: Level, branches: Option<Vec<String>>) -> Restricted {
+pub(super) fn grant(level: Level, branches: Option<Vec<String>>) -> Restricted {
     Restricted {
         dataset: "t".into(),
         level,
@@ -58,7 +58,7 @@ fn grant(level: Level, branches: Option<Vec<String>>) -> Restricted {
     }
 }
 
-fn call_for(principal: Principal) -> Call {
+pub(super) fn call_for(principal: Principal) -> Call {
     Call {
         arrived: Instant::now(),
         cancel: Arc::new(AtomicBool::new(false)),
@@ -72,7 +72,12 @@ fn call_for(principal: Principal) -> Call {
     }
 }
 
-async fn run(s: &McpServer, p: &Principal, tool: &str, args: Value) -> Result<Value, ToolError> {
+pub(super) async fn run(
+    s: &McpServer,
+    p: &Principal,
+    tool: &str,
+    args: Value,
+) -> Result<Value, ToolError> {
     match s
         .call(
             tool,

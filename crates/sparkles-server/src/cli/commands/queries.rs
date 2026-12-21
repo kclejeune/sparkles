@@ -1,4 +1,4 @@
-//! `sparkles queries`: the stored queries of a database directory (C16): list, show,
+//! `sparkles queries`: the stored queries of a local or remote database (C16): list, show,
 //! store, delete and run them.
 
 use anyhow::{Context, Result, bail};
@@ -12,20 +12,37 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[derive(clap::Args)]
+pub struct QueriesArgs {
+    #[command(subcommand)]
+    cmd: QueriesCmd,
+    /// The local database directory
+    #[arg(long, global=true, conflicts_with_all=["server","dataset","owner","insecure_http"])]
+    loc: Option<PathBuf>,
+    /// The server base URL
+    #[arg(long, global = true)]
+    server: Option<String>,
+    /// The dataset on the server
+    #[arg(long, global = true)]
+    dataset: Option<String>,
+    /// Select this owner's private definition on the server
+    #[arg(long, global = true)]
+    owner: Option<String>,
+    /// Allow plain HTTP outside localhost
+    #[arg(long, global = true)]
+    insecure_http: bool,
+}
+
 #[derive(clap::Subcommand)]
 pub enum QueriesCmd {
     /// List the stored queries
     List {
-        #[arg(long)]
-        loc: PathBuf,
         /// text or json
         #[arg(long, default_value = "text", value_parser = crate::cli::report::text_or_json)]
         format: String,
     },
     /// Print a stored query's definition
     Get {
-        #[arg(long)]
-        loc: PathBuf,
         name: String,
         /// An older version
         #[arg(long)]
@@ -35,15 +52,9 @@ pub enum QueriesCmd {
         format: String,
     },
     /// List the kept versions of a stored query
-    Versions {
-        #[arg(long)]
-        loc: PathBuf,
-        name: String,
-    },
+    Versions { name: String },
     /// Store a query (a new version when it changes)
     Put {
-        #[arg(long)]
-        loc: PathBuf,
         name: String,
         /// File with the SPARQL query
         #[arg(
@@ -74,15 +85,9 @@ pub enum QueriesCmd {
         message: Option<String>,
     },
     /// Delete a stored query and its versions
-    Delete {
-        #[arg(long)]
-        loc: PathBuf,
-        name: String,
-    },
+    Delete { name: String },
     /// Run a stored query or update (a repeated --set gives a list parameter its values)
     Run {
-        #[arg(long)]
-        loc: PathBuf,
         name: String,
         /// A parameter value: NAME=VALUE (repeatable)
         #[arg(long = "set", value_name = "NAME=VALUE")]
@@ -149,10 +154,38 @@ fn print_params(out: &mut impl Write, def: &Definition) -> Result<()> {
     Ok(())
 }
 
-pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
+pub fn run(args: QueriesArgs, opts: StoreOptions) -> Result<()> {
+    let QueriesArgs {
+        cmd,
+        loc,
+        server,
+        dataset,
+        owner,
+        insecure_http,
+    } = args;
+    if loc.is_none() && server.is_none() {
+        bail!("give --loc DIR or --server URL and --dataset NAME");
+    }
+    let remote = |action: &str,
+                  name: Option<&str>,
+                  version: Option<u64>,
+                  body: Option<Value>,
+                  format: Option<&str>,
+                  timeout: Option<f64>| {
+        let target = RemoteTarget {
+            server: server.as_deref(),
+            dataset: dataset.as_deref(),
+            owner: owner.as_deref(),
+            insecure_http,
+        };
+        target.send(action, name, version, body, format, timeout)
+    };
     let mut out = std::io::stdout().lock();
     match cmd {
-        QueriesCmd::List { loc, format } => {
+        QueriesCmd::List { format } => {
+            let Some(loc) = loc else {
+                return remote("list", None, None, None, Some(&format), None);
+            };
             let c = open_catalog(&loc)?;
             let list = c.list();
             if format == "json" {
@@ -182,11 +215,13 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
             }
         }
         QueriesCmd::Get {
-            loc,
             name,
             version,
             format,
         } => {
+            let Some(loc) = loc else {
+                return remote("get", Some(&name), version, None, Some(&format), None);
+            };
             let c = open_catalog(&loc)?;
             let s = c
                 .get(&name, version)
@@ -216,7 +251,10 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
                 writeln!(out, "{}", s.definition.query)?;
             }
         }
-        QueriesCmd::Versions { loc, name } => {
+        QueriesCmd::Versions { name } => {
+            let Some(loc) = loc else {
+                return remote("versions", Some(&name), None, None, None, None);
+            };
             let c = open_catalog(&loc)?;
             for v in c
                 .versions(&name)
@@ -233,7 +271,6 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
             }
         }
         QueriesCmd::Put {
-            loc,
             name,
             query,
             json,
@@ -243,12 +280,14 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
             no_mcp,
             message,
         } => {
+            let mut explicit_visibility = false;
             let def: Definition = match json {
                 Some(f) => {
                     let mut j: Value =
                         serde_json::from_slice(crate::cli::common::read_text(&f)?.as_bytes())
                             .with_context(|| format!("{}: not JSON", f.display()))?;
                     if let Some(o) = j.as_object_mut() {
+                        explicit_visibility = o.contains_key("visibility");
                         for k in ["name", "dataset", "version", "message"] {
                             o.remove(k);
                         }
@@ -286,6 +325,18 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
                     }
                 }
             };
+            let Some(loc) = loc else {
+                // Definition skips dataset visibility on serialization. Keep an
+                // explicit publication distinct from an ordinary edit.
+                let mut body = serde_json::to_value(&def)?;
+                if explicit_visibility {
+                    body["visibility"] = serde_json::to_value(def.visibility)?;
+                }
+                if let Some(m) = message {
+                    body["message"] = Value::String(m);
+                }
+                return remote("put", Some(&name), None, Some(body), None, None);
+            };
             // the store's lock keeps a server from changing the catalog meanwhile
             let ds = open_dataset(&loc, opts)?;
             let author = std::env::var("USER").ok();
@@ -309,27 +360,21 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
                 )?;
             }
         }
-        QueriesCmd::Delete { loc, name } => {
+        QueriesCmd::Delete { name } => {
+            let Some(loc) = loc else {
+                return remote("delete", Some(&name), None, None, None, None);
+            };
             if !open_dataset(&loc, opts)?.queries().delete(&name, None)? {
                 bail!("no stored query '{name}'");
             }
         }
         QueriesCmd::Run {
-            loc,
             name,
             set,
             version,
             results: fmt,
             timeout,
         } => {
-            if !loc.is_dir() {
-                bail!("{} is not a database directory", loc.display());
-            }
-            let ds = open_dataset(&loc, opts)?;
-            let s = ds
-                .queries()
-                .get(&name, version)
-                .with_context(|| format!("no stored query '{name}'"))?;
             // a repeated --set gives a list parameter its values, as a repeated HTTP
             // parameter does
             let mut given: BTreeMap<String, Value> = BTreeMap::new();
@@ -351,10 +396,32 @@ pub fn run(cmd: QueriesCmd, opts: StoreOptions) -> Result<()> {
                     },
                 }
             }
+            let duration = timeout
+                .map(Duration::try_from_secs_f64)
+                .transpose()
+                .context("invalid timeout")?;
+            let Some(loc) = loc else {
+                return remote(
+                    "run",
+                    Some(&name),
+                    version,
+                    Some(serde_json::to_value(given)?),
+                    fmt.as_deref(),
+                    timeout,
+                );
+            };
+            if !loc.is_dir() {
+                bail!("{} is not a database directory", loc.display());
+            }
+            let ds = open_dataset(&loc, opts)?;
+            let s = ds
+                .queries()
+                .get(&name, version)
+                .with_context(|| format!("no stored query '{name}'"))?;
             // the run fills in the dataset's query defaults (RDFS on read, the inferred
             // overlay and DESCRIBE), as on the server
             let qopts = sparkles::sparql::QueryOptions {
-                timeout: timeout.map(Duration::from_secs_f64),
+                timeout: duration,
                 ..Default::default()
             };
             if s.definition.kind == sparkles::stored::DefKind::Update {
@@ -429,4 +496,157 @@ fn open_dataset(loc: &Path, opts: StoreOptions) -> Result<sparkles::Dataset> {
         bail!("{e}");
     }
     Ok(ds)
+}
+
+struct RemoteTarget<'a> {
+    server: Option<&'a str>,
+    dataset: Option<&'a str>,
+    owner: Option<&'a str>,
+    insecure_http: bool,
+}
+
+impl RemoteTarget<'_> {
+    #[cfg(feature = "auth")]
+    fn send(
+        &self,
+        action: &str,
+        name: Option<&str>,
+        version: Option<u64>,
+        body: Option<Value>,
+        format: Option<&str>,
+        timeout: Option<f64>,
+    ) -> Result<()> {
+        use crate::remote::JsonBody;
+        use reqwest::Method;
+        let (remote, ds) =
+            crate::cli::common::open_remote_dataset(self.server, self.dataset, self.insecure_http)?;
+        let segment = |s: &str| -> Result<String> {
+            if matches!(s, "" | "." | "..") || s.contains('/') {
+                bail!("invalid dataset or query name");
+            }
+            Ok(form_urlencoded::byte_serialize(s.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20"))
+        };
+        let method = match action {
+            "put" => Method::PUT,
+            "delete" => Method::DELETE,
+            "run" => Method::POST,
+            _ => Method::GET,
+        };
+        let mut path = if action == "run" {
+            format!("/{}/queries", segment(ds)?)
+        } else {
+            format!("/$/queries/{}", segment(ds)?)
+        };
+        if let Some(n) = name {
+            path.push('/');
+            path.push_str(&segment(n)?);
+        }
+        if action == "versions" {
+            path.push_str("/versions");
+        }
+        let mut params = form_urlencoded::Serializer::new(String::new());
+        if let Some(v) = version {
+            params.append_pair("version", &v.to_string());
+        }
+        if let Some(owner) = self.owner {
+            if action == "list" {
+                bail!("the server lists all definitions visible to the caller");
+            }
+            if action != "run" {
+                params.append_pair("owner", owner);
+            }
+        }
+        if action == "run" {
+            if let Some(f) = format {
+                params.append_pair("format", f);
+            }
+            if let Some(seconds) = timeout {
+                params.append_pair("timeout", &seconds.to_string());
+            }
+        }
+        let params = params.finish();
+        if !params.is_empty() {
+            path.push('?');
+            path.push_str(&params);
+        }
+        let mut req = remote.req(method, &path);
+        if action == "run"
+            && let Some(owner) = self.owner
+        {
+            req = req.header("Sparkles-Query-Owner", owner);
+        }
+        if let Some(mut b) = body {
+            if action == "put" && b.get("visibility").is_none() {
+                if self.owner.is_some() {
+                    b["visibility"] = "private".into();
+                } else {
+                    // An unqualified name can also resolve to the caller's own
+                    // private definition. Pin the version whose visibility we use.
+                    let current = remote.req(Method::GET, &path).send()?;
+                    if current.status() == reqwest::StatusCode::NOT_FOUND {
+                        req = req.header(reqwest::header::IF_NONE_MATCH, "*");
+                    } else {
+                        let current = remote.check(Ok(current), Some(ds))?;
+                        let etag = current
+                            .headers()
+                            .get(reqwest::header::ETAG)
+                            .context("stored query has no version tag")?
+                            .clone();
+                        req = req.header(reqwest::header::IF_MATCH, etag);
+                        if let Some(visibility) = current.json_value()?.get("visibility") {
+                            b["visibility"] = visibility.clone();
+                        }
+                    }
+                }
+            }
+            req = req
+                .header("Content-Type", "application/json")
+                .body(b.to_string());
+        }
+        let mut response = remote.check(req.send(), Some(ds))?;
+        let mut out = std::io::stdout().lock();
+        if action == "run" {
+            std::io::copy(&mut response, &mut out)?;
+        } else if action != "delete" {
+            let result = response.json_value()?;
+            match (action, format) {
+                ("get", Some("text")) => writeln!(
+                    out,
+                    "{}",
+                    result["query"].as_str().context("missing query")?
+                )?,
+                ("list", Some("text")) => {
+                    for item in result["queries"].as_array().context("missing query list")? {
+                        writeln!(
+                            out,
+                            "{}  v{}  {}  {}",
+                            item["name"].as_str().unwrap_or_default(),
+                            item["version"]["version"],
+                            item["kind"].as_str().unwrap_or_default(),
+                            item["description"].as_str().unwrap_or_default()
+                        )?;
+                    }
+                }
+                _ => writeln!(out, "{}", serde_json::to_string_pretty(&result)?)?,
+            }
+        }
+        out.flush()?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "auth"))]
+    fn send(
+        &self,
+        _action: &str,
+        _name: Option<&str>,
+        _version: Option<u64>,
+        _body: Option<Value>,
+        _format: Option<&str>,
+        _timeout: Option<f64>,
+    ) -> Result<()> {
+        let _ = (self.server, self.dataset, self.owner, self.insecure_http);
+        bail!("give --loc or build with auth for --server")
+    }
 }

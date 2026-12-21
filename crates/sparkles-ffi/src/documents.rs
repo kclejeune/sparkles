@@ -18,6 +18,7 @@ pub struct QueryChange {
 pub struct BoundQuery {
     pub query: String,
     pub bindings: std::collections::HashMap<String, String>,
+    pub lists: std::collections::HashMap<String, Vec<String>>,
 }
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct SchemaRequest {
@@ -319,22 +320,19 @@ impl FfiDataset {
                 .ds
                 .queries()
                 .bind(&name, version, &decode(&parameters)?)?;
-        // a bound query carries one value per variable: a list parameter's values, which
-        // the engine joins as a VALUES block, have no place in it
-        if let Some((list, _)) = bindings.lists.first() {
-            return Err(sparkles::Error::invalid(format!(
-                "parameter '{list}' is a list parameter, which this binding does not bind"
-            ))
-            .into());
-        }
         if stored.definition.kind == sparkles::stored::DefKind::Update {
             return Err(sparkles::Error::invalid(format!(
-                "'{name}' is a stored update, which this binding does not run"
+                "'{name}' is a stored update, run it with queries.update"
             ))
             .into());
         }
         Ok(BoundQuery {
             query: stored.definition.query,
+            lists: bindings
+                .lists
+                .into_iter()
+                .map(|(name, terms)| (name, terms.iter().map(ToString::to_string).collect()))
+                .collect(),
             bindings: bindings
                 .initial
                 .into_iter()
@@ -619,5 +617,55 @@ impl FfiWriteTxn {
         operation.control.check()?;
         let (req, q) = groups_args(&self.ds.ds, &request, opts, &operation)?;
         encode(&sparkles::overview::groups_at(self.view()?, &req, &q)?)
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct FfiLiveQuery {
+    inner: sparkles::incr::LiveQuery,
+}
+
+#[uniffi::export]
+impl FfiLiveQuery {
+    pub fn next_event(&self) -> FfiResult<Option<Vec<u8>>> {
+        self.inner
+            .next()
+            .map(|e| encode(&crate::live_wire::event(e)))
+            .transpose()
+    }
+    pub fn stop(&self) {
+        self.inner.close();
+    }
+}
+
+#[uniffi::export]
+impl FfiDataset {
+    pub fn live(&self, query: String, after: Option<u64>) -> FfiResult<Arc<FfiLiveQuery>> {
+        Ok(Arc::new(FfiLiveQuery {
+            inner: self.inner.ds.live(
+                &query,
+                &sparkles::incr::LiveOptions {
+                    after,
+                    ..Default::default()
+                },
+            )?,
+        }))
+    }
+
+    pub fn dataset_operation(
+        &self,
+        op: String,
+        arguments: Vec<u8>,
+        operation: Arc<FfiOperation>,
+    ) -> FfiResult<Vec<u8>> {
+        if crate::services::writes(&op) {
+            self.inner.check_writable()?;
+        }
+        encode(&crate::services::run(
+            &self.inner.ds,
+            &op,
+            &decode(&arguments)?,
+            &operation.control,
+        )?)
     }
 }

@@ -5,25 +5,48 @@ use pyo3::types::PyDict;
 handle!(PyStoredQueries, "StoredQueries");
 #[pymethods]
 impl PyStoredQueries {
-    fn list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature=(*,owner=None))]
+    fn list<'py>(&self, py: Python<'py>, owner: Option<&str>) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds(py)?;
-        admin::to_py(py, &py.detach(|| ds.queries().list()))
+        admin::to_py(py, &py.detach(|| ds.queries().list_own(owner)))
     }
-    #[pyo3(signature=(name,*,version=None))]
+    #[pyo3(signature=(name,*,version=None,owner=None))]
     fn get<'py>(
         &self,
         py: Python<'py>,
         name: &str,
         version: Option<u64>,
+        owner: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds(py)?;
-        admin::to_py(py, &py.detach(|| ds.queries().get(name, version)))
+        admin::to_py(
+            py,
+            &py.detach(|| {
+                ds.queries().get_visible(
+                    name,
+                    version,
+                    sparkles::stored::Viewer::TRUSTED.with_owner(owner),
+                )
+            }),
+        )
     }
-    fn versions<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    #[pyo3(signature=(name,*,owner=None))]
+    fn versions<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        owner: Option<&str>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.ds(py)?;
-        admin::to_py(py, &py.detach(|| ds.queries().versions(name)))
+        admin::to_py(
+            py,
+            &py.detach(|| {
+                ds.queries()
+                    .versions_visible(name, sparkles::stored::Viewer::TRUSTED.with_owner(owner))
+            }),
+        )
     }
-    #[pyo3(signature=(name,query,*,parameters=None,description=None,results=None,mcp=true,author=None,message=None,if_version=None))]
+    #[pyo3(signature=(name,query,*,parameters=None,description=None,results=None,mcp=true,author=None,message=None,if_version=None,kind="query",owner=None))]
     #[allow(clippy::too_many_arguments)]
     fn put<'py>(
         &self,
@@ -37,6 +60,8 @@ impl PyStoredQueries {
         author: Option<String>,
         message: Option<String>,
         if_version: Option<u64>,
+        kind: &str,
+        owner: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.write(py)?;
         let def = sparkles::stored::Definition {
@@ -49,9 +74,14 @@ impl PyStoredQueries {
             results,
             mcp,
             questions: Vec::new(),
-            kind: Default::default(),
-            owner: None,
-            visibility: Default::default(),
+            kind: serde_json::from_value(serde_json::json!(kind))
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?,
+            visibility: if owner.is_some() {
+                sparkles::stored::Visibility::Private
+            } else {
+                Default::default()
+            },
+            owner,
         };
         let change = sparkles::stored::Change {
             author: author.clone(),
@@ -65,18 +95,82 @@ impl PyStoredQueries {
             &serde_json::json!({"stored":r.stored,"created":r.created,"changed":r.changed}),
         )
     }
-    #[pyo3(signature=(name,*,if_version=None))]
-    fn delete(&self, py: Python<'_>, name: &str, if_version: Option<u64>) -> PyResult<bool> {
+    #[pyo3(signature=(name,*,if_version=None,owner=None))]
+    fn delete(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        if_version: Option<u64>,
+        owner: Option<&str>,
+    ) -> PyResult<bool> {
         let ds = self.write(py)?;
-        py.detach(|| ds.queries().delete(name, if_version)).py(py)
+        py.detach(|| {
+            ds.queries().delete_as(
+                name,
+                if_version,
+                sparkles::stored::Viewer::TRUSTED.with_owner(owner),
+            )
+        })
+        .py(py)
     }
-    #[pyo3(signature=(name,params=None,*,version=None,progress=None,**query_kwargs))]
+    #[pyo3(signature=(name,params=None,*,version=None,owner=None,cancel=None,timeout=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn update<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        params: Option<&Bound<'py, PyAny>>,
+        version: Option<u64>,
+        owner: Option<String>,
+        cancel: Option<&Bound<'py, PyAny>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let ds = self.write(py)?;
+        let params = params
+            .map(|p| admin::from_py(p, "query parameters"))
+            .transpose()?
+            .unwrap_or_default();
+        let extra = crate::interrupt::additional(cancel)?;
+        let stats = crate::interrupt::controlled_write(py, cancel, None, timeout, move |ctl| {
+            ctl.check()?;
+            let stored = ds
+                .queries()
+                .get_visible(
+                    &name,
+                    version,
+                    sparkles::stored::Viewer::TRUSTED.with_owner(owner.as_deref()),
+                )
+                .ok_or_else(|| sparkles::Error::NotFound(format!("no stored update '{name}'")))?;
+            if stored.definition.kind != sparkles::stored::DefKind::Update {
+                return Err(sparkles::Error::invalid("expected a stored update"));
+            }
+            let bindings = ds.queries().bind_stored(&stored, &params)?;
+            ds.update_with(
+                &stored.definition.query,
+                &sparkles::sparql::QueryOptions {
+                    initial_bindings: bindings.initial,
+                    list_bindings: bindings.lists,
+                    cancel: Some(ctl.cancel.flag()),
+                    cancellation: extra,
+                    deadline: ctl.deadline,
+                    ..Default::default()
+                },
+            )
+        })?;
+        admin::to_py(
+            py,
+            &serde_json::json!({"inserted":stats.inserted,"deleted":stats.deleted,"commit":stats.commit}),
+        )
+    }
+    #[pyo3(signature=(name,params=None,*,version=None,owner=None,progress=None,**query_kwargs))]
+    #[allow(clippy::too_many_arguments)]
     fn run<'py>(
         &self,
         py: Python<'py>,
         name: &str,
         params: Option<&Bound<'py, PyAny>>,
         version: Option<u64>,
+        owner: Option<&str>,
         progress: Option<&Bound<'py, PyAny>>,
         query_kwargs: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Bound<'py, PyAny>> {
@@ -86,11 +180,24 @@ impl PyStoredQueries {
             .transpose()?
             .unwrap_or_default();
         let (stored, bindings) = py
-            .detach(|| ds.queries().bind(name, version, &params))
+            .detach(|| {
+                let stored = ds
+                    .queries()
+                    .get_visible(
+                        name,
+                        version,
+                        sparkles::stored::Viewer::TRUSTED.with_owner(owner),
+                    )
+                    .ok_or_else(|| {
+                        sparkles::Error::NotFound(format!("no stored query '{name}'"))
+                    })?;
+                let bindings = ds.queries().bind_stored(&stored, &params)?;
+                Ok((stored, bindings))
+            })
             .py(py)?;
         if stored.definition.kind == sparkles::stored::DefKind::Update {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "'{name}' is a stored update: run it through the server's HTTP API or MCP"
+                "'{name}' is a stored update: run it with queries.update"
             )));
         }
         let kwargs = match query_kwargs {

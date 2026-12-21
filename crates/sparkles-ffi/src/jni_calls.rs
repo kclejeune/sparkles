@@ -471,6 +471,10 @@ fn call<R>(env: Env, failed: R, f: impl FnOnce() -> FfiResult<R>) -> R {
         }
         Err(panic) => {
             let message = panic_message(panic.as_ref());
+            // A foreign callback may panic with a payload whose destructor also panics.
+            if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+                std::mem::forget(nested);
+            }
             // SAFETY: `call` is invoked only from JNI entry points (or the mock JNI harness)
             // with the active call's valid `JNIEnv`.
             unsafe { throw(env, FAILURE_PANIC, message.as_bytes()) };
@@ -1492,6 +1496,19 @@ mod tests {
                 })
             }
         }
+    }
+
+    #[test]
+    fn throwing_payload_destructor_stays_inside_jni() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("payload destructor");
+            }
+        }
+        let mut h = mock_jni::Harness::new();
+        assert_eq!(call(h.env(), 42, || std::panic::panic_any(Bomb)), 42);
+        assert_eq!(h.take_thrown_error().1, Some(FAILURE_PANIC));
     }
 
     #[test]

@@ -73,6 +73,8 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+The Python, Node.js and JVM gate handles manage required suites and read run history. MCP checks target administrator access for overrides. An override pins both branch IDs and both heads.
+
 Items 1236 and 1238 extend checked planning admission to the outer group that
 collects simple GRAPH patterns and to OPTIONAL joins. The source allowance
 covers the plan during construction, including the projection of a negated
@@ -179,8 +181,8 @@ since a protected branch refuses them. Item 1375 runs the gate on complete previ
 returns even a failing verdict without publishing. The preview rolls back interned
 terms and blank node allocations on every exit. Entailment previews pin both named
 branch identities across planning and simulation. A dry run also judges the candidate.
-On other surfaces the CLI, MCP and bindings run the gate on their
-merges but cannot require suites or override ([item 1376](../../ROADMAP-DETAILS.md#tier-3-big-bets)). Commits of
+MCP, Python, Node.js and the JVM expose required suites, run history and
+administrator overrides. Gate management in the CLI and C remains open ([item 1376](../../ROADMAP-DETAILS.md#tier-3-big-bets)). Commits of
 the embedding worker, which a protected branch accepts beside merges, are not gated.
 
 Item 1138 adds `chk:LintCheck` for a stored query pinned by version and digest or

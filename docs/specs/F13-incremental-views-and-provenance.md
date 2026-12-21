@@ -5,8 +5,9 @@
 > **Phases:** Asynchronous table views, branch views with `keepCommits`, inferred views,
 > SSE and WebSocket live queries, parallel passes, checkpoints, `view:witness`/`view:why`
 > provenance, the library API, the CLI and recomputation fallbacks are available.
-> Asynchronous graph views (`420`), commit-time maintenance (`421`, `422`), MCP/binding
-> surfaces (`424`–`425`) and compiled C12b protections (`428`) remain open, and GraphQL
+> MCP, Python, Node.js, the JVM and the web UI expose views and live queries. Asynchronous graph
+> views (`420`), commit-time maintenance (`421`, `422`)
+> and compiled C12b protections (`428`) remain open, and GraphQL
 > subscriptions are deferred until a workload asks for them. The remaining work is tracked
 > under roadmap item 17.
 >
@@ -886,6 +887,8 @@ SELECT and ASK on main with dataset defaults. A shared WebSocket preview
 streams a live query, applies ordered changes with duplicate rows and replaces
 the displayed state on a reset.
 
+Node.js and JVM expose view management, counted table reads and live queries. MCP associates each watch with a session and rechecks access on each resource read. Its view tools check read and administration rights separately.
+
 ### Parallel maintenance, branch state and query transports
 
 The runtime shares a configurable pass pool and partitions large ordinary join
@@ -925,8 +928,8 @@ delivered on 2026-11-27, and
 Wave E (`E7`) delivered WebSocket live queries (`423`), multi-threaded maintenance
 passes (`223`), branch views with `keepCommits` (`427`), inferred views (`221`),
 `view.json` format 3 and `view:witness`/`view:why` provenance (`429`). Remaining
-open work under [ROADMAP](../ROADMAP.md) item 17 covers MCP and binding
-surfaces (`424`–`425`), write-screen verification (`226`), asynchronous graph
+open work under [ROADMAP](../ROADMAP.md) item 17 covers write-screen
+verification (`226`), asynchronous graph
 views (`420`), commit-time maintenance (`421`, `422`) and compiled C12b
 protections (`428`).
 

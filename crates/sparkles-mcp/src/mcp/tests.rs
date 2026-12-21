@@ -179,6 +179,9 @@ mod paging;
 #[path = "phase3_tests.rs"]
 mod phase3;
 
+#[path = "services_tests.rs"]
+mod services;
+
 #[path = "stored_update_tests.rs"]
 mod stored_update;
 
@@ -800,6 +803,16 @@ async fn a03_tool_list() {
             "catalog_harvest",
             "catalog_import_lock",
             "catalog_manifest",
+            "list_views",
+            "read_view",
+            "watch_query",
+            "list_jobs",
+            "get_job",
+            "list_deliveries",
+            "list_recurring_jobs",
+            "get_query_reasoning",
+            "get_gate",
+            "gate_runs",
         ]
     );
     let mut expected = expected_input_schemas();
@@ -849,6 +862,12 @@ async fn a03_tool_list() {
             .filter(|def| def.read_only)
             .map(|def| (def.name, def.input)),
     );
+    expected.extend(
+        super::services::definitions()
+            .into_iter()
+            .filter(|d| d.read_only)
+            .map(|d| (d.name, d.input)),
+    );
     assert_eq!(expected.len(), tools.len());
     for ((name, schema), tool) in expected.into_iter().zip(tools) {
         assert_eq!(tool["name"], name);
@@ -861,7 +880,10 @@ async fn a03_tool_list() {
         assert!(tool["title"].is_string() && tool["description"].is_string());
         assert_eq!(
             tool.get("outputSchema").is_some(),
-            name != "sparql_query" && name != "recall" && !super::catalog::READ.contains(&name),
+            name != "sparql_query"
+                && name != "recall"
+                && !super::catalog::READ.contains(&name)
+                && !super::services::NAMES.contains(&name),
             "{name}"
         );
         // no composition keywords or references anywhere
@@ -3101,4 +3123,125 @@ async fn stdio_invalid_request_keeps_its_id_after_a_bom() {
     let error: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(error["id"], "bad-request");
     assert_eq!(error["error"]["code"], -32600);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incremental_views_and_live_resources_are_session_local() {
+    let srv = fixture_server();
+    let ds = srv.state.get("t").unwrap();
+    let query = "SELECT ?s WHERE { ?s <http://ex.org/age> ?age }";
+    ds.dataset
+        .views()
+        .put("people", sparkles::incr::ViewDef::table(query))
+        .unwrap();
+    ds.dataset
+        .views()
+        .wait_built("people", std::time::Duration::from_secs(5))
+        .unwrap();
+    let mut other = Client::start(McpServer::new(srv.state.clone(), McpConfig::default()));
+    let mut c = Client::start(srv);
+    let list = c.structured("list_views", json!({})).await;
+    assert_eq!(list["views"][0]["name"], "people");
+    let text = c.text("read_view", json!({"name":"people"})).await;
+    assert!(text.contains("alice") && text.contains("bob"), "{text}");
+    let watch = c.structured("watch_query", json!({"query":query})).await;
+    let request = json!({"_meta":m(),"uri":watch["uri"]});
+    let foreign = other.request(22, "resources/read", request.clone()).await;
+    assert!(foreign.get("error").is_some(), "{foreign}");
+    let read = c.request(23, "resources/read", request.clone()).await;
+    let body = &read["result"]["contents"][0]["text"];
+    let events: Value =
+        serde_json::from_str(body.as_str().unwrap_or_else(|| panic!("{read}"))).unwrap();
+    assert_eq!(events["events"][0]["event"], "snapshot");
+    assert_eq!(events["events"][0]["rows"].as_array().unwrap().len(), 2);
+    let read = c.request(24, "resources/read", request).await;
+    assert_eq!(read["result"]["contents"][0]["text"], r#"{"events":[]}"#);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dataset_inspection_tools() {
+    let mut c = Client::start(fixture_server());
+    let policy = c.structured("get_query_reasoning", json!({})).await;
+    assert_eq!(policy["dataset"], "t");
+    let page = c
+        .structured("gate_runs", json!({"branch":"main","limit":1}))
+        .await;
+    assert_eq!(page["runs"], json!([]));
+    let list = c.structured("list_jobs", json!({})).await;
+    assert_eq!(list["runs"], json!([]));
+    c.error("gate_runs", json!({"branch":"main","limit":0}))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dataset_admin_tools_use_the_local_principal() {
+    let cfg = McpConfig {
+        allow_update: true,
+        ..Default::default()
+    };
+    let mut st = AppState::standalone(StoreOptions::default(), cfg.max_timeout);
+    st.read_only = false;
+    let ds = st.attach("t", DbType::Mem, None).unwrap();
+    ds.dataset
+        .jobs()
+        .configure(
+            &serde_json::from_value(json!({
+                "format":1,"profile":1,"enabled":true,
+                "definitions":{"collect":{"kind":"quads","graphs":["urn:g"]}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let mut c = Client::start(McpServer::new(Arc::new(st), cfg));
+    let view = json!({"query":"SELECT ?s WHERE { ?s <urn:p> ?o }"});
+    c.structured("put_view", json!({"name":"test","view":view}))
+        .await;
+    c.structured("rebuild_view", json!({"name":"test"})).await;
+    c.structured("delete_view", json!({"name":"test"})).await;
+    assert!(ds.dataset.views().get("test").is_none());
+    let receipt = c
+        .structured(
+            "submit_job",
+            json!({"definition":"collect","idempotencyKey":"k","payload":{"secret":1}}),
+        )
+        .await;
+    let args = json!({"run":receipt["run"]});
+    let read = c.structured("get_job", args.clone()).await;
+    assert_eq!(read["job"]["state"], "queued");
+    assert!(!read.to_string().contains("secret"));
+    let cancelled = c.structured("cancel_job", args).await;
+    assert_eq!(cancelled["state"], "cancelled");
+    c.structured("set_gate", json!({"branch":"main","suites":[]}))
+        .await;
+    c.structured("create_branch", json!({"name":"scratch"}))
+        .await;
+    let preview = c
+        .structured("merge_branch", json!({"source":"scratch"}))
+        .await;
+    let expect = &preview["expect"];
+    assert_eq!(
+        expect["sourceId"],
+        json!(ds.store.branch_info("scratch").unwrap().id)
+    );
+    assert_eq!(expect["targetId"], json!(ds.store.branch_id()));
+    let (msg, _) = c
+        .error(
+            "merge_branch",
+            json!({
+                "source":"scratch", "dryRun":false,
+                "expect":{"source":expect["source"],"target":expect["target"]},
+                "gateOverride":{"reason":"reviewed","checks":["urn:check"]}
+            }),
+        )
+        .await;
+    assert!(msg.contains("both expected"), "{msg}");
+    let policy = c
+        .structured(
+            "set_query_reasoning",
+            json!({"setting":{"default":"false"}}),
+        )
+        .await;
+    assert_eq!(policy["setting"]["default"], "false");
+    c.structured("set_query_reasoning", json!({"setting":null}))
+        .await;
 }

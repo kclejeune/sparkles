@@ -236,6 +236,47 @@ fn device_login_status_tokens_and_logout() {
     );
     assert!(out.contains("(default)"), "{out}");
 
+    // An edit must not silently publish a private query, even for an administrator.
+    let saved = |args: &[&str]| {
+        let o = run(sparkles(s.home.path())
+            .current_dir(s.home.path())
+            .args(["queries", "--server", &s.url, "--dataset", "wiki"])
+            .args(args));
+        assert!(o.status.success(), "{args:?}: {}", stderr(&o));
+        serde_json::from_str::<serde_json::Value>(&stdout(&o)).unwrap()
+    };
+    let write = |text: &str| std::fs::write(s.home.path().join("definition.json"), text).unwrap();
+    write(r#"{"query":"ASK {}","visibility":"private"}"#);
+    let initial = saved(&["put", "secret", "--json", "definition.json"]);
+    assert_eq!(initial["visibility"], "private");
+    let owner = initial["owner"].as_str().unwrap();
+    std::fs::write(s.home.path().join("q.rq"), "SELECT * WHERE {}").unwrap();
+    let edit = saved(&["put", "secret", "--owner", owner, "--query", "q.rq"]);
+    assert_eq!(edit["visibility"], "private");
+    assert_eq!(edit["owner"], owner);
+    write(r#"{"query":"ASK { ?s ?p ?o }"}"#);
+    let implicit = saved(&["put", "secret", "--json", "definition.json"]);
+    assert_eq!(implicit["visibility"], "private");
+    let named = saved(&[
+        "put",
+        "secret",
+        "--owner",
+        owner,
+        "--json",
+        "definition.json",
+    ]);
+    assert_eq!(named["visibility"], "private");
+    write(r#"{"query":"ASK {}","visibility":"dataset"}"#);
+    let published = saved(&[
+        "put",
+        "secret",
+        "--owner",
+        owner,
+        "--json",
+        "definition.json",
+    ]);
+    assert!(published.get("owner").is_none());
+
     // remote client
     let q = run(sparkles(s.home.path()).args([
         "query",

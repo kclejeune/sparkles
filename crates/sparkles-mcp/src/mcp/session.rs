@@ -8,12 +8,12 @@
 //! 2. `Last-Event-ID` session replay buffers for the bounded `completed_cache_ttl` window
 //!    (including disconnects after Hyper buffers a terminal frame mid-write).
 //!
-//! Terminal replay entries hold only their trimmed frame bytes (releasing `INITIAL_GRANT`
+//! Terminal replay entries retain trimmed frame bytes (releasing `INITIAL_GRANT`
 //! slack immediately) and release to `0` on client-observable `Last-Event-ID`
 //! acknowledgment, `notifications/cancelled`, `completed_cache_ttl` expiry, `DELETE`,
 //! idle timeout, or `HttpConf.shutdown`.
 
-use super::retained::{Framing, ResponseSlot, StagedResponse};
+use super::retained::{CancelHook, Framing, ResponseSlot, StagedResponse};
 use axum::body::Bytes;
 use futures_util::Stream;
 use http_body::{Body, Frame};
@@ -52,6 +52,10 @@ pub(super) struct CreditedSseEvent {
     pub(super) index: usize,
     pub(super) bytes: Bytes,
     pub(super) terminal: bool,
+    // The original queue and every replay share a single armed hook. Losing
+    // the last unread copy rolls back the delivery. Yielding any copy disarms
+    // it immediately, even while the cache retains the frame for reconnects.
+    on_cancel: Option<Arc<Mutex<CancelHook>>>,
 }
 
 impl CreditedSseEvent {
@@ -64,6 +68,7 @@ impl CreditedSseEvent {
             index,
             bytes: Bytes::from(text),
             terminal: false,
+            on_cancel: None,
         }
     }
 
@@ -89,6 +94,7 @@ impl CreditedSseEvent {
             index,
             bytes: Bytes::from(out),
             terminal,
+            on_cancel: None,
         }
     }
 }
@@ -359,6 +365,12 @@ impl Body for CreditedSseBody {
                     && let Some(sleep) = &mut this.ping_sleep
                 {
                     sleep.as_mut().reset(tokio::time::Instant::now() + d);
+                }
+                if let Some(hook) = event.on_cancel {
+                    // Dropping the closure may finish a live read and release
+                    // its queue leases. Do so outside both queue and hook locks.
+                    let disarmed = hook.lock().take_disarmed();
+                    drop(disarmed);
                 }
                 Poll::Ready(Some(Ok(Frame::data(event.bytes))))
             }
@@ -993,20 +1005,24 @@ impl CreditedSessionWorker {
         }
     }
 
-    fn take_staged(&mut self, message: &ServerJsonRpcMessage) -> Option<StagedResponse> {
+    fn take_response(
+        &mut self,
+        message: &ServerJsonRpcMessage,
+    ) -> (Option<StagedResponse>, Option<CancelHook>) {
         let id = match message {
             ServerJsonRpcMessage::Response(resp) => Some(&resp.id),
             ServerJsonRpcMessage::Error(err) => err.id.as_ref(),
             _ => None,
-        }?;
-        self.pending_slots.remove(id).and_then(|slot| slot.take())
+        };
+        id.and_then(|id| self.pending_slots.remove(id))
+            .map_or((None, None), |slot| slot.take_with_cancel_hook())
     }
 
     fn handle_server_message(
         &mut self,
         message: ServerJsonRpcMessage,
     ) -> Result<(), CreditedSessionError> {
-        let staged = self.take_staged(&message);
+        let (staged, on_cancel) = self.take_response(&message);
         match self.resolve_outbound_channel(&message) {
             OutboundChannel::RequestWise { id, close } => {
                 let Some(request_wise) = self.tx_router.get_mut(&id) else {
@@ -1014,7 +1030,7 @@ impl CreditedSessionWorker {
                     return Err(CreditedSessionError::ChannelClosed(Some(id)));
                 };
                 let (index, event_id) = request_wise.channel.alloc_index();
-                let event = match staged {
+                let mut event = match staged {
                     Some(staged) => {
                         let bytes = staged.into_frame_or_error(
                             Framing::Sse {
@@ -1027,12 +1043,14 @@ impl CreditedSessionWorker {
                             index,
                             bytes,
                             terminal: close,
+                            on_cancel: None,
                         }
                     }
                     None => {
                         CreditedSseEvent::from_uncredited_message(index, &event_id, &message, close)
                     }
                 };
+                event.on_cancel = on_cancel.map(|hook| Arc::new(Mutex::new(hook)));
                 let _ = request_wise.channel.send_event(event);
                 if close {
                     let resources: Vec<_> = request_wise.resources.drain().collect();

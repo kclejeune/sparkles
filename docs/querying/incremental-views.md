@@ -23,7 +23,10 @@ Sparkles compiles `SELECT` and `CONSTRUCT` views into Z-set circuits over BGPs, 
 
 - Unrelated commits skip the view pass, identical queries under identical grants share one circuit, and state checkpoints and recovers from the change log.
 - `MIN`, `MAX`, `GROUP_CONCAT`, and `SAMPLE` keep per-group ordered multisets (16 bytes per distinct value), preserving `ORDER BY` for `GROUP_CONCAT` and keeping `SAMPLE` stable while its value remains present.
-- Live queries and views are available over `GET /{ds}/live` (`Last-Event-ID` resume), `SERVICE view:read`, Rust `Dataset::views` and `live`, CLI `sparkles views` and `query --live`, and Python `Dataset.views` and `live`.
+- Live queries and views are available over `GET /{ds}/live` (`Last-Event-ID` resume), `SERVICE view:read`, Rust `Dataset::views` and `live`, CLI `sparkles views` and `query --live`, and the Python and Node.js `Dataset.views` and `live` APIs. The JVM exposes `views()` and `live(query)` on the dataset graph.
+- Node.js iterators release a subscription on return, abort or dataset close. A JVM `LiveQuery` delivers changes through `next()` or a listener on the calling thread. Closing it wakes a waiting reader.
+- The embedded Node.js and JVM `views.read` calls return all counted rows in one document. Each row contains RDF terms in N-Triples syntax, null for unbound columns and a count. Large reads can use `SERVICE view:read` through a streaming query instead.
+- [MCP view tools](../USAGE.md#choose-mcp-tools) check the caller's grants. A watch ends with its session. A single event that exceeds the server's row or byte limit closes the resource.
 - Unrestricted circuits compile the RDFS rewrite at the initial snapshot and again when the schema changes. Each default triple pattern reads the set union of stored and materialized triples. Unsupported rewrites, dataset clauses and restricted reads retain whole-query evaluation.
 
 Each [SSE snapshot or reset](../API.md#live-queries) replaces the previous answer only

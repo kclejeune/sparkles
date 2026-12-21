@@ -9,6 +9,11 @@ import org.apache.jena.atlas.json.JsonObject
 import org.apache.jena.atlas.json.JsonArray
 import org.apache.jena.atlas.json.JsonValue
 import org.apache.jena.sparql.exec.QueryExec
+import org.apache.jena.query.QueryFactory
+import org.apache.jena.sparql.core.Var
+import org.apache.jena.sparql.engine.binding.BindingFactory
+import org.apache.jena.sparql.syntax.ElementData
+import org.apache.jena.sparql.syntax.ElementGroup
 import org.apache.jena.sparql.util.NodeFactoryExtra
 
 internal fun document(bytes: ByteArray): JsonValue = JSON.parseAny(bytes.toString(Charsets.UTF_8))
@@ -25,11 +30,39 @@ public class SparklesQueries internal constructor(private val owner: DatasetGrap
     public fun versions(name: String): JsonArray? { owner.checkOpen(); return ffi { owner.handle.ffi.queriesVersions(name) }?.let { document(it).asArray } }
     @JvmOverloads public fun put(name: String, definition: SavedQueryDefinition, change: DefinitionChange = DefinitionChange()): JsonObject { owner.checkNoTxn("queries.put"); return document(ffi { owner.handle.ffi.queriesPut(name, definition.value().bytes(), change.native()) }).asObject }
     @JvmOverloads public fun delete(name: String, ifVersion: Long? = null): Boolean { owner.checkNoTxn("queries.delete"); require(ifVersion == null || ifVersion >= 0); return ffi { owner.handle.ffi.queriesDelete(name, ifVersion?.toULong()) } }
+    @JvmOverloads public fun put(name: String, definition: JsonObject, change: DefinitionChange = DefinitionChange()): JsonObject {
+        owner.checkNoTxn("queries.put")
+        return document(ffi { owner.handle.ffi.queriesPut(name, definition.bytes(), change.native()) }).asObject
+    }
+    @JvmOverloads public fun update(name: String, parameters: JsonObject = JsonObject(), version: Long? = null): JsonObject {
+        require(version == null || version >= 0)
+        return owner.operation("queries.update", true, JsonObject().also { j ->
+            j.put("name", name)
+            j.put("params", parameters)
+            version?.let { j.put("version", it) }
+        }).asObject
+    }
     /** The caller owns and closes the returned query execution, as with Jena's query API. */
     @JvmOverloads public fun run(name: String, parameters: JsonObject = JsonObject(), version: Long? = null): QueryExec {
         owner.checkOpen(); require(version == null || version >= 0)
         val bound = ffi { owner.handle.ffi.queriesBind(name, version?.toULong(), parameters.bytes()) }
-        val builder = QueryExec.dataset(owner).query(bound.query)
+        val query = QueryFactory.create(bound.query)
+        if (bound.lists.isNotEmpty()) {
+            val group = ElementGroup()
+            // One VALUES element per variable keeps duplicates and the cross product.
+            bound.lists.forEach { (variable, terms) ->
+                val v = Var.alloc(variable)
+                val values = ElementData()
+                values.add(v)
+                terms.forEach { values.add(BindingFactory.binding(v, NodeFactoryExtra.parseNode(it))) }
+                group.addElement(values)
+            }
+            val pattern = query.queryPattern
+            if (pattern is ElementGroup) pattern.elements.forEach { group.addElement(it) }
+            else if (pattern != null) group.addElement(pattern)
+            query.queryPattern = group
+        }
+        val builder = QueryExec.dataset(owner).query(query)
         bound.bindings.forEach { (variable, term) -> builder.substitution(variable, NodeFactoryExtra.parseNode(term)) }
         return builder.build()
     }
