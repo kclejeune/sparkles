@@ -153,9 +153,18 @@ impl Cache {
         self.max_bytes.load(Ordering::Relaxed)
     }
 
-    fn fits(&self, live: usize, heap_bytes: usize) -> bool {
+    fn fits_bytes(&self, retained_bytes: usize) -> bool {
         let max_bytes = self.max_bytes.load(Ordering::Relaxed);
-        live <= self.max_triples.load(Ordering::Relaxed) && max_bytes > 0 && heap_bytes <= max_bytes
+        max_bytes > 0 && retained_bytes <= max_bytes
+    }
+
+    fn fits(&self, live: usize, retained_bytes: usize) -> bool {
+        live <= self.max_triples.load(Ordering::Relaxed) && self.fits_bytes(retained_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_shacl_entry(&self) -> bool {
+        self.kept.lock().shacl.is_some()
     }
 
     #[cfg(test)]
@@ -492,8 +501,14 @@ impl Cache {
         self.restore_at_generation_inner(k, expected_gen, true)
     }
 
-    fn restore_at_generation_inner(&self, k: Kept, expected_gen: u64, check_limit: bool) -> bool {
-        if check_limit && !self.fits(k.closure.graph.live(), k.closure.heap_bytes()) {
+    fn restore_at_generation_inner(&self, k: Kept, expected_gen: u64, check_triples: bool) -> bool {
+        let bytes = k.retained_bytes();
+        let fits = if check_triples {
+            self.fits(k.closure.graph.live(), bytes)
+        } else {
+            self.fits_bytes(bytes)
+        };
+        if !fits {
             drop(k);
             return false;
         }
@@ -512,7 +527,7 @@ impl Cache {
     }
 
     fn put(&self, k: Kept) {
-        if !self.fits(k.closure.graph.live(), k.closure.heap_bytes()) {
+        if !self.fits(k.closure.graph.live(), k.retained_bytes()) {
             drop(k);
             return;
         }
@@ -665,11 +680,21 @@ pub(crate) fn take_shacl(
 }
 
 /// Put a taken `shacl-af` state that a run did not change back into `cache`, unless
-/// another run changed the slot since it was taken.
+/// another run changed the slot since it was taken or the entry now exceeds the cache's
+/// retention limits.
 pub(crate) fn restore_shacl(cache: Option<&Cache>, taken: TakenShacl) {
     let Some(cache) = cache else {
         return;
     };
+    let bytes = shacl_entry_bytes(&taken.entry.inputs, &taken.entry.state);
+    let fits = match &taken.entry.state {
+        ShaclState::Kept(k) => cache.fits(k.inferred_len(), bytes),
+        ShaclState::Blocked(_) => cache.fits_bytes(bytes),
+    };
+    if !fits {
+        drop(taken);
+        return;
+    }
     let displaced = {
         let mut slot = cache.kept.lock();
         if slot.generation == taken.slot_generation && slot.kept.is_none() && slot.shacl.is_none() {
@@ -706,28 +731,30 @@ pub(crate) fn keep_shacl(
     if snap.commit != receipt.commit.seq || !Arc::ptr_eq(&snap.generation, &before.generation) {
         return false;
     }
-    let held = match &mut state {
-        ShaclState::Kept(k) => {
-            if !cache.fits(k.inferred_len(), k.heap_bytes()) {
-                return false;
+    let total_bytes = shacl_entry_bytes(inputs, &state);
+    let fits = match &state {
+        ShaclState::Kept(k) => cache.fits(k.inferred_len(), total_bytes),
+        ShaclState::Blocked(_) => cache.fits_bytes(total_bytes),
+    };
+    if !fits {
+        return false;
+    }
+    // Drop any stale entry first so replacing it does not hold both against the parent pool.
+    cache.clear();
+    let retained = Budget::retained(Some(cache.max_bytes()), cache.retained_parent());
+    let held = match Held::try_new_exact(&retained, total_bytes) {
+        Ok(h) => {
+            if let ShaclState::Kept(k) = &mut state {
+                k.snap = snap.clone();
+                // the cache's charge takes over from the run's
+                drop(k.held.take());
             }
-            k.snap = snap.clone();
-            // drop a stale entry first, so that replacing it does not hold both
-            cache.clear();
-            let retained = Budget::retained(Some(cache.max_bytes()), cache.retained_parent());
-            match Held::try_new_exact(&retained, k.heap_bytes()) {
-                Ok(h) => {
-                    // the cache's charge takes over from the run's
-                    drop(k.held.take());
-                    Some(h)
-                }
-                Err(e) => {
-                    tracing::warn!("the kept shacl-af state did not fit the retained budget: {e}");
-                    return false;
-                }
-            }
+            Some(h)
         }
-        ShaclState::Blocked(_) => None,
+        Err(e) => {
+            tracing::warn!("the kept shacl-af state did not fit the retained budget: {e}");
+            return false;
+        }
     };
     let entry = ShaclEntry {
         dataset_id: store.dataset_id(),
@@ -784,6 +811,44 @@ enum Taken {
     Kept(Box<TakenKept>),
 }
 
+fn graph_refs_bytes(inputs: &[GraphRef]) -> usize {
+    inputs
+        .len()
+        .saturating_mul(std::mem::size_of::<GraphRef>())
+        .saturating_add(
+            inputs
+                .iter()
+                .map(|g| match g {
+                    GraphRef::Default => 0,
+                    GraphRef::Named(s) => s.len(),
+                })
+                .fold(0usize, usize::saturating_add),
+        )
+}
+
+fn saved_meta_bytes(saved: &SavedMeta) -> usize {
+    std::mem::size_of::<SavedMeta>()
+        .saturating_add(saved.dataset_id.len())
+        .saturating_add(saved.rules.len())
+        .saturating_add(saved.checksum.len())
+        .saturating_add(saved.log_checksum.len())
+        .saturating_add(saved.inputs.as_deref().map_or(0, graph_refs_bytes))
+}
+
+fn kept_metadata_bytes(inputs: &[GraphRef], saved: Option<&SavedMeta>) -> usize {
+    graph_refs_bytes(inputs).saturating_add(saved.map_or(0, saved_meta_bytes))
+}
+
+fn shacl_entry_bytes(inputs: &[GraphRef], state: &ShaclState) -> usize {
+    let state_bytes = match state {
+        ShaclState::Kept(k) => k.heap_bytes(),
+        ShaclState::Blocked(reason) => {
+            std::mem::size_of::<ShaclEntry>().saturating_add(reason.len())
+        }
+    };
+    state_bytes.saturating_add(graph_refs_bytes(inputs))
+}
+
 pub(crate) struct Kept {
     registration: Option<Registration>,
     dataset_id: uuid::Uuid,
@@ -803,14 +868,26 @@ pub(crate) struct Kept {
     saved: Option<Arc<SavedMeta>>,
     /// retained charge for `generalized`, declared after it so payload drops first
     generalized_held: Held,
+    /// retained charge for owned metadata (`inputs` + `saved`), declared after payloads
+    metadata_held: Held,
 }
 
 impl Kept {
+    /// Complete retained byte charge: closure heap, witnesses, generalized facts, and owned
+    /// metadata (`inputs` and `saved`).
+    fn retained_bytes(&self) -> usize {
+        self.closure
+            .heap_bytes()
+            .saturating_add(self.witnesses.as_ref().map_or(0, Witnesses::heap_bytes))
+            .saturating_add(self.generalized_held.bytes())
+            .saturating_add(kept_metadata_bytes(&self.inputs, self.saved.as_deref()))
+    }
+
     /// Atomically validate, reserve once on `budget`, and commit credit for the closure,
     /// its witnesses, and its generalized facts without dropping a probe reservation.
     fn transfer_budget(&mut self, budget: &Arc<Budget>) -> Result<(), BudgetFailure> {
         let mut prepared = Held::new(budget);
-        self.transfer_budget_using(budget, &mut prepared)?;
+        self.transfer_budget_using(budget, &mut prepared, false)?;
         debug_assert_eq!(prepared.bytes(), 0);
         drop(prepared);
         Ok(())
@@ -822,6 +899,7 @@ impl Kept {
         &mut self,
         budget: &Arc<Budget>,
         prepared: &mut Held,
+        include_metadata: bool,
     ) -> Result<(), BudgetFailure> {
         debug_assert!(Arc::ptr_eq(prepared.budget(), budget));
         let closure_plan = self.closure.plan_budget_transfer(budget)?;
@@ -845,10 +923,27 @@ impl Kept {
             }
             Some(bytes)
         };
+        let meta_plan = if !include_metadata || Arc::ptr_eq(self.metadata_held.budget(), budget) {
+            None
+        } else {
+            let meta_source = self.metadata_held.budget().clone();
+            let bytes = self.metadata_held.bytes();
+            if bytes != 0
+                && meta_source.parent().is_some()
+                && budget.parent().is_some()
+                && meta_source.domain() != budget.domain()
+            {
+                return Err(BudgetFailure::parent(
+                    sparkles_budget::ParentRefused::ForeignDomain,
+                ));
+            }
+            Some(bytes)
+        };
         let total = closure_plan
             .total
             .checked_add(witness_plan.unwrap_or(0))
             .and_then(|n| n.checked_add(gen_plan.unwrap_or(0)))
+            .and_then(|n| n.checked_add(meta_plan.unwrap_or(0)))
             .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
         if total > prepared.bytes() {
             let extra = Held::try_new_exact(budget, total - prepared.bytes())?;
@@ -862,6 +957,10 @@ impl Kept {
         if let Some(gen_bytes) = gen_plan {
             let old_gen = std::mem::replace(&mut self.generalized_held, prepared.split(gen_bytes));
             drop(old_gen);
+        }
+        if let Some(meta_bytes) = meta_plan {
+            let old_meta = std::mem::replace(&mut self.metadata_held, prepared.split(meta_bytes));
+            drop(old_meta);
         }
         Ok(())
     }
@@ -888,17 +987,20 @@ fn return_unmutated(cache: Option<&Cache>, mut taken: TakenKept) {
     if let Some(w) = taken.excluded_witnesses.take() {
         taken.kept.witnesses = Some(w);
     }
+    if !cache.fits(taken.kept.closure.graph.live(), taken.kept.retained_bytes()) {
+        return;
+    }
     let (kept_budget, mut prepared) = match taken.retained_credit.take() {
         Some(credit) => (credit.budget().clone(), credit),
         None => {
-            let b = Budget::retained(None, cache.retained_parent());
+            let b = Budget::retained(Some(cache.max_bytes()), cache.retained_parent());
             let h = Held::new(&b);
             (b, h)
         }
     };
     if taken
         .kept
-        .transfer_budget_using(&kept_budget, &mut prepared)
+        .transfer_budget_using(&kept_budget, &mut prepared, true)
         .is_ok()
     {
         drop(prepared);
@@ -1975,7 +2077,13 @@ pub(crate) fn keep(
     let Some(cache) = cache else {
         return Ok(false);
     };
-    if !cache.fits(closure.graph.live(), closure.heap_bytes()) {
+    let meta_bytes = kept_metadata_bytes(inputs, saved.as_ref());
+    let early_bytes = closure
+        .heap_bytes()
+        .saturating_add(witnesses.as_ref().map_or(0, Witnesses::heap_bytes))
+        .saturating_add(generalized_held.bytes())
+        .saturating_add(meta_bytes);
+    if !cache.fits(closure.graph.live(), early_bytes) {
         return Ok(false);
     }
     // As in keep_shacl, retain the store view even when the run wrote nothing.
@@ -2054,10 +2162,14 @@ pub(crate) fn keep(
         .total
         .checked_add(witness_plan.unwrap_or(0))
         .and_then(|n| n.checked_add(gen_bytes))
+        .and_then(|n| n.checked_add(meta_bytes))
     else {
         tracing::warn!("kept closure size overflowed retained budget");
         return Ok(false);
     };
+    if !cache.fits(closure.graph.live(), total) {
+        return Ok(false);
+    }
     let mut prepared = match Held::try_new_exact(&kept_budget, total) {
         Ok(h) => h,
         Err(e) => {
@@ -2070,6 +2182,7 @@ pub(crate) fn keep(
         w.apply_budget_transfer(witness_plan, &mut prepared);
     }
     let generalized_held = prepared.split(gen_bytes);
+    let metadata_held = prepared.split(meta_bytes);
     debug_assert_eq!(prepared.bytes(), 0);
     drop(prepared);
     cache.put(Kept {
@@ -2085,6 +2198,7 @@ pub(crate) fn keep(
         generalized,
         saved: saved.map(Arc::new),
         generalized_held,
+        metadata_held,
     });
     Ok(true)
 }

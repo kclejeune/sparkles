@@ -932,3 +932,270 @@ fn no_op_retains_the_store_snapshot_after_a_tiered_write() {
     assert!(Arc::ptr_eq(&closure.terms.snap, &current));
     assert!(Arc::ptr_eq(&closure.graph.base().unwrap().snap, &current));
 }
+
+#[test]
+fn lowering_max_bytes_evicts_on_refused_transfer_and_rollback() {
+    use sparkles_core::sparql::pool::QueryPool;
+    use sparkles_core::store::StoreOptions;
+
+    let store = Store::in_memory(StoreOptions::default());
+    sparkles_core::sparql::update::update(
+        &store,
+        "INSERT DATA { <urn:B> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:A> . \
+         <urn:x> a <urn:B> . }",
+        &Default::default(),
+    )
+    .unwrap();
+
+    let pool = QueryPool::with_retained_capacity(8 << 20, 512 << 10).unwrap();
+    let cache = Cache::default().with_retained_parent(Some(pool.retained_parent()));
+    let profile = crate::Profile::RdfsSimple;
+    let extras = crate::Extras::default();
+    let digest = crate::rules_digest(&profile, &extras);
+    let inputs = vec![GraphRef::Default];
+    let opts = crate::ReasonOptions::default();
+
+    // Seed closure into cache.
+    let r1 = crate::materialize_incremental(
+        &store,
+        &profile,
+        &extras,
+        crate::Incremental {
+            since: None,
+            cache: Some(&cache),
+        },
+        &opts,
+    )
+    .unwrap();
+    let c1 = r1.receipt.unwrap().commit.seq;
+    assert_eq!(cache.kept().map(|(_, c)| c), Some(c1));
+    assert!(pool.domain_stats().retained_reserved > 0);
+
+    // 1. Lowering max_bytes to 0 before a refused work-budget transfer must drop the entry
+    //    rather than restoring it above the new ceiling.
+    cache.set_max_bytes(0);
+    let snap1 = store.snapshot();
+    let want = Want {
+        dataset_id: store.dataset_id(),
+        branch_id: store.branch_id(),
+        since: c1,
+        generation: &snap1.generation,
+        digest,
+        inputs: &inputs,
+        witnesses: None,
+    };
+    let tiny_work = Budget::new(Some(1));
+    assert!(matches!(
+        cache.take_for(&tiny_work, &want, true),
+        Taken::Refused(_)
+    ));
+    assert!(
+        cache.kept().is_none(),
+        "failed work-budget transfer must not restore entry past lowered max_bytes"
+    );
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+
+    // 2. Re-seed, take for rollback, then lower max_bytes before `return_unmutated`:
+    //    rollback must respect the lowered byte ceiling and release all retained credit.
+    cache.set_max_bytes(DEFAULT_CACHE_BYTES);
+    let r2 = crate::materialize_incremental(
+        &store,
+        &profile,
+        &extras,
+        crate::Incremental {
+            since: None,
+            cache: Some(&cache),
+        },
+        &opts,
+    )
+    .unwrap();
+    let receipt = r2.receipt.unwrap();
+    let c2 = receipt.commit.seq;
+    let snap2 = store.snapshot();
+    let want2 = Want {
+        dataset_id: store.dataset_id(),
+        branch_id: store.branch_id(),
+        since: c2,
+        generation: &snap2.generation,
+        digest,
+        inputs: &inputs,
+        witnesses: None,
+    };
+    let work_budget = Budget::new(None);
+    let Taken::Kept(taken) = cache.take_for(&work_budget, &want2, true) else {
+        panic!("expected cached closure");
+    };
+    cache.set_max_bytes(0);
+    return_unmutated(Some(&cache), *taken);
+    assert!(
+        cache.kept().is_none(),
+        "return_unmutated must not restore entry past lowered max_bytes"
+    );
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+
+    // 3. SHACL rollback (`restore_shacl`) also enforces lowered max_bytes.
+    cache.set_max_bytes(DEFAULT_CACHE_BYTES);
+    let before = store.snapshot();
+    assert!(keep_shacl(
+        &store,
+        Some(&cache),
+        &receipt,
+        &before,
+        &before,
+        digest,
+        &inputs,
+        ShaclState::Blocked("blocked".into()),
+    ));
+    assert!(cache.has_shacl_entry());
+    let taken_shacl = {
+        let mut slot = cache.kept.lock();
+        TakenShacl {
+            slot_generation: slot.generation,
+            entry: slot.shacl.take().expect("shacl entry"),
+        }
+    };
+    cache.set_max_bytes(0);
+    restore_shacl(Some(&cache), taken_shacl);
+    assert!(
+        !cache.has_shacl_entry(),
+        "restore_shacl must not restore entry past lowered max_bytes"
+    );
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+}
+
+#[test]
+fn cache_admission_accounts_for_graph_iri_metadata_and_shacl_blocked() {
+    use sparkles_core::sparql::pool::QueryPool;
+    use sparkles_core::store::StoreOptions;
+
+    let store = Store::in_memory(StoreOptions::default());
+    let huge_iri = format!("http://example.org/graph/{}", "x".repeat(16 * 1024));
+    sparkles_core::sparql::update::update(
+        &store,
+        &format!(
+            "INSERT DATA {{ GRAPH <{huge_iri}> {{ \
+             <urn:B> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:A> . \
+             <urn:x> a <urn:B> . }} }}"
+        ),
+        &Default::default(),
+    )
+    .unwrap();
+
+    let pool = QueryPool::with_retained_capacity(8 << 20, 512 << 10).unwrap();
+    let inputs = crate::Inputs {
+        data_graphs: vec![GraphRef::Named(huge_iri.clone())],
+        ..Default::default()
+    };
+    let opts = crate::ReasonOptions {
+        inputs,
+        ..Default::default()
+    };
+
+    // First measure closure-only heap bytes on an accepted run so we can pick a ceiling
+    // between closure heap and closure + metadata bytes.
+    let probe_cache = Cache::default().with_retained_parent(Some(pool.retained_parent()));
+    let probe_rep = crate::materialize_incremental(
+        &store,
+        &crate::Profile::RdfsSimple,
+        &crate::Extras::default(),
+        crate::Incremental {
+            since: None,
+            cache: Some(&probe_cache),
+        },
+        &opts,
+    )
+    .unwrap();
+    let receipt = probe_rep.receipt.unwrap();
+    let (closure_only, total_retained) = {
+        let slot = probe_cache.kept.lock();
+        let kept = slot.kept.as_ref().expect("seeded closure");
+        (
+            kept.closure.heap_bytes() + kept.generalized_held.bytes(),
+            kept.retained_bytes(),
+        )
+    };
+    assert!(
+        total_retained >= closure_only + 16 * 1024,
+        "retained_bytes ({total_retained}) must include large graph IRI metadata beyond closure_only ({closure_only})"
+    );
+    assert!(
+        pool.domain_stats().retained_reserved >= total_retained as u64,
+        "retained pool must charge owned metadata bytes"
+    );
+    probe_cache.clear();
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+
+    // A ceiling above closure_only but below closure_only + metadata must decline retention.
+    let tight_cap = total_retained - 1;
+    let tight_cache = Cache::default()
+        .with_max_bytes(tight_cap)
+        .with_retained_parent(Some(pool.retained_parent()));
+    crate::materialize_incremental(
+        &store,
+        &crate::Profile::RdfsSimple,
+        &crate::Extras::default(),
+        crate::Incremental {
+            since: None,
+            cache: Some(&tight_cache),
+        },
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        tight_cache.kept().is_none(),
+        "ceiling below closure + graph IRI metadata must decline retention"
+    );
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+
+    // `ShaclState::Blocked` must be rejected under a zero-byte ceiling and when its
+    // metadata exceeds max_bytes, and charged when admitted.
+    let snap = store.snapshot();
+    let graph_refs = vec![GraphRef::Named(huge_iri)];
+    let zero_cache = Cache::default()
+        .with_max_bytes(0)
+        .with_retained_parent(Some(pool.retained_parent()));
+    assert!(!keep_shacl(
+        &store,
+        Some(&zero_cache),
+        &receipt,
+        &snap,
+        &snap,
+        42,
+        &graph_refs,
+        ShaclState::Blocked("cannot maintain".into()),
+    ));
+    assert!(!zero_cache.has_shacl_entry());
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+
+    let small_cache = Cache::default()
+        .with_max_bytes(1024)
+        .with_retained_parent(Some(pool.retained_parent()));
+    assert!(!keep_shacl(
+        &store,
+        Some(&small_cache),
+        &receipt,
+        &snap,
+        &snap,
+        42,
+        &graph_refs,
+        ShaclState::Blocked("cannot maintain".into()),
+    ));
+    assert!(!small_cache.has_shacl_entry());
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+
+    let roomy_cache = Cache::default().with_retained_parent(Some(pool.retained_parent()));
+    assert!(keep_shacl(
+        &store,
+        Some(&roomy_cache),
+        &receipt,
+        &snap,
+        &snap,
+        42,
+        &graph_refs,
+        ShaclState::Blocked("cannot maintain".into()),
+    ));
+    assert!(roomy_cache.has_shacl_entry());
+    assert!(pool.domain_stats().retained_reserved >= 16 * 1024);
+    roomy_cache.clear();
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+}

@@ -112,6 +112,25 @@ impl RPat {
         v(self.s) * 3 + v(self.o) * 3 + v(self.p) * 2 + g
     }
 
+    /// Check whether `q` matches all constant positions of `self` without mutating a binding
+    /// vector (fast rejection before allocating lazy traversal scratch).
+    fn matches_consts(&self, q: &[Id; 4]) -> bool {
+        let ok = |r: R, x: Id| match r {
+            R::Never => false,
+            R::Id(c) => c == x,
+            R::Var(_) => true,
+        };
+        ok(self.s, q[0])
+            && ok(self.p, q[1])
+            && ok(self.o, q[2])
+            && match self.g {
+                RG::Never => false,
+                RG::Default | RG::Union => q[3] == Id::DEFAULT_GRAPH,
+                RG::Id(g) => q[3] == g,
+                RG::Var(_) => q[3] != Id::DEFAULT_GRAPH,
+            }
+    }
+
     /// Bind quad `q` into `b`; `false` when it does not match.
     fn bind(&self, q: &[Id; 4], b: &mut [Id]) -> bool {
         let mut one = |r: R, x: Id| -> bool {
@@ -903,18 +922,66 @@ impl Bgp {
             scratch,
         };
         let n = rps.len();
+        let b_bytes = (self.slots.saturating_mul(std::mem::size_of::<Id>())) as u64;
+        let rest_len = n.saturating_sub(1);
+        let rest_bytes = (rest_len.saturating_mul(std::mem::size_of::<usize>())) as u64;
+        let mut b: Vec<Id> = Vec::new();
+        let mut b_charged = false;
+        let mut rest: Vec<usize> = Vec::new();
+        let mut rest_charged = false;
+        let mut pivot_steps: u64 = 0;
         for (i, rp) in rps.iter().enumerate() {
-            let mut rest: Vec<usize> = (0..n).filter(|&j| j != i).collect();
+            p.tick()?;
+            let mut rest_ready = false;
             for &(t, w) in &changed {
-                let mut b = vec![Id::UNDEF; self.slots];
+                pivot_steps = pivot_steps.wrapping_add(1);
+                if pivot_steps.is_multiple_of(1024) {
+                    p.check_control()?;
+                }
+                if !join.scratch.step() {
+                    return Ok(None);
+                }
                 let q = [t[0], t[1], t[2], Id::DEFAULT_GRAPH];
+                if !rp.matches_consts(&q) {
+                    continue;
+                }
+                if !b_charged && b_bytes > 0 {
+                    if !join.scratch.charge(b_bytes)? {
+                        return Ok(None);
+                    }
+                    b.reserve_exact(self.slots);
+                    b.resize(self.slots, Id::UNDEF);
+                    b_charged = true;
+                } else {
+                    b.fill(Id::UNDEF);
+                }
                 if !rp.bind(&q, &mut b) {
                     continue;
+                }
+                if !rest_ready {
+                    if !rest_charged && rest_bytes > 0 {
+                        if !join.scratch.charge(rest_bytes)? {
+                            return Ok(None);
+                        }
+                        rest.reserve_exact(rest_len);
+                        rest_charged = true;
+                    }
+                    rest.clear();
+                    rest.extend((0..n).filter(|&j| j != i));
+                    rest_ready = true;
                 }
                 if !join.extend(p, i, &mut rest, &b, w)? {
                     return Ok(None);
                 }
             }
+        }
+        drop(rest);
+        if rest_charged {
+            join.scratch.shrink(rest_bytes);
+        }
+        drop(b);
+        if b_charged {
+            join.scratch.shrink(b_bytes);
         }
         let BoundedMergedJoin { out, scratch, .. } = join;
         Ok(Some((
