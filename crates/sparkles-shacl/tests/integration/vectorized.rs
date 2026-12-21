@@ -1046,11 +1046,11 @@ fn batched_select_with_sh_values_and_default_value_still_evaluates_expressions()
 
         let opts = ValidateOptions {
             parallel: false,
-            max_expr_nodes: 0,
+            max_expr_work: 0,
             ..Default::default()
         };
         let err = validate(&snap, &shapes, &opts)
-            .expect_err("sh:values/sh:defaultValue must still be evaluated under max_expr_nodes=0");
+            .expect_err("sh:values/sh:defaultValue must still be evaluated under max_expr_work=0");
         assert!(
             matches!(
                 err.downcast_ref::<sparkles_core::Error>(),
@@ -1215,7 +1215,7 @@ fn max_results_preserves_scalar_error_precedence_over_sparql_failure() {
 fn deep_property_chain_discovery_is_iterative_and_polled_on_bounded_stack() {
     // Reproducer from Sol r2 P1: a pathless root with two targetNode focuses, a deep
     // chain of distinct pathless sh:property children (no SPARQL), and an sh:node whose
-    // sh:defaultValue triggers BudgetKind::ValidationWork under max_expr_nodes = 0.
+    // sh:defaultValue triggers BudgetKind::ValidationWork under max_expr_work = 0.
     let store = Store::in_memory(StoreOptions::default());
     let snap = store.snapshot();
 
@@ -1251,7 +1251,7 @@ fn deep_property_chain_discovery_is_iterative_and_polled_on_bounded_stack() {
                 &shapes_c,
                 &ValidateOptions {
                     parallel: false,
-                    max_expr_nodes: 0,
+                    max_expr_work: 0,
                     ..Default::default()
                 },
             )

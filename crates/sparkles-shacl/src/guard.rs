@@ -57,14 +57,17 @@ use std::time::Instant;
 /// A shapes file copied into the database directory.
 pub const SHAPES_FILE: &str = sparkles_core::guard::config::SHACL_SHAPES_FILE;
 
-/// Write-time SHACL validation of one dataset (`validation.json`, format 2 with
-/// `"language": "shacl"`; format 1 files, without `language`, are read too).
+/// The `format` of a SHACL `validation.json`.
+pub const CONFIG_FORMAT: u32 = 1;
+
+/// Write-time SHACL validation of one dataset (`validation.json`, format 1 with
+/// `"language": "shacl"`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ValidationConfig {
-    #[serde(default = "one")]
+    #[serde(default = "current_format")]
     pub format: u32,
-    /// format 2: `shacl` (format 1 files have none)
+    /// `shacl`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<GuardLanguage>,
     pub mode: GuardMode,
@@ -86,8 +89,8 @@ pub struct ValidationConfig {
     pub updated: Option<String>,
 }
 
-fn one() -> u32 {
-    1
+fn current_format() -> u32 {
+    CONFIG_FORMAT
 }
 fn violation() -> Severity {
     Severity::Violation
@@ -127,16 +130,19 @@ pub struct ShapesSource {
 impl ValidationConfig {
     /// Check the fields (not the shapes).
     pub fn check(&self) -> Result<()> {
-        if !(1..=2).contains(&self.format) {
-            bail!("unknown validation.json format {}", self.format);
-        }
-        if let Some(l) = self.language
-            && l != GuardLanguage::Shacl
-        {
+        if self.format != CONFIG_FORMAT {
             bail!(
+                "unknown validation.json format {} (expected {CONFIG_FORMAT})",
+                self.format
+            );
+        }
+        match self.language {
+            Some(GuardLanguage::Shacl) => {}
+            Some(l) => bail!(
                 "this is a configuration for write-time {} validation, not SHACL",
                 l.title()
-            );
+            ),
+            None => bail!("validation.json requires \"language\": \"shacl\""),
         }
         if !(self.timeout_seconds.is_finite() && self.timeout_seconds > 0.0) {
             bail!("timeoutSeconds must be a positive number");
@@ -481,8 +487,8 @@ impl ShaclEngine {
         let Some(mut vo) = self.cfg.validate_options(snap) else {
             return Ok(None);
         };
-        vo.cancel = o.cancel.clone();
-        vo.cancellation = o.cancellation.clone();
+        vo.cancellation =
+            crate::validate::merge_cancellation(o.cancel.as_ref(), o.cancellation.as_ref());
         vo.deadline = o.deadline;
         let (data, ids) = match other {
             Some(other) => DataGraph::new_reusing(
@@ -638,8 +644,10 @@ impl ShaclEngine {
         let tuning = *self.tuning.read();
         let controls = ValidateOptions {
             deadline: Some(deadline),
-            cancel: c.opts.cancel.clone(),
-            cancellation: c.opts.cancellation.clone(),
+            cancellation: crate::validate::merge_cancellation(
+                c.opts.cancel.as_ref(),
+                c.opts.cancellation.as_ref(),
+            ),
             ..Default::default()
         };
         let mut extra;
@@ -1011,8 +1019,10 @@ impl GuardEngine for ShaclEngine {
             && let Some(mut options) = self.cfg.validate_options(&c.view)
         {
             options.deadline = Some(deadline);
-            options.cancel = c.opts.cancel.clone();
-            options.cancellation = c.opts.cancellation.clone();
+            options.cancellation = crate::validate::merge_cancellation(
+                c.opts.cancel.as_ref(),
+                c.opts.cancellation.as_ref(),
+            );
             options.max_results = Some(ctx.limit(c.opts));
             options.parallel = false;
             let shapes = &new_loaded.as_ref().unwrap_or(loaded).shapes;
@@ -1530,7 +1540,7 @@ fn prepare(
     cfg.check()?;
     let (shapes, file_shapes) = load_shapes(&cfg, root, snap)?;
     let loaded = Loaded::new(shapes);
-    cfg.format = 2;
+    cfg.format = CONFIG_FORMAT;
     cfg.language = Some(GuardLanguage::Shacl);
     if establish {
         cfg.updated = Some(sparkles_core::guard::config::now_rfc3339());

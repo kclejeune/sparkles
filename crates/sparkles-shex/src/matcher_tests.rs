@@ -1096,7 +1096,7 @@ fn mid_flow_cancellation_and_deadline_propagate_promptly() {
         Tri::from(tc.0 < 32 && v.0 <= 31 || tc.0 >= 32)
     };
     let limits = Limits {
-        cancel: Some(cancel),
+        cancellation: Some(sparkles_core::task::Cancellation::from_flags([cancel])),
         ..Default::default()
     };
     let mut budget = Budget::new(Some(100));

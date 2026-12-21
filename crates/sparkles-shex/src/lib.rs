@@ -522,8 +522,10 @@ pub struct ValidateOptions {
     pub timeout: Option<Duration>,
     /// Absolute bound shared with an enclosing operation, without phase renewal.
     pub deadline: Option<std::time::Instant>,
-    /// Additional cancellation sources, checked with the existing single flag.
+    /// Cancellation sources for this validation.
     pub cancellation: Option<sparkles_core::task::Cancellation>,
+    /// Legacy single-flag cancellation source; prefer [`ValidateOptions::cancellation`].
+    #[deprecated(note = "use cancellation instead")]
     pub cancel: Option<Arc<AtomicBool>>,
     /// Stop with [`TooManyResults`] once the result map would hold more results.
     pub max_results: Option<usize>,
@@ -551,6 +553,7 @@ pub const DEFAULT_MAX_PAIRS: usize = 10_000_000;
 pub const DEFAULT_MAX_PARTITIONS: u64 = 100_000;
 
 impl Default for ValidateOptions {
+    #[allow(deprecated)]
     fn default() -> Self {
         ValidateOptions {
             data_graph: None,
@@ -569,6 +572,19 @@ impl Default for ValidateOptions {
             semact_trace: false,
             selector_query: None,
         }
+    }
+}
+
+pub(crate) fn merge_cancellation(
+    cancel: Option<&Arc<AtomicBool>>,
+    cancellation: Option<&sparkles_core::task::Cancellation>,
+) -> Option<sparkles_core::task::Cancellation> {
+    let flag = cancel.map(|c| sparkles_core::task::Cancellation::from_flags([Arc::clone(c)]));
+    match (flag, cancellation) {
+        (Some(a), Some(b)) => Some(a.combine(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
     }
 }
 

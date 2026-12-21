@@ -18,8 +18,8 @@ fn configured(grouped: bool) -> (tempfile::TempDir, Store, Arc<ShaclGuard>) {
     )
     .unwrap();
     let cfg = ValidationConfig {
-        format: 1,
-        language: None,
+        format: CONFIG_FORMAT,
+        language: Some(GuardLanguage::Shacl),
         mode: GuardMode::Reject,
         shapes: ShapesSource {
             inline: Some(

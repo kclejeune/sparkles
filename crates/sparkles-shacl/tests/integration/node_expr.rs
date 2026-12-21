@@ -296,7 +296,7 @@ fn a_large_read_is_not_charged_to_the_budget() {
         .unwrap();
     let opts = ValidateOptions {
         parallel: false,
-        max_expr_nodes: 1_000,
+        max_expr_work: 1_000,
         ..ValidateOptions::default()
     };
     let shapes_with = |values: &str| {

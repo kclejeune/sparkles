@@ -9,7 +9,6 @@ use sparkles_core::id::{Id, Tag};
 use sparkles_core::index::Perm;
 use sparkles_core::store::Chunk;
 use sparkles_core::view_contract::budget::budget_error;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// One allowance is shared by all paths, shapes and both snapshots. Every scanned
@@ -60,15 +59,11 @@ impl<'a> Work<'a> {
     }
 }
 
+#[allow(deprecated)]
 pub(super) fn check_controls(opts: &ValidateOptions, deadline: Option<Instant>) -> Result<()> {
-    if opts
-        .cancel
-        .as_ref()
-        .is_some_and(|c| c.load(Ordering::Relaxed))
+    if let Some(c) =
+        crate::validate::merge_cancellation(opts.cancel.as_ref(), opts.cancellation.as_ref())
     {
-        return Err(Error::Cancelled);
-    }
-    if let Some(c) = &opts.cancellation {
         c.check()?;
     }
     crate::data::check_deadline(deadline)
@@ -545,7 +540,7 @@ mod tests {
     use sparkles_core::io::Source;
     use sparkles_core::store::{Store, StoreOptions};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     fn data(text: &str, opts: &ValidateOptions) -> DataGraph {

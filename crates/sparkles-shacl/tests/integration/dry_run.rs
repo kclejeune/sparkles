@@ -24,8 +24,8 @@ const P: &str = "PREFIX ex: <http://ex.org/> ";
 
 fn cfg(mode: GuardMode, grandfather: bool) -> ValidationConfig {
     ValidationConfig {
-        format: 1,
-        language: None,
+        format: guard::CONFIG_FORMAT,
+        language: Some(sparkles_core::guard::GuardLanguage::Shacl),
         mode,
         shapes: ShapesSource {
             graphs: Some(vec!["urn:shapes".into()]),

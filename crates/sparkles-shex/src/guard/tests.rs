@@ -131,9 +131,9 @@ fn install_uses_held_writer_head_metadata() {
 #[test]
 fn configuration_fields() {
     let c = config(serde_json::json!({
-        "format": 2, "language": "shex", "mode": "reject",
+        "format": CONFIG_FORMAT, "language": "shex", "mode": "reject",
         "schema": {"file": "validation-schema.shex", "format": "shexc",
-                   "source": "/abs/s.shex", "sha256": "00"},
+                   "source": "/abs/s.shex", "sha256": "00", "copySha256": "00"},
         "shapeMap": "{FOCUS a <http://ex.org/Person>}@<http://ex.org/Person>",
     }))
     .unwrap();
@@ -163,7 +163,7 @@ fn configuration_fields() {
 #[test]
 fn rejected_configurations() {
     let base = || {
-        serde_json::json!({"format": 2, "language": "shex", "mode": "reject",
+        serde_json::json!({"format": CONFIG_FORMAT, "language": "shex", "mode": "reject",
             "schema": {"inline": "<http://ex.org/S> {}"}, "shapeMap": "<http://ex.org/a>@START"})
     };
     let with = |k: &str, v: serde_json::Value| {
@@ -172,7 +172,9 @@ fn rejected_configurations() {
         config(j)
     };
     assert!(config(base()).is_ok());
-    assert!(with("format", 1.into()).is_err());
+    for bad in [0, 2, 3, 4] {
+        assert!(with("format", bad.into()).is_err(), "format {bad}");
+    }
     assert!(with("language", "shacl".into()).is_err());
     // no severities in ShEx
     assert!(with("threshold", "warning".into()).is_err());
@@ -455,20 +457,6 @@ fn imports_are_resolved_once_and_the_copy_reinstalls() {
     assert!(exists(&copy, SHEX_SCHEMA_SHEXJ_FILE));
     let c = open(&copy);
     assert_eq!(install(&c).unwrap().unwrap().config().mode, GuardMode::Warn);
-    drop(c);
-    // Older imported-schema configurations keep the original source hash too.
-    let mut legacy = stored_config(&copy);
-    legacy["format"] = 2.into();
-    legacy["schema"]
-        .as_object_mut()
-        .unwrap()
-        .remove("copySha256");
-    std::fs::write(copy.join(CONFIG_FILE), serde_json::to_vec(&legacy).unwrap()).unwrap();
-    let c = open(&copy);
-    let guard = install(&c).unwrap().unwrap();
-    assert!(guard.status().last_full_millis.is_some());
-    assert_eq!(guard.status().baseline.unwrap().blocking, 0);
-    assert_eq!(guard.config().schema.prefixes["ex"], "http://ex.org/");
 }
 
 #[test]
@@ -821,20 +809,6 @@ fn shexr_schemas_are_copied_as_shexj() {
     let e = set_config(&s, Some(c), &NoImports).err().unwrap();
     assert!(format!("{e:#}").contains("sx:Schema"), "{e:#}");
     assert_eq!(stored_config(&root)["schema"]["format"], "shexj");
-    drop(s);
-    // Legacy ShExR copies must not compare their ShExJ bytes with the Turtle hash.
-    let mut legacy = stored_config(&root);
-    legacy["format"] = 2.into();
-    legacy["schema"]
-        .as_object_mut()
-        .unwrap()
-        .remove("copySha256");
-    std::fs::write(root.join(CONFIG_FILE), serde_json::to_vec(&legacy).unwrap()).unwrap();
-    let s = open(&root);
-    let guard = install(&s).unwrap().unwrap();
-    assert!(guard.status().last_full_millis.is_some());
-    assert_eq!(guard.status().baseline.unwrap().blocking, 0);
-    assert_eq!(guard.config().schema.prefixes["ex"], "http://ex.org/");
 }
 
 /// SPARQL selectors, which every validated write would run, are refused when the
@@ -1736,145 +1710,6 @@ fn inline_schema_replacement_recomputes_copy_digest_and_keeps_relative_base() {
     }
 }
 
-/// Legacy parse errors and an exhausted validation budget fail closed without
-/// changing the saved configuration, status or typing.
-#[test]
-fn legacy_schema_copy_install_errors_preserve_saved_files() {
-    for malformed in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("db");
-        let s = loaded(&root);
-        let (g, _) = installed(set_config(&s, Some(cfg("warn", SCHEMA, MAP)), &NoImports).unwrap());
-        drop(g);
-        drop(s);
-        let mut config = stored_config(&root);
-        config["format"] = 2.into();
-        config["schema"]
-            .as_object_mut()
-            .unwrap()
-            .remove("copySha256");
-        if malformed {
-            std::fs::write(root.join(SHEX_SCHEMA_SHEXC_FILE), "not a schema").unwrap();
-        } else {
-            config["timeoutSeconds"] = 1e-300.into();
-        }
-        std::fs::write(root.join(CONFIG_FILE), serde_json::to_vec(&config).unwrap()).unwrap();
-        let files = [
-            CONFIG_FILE,
-            STATUS_FILE,
-            TYPING_FILE,
-            SHEX_SCHEMA_SHEXC_FILE,
-        ];
-        let before: Vec<_> = files
-            .iter()
-            .map(|file| std::fs::read(root.join(file)).unwrap())
-            .collect();
-        let s = open(&root);
-        let error = install(&s).err().expect("legacy install must fail");
-        if !malformed {
-            assert!(
-                matches!(error.downcast_ref::<Error>(), Some(Error::Timeout)),
-                "{error:#}"
-            );
-        }
-        assert!(s.guard().is_none() && s.guard_required());
-        for (file, bytes) in files.iter().zip(before) {
-            assert_eq!(std::fs::read(root.join(file)).unwrap(), bytes, "{file}");
-        }
-    }
-}
-
-/// Legacy copies have no digest of their stored bytes. Even a status file whose
-/// configuration hash matches must not supply their baseline or cached typing.
-#[test]
-fn legacy_schema_copy_rebuilds_baseline_and_typing_before_install() {
-    let n = 20;
-    for (mode, policy) in [
-        ("warn", BaselinePolicy::Strict),
-        ("reject", BaselinePolicy::Strict),
-        ("reject", BaselinePolicy::Grandfather),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("db");
-        let s = open(&root);
-        s.load(&[Source::from_bytes(
-            ring(n).into_bytes(),
-            RdfFormat::Turtle,
-            None,
-        )])
-        .unwrap();
-        let mut config = cfg(mode, SCHEMA, MAP);
-        config.baseline = policy;
-        let (g, _) = installed(set_config(&s, Some(config), &NoImports).unwrap());
-        let old_baseline = g.status().baseline.unwrap();
-        assert_eq!(old_baseline.blocking, 0);
-        let head = s.head_commit().seq;
-        drop(g);
-        drop(s);
-        assert!(exists(&root, TYPING_FILE));
-        let mut config = stored_config(&root);
-        config["format"] = 2.into();
-        config["schema"]
-            .as_object_mut()
-            .unwrap()
-            .remove("copySha256");
-        let config = serde_json::to_vec_pretty(&config).unwrap();
-        std::fs::write(root.join(CONFIG_FILE), &config).unwrap();
-        StatusFile::of(&old_baseline, &sha256_hex(&config))
-            .write(&root)
-            .unwrap();
-        // Pair numbering is unchanged, but every string name now fails.
-        std::fs::write(
-            root.join(SHEX_SCHEMA_SHEXC_FILE),
-            SCHEMA.replace("xsd:string", "xsd:boolean"),
-        )
-        .unwrap();
-        let s = open(&root);
-        let g = install(&s).unwrap().unwrap();
-        let baseline = g.status().baseline.unwrap();
-        assert_eq!(
-            (baseline.commit, baseline.blocking, baseline.total),
-            (head, n, n)
-        );
-        assert_eq!(typing_commit(&g), Some(head));
-        assert!(g.status().last_full_millis.is_some());
-        let model = g.model();
-        assert_eq!(nonconformant(&verdicts(&g, &s.snapshot())).len() as u64, n);
-        assert!(
-            g.typing()
-                .lock()
-                .as_ref()
-                .unwrap()
-                .values
-                .iter()
-                .any(|((_, pair), verdict)| {
-                    model.schema.ir().pairs[pair.index()].label.is_some() && !verdict.holds()
-                })
-        );
-        // An invalid existing association remains in strict mode, while grandfather
-        // mode and warn mode allow a write that introduces no new failure.
-        let result = upd(&s, "INSERT DATA { ex:p0 foaf:age 20 }");
-        if mode == "reject" && policy == BaselinePolicy::Strict {
-            assert!(matches!(result, Err(Error::Rejected(_))), "{result:?}");
-        } else {
-            assert_eq!(summary(&result.unwrap()).blocking, n);
-        }
-        assert_eq!(stored_config(&root)["format"], 2);
-        // Saving a legacy configuration fully validates and upgrades it, preserving
-        // source provenance even though the copy has changed.
-        let mut config = g.config().clone();
-        config.mode = GuardMode::Warn;
-        let (g, sum) = installed(set_config(&s, Some(config), &NoImports).unwrap());
-        assert_eq!(sum.blocking, n);
-        assert_eq!(g.config().format, CONFIG_FORMAT);
-        assert_eq!(
-            g.config().schema.sha256.as_deref(),
-            Some(sha256_hex(SCHEMA.as_bytes()).as_str())
-        );
-        assert_ne!(g.config().schema.copy_sha256, g.config().schema.sha256);
-    }
-}
-
 /// A typing file of a version this build does not read is discarded, and the typing is
 /// rebuilt, even when the file is intact.
 #[test]
@@ -2135,17 +1970,7 @@ fn bulk_schema_preview_preserves_the_committed_grandfather_baseline() {
     }
 }
 
-/// Rewrite a stored copied-schema configuration as format 2 without a copy digest.
-fn make_legacy(root: &Path) {
-    let mut legacy = stored_config(root);
-    legacy["format"] = 2.into();
-    legacy["schema"]
-        .as_object_mut()
-        .unwrap()
-        .remove("copySha256");
-    std::fs::write(root.join(CONFIG_FILE), serde_json::to_vec(&legacy).unwrap()).unwrap();
-}
-
+/// A reused copy is checked against the stored configuration. A caller cannot
 /// The settings a client sends back to keep the stored source: the stored
 /// configuration, a changed report limit, and `format` as the caller chose it (`None`
 /// removes it, so the current format applies as the HTTP handler fills it).
@@ -2157,42 +1982,10 @@ fn kept(g: &ShexGuard, format: Option<u32>) -> ShexValidationConfig {
     serde_json::from_value(j).unwrap()
 }
 
-/// A legacy configuration can be saved again by keeping its source, with or
-/// without `format`, and is then written as format 3 with a verified copy digest.
-#[test]
-fn legacy_schema_copy_is_upgraded_when_its_source_is_kept() {
-    for format in [None, Some(2)] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("db");
-        let s = loaded(&root);
-        let (g, _) = installed(set_config(&s, Some(cfg("warn", SCHEMA, MAP)), &NoImports).unwrap());
-        drop(g);
-        drop(s);
-        make_legacy(&root);
-        let s = open(&root);
-        let g = install(&s).unwrap().unwrap();
-        let (g, _) = installed(set_config(&s, Some(kept(&g, format)), &NoImports).unwrap());
-        let stored = stored_config(&root);
-        assert_eq!(stored["format"], CONFIG_FORMAT, "{format:?}");
-        assert_eq!(stored["reportLimit"], 50);
-        let copy = std::fs::read(root.join(SHEX_SCHEMA_SHEXC_FILE)).unwrap();
-        assert_eq!(stored["schema"]["copySha256"], sha256_hex(&copy));
-        assert_eq!(
-            g.config().schema.copy_sha256.as_deref(),
-            Some(sha256_hex(&copy).as_str())
-        );
-        drop(g);
-        drop(s);
-        let s = open(&root);
-        install(&s).unwrap().unwrap();
-    }
-}
-
-/// A reused copy is checked against the stored configuration. A caller cannot
-/// pass a tampered copy by supplying its digest or by claiming format 2.
+/// pass a tampered copy by supplying its digest or by claiming another format version.
 #[test]
 fn reused_schema_copy_is_verified_against_the_stored_configuration() {
-    for bypass in ["tampered digest", "format 2"] {
+    for bypass in ["tampered digest", "retired format"] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let s = loaded(&root);
@@ -2209,8 +2002,13 @@ fn reused_schema_copy_is_verified_against_the_stored_configuration() {
         }
         let before = std::fs::read(root.join(CONFIG_FILE)).unwrap();
         let error = set_config(&s, Some(c), &NoImports).err().expect(bypass);
+        let expected = if bypass == "tampered digest" {
+            "schema.copySha256"
+        } else {
+            "validation.json format"
+        };
         assert!(
-            format!("{error:#}").contains("schema.copySha256"),
+            format!("{error:#}").contains(expected),
             "{bypass}: {error:#}"
         );
         assert_eq!(std::fs::read(root.join(CONFIG_FILE)).unwrap(), before);
@@ -2252,7 +2050,7 @@ fn graph_and_file_schema_resolve_both_directions_and_keep_the_import_copy() {
     };
     installed(set_config(&store, Some(config.clone()), &resolver).unwrap());
     let file = stored_config(&root);
-    assert_eq!(file["format"], 4);
+    assert_eq!(file["format"], CONFIG_FORMAT);
     let copy = std::fs::read_to_string(root.join(SHEX_SCHEMA_SHEXJ_FILE)).unwrap();
     assert!(copy.contains("urn:Imported") && !copy.contains("imports"));
     assert!(!copy.contains(r#""id":"urn:G""#));

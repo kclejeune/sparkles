@@ -1304,20 +1304,12 @@ fn neigh_cache_cap(opts: &crate::ValidateOptions) -> u64 {
 #[derive(Clone, Default)]
 pub struct Limits {
     pub deadline: Option<Instant>,
-    pub cancel: Option<Arc<AtomicBool>>,
     pub cancellation: Option<sparkles_core::task::Cancellation>,
 }
 
 impl Limits {
     /// [`sparkles_core::Error::Cancelled`] or [`sparkles_core::Error::Timeout`] once due.
     pub fn check(&self) -> sparkles_core::Result<()> {
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(|c| c.load(Ordering::Relaxed))
-        {
-            return Err(sparkles_core::Error::Cancelled);
-        }
         if let Some(cancellation) = &self.cancellation {
             cancellation.check()?;
         }
@@ -1442,8 +1434,11 @@ impl<'a> Env<'a> {
                     .into_iter()
                     .chain(opts.timeout.map(|t| Instant::now() + t))
                     .min(),
-                cancel: opts.cancel.clone(),
-                cancellation: opts.cancellation.clone(),
+                #[allow(deprecated)]
+                cancellation: crate::merge_cancellation(
+                    opts.cancel.as_ref(),
+                    opts.cancellation.as_ref(),
+                ),
             },
             parallel: opts.parallel,
             pool: opts.pool.clone(),
@@ -3062,7 +3057,9 @@ mod tests {
             assert_eq!(SINGLE_READ_PEAK.replace(0), 0);
 
             let cancel = Arc::new(AtomicBool::new(false));
-            env.limits.cancel = Some(cancel.clone());
+            env.limits.cancellation = Some(sparkles_core::task::Cancellation::from_flags([
+                cancel.clone()
+            ]));
             let calls = AtomicU64::new(0);
             let fixed = |_, _| {
                 if calls.fetch_add(1, Ordering::Relaxed) == 1 {
@@ -3259,7 +3256,9 @@ mod tests {
                 "{error}"
             );
         }
-        env.limits.cancel = Some(Arc::new(AtomicBool::new(true)));
+        env.limits.cancellation = Some(sparkles_core::task::Cancellation::from_flags([Arc::new(
+            AtomicBool::new(true),
+        )]));
         let error = refine(&env, &mut typing, graph(0), None).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<sparkles_core::Error>(),

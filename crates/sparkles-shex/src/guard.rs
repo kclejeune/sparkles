@@ -1,6 +1,6 @@
 //! Write-time ShEx validation: a [`CommitGuard`] that validates the post-state of every
 //! commit against a schema and a query shape map, configured per dataset in
-//! `<db>/validation.json` (format 3, `"language": "shex"`).
+//! `<db>/validation.json` (format 1, `"language": "shex"`).
 //!
 //! The decisions are those of write-time SHACL validation (`sparkles_shacl::guard`):
 //!
@@ -77,15 +77,13 @@ use std::time::Instant;
 pub use sparkles_core::guard::config::{SHEX_SCHEMA_SHEXC_FILE, SHEX_SCHEMA_SHEXJ_FILE};
 
 /// The `format` of a ShEx `validation.json`.
-pub const CONFIG_FORMAT: u32 = 3;
-/// The configuration version that allows a schema in graphs and a copied file.
-pub const COMPOSED_CONFIG_FORMAT: u32 = 4;
+pub const CONFIG_FORMAT: u32 = 1;
 
 /// Largest file source or closed schema copy, before parsing or storing it.
 pub const MAX_SCHEMA_BYTES: usize = 16 << 20;
 const MAX_SCHEMA_GRAPH_TRIPLES: u64 = 100_000;
 
-/// Write-time ShEx validation of one dataset (`validation.json`, format 3; format 2 is also read).
+/// Write-time ShEx validation of one dataset (`validation.json`, format 1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShexValidationConfig {
@@ -149,7 +147,7 @@ pub struct SchemaSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     /// SHA-256 of the exact copied bytes, after imports and syntax conversion;
-    /// required for copied schemas stored in configuration format 3
+    /// required whenever `file` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_sha256: Option<String>,
     /// schema text given when setting the configuration (not stored in the file)
@@ -172,9 +170,9 @@ pub enum MapSource {
 impl ShexValidationConfig {
     /// Check the fields (not the schema or the shape map).
     pub fn check(&self) -> Result<()> {
-        if !(2..=COMPOSED_CONFIG_FORMAT).contains(&self.format) {
+        if self.format != CONFIG_FORMAT {
             bail!(
-                "a ShEx configuration is validation.json format 2, 3 or {COMPOSED_CONFIG_FORMAT}, not {}",
+                "a ShEx configuration is validation.json format {CONFIG_FORMAT}, not {}",
                 self.format
             );
         }
@@ -712,8 +710,7 @@ impl ShexEngine {
             exclude_graphs: graphs.exclude_graphs,
             timeout: None,
             deadline: o.deadline.into_iter().chain([deadline]).min(),
-            cancel: o.cancel.clone(),
-            cancellation: o.cancellation.clone(),
+            cancellation: crate::merge_cancellation(o.cancel.as_ref(), o.cancellation.as_ref()),
             only_nonconformant: true,
             // a guard never runs SERVICE
             selector_query: Some(sparkles_core::sparql::QueryOptions {
@@ -1771,11 +1768,11 @@ fn load_copy(cfg: &ShexValidationConfig, root: &Path) -> Result<SchemaCopy> {
         Some(expected) if sha256_hex(text.as_bytes()) != expected => bail!(
             "schema.copySha256 does not match {file}; restore the configured copy or set the schema again"
         ),
-        None if cfg.format >= 3 => bail!(
+        None => bail!(
             "schema.copySha256 is required for a copied schema in validation.json format {}",
             cfg.format
         ),
-        _ => {}
+        Some(_) => {}
     }
     let src = SchemaSource {
         format: Some(format.into()),
@@ -1825,12 +1822,6 @@ fn read_config_hashed(root: &Path) -> Result<Option<(ShexValidationConfig, Strin
     sparkles_core::formats::check_settings(CONFIG_FILE, &raw)?;
     let cfg: ShexValidationConfig = serde_json::from_value(raw)?;
     cfg.check()?;
-    if cfg.schema.graphs.is_some() && cfg.schema.file.is_some() {
-        anyhow::ensure!(
-            cfg.format == COMPOSED_CONFIG_FORMAT,
-            "a graph and file schema requires format {COMPOSED_CONFIG_FORMAT}"
-        );
-    }
     Ok(Some((cfg, sha256_hex(&bytes))))
 }
 
@@ -1844,7 +1835,6 @@ pub fn validate_staged(dir: &Path, snap: &Arc<Snapshot>) -> Result<Option<Arc<Sh
     if cfg.mode == GuardMode::Off {
         return Ok(None);
     }
-    let legacy_copy = cfg.schema.graphs.is_none() && cfg.schema.copy_sha256.is_none();
     let source = cfg
         .schema
         .file
@@ -1859,10 +1849,6 @@ pub fn validate_staged(dir: &Path, snap: &Arc<Snapshot>) -> Result<Option<Arc<Sh
         map,
         Some((dir.to_path_buf(), hash)),
     )?);
-    if legacy_copy {
-        let model = g.model();
-        g.validate_baseline(&model, snap)?;
-    }
     Ok(Some(g))
 }
 
@@ -1897,7 +1883,6 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
         return Ok(None);
     };
     let snap = Arc::new(txn.view());
-    let legacy_copy = cfg.schema.graphs.is_none() && cfg.schema.copy_sha256.is_none();
     let source = cfg
         .schema
         .file
@@ -1919,24 +1904,7 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
     let head_commit = store
         .commit(head)
         .context("cannot install ShEx validation: current commit metadata is unavailable")?;
-    if legacy_copy {
-        // Format 2 has only the original source's informational hash, which may
-        // legitimately differ from a converted or import-closed copy. Establish the
-        // current copy's state without trusting either persisted baseline or typing.
-        let model = g.model();
-        let (summary, typing) = g.validate_baseline(&model, &snap)?;
-        g.inner.set_exact(Some(Exact {
-            commit: head,
-            nonconformant: summary.blocking,
-            total: summary.total,
-        }));
-        g.inner
-            .set_baseline(Some(generic::baseline_of(&summary, head)));
-        if model.keeps_typing() {
-            *g.inner.engine().typing.lock() =
-                Some(Arc::new(HeadTyping::new(head, snap.generation.uid, typing)));
-        }
-    } else if let Some(b) = StatusFile::read(root, head, &hash) {
+    if let Some(b) = StatusFile::read(root, head, &hash) {
         g.inner.set_exact(Some(Exact {
             commit: head,
             nonconformant: b.blocking,
@@ -1961,9 +1929,7 @@ pub fn install(store: &Store) -> Result<Option<Arc<ShexGuard>>> {
 
 /// The configuration that verifies a reused schema copy. The copy is trusted only as
 /// the stored `validation.json` describes it, so its format and `copySha256` come from
-/// the stored file and the caller's values for them are ignored. A stored format 2
-/// copy without a digest is accepted as installation accepts it, and the new
-/// configuration then records the digest of that copy.
+/// the stored file and the caller's values for them are ignored.
 fn stored_copy_check(cfg: &ShexValidationConfig, root: &Path) -> Result<ShexValidationConfig> {
     let stored = read_config_hashed(root)?
         .map(|(c, _)| c)
@@ -2087,11 +2053,7 @@ fn prepare(
     };
     let loaded = load(&cfg, snap, file)?;
     let map = parse_map(&cfg.shape_map, &loaded.compiled)?;
-    cfg.format = if cfg.schema.graphs.is_some() && loaded.source.is_some() {
-        COMPOSED_CONFIG_FORMAT
-    } else {
-        CONFIG_FORMAT
-    };
+    cfg.format = CONFIG_FORMAT;
     if establish {
         cfg.updated = Some(sparkles_core::guard::config::now_rfc3339());
     }
