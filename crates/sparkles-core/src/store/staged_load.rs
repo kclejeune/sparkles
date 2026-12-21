@@ -355,13 +355,13 @@ fn stage_max() -> usize {
 /// At the merge peak, the staged and fresh rows coexist with one permutation
 /// of the fresh keys and the output of merging it with the head's inserts.
 /// This also covers growing the row vector and keeping two stages on rebase.
-fn stage_row_limit(head: &Snapshot) -> usize {
+fn stage_row_limit(head: &Snapshot, build: &crate::builder::BuildOptions) -> usize {
     #[cfg(test)]
     let allowance = STAGE_BYTES_FOR_TEST
         .get()
-        .unwrap_or_else(crate::builder::staged_load_bytes);
+        .unwrap_or_else(|| crate::builder::staged_load_bytes_for(build));
     #[cfg(not(test))]
-    let allowance = crate::builder::staged_load_bytes();
+    let allowance = crate::builder::staged_load_bytes_for(build);
     let old = head.delta.ins[Perm::Spo.index()].len();
     let per_row = 2 * size_of::<[Id; 4]>() + 2 * size_of::<Key>();
     // Smaller runs use persistent inserts. Only a run at least as large
@@ -739,7 +739,7 @@ impl Stage {
     ) -> Result<Option<Stage>> {
         // A concurrent commit can grow the existing side of the key merge.
         // Fall back before forking the new head or copying the staged rows.
-        if self.rows.len() > stage_row_limit(&head)
+        if self.rows.len() > stage_row_limit(&head, &store.opts.build)
             || head_bytes(&self.head)
                 .checked_add(head_bytes(&head))
                 .is_none_or(|n| n > self.head_room)
@@ -842,14 +842,13 @@ impl Store {
         let _rebuilding = compaction::Rebuilding::start(&self.compaction.rebuilding);
         // The fork, the merge and a concurrent rebase precede the reference
         // builder. Fall through to its streaming parser when staging cannot fit.
+        let stage_allowance = crate::builder::staged_load_bytes_for(&self.opts.build) as u64;
         let stage_grant = if let Some(pool) = self.bulk_pool() {
-            let bytes = (pool.capacity() / 4)
-                .min(crate::builder::staged_load_bytes() as u64)
-                .min(
-                    pool.capacity()
-                        .saturating_sub(pool.granted())
-                        .saturating_sub(128 << 20),
-                );
+            let bytes = (pool.capacity() / 4).min(stage_allowance).min(
+                pool.capacity()
+                    .saturating_sub(pool.granted())
+                    .saturating_sub(128 << 20),
+            );
             if bytes == 0 {
                 return Ok(None);
             }
@@ -864,9 +863,7 @@ impl Store {
             sources,
             captured,
             o,
-            stage_grant
-                .as_ref()
-                .map_or_else(|| crate::builder::staged_load_bytes() as u64, |g| g.bytes()),
+            stage_grant.as_ref().map_or(stage_allowance, |g| g.bytes()),
         )?
         else {
             return Ok(None);
@@ -924,7 +921,7 @@ impl Store {
         o: &crate::guard::WriteOptions,
         allowance: u64,
     ) -> std::result::Result<Option<Parsed>, SparqlLoadError> {
-        let max = stage_row_limit(&head);
+        let max = stage_row_limit(&head, &self.opts.build);
         let fork_bytes = head_bytes(&head);
         if max == 0 || allowance <= fork_bytes {
             return Ok(None);

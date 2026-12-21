@@ -537,15 +537,17 @@ pub(crate) fn change_log_bytes() -> usize {
 }
 
 /// Streaming compaction never allocates a bulk sort. Give its concurrent
-/// working sets the corresponding host-scaled phase allowance.
-pub(crate) fn merge_memory_bytes() -> u64 {
-    BuildPlan::new(&mut BuildOptions::default()).map_or(0, |plan| plan.share(1792) as u64)
+/// working sets the corresponding build-plan phase allowance, respecting any
+/// explicit [`BuildOptions::memory_budget`].
+pub(crate) fn merge_memory_bytes_for(opts: &BuildOptions) -> u64 {
+    BuildPlan::new(&mut opts.clone()).map_or(0, |plan| plan.share(1792) as u64)
 }
 
 /// Bound the simultaneous row and key buffers of an incremental merge by
-/// the same share as the reference build's in-memory sort.
-pub(crate) fn staged_load_bytes() -> usize {
-    BuildPlan::new(&mut BuildOptions::default()).map_or(0, |plan| plan.share(768))
+/// the same share as the reference build's in-memory sort, respecting any
+/// explicit [`BuildOptions::memory_budget`].
+pub(crate) fn staged_load_bytes_for(opts: &BuildOptions) -> usize {
+    BuildPlan::new(&mut opts.clone()).map_or(0, |plan| plan.share(768))
 }
 
 /// All parsers share one generation estimate. Count compressed batches

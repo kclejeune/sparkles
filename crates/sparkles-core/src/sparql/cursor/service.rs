@@ -45,9 +45,11 @@ use crate::sparql::exec::{
     fill_service_solution_row, map_service_columns, service_cache_spec, service_endpoint_url,
 };
 use crate::sparql::plan::{Kind, Node, PathEnd};
+use crate::sparql::query_memory::QueryMemoryLease;
 use crate::sparql::svccache::{Parts, Rows, ServiceKey, Slice};
 use crate::sparql::table::{Materialized, Table, VarId};
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -89,16 +91,26 @@ pub(crate) fn is_non_suppressible(err: &Error) -> bool {
         )
 }
 
-pub(super) struct Service {
+/// Output of eagerly collecting a `SERVICE` leaf through the unified streaming reader:
+/// either a fast-charged table (non-`SILENT`, cached, or empty) or a directly transferred
+/// `QueryMemoryLease` from `drain_silent` (avoiding double materialization).
+pub(in crate::sparql) enum EagerServiceOutput<'ctx> {
+    Fast(Table, Charge<'ctx>),
+    Lease(Table, QueryMemoryLease),
+}
+
+pub(super) struct Service<'a> {
     endpoint: PathEnd,
-    query: String,
+    query: Cow<'a, str>,
     silent: bool,
     cache: CacheMode,
     /// what the cached request keys its entry by (see [`ServiceKey`])
-    key: Option<ServiceKey>,
-    vars: Vec<VarId>,
+    key: Option<Cow<'a, ServiceKey>>,
+    vars: Cow<'a, [VarId]>,
     /// the names of `vars`, as the endpoint's solutions name their variables
     names: Vec<String>,
+    /// query-memory charge covering `names` when copied for eager collection
+    _plan_charge: Option<OwnedCharge>,
     /// the policy an in-process call runs under
     fallback: FallbackPolicy,
     /// whether the caller always drains to EOF (eager collection), so a cached copy is
@@ -268,7 +280,7 @@ thread_local! {
     static COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl Service {
+impl Service<'static> {
     pub(super) fn new(ctx: &Ctx, node: &Node, fallback: FallbackPolicy) -> Self {
         let Kind::Service {
             endpoint,
@@ -283,12 +295,13 @@ impl Service {
         };
         Self {
             endpoint: endpoint.clone(),
-            query: query.clone(),
+            query: Cow::Owned(query.clone()),
             silent: *silent,
             cache: *cache,
-            key: key.as_deref().cloned(),
-            vars: node.vars.clone(),
+            key: key.as_deref().cloned().map(Cow::Owned),
+            vars: Cow::Owned(node.vars.clone()),
             names: node.vars.iter().map(|v| ctx.var_name(*v)).collect(),
+            _plan_charge: None,
             fallback,
             drain_to_eof: false,
             opened: false,
@@ -298,6 +311,61 @@ impl Service {
             bnodes: FxHashMap::default(),
         }
     }
+}
+
+impl<'a> Service<'a> {
+    /// Construct a borrowing `Service` over `node` for eager collection, avoiding copies
+    /// of the query text, cache key, and variable list while pre-admitting copied
+    /// variable names on `shared` before allocating them.
+    fn new_borrowed(
+        ctx: &Ctx,
+        shared: &Arc<Ctx>,
+        node: &'a Node,
+        fallback: FallbackPolicy,
+    ) -> Result<Self> {
+        let Kind::Service {
+            endpoint,
+            query,
+            silent,
+            cache,
+            key,
+            ..
+        } = &node.kind
+        else {
+            unreachable!("a SERVICE node")
+        };
+        let names_bytes = ctx.var_names_bytes(&node.vars);
+        let (names, plan_charge) = if names_bytes == 0 {
+            (Vec::new(), None)
+        } else {
+            let mut charge = OwnedCharge::new(shared, names_bytes)?;
+            let names = ctx.copy_var_names(&node.vars);
+            let actual = (names.capacity() as u64)
+                .saturating_mul(std::mem::size_of::<String>() as u64)
+                .saturating_add(names.iter().map(|s| s.capacity() as u64).sum::<u64>());
+            if actual != names_bytes {
+                charge.resize(actual)?;
+            }
+            (names, Some(charge))
+        };
+        Ok(Self {
+            endpoint: endpoint.clone(),
+            query: Cow::Borrowed(query.as_str()),
+            silent: *silent,
+            cache: *cache,
+            key: key.as_deref().map(Cow::Borrowed),
+            vars: Cow::Borrowed(node.vars.as_slice()),
+            names,
+            _plan_charge: plan_charge,
+            fallback,
+            drain_to_eof: true,
+            opened: false,
+            buffered_before_output: false,
+            source: None,
+            buffered: PendingBuffer::default(),
+            bnodes: FxHashMap::default(),
+        })
+    }
 
     /// Drain a `SERVICE` leaf into an eagerly materialized, memory-charged table using
     /// the unified streaming reader (preserving identical caching, late-head JSON replay,
@@ -306,23 +374,57 @@ impl Service {
         ctx: &'ctx Ctx,
         shared: &Arc<Ctx>,
         node: &Node,
-    ) -> Result<(Table, Charge<'ctx>)> {
-        let mut svc = Self::new(ctx, node, FallbackPolicy::AllowMaterialization);
-        svc.drain_to_eof = true;
+    ) -> Result<EagerServiceOutput<'ctx>> {
+        let svc = Service::new_borrowed(ctx, shared, node, FallbackPolicy::AllowMaterialization)?;
         let options = CursorOptions::default();
+        svc.drain_eager(ctx, shared, &options)
+    }
+
+    /// Drain an already-constructed `Service` eagerly, transferring `SILENT`'s complete
+    /// charged buffer directly without double materialization and capping non-`SILENT`
+    /// pulls with [`super::row_budget_cap`].
+    fn drain_eager<'ctx>(
+        mut self,
+        ctx: &'ctx Ctx,
+        shared: &Arc<Ctx>,
+        options: &CursorOptions,
+    ) -> Result<EagerServiceOutput<'ctx>> {
+        if self.silent {
+            if !self.opened {
+                self.open_silent(shared, options)?;
+            }
+            if let Some(buf) = self.buffered.take_whole() {
+                ctx.check_rows(buf.table.len)?;
+                let (_owner, lease) = buf.charge.into_parts();
+                drop(self);
+                return Ok(EagerServiceOutput::Lease(buf.table, lease));
+            }
+            if self.source.is_none() {
+                let vars = self.vars.as_ref();
+                let (table, credit) =
+                    Materialized::empty_fast(ctx, vars, &[])?.into_fast_parts()?;
+                drop(self);
+                return Ok(EagerServiceOutput::Fast(table, credit));
+            }
+        }
         let mut out: Option<Materialized<'ctx>> = None;
         let mut chunk = 64usize;
-        while let Some(batch) = svc.next(
-            shared,
-            &options,
-            chunk
-                .min(4096)
-                .min(ctx.rows_within_budget(node.vars.len()).max(1)),
-        )? {
+        loop {
+            let have = out.as_ref().map_or(0, |m| m.table.len);
+            let cap = super::row_budget_cap(
+                ctx,
+                have,
+                chunk
+                    .min(4096)
+                    .min(ctx.rows_within_budget(self.vars.len()).max(1)),
+            );
+            let Some(batch) = self.next(shared, options, cap)? else {
+                break;
+            };
             ctx.check()?;
             let dst = match &mut out {
                 Some(table) => table,
-                None => out.insert(Materialized::empty_fast(ctx, &node.vars, &[])?),
+                None => out.insert(Materialized::empty_fast(ctx, self.vars.as_ref(), &[])?),
             };
             let new_len = dst
                 .table
@@ -338,11 +440,15 @@ impl Service {
             chunk = chunk.saturating_mul(2).min(4096);
         }
         ctx.check()?;
-        let out = match out {
-            Some(table) => table,
-            None => Materialized::empty_fast(ctx, &node.vars, &[])?,
+        let vars_len_empty = out.is_none();
+        let (table, credit) = if vars_len_empty {
+            Materialized::empty_fast(ctx, self.vars.as_ref(), &[])?.into_fast_parts()?
+        } else {
+            out.expect("non-empty eager SERVICE table")
+                .into_fast_parts()?
         };
-        out.into_fast_parts()
+        drop(self);
+        Ok(EagerServiceOutput::Fast(table, credit))
     }
 
     /// Whether this reader buffers its full answer before emitting its first row
@@ -415,7 +521,7 @@ impl Service {
         {
             // the whole result under one key: a SERVICE without `loop` has one input, and
             // the key leaves out the request's outermost slice, which bounds the entry
-            let (text, slice) = service_cache_spec(&self.query, self.key.as_ref());
+            let (text, slice) = service_cache_spec(&self.query, self.key.as_deref());
             let lookup = ctx.charge(0)?;
             let mut key_reserved = 0usize;
             let key = crate::sparql::svccache::try_key(
@@ -509,6 +615,28 @@ impl Service {
         Ok(())
     }
 
+    fn open_silent(&mut self, ctx: &Arc<Ctx>, options: &CursorOptions) -> Result<()> {
+        self.opened = true;
+        match self.open(ctx, options) {
+            Ok(()) => {
+                if !matches!(self.source, Some(Source::Cached { .. })) {
+                    match self.drain_silent(ctx) {
+                        Ok(buf) => {
+                            self.source = None;
+                            self.bnodes.clear();
+                            if !buf.table.is_empty() {
+                                self.buffered.set(buf);
+                            }
+                        }
+                        Err(err) => self.handle_silent_error(ctx, err)?,
+                    }
+                }
+            }
+            Err(err) => self.handle_silent_error(ctx, err)?,
+        }
+        Ok(())
+    }
+
     /// The next batch of at most `cap` rows, or `None` once the answer has ended.
     pub(super) fn next(
         &mut self,
@@ -517,26 +645,10 @@ impl Service {
         cap: usize,
     ) -> Result<Option<Buffer>> {
         if !self.opened {
-            self.opened = true;
             if self.silent {
-                match self.open(ctx, options) {
-                    Ok(()) => {
-                        if !matches!(self.source, Some(Source::Cached { .. })) {
-                            match self.drain_silent(ctx) {
-                                Ok(buf) => {
-                                    self.source = None;
-                                    self.bnodes.clear();
-                                    if !buf.table.is_empty() {
-                                        self.buffered.set(buf);
-                                    }
-                                }
-                                Err(err) => self.handle_silent_error(ctx, err)?,
-                            }
-                        }
-                    }
-                    Err(err) => self.handle_silent_error(ctx, err)?,
-                }
+                self.open_silent(ctx, options)?;
             } else {
+                self.opened = true;
                 self.open(ctx, options)?;
             }
         }
@@ -797,15 +909,16 @@ mod tests {
         }
     }
 
-    fn test_service(ctx: &Ctx, var: VarId, source: Source) -> Service {
+    fn test_service(ctx: &Ctx, var: VarId, source: Source) -> Service<'static> {
         Service {
             endpoint: PathEnd::Const(Id::UNDEF),
-            query: "SELECT ?s { ?s ?p ?o }".into(),
+            query: Cow::Owned("SELECT ?s { ?s ?p ?o }".into()),
             silent: false,
             cache: CacheMode::Default,
             key: None,
-            vars: vec![var],
+            vars: Cow::Owned(vec![var]),
             names: vec![ctx.var_name(var)],
+            _plan_charge: None,
             fallback: FallbackPolicy::RejectMaterialization,
             drain_to_eof: false,
             opened: true,
@@ -1114,12 +1227,13 @@ mod tests {
         buffered.set(buf);
         let mut svc = Service {
             endpoint: PathEnd::Const(Id::UNDEF),
-            query: "SELECT ?s { ?s ?p ?o }".into(),
+            query: Cow::Owned("SELECT ?s { ?s ?p ?o }".into()),
             silent: true,
             cache: CacheMode::Default,
             key: None,
-            vars: vec![var],
+            vars: Cow::Owned(vec![var]),
             names: vec![ctx.var_name(var)],
+            _plan_charge: None,
             fallback: FallbackPolicy::RejectMaterialization,
             drain_to_eof: false,
             opened: true,
@@ -1423,6 +1537,132 @@ mod tests {
                 "unified Service::open (eager={eager}) must not retain extra endpoint credit across resolve"
             );
             drop(hold);
+        }
+    }
+
+    #[test]
+    fn eager_service_borrows_plan_and_charges_var_names_under_tight_budget() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut raw = Ctx::new(store.snapshot());
+        raw.allow_service = true;
+        raw.mem_limit = 8 << 10;
+        let long_vars: Vec<VarId> = (0..16)
+            .map(|i| raw.var(&format!("v_{i}_{}", "x".repeat(1024))))
+            .collect();
+        let ctx = raw.into_shared();
+        let node = Node::leaf(
+            Kind::Service {
+                endpoint: PathEnd::Const(Id::UNDEF),
+                query: format!("SELECT * {{ # {}\n ?s ?p ?o }}", "q".repeat(64 << 10)),
+                silent: false,
+                cache: CacheMode::Default,
+                key: None,
+                bound: None,
+            },
+            long_vars,
+            1.0,
+            "service".into(),
+        );
+        let mut err = None;
+        let largest = crate::test_alloc::record_largest(|| {
+            err = Service::collect_eager(&ctx, &ctx, &node).err();
+        });
+        assert!(
+            matches!(
+                err,
+                Some(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory
+            ),
+            "tight budget must refuse oversized eager SERVICE variable names before allocation, got {err:?}"
+        );
+        assert!(
+            largest < (16 << 10),
+            "eager SERVICE must borrow query text and avoid uncharged large allocations, saw {largest} B"
+        );
+    }
+
+    #[test]
+    fn eager_non_silent_service_enforces_row_budget_before_malformed_tail() {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut raw = Ctx::new(store.snapshot());
+        raw.max_rows = 1;
+        raw.mem_limit = 16 << 20;
+        let var = raw.var("s");
+        let ctx = raw.into_shared();
+
+        let body = br#"{"head":{"vars":["s"]},"results":{"bindings":[{"s":{"type":"uri","value":"urn:1"}},{"s":{"type":"uri","value":"urn:2"}},BROKEN"#.to_vec();
+        let answer = RemoteAnswer::from_reader(
+            Box::new(std::io::Cursor::new(body)),
+            sparesults::QueryResultsFormat::Json,
+            "http://example.invalid/sparql",
+        )
+        .unwrap();
+        let mut svc = test_service(
+            &ctx,
+            var,
+            Source::Remote {
+                answer: Box::new(answer),
+                tee: None,
+                peeked: None,
+            },
+        );
+        svc.drain_to_eof = true;
+        let err = svc.drain_eager(&ctx, &ctx, &CursorOptions::default()).err();
+        assert!(
+            matches!(
+                err,
+                Some(Error::BudgetExceeded(b))
+                    if b.kind == crate::BudgetKind::Rows && b.limit == 1 && b.requested == 2
+            ),
+            "non-SILENT eager SERVICE must fail with row budget at row 2 before reading malformed tail, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn eager_silent_service_transfers_drained_buffer_without_double_copy() {
+        let ctx = ctx(256 << 10);
+        let var = ctx.var("s");
+        let rows = 4096usize;
+        let mut buf = Buffer::new(&ctx, &[var], rows).unwrap();
+        for i in 0..rows as u64 {
+            buf.table.push_row(&[Id(i + 1)]);
+        }
+        buf.reconcile().unwrap();
+        let buf_bytes = buf.charge.bytes();
+        assert!(buf_bytes >= (rows * 8) as u64);
+
+        let mut buffered = PendingBuffer::default();
+        buffered.set(buf);
+        let svc = Service {
+            endpoint: PathEnd::Const(Id::UNDEF),
+            query: Cow::Owned("SELECT ?s { ?s ?p ?o }".into()),
+            silent: true,
+            cache: CacheMode::Default,
+            key: None,
+            vars: Cow::Owned(vec![var]),
+            names: vec![ctx.var_name(var)],
+            _plan_charge: None,
+            fallback: FallbackPolicy::AllowMaterialization,
+            drain_to_eof: true,
+            opened: true,
+            buffered_before_output: false,
+            source: None,
+            buffered,
+            bnodes: FxHashMap::default(),
+        };
+        // Leave only 4 KiB of headroom — enough for control checks, far less than a second
+        // 32 KiB table copy would require.
+        let _hold = OwnedCharge::new(&ctx, ctx.memory_remaining().saturating_sub(4096)).unwrap();
+        let output = svc
+            .drain_eager(&ctx, &ctx, &CursorOptions::default())
+            .expect("eager SILENT must transfer its drained buffer without a second allocation");
+        match output {
+            EagerServiceOutput::Lease(table, lease) => {
+                assert_eq!(table.len(), rows);
+                assert_eq!(lease.bytes, buf_bytes);
+            }
+            EagerServiceOutput::Fast(..) => {
+                panic!("expected direct lease transfer for drained SILENT buffer")
+            }
         }
     }
 }

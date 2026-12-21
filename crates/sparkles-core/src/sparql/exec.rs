@@ -2211,9 +2211,16 @@ pub(super) fn apply_kernel<'ctx>(
             ..
         } => {
             if let Some(shared) = ctx.shared() {
-                let (table, credit) = super::cursor::collect_service_eager(ctx, &shared, n)?;
-                output_fast = Some(credit);
-                table
+                match super::cursor::collect_service_eager(ctx, &shared, n)? {
+                    super::cursor::EagerServiceOutput::Fast(table, credit) => {
+                        output_fast = Some(credit);
+                        table
+                    }
+                    super::cursor::EagerServiceOutput::Lease(table, lease) => {
+                        output_lease = Some(lease);
+                        table
+                    }
+                }
             } else {
                 match service_unshared(ctx, endpoint, query, &n.vars) {
                     Ok((table, credit)) => {
@@ -17055,7 +17062,6 @@ fn service_unshared<'ctx>(
     let id = check_service_endpoint(ctx, endpoint)?;
     let endpoint_credit = ctx.charge(0)?;
     let url = service_endpoint_url(ctx.term_checked_into(id, &endpoint_credit)?)?;
-    drop(endpoint_credit);
     let mut t = Materialized::empty_fast(ctx, vars, &[])?;
     // the endpoint's blank nodes are its own: new ones here, one per label of the result
     let mut bnodes = FxHashMap::default();
@@ -17078,6 +17084,8 @@ fn service_unshared<'ctx>(
         t.table.push_row(&row);
         Ok(())
     })?;
+    drop(url);
+    drop(endpoint_credit);
     ctx.check()?;
     t.into_fast_parts()
 }

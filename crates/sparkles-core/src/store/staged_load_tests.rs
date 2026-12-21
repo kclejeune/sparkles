@@ -1711,3 +1711,32 @@ fn staging_prices_wide_terms_and_probes_a_duplicate_run_once() {
         Err(Error::Cancelled)
     ));
 }
+
+#[test]
+fn explicit_build_memory_budget_caps_staged_load_and_merge_allowances() {
+    let tight = crate::builder::BuildOptions::default().with_memory_budget(128 << 20);
+    let large = crate::builder::BuildOptions::default().with_memory_budget(4 << 30);
+
+    let tight_stage = crate::builder::staged_load_bytes_for(&tight);
+    let large_stage = crate::builder::staged_load_bytes_for(&large);
+    assert!(
+        tight_stage > 0 && tight_stage < (64 << 20),
+        "128 MiB explicit budget must cap staged_load_bytes_for proportionally, got {tight_stage}"
+    );
+    assert!(tight_stage < large_stage);
+
+    let tight_merge = crate::builder::merge_memory_bytes_for(&tight);
+    let large_merge = crate::builder::merge_memory_bytes_for(&large);
+    assert!(
+        tight_merge > 0 && tight_merge < (128 << 20),
+        "128 MiB explicit budget must cap merge_memory_bytes_for proportionally, got {tight_merge}"
+    );
+    assert!(tight_merge < large_merge);
+
+    let store = Store::in_memory(StoreOptions::default().with_build(tight.clone()));
+    let snap = store.snapshot();
+    assert!(
+        stage_row_limit(&snap, &tight) < stage_row_limit(&snap, &large),
+        "stage_row_limit must reflect explicit build memory_budget"
+    );
+}

@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub(super) const MIB: usize = 1 << 20;
 const BASE_BYTES: usize = 2816 * MIB;
-const SMALL_HOST_CAP: u64 = 4096 << 20;
+const SMALL_HOST_CAP: u64 = 2560 << 20;
 const AUTO_MAX_BYTES: u64 = 16 << 30;
 
 pub(super) fn exceeded(limit: usize, requested: usize) -> Error {
@@ -47,13 +47,17 @@ impl BuildPlan {
         } else if let Some(cap) = capacity {
             if cap <= SMALL_HOST_CAP {
                 // Leave 3/16 of physical or cgroup capacity alone. Allow another
-                // 512 MiB for stacks, libraries and allocator retention on small hosts.
+                // 512 MiB for stacks, libraries and allocator retention on small hosts,
+                // capping smoothly at 1280 MiB so the transition into 50% of capacity
+                // above 2.5 GiB stays monotonic.
                 let target = cap * 13 / 16;
-                (target - (target / 4).min(512 << 20)) as usize
+                let small = (target - (target / 4).min(512 << 20)).min(SMALL_HOST_CAP / 2);
+                small as usize
             } else {
-                // On hosts above 4 GiB, scale up to 50% of physical/cgroup RAM
-                // (capped at 16 GiB automatically; explicit `memory_budget` can override).
-                let scaled = (cap / 2).clamp(BASE_BYTES as u64, AUTO_MAX_BYTES);
+                // On hosts above 2.5 GiB (including 4–5.5 GiB hosts), stay within 50% of
+                // physical/cgroup RAM, capped at 16 GiB automatically (explicit
+                // `memory_budget` can override).
+                let scaled = (cap / 2).min(AUTO_MAX_BYTES);
                 usize::try_from(scaled).unwrap_or(usize::MAX)
             }
         } else {
@@ -69,7 +73,7 @@ impl BuildPlan {
         // A full slot has 16 MiB of quads, 8 wide, 32 key bytes, 8 offsets,
         // 10 hash table, 8 rank/order and 8 hot pairs. Leave growth room,
         // plus 24 MiB of flush scratch. Scale down a lone slot on small hosts.
-        let workers = opts.threads.clamp(1, 12).min((bytes / (224 * MIB)).max(1));
+        let workers = opts.threads.clamp(1, 12).min((bytes / (235 * MIB)).max(1));
         let entries = match bytes / MIB {
             ..224 => 1 << 18,
             224..448 => 1 << 19,
@@ -573,7 +577,9 @@ mod tests {
     fn phase_limits_scale_and_respect_smaller_options() {
         for (capacity, expected_bytes) in [
             (None, 2816 * MIB),
-            (Some(4 << 30), 2816 * MIB),
+            (Some(4 << 30), 2048 * MIB),
+            (Some((4 << 30) + (512 << 20)), 2304 * MIB),
+            (Some((5 << 30) + (512 << 20)), 2816 * MIB),
             (Some(12 << 30), 6144 * MIB),
             (Some(64 << 30), 16 * 1024 * MIB),
         ] {
@@ -583,7 +589,13 @@ mod tests {
             };
             let p = BuildPlan::for_capacity(&mut opts, capacity).unwrap();
             assert_eq!(p.bytes, expected_bytes, "{capacity:?}");
-            assert_eq!(opts.threads, 12);
+            if let Some(cap) = capacity {
+                assert!(
+                    (p.bytes as u64) <= cap / 2,
+                    "host >= 4 GiB must stay <= 50% of capacity: {capacity:?} -> {}",
+                    p.bytes
+                );
+            }
             assert!(
                 p.workers * (120 * MIB + p.flush_group * 8 * MIB)
                     + p.share(512 + 320 + 96 + 128)

@@ -44,12 +44,14 @@ mod propertyfn;
 mod ripple;
 mod seeded;
 mod service;
-pub(super) use service::is_non_suppressible as is_non_suppressible_service_error;
+pub(super) use service::{
+    EagerServiceOutput, is_non_suppressible as is_non_suppressible_service_error,
+};
 pub(super) fn collect_service_eager<'ctx>(
     ctx: &'ctx Ctx,
     shared: &Arc<Ctx>,
     node: &Node,
-) -> Result<(Table, super::ctx::Charge<'ctx>)> {
+) -> Result<EagerServiceOutput<'ctx>> {
     service::Service::collect_eager(ctx, shared, node)
 }
 mod spatial;
@@ -3749,7 +3751,7 @@ enum State {
     /// A vector search below ORDER BY DESC(...) LIMIT k, with a generic scan fallback.
     VectorOrder(Box<topk::VectorOrder>),
     /// A SERVICE leaf (both streaming non-SILENT and budget-buffered SILENT).
-    Service(Box<service::Service>),
+    Service(Box<service::Service<'static>>),
     /// A leaf ARQ property function (`Kind::PropertyFn` without plan inputs), streamed
     /// under the memory budget.
     PropertyFn(Box<propertyfn::PropertyFn>),
@@ -6499,6 +6501,11 @@ impl PendingBuffer {
     fn clear(&mut self) {
         self.buf = None;
         self.at = 0;
+    }
+
+    #[inline]
+    fn take_whole(&mut self) -> Option<Buffer> {
+        if self.at == 0 { self.buf.take() } else { None }
     }
 
     #[inline]

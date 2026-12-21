@@ -3919,7 +3919,7 @@ mod streaming_full {
             return Ok(Outcome::Fallback("base vocabulary exceeds 60-bit payload"));
         }
 
-        let heuristic_limit = crate::builder::merge_memory_bytes();
+        let heuristic_limit = crate::builder::merge_memory_bytes_for(bopts);
         let mem = Mutex::new(StreamingMemory::new(
             heuristic_limit,
             o.max_memory_bytes,

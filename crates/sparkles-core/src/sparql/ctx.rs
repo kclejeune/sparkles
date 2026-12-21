@@ -3885,6 +3885,30 @@ impl Ctx {
         self.var_names.read()[v as usize].clone()
     }
 
+    /// Exact heap bytes needed to copy the variable names of `vars` into a `Vec<String>`.
+    pub(super) fn var_names_bytes(&self, vars: &[VarId]) -> u64 {
+        if vars.is_empty() {
+            return 0;
+        }
+        let names = self.var_names.read();
+        let vec_bytes = (vars.len() as u64).saturating_mul(std::mem::size_of::<String>() as u64);
+        let str_bytes: u64 = vars.iter().map(|&v| names[v as usize].len() as u64).sum();
+        vec_bytes.saturating_add(str_bytes)
+    }
+
+    /// Copy variable names for `vars` using exact pre-sized allocations.
+    pub(super) fn copy_var_names(&self, vars: &[VarId]) -> Vec<String> {
+        let names = self.var_names.read();
+        let mut out = Vec::with_capacity(vars.len());
+        for &v in vars {
+            let src = &names[v as usize];
+            let mut owned = String::with_capacity(src.len());
+            owned.push_str(src);
+            out.push(owned);
+        }
+        out
+    }
+
     pub fn nvars(&self) -> usize {
         self.var_names.read().len()
     }
