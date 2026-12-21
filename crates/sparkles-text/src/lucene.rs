@@ -1770,11 +1770,10 @@ fn is_smartcn_tokenizer(analyzer: &TextAnalyzer) -> bool {
 
 /// Normalize a term that is not analyzed (a prefix, wildcard, fuzzy word, regular
 /// expression or range bound) like the indexed tokens of a field, without splitting:
-/// see [`crate::normalizer_for_zh_smartcn`]. German stems have no umlauts or ß, which
-/// the German stemmer replaces, so a German term is normalized as Lucene's German
-/// analyzer does.
-fn normalize_with(s: &str, analyzer: Option<super::Analyzer>, zh_smartcn: bool) -> String {
-    let mut a = crate::normalizer_for_zh_smartcn(analyzer, zh_smartcn);
+/// see [`crate::normalizer`]. German stems have no umlauts or ß, which the German stemmer
+/// replaces, so a German term is normalized as Lucene's German analyzer does.
+fn normalize_with(s: &str, analyzer: Option<super::Analyzer>, _zh_smartcn: bool) -> String {
+    let mut a = crate::normalizer(analyzer);
     let mut stream = a.token_stream(s);
     let mut out = String::new();
     while let Some(t) = stream.next() {

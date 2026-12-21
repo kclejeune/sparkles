@@ -9,33 +9,22 @@
 //! exact original literals even when indexed text was truncated to `max_text_bytes` or
 //! contains empty strings.
 //!
-//! ## On-disk format versioning & legacy compatibility
+//! ## On-disk format versioning
 //!
 //! Multi-field entity indexes write format version [`ENTITY_FORMAT_VERSION`] (`3`) to a
 //! checksummed binary manifest (`entity.meta`, including pinned dictionary fingerprints)
 //! alongside the Tantivy directory and record `{"format":3,...}` in the Tantivy commit
-//! payload. Readers also open legacy single-field indexes (format versions `1` and `2`,
-//! matching F03's per-quad schemas and Sparkles vocabulary term-key encodings) in
-//! read-only compatibility mode, and refuse any unknown, out-of-range, or malformed
-//! format version cleanly. Note that legacy v1/v2 indexes have quad/literal granularity
-//! (one document per matching literal rather than one merged document per entity).
+//! payload. Readers accept only [`ENTITY_FORMAT_VERSION`] and refuse any unknown,
+//! out-of-range, or malformed format version cleanly.
 
 use crate::Analyzer;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Legacy single-field format version 1 (stored `s`/`g`, single `text` field).
-pub const LEGACY_FORMAT_VERSION_V1: u32 = 1;
-/// Legacy single-field format version 2 (fast-field `s`/`g`, single `text` field).
-pub const LEGACY_FORMAT_VERSION_V2: u32 = 2;
 /// Current multi-field entity document format version.
 pub const ENTITY_FORMAT_VERSION: u32 = 3;
 /// Format versions accepted by readers.
-pub const SUPPORTED_FORMAT_VERSIONS: &[u32] = &[
-    LEGACY_FORMAT_VERSION_V1,
-    LEGACY_FORMAT_VERSION_V2,
-    ENTITY_FORMAT_VERSION,
-];
+pub const SUPPORTED_FORMAT_VERSIONS: &[u32] = &[ENTITY_FORMAT_VERSION];
 
 /// Default graph IRI matching Jena/Sparkles default graph semantics.
 pub const DEFAULT_GRAPH_IRI: &str = "urn:x-arq:DefaultGraph";
@@ -621,7 +610,7 @@ impl EntitySearchOptions {
     }
 }
 
-/// One ranked entity search result (or one matching literal hit on a legacy v1/v2 index).
+/// One ranked entity search result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntityHit {
     pub id: EntityId,
@@ -715,13 +704,13 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Encodes `entity.meta` bytes for a supported format version (`1`, `2`, or `3`) with no
-/// pinned dictionary fingerprints.
+/// Encodes `entity.meta` bytes for [`ENTITY_FORMAT_VERSION`] with no pinned dictionary
+/// fingerprints.
 pub fn encode_meta(version: u32, config: &EntityConfig) -> Result<Vec<u8>> {
     encode_meta_with_dictionaries(version, config, &BTreeMap::new())
 }
 
-/// Encodes `entity.meta` bytes including pinned dictionary fingerprints (format version 3).
+/// Encodes `entity.meta` bytes including pinned dictionary fingerprints.
 pub fn encode_meta_with_dictionaries(
     version: u32,
     config: &EntityConfig,
@@ -733,67 +722,46 @@ pub fn encode_meta_with_dictionaries(
             supported: SUPPORTED_FORMAT_VERSIONS,
         });
     }
+    config.validate()?;
     let mut out = Vec::new();
     out.extend_from_slice(META_MAGIC);
     out.extend_from_slice(&version.to_le_bytes());
-
-    match version {
-        LEGACY_FORMAT_VERSION_V1 | LEGACY_FORMAT_VERSION_V2 => {
-            if config.fields.len() != 1 || config.fields[0].name != "text" {
-                return Err(EntityError::InvalidConfig(format!(
-                    "legacy format version {version} only supports a single 'text' field"
-                )));
-            }
-            out.extend_from_slice(&(config.max_text_bytes as u64).to_le_bytes());
-            match config.fields[0].analyzer {
-                None => out.push(0),
-                Some(a) => {
-                    out.push(1);
-                    push_str(&mut out, a.name())?;
-                }
+    out.extend_from_slice(&config.bm25f.k1.to_le_bytes());
+    out.extend_from_slice(&config.bm25f.b.to_le_bytes());
+    out.extend_from_slice(&(config.max_text_bytes as u64).to_le_bytes());
+    let count = u32::try_from(config.fields.len())
+        .map_err(|_| EntityError::InvalidConfig("too many fields".into()))?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for f in &config.fields {
+        push_str(&mut out, &f.name)?;
+        let pcount = u32::try_from(f.predicates.len())
+            .map_err(|_| EntityError::InvalidConfig("too many predicates".into()))?;
+        out.extend_from_slice(&pcount.to_le_bytes());
+        for p in &f.predicates {
+            push_str(&mut out, p)?;
+        }
+        match f.analyzer {
+            None => out.push(0),
+            Some(a) => {
+                out.push(1);
+                push_str(&mut out, a.name())?;
             }
         }
-        ENTITY_FORMAT_VERSION => {
-            config.validate()?;
-            out.extend_from_slice(&config.bm25f.k1.to_le_bytes());
-            out.extend_from_slice(&config.bm25f.b.to_le_bytes());
-            out.extend_from_slice(&(config.max_text_bytes as u64).to_le_bytes());
-            let count = u32::try_from(config.fields.len())
-                .map_err(|_| EntityError::InvalidConfig("too many fields".into()))?;
-            out.extend_from_slice(&count.to_le_bytes());
-            for f in &config.fields {
-                push_str(&mut out, &f.name)?;
-                let pcount = u32::try_from(f.predicates.len())
-                    .map_err(|_| EntityError::InvalidConfig("too many predicates".into()))?;
-                out.extend_from_slice(&pcount.to_le_bytes());
-                for p in &f.predicates {
-                    push_str(&mut out, p)?;
-                }
-                match f.analyzer {
-                    None => out.push(0),
-                    Some(a) => {
-                        out.push(1);
-                        push_str(&mut out, a.name())?;
-                    }
-                }
-                out.extend_from_slice(&f.boost.to_le_bytes());
-                match f.b {
-                    None => out.push(0),
-                    Some(b) => {
-                        out.push(1);
-                        out.extend_from_slice(&b.to_le_bytes());
-                    }
-                }
-            }
-            let dcount = u32::try_from(dictionaries.len())
-                .map_err(|_| EntityError::InvalidConfig("too many dictionaries".into()))?;
-            out.extend_from_slice(&dcount.to_le_bytes());
-            for (name, fp) in dictionaries {
-                push_str(&mut out, name)?;
-                push_str(&mut out, fp)?;
+        out.extend_from_slice(&f.boost.to_le_bytes());
+        match f.b {
+            None => out.push(0),
+            Some(b) => {
+                out.push(1);
+                out.extend_from_slice(&b.to_le_bytes());
             }
         }
-        _ => unreachable!(),
+    }
+    let dcount = u32::try_from(dictionaries.len())
+        .map_err(|_| EntityError::InvalidConfig("too many dictionaries".into()))?;
+    out.extend_from_slice(&dcount.to_le_bytes());
+    for (name, fp) in dictionaries {
+        push_str(&mut out, name)?;
+        push_str(&mut out, fp)?;
     }
 
     let sum = crc32(&out);
@@ -842,87 +810,62 @@ pub fn decode_meta_with_dictionaries(
 
     let mut cur = Cursor::new(&bytes[12..body_end]);
     let mut dictionaries = BTreeMap::new();
-    let config = match version {
-        LEGACY_FORMAT_VERSION_V1 | LEGACY_FORMAT_VERSION_V2 => {
-            let max_text_bytes = usize::try_from(cur.read_u64()?)
-                .map_err(|_| EntityError::CorruptMetadata("max_text_bytes overflow".into()))?;
-            let analyzer = match cur.read_u8()? {
-                0 => None,
-                1 => {
-                    let name = cur.read_str()?;
-                    let a = Analyzer::named(&name).ok_or_else(|| {
-                        EntityError::CorruptMetadata(format!("unknown analyzer {name:?}"))
-                    })?;
-                    Some(a)
-                }
-                tag => {
-                    return Err(EntityError::CorruptMetadata(format!(
-                        "invalid analyzer flag {tag}"
-                    )));
-                }
-            };
-            EntityConfig::single_field(analyzer).with_max_text_bytes(max_text_bytes)
+    let k1 = cur.read_f32()?;
+    let b = cur.read_f32()?;
+    let max_text_bytes = usize::try_from(cur.read_u64()?)
+        .map_err(|_| EntityError::CorruptMetadata("max_text_bytes overflow".into()))?;
+    let field_count = cur.read_u32()? as usize;
+    let mut fields = Vec::with_capacity(field_count.min(1024));
+    for _ in 0..field_count {
+        let name = cur.read_str()?;
+        let pcount = cur.read_u32()? as usize;
+        let mut predicates = Vec::with_capacity(pcount.min(1024));
+        for _ in 0..pcount {
+            predicates.push(cur.read_str()?);
         }
-        ENTITY_FORMAT_VERSION => {
-            let k1 = cur.read_f32()?;
-            let b = cur.read_f32()?;
-            let max_text_bytes = usize::try_from(cur.read_u64()?)
-                .map_err(|_| EntityError::CorruptMetadata("max_text_bytes overflow".into()))?;
-            let field_count = cur.read_u32()? as usize;
-            let mut fields = Vec::with_capacity(field_count.min(1024));
-            for _ in 0..field_count {
-                let name = cur.read_str()?;
-                let pcount = cur.read_u32()? as usize;
-                let mut predicates = Vec::with_capacity(pcount.min(1024));
-                for _ in 0..pcount {
-                    predicates.push(cur.read_str()?);
-                }
-                let analyzer = match cur.read_u8()? {
-                    0 => None,
-                    1 => {
-                        let aname = cur.read_str()?;
-                        let a = Analyzer::named(&aname).ok_or_else(|| {
-                            EntityError::CorruptMetadata(format!("unknown analyzer {aname:?}"))
-                        })?;
-                        Some(a)
-                    }
-                    tag => {
-                        return Err(EntityError::CorruptMetadata(format!(
-                            "invalid analyzer flag {tag}"
-                        )));
-                    }
-                };
-                let boost = cur.read_f32()?;
-                let field_b = match cur.read_u8()? {
-                    0 => None,
-                    1 => Some(cur.read_f32()?),
-                    tag => {
-                        return Err(EntityError::CorruptMetadata(format!(
-                            "invalid field b flag {tag}"
-                        )));
-                    }
-                };
-                fields.push(EntityFieldConfig {
-                    name,
-                    predicates,
-                    analyzer,
-                    boost,
-                    b: field_b,
-                });
+        let analyzer = match cur.read_u8()? {
+            0 => None,
+            1 => {
+                let aname = cur.read_str()?;
+                let a = Analyzer::named(&aname).ok_or_else(|| {
+                    EntityError::CorruptMetadata(format!("unknown analyzer {aname:?}"))
+                })?;
+                Some(a)
             }
-            let dcount = cur.read_u32()? as usize;
-            for _ in 0..dcount {
-                let name = cur.read_str()?;
-                let fp = cur.read_str()?;
-                dictionaries.insert(name, fp);
+            tag => {
+                return Err(EntityError::CorruptMetadata(format!(
+                    "invalid analyzer flag {tag}"
+                )));
             }
-            EntityConfig {
-                fields,
-                bm25f: Bm25fParams { k1, b },
-                max_text_bytes,
+        };
+        let boost = cur.read_f32()?;
+        let field_b = match cur.read_u8()? {
+            0 => None,
+            1 => Some(cur.read_f32()?),
+            tag => {
+                return Err(EntityError::CorruptMetadata(format!(
+                    "invalid field b flag {tag}"
+                )));
             }
-        }
-        _ => unreachable!(),
+        };
+        fields.push(EntityFieldConfig {
+            name,
+            predicates,
+            analyzer,
+            boost,
+            b: field_b,
+        });
+    }
+    let dcount = cur.read_u32()? as usize;
+    for _ in 0..dcount {
+        let name = cur.read_str()?;
+        let fp = cur.read_str()?;
+        dictionaries.insert(name, fp);
+    }
+    let config = EntityConfig {
+        fields,
+        bm25f: Bm25fParams { k1, b },
+        max_text_bytes,
     };
 
     if cur.pos != cur.buf.len() {
@@ -950,276 +893,42 @@ pub(crate) enum PayloadFormat {
     Malformed(String),
 }
 
-/// Structurally parses the top-level `"format"` member of a JSON commit payload without
-/// failing open on malformed JSON, nested keys, negative numbers, or integers wider than
-/// `u32::MAX`.
+/// Parses the leading `"format"` integer of a Tantivy commit payload
+/// (`{"format":3,"kind":"entity","fields":N}`).
 #[cfg(any(feature = "text", test))]
 pub(crate) fn parse_payload_format(payload: &str) -> PayloadFormat {
-    struct Json<'a> {
-        bytes: &'a [u8],
-        pos: usize,
-    }
-
-    impl<'a> Json<'a> {
-        fn skip_ws(&mut self) {
-            while let Some(&b) = self.bytes.get(self.pos) {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-
-        fn peek(&self) -> Option<u8> {
-            self.bytes.get(self.pos).copied()
-        }
-
-        fn expect(&mut self, ch: u8) -> std::result::Result<(), String> {
-            if self.peek() == Some(ch) {
-                self.pos += 1;
-                Ok(())
-            } else {
-                Err(format!("expected '{}' at byte {}", ch as char, self.pos))
-            }
-        }
-
-        fn parse_string(&mut self) -> std::result::Result<String, String> {
-            self.expect(b'"')?;
-            let mut out = String::new();
-            while let Some(&b) = self.bytes.get(self.pos) {
-                self.pos += 1;
-                match b {
-                    b'"' => return Ok(out),
-                    b'\\' => {
-                        let Some(&esc) = self.bytes.get(self.pos) else {
-                            return Err("unterminated escape in JSON string".into());
-                        };
-                        self.pos += 1;
-                        match esc {
-                            b'"' => out.push('"'),
-                            b'\\' => out.push('\\'),
-                            b'/' => out.push('/'),
-                            b'b' => out.push('\u{0008}'),
-                            b'f' => out.push('\u{000C}'),
-                            b'n' => out.push('\n'),
-                            b'r' => out.push('\r'),
-                            b't' => out.push('\t'),
-                            b'u' => {
-                                if self.pos + 4 > self.bytes.len() {
-                                    return Err("truncated \\u escape".into());
-                                }
-                                let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                                    .map_err(|_| "invalid \\u escape".to_owned())?;
-                                let code = u32::from_str_radix(hex, 16)
-                                    .map_err(|_| "invalid hex in \\u escape".to_owned())?;
-                                self.pos += 4;
-                                if let Some(c) = char::from_u32(code) {
-                                    out.push(c);
-                                } else {
-                                    out.push('\u{FFFD}');
-                                }
-                            }
-                            _ => return Err(format!("invalid escape '\\{}'", esc as char)),
-                        }
-                    }
-                    0x00..=0x1F => return Err("unescaped control character in JSON string".into()),
-                    _ => {
-                        // Back up one byte and decode full UTF-8 char
-                        let start = self.pos - 1;
-                        let rest = std::str::from_utf8(&self.bytes[start..])
-                            .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
-                        let ch = rest.chars().next().unwrap();
-                        out.push(ch);
-                        self.pos = start + ch.len_utf8();
-                    }
-                }
-            }
-            Err("unterminated JSON string".into())
-        }
-
-        fn parse_number_token(&mut self) -> std::result::Result<&'a str, String> {
-            let start = self.pos;
-            if self.peek() == Some(b'-') {
-                self.pos += 1;
-            }
-            match self.peek() {
-                Some(b'0') => self.pos += 1,
-                Some(b'1'..=b'9') => {
-                    self.pos += 1;
-                    while matches!(self.peek(), Some(b'0'..=b'9')) {
-                        self.pos += 1;
-                    }
-                }
-                _ => return Err(format!("invalid JSON number at byte {start}")),
-            }
-            if self.peek() == Some(b'.') {
-                self.pos += 1;
-                let frac_start = self.pos;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-                if self.pos == frac_start {
-                    return Err("missing digits after decimal point".into());
-                }
-            }
-            if matches!(self.peek(), Some(b'e' | b'E')) {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'+' | b'-')) {
-                    self.pos += 1;
-                }
-                let exp_start = self.pos;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-                if self.pos == exp_start {
-                    return Err("missing exponent digits".into());
-                }
-            }
-            Ok(std::str::from_utf8(&self.bytes[start..self.pos]).unwrap())
-        }
-
-        fn skip_value(&mut self, depth: usize) -> std::result::Result<(), String> {
-            if depth > 64 {
-                return Err("JSON nesting depth exceeded".into());
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b'"') => {
-                    self.parse_string()?;
-                    Ok(())
-                }
-                Some(b'{') => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    if self.peek() == Some(b'}') {
-                        self.pos += 1;
-                        return Ok(());
-                    }
-                    loop {
-                        self.skip_ws();
-                        self.parse_string()?;
-                        self.skip_ws();
-                        self.expect(b':')?;
-                        self.skip_value(depth + 1)?;
-                        self.skip_ws();
-                        match self.peek() {
-                            Some(b',') => self.pos += 1,
-                            Some(b'}') => {
-                                self.pos += 1;
-                                return Ok(());
-                            }
-                            _ => return Err("expected ',' or '}' in JSON object".into()),
-                        }
-                    }
-                }
-                Some(b'[') => {
-                    self.pos += 1;
-                    self.skip_ws();
-                    if self.peek() == Some(b']') {
-                        self.pos += 1;
-                        return Ok(());
-                    }
-                    loop {
-                        self.skip_value(depth + 1)?;
-                        self.skip_ws();
-                        match self.peek() {
-                            Some(b',') => self.pos += 1,
-                            Some(b']') => {
-                                self.pos += 1;
-                                return Ok(());
-                            }
-                            _ => return Err("expected ',' or ']' in JSON array".into()),
-                        }
-                    }
-                }
-                Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
-                    self.pos += 4;
-                    Ok(())
-                }
-                Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
-                    self.pos += 5;
-                    Ok(())
-                }
-                Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
-                    self.pos += 4;
-                    Ok(())
-                }
-                Some(b'-' | b'0'..=b'9') => {
-                    self.parse_number_token()?;
-                    Ok(())
-                }
-                _ => Err(format!("unexpected token at byte {}", self.pos)),
-            }
-        }
-    }
-
-    let mut j = Json {
-        bytes: payload.as_bytes(),
-        pos: 0,
+    let s = payload.trim();
+    let Some(rest) = s.strip_prefix('{').and_then(|r| r.strip_suffix('}')) else {
+        return PayloadFormat::Malformed("commit payload is not a JSON object".into());
     };
-    j.skip_ws();
-    if let Err(e) = j.expect(b'{') {
-        return PayloadFormat::Malformed(format!("commit payload is not a JSON object: {e}"));
+    let rest = rest.trim_start();
+    let Some(after_key) = rest.strip_prefix("\"format\"") else {
+        return PayloadFormat::Absent;
+    };
+    let Some(after_colon) = after_key.trim_start().strip_prefix(':') else {
+        return PayloadFormat::Malformed("expected ':' after 'format'".into());
+    };
+    let after_colon = after_colon.trim_start();
+    let digits_len = after_colon
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
+        return PayloadFormat::Malformed(
+            "commit payload 'format' must be a non-negative integer".into(),
+        );
     }
-    j.skip_ws();
-    let mut found: Option<PayloadFormat> = None;
-    if j.peek() != Some(b'}') {
-        loop {
-            j.skip_ws();
-            let key = match j.parse_string() {
-                Ok(k) => k,
-                Err(e) => return PayloadFormat::Malformed(e),
-            };
-            j.skip_ws();
-            if let Err(e) = j.expect(b':') {
-                return PayloadFormat::Malformed(e);
-            }
-            j.skip_ws();
-            if key == "format" {
-                if found.is_some() {
-                    return PayloadFormat::Malformed(
-                        "duplicate top-level 'format' field in commit payload".into(),
-                    );
-                }
-                let raw = match j.parse_number_token() {
-                    Ok(n) => n,
-                    Err(_) => {
-                        return PayloadFormat::Malformed(
-                            "commit payload 'format' must be a non-negative integer".into(),
-                        );
-                    }
-                };
-                if !raw.bytes().all(|b| b.is_ascii_digit()) {
-                    return PayloadFormat::Malformed(format!(
-                        "commit payload 'format' must be a non-negative integer, got {raw:?}"
-                    ));
-                }
-                found = Some(match raw.parse::<u32>() {
-                    Ok(v) => PayloadFormat::Version(v),
-                    Err(_) => PayloadFormat::OutOfRange(raw.to_owned()),
-                });
-            } else if let Err(e) = j.skip_value(1) {
-                return PayloadFormat::Malformed(e);
-            }
-            j.skip_ws();
-            match j.peek() {
-                Some(b',') => j.pos += 1,
-                Some(b'}') => break,
-                _ => {
-                    return PayloadFormat::Malformed(
-                        "expected ',' or '}' in commit payload JSON".into(),
-                    );
-                }
-            }
-        }
+    let raw = &after_colon[..digits_len];
+    let tail = after_colon[digits_len..].trim_start();
+    if !tail.is_empty() && !tail.starts_with(',') {
+        return PayloadFormat::Malformed(format!(
+            "commit payload 'format' must be a non-negative integer, got {raw:?}"
+        ));
     }
-    j.pos += 1; // consume '}'
-    j.skip_ws();
-    if j.pos != j.bytes.len() {
-        return PayloadFormat::Malformed("trailing bytes after commit payload JSON object".into());
+    match raw.parse::<u32>() {
+        Ok(v) => PayloadFormat::Version(v),
+        Err(_) => PayloadFormat::OutOfRange(raw.to_owned()),
     }
-    found.unwrap_or(PayloadFormat::Absent)
 }
 
 // -------------------------------------------------- lossless raw fields encoding --
@@ -1260,120 +969,6 @@ fn decode_raw_fields(bytes: &[u8]) -> Result<BTreeMap<String, Vec<String>>> {
         ));
     }
     Ok(out)
-}
-
-// -------------------------------------------------- legacy F03 subject key codec --
-
-#[cfg(any(feature = "text", test))]
-const RAW_KEY_PREFIX: &str = "urn:x-sparkles:rawkey:";
-
-#[cfg(any(feature = "text", test))]
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    s
-}
-
-#[cfg(any(feature = "text", test))]
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let bytes = s.as_bytes();
-    let (chunks, rem) = bytes.as_chunks::<2>();
-    if !rem.is_empty() {
-        return None;
-    }
-    for &[hi_b, lo_b] in chunks {
-        let hi = (hi_b as char).to_digit(16)?;
-        let lo = (lo_b as char).to_digit(16)?;
-        out.push(((hi << 4) | lo) as u8);
-    }
-    Some(out)
-}
-
-/// Decodes a legacy F03 v1/v2 `s` term key losslessly:
-/// * `b"<" + utf8_iri` -> `utf8_iri`
-/// * `b"_" + u64_be` (9 bytes) -> `_:b<hex>` (matching Sparkles' canonical blank-node label)
-/// * valid plain UTF-8 bytes -> as-is
-/// * any other binary key -> `urn:x-sparkles:rawkey:<hex>` (zero lossy UTF-8 collapse)
-#[cfg(any(feature = "text", test))]
-pub(crate) fn decode_legacy_subject_key(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(b"<")
-        && let Ok(iri) = std::str::from_utf8(rest)
-    {
-        return iri.to_owned();
-    }
-    if bytes.len() == 9 && bytes[0] == b'_' {
-        let id = u64::from_be_bytes(bytes[1..9].try_into().unwrap());
-        return format!("_:b{id:x}");
-    }
-    if let Ok(plain) = std::str::from_utf8(bytes) {
-        return plain.to_owned();
-    }
-    format!("{RAW_KEY_PREFIX}{}", hex_encode(bytes))
-}
-
-/// Returns `true` iff `bytes` would be encoded with [`RAW_KEY_PREFIX`] by
-/// [`decode_legacy_subject_key`] (i.e. neither a canonical `<iri`, nor a canonical 9-byte
-/// `_[u64-be]` blank node, nor valid UTF-8).
-#[cfg(any(feature = "text", test))]
-fn is_noncanonical_raw_key(bytes: &[u8]) -> bool {
-    if let Some(rest) = bytes.strip_prefix(b"<")
-        && std::str::from_utf8(rest).is_ok()
-    {
-        return false;
-    }
-    if bytes.len() == 9 && bytes[0] == b'_' {
-        return false;
-    }
-    std::str::from_utf8(bytes).is_err()
-}
-
-/// Produces the candidate legacy `s` term-key byte encodings matching `subject`.
-///
-/// Always includes the real Sparkles NamedNode encoding (`b"<" + subject`) so IRIs such as
-/// `urn:x-sparkles:rawkey:61` or `urn:x-sparkles:rawkey:5f0000000000000080` match
-/// unambiguously, and only adds raw-decoded binary keys when [`is_noncanonical_raw_key`]
-/// holds (excluding valid UTF-8 and canonical 9-byte blank-node keys).
-#[cfg(any(feature = "text", test))]
-pub(crate) fn encode_legacy_subject_keys(subject: &str) -> Vec<Vec<u8>> {
-    let mut iri_key = Vec::with_capacity(1 + subject.len());
-    iri_key.push(b'<');
-    iri_key.extend_from_slice(subject.as_bytes());
-    let mut keys = vec![iri_key, subject.as_bytes().to_vec()];
-
-    if let Some(hex) = subject.strip_prefix("_:b")
-        && let Ok(id) = u64::from_str_radix(hex, 16)
-    {
-        let mut bn_key = Vec::with_capacity(9);
-        bn_key.push(b'_');
-        bn_key.extend_from_slice(&id.to_be_bytes());
-        keys.push(bn_key);
-    } else if let Some(hex) = subject.strip_prefix(RAW_KEY_PREFIX)
-        && let Some(raw) = hex_decode(hex)
-        && is_noncanonical_raw_key(&raw)
-    {
-        keys.push(raw);
-    }
-    keys
-}
-
-/// Decodes a legacy F03 literal vocabulary key (`b'"' || lex_utf8 || 0xFF || suffix`)
-/// into its lexical string form.
-#[cfg(any(feature = "text", test))]
-pub(crate) fn decode_legacy_literal_key(bytes: &[u8]) -> Option<String> {
-    let rest = bytes.strip_prefix(b"\"")?;
-    let lex = match rest.iter().position(|&b| b == 0xFF) {
-        Some(i) => &rest[..i],
-        None => rest,
-    };
-    std::str::from_utf8(lex).ok().map(str::to_owned)
 }
 
 // ------------------------------------------------------------ Tantivy backend --
@@ -1957,25 +1552,16 @@ mod index_impl {
     }
 
     struct SchemaFields {
-        /// `Some` on Format 3 multi-field indexes; `None` on legacy v1/v2 indexes.
         doc_kind: Option<Field>,
-        /// `Some` on Format 3 (`_entity_key`); `None` on legacy v1/v2 indexes.
         entity_key: Option<Field>,
-        /// Subject bytes field (`_s` in v3, `s` in v1/v2).
+        /// Subject bytes field (`_s`).
         subject: Field,
-        subject_name: &'static str,
-        /// Graph raw string field (`_g` in v3, `g` in v1/v2).
+        /// Graph raw string field (`_g`).
         graph: Field,
-        graph_name: &'static str,
-        /// Whether both subject and graph are Tantivy fast fields (`true` on v2/v3, `false` on v1).
-        use_fast_id_fields: bool,
-        /// Multi-valued raw string field recording present field names (`_present` in v3).
+        /// Multi-valued raw string field recording present field names (`_present`).
         present: Option<Field>,
-        /// Lossless stored binary map of original field values (`_raw_fields` in v3).
+        /// Lossless stored binary map of original field values (`_raw_fields`).
         raw_fields: Option<Field>,
-        /// Legacy F03 v1/v2 object literal key field (`o`), fast on v2 and stored on v1.
-        legacy_object: Option<Field>,
-        legacy_object_is_fast: bool,
         /// Logical field definitions paired with their Tantivy schema `Field`.
         text_fields: Vec<(EntityFieldConfig, Field)>,
     }
@@ -2030,14 +1616,9 @@ mod index_impl {
             doc_kind: Some(doc_kind),
             entity_key: Some(entity_key),
             subject,
-            subject_name: "_s",
             graph,
-            graph_name: "_g",
-            use_fast_id_fields: true,
             present: Some(present),
             raw_fields: Some(raw_fields),
-            legacy_object: None,
-            legacy_object_is_fast: false,
             text_fields,
         };
         (schema, fields)
@@ -2055,8 +1636,6 @@ mod index_impl {
         let graph = get("_g")?;
         let present = get("_present")?;
         let raw_fields = get("_raw_fields")?;
-        let use_fast_id_fields =
-            schema.get_field_entry(subject).is_fast() && schema.get_field_entry(graph).is_fast();
 
         let mut text_fields = Vec::with_capacity(config.fields.len());
         for fcfg in &config.fields {
@@ -2068,50 +1647,10 @@ mod index_impl {
             doc_kind: Some(doc_kind),
             entity_key: Some(entity_key),
             subject,
-            subject_name: "_s",
             graph,
-            graph_name: "_g",
-            use_fast_id_fields,
             present: Some(present),
             raw_fields: Some(raw_fields),
-            legacy_object: None,
-            legacy_object_is_fast: false,
             text_fields,
-        })
-    }
-
-    fn resolve_legacy_schema(schema: &Schema, config: &EntityConfig) -> Result<SchemaFields> {
-        let get = |name: &str| {
-            schema
-                .get_field(name)
-                .map_err(|_| EntityError::CorruptMetadata(format!("missing legacy field {name:?}")))
-        };
-        let subject = get("s")?;
-        let graph = get("g")?;
-        let text = get("text")?;
-        let legacy_object = schema.get_field("o").ok();
-        let legacy_object_is_fast =
-            legacy_object.is_some_and(|f| schema.get_field_entry(f).is_fast());
-        let use_fast_id_fields =
-            schema.get_field_entry(subject).is_fast() && schema.get_field_entry(graph).is_fast();
-        let fcfg = config
-            .fields
-            .first()
-            .cloned()
-            .unwrap_or_else(|| EntityFieldConfig::new("text", Vec::<String>::new()));
-        Ok(SchemaFields {
-            doc_kind: None,
-            entity_key: None,
-            subject,
-            subject_name: "s",
-            graph,
-            graph_name: "g",
-            use_fast_id_fields,
-            present: None,
-            raw_fields: None,
-            legacy_object,
-            legacy_object_is_fast,
-            text_fields: vec![(fcfg, text)],
         })
     }
 
@@ -2743,57 +2282,39 @@ mod index_impl {
                 }
             };
 
-            let (format_version, config, dictionaries, fields) = match decoded_meta {
-                Some((ver, cfg, dicts)) => {
-                    match payload_version {
-                        Some(pv) if pv != ver => {
-                            return Err(EntityError::CorruptMetadata(format!(
-                                "entity.meta format version {ver} disagrees with commit payload format {pv}"
-                            )));
-                        }
-                        None if ver == ENTITY_FORMAT_VERSION => {
-                            return Err(EntityError::CorruptMetadata(
-                                "format version 3 index is missing commit payload 'format' marker"
-                                    .into(),
-                            ));
-                        }
-                        _ => {}
-                    }
-                    let fields = if ver == ENTITY_FORMAT_VERSION {
-                        resolve_v3_schema(&index.schema(), &cfg)?
-                    } else {
-                        resolve_legacy_schema(&index.schema(), &cfg)?
-                    };
-                    (ver, cfg, dicts, fields)
+            let Some((format_version, config, dictionaries)) = decoded_meta else {
+                return match payload_version {
+                    Some(ENTITY_FORMAT_VERSION) => Err(EntityError::CorruptMetadata(
+                        "missing entity.meta for format version 3 index".into(),
+                    )),
+                    Some(other) => Err(EntityError::UnsupportedFormatVersion {
+                        found: u64::from(other),
+                        supported: SUPPORTED_FORMAT_VERSIONS,
+                    }),
+                    None => Err(EntityError::CorruptMetadata(
+                        "missing entity.meta for entity index".into(),
+                    )),
+                };
+            };
+            match payload_version {
+                Some(pv) if pv != format_version => {
+                    return Err(EntityError::CorruptMetadata(format!(
+                        "entity.meta format version {format_version} disagrees with commit payload format {pv}"
+                    )));
                 }
                 None => {
-                    let ver = match payload_version {
-                        Some(LEGACY_FORMAT_VERSION_V1) => LEGACY_FORMAT_VERSION_V1,
-                        Some(LEGACY_FORMAT_VERSION_V2) => LEGACY_FORMAT_VERSION_V2,
-                        Some(ENTITY_FORMAT_VERSION) => {
-                            return Err(EntityError::CorruptMetadata(
-                                "missing entity.meta for format version 3 index".into(),
-                            ));
-                        }
-                        Some(other) => {
-                            return Err(EntityError::UnsupportedFormatVersion {
-                                found: u64::from(other),
-                                supported: SUPPORTED_FORMAT_VERSIONS,
-                            });
-                        }
-                        None => LEGACY_FORMAT_VERSION_V1,
-                    };
-                    let cfg = EntityConfig::single_field(None);
-                    let fields = resolve_legacy_schema(&index.schema(), &cfg)?;
-                    (ver, cfg, BTreeMap::new(), fields)
+                    return Err(EntityError::CorruptMetadata(
+                        "format version 3 index is missing commit payload 'format' marker".into(),
+                    ));
                 }
-            };
+                _ => {}
+            }
+            let fields = resolve_v3_schema(&index.schema(), &config)?;
 
-            let expected_dicts = (format_version == ENTITY_FORMAT_VERSION).then_some(&dictionaries);
-            let resolved_dicts = resolve_dictionaries(&config, expected_dicts)?;
+            let resolved_dicts = resolve_dictionaries(&config, Some(&dictionaries))?;
             register_tokenizers(&index, resolved_dicts.tokenizers);
 
-            let writer = if !read_only && format_version == ENTITY_FORMAT_VERSION {
+            let writer = if !read_only {
                 Some(
                     index
                         .writer_with_num_threads(1, budgets.writer_heap_bytes)
@@ -2862,7 +2383,7 @@ mod index_impl {
             self.dir.as_deref()
         }
 
-        /// Whether this handle rejects mutations (opened read-only or legacy format 1/2).
+        /// Whether this handle rejects mutations (opened read-only).
         pub fn is_read_only(&self) -> bool {
             self.writer.is_none()
         }
@@ -2894,8 +2415,7 @@ mod index_impl {
             entity_control::run(control, || self.search(query, opts))
         }
 
-        /// Number of committed live documents currently visible to searchers (entity
-        /// documents on format version 3; quad/literal documents on legacy v1/v2 indexes).
+        /// Number of committed live entity documents currently visible to searchers.
         pub fn num_entities(&self) -> Result<u64> {
             let searcher = self.reader.searcher();
             match self.fields.doc_count_term() {
@@ -3015,37 +2535,7 @@ mod index_impl {
             addr: DocAddress,
             id: &EntityId,
         ) -> Result<BTreeMap<String, Vec<String>>> {
-            // Format 3: read lossless `_raw_fields` from the doc store.
-            if self.fields.raw_fields.is_some() {
-                let tdoc: TantivyDocument = searcher.doc(addr).map_err(tantivy_err)?;
-                return Ok(self.extract_stored_entity(id.clone(), &tdoc)?.fields);
-            }
-            // Legacy F03 v2: `text` is indexed without storing, while the original literal
-            // vocabulary key lives in fast column `o`.
-            if self.fields.legacy_object_is_fast {
-                let seg = searcher.segment_reader(addr.segment_ord);
-                if let Some(o_col) = seg.fast_fields().bytes("o").map_err(tantivy_err)? {
-                    let mut buf = Vec::new();
-                    if let Some(ord) = o_col.term_ords(addr.doc_id).next() {
-                        o_col.ord_to_bytes(ord, &mut buf)?;
-                        if let Some(lex) = decode_legacy_literal_key(&buf) {
-                            let mut fields = BTreeMap::new();
-                            fields.insert("text".into(), vec![lex]);
-                            return Ok(fields);
-                        }
-                    }
-                }
-            }
-            // Legacy F03 v1 (stored `o` bytes) or stored `text` fallback.
             let tdoc: TantivyDocument = searcher.doc(addr).map_err(tantivy_err)?;
-            if let Some(o_field) = self.fields.legacy_object
-                && let Some(bytes) = tdoc.get_first(o_field).and_then(|v| v.as_bytes())
-                && let Some(lex) = decode_legacy_literal_key(bytes)
-            {
-                let mut fields = BTreeMap::new();
-                fields.insert("text".into(), vec![lex]);
-                return Ok(fields);
-            }
             Ok(self.extract_stored_entity(id.clone(), &tdoc)?.fields)
         }
 
@@ -3060,18 +2550,7 @@ mod index_impl {
                 let fields = decode_raw_fields(bytes)?;
                 return Ok(EntityDocument { id, fields });
             }
-            // Fallback for legacy single-field indexes without `_raw_fields`
-            let mut doc = EntityDocument::new(id);
-            for (fcfg, field) in &self.fields.text_fields {
-                let vals: Vec<String> = tdoc
-                    .get_all(*field)
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                if !vals.is_empty() {
-                    doc.fields.insert(fcfg.name.clone(), vals);
-                }
-            }
-            Ok(doc)
+            Ok(EntityDocument::new(id))
         }
 
         fn require_writable(&self) -> Result<()> {
@@ -4048,20 +3527,13 @@ mod index_impl {
             &self,
             seg: &tantivy::SegmentReader,
         ) -> Result<(Option<BytesColumn>, Option<BytesColumn>)> {
-            if self.fields.use_fast_id_fields {
-                let sc = seg
-                    .fast_fields()
-                    .bytes(self.fields.subject_name)
-                    .map_err(tantivy_err)?;
-                let gc: Option<BytesColumn> = seg
-                    .fast_fields()
-                    .str(self.fields.graph_name)
-                    .map_err(tantivy_err)?
-                    .map(Into::into);
-                Ok((sc, gc))
-            } else {
-                Ok((None, None))
-            }
+            let sc = seg.fast_fields().bytes("_s").map_err(tantivy_err)?;
+            let gc: Option<BytesColumn> = seg
+                .fast_fields()
+                .str("_g")
+                .map_err(tantivy_err)?
+                .map(Into::into);
+            Ok((sc, gc))
         }
 
         #[cfg(test)]
@@ -4117,38 +3589,19 @@ mod index_impl {
                 ));
             }
             if let Some(subj) = &opts.subject {
-                if self.format_version == ENTITY_FORMAT_VERSION {
-                    filters.push((
-                        Occur::Must,
-                        Box::new(TermQuery::new(
-                            Term::from_field_bytes(self.fields.subject, subj.as_bytes()),
-                            IndexRecordOption::Basic,
-                        )),
-                    ));
-                } else {
-                    let terms: Vec<Term> = encode_legacy_subject_keys(subj)
-                        .into_iter()
-                        .map(|k| Term::from_field_bytes(self.fields.subject, &k))
-                        .collect();
-                    filters.push((Occur::Must, Box::new(TermSetQuery::new(terms))));
-                }
+                filters.push((
+                    Occur::Must,
+                    Box::new(TermQuery::new(
+                        Term::from_field_bytes(self.fields.subject, subj.as_bytes()),
+                        IndexRecordOption::Basic,
+                    )),
+                ));
             }
             if let Some(subjects) = &opts.subjects {
-                let mut terms = Vec::with_capacity(subjects.len());
-                for subject in subjects {
-                    if self.format_version == ENTITY_FORMAT_VERSION {
-                        terms.push(Term::from_field_bytes(
-                            self.fields.subject,
-                            subject.as_bytes(),
-                        ));
-                    } else {
-                        terms.extend(
-                            encode_legacy_subject_keys(subject)
-                                .into_iter()
-                                .map(|key| Term::from_field_bytes(self.fields.subject, &key)),
-                        );
-                    }
-                }
+                let terms: Vec<Term> = subjects
+                    .iter()
+                    .map(|subject| Term::from_field_bytes(self.fields.subject, subject.as_bytes()))
+                    .collect();
                 filters.push((Occur::Must, Box::new(TermSetQuery::new(terms))));
             }
             match &opts.graph {
@@ -4251,11 +3704,7 @@ mod index_impl {
         }
 
         fn decode_subject_bytes(&self, bytes: &[u8]) -> String {
-            if self.format_version == ENTITY_FORMAT_VERSION {
-                String::from_utf8_lossy(bytes).into_owned()
-            } else {
-                decode_legacy_subject_key(bytes)
-            }
+            String::from_utf8_lossy(bytes).into_owned()
         }
 
         fn read_entity_id_streaming(
@@ -4487,18 +3936,8 @@ mod tests {
         assert_eq!(decoded, cfg);
         assert_eq!(decoded_dicts, dicts);
 
-        // Legacy v1 and v2 round-trip
-        for legacy_ver in [LEGACY_FORMAT_VERSION_V1, LEGACY_FORMAT_VERSION_V2] {
-            let single =
-                EntityConfig::single_field(Some(Analyzer::FrenchLight)).with_max_text_bytes(1024);
-            let b = encode_meta(legacy_ver, &single).unwrap();
-            let (v, dec) = decode_meta(&b).unwrap();
-            assert_eq!(v, legacy_ver);
-            assert_eq!(dec, single);
-        }
-
-        // Unknown versions are refused cleanly with UnsupportedFormatVersion
-        for unknown in [0u32, 4, 99, u32::MAX] {
+        // Unknown and retired versions (including 1 and 2) are refused cleanly.
+        for unknown in [0u32, 1, 2, 4, 99, u32::MAX] {
             assert!(matches!(
                 encode_meta(unknown, &cfg),
                 Err(EntityError::UnsupportedFormatVersion { found, .. }) if found == u64::from(unknown)
@@ -4566,17 +4005,14 @@ mod tests {
         assert!(!doc.fields.contains_key("ex:ignored"));
 
         assert_eq!(
-            parse_payload_format(r#"{"format":2,"seq":42}"#),
-            PayloadFormat::Version(2)
-        );
-        assert_eq!(
-            parse_payload_format(r#"{"nested":{"format":99},"format":3}"#),
+            parse_payload_format(r#"{"format":3,"seq":42}"#),
             PayloadFormat::Version(3)
         );
         assert_eq!(
-            parse_payload_format(r#"{"note":"\"format\":99","seq":1}"#),
-            PayloadFormat::Absent
+            parse_payload_format(r#"{"format":2,"seq":42}"#),
+            PayloadFormat::Version(2)
         );
+        assert_eq!(parse_payload_format(r#"{"seq":1}"#), PayloadFormat::Absent);
         assert_eq!(
             parse_payload_format(r#"{"format":4294967296}"#),
             PayloadFormat::OutOfRange("4294967296".into())
@@ -4598,17 +4034,13 @@ mod tests {
             PayloadFormat::Malformed(_)
         ));
         assert!(matches!(
-            parse_payload_format(r#"{"format":3,"format":3}"#),
-            PayloadFormat::Malformed(_)
-        ));
-        assert!(matches!(
             parse_payload_format(r#"{"format":3} trailing"#),
             PayloadFormat::Malformed(_)
         ));
     }
 
     #[test]
-    fn lossless_raw_fields_and_legacy_subject_key_round_trip() {
+    fn lossless_raw_fields_round_trip() {
         let mut fields = BTreeMap::new();
         fields.insert(
             "title".into(),
@@ -4616,56 +4048,6 @@ mod tests {
         );
         let bytes = encode_raw_fields(&fields);
         assert_eq!(decode_raw_fields(&bytes).unwrap(), fields);
-
-        // NamedNode term key
-        assert_eq!(
-            decode_legacy_subject_key(b"<http://example.org/item"),
-            "http://example.org/item"
-        );
-        // Binary blank node keys with non-UTF-8 bytes remain distinct and lossless
-        let bn1 = [b'_', 0xFF, 0xFE, 0x00, 0x01, 0x80, 0x81, 0x82, 0x83];
-        let bn2 = [b'_', 0xFF, 0xFD, 0x00, 0x01, 0x80, 0x81, 0x82, 0x83];
-        let d1 = decode_legacy_subject_key(&bn1);
-        let d2 = decode_legacy_subject_key(&bn2);
-        assert_ne!(d1, d2);
-        assert_eq!(d1, "_:bfffe000180818283");
-        assert!(encode_legacy_subject_keys(&d1).contains(&bn1.to_vec()));
-        assert!(encode_legacy_subject_keys(&d2).contains(&bn2.to_vec()));
-
-        // Real IRI colliding with the rawkey prefix still round-trips unambiguously to `<iri`
-        let raw_iri = "urn:x-sparkles:rawkey:61";
-        assert_eq!(
-            decode_legacy_subject_key(b"<urn:x-sparkles:rawkey:61"),
-            raw_iri
-        );
-        let cands = encode_legacy_subject_keys(raw_iri);
-        assert!(cands.contains(&b"<urn:x-sparkles:rawkey:61".to_vec()));
-        assert!(!cands.contains(&b"a".to_vec()));
-
-        // Real IRI whose hex payload matches a canonical blank-node key (`_:b80`) must NOT
-        // match the blank node's raw bytes (`0x5f || u64_be(0x80)`).
-        let bn80 = [b'_', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
-        let bn80_iri = "urn:x-sparkles:rawkey:5f0000000000000080";
-        assert_eq!(decode_legacy_subject_key(&bn80), "_:b80");
-        let bn80_iri_cands = encode_legacy_subject_keys(bn80_iri);
-        assert!(bn80_iri_cands.contains(&format!("<{bn80_iri}").into_bytes()));
-        assert!(!bn80_iri_cands.contains(&bn80.to_vec()));
-
-        // Non-canonical raw binary key still round-trips via `urn:x-sparkles:rawkey:...`
-        let non_canonical = [b'(', 0xFF, 0xFE];
-        let encoded_nc = decode_legacy_subject_key(&non_canonical);
-        assert_eq!(encoded_nc, "urn:x-sparkles:rawkey:28fffe");
-        assert!(encode_legacy_subject_keys(&encoded_nc).contains(&non_canonical.to_vec()));
-
-        // Legacy F03 literal vocabulary key decoding (`"lex\xFF@lang`)
-        assert_eq!(
-            decode_legacy_literal_key(b"\"Brown Bears\xFF@en"),
-            Some("Brown Bears".into())
-        );
-        assert_eq!(
-            decode_legacy_literal_key(b"\"Plain String\xFF"),
-            Some("Plain String".into())
-        );
     }
 
     /// R4 P2 #1: Both pre-publish (`write_staged_meta`) and post-publish (after `rename`

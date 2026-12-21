@@ -310,24 +310,6 @@ fn combine(prev: char, mark: char) -> Option<char> {
     (add != 0).then(|| char::from_u32(u + add as u32)).flatten()
 }
 
-/// A word folded as the `cjk` analyzer folds its text: widths, and any voiced mark
-/// joined to the kana before it.
-pub fn fold_legacy(word: &str) -> String {
-    let mut out: Vec<char> = Vec::with_capacity(word.len());
-    for c in word.chars() {
-        let f = fold(c);
-        if matches!(f as u32, 0x3099 | 0x309A)
-            && let Some(last) = out.last_mut()
-            && let Some(v) = voiced(*last, f)
-        {
-            *last = v;
-            continue;
-        }
-        out.push(f);
-    }
-    out.into_iter().collect()
-}
-
 /// The tokens of `cjk-lucene`: see [`CjkLuceneTokenizer`].
 #[cfg(test)]
 fn lucene_tokens(text: &str) -> Vec<Token> {

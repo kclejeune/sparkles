@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use super::*;
 
 /// Writes a small MeCab dictionary in IPADIC's layout to `dir`.
@@ -327,25 +328,6 @@ fn ja_and_ko_cut_long_unknown_run_inside_surrogate_pair() {
     assert!(ko_toks[0].text.ends_with('\u{FFFD}'));
     assert_eq!(ko_toks[1].text, "\u{FFFD}");
 
-    // Legacy v1 compatibility mode (used for immutable pre-upgrade snapshot pins)
-    // reproduces the earlier cut before the crossing surrogate pair.
-    let ja_legacy = ja.with_legacy_morph_v1();
-    let ja_legacy_toks = tokens(&ja_legacy, &s);
-    assert_eq!(ja_legacy_toks.len(), 2);
-    assert_eq!(ja_legacy_toks[0].text.encode_utf16().count(), 1023);
-    assert_eq!(ja_legacy_toks[1].text, "\u{20000}");
-
-    let ko_legacy = ko.with_legacy_morph_v1();
-    let ko_legacy_toks = tokens(&ko_legacy, &s);
-    assert_eq!(ko_legacy_toks.len(), 2);
-    assert_eq!(ko_legacy_toks[0].text.encode_utf16().count(), 1023);
-    assert_eq!(ko_legacy_toks[1].text, "\u{20000}");
-
-    // Legacy v1 Kuromoji search-mode penalty counted UTF-16 length while checking only
-    // each scalar's high-surrogate category. When 0xD840 is classified as KANJI and low
-    // surrogates stay DEFAULT, pre-upgrade v1 applies the 6,000 compound penalty to
-    // `𠀀𠀀` (splitting it into `["𠀀", "𠀀"]`), whereas UTF-16 v2 applies no penalty
-    // (keeping `["𠀀𠀀"]`).
     let astral_ja_dir = tmp.path().join("ja-astral-kanji");
     std::fs::create_dir(&astral_ja_dir).unwrap();
     std::fs::write(
@@ -375,10 +357,6 @@ fn ja_and_ko_cut_long_unknown_run_inside_surrogate_pair() {
     assert_eq!(
         texts(&astral_ja, "\u{20000}\u{20000}"),
         ["\u{20000}\u{20000}"]
-    );
-    assert_eq!(
-        texts(&astral_ja.with_legacy_morph_v1(), "\u{20000}\u{20000}"),
-        ["\u{20000}", "\u{20000}"]
     );
 }
 
@@ -425,8 +403,6 @@ fn sidecar_user_dict_and_ja_mode_variants_load_from_dir() {
     assert_ne!(d_normal.fingerprint(), d_search.fingerprint());
     assert_ne!(d_ext.fingerprint(), d_search.fingerprint());
     assert_ne!(d_normal.fingerprint(), d_ext.fingerprint());
-    assert!(d_search.matches_legacy_morph_v1(Some(&raw_file_sha)));
-    assert!(!d_normal.matches_legacy_morph_v1(Some(&raw_file_sha)));
     assert_eq!(texts(&d_normal, "東京都庁"), ["東京都庁"]);
     assert_eq!(texts(&d_search, "東京都庁"), ["東京", "都庁"]);
 
@@ -453,13 +429,11 @@ fn sidecar_user_dict_and_ja_mode_variants_load_from_dir() {
     assert_eq!(ko_sha, ko_raw_sha);
     let ko_loaded = load("ko-dict").unwrap();
     assert_ne!(ko_loaded.fingerprint(), ko_raw_sha);
-    assert!(ko_loaded.matches_legacy_morph_v1(Some(&ko_raw_sha)));
     std::fs::write(user_dict_path_of("ko-dict"), [0xA4, 0xA2, 0x0A]).unwrap();
     assert!(load("ko-dict").is_err());
     let ko_base = load_base("ko-dict").unwrap();
     assert_eq!(ko_base.sha256, ko_raw_sha);
     assert!(ko_base.user_dict().is_none());
-    assert!(ko_base.matches_legacy_morph_v1(Some(&ko_raw_sha)));
 
     // Legacy `Layout::Frequency` keeps `fingerprint() == sha256 == raw_file_sha`.
     let freq_file = tmp.path().join("freq.txt");
@@ -536,87 +510,37 @@ fn smartcn_segmentation_text_source_and_install() {
     assert_eq!(norm_zh("ＦＯＯ"), "ｆｏｏ");
     assert_eq!(norm_zh("FOO"), "foo");
 
-    let freq_file = tmp.path().join("legacy.txt");
-    write_frequency(&freq_file);
-    let freq_bytes = compile(&freq_file, Layout::Frequency).unwrap();
-    install("zh-dict", &freq_bytes).unwrap();
-    assert_eq!(norm_zh("ＦＯＯ"), "foo");
-
-    // Replacing `zh-dict` on disk beneath an already-open searcher must not change
-    // expanded wildcard/prefix normalization for that open index generation.
+    // `zh-dict` normalizes with SmartCN rules (lowercasing without width folding).
     use tantivy::collector::Count;
     use tantivy::schema::{IndexRecordOption, Schema, TextFieldIndexing, TextOptions};
     use tantivy::{Index, doc, tokenizer::TextAnalyzer};
 
-    let make_searcher = |d: Arc<Dictionary>| {
-        let mut sb = Schema::builder();
-        let opts = TextOptions::default().set_indexing_options(
-            TextFieldIndexing::default()
-                .set_tokenizer("zh-dict")
-                .set_index_option(IndexRecordOption::WithFreqsAndPositions),
-        );
-        let field = sb.add_text_field("t", opts);
-        let idx = Index::create_in_ram(sb.build());
-        let tok = TextAnalyzer::builder(DictTokenizer(d))
-            .filter(crate::filters::MapFilter(crate::filters::lowercase))
-            .build();
-        idx.tokenizers().register("zh-dict", tok);
-        let mut w = idx.writer_with_num_threads(1, 15_000_000).unwrap();
-        w.add_document(doc!(field => "foobar")).unwrap();
-        w.commit().unwrap();
-        (idx.reader().unwrap().searcher(), field)
-    };
-
-    let (freq_searcher, freq_field) = make_searcher(load("zh-dict").unwrap());
-    let q1 = crate::lucene::parse(
-        "ＦＯＯ*",
-        &freq_searcher,
-        freq_field,
-        Some(crate::Analyzer::ZhDict),
-    )
-    .unwrap();
-    assert_eq!(freq_searcher.search(&q1.query, &Count).unwrap(), 1);
-
-    // Replace on-disk `zh-dict` with SmartCN while `freq_searcher` stays open.
-    install("zh-dict", &bytes).unwrap();
-    let q2 = crate::lucene::parse(
-        "ＦＯＯ*",
-        &freq_searcher,
-        freq_field,
-        Some(crate::Analyzer::ZhDict),
-    )
-    .unwrap();
-    assert_eq!(freq_searcher.search(&q2.query, &Count).unwrap(), 1);
-    let q2_adj = crate::lucene::parse_adjusted(
-        "ＦＯＯ*",
-        &freq_searcher,
-        freq_field,
-        Some(crate::Analyzer::ZhDict),
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(freq_searcher.search(&q2_adj.query, &Count).unwrap(), 1);
-
-    // And conversely: an open SmartCN searcher keeps SmartCN normalization when the
-    // on-disk dictionary is swapped back to Frequency.
-    let (sc_searcher, sc_field) = make_searcher(load("zh-dict").unwrap());
-    install("zh-dict", &freq_bytes).unwrap();
+    let mut sb = Schema::builder();
+    let opts = TextOptions::default().set_indexing_options(
+        TextFieldIndexing::default()
+            .set_tokenizer("zh-dict")
+            .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+    );
+    let field = sb.add_text_field("t", opts);
+    let idx = Index::create_in_ram(sb.build());
+    let tok = TextAnalyzer::builder(DictTokenizer(load("zh-dict").unwrap()))
+        .filter(crate::filters::MapFilter(crate::filters::lowercase))
+        .build();
+    idx.tokenizers().register("zh-dict", tok);
+    let mut w = idx.writer_with_num_threads(1, 15_000_000).unwrap();
+    w.add_document(doc!(field => "foobar")).unwrap();
+    w.commit().unwrap();
+    let sc_searcher = idx.reader().unwrap().searcher();
     let q3 = crate::lucene::parse(
         "ＦＯＯ*",
         &sc_searcher,
-        sc_field,
+        field,
         Some(crate::Analyzer::ZhDict),
     )
     .unwrap();
     assert_eq!(sc_searcher.search(&q3.query, &Count).unwrap(), 0);
-    let q4 = crate::lucene::parse(
-        "foo*",
-        &sc_searcher,
-        sc_field,
-        Some(crate::Analyzer::ZhDict),
-    )
-    .unwrap();
+    let q4 =
+        crate::lucene::parse("foo*", &sc_searcher, field, Some(crate::Analyzer::ZhDict)).unwrap();
     assert_eq!(sc_searcher.search(&q4.query, &Count).unwrap(), 1);
 }
 
