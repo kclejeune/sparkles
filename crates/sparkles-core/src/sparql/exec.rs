@@ -17323,58 +17323,16 @@ pub(super) struct RemoteAnswer {
     buffered_before_output: bool,
 }
 
-/// How a streamed SERVICE answer is charged to its query (see [`super::svcread`]). An
-/// eager call reads without one.
-pub(super) struct Meter<'a> {
-    pub(super) ctx: &'a std::sync::Arc<Ctx>,
-    /// Decode late-head bindings one at a time under the strict policy.
-    pub(super) strict: bool,
-}
-
-/// Move the members after `results` (including the head) ahead of it in
-/// the already validated and charged buffer. Keep all member spellings and
-/// values intact. sparesults can then decode one solution at a time.
-fn head_first(bytes: &mut [u8]) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct Envelope<'a> {
-        #[serde(borrow)]
-        results: &'a serde_json::value::RawValue,
-        #[serde(borrow, rename = "head")]
-        _head: &'a serde_json::value::RawValue,
-    }
-    let offset = if bytes.starts_with(b"\xef\xbb\xbf") {
-        3
-    } else {
-        0
-    };
-    let bytes = &mut bytes[offset..];
-    let invalid = || Error::invalid("expected a JSON SERVICE results object with a head");
-    let envelope: Envelope<'_> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    let results = envelope.results.get();
-    let end = results.as_ptr() as usize - bytes.as_ptr() as usize + results.len();
-    let first = bytes.iter().position(|&b| b == b'{').ok_or_else(invalid)? + 1;
-    let last = bytes.iter().rposition(|&b| b == b'}').ok_or_else(invalid)?;
-    let comma = bytes[end..last]
-        .iter()
-        .position(|&b| b == b',')
-        .ok_or_else(invalid)?
-        + end;
-    bytes[comma..last].rotate_left(1);
-    bytes[first..last].rotate_left(comma - first);
-    Ok(())
-}
-
 impl RemoteAnswer {
     /// Send `query` to `url` through the outbound policy and read the head of its
     /// response. The transfer's timeout is the outbound policy's, cut to the query's
     /// deadline as it stands now, and it counts from the start of the request.
     pub(super) fn open(
-        ctx: &Ctx,
+        ctx: &std::sync::Arc<Ctx>,
         url: &oxrdf::NamedNode,
         query: &str,
-        meter: Option<Meter<'_>>,
     ) -> Result<Self> {
-        Self::open_within(ctx, url, query, meter, None)
+        Self::open_within(ctx, url, query, Some(ctx), None)
     }
 
     /// [`RemoteAnswer::open`] drawing on `share` in place of the request's outbound
@@ -17383,7 +17341,7 @@ impl RemoteAnswer {
         ctx: &Ctx,
         url: &oxrdf::NamedNode,
         query: &str,
-        meter: Option<Meter<'_>>,
+        cursor: Option<&std::sync::Arc<Ctx>>,
         share: Option<&std::sync::Arc<crate::outbound::RequestBudget>>,
     ) -> Result<Self> {
         // the host of the endpoint (no user info, no port)
@@ -17459,7 +17417,7 @@ impl RemoteAnswer {
         // Late-head JSON responses are validated to EOF before sparesults reads them so
         // trailing truncation or garbage after `"vars"` cannot look like clean EOF.
         let mut buffered_before_output = false;
-        let (body, window): (Box<dyn std::io::Read + Send>, _) = match meter {
+        let (body, window): (Box<dyn std::io::Read + Send>, _) = match cursor {
             None => {
                 if syntax == crate::nesting::Syntax::Json {
                     let mut body = body;
@@ -17523,56 +17481,48 @@ impl RemoteAnswer {
                     )
                 }
             }
-            Some(meter) => {
+            Some(ctx) => {
                 let mut body = body;
-                let charge = super::svcread::charge(meter.ctx)?;
+                let charge = super::svcread::charge(ctx)?;
                 let window = std::sync::Arc::new(super::svcread::Window::default());
-                let reader: Box<dyn std::io::Read + Send> = if syntax
-                    == crate::nesting::Syntax::Json
-                {
-                    let mut staging = super::svcread::StagingCharge::from_cursor(charge);
-                    let start = super::svcread::json_start(&mut body, &mut staging, meter.ctx)
-                        .map_err(|e| Self::failed(url.as_str(), e.into()))?;
-                    buffered_before_output = start.late;
-                    if start.late {
-                        let mut bytes = super::svcread::read_late_json(
-                            start,
-                            &mut body,
-                            &mut staging,
-                            meter.ctx,
-                        )
-                        .map_err(|e| Self::failed(url.as_str(), e.into()))?;
-                        if meter.strict {
-                            head_first(&mut bytes)
-                                .map_err(|e| Error::Service(format!("<{}>: {e}", url.as_str())))?;
-                            meter.ctx.check()?;
+                let reader: Box<dyn std::io::Read + Send> =
+                    if syntax == crate::nesting::Syntax::Json {
+                        let mut staging = super::svcread::StagingCharge::from_cursor(charge);
+                        let start = super::svcread::json_start(&mut body, &mut staging, ctx)
+                            .map_err(|e| Self::failed(url.as_str(), e.into()))?;
+                        buffered_before_output = start.late;
+                        if start.late {
+                            // The validator already moves the head ahead of the bindings
+                            // in the charged buffer for both cursor policies.
+                            let bytes =
+                                super::svcread::read_late_json(start, &mut body, &mut staging, ctx)
+                                    .map_err(|e| Self::failed(url.as_str(), e.into()))?;
+                            Box::new(super::svcread::Metered::precharged(
+                                std::io::Cursor::new(bytes),
+                                staging.into_cursor(),
+                                window.clone(),
+                            ))
+                        } else {
+                            let base = (start.decided as u64)
+                                .saturating_mul(super::svcread::head_factor());
+                            let bytes = std::io::Cursor::new(start.bytes);
+                            Box::new(super::svcread::Metered::new(
+                                std::io::Read::chain(bytes, body),
+                                staging,
+                                base,
+                                false,
+                                window.clone(),
+                            ))
                         }
-                        Box::new(super::svcread::Metered::precharged(
-                            std::io::Cursor::new(bytes),
-                            staging.into_cursor(),
-                            window.clone(),
-                        ))
                     } else {
-                        let base =
-                            (start.decided as u64).saturating_mul(super::svcread::head_factor());
-                        let bytes = std::io::Cursor::new(start.bytes);
                         Box::new(super::svcread::Metered::new(
-                            std::io::Read::chain(bytes, body),
-                            staging,
-                            base,
+                            body,
+                            super::svcread::StagingCharge::from_cursor(charge),
+                            0,
                             false,
                             window.clone(),
                         ))
-                    }
-                } else {
-                    Box::new(super::svcread::Metered::new(
-                        body,
-                        super::svcread::StagingCharge::from_cursor(charge),
-                        0,
-                        false,
-                        window.clone(),
-                    ))
-                };
+                    };
                 (reader, Some(window))
             }
         };

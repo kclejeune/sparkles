@@ -4446,8 +4446,9 @@ Apply rejects a missing or malformed tag, a list, a wildcard, repeated tags or
 `at`, `dryRun`, `changes` and `entailments` from the URI. Omit `Sparkles-Dry-Run`,
 `Sparkles-At` and `Accept-Datetime` too. The dataset root refuses this media type.
 Escape ampersands as `\u0026` in both JSON requests. If the server omits the
-capability or refuses the media type, stop. Raw and form updates ignore this
-condition, so retrying in either form could write to a different revision.
+capability or refuses the media type, stop. Raw and form updates check a supplied
+`If-Match` against the head, but they do not verify the reviewed `datasetId`.
+Never retry Apply in either form.
 
 For a reviewed upload, first check that `GET /$/branches/{ds}` returns
 `uploadBranchIfMatch: true`. Send the same form of tag using the selected row's

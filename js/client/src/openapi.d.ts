@@ -36395,7 +36395,7 @@ export interface operations {
                 threads?: number;
             };
             header?: {
-                /** @description Required only for conditional Apply. Send one canonical W/"<branchId>:<head>:ttl" tag for the serving branch and reviewed head. Raw and form updates do not enforce this condition. */
+                /** @description Required only for conditional Apply. Send one canonical W/"<branchId>:<head>:ttl" tag for the serving branch and reviewed head. Raw and form updates check a supplied tag against the head without verifying the reviewed datasetId. */
                 "If-Match"?: string;
                 /** @description The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted. */
                 "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];

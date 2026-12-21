@@ -710,7 +710,7 @@ fn protocol(p: &mut Paths) {
             .query("using-graph-uri", strings(), "`USING` graphs.")
             .query("using-named-graph-uri", strings(), "`USING NAMED` graphs.")
             .params(&["memoryMb", "maxRows", "maxRowsProduced", "aggregateErrors"])
-            .hdr_str("If-Match", r#"Required only for conditional Apply. Send one canonical W/"<branchId>:<head>:ttl" tag for the serving branch and reviewed head. Raw and form updates do not enforce this condition."#)
+            .hdr_str("If-Match", r#"Required only for conditional Apply. Send one canonical W/"<branchId>:<head>:ttl" tag for the serving branch and reviewed head. Raw and form updates check a supplied tag against the head without verifying the reviewed datasetId."#)
             .body(true, "The update.", media_content([
                 ("application/sparql-update", string()),
                 ("application/vnd.sparkles.update-preview+json", preview_schema),

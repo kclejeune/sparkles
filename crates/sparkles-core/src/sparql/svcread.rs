@@ -7,7 +7,7 @@
 //! top-level `results` or `boolean` member, to tell the two orders apart before
 //! sparesults sees a byte. When results arrive first, keep the charged raw
 //! bindings until the head is known and replay with the head first. This lets
-//! sparesults decode one solution at a time. Strict cursor admission is in exec.
+//! sparesults decode one solution at a time for both cursor policies.
 //!
 //! The charge comes from byte counts alone, reserved in [`Metered::read`] before the
 //! parser has the bytes, so it is in place before the parser builds anything from them.
@@ -1014,7 +1014,19 @@ pub(super) struct Start {
     parser: LowLevelJsonParser,
     ending: bool,
     grammar: ParserGrammar,
-    in_head: bool,
+    // A head without vars can precede results even when the probe reports late.
+    seen_head: bool,
+}
+
+fn note_head(seen_head: &mut bool) -> io::Result<()> {
+    if *seen_head {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "duplicate SPARQL JSON head",
+        ));
+    }
+    *seen_head = true;
+    Ok(())
 }
 
 /// Read the start of a JSON response up to its top-level `results` or `boolean` member,
@@ -1040,6 +1052,7 @@ fn json_start_inner(
     let mut bytes = Vec::new();
     let (mut at, mut ending) = (0usize, false);
     let (mut in_head, mut vars, mut seen_token) = (false, false, false);
+    let mut seen_head = false;
     let mut incomplete_retries = 0usize;
     loop {
         // A transport read may end the whitespace prefix and deliver the
@@ -1096,6 +1109,9 @@ fn json_start_inner(
                         "boolean" => Some(false),
                         other => {
                             in_head = other == "head";
+                            if in_head {
+                                note_head(&mut seen_head)?;
+                            }
                             continue;
                         }
                     },
@@ -1116,7 +1132,7 @@ fn json_start_inner(
                     parser,
                     ending,
                     grammar,
-                    in_head,
+                    seen_head,
                 },
                 incomplete_retries,
             ));
@@ -1214,11 +1230,12 @@ fn read_late_json_inner(
         mut parser,
         mut ending,
         mut grammar,
-        mut in_head,
+        mut seen_head,
         ..
     } = start;
     // The start probe stopped at a root results key. Locate the late
     // head with parser events, never by matching text inside a binding.
+    let mut in_head = false;
     let mut head_separator = None;
     let mut head_end = None;
     let mut head_has_vars = false;
@@ -1277,6 +1294,11 @@ fn read_late_json_inner(
                     bytes[comma..end].rotate_left(1);
                     bytes[first..end].rotate_right(end - comma);
                     ctx.check().map_err(io::Error::other)?;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected a SPARQL JSON head with variables",
+                    ));
                 }
                 return Ok((bytes, incomplete_retries));
             }
@@ -1316,14 +1338,16 @@ fn read_late_json_inner(
                         in_head = false;
                     }
                     JsonEvent::ObjectKey(key) if prev_depth == 1 => {
+                        // The probe has already consumed the first results key.
+                        if key == "results" {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "duplicate SPARQL JSON results",
+                            ));
+                        }
                         in_head = key.as_ref() == "head";
                         if in_head {
-                            if head_separator.is_some() {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "duplicate SPARQL JSON head",
-                                ));
-                            }
+                            note_head(&mut seen_head)?;
                             // The decoded key is exactly "head", so even a
                             // Unicode-escaped spelling cannot contain a comma.
                             head_separator = bytes[..at].iter().rposition(|b| *b == b',');
@@ -1543,6 +1567,8 @@ mod tests {
         ctx.attach_owner();
 
         let bad_cases = [
+            br#"{"results":{"bindings":[]}}"#.as_slice(),
+            br#"{"results":{"bindings":[]},"head":{"vars":[]},"results":{"bindings":[]}}"#.as_slice(),
             br#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:s"}}]},"head":{"vars":["s"]"#.as_slice(),
             br#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:s"}}]},"head":{"vars":["s"]}} trailing"#.as_slice(),
             br#"{"results":{"bindings":[]},"head":{"vars":["s"],"links":123}}"#.as_slice(),

@@ -3524,7 +3524,7 @@ mod tests {
         drop(cat.create("b", &Default::default()).unwrap());
         drop(cat);
         let settings = dir.path().join("databases/b/describe.json");
-        std::fs::write(&settings, r#"{"format": 2}"#).unwrap();
+        std::fs::write(&settings, r#"{"format": 3}"#).unwrap();
         let cat = Catalog::open(dir.path(), Default::default()).unwrap();
         assert!(cat.get("b").is_none());
         assert_eq!(cat.refused().len(), 1);
@@ -3542,7 +3542,7 @@ mod tests {
     #[test]
     fn a_dataset_with_a_newer_settings_file_is_refused_alone() {
         for (file, body) in [
-            ("describe.json", r#"{"format": 2}"#),
+            ("describe.json", r#"{"format": 3}"#),
             ("rdfs.json", r#"{"rdfsFormat": 2, "graph": "default"}"#),
         ] {
             let dir = tempfile::tempdir().unwrap();

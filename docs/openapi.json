@@ -85017,7 +85017,7 @@
             "$ref": "#/components/parameters/aggregateErrors"
           },
           {
-            "description": "Required only for conditional Apply. Send one canonical W/\"<branchId>:<head>:ttl\" tag for the serving branch and reviewed head. Raw and form updates do not enforce this condition.",
+            "description": "Required only for conditional Apply. Send one canonical W/\"<branchId>:<head>:ttl\" tag for the serving branch and reviewed head. Raw and form updates check a supplied tag against the head without verifying the reviewed datasetId.",
             "in": "header",
             "name": "If-Match",
             "schema": {

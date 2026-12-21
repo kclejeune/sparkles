@@ -345,20 +345,26 @@ async fn reviewed_apply_needs_a_live_service_and_cannot_fall_back_to_raw_update(
     assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
     assert_eq!(s.head(), 3);
 
-    // An old-style request with the very same stale tag is unconditional.
-    let r = call(
-        &s.app,
-        "POST",
-        "/h/update",
-        &[
-            ("content-type", "application/sparql-update"),
-            ("if-match", tag.as_str()),
-        ],
-        text,
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    assert_eq!(s.head(), 4);
+    // Raw updates also check a supplied tag, but carry no reviewed dataset ID.
+    let current = get(&s.app, "/h/data?default", &[]).await.etag();
+    for (etag, status, head) in [
+        (tag, StatusCode::PRECONDITION_FAILED, 3),
+        (current, StatusCode::OK, 4),
+    ] {
+        let r = call(
+            &s.app,
+            "POST",
+            "/h/update",
+            &[
+                ("content-type", "application/sparql-update"),
+                ("if-match", &etag),
+            ],
+            text,
+        )
+        .await;
+        assert_eq!(r.status, status, "{}", r.text());
+        assert_eq!(s.head(), head);
+    }
 }
 
 #[tokio::test]

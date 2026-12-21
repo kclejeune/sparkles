@@ -216,6 +216,97 @@ async fn cancelled_live_frame_preserves_the_page() {
     assert_eq!(read(&s, &uri).await["events"], json!([]));
 }
 
+#[tokio::test]
+async fn stdio_live_read_expires_while_the_watch_is_locked() {
+    let server = server_with(
+        &[("t", &[FIXTURE])],
+        McpConfig {
+            max_timeout: Duration::from_millis(250),
+            ..Default::default()
+        },
+    );
+    let uri = watch(&server).await;
+    let mut client = Client::start(server.clone());
+    let entry = server.live.lock()[&uri].clone();
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        let _guard = entry.lock();
+        locked.send(()).unwrap();
+        // Bound a regression that stalls the only runtime thread.
+        wait.recv_timeout(Duration::from_secs(5))
+    });
+    ready.await.unwrap();
+    let reply = client
+        .request(42, "resources/read", json!({"_meta":m(), "uri":uri}))
+        .await;
+    let _ = release.send(());
+    holder
+        .await
+        .unwrap()
+        .expect("deadline must win before unlock");
+    assert_eq!(reply["error"]["data"]["code"], "timeout", "{reply}");
+    assert_eq!(read(&server, &uri).await["events"][0]["event"], "snapshot");
+}
+
+#[tokio::test]
+async fn refused_live_frame_releases_the_page_before_the_transport_hook() {
+    use crate::mcp::retained::{
+        Framing, RetainedResourceParams, RetainedResourceResult, StagedResponse,
+    };
+    use rmcp::model::{CacheScope, RequestId};
+    use sparkles::sparql::output::NativeBudget;
+
+    let s = fixture_server();
+    let uri = watch(&s).await;
+    let mut request = s.clone();
+    let delivery = request.track_delivery(Arc::new(AtomicBool::new(false)));
+    let snapshot = read(&request, &uri).await;
+    drop(request);
+    let slot = ResponseSlot::open();
+    delivery.arm(&slot);
+    let preparation =
+        sparkles::access::Preparation::new(sparkles::task::Control::none(), 128 << 10).unwrap();
+    let budget = NativeBudget::from_preparation(&preparation).unwrap();
+    let mut result = RetainedResourceResult::new(RetainedResourceParams {
+        uri: uri.clone(),
+        mime_type: "application/json",
+        text: budget.text(&snapshot.to_string()).unwrap(),
+        modern: true,
+        ttl_ms: 0,
+        cache_scope: CacheScope::Private,
+        budget,
+        preparation,
+    })
+    .unwrap();
+    result.delivery = Some(delivery);
+    let frame = StagedResponse::Resource {
+        id: RequestId::String("x".repeat(256 << 10).into()),
+        result,
+    }
+    .into_frame_or_error(Framing::NdJson, 30.0);
+    let error: Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(error["error"]["data"]["code"], "budget-memory");
+
+    // The transport still owns the old hook when the client retries.
+    let mut retry = s.clone();
+    let pending = retry.track_delivery(Arc::new(AtomicBool::new(false)));
+    assert_eq!(read(&retry, &uri).await, snapshot);
+    let settled = s.pending_live_read(&uri).unwrap();
+    slot.close();
+    assert!(settled.has_changed().is_ok());
+    assert!(
+        s.read_resource(&uri, call_for(Principal::local()))
+            .await
+            .is_err()
+    );
+    pending.encoded();
+    drop(pending);
+    drop(retry);
+    assert!(settled.has_changed().is_err());
+    assert_eq!(read(&s, &uri).await["events"], json!([]));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_stdio_response_does_not_consume_the_live_snapshot() {
     let server = server_with(

@@ -1777,7 +1777,10 @@ fn backup_racing_import(memory: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let source = dir.path().join("import.ttl");
-    let pool = QueryPool::with_retained_capacity(16 * MIB, MIB).unwrap();
+    // A memory backup builds a generation. Keep the import journal's retained
+    // limit unchanged while allowing the builder its 128 MiB work grant.
+    let work = if memory { 144 * MIB } else { 16 * MIB };
+    let pool = QueryPool::with_retained_capacity(work, MIB).unwrap();
     let options = DatasetOptions {
         pool: Some(pool.clone()),
         closure_cache_triples: 0,
