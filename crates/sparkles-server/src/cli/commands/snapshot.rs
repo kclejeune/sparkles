@@ -35,6 +35,12 @@ pub enum SnapshotCmd {
         #[arg(long, default_value = "text")]
         format: String,
     },
+    /// Rebuild the pinned state as its own generation
+    Rebase {
+        #[arg(long)]
+        loc: PathBuf,
+        name: String,
+    },
     /// Remove a named snapshot (and the history only it kept)
     Delete {
         #[arg(long)]
@@ -182,6 +188,11 @@ pub fn run(cmd: SnapshotCmd, opts: StoreOptions) -> Result<()> {
                     );
                 }
             }
+        }
+        SnapshotCmd::Rebase { loc, name } => {
+            let store = branch::open_db(&loc, opts)?;
+            let pin = store.rebase_snapshot(&name, &sparkles::task::Control::none())?;
+            println!("rebased {name} at commit {}", pin.seq);
         }
         SnapshotCmd::Delete { loc, name } => {
             let store = branch::open_db(&loc, opts)?;

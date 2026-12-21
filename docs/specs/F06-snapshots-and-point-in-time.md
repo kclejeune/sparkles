@@ -1402,6 +1402,17 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+Rebasing uses a gap reserved immediately below a new current generation.
+This costs a live compaction and keeps the existing recovery and backup formats.
+The bulk builder runs outside the writer lock. Publication rechecks the pin,
+renames the finished base and syncs its parent before retiring unneeded history.
+
+Indexed pin creation leases its RDF generation while the text index builds
+outside the writer lock. Publication checks the name, owner and limits again.
+A retained backup carries each indexed pin's text configuration, so restore can
+rebuild it even when the live index is disabled. A reader without support for the
+snapshot text feature refuses such a backup.
+
 Item 745 updates HTTP history and diff term parsing to oxrdf 0.3.5. Numeric objects
 inside direct or nested RDF 1.2 triple terms retain their numeric lexical value and
 datatype, so the filters match the recorded quads. Regression tests cover signed

@@ -533,6 +533,13 @@ no permit.
 
 ### Remaining integration contract
 
+Automatic ARQ fallback can submit an unbound multi-triple basic graph pattern
+on the original default graph as one native SELECT. Jena evaluates the enclosing
+functions and filters. Nonidentity inputs, custom stages and other graph views
+continue through ARQ. The HTTP client accepts DESCRIBE and all query budget
+options. The automatic module name, current allocator and transaction worker
+remain the supported configuration. Their alternatives have no parity claim.
+
 Typed branch relink is available, as the later
 [F09 Outcome](../F09-branches-and-merges.md#outcome) records. Earlier omissions above
 describe the original landing. Roadmap item 76 owns batched ARQ fallback graph

@@ -859,6 +859,14 @@ impl Builder {
         ))
     }
 
+    pub(crate) fn archive_encoder(&self, next_ordinal: u64) -> Encoder<'_> {
+        let mut scope = self.new_scope();
+        Arc::get_mut(&mut scope)
+            .expect("fresh label scope")
+            .archive_ordinals = Some(next_ordinal);
+        self.encoder(scope)
+    }
+
     pub fn encoder(&self, scope: Arc<LabelScope>) -> Encoder<'_> {
         Encoder {
             b: self,

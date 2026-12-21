@@ -51,6 +51,9 @@ pub struct CsvArgs {
     /// mode) or not (none)
     #[arg(long, value_name = "CHECK", value_parser = ["keys", "none"])]
     pub csvw_check: Option<String>,
+    /// Handle recoverable CSVW metadata and cell errors as warnings with defaults.
+    #[arg(long, value_name = "MODE", value_parser = ["strict", "warn"])]
+    pub csvw_errors: Option<String>,
     /// CONSTRUCT templates: read the target database (--loc) while mapping
     #[arg(long, requires = "template_input")]
     pub lookup: bool,
@@ -142,6 +145,10 @@ impl CsvArgs {
         }
     }
 
+    fn lenient(&self) -> bool {
+        self.csvw_errors.as_deref() == Some("warn")
+    }
+
     fn standard(&self) -> bool {
         self.csvw_mode.as_deref() == Some("standard")
     }
@@ -186,7 +193,7 @@ impl CsvArgs {
             ));
         }
         let metadata = match &self.mapping {
-            Some(m) => Some(cache.metadata(m)?),
+            Some(m) => Some(cache.metadata(m, self.lenient())?),
             None => None,
         };
         if let Some(t) = &self.template {
@@ -209,7 +216,10 @@ impl CsvArgs {
             let found = PathBuf::from(found);
             if found.is_file() {
                 let note = format!("using the CSVW metadata in {}", found.display());
-                return Ok((Mapping::Csvw(cache.metadata(&found)?), Some(note)));
+                return Ok((
+                    Mapping::Csvw(cache.metadata(&found, self.lenient())?),
+                    Some(note),
+                ));
             }
         }
         Ok((
@@ -229,11 +239,16 @@ struct Cache {
 }
 
 impl Cache {
-    fn metadata(&mut self, p: &Path) -> Result<Arc<tabular::Metadata>> {
+    fn metadata(&mut self, p: &Path, lenient: bool) -> Result<Arc<tabular::Metadata>> {
         if let Some((_, m)) = self.metadata.iter().find(|(q, _)| q == p) {
             return Ok(m.clone());
         }
-        let m = Arc::new(tabular::read_metadata(p)?);
+        let text =
+            std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+        let m = Arc::new(
+            tabular::csvw::parse_with(&text, Some(&tabular::file_url(p)), lenient)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?,
+        );
         self.metadata.push((p.to_path_buf(), m.clone()));
         Ok(m)
     }
@@ -283,6 +298,7 @@ impl Tables {
         };
         o.name = name.to_string();
         o.tsv = tsv;
+        o.lenient = self.args.lenient();
         o.base = self.args.base.clone();
         o.part = self.part;
         self.part += 1;
@@ -310,7 +326,7 @@ fn jobs(files: &[PathBuf], args: &CsvArgs) -> Result<Vec<Job>> {
         if let Some(m) = &args.mapping
             && files.is_empty()
         {
-            let meta = cache.metadata(m)?;
+            let meta = cache.metadata(m, args.lenient())?;
             let mut out = Vec::new();
             for (i, t) in meta.tables.iter().enumerate() {
                 let url = t
@@ -374,6 +390,7 @@ fn options(job: &Job, args: &CsvArgs, part: usize) -> Options {
     o.table = job.table;
     o.part = part;
     o.standard = args.standard();
+    o.lenient = args.lenient();
     o
 }
 

@@ -10,8 +10,15 @@ use std::time::Instant;
 #[derive(clap::Args)]
 pub struct CloneArgs {
     /// Source database directory
-    #[arg(long)]
-    pub loc: PathBuf,
+    #[arg(
+        long,
+        required_unless_present = "from_archive",
+        conflicts_with = "from_archive"
+    )]
+    pub loc: Option<PathBuf>,
+    /// Read a complete Sparkles archive instead of opening a local store.
+    #[arg(long, conflicts_with_all = ["at", "graphs", "inferences", "mode"])]
+    pub from_archive: Option<PathBuf>,
     /// Destination directory (must not exist, or be empty)
     #[arg(long)]
     pub to: PathBuf,
@@ -35,12 +42,29 @@ pub struct CloneArgs {
 pub fn run(args: CloneArgs, opts: StoreOptions) -> Result<()> {
     let CloneArgs {
         loc,
+        from_archive,
         to,
         inferences,
         at,
         graphs,
         mode,
     } = args;
+    if let Some(path) = from_archive {
+        if branch::explicit_branch().is_some() {
+            bail!("--branch selects a source and cannot be used with --from-archive");
+        }
+        let input = std::io::BufReader::new(std::fs::File::open(path)?);
+        let report =
+            sparkles::cloning::import_archive(input, &to, &opts, &sparkles::task::Control::none())?;
+        eprintln!(
+            "cloned commit {} ({} quads) into {}",
+            report.forked_from.seq,
+            report.quads,
+            to.display()
+        );
+        return Ok(());
+    }
+    let loc = loc.context("--loc or --from-archive is required")?;
     let at: Option<sparkles::history::At> = at.as_deref().map(str::parse).transpose()?;
     let inferences = clone::Inferences::parse(&inferences)
         .with_context(|| format!("--inferences must be copy or drop, not '{inferences}'"))?;
@@ -76,5 +100,74 @@ pub fn run(args: CloneArgs, opts: StoreOptions) -> Result<()> {
         r.method.name(),
         t.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+#[derive(clap::Args)]
+pub struct ExportArgs {
+    #[command(flatten)]
+    target: branch::Target,
+    #[arg(long)]
+    at: Option<String>,
+    #[arg(short = 'o', long)]
+    out: PathBuf,
+}
+
+pub fn export(args: ExportArgs, opts: StoreOptions) -> Result<()> {
+    let parent = args
+        .out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    if let Some(loc) = args.target.loc.as_ref() {
+        let db = branch::open_existing_db(loc, opts)?;
+        db.export_archive(
+            std::io::BufWriter::new(tmp.as_file_mut()),
+            &sparkles::store::CloneOptions {
+                at: args.at.as_deref().map(str::parse).transpose()?,
+                ..Default::default()
+            },
+        )?;
+    } else {
+        #[cfg(feature = "auth")]
+        {
+            let (remote, ds) = crate::cli::common::open_remote_dataset(
+                args.target.server.as_deref(),
+                args.target.dataset.as_deref(),
+                args.target.insecure_http,
+            )?;
+            let mut route = format!("/$/export/{}", crate::cli::common::percent_encode(ds));
+            let mut params = Vec::new();
+            if let Some(at) = args.at {
+                params.push(format!("at={}", crate::cli::common::percent_encode(&at)));
+            }
+            if let Some(branch) = branch::branch() {
+                params.push(format!(
+                    "branch={}",
+                    crate::cli::common::percent_encode(branch)
+                ));
+            }
+            if !params.is_empty() {
+                route.push('?');
+                route.push_str(&params.join("&"));
+            }
+            let request = remote.req(reqwest::Method::GET, &route);
+            let mut response = remote.check(request.send(), Some(ds))?;
+            if response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                != Some(sparkles::cloning::ARCHIVE_MEDIA_TYPE)
+            {
+                bail!("server did not return a Sparkles archive");
+            }
+            std::io::copy(&mut response, tmp.as_file_mut())?;
+        }
+        #[cfg(not(feature = "auth"))]
+        return crate::cli::common::remote_unavailable();
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(args.out)?;
     Ok(())
 }

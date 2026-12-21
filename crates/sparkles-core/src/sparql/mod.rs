@@ -225,6 +225,7 @@ pub struct QueryOptions {
     pub outbound_budget: Option<Arc<crate::outbound::RequestBudget>>,
     /// How DESCRIBE describes a resource (see [`describe`]).
     pub describe: describe::DescribeOptions,
+    pub describe_handler: Option<Arc<dyn describe::DescribeHandler>>,
     /// The count of rows produced that [`max_rows_produced`](Self::max_rows_produced)
     /// limits (`None`: a new one), shared by several queries that count as one request,
     /// such as the fetch groups of one GraphQL request.
@@ -1313,6 +1314,7 @@ fn make_ctx_input_policy(
     ctx.algo_projections = opts.algo_projections.clone();
     ctx.views = opts.views.clone();
     ctx.extensions = opts.extensions.clone();
+    ctx.describe_handler = opts.describe_handler.clone();
     ctx.typed_path_limits = opts.typed_path_limits;
     if let Some(s) = &opts.service_scope {
         ctx.service_scope = s.clone();

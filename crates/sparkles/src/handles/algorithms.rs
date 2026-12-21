@@ -79,8 +79,19 @@ impl Algorithms {
         req: &AlgoRequest,
         opts: &QueryOptions,
     ) -> Result<crate::sparql::output::OwnedText> {
+        self.stats_of(self.ds.snapshot(), req, &self.ds.with_query_defaults(opts))
+    }
+
+    /// Run against a transaction or historical snapshot with fully resolved
+    /// query options. The caller chooses the inference policy for that snapshot.
+    pub fn stats_of(
+        &self,
+        snapshot: Arc<crate::store::Snapshot>,
+        req: &AlgoRequest,
+        opts: &QueryOptions,
+    ) -> Result<crate::sparql::output::OwnedText> {
         let (q, _) = crate::sparql::algorun::query_text(req, &self.prefixes(), true)?;
-        let r = self.ds.query_with(&q, opts)?;
+        let r = crate::sparql::query(snapshot, &q, opts)?;
         if r.is_empty() || r.variables().is_empty() {
             return Err(Error::invalid("the run has no nodes to report on"));
         }

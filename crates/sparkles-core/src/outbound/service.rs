@@ -18,6 +18,7 @@ struct Transfer {
     allowance: Duration,
     cancelled: Box<dyn Fn() -> bool + Send>,
     runtime: Option<tokio::runtime::Runtime>,
+    observation: Option<(Arc<crate::sparql::svccache::ServiceCache>, String)>,
 }
 
 impl Drop for Transfer {
@@ -26,6 +27,9 @@ impl Drop for Transfer {
         self.budget
             .spend_time(self.start.elapsed().min(self.allowance));
         self.budget.root().time.lock().active -= 1;
+        if let Some((cache, host)) = &self.observation {
+            cache.observe(host, self.start.elapsed().min(self.allowance).as_secs_f64());
+        }
         if let Some(runtime) = self.runtime.take() {
             // A system resolver call can outlive its cancelled DNS future.
             runtime.shutdown_background();
@@ -126,6 +130,7 @@ pub(crate) fn open(
     url: &str,
     query: &str,
     timeout: Duration,
+    cache: &Arc<crate::sparql::svccache::ServiceCache>,
     cancelled: impl Fn() -> bool + Send + 'static,
 ) -> Result<Response> {
     let failure = |f: Failure| {
@@ -160,6 +165,7 @@ pub(crate) fn open(
         allowance,
         cancelled: Box::new(cancelled),
         runtime: None,
+        observation: None,
     };
     transfer.runtime = Some(
         tokio::runtime::Builder::new_current_thread()
@@ -170,6 +176,7 @@ pub(crate) fn open(
     let client = policy
         .async_client(false, url, start + allowance, &failed)
         .map_err(|e| Error::Service(e.to_string()))?;
+    let host = target.host_str().unwrap_or_default().to_owned();
     let mut request = client
         .post(target)
         .header(
@@ -187,6 +194,7 @@ pub(crate) fn open(
     #[cfg(any(test, feature = "failpoints"))]
     super::probe::pause_before_send(url);
     let request = request.timeout(transfer.check()?);
+    transfer.observation = Some((cache.clone(), host));
     let response = transfer
         .wait(async move { request.send().await }, url)
         .map_err(|e| match e {

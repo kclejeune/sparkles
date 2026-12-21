@@ -940,6 +940,18 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/export/{ds}": {
+        parameters: EmptyParameters;
+        /** Export one dataset snapshot */
+        get: operations["exportArchive"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/format": {
         parameters: EmptyParameters;
         get?: never;
@@ -3697,6 +3709,20 @@ export interface paths {
         patch: operations["patchServerSettings"];
         trace?: never;
     };
+    "/$/service-cache/{ds}": {
+        parameters: EmptyParameters;
+        /** Get the SERVICE cache setting */
+        get: operations["getServiceCache"];
+        /** Set the SERVICE cache setting */
+        put: operations["setServiceCache"];
+        post?: never;
+        /** Remove the SERVICE cache setting */
+        delete: operations["deleteServiceCache"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/settings": {
         parameters: EmptyParameters;
         /**
@@ -3793,6 +3819,18 @@ export interface paths {
         post?: never;
         /** Delete a named snapshot */
         delete: operations["deleteSnapshot"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/snapshots/{ds}/{name}/rebase": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Rebase a retained snapshot */
+        post: operations["rebaseSnapshot"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -6783,6 +6821,12 @@ export interface components {
              */
             inferences: "copy" | "drop";
             name: string;
+            remote?: {
+                at?: string;
+                branch?: string;
+                credential?: string;
+                url: string;
+            };
         };
         /** @description A format 4 list with the guards in evaluation order. */
         CombinedValidationConfig: {
@@ -7274,6 +7318,18 @@ export interface components {
             name: string;
             quads: number;
             quota?: null | components["schemas"]["DatasetQuota"];
+            /** @description The in-memory SERVICE cache and disk tier for this dataset. */
+            serviceCache?: {
+                bytes: number;
+                capacityBytes: number;
+                diskBytes: number;
+                diskCapacityBytes: number;
+                diskEntries: number;
+                enabled: boolean;
+                entries: number;
+                hits: number;
+                misses: number;
+            };
             /** @description `open` or `degraded` while an auxiliary index is unavailable. */
             state?: string;
             terms?: number;
@@ -7357,16 +7413,14 @@ export interface components {
             labels?: boolean;
             maxDepth?: number | null;
             maxTriples?: number | null;
-            /** @enum {string} */
-            mode?: "cbd" | "scbd" | "outgoing";
+            mode?: string;
             reifiers?: boolean;
         };
         DescribeStatus: {
             labels: boolean;
             maxDepth: number | null;
             maxTriples: number | null;
-            /** @enum {string} */
-            mode: "cbd" | "scbd" | "outgoing";
+            mode: string;
             modes: string[];
             reifiers: boolean;
             /** @enum {string} */
@@ -11073,6 +11127,13 @@ export interface components {
                 resultRows: number;
                 /** @description Rows produced by all operators of queries and updates. */
                 rowsProduced: number;
+                serviceCache: {
+                    bytes: number;
+                    capacityBytes: number;
+                    entries: number;
+                    hits: number;
+                    misses: number;
+                };
                 walBytes: number;
             }[];
             /** @constant */
@@ -11096,6 +11157,11 @@ export interface components {
                 };
                 responseBytes: number;
                 sumSeconds: number;
+            }[];
+            serviceRequests: {
+                host: string;
+                requests: number;
+                seconds: number;
             }[];
             uptimeSeconds: number;
             version: string;
@@ -14310,6 +14376,19 @@ export interface components {
                 valid: boolean;
             };
         };
+        ServiceCacheSetting: {
+            disk?: boolean;
+            diskMb?: number;
+            ttlSeconds?: number;
+        };
+        ServiceCacheStatus: {
+            disk: boolean;
+            diskBytes: number;
+            diskCapacityBytes: number;
+            diskEntries: number;
+            setting: components["schemas"]["ServiceCacheSetting"];
+            ttlSeconds: number;
+        };
         /** @description One settings kind of a dataset with its layers and sources. */
         SettingsKind: {
             /** @description The index settings inherited from the selected generation, server invocation and declared settings before runtime overrides. */
@@ -16421,7 +16500,7 @@ export interface components {
         /** @description The graphs of the default graph (SPARQL Protocol). */
         defaultGraphUri: string[];
         /** @description The DESCRIBE mode of this query, over the dataset's setting. */
-        describe: "cbd" | "scbd" | "outgoing";
+        describe: string;
         /** @description Add the labels of the IRIs a DESCRIBE result links to. */
         describeLabels: boolean;
         /** @description A lower limit on the levels a DESCRIBE follows. */
@@ -18916,6 +18995,7 @@ export interface operations {
         requestBody?: {
             content: {
                 "application/json": components["schemas"]["CloneRequest"];
+                "application/vnd.sparkles.export": unknown;
                 "application/x-www-form-urlencoded": components["schemas"]["CloneRequest"];
             };
         };
@@ -19372,6 +19452,40 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    exportArchive: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A Sparkles archive with a checked trailer. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/vnd.sparkles.export": unknown;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            410: components["responses"]["Gone"];
             default: components["responses"]["Error"];
         };
     };
@@ -29454,6 +29568,93 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getServiceCache: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The SERVICE cache setting. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceCacheStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    setServiceCache: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServiceCacheSetting"];
+            };
+        };
+        responses: {
+            /** @description The new SERVICE cache setting. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceCacheStatus"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteServiceCache: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The SERVICE cache setting after the removal. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceCacheStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
     getSettingsStatus: {
         parameters: EmptyParameters;
         requestBody?: never;
@@ -29815,6 +30016,36 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    rebaseSnapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The rebase task. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Task"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             default: components["responses"]["Error"];
         };
     };
@@ -32909,6 +33140,8 @@ export interface operations {
                 key?: string;
                 /** @description A CSV or TSV body: the file name the mapping reads it as, when the mapping reads several. */
                 source?: string;
+                /** @description Handle recoverable CSVW errors with warnings and defaults in warn mode. */
+                csvwErrors?: "strict" | "warn";
                 /** @description A CSVW mapping: standard mode adds the table group, table and row descriptions. */
                 csvwMode?: "minimal" | "standard";
                 /** @description A CSVW mapping: check primary and foreign keys (the default in standard mode). */
@@ -32923,8 +33156,6 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
-                dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
                 /** @description Add a commit receipt to the body. */
@@ -32951,6 +33182,8 @@ export interface operations {
                 maxInferred?: number;
                 /** @description HTTP uses the server reasoning pool. */
                 threads?: number;
+                /** @description Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large. */
+                dryRun?: boolean | "estimate";
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -32983,6 +33216,13 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            /** @description An estimate needs the request size. */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
@@ -33003,6 +33243,8 @@ export interface operations {
                 key?: string;
                 /** @description A CSV or TSV body: the file name the mapping reads it as, when the mapping reads several. */
                 source?: string;
+                /** @description Handle recoverable CSVW errors with warnings and defaults in warn mode. */
+                csvwErrors?: "strict" | "warn";
                 /** @description A CSVW mapping: standard mode adds the table group, table and row descriptions. */
                 csvwMode?: "minimal" | "standard";
                 /** @description A CSVW mapping: check primary and foreign keys (the default in standard mode). */
@@ -33017,8 +33259,6 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
-                dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
                 /** @description Add a commit receipt to the body. */
@@ -33045,6 +33285,8 @@ export interface operations {
                 maxInferred?: number;
                 /** @description HTTP uses the server reasoning pool. */
                 threads?: number;
+                /** @description Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large. */
+                dryRun?: boolean | "estimate";
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -33077,6 +33319,13 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            /** @description An estimate needs the request size. */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
@@ -33097,6 +33346,8 @@ export interface operations {
                 key?: string;
                 /** @description A CSV or TSV body: the file name the mapping reads it as, when the mapping reads several. */
                 source?: string;
+                /** @description Handle recoverable CSVW errors with warnings and defaults in warn mode. */
+                csvwErrors?: "strict" | "warn";
                 /** @description A CSVW mapping: standard mode adds the table group, table and row descriptions. */
                 csvwMode?: "minimal" | "standard";
                 /** @description A CSVW mapping: check primary and foreign keys (the default in standard mode). */
@@ -33990,6 +34241,8 @@ export interface operations {
                 base?: string;
                 /** @description A CONSTRUCT template: read the dataset's head while mapping. */
                 lookup?: boolean;
+                /** @description CSVW errors fail the request by default. The warn mode reports recoverable errors and uses CSVW defaults. */
+                csvwErrors?: "strict" | "warn";
                 /** @description A CSVW mapping: standard mode. */
                 csvwMode?: "minimal" | "standard";
                 /** @description A CSVW mapping: check primary and foreign keys. */
@@ -35817,6 +36070,8 @@ export interface operations {
                 mappingVersion?: number;
                 /** @description The kind of the `mapping` part when its content does not tell. */
                 mappingKind?: "rml" | "yarrrml" | "csvw" | "template";
+                /** @description CSVW errors fail the request by default. The warn mode reports recoverable errors and uses CSVW defaults. */
+                csvwErrors?: "strict" | "warn";
                 /** @description A CSVW mapping: standard mode adds the table group, table and row descriptions. */
                 csvwMode?: "minimal" | "standard";
                 /** @description A CSVW mapping: check primary and foreign keys (the default in standard mode). */
@@ -35827,8 +36082,6 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
-                dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
                 /** @description Add a commit receipt to the body. */
@@ -35855,6 +36108,8 @@ export interface operations {
                 maxInferred?: number;
                 /** @description HTTP uses the server reasoning pool. */
                 threads?: number;
+                /** @description Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large. */
+                dryRun?: boolean | "estimate";
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -35894,6 +36149,13 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            /** @description An estimate needs the request size. */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
@@ -35974,6 +36236,8 @@ export interface operations {
                 key?: string;
                 /** @description A CSV or TSV body: the file name the mapping reads it as, when the mapping reads several. */
                 source?: string;
+                /** @description Handle recoverable CSVW errors with warnings and defaults in warn mode. */
+                csvwErrors?: "strict" | "warn";
                 /** @description A CSVW mapping: standard mode adds the table group, table and row descriptions. */
                 csvwMode?: "minimal" | "standard";
                 /** @description A CSVW mapping: check primary and foreign keys (the default in standard mode). */
@@ -35984,8 +36248,6 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
-                dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
                 /** @description Add a commit receipt to the body. */
@@ -36012,6 +36274,8 @@ export interface operations {
                 maxInferred?: number;
                 /** @description HTTP uses the server reasoning pool. */
                 threads?: number;
+                /** @description Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large. */
+                dryRun?: boolean | "estimate";
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -36046,6 +36310,13 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            /** @description An estimate needs the request size. */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
@@ -36066,6 +36337,8 @@ export interface operations {
                 key?: string;
                 /** @description A CSV or TSV body: the file name the mapping reads it as, when the mapping reads several. */
                 source?: string;
+                /** @description Handle recoverable CSVW errors with warnings and defaults in warn mode. */
+                csvwErrors?: "strict" | "warn";
                 /** @description A CSVW mapping: standard mode adds the table group, table and row descriptions. */
                 csvwMode?: "minimal" | "standard";
                 /** @description A CSVW mapping: check primary and foreign keys (the default in standard mode). */
@@ -36076,8 +36349,6 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description Seconds. Capped at the server's `--max-timeout`. */
                 timeout?: components["parameters"]["timeout"];
-                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
-                dryRun?: components["parameters"]["dryRun"];
                 /** @description With `dryRun`: list up to this many changed quads. */
                 changes?: components["parameters"]["changes"];
                 /** @description Add a commit receipt to the body. */
@@ -36104,6 +36375,8 @@ export interface operations {
                 maxInferred?: number;
                 /** @description HTTP uses the server reasoning pool. */
                 threads?: number;
+                /** @description Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large. */
+                dryRun?: boolean | "estimate";
             };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
@@ -36138,6 +36411,13 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            /** @description An estimate needs the request size. */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
@@ -36158,6 +36438,8 @@ export interface operations {
                 key?: string;
                 /** @description A CSV or TSV body: the file name the mapping reads it as, when the mapping reads several. */
                 source?: string;
+                /** @description Handle recoverable CSVW errors with warnings and defaults in warn mode. */
+                csvwErrors?: "strict" | "warn";
                 /** @description A CSVW mapping: standard mode adds the table group, table and row descriptions. */
                 csvwMode?: "minimal" | "standard";
                 /** @description A CSVW mapping: check primary and foreign keys (the default in standard mode). */

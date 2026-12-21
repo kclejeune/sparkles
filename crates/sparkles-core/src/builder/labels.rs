@@ -18,6 +18,7 @@ const SHARDS: usize = 32;
 /// Blank node labels shared by every parser of one document.
 pub struct LabelScope {
     shards: Vec<Mutex<Shard>>,
+    pub(super) archive_ordinals: Option<u64>,
     hash: RandomState,
     tmp: PathBuf,
     per_shard: usize,
@@ -42,6 +43,7 @@ fn allocate(next: &AtomicU64) -> Result<u64> {
 impl LabelScope {
     pub(super) fn new(tmp: &Path, bytes: usize, disk: ParseDisk) -> Self {
         Self {
+            archive_ordinals: None,
             shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
             hash: RandomState::new(),
             tmp: tmp.into(),
@@ -51,6 +53,18 @@ impl LabelScope {
     }
 
     pub(super) fn get(&self, label: &str, next: &AtomicU64) -> Result<u64> {
+        if let Some(ordinals) = self.archive_ordinals {
+            let id = crate::store::parse_bnode_label(label)
+                .ok_or_else(|| Error::invalid("invalid stored blank node in archive"))?
+                .payload();
+            let ordinal = crate::branch::bnode_ordinal(id);
+            if ordinal >= ordinals || (ordinal == 0 && id >= next.load(Ordering::Relaxed)) {
+                return Err(Error::invalid(
+                    "blank node outside archive allocation range",
+                ));
+            }
+            return Ok(id);
+        }
         let bytes = label.as_bytes();
         let hash = self.hash.hash_one(bytes);
         let mut shard = self.shards[hash as usize % SHARDS].lock();

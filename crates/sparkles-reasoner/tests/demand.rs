@@ -760,7 +760,7 @@ fn describe_demands_follow_the_selected_traversal() {
         DescribeMode::Scbd,
     ] {
         let mut opts = demand(&qr);
-        opts.describe.mode = mode;
+        opts.describe.mode = mode.clone();
         opts.describe.labels = true;
         for q in ["DESCRIBE ex:a", "DESCRIBE ?x WHERE { ex:c ex:q ?x }"] {
             let result = run(&s, q, &opts);
@@ -776,6 +776,7 @@ fn describe_demands_follow_the_selected_traversal() {
                     DescribeMode::Outgoing => 1,
                     DescribeMode::Cbd => 2,
                     DescribeMode::Scbd => 3,
+                    DescribeMode::Query(_) => unreachable!("only built-in modes above"),
                 },
                 "{mode:?} {q} {triples:?}"
             );

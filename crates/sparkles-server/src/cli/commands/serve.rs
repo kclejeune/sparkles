@@ -134,6 +134,16 @@ pub struct ServeArgs {
     /// Reject updates, uploads and admin changes
     #[arg(long, help_heading = "Authentication and access")]
     pub read_only: bool,
+    /// Admit dry runs on a read-only server while refusing commits.
+    #[arg(long, help_heading = "Authentication and access")]
+    pub allow_dry_runs: bool,
+    /// Maximum estimated candidate quads for a bulk write preview.
+    #[arg(
+        long,
+        default_value_t = 10_000_000,
+        help_heading = "Queries and request limits"
+    )]
+    pub max_bulk_preview_quads: u64,
     /// Disable federated SERVICE calls
     #[arg(long, help_heading = "Queries and request limits")]
     pub no_service: bool,
@@ -1011,6 +1021,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         max_timeout,
         default_execution,
         read_only,
+        allow_dry_runs,
+        max_bulk_preview_quads,
         no_service,
         embedding_secret,
         no_embedding,
@@ -1328,6 +1340,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         st.backup = Some(Arc::new(b));
     }
     st.read_only = read_only;
+    st.allow_dry_runs = allow_dry_runs;
+    st.max_bulk_preview_quads = max_bulk_preview_quads;
     st.allow_service = !no_service;
     st.outbound = outbound.policy()?;
     // embedding requests go through the same outbound policy

@@ -232,3 +232,36 @@ fn correlated_inequality_not_exists_matches_unoptimized() {
     assert_eq!(format_result(&on), format_result(&off));
     assert_eq!(format_result(&on), collect_cursor(&s, &q, 32));
 }
+
+#[test]
+fn lateral_large_local_groups_keep_left_order() {
+    let store = Store::in_memory(Default::default());
+    let values = (0..1024)
+        .rev()
+        .map(|i| format!("<urn:key:{i}>"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let q = format!(
+        "SELECT ?k ?v WHERE {{ VALUES ?k {{ {values} }} LATERAL {{ SELECT ?k (STR(?k) AS ?v) WHERE {{}} LIMIT 1 }} }}"
+    );
+    let run = |n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .unwrap()
+            .install(|| {
+                let r = query(
+                    store.snapshot(),
+                    &q,
+                    &QueryOptions {
+                        no_cache: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(r.len(), 1024);
+                r.test_application_rows()
+            })
+    };
+    assert_eq!(run(1), run(4));
+}

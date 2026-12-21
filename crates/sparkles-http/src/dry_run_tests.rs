@@ -1952,6 +1952,75 @@ async fn preview_representation_keeps_patch_size_failure_unmarked() {
 }
 
 #[tokio::test]
+async fn estimates_do_not_parse_or_publish_and_real_bulk_previews_are_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = AppState::new(
+        dir.path(),
+        StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        },
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    st.max_bulk_preview_quads = 1;
+    let st = Arc::new(st);
+    st.attach("d", DbType::Persistent, None).unwrap();
+    let app = router(st.clone());
+    for path in ["/d/data", "/d/upload"] {
+        let response = call(
+            &app,
+            "POST",
+            &format!("{path}?dryRun=estimate"),
+            &[("content-type", NQ)],
+            "invalid",
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+        assert_eq!(response.json()["estimatedQuads"], 1);
+    }
+    let data = "<urn:a> <urn:p> <urn:b> .\n".repeat(16);
+    let response = call(
+        &app,
+        "POST",
+        "/d/data?dryRun=true",
+        &[("content-type", NQ)],
+        &data,
+    )
+    .await;
+    assert_eq!(
+        response.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        response.text()
+    );
+    assert_eq!(response.json()["code"], "preview-too-large");
+    assert!(st.get("d").unwrap().store.snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn read_only_preview_opt_in_never_admits_an_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    st.read_only = true;
+    st.allow_dry_runs = true;
+    let st = Arc::new(st);
+    st.attach("d", DbType::Persistent, None).unwrap();
+    let app = router(st.clone());
+    let insert = "INSERT DATA { <urn:a> <urn:p> 1 }";
+    for (uri, expected) in [
+        ("/d/update?dryRun=true", StatusCode::OK),
+        ("/d/update?dryRun=false", StatusCode::FORBIDDEN),
+        ("/d/update", StatusCode::FORBIDDEN),
+    ] {
+        let r = call(&app, "POST", uri, &[("content-type", UPDATE)], insert).await;
+        assert_eq!(r.status, expected);
+        assert!(st.get("d").unwrap().store.snapshot().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn read_only_servers_refuse_dry_runs() {
     let dir = tempfile::tempdir().unwrap();
     let mut st =

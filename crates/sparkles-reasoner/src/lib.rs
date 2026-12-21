@@ -265,6 +265,8 @@ pub enum ChaseMode {
 /// Reasoning limits, cancellation and progress reporting.
 #[derive(Clone)]
 pub struct ReasonOptions {
+    /// Return the inferred graph change through the store's dry-run result.
+    pub dry_run: bool,
     /// Store inferred triples in the ordinary graph or a disposable canonical layer.
     pub storage: Storage,
     /// Maximum number of semi-naive iterations before giving up.
@@ -383,6 +385,7 @@ pub type ResolveProfileFn = Arc<
 impl Default for ReasonOptions {
     fn default() -> Self {
         ReasonOptions {
+            dry_run: false,
             storage: Storage::Graph,
             analysis: None,
             max_iterations: 10_000,
@@ -4156,6 +4159,7 @@ fn maintain_shacl_af(
 
 fn reason_write_options(opts: &ReasonOptions) -> sparkles_core::guard::WriteOptions {
     sparkles_core::guard::WriteOptions {
+        dry_run: opts.dry_run.then(Default::default),
         cancel: opts.cancel.clone(),
         ..Default::default()
     }

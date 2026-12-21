@@ -108,6 +108,41 @@ fn render_select_full() {
 }
 
 #[test]
+fn arq_patterns_round_trip() {
+    use sparkles::querybuilder::{Expr, Path};
+    let q = SelectBuilder::new()
+        .prefix("ex", EX)
+        .select_all()
+        .where_(
+            "?x",
+            Path::distinct(Path::inverse_seq("ex:a", "ex:b")),
+            "?y",
+        )
+        .let_("?v", 1)
+        .semijoin(|w| w.where_("?x", Path::multi("ex:c"), "?y"))
+        .antijoin(|w| w.where_("?x", Path::shortest("ex:d"), "?y"))
+        .sub_select(
+            SelectBuilder::new()
+                .select_expr(Expr::fold("?val"), "?list")
+                .values("?val", [1, 2]),
+        )
+        .unfold("?list", "?value", Some(var("i")));
+    let text = q.build().unwrap();
+    for expected in [
+        "distinct(",
+        "multi(",
+        "shortest(",
+        "LET ",
+        "SEMIJOIN ",
+        "ANTIJOIN ",
+        "FOLD(",
+        "UNFOLD(",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
 fn render_patterns() {
     let q = SelectBuilder::new()
         .prefix("ex", EX)

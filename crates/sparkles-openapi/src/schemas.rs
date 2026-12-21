@@ -255,6 +255,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         ),
     );
     put_obj! { put, "CloneRequest" => {
+        "remote": obj_schema! { *"url": string(), "branch": string(), "at": string(), "credential": string() },
         *"name": string(),
         "inferences": string_enum(&["copy", "drop"]).default_val("copy"),
         "at": string() => "A point-in-time selector.",
@@ -308,6 +309,11 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
             "diskBytes": int(),
             "quota": null_or(sref("DatasetQuota")),
             "cache": counts(),
+            "serviceCache": obj_schema! {
+                *"enabled": boolean(), *"entries": int(), *"bytes": int(), *"capacityBytes": int(),
+                *"hits": int(), *"misses": int(), *"diskEntries": int(), *"diskBytes": int(),
+                *"diskCapacityBytes": int(),
+            } => "The in-memory SERVICE cache and disk tier for this dataset.",
             "compaction": sref("CompactionStatus"),
             "derivedTableCache": sref("DerivedTableCache"),
             "groupCommit": boolean() => "Whether concurrent commits of this dataset share one synchronization. False for an in-memory dataset.",
@@ -328,15 +334,23 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         *"source": string_enum(&["dataset", "default"]),
         *"modes": strings(),
     }};
+    put_obj! { put, "ServiceCacheSetting" => {
+        "disk": boolean(), "diskMb": int(), "ttlSeconds": int(),
+    }};
+    put_obj! { put, "ServiceCacheStatus" => {
+        *"setting": sref("ServiceCacheSetting"),
+        *"disk": boolean(), *"diskCapacityBytes": int(), *"diskBytes": int(),
+        *"diskEntries": int(), *"ttlSeconds": int(),
+    }};
     put_obj! { put, "DescribeSetting" => {
-        "mode": string_enum(&["cbd", "scbd", "outgoing"]),
+        "mode": string(),
         "labels": boolean(),
         "reifiers": boolean(),
         "maxTriples": nullable("integer"),
         "maxDepth": nullable("integer"),
     }};
     put_obj! { put, "DescribeStatus" => {
-        *"mode": string_enum(&["cbd", "scbd", "outgoing"]),
+        *"mode": string(),
         *"labels": boolean(),
         *"reifiers": boolean(),
         *"maxTriples": nullable("integer"),

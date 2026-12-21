@@ -450,7 +450,7 @@ impl From<SendFailure> for InnerSendFailure {
 }
 
 impl SendFailure {
-    fn into_failure(self) -> Failure {
+    pub(crate) fn into_failure(self) -> Failure {
         match self {
             SendFailure::Refused(m) => Failure::Refused(m),
             SendFailure::Budget(b) => Failure::Budget(b),
@@ -495,11 +495,8 @@ impl Failure {
 /// more time than this budget has, and whose bytes this budget counts. The time spent
 /// and the time reserved change together under one lock, so a reader never sees a
 /// share's reservation released before its time is spent, and two shares taken at once
-/// never reserve the same time. A single-request dispatch (one without a share) draws
-/// on the parent directly and snapshots the remaining time at dispatch: concurrent
-/// direct dispatches on the same parent can each see the full time left and together
-/// exceed it. Use shares for concurrent requests that must stay within a cumulative
-/// limit.
+/// never reserve the same time. Direct requests also take a share at dispatch and
+/// release its unused balance when the response closes.
 #[derive(Debug)]
 pub struct RequestBudget {
     max_bytes: u64,
@@ -926,6 +923,13 @@ impl OutboundPolicy {
         check_abort(&abort)?;
         let start = Instant::now();
         let own_now = deadline.saturating_duration_since(start).min(self.timeout);
+        let budget = budget.share(own_now).ok_or_else(|| {
+            InnerSendFailure::TimedOutBeforeSend(if own_now.is_zero() {
+                timed_out(own_now)
+            } else {
+                out_of_time(budget.total_time())
+            })
+        })?;
         let left_now = budget.remaining_time();
         let remaining_now = own_now.min(left_now);
         // the message of a timeout: this request's, or the whole SPARQL request's
@@ -942,7 +946,7 @@ impl OutboundPolicy {
         let resp = match resp {
             Ok(r) => r,
             Err(e) => {
-                budget.spend_time(start.elapsed());
+                budget.spend_time(start.elapsed().min(remaining_now));
                 if !redirected.load(Ordering::SeqCst) {
                     if let Some(cancelled) = aborted_before_connect.lock().take() {
                         return Err(if cancelled {
@@ -976,7 +980,7 @@ impl OutboundPolicy {
         };
         let limit = self.max_response_bytes;
         let body = Body {
-            resp,
+            resp: Wire::Blocking(resp),
             read: 0,
             limit,
             budget: Some(budget.clone()),
@@ -985,35 +989,97 @@ impl OutboundPolicy {
             deadline: (start + remaining_now).min(deadline),
             late,
         };
-        if let Some(n) = body.resp.content_length() {
-            if n > limit {
-                return Err(
-                    SendFailure::Limit(LimitError::ResponseTooLarge(too_large(limit))).into(),
-                );
-            }
-            if n > budget.remaining_bytes() {
-                return Err(SendFailure::Budget(budget.exceeded(budget.bytes() + n)).into());
+        Response::checked(body).map_err(Into::into)
+    }
+
+    /// Stream a GET to a blocking RDF parser, retaining the pending I/O future
+    /// while checking request controls. No worker or download outlives the reader.
+    pub(crate) fn get_controlled(
+        &self,
+        parent: &Arc<RequestBudget>,
+        url: &str,
+        accept: &str,
+        deadline: Instant,
+        abort: Option<AbortCheck>,
+    ) -> Result<Response, SendFailure> {
+        let Some(abort) = abort else {
+            return self.send_classified_until(parent, url, deadline, |client, u| {
+                client.get(u).header("Accept", accept)
+            });
+        };
+        #[cfg(any(test, feature = "failpoints"))]
+        if probe::intercept(url) {
+            return Err(SendFailure::Failed(
+                "owned test refused outbound send".into(),
+            ));
+        }
+        let target = self.check_url(url)?;
+        let start = Instant::now();
+        let own = deadline.saturating_duration_since(start).min(self.timeout);
+        let timeout = |m| SendFailure::Limit(LimitError::Timeout(m));
+        if abort().is_some() || own.is_zero() {
+            return Err(timeout(timed_out(Duration::ZERO)));
+        }
+        let budget = parent
+            .share(own)
+            .ok_or_else(|| timeout(out_of_time(parent.total_time())))?;
+        let allowance = budget.max_time;
+        let until = start + allowance;
+        let late = if allowance < own {
+            out_of_time(parent.total_time())
+        } else {
+            timed_out(allowance)
+        };
+        let failed = Arc::default();
+        let client = self
+            .async_client(false, url, until, &failed)
+            .map_err(|e| SendFailure::Failed(e.to_string()))?;
+        let mut request = client.get(target).header("Accept", accept);
+        if let Some(hook) = HOOK.get() {
+            let mut extra = Vec::new();
+            hook(&mut |k, v| extra.push((k.to_owned(), v.to_owned())));
+            for (k, v) in extra {
+                request = request.header(k, v);
             }
         }
-        let content_type = body
-            .resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let etag = body
-            .resp
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let status = body.resp.status();
-        Ok(Response {
-            status,
-            content_type,
-            etag,
-            body,
+        #[cfg(any(test, feature = "failpoints"))]
+        probe::pause_before_send(url);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| SendFailure::Failed(e.to_string()))?;
+        let response =
+            match runtime.block_on(wait_for_io(async { request.send().await }, until, &abort)) {
+                Some(Ok(response)) => response,
+                result => {
+                    budget.spend_time(start.elapsed().min(allowance));
+                    runtime.shutdown_background();
+                    if let Some(f) = failed.lock().take() {
+                        return Err(f.into());
+                    }
+                    return Err(match result {
+                        Some(Err(e)) if !e.is_timeout() => {
+                            SendFailure::Failed(request_failure(url, &e))
+                        }
+                        _ => timeout(late),
+                    });
+                }
+            };
+        Response::checked(Body {
+            resp: Wire::Controlled(Box::new(ControlledReader {
+                response,
+                runtime: Some(runtime),
+                abort,
+                until,
+                rest: io::Cursor::default(),
+            })),
+            read: 0,
+            limit: self.max_response_bytes,
+            budget: Some(budget.clone()),
+            spent: budget,
+            start,
+            deadline: until,
+            late,
         })
     }
 
@@ -1526,19 +1592,13 @@ pub fn fetch_document_until(
     };
     let until = deadline.unwrap_or_else(|| Instant::now() + policy.timeout);
     let resp = policy
-        .send_classified_until_with_abort(budget, url, until, abort.clone(), |client, u| {
-            client.get(u).header("Accept", accept)
-        })
+        .get_controlled(budget, url, accept, until, abort.clone())
         .map_err(|e| match e {
-            InnerSendFailure::CancelledBeforeSend => DocumentFailure::Cancelled,
-            InnerSendFailure::TimedOutBeforeSend(m) => late(m),
-            InnerSendFailure::Send(SendFailure::Refused(m)) => {
-                DocumentFailure::Refused(format!("GET <{url}>: {m}"))
-            }
-            InnerSendFailure::Send(SendFailure::Budget(b)) => DocumentFailure::Budget(b),
-            InnerSendFailure::Send(SendFailure::Limit(LimitError::Timeout(m))) => late(m),
-            InnerSendFailure::Send(SendFailure::Limit(l)) => unretrievable(l.to_string()),
-            InnerSendFailure::Send(SendFailure::Failed(m)) => unretrievable(m),
+            SendFailure::Refused(m) => DocumentFailure::Refused(format!("GET <{url}>: {m}")),
+            SendFailure::Budget(b) => DocumentFailure::Budget(b),
+            SendFailure::Limit(LimitError::Timeout(m)) => late(m),
+            SendFailure::Limit(l) => unretrievable(l.to_string()),
+            SendFailure::Failed(m) => unretrievable(m),
         })?;
     if !resp.status.is_success() {
         return Err(unretrievable(resp.status.to_string()));
@@ -1580,6 +1640,125 @@ pub fn fetch_document_until(
         content_type,
         etag,
     })
+}
+
+/// A tick checks control state without restarting the request or the body read.
+async fn wait_for_io<F: std::future::Future>(
+    future: F,
+    until: Instant,
+    abort: &AbortCheck,
+) -> Option<F::Output> {
+    let mut pending = std::pin::pin!(future);
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || abort().is_some() {
+            return None;
+        }
+        if let Ok(result) =
+            tokio::time::timeout(left.min(Duration::from_millis(20)), &mut pending).await
+        {
+            return (abort().is_none() && Instant::now() < until).then_some(result);
+        }
+    }
+}
+
+struct ControlledReader {
+    response: reqwest::Response,
+    runtime: Option<tokio::runtime::Runtime>,
+    abort: AbortCheck,
+    until: Instant,
+    rest: io::Cursor<Vec<u8>>,
+}
+
+impl Drop for ControlledReader {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl Read for ControlledReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.rest.read(buf)?;
+        if n > 0 {
+            return Ok(n);
+        }
+        loop {
+            let next = self
+                .runtime
+                .as_ref()
+                .expect("live reader")
+                .block_on(wait_for_io(self.response.chunk(), self.until, &self.abort));
+            let chunk = match next {
+                Some(Ok(Some(chunk))) if chunk.is_empty() => continue,
+                Some(Ok(Some(chunk))) => chunk,
+                Some(Ok(None)) => return Ok(0),
+                Some(Err(e)) if !e.is_timeout() => return Err(io::Error::other(e)),
+                _ => return Err(io::ErrorKind::TimedOut.into()),
+            };
+            let n = buf.len().min(chunk.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            if n < chunk.len() {
+                self.rest.get_mut().clear();
+                self.rest.get_mut().extend_from_slice(&chunk[n..]);
+                self.rest.set_position(0);
+            }
+            return Ok(n);
+        }
+    }
+}
+
+enum Wire {
+    Blocking(reqwest::blocking::Response),
+    Controlled(Box<ControlledReader>),
+}
+
+impl Wire {
+    fn headers(&self) -> &reqwest::header::HeaderMap {
+        match self {
+            Self::Blocking(r) => r.headers(),
+            Self::Controlled(r) => r.response.headers(),
+        }
+    }
+}
+
+impl Response {
+    fn checked(body: Body) -> Result<Self, SendFailure> {
+        let headers = body.resp.headers();
+        let (status, length) = match &body.resp {
+            Wire::Blocking(r) => (r.status(), r.content_length()),
+            Wire::Controlled(r) => (r.response.status(), r.response.content_length()),
+        };
+        if let Some(n) = length {
+            if n > body.limit {
+                return Err(SendFailure::Limit(LimitError::ResponseTooLarge(too_large(
+                    body.limit,
+                ))));
+            }
+            let budget = &body.spent;
+            if n > budget.remaining_bytes() {
+                return Err(SendFailure::Budget(
+                    budget.exceeded(budget.bytes().saturating_add(n)),
+                ));
+            }
+        }
+        let header = |key| {
+            headers
+                .get(key)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        Ok(Self {
+            status,
+            content_type: header(reqwest::header::CONTENT_TYPE).unwrap_or_default(),
+            etag: header(reqwest::header::ETAG),
+            body,
+        })
+    }
 }
 
 /// GET `url` through `policy` with `headers` and return the status with the body as a
@@ -1817,7 +1996,7 @@ pub(crate) struct Response {
 /// budget is an [`Error::BudgetExceeded`](crate::Error::BudgetExceeded) inside the
 /// `io::Error` (see [`crate::codec::io_error`]).
 pub(crate) struct Body {
-    resp: reqwest::blocking::Response,
+    resp: Wire,
     read: u64,
     limit: u64,
     /// counts the bytes read (`None`: the reader counts them itself)
@@ -1835,14 +2014,22 @@ impl Body {
     /// decompression instead (a compressed `LOAD`).
     pub fn uncounted(mut self) -> (Body, Arc<RequestBudget>) {
         self.budget = None;
-        let b = self.spent.clone();
+        let b = self
+            .spent
+            .parent
+            .as_ref()
+            .map_or_else(|| self.spent.clone(), |(parent, _)| parent.clone());
         (self, b)
     }
 }
 
 impl Drop for Body {
     fn drop(&mut self) {
-        self.spent.spend_time(self.start.elapsed());
+        self.spent.spend_time(
+            self.start
+                .elapsed()
+                .min(self.deadline.saturating_duration_since(self.start)),
+        );
     }
 }
 
@@ -1855,7 +2042,11 @@ impl Read for Body {
                 LimitError::Timeout(self.late.clone()),
             ));
         }
-        let n = match self.resp.read(buf) {
+        let read = match &mut self.resp {
+            Wire::Blocking(r) => r.read(buf),
+            Wire::Controlled(r) => r.read(buf),
+        };
+        let n = match read {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::TimedOut || late(self.deadline) => {
                 return Err(io::Error::new(
@@ -1864,7 +2055,11 @@ impl Read for Body {
                 ));
             }
             Err(e) => {
-                let url = self.resp.url().to_string();
+                let url = match &self.resp {
+                    Wire::Blocking(r) => r.url(),
+                    Wire::Controlled(r) => r.response.url(),
+                }
+                .to_string();
                 return Err(io::Error::new(
                     e.kind(),
                     hidden(&url, "the connection failed while reading the response", &e),
@@ -2532,6 +2727,62 @@ mod tests {
             "{second:?}"
         );
         assert!(budget.bytes() > policy.max_request_bytes);
+    }
+
+    #[test]
+    fn stalled_document_cancels_and_releases_its_reservation() {
+        use std::io::Write;
+        for partial in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/import", listener.local_addr().unwrap());
+            let policy = OutboundPolicy {
+                allow_private: true,
+                request_timeout: Duration::from_secs(10),
+                timeout: Duration::from_secs(10),
+                ..Default::default()
+            };
+            let budget = RequestBudget::new(&policy);
+            let other = budget.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = stop.clone();
+            let worker = std::thread::spawn(move || {
+                let cancel: AbortCheck =
+                    Arc::new(move || flag.load(Ordering::Acquire).then_some(true));
+                fetch_document_until(&policy, &other, &url, "text/turtle", None, Some(cancel))
+            });
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut headers = String::new();
+            let mut reader = std::io::BufReader::new(&stream);
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(
+                    std::io::BufRead::read_line(&mut reader, &mut headers).unwrap(),
+                    0
+                );
+            }
+            if partial {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nx")
+                    .unwrap();
+                let end = Instant::now() + Duration::from_secs(2);
+                while budget.bytes() == 0 && Instant::now() < end {
+                    std::thread::yield_now();
+                }
+                assert_eq!(budget.bytes(), 1);
+            }
+            assert!(budget.remaining_time() < Duration::from_secs(1));
+            let start = Instant::now();
+            stop.store(true, Ordering::Release);
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(DocumentFailure::Cancelled)
+            ));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            assert!(!budget.remaining_time().is_zero());
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        }
     }
 
     #[test]

@@ -234,6 +234,15 @@ pub(super) fn analysis_params(o: Op) -> Op {
     .q_int("threads", "HTTP uses the server reasoning pool.")
 }
 
+fn bulk_params(o: Op) -> Op {
+    let mut o = write_params(o);
+    o.params
+        .retain(|p| p["$ref"] != "#/components/parameters/dryRun");
+    o.query("dryRun", one_of([boolean(), string_enum(&["estimate"])]),
+        "Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large.")
+        .resp("411", "An estimate needs the request size.", None).errors(&[413])
+}
+
 /// The answer of a Graph Store write or an upload.
 fn write_ok(o: Op, status: &str) -> Op {
     o.resp_ref(status, "WriteDone")
@@ -349,6 +358,11 @@ fn table_params(o: Op) -> Op {
         "A CSV or TSV body: the file name the mapping reads it as, when the mapping reads several.",
     )
     .q_enum(
+        "csvwErrors",
+        &["strict", "warn"],
+        "Handle recoverable CSVW errors with warnings and defaults in warn mode.",
+    )
+    .q_enum(
         "csvwMode",
         &["minimal", "standard"],
         "A CSVW mapping: standard mode adds the table group, table and row descriptions.",
@@ -413,7 +427,7 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
         .pipe(selector)
         .pipe(|o| write_ok(o, "200"))
         .resp("201", "The graph was created.", None)
-        .pipe(write_params)
+        .pipe(bulk_params)
         .pipe(write_errors)
     };
     for m in methods {
@@ -699,6 +713,7 @@ fn protocol(p: &mut Paths) {
             .q_str("mapping", "A stored mapping to use instead of a `mapping` part.")
             .q_int("mappingVersion", "The stored mapping's version (the latest by default).")
             .q_enum("mappingKind", &["rml", "yarrrml", "csvw", "template"], "The kind of the `mapping` part when its content does not tell.")
+            .q_enum("csvwErrors", &["strict", "warn"], "CSVW errors fail the request by default. The warn mode reports recoverable errors and uses CSVW defaults.")
             .q_enum("csvwMode", &["minimal", "standard"], "A CSVW mapping: standard mode adds the table group, table and row descriptions.")
             .q_enum("csvwCheck", &["keys", "none"], "A CSVW mapping: check primary and foreign keys (the default in standard mode).")
             .q_bool("lookup", "A CONSTRUCT template: read the dataset's head while mapping. The report gives `lookupCommit`, and `If-Match` makes the commit fail when the head moved.")
@@ -714,7 +729,7 @@ fn protocol(p: &mut Paths) {
                 ("text/tab-separated-values", string()),
             ]))
             .pipe(|o| write_ok(o, "200"))
-            .pipe(write_params)
+            .pipe(bulk_params)
             .pipe(write_errors),
     );
     for (m, id) in [(POST, "patchPost"), (PATCH, "patch")] {

@@ -40,6 +40,16 @@ A running writable server runs automatic threshold-based history upkeep (`histor
 
 The web UI time slider steps queries across commits and diffs rows ([USAGE.md](../USAGE.md#the-time-slider), [comparison example](../visualization/ui-tour.md#history-diffs-and-branches)).
 
+An indexed snapshot keeps its RDF generation readable while the text index
+builds. Writes can continue during indexing. Backups with retained history
+carry each pin's text configuration and rebuild the index on restore.
+
+The command `sparkles snapshot rebase --loc DB NAME` rebuilds a pin as a base
+generation. It compacts the live dataset as well, so the disk needs room for
+both builds. Existing leases and other pins can keep the old generation.
+A backup with history records each indexed pin's text configuration. Restore
+rebuilds those indexes even if the live dataset has disabled text search.
+
 ## Diffs, change feeds and history queries
 
 Sparkles exposes commit deltas via diffs, change feeds, and SPARQL history queries:
@@ -77,6 +87,15 @@ Per-entity history views page commits, expand diffs, and support single-commit r
 Direct Rust branch mutations reject if the calling thread holds a conflicting write transaction. `governance.json` tracks branch IDs across renames/deletions and records slot-bound merge intents for crash recovery.
 
 ![Merge preview showing two conflicts](../images/merge.png)
+
+Local clones carry their views paused with reason `cloned`, including clones in
+memory. For [archive transfer](../API.md#archive-transfer), the source and
+destination can be on separate hosts.
+
+```sh
+sparkles export --loc db --at snapshot:first -o first.spkx
+sparkles clone --from-archive first.spkx --to sandbox
+```
 
 ## RDF Patch
 

@@ -115,7 +115,7 @@ pub struct Target {
     #[arg(long, required_unless_present = "server")]
     pub loc: Option<PathBuf>,
     /// A server to ask instead of a local database (with --dataset)
-    #[arg(long, env = "SPARKLES_SERVER")]
+    #[arg(long, env = "SPARKLES_SERVER", requires = "dataset")]
     pub server: Option<String>,
     /// The dataset on --server
     #[arg(long, requires = "server")]
@@ -135,10 +135,10 @@ pub enum RelinkFormat {
 #[derive(Subcommand, Debug)]
 pub enum BranchCmd {
     /// Relink a persistent linked branch to main's current index, preserving its state
+    #[command(group(clap::ArgGroup::new("relink_target").args(["loc", "server"]).required(true)))]
     Relink {
-        /// Existing database directory (offline only)
-        #[arg(long)]
-        loc: PathBuf,
+        #[command(flatten)]
+        target: Target,
         name: String,
         #[arg(long, value_enum, default_value_t = RelinkFormat::Text)]
         format: RelinkFormat,
@@ -248,14 +248,21 @@ pub fn run_branch(cmd: BranchCmd, opts: StoreOptions) -> Result<()> {
 
 fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Actor) -> Result<()> {
     match cmd {
-        BranchCmd::Relink { loc, name, format } => {
+        BranchCmd::Relink {
+            target,
+            name,
+            format,
+        } => {
             if name == MAIN {
                 bail!("relinking requires a persistent linked branch; main cannot be relinked");
             }
+            let Some(loc) = target.loc.as_ref() else {
+                return remote_relink(&target, &name, format);
+            };
             if !loc.join("CURRENT").is_file() {
                 bail!("{} is not a Sparkles database (no CURRENT)", loc.display());
             }
-            let report = relink_local(loc, name.clone(), opts)?;
+            let report = relink_local(loc.clone(), name.clone(), opts)?;
             match format {
                 RelinkFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 RelinkFormat::Text => println!(
@@ -506,6 +513,78 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
             Ok(())
         }
     }
+}
+
+#[cfg(feature = "auth")]
+fn remote_relink(target: &Target, name: &str, format: RelinkFormat) -> Result<()> {
+    use crate::remote::JsonBody;
+    if !sparkles::branch::valid_name(name) {
+        bail!("invalid branch name");
+    }
+    let (remote, ds) = crate::cli::common::open_remote_dataset(
+        target.server.as_deref(),
+        target.dataset.as_deref(),
+        target.insecure_http,
+    )?;
+    let response = remote.check(
+        remote
+            .req(
+                reqwest::Method::POST,
+                &format!("/$/branches/{ds}/{}/relink", name.replace('/', "%2F")),
+            )
+            .header("Prefer", "respond-async")
+            .send(),
+        Some(ds),
+    )?;
+    let pending = response.status() == reqwest::StatusCode::ACCEPTED;
+    let mut report = response.json_value()?;
+    if pending {
+        let id = report["id"].as_str().context("missing relink task id")?;
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            bail!("invalid relink task id");
+        }
+        let mut message = String::new();
+        report = loop {
+            let task = remote.get_json(&format!("/$/tasks/{id}"))?;
+            if let Some(next) = task["message"].as_str().filter(|m| *m != message) {
+                eprintln!("{next}");
+                message = next.to_owned();
+            }
+            match task["state"].as_str() {
+                Some("done") => break task["detail"].clone(),
+                Some("running" | "queued" | "pending") => {
+                    std::thread::sleep(std::time::Duration::from_millis(200))
+                }
+                _ => bail!("relink task {id}: {}", task["message"]),
+            }
+        };
+    }
+    if let Some(why) = report["abandoned"].as_str() {
+        bail!("relink of {name} abandoned: {why}");
+    }
+    let generation = report["generation"]
+        .as_str()
+        .context("missing relink generation")?;
+    let quads = report["quads"].as_u64().context("missing relink count")?;
+    let base = report["baseCommit"]
+        .as_u64()
+        .context("missing relink base")?;
+    match format {
+        RelinkFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        RelinkFormat::Text => {
+            println!("relinked branch {name} into {generation} ({quads} quads, base commit {base})")
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "auth"))]
+fn remote_relink(_: &Target, _: &str, _: RelinkFormat) -> Result<()> {
+    crate::cli::common::remote_unavailable()
 }
 
 /// Keep signal handling active while the blocking facade waits for writer admission.

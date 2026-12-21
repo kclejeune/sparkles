@@ -72,6 +72,10 @@ WHERE {
 }
 ```
 
+[SERVICE cache administration](../API.md#service-cache) reports disk usage and
+sets the disk limit and time to live. Metrics group requests by host. The
+first 100 host names have their own counters. Further names share `$other`.
+
 ### Planning and execution
 
 The planner estimates joins from characteristic sets, sampled links between

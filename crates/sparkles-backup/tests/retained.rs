@@ -120,6 +120,34 @@ async fn retained_files_survive_collection_and_restore_the_original_pin() {
     assert!(current.retained.is_empty());
 }
 
+#[tokio::test]
+async fn retained_text_restores_after_live_text_is_disabled() {
+    if !sparkles_core::formats::BACKUP_MANIFEST_FEATURES.contains(&"snapshot-text/1") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("db");
+    make_db(&dir);
+    let db = Store::open(&dir, Default::default()).unwrap();
+    db.enable_text(Default::default()).unwrap();
+    db.create_snapshot_with_text("index", &At::Commit(1), &Default::default())
+        .unwrap();
+    db.rebase_snapshot("index", &Default::default()).unwrap();
+    db.disable_text().unwrap();
+    let (repo, _) = save(&db).await;
+    let manifest = repo.manifest("saved").await.unwrap();
+    assert!(manifest.requires.iter().any(|f| f == "snapshot-text/1"));
+    let out = tmp.path().join("out");
+    repo.restore("saved", &out, &RestoreOptions::default())
+        .await
+        .unwrap();
+    let restored = Store::open(&out, Default::default()).unwrap();
+    let pin = restored.named_snapshot("index").unwrap();
+    assert_eq!(pin.seq, 1);
+    assert!(pin.text_bytes > 0);
+    assert!(!restored.text_enabled());
+}
+
 async fn save(
     db: &Store,
 ) -> (

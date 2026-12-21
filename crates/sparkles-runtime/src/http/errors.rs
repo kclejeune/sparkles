@@ -363,6 +363,11 @@ impl From<Error> for ApiError {
                 }),
             );
         }
+        if let Error::Component(c) = &e
+            && c.code == "preview-too-large"
+        {
+            return err_code(StatusCode::PAYLOAD_TOO_LARGE, "preview-too-large", msg);
+        }
         let status = match &e {
             Error::SparqlSyntax(_) | Error::Invalid(_) | Error::RdfParse(_) => {
                 StatusCode::BAD_REQUEST

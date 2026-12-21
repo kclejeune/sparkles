@@ -543,6 +543,14 @@ adoption entry existed in the former central provenance registry.
 
 ## Outcome
 
+Memory clones capture stored views with the source cut and adopt the definitions
+paused with reason `cloned`. A second clone retains the definitions. The version-one
+archive transfers metadata and length-delimited RDF Thrift blocks, followed by the
+quad count and SHA-256 integrity check. Import builds into a sibling directory and
+verifies it before publication. Unsupported managed state, source manifests and
+merge proposals prevent export. The receiver stages a remote download before
+starting the import task.
+
 Local clones preserve the committed quad snapshot, stored identity and source
 lineage under the scope below. The [completion path](#completion-path) assigns
 remote or archive transfer to item 45 and remaining in-memory managed definitions

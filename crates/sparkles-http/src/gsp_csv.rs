@@ -76,8 +76,12 @@ fn body_name(m: &Mappings, params: &Params, kind: TabularKind) -> ApiResult<Stri
             }
         }
         Some(MappingKind::Csvw) => {
-            let meta = sparkles::tabular::csvw::parse(text, None)
-                .map_err(|e| err(StatusCode::BAD_REQUEST, format!("mapping: {e}")))?;
+            let meta = sparkles::tabular::csvw::parse_with(
+                text,
+                None,
+                params.get("csvwErrors") == Some("warn"),
+            )
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("mapping: {e}")))?;
             match meta.tables.as_slice() {
                 [t] => Ok(t.url_text.as_deref().map(last).unwrap_or_else(default)),
                 _ => Err(err(
@@ -104,7 +108,7 @@ pub(super) async fn write(
     view: Option<Arc<GraphAccess>>,
     kind: TabularKind,
 ) -> ApiResult<Response> {
-    if st.read_only {
+    if st.read_only && !st.allow_dry_runs {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     super::history::reject_at(&params)?;

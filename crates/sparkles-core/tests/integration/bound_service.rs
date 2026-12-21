@@ -965,11 +965,8 @@ fn ineligible_algebra_and_variable_endpoint_stay_on_existing_paths() {
     assert!(mock.reset().is_empty());
 }
 
-/// Strict cursor execution preserves `cursor/service.rs`'s late-head JSON refusal and
-/// `LocalEndpoints` memory-parent accounting.
 #[test]
-fn strict_cursor_preserves_late_head_refusal_and_local_memory_parent() {
-    // 1. Late-head JSON response is refused under FallbackPolicy::RejectMaterialization.
+fn strict_cursor_accepts_late_heads_and_preserves_local_memory_parent() {
     let remote_store = store_from_nt("<urn:item/7> <urn:label> \"Item 7\" .\n");
     let local_store = store_from_nt("<urn:item/7> <urn:kind> <urn:Target> .\n");
     let mock = MockServiceHandler::start(remote_store);
@@ -985,14 +982,8 @@ fn strict_cursor_preserves_late_head_refusal_and_local_memory_parent() {
         ..CursorOptions::default()
     };
     let mut cursor = select_cursor(local_store.snapshot(), &q, &opts, &strict).unwrap();
-    let err = match cursor.next_batch() {
-        Err(e) => e,
-        Ok(_) => panic!("strict cursor must refuse late-head JSON on BoundService"),
-    };
-    assert!(
-        matches!(&err, Error::Service(m) if m.contains("head")),
-        "expected late-head refusal, got {err:?}"
-    );
+    assert_eq!(cursor.next_batch().unwrap().unwrap().len(), 1);
+    assert!(cursor.next_batch().unwrap().is_none());
     mock.reset();
 
     // 2. LocalEndpoints under strict cursor inherits memory_parent and refuses tight cap.

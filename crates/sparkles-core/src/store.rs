@@ -7113,7 +7113,58 @@ impl Store {
             }
             None => self.pin_configuration_at(at, seq, &preparation)?,
         };
+        #[cfg(feature = "text")]
+        let (w, staged, _lease) = if let Some(controls) = text {
+            // Keep the RDF cut reconstructable even if a writer compacts or
+            // replaces the head while the detached index is being built.
+            let config = self.active_text_pin_config()?;
+            let live = self.snapshot();
+            let (snapshot, _, _) = self.materialize_snapshot(
+                at,
+                crate::history::ReadLimit {
+                    options: controls,
+                    memory: Some(self.history_cache_capacity()),
+                    held: crate::history::READ_METADATA_BYTES,
+                },
+                r.clone(),
+                &live,
+            )?;
+            let lease = {
+                let mut h = hist.lock();
+                let generation = h
+                    .owner(seq, current, head.seq)
+                    .ok_or_else(|| self.history_gone(&h, seq, head.seq, None, Some(r.commit)))?;
+                let label = format!("index snapshot {name}");
+                let id = h.lease(generation, &label);
+                let collector = self.collector();
+                LeaseGuard {
+                    generation,
+                    label,
+                    release: Some(Box::new(move || {
+                        if let Some(c) = collector {
+                            c.release(id);
+                        }
+                    })),
+                }
+            };
+            drop(w);
+            let staged = self.build_text_pin(&snapshot, config, controls)?;
+            (
+                self.text_pin_writer(controls)?,
+                Some((staged, controls)),
+                Some(lease),
+            )
+        } else {
+            (w, None, None)
+        };
+        let head = w.head;
+        let current = commit::generation_number(&self.snapshot().generation.name);
         let mut h = hist.lock();
+        if h.pins.contains_key(name) || h.pins.len() >= self.opts.max_snapshots {
+            return Err(Error::Conflict(format!(
+                "snapshot '{name}' or snapshot limit changed during build"
+            )));
+        }
         let Some(owner) = h.owner(seq, current, head.seq) else {
             return Err(self.history_gone(&h, seq, head.seq, None, Some(r.commit)));
         };
@@ -7135,21 +7186,9 @@ impl Store {
             )));
         }
         #[cfg(feature = "text")]
-        let (text_index, text_bytes) = if let Some(controls) = text {
+        let (text_index, text_bytes) = if let Some((staged, controls)) = staged {
             drop(h);
-            let config = self.active_text_pin_config()?;
-            let live = self.snapshot();
-            let (snapshot, _, _) = self.materialize_snapshot(
-                at,
-                crate::history::ReadLimit {
-                    options: controls,
-                    memory: Some(self.history_cache_capacity()),
-                    held: crate::history::READ_METADATA_BYTES,
-                },
-                r,
-                &live,
-            )?;
-            let (id, bytes) = self.build_text_pin(&snapshot, config, None, controls)?;
+            let (id, bytes) = self.install_text_pin(staged, None, controls)?;
             h = hist.lock();
             (Some(id), bytes)
         } else {
@@ -11572,6 +11611,25 @@ impl Store {
         let rows = existing
             .saturating_add(incoming)
             .saturating_add(estimated_quads(extra));
+        let admit = |count: u64| -> std::result::Result<(), SparqlLoadError> {
+            if o.dry_run.is_some()
+                && let Some(limit) = o.max_bulk_preview_quads
+                && count > limit
+            {
+                return Err(SparqlLoadError::Store(Error::Component(Box::new(
+                    crate::error::ComponentError::new(
+                        "preview",
+                        "preview-too-large",
+                        format!(
+                            "bulk preview exceeds {limit} quads. Use dryRun=estimate or a clone"
+                        ),
+                    ),
+                ))));
+            }
+            Ok(())
+        };
+        // A stream may have no size estimate. Check again before sorting its rows.
+        admit(rows)?;
         // Even an in-memory dataset builds in a real temporary directory.
         let volume = crate::disk::Reservation::new(
             self.root.as_deref().unwrap_or(&dir),
@@ -11671,6 +11729,7 @@ impl Store {
                     ),
                     crate::builder::AddSourceError::Sink(e) => SparqlLoadError::Store(e),
                 })?;
+            admit(builder.input_quads())?;
             parsed = builder.input_quads() - before;
             builder
                 .grow_volume(estimate(builder.input_quads()))

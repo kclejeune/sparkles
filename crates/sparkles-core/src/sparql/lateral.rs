@@ -266,6 +266,7 @@ pub(super) fn run(
     l: &Table,
     vars: &[VarId],
     cache: Option<&mut Option<Box<super::lateral_batch::Template>>>,
+    left_estimate: f64,
 ) -> Result<(Table, super::lateral_batch::LateralRunStats)> {
     if let Some(res) = super::lateral_batch::run_lateral(ctx, spec, l, vars, cache)? {
         return Ok(res);
@@ -314,8 +315,44 @@ pub(super) fn run(
             .push(i);
     }
     let count = if per_solution { l.len() } else { order.len() };
-    for key in &order {
-        solutions += run_group(ctx, spec, l, key, &groups[key], vars, &mut out)?;
+    // The eager kernel has consumed the left input. A short cursor batch
+    // (including a pushed-down limit) never starts speculative work.
+    if left_estimate >= 1024.0
+        && l.len() >= 1024
+        && order.len() > 1
+        && spec.service.is_none()
+        && !spec.unscoped
+        && spec.optional.is_none()
+        && !per_solution
+        && rayon::current_num_threads() > 1
+    {
+        use rayon::prelude::*;
+        for batch in order.chunks(256) {
+            ctx.check()?;
+            let results: Vec<_> = crate::store::tier::LocalOnly::parallel(|| {
+                batch
+                    .par_iter()
+                    .map(|key| {
+                        ctx.with_group_plans(|| {
+                            let mut rows = Table::new(vars.to_vec());
+                            let n = run_group(ctx, spec, l, key, &groups[key], vars, &mut rows)?;
+                            let hold = ctx.memory_lease(rows.mem_bytes())?;
+                            Ok((rows, n, hold))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            // The indexed parallel iterator retains the sequential key order.
+            for (rows, n, _hold) in results {
+                ctx.check_output(out.len().saturating_add(rows.len()), vars.len())?;
+                out.append(rows);
+                solutions += n;
+            }
+        }
+    } else {
+        for key in &order {
+            solutions += run_group(ctx, spec, l, key, &groups[key], vars, &mut out)?;
+        }
     }
     Ok((
         out,

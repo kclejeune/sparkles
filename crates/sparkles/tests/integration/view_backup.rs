@@ -212,6 +212,29 @@ fn backups_without_views_keep_the_older_layout_and_memory_views_restore() {
     assert_paused(&copy, "restored");
 }
 
+#[test]
+fn memory_clones_adopt_paused_views_and_can_clone_again() {
+    let f = fixture();
+    let ds = f.cat.create("wiki", &Default::default()).unwrap();
+    with_views(&ds);
+    let mut source = ds.clone();
+    for _ in 0..2 {
+        let copy = source
+            .clone_to_memory_with("copy", &Default::default(), &Default::default())
+            .unwrap();
+        let fork = sparkles::Dataset::from_store(copy.store);
+        assert_eq!(definitions(&fork), definitions(&ds));
+        assert_paused(&fork, "cloned");
+        source = fork;
+    }
+    source.views().rebuild("sizes").unwrap();
+    source
+        .views()
+        .wait_built("sizes", Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(rows(&source, "sizes"), rows(&ds, "sizes"));
+}
+
 /// A clone carries the views paused, under its new dataset identity.
 #[test]
 fn clones_carry_paused_views() {

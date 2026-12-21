@@ -2025,7 +2025,7 @@ impl Tools<'_> {
         opts.timeout = Some(remaining(q.deadline).map_err(|e| ctx.engine(e))?);
         opts.initial_bindings = vec![("r".to_string(), q.resource.clone())];
         // one triple more than shown tells whether the description goes on
-        opts.describe.mode = mode;
+        opts.describe.mode = mode.clone();
         opts.describe.labels = false;
         opts.describe.max_triples = Some(max as u64 + 1);
         // the resource comes in as a binding (a blank node has no syntax in DESCRIBE)

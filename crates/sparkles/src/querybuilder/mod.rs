@@ -75,7 +75,9 @@ pub use expr::{Expr, IntoExpr};
 pub use pattern::WhereBuilder;
 pub use query::{AskBuilder, ConstructBuilder, DescribeBuilder, SelectBuilder};
 pub use render::WELL_KNOWN_PREFIXES;
-pub use term::{IntoNode, Node, iri, lit, lit_lang, lit_typed, node, triple_term, undef, var};
+pub use term::{
+    IntoNode, Node, Path, iri, lit, lit_lang, lit_typed, node, triple_term, undef, var,
+};
 pub use update::{GraphTarget, UpdateBuilder};
 
 /// `prefix`, `prefixes`, `base` and `set_var` (every builder).
@@ -200,6 +202,18 @@ macro_rules! where_methods {
         ) -> Self {
             self.map_where(|w| w.lateral(f))
         }
+
+    /// Add an ARQ `SEMIJOIN` pattern.
+    pub fn semijoin(self, f: impl FnOnce($crate::querybuilder::WhereBuilder) -> $crate::querybuilder::WhereBuilder) -> Self { self.map_where(|w| w.semijoin(f)) }
+
+    /// Add an ARQ `ANTIJOIN` pattern.
+    pub fn antijoin(self, f: impl FnOnce($crate::querybuilder::WhereBuilder) -> $crate::querybuilder::WhereBuilder) -> Self { self.map_where(|w| w.antijoin(f)) }
+
+    /// Add an ARQ `LET` pattern.
+    pub fn let_(self, v: impl $crate::querybuilder::IntoNode, e: impl $crate::querybuilder::IntoExpr) -> Self { self.map_where(|w| w.let_(v, e)) }
+
+    /// Add an ARQ `UNFOLD` pattern.
+    pub fn unfold(self, e: impl $crate::querybuilder::IntoExpr, v: impl $crate::querybuilder::IntoNode, index: Option<$crate::querybuilder::Node>) -> Self { self.map_where(|w| w.unfold(e, v, index)) }
 
         /// `GRAPH g { … }`
         pub fn graph(

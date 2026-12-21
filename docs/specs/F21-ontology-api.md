@@ -615,6 +615,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The document fetcher checks cancellation during connection establishment, while
+waiting for headers and between body chunks. Cancellation drops the in-flight request
+and releases its unused time reservation. The caller retains the original byte charge.
+
 Wave D8 (`ffc36d281`: `ae022f2db`, `9bf121efe`) closed items 1207 and 1476 and delivered
 the runtime controls of item 539:
 

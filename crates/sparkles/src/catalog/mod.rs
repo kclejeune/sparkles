@@ -2354,6 +2354,21 @@ impl Catalog {
         ctl.progress.report(1.0, "registered");
         Ok((dataset, report))
     }
+    /// Adopt only a complete and verified transfer under the reserved name.
+    pub fn import_archive_reserved(
+        &self,
+        input: impl std::io::Read,
+        reservation: Reservation,
+        options: &crate::store::StoreOptions,
+        ctl: &crate::task::Control,
+    ) -> Result<(Dataset, crate::store::CloneReport)> {
+        self.check_reservation(&reservation)?;
+        self.check_manageable()?;
+        let dst = self.database_dir(reservation.name())?;
+        let report = crate::cloning::import_archive(input, &dst, options, ctl)?;
+        Ok((self.adopt(reservation)?, report))
+    }
+
     pub fn backup_files(&self) -> Result<Vec<BackupFile>> {
         let Some(dir) = self.dir() else {
             return Ok(Vec::new());

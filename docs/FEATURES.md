@@ -24,12 +24,13 @@ edit affects an application, [compare the same query across two revisions](API.m
 The comparison shows which rows were added or removed, even when the total
 count stayed the same.
 
-[Preview an update](USAGE.md#previewing-a-write) before applying it.
+[Preview an update, load, patch or inference run](USAGE.md#previewing-a-write) before applying it.
 [Reviewed updates and uploads](API.md#reviewed-updates-and-uploads) can require
 the branch and its latest commit to match the version that was reviewed.
 
 A [SPARQL query](querying/README.md#sparql-queries-and-updates) can read from
-another endpoint through `SERVICE`. An [incremental view](querying/incremental-views.md)
+another endpoint through `SERVICE`. Administrators can [configure the cache](API.md#service-cache)
+and inspect request counts and time by endpoint host. An [incremental view](querying/incremental-views.md)
 tracks changes to table queries across branches and inferred data with
 `view:witness` and `view:why` provenance, multi-threaded maintenance passes, and
 exact IRI-pattern grant containment and explicit `view:{name}` grants. The server streams live

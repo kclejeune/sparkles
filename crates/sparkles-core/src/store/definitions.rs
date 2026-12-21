@@ -44,9 +44,55 @@ pub trait DefinitionSource: Send + Sync {
 
 /// The registered sources of a store.
 #[derive(Default)]
-pub(super) struct Sources(parking_lot::Mutex<Vec<Weak<dyn DefinitionSource>>>);
+pub(super) struct Sources(
+    parking_lot::Mutex<Vec<Weak<dyn DefinitionSource>>>,
+    parking_lot::Mutex<Vec<StoredView>>,
+);
 
 impl Store {
+    /// Prepare the definitions captured with the RDF cut for the first runtime
+    /// that adopts this memory clone. Failed definitions remain opaque.
+    pub(super) fn seed_cloned_views(&self, files: &[DefinitionFile]) -> Result<()> {
+        let mut seed = self.definitions.1.lock();
+        let kind = crate::formats::definition_kind("view").expect("view definition kind");
+        for file in files
+            .iter()
+            .filter(|f| matches!(f.kind, "view" | FAILED_VIEW))
+        {
+            check_all(std::slice::from_ref(file))?;
+            let name = kind
+                .name_of(&file.path)
+                .ok_or_else(|| Error::invalid("invalid view path"))?;
+            let parsed = views::parse(&file.path, &file.bytes);
+            let newer = match &parsed {
+                Err(e @ Error::Unsupported(_)) => Some(e.to_string()),
+                _ => None,
+            };
+            let def = if file.kind == FAILED_VIEW {
+                parsed
+                    .ok()
+                    .map(|(d, _)| d)
+                    .filter(|d| d.check().is_err())
+                    .unwrap_or_default()
+            } else {
+                parsed?.0
+            };
+            seed.push(StoredView {
+                name: name.to_owned(),
+                def,
+                paused: Some(Paused::now("cloned")),
+                newer,
+                file: file.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Transfer paused definitions into the adopting dataset's view runtime.
+    pub fn take_cloned_views(&self) -> Vec<StoredView> {
+        std::mem::take(&mut *self.definitions.1.lock())
+    }
+
     /// Capture the definitions of `source`'s kind through it from now on, instead of
     /// reading them from the store's directory. The store holds it weakly: once it is
     /// dropped, captures read the directory again.
@@ -86,6 +132,9 @@ impl Store {
             match live.iter().find(|s| s.kind() == kind.id) {
                 Some(s) => out.extend(s.capture_definitions()?),
                 None => {
+                    if kind.id == "view" {
+                        out.extend(self.definitions.1.lock().iter().map(|v| v.file.clone()));
+                    }
                     if let Some(root) = &self.root {
                         out.extend(read_dir(root, kind)?);
                     }

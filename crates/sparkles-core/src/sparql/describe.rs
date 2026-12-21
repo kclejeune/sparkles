@@ -39,8 +39,8 @@ const SKOS_PREF_LABEL: &str = "http://www.w3.org/2004/02/skos/core#prefLabel";
 const INFERRED_GRAPH: &str = crate::access::triples::INFERRED_GRAPH;
 
 /// What a description of a resource holds (see the module documentation).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum DescribeMode {
     /// the concise bounded description
     #[default]
@@ -49,6 +49,70 @@ pub enum DescribeMode {
     Scbd,
     /// the resource's own triples
     Outgoing,
+    /// A registered handler, including the query: prefix.
+    Query(String),
+}
+
+impl TryFrom<String> for DescribeMode {
+    type Error = Error;
+    fn try_from(value: String) -> Result<Self> {
+        Self::parse(&value)
+    }
+}
+
+impl From<DescribeMode> for String {
+    fn from(mode: DescribeMode) -> String {
+        mode.name().to_owned()
+    }
+}
+
+/// Supplies a CONSTRUCT for a resource. Sparkles evaluates the graph pattern
+/// itself, with the outer request's snapshot, graph access and budgets.
+pub trait DescribeHandler: Send + Sync + std::fmt::Debug {
+    fn construct(&self, mode: &str, resource: &Term) -> Result<Arc<spargebra::Query>>;
+}
+
+#[derive(Debug)]
+pub struct StoredHandler {
+    mode: String,
+    query: Arc<spargebra::Query>,
+}
+
+impl StoredHandler {
+    pub fn new(mode: String, query: spargebra::Query) -> Result<Self> {
+        validate_handler(&query)?;
+        Ok(Self {
+            mode,
+            query: Arc::new(query),
+        })
+    }
+}
+
+impl DescribeHandler for StoredHandler {
+    fn construct(&self, mode: &str, _: &Term) -> Result<Arc<spargebra::Query>> {
+        if self.mode != mode {
+            return Err(Error::invalid("unregistered DESCRIBE mode"));
+        }
+        Ok(self.query.clone())
+    }
+}
+
+fn validate_handler(query: &spargebra::Query) -> Result<()> {
+    super::depth::check_query(query)?;
+    if let spargebra::Query::Construct {
+        graph_templates,
+        pattern,
+        dataset: None,
+        ..
+    } = query
+        && graph_templates.is_empty()
+        && super::exists::pure_pattern(pattern)
+    {
+        return Ok(());
+    }
+    Err(Error::invalid(
+        "a DESCRIBE handler requires a local, deterministic CONSTRUCT without FROM",
+    ))
 }
 
 impl DescribeMode {
@@ -58,16 +122,22 @@ impl DescribeMode {
         DescribeMode::Outgoing,
     ];
 
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             DescribeMode::Cbd => "cbd",
             DescribeMode::Scbd => "scbd",
             DescribeMode::Outgoing => "outgoing",
+            DescribeMode::Query(mode) => mode,
         }
     }
 
     /// A mode by its name, in any case.
     pub fn parse(s: &str) -> Result<DescribeMode> {
+        if s.strip_prefix("query:")
+            .is_some_and(crate::stored::valid_name)
+        {
+            return Ok(Self::Query(s.to_owned()));
+        }
         Self::ALL
             .into_iter()
             .find(|m| m.name().eq_ignore_ascii_case(s.trim()))
@@ -514,6 +584,66 @@ fn described_triple_bytes(ctx: &Ctx, triple: &Triple) -> Result<u64> {
 }
 
 impl Describer<'_> {
+    fn run_handler_or_builtin(
+        &mut self,
+        ctx: &Arc<Ctx>,
+        resources: Vec<Id>,
+        last: bool,
+    ) -> Result<()> {
+        let DescribeMode::Query(mode) = &self.opts.mode else {
+            return self.describe_all(resources, last);
+        };
+        let handler = ctx
+            .describe_handler
+            .as_ref()
+            .ok_or_else(|| Error::invalid("unavailable DESCRIBE handler"))?;
+        let variable = ctx.var("resource");
+        for resource in resources {
+            ctx.check()?;
+            let Some(term) = ctx.term(resource) else {
+                continue;
+            };
+            let q = handler.construct(mode, &term)?;
+            validate_handler(&q)?;
+            let spargebra::Query::Construct {
+                template, pattern, ..
+            } = q.as_ref()
+            else {
+                unreachable!()
+            };
+            ctx.with_group_plans(|| -> Result<()> {
+                let mut planner = super::plan::Planner::new(ctx);
+                planner.subst.insert(variable, resource);
+                let node = planner.plan(pattern, &super::plan::ActiveGraph::Default, Vec::new())?;
+                let (mut input, _) = super::cursor::collect_plan(ctx, &node)?;
+                let t = &mut input.table;
+                let _bound = ctx.charge((t.len() as u64).saturating_mul(8).saturating_add(128))?;
+                if let Some(i) = t.col_of(variable) {
+                    t.cols[i].fill(resource);
+                } else {
+                    t.vars.push(variable);
+                    t.cols.push(vec![resource; t.len()]);
+                }
+                let (triples, _, _credit) = super::construct(ctx, t, template, &[])?;
+                for triple in triples {
+                    ctx.check()?;
+                    let s = ctx.try_intern_term(&triple.subject.into())?;
+                    let p = ctx.try_intern_term(&triple.predicate.into())?;
+                    let o = ctx.try_intern_term(&triple.object)?;
+                    self.emit(s, p, o, Source::Default)?;
+                    if self.truncated {
+                        break;
+                    }
+                }
+                Ok(())
+            })?;
+            if self.truncated {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Describe `resources` in turn, and add the labels when `last` says no resources
     /// follow.
     fn describe_all(&mut self, resources: Vec<Id>, last: bool) -> Result<()> {
@@ -643,7 +773,7 @@ pub(super) fn describe_batch(
     let added = (state.described.len() - before) as u64 * 48;
     let result = d
         .reserve(added)
-        .and_then(|()| d.describe_all(resources, last));
+        .and_then(|()| d.run_handler_or_builtin(ctx, resources, last));
     if d.truncated {
         d.warn_truncated();
     }
@@ -685,7 +815,7 @@ pub(super) fn describe_batch(
 /// graph). Without one, the default graph is the store's default graph, as in Jena,
 /// even when the store's queries see the union of its named graphs.
 pub(super) fn describe<'a>(
-    ctx: &'a Ctx,
+    ctx: &'a Arc<Ctx>,
     t: &Table,
     opts: &'a DescribeOptions,
     explicit: bool,
@@ -718,7 +848,7 @@ pub(super) fn describe<'a>(
         hoisted_rdf11: None,
         hoist_evicted: false,
     };
-    d.describe_all(resources, true)?;
+    d.run_handler_or_builtin(ctx, resources, true)?;
     if let Some(session) = &ctx.description {
         session.finish(ctx);
     }
@@ -1514,6 +1644,48 @@ mod reification_hoisting_tests {
     use std::collections::BTreeSet;
 
     const EX: &str = "http://example.org/";
+
+    #[test]
+    fn stored_handler_shares_access_and_limit_across_resources() {
+        let store = load_trig(
+            "GRAPH <urn:open> { <urn:a> <urn:p> 1 . <urn:b> <urn:p> 2 } GRAPH <urn:secret> { <urn:a> <urn:p> 42 }",
+        );
+        let q = "DESCRIBE <urn:a> <urn:b>";
+        let visible = Graphs::Only(GraphRule::new(["urn:open"], &[]));
+        let handler = super::StoredHandler::new(
+            "query:test".into(),
+            crate::sparql::parse_query(
+                "CONSTRUCT { ?resource <urn:copy> ?o } WHERE { GRAPH ?g { ?resource <urn:p> ?o } }",
+                None,
+                &[],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut opts = QueryOptions {
+            no_cache: true,
+            describe_handler: Some(Arc::new(handler)),
+            graphs: Some(Arc::new(GraphAccess {
+                read: visible.clone(),
+                write: visible,
+                triples: None,
+                views: Default::default(),
+            })),
+            ..Default::default()
+        };
+        opts.describe.mode = super::DescribeMode::parse("query:test").unwrap();
+        let eager = eager_describe(&store, q, &opts);
+        assert_eq!(eager.len(), 2, "{eager:?}");
+        assert!(
+            eager
+                .iter()
+                .all(|s| s.contains("urn:copy") && !s.contains("42"))
+        );
+        assert_eq!(eager, streamed_describe(&store, q, &opts));
+        opts.describe.max_triples = Some(1);
+        assert_eq!(eager_describe(&store, q, &opts).len(), 1);
+        assert_eq!(streamed_describe(&store, q, &opts).len(), 1);
+    }
 
     fn load_trig(trig: &str) -> Store {
         let store = Store::in_memory(StoreOptions::default());

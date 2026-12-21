@@ -307,21 +307,25 @@ enum WireTerm {
 struct Terms {
     prefixes: HashMap<String, String>,
     bnodes: HashMap<String, BlankNode>,
+    stored_labels: bool,
 }
 
 impl Terms {
     /// An IRI, or a blank node for Jena's `_:label` form (`RiotLib.createIRIorBNode`).
     fn iri(&mut self, s: String) -> Res<Term> {
         if let Some(label) = s.strip_prefix("_:") {
-            return Ok(Term::BlankNode(self.bnode(label.to_string())));
+            return Ok(Term::BlankNode(self.bnode(label.to_string())?));
         }
         NamedNode::new(s)
             .map(Term::NamedNode)
             .map_err(|e| DecodeError(format!("invalid IRI: {e}")))
     }
 
-    fn bnode(&mut self, label: String) -> BlankNode {
-        self.bnodes.entry(label).or_default().clone()
+    fn bnode(&mut self, label: String) -> Res<BlankNode> {
+        if self.stored_labels {
+            return BlankNode::new(label).map_err(|e| DecodeError(e.to_string()));
+        }
+        Ok(self.bnodes.entry(label).or_default().clone())
     }
 
     fn expand(&self, prefix: &str, local: &str) -> Res<String> {
@@ -334,7 +338,7 @@ impl Terms {
     fn term(&mut self, t: WireTerm) -> Res<Term> {
         Ok(match t {
             WireTerm::Iri(s) => self.iri(s)?,
-            WireTerm::BNode(l) => Term::BlankNode(self.bnode(l)),
+            WireTerm::BNode(l) => Term::BlankNode(self.bnode(l)?),
             WireTerm::PrefixName(p, l) => {
                 let iri = self.expand(&p, &l)?;
                 self.iri(iri)?
@@ -594,6 +598,13 @@ mod ttype {
 const MAX_STRING: u64 = 1 << 30;
 /// How deeply terms may nest (triple terms in triple terms).
 const MAX_DEPTH: usize = 64;
+
+/// Read one archive block, preserving stored labels. The archive builder
+/// independently validates each label and its allocation range.
+#[doc(hidden)]
+pub fn read_archive_block(input: &[u8], sink: &mut dyn FnMut(Quad) -> Res<()>) -> Res<()> {
+    ThriftReader::new(input).read_stream_with_labels(sink, true)
+}
 
 struct ThriftReader<R> {
     r: BufReader<R>,
@@ -861,7 +872,18 @@ impl<R: Read> ThriftReader<R> {
     }
 
     fn read_stream(&mut self, sink: &mut dyn FnMut(Quad) -> Res<()>) -> Res<()> {
-        let mut terms = Terms::default();
+        self.read_stream_with_labels(sink, false)
+    }
+
+    fn read_stream_with_labels(
+        &mut self,
+        sink: &mut dyn FnMut(Quad) -> Res<()>,
+        stored_labels: bool,
+    ) -> Res<()> {
+        let mut terms = Terms {
+            stored_labels,
+            ..Default::default()
+        };
         while !self.at_end()? {
             let mut last = 0;
             while let Some((id, ty)) = self.field(&mut last)? {

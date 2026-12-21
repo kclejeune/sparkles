@@ -109,7 +109,7 @@ pub(super) async fn apply(
     ) {
         return Ok(denied);
     }
-    if st.read_only {
+    if st.read_only && !st.allow_dry_runs {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;

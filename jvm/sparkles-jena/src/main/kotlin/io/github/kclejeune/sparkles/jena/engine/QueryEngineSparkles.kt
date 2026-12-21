@@ -42,6 +42,10 @@ import org.apache.jena.sparql.engine.binding.Binding
 import org.apache.jena.sparql.engine.binding.BindingBase
 import org.apache.jena.sparql.engine.iterator.QueryIteratorBase
 import org.apache.jena.sparql.engine.main.QueryEngineMain
+import org.apache.jena.sparql.engine.main.StageBuilder
+import org.apache.jena.sparql.engine.binding.BindingFactory
+import org.apache.jena.sparql.syntax.ElementTriplesBlock
+import io.github.kclejeune.sparkles.jena.internal.GraphViewSparkles
 import org.apache.jena.sparql.serializer.SerializationContext
 import org.apache.jena.sparql.serializer.SerializerRegistry
 import org.apache.jena.sparql.syntax.ElementGroup
@@ -131,7 +135,10 @@ public object QueryEngineSparkles {
             context.set(Sparkles.FALLBACK_REASON, reason)
             log.debug("query runs in ARQ: {}", reason)
             dsg.handle.fallbackQueries.incrementAndGet()
-            return arqPlan(query, dsg, input, context)
+            val fallbackContext = if (mode == SparklesFallback.AUTO && !query.hasDatasetDescription() &&
+                !unionDefaultGraph(dsg, context) && FallbackDetector.hooks(context) == null
+            ) batchContext(dsg, context) else context
+            return arqPlan(query, dsg, input, fallbackContext)
         }
         if (mode == SparklesFallback.AUTO && query.isDescribeType && query.queryPattern == null) {
             // DESCRIBE of named resources alone has one empty solution to find, and the
@@ -149,6 +156,43 @@ public object QueryEngineSparkles {
         val opts = requestOptions(dsg, context, input.takeUnless { it.isEmpty })
         val iter = QueryIterSparkles(dsg, query, text, opts, input, context, mode)
         return PlanOp(OpLabel.create("sparkles", OpTable.unit()), null, iter)
+    }
+
+    // Only an unbound root on the original default graph can be replaced
+    // wholesale. ARQ still owns the surrounding filters, Java functions,
+    // joins with non-identity inputs and any user-installed stage.
+    private fun batchContext(dsg: DatasetGraphSparkles, original: Context): Context {
+        val context = original.copy()
+        val standard = StageBuilder.chooseStageGenerator(original)
+        StageBuilder.setGenerator(context) { pattern, input, exec ->
+            val graph = exec.activeGraph as? GraphViewSparkles
+            if (!input.isJoinIdentity || pattern.size() < 2 || graph == null ||
+                graph.dataset !== dsg || !Quad.isDefaultGraph(graph.graphName) ||
+                pattern.list.any { t ->
+                    listOf(t.subject, t.predicate, t.`object`).any { n ->
+                        n.isBlank || n.isTripleTerm || (n.isVariable && !Var.isNamedVar(n))
+                    }
+                }
+            ) {
+                standard.execute(pattern, input, exec)
+            } else {
+                val q = Query().apply {
+                    setQuerySelectType()
+                    setQueryResultStar(true)
+                    queryPattern = ElementTriplesBlock(pattern)
+                }
+                if (FallbackDetector.check(q, original, knownOf(dsg)) != null) {
+                    standard.execute(pattern, input, exec)
+                } else {
+                    input.close()
+                    QueryIterSparkles(
+                        dsg, q, sparklesText(q), requestOptions(dsg, original, null),
+                        BindingFactory.empty(), exec.context, SparklesFallback.NEVER,
+                    )
+                }
+            }
+        }
+        return context
     }
 
     /** ARQ's plan for the query, with the union default graph when the request has it. */

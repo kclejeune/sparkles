@@ -50,6 +50,11 @@ impl Snapshots {
             .create_snapshot_with_text_controlled(name, at, opts, controls)
     }
 
+    /// Compact the named snapshot into a base generation without retaining its old log.
+    pub fn rebase(&self, name: &str, ctl: &crate::task::Control) -> Result<NamedSnapshot> {
+        self.ds.store().rebase_snapshot(name, ctl)
+    }
+
     /// Rebuild a named snapshot's full-text index.
     pub fn rebuild_text(
         &self,

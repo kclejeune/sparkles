@@ -4364,6 +4364,17 @@ each evaluation child.
 
 ### Compatibility
 
+DESCRIBE status can return `query:NAME` for a registered handler. Clients that
+match a closed set of modes must accept those names. The Rust `DescribeMode`
+now owns a handler name and no longer implements `Copy`. RDF upload and Graph
+Store write routes accept `dryRun=estimate` alongside the existing boolean values.
+Rust callers that construct query or write options exhaustively must supply
+the new handler or bulk preview limit, or use the defaults.
+
+The local forms of `branch relink` and `clone` still take `--loc`. Remote relink
+takes `--server` with `--dataset`, and archive import takes `--from-archive`.
+The CLI contract now makes `--loc` conditional for both commands.
+
 A disabled full-text or spatial index can report `state` and `degradedIndexes`
 when its settings cannot be read. Both status responses keep `enabled` as the
 discriminator for generated clients.

@@ -361,6 +361,10 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
         if let Some(d) = &f.definition {
             check_definition(m, i, f, d)?;
         } else if !(valid_backup_path(&f.path)
+            || (crate::history::text_settings(&f.path)
+                && f.size <= crate::history::MAX_TEXT_SETTINGS
+                && !m.retained.is_empty()
+                && f.kind == sparkles_core::store::FileKind::Meta)
             || (f.path == "history.json"
                 && !m.retained.is_empty()
                 && f.kind == sparkles_core::store::FileKind::Meta))

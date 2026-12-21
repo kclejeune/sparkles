@@ -630,3 +630,42 @@ async fn clones_wait_for_a_clone_slot() {
     assert_eq!(wait_task(&st, &b.id).await.state, "done");
     assert_eq!(st.task_queue.counts(), (0, 0));
 }
+
+#[tokio::test]
+async fn archive_round_trip_and_failed_import_release_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = prod(dir.path());
+    let app = router(st.clone());
+    let src = st.get("prod").unwrap();
+    src.store.compact().unwrap();
+    src.store.create_branch("dev", &Default::default()).unwrap();
+    load_rdf(
+        &src.store,
+        "<urn:later> <urn:p> 7 .",
+        oxrdfio::RdfFormat::Turtle,
+    );
+    assert_eq!(count(&app, "prod", ALL).await, 6);
+    let export = get_uri(&app, "/$/export/prod?branch=dev").await;
+    assert_eq!(export.status, StatusCode::OK, "{}", export.text());
+    assert_eq!(export.content_type, sparkles::cloning::ARCHIVE_MEDIA_TYPE);
+    let mut corrupt = export.body.clone();
+    corrupt.pop();
+    for (bytes, expected) in [(corrupt, "failed"), (export.body, "done")] {
+        let r = send(
+            &app,
+            Request::post("/$/datasets/prod/clone?name=restored")
+                .header(header::CONTENT_TYPE, sparkles::cloning::ARCHIVE_MEDIA_TYPE)
+                .body(Body::from(bytes))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        let task = wait_task(&st, r.json()["id"].as_str().unwrap()).await;
+        assert_eq!(task.state, expected, "{task:?}");
+        if expected == "failed" {
+            assert!(st.get("restored").is_none());
+        }
+    }
+    assert_eq!(count(&app, "restored", ALL).await, 5);
+    assert_eq!(info(&app, "restored").await.json()["forkedFrom"]["seq"], 1);
+}

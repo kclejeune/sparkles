@@ -880,7 +880,7 @@ fn parameters(setting_kinds: &[&str]) -> Map<String, J> {
         (
             "describe",
             "describe",
-            string_enum(&["cbd", "scbd", "outgoing"]),
+            string(),
             "The DESCRIBE mode of this query, over the dataset's setting.",
         ),
         (

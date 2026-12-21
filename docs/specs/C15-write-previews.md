@@ -685,6 +685,12 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The local load, single-file patch and inference commands accept dry runs.
+A read-only server can admit previews explicitly. HTTP previews support a bulk
+quad ceiling and a size-based estimate for RDF uploads. Estimates use the encoded
+size and do not parse or validate the input. The update endpoint checks a supplied
+dataset precondition before evaluating the candidate.
+
 **Delivered on 2026-10-02** in three commits after the spec. `49472ed` changed the
 engine and the two guards. `b544fbb` changed the server and the MCP tool. `cd29e75` made
 Graph Store `PUT` log only the difference, as §6 decided. A fourth commit updated the

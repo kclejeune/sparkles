@@ -346,6 +346,27 @@ impl Args {
     }
 }
 
+pub(super) fn local_preview(
+    loc: &Path,
+    store: &sparkles::store::Store,
+    preview: &Preview,
+) -> Result<()> {
+    let mut doc = crate::http::preview_json(
+        &loc.to_string_lossy(),
+        preview.dataset_id,
+        store,
+        preview,
+        0,
+        false,
+    );
+    doc["version"] = crate::cli::report::VERSION.into();
+    println!("{}", serde_json::to_string(&doc)?);
+    if !matches!(preview.outcome(), Outcome::Commit | Outcome::NoChange) {
+        bail!("preview outcome: {}", preview.outcome().name());
+    }
+    Ok(())
+}
+
 fn write_preview(out: &mut impl Write, loc: &Path, branch: &str, p: &Preview) -> io::Result<()> {
     writeln!(
         out,

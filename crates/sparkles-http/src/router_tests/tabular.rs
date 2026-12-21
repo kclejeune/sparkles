@@ -13,6 +13,39 @@ fn plain(uri: &str, ct: &str, body: &str) -> Request<Body> {
 }
 
 #[tokio::test]
+async fn csvw_warn_keeps_bad_cells_and_reports_them() {
+    let s = server();
+    let mapping = r#"{"@context":"http://www.w3.org/ns/csvw","tableSchema":{"columns":[{"name":"id","datatype":"integer","propertyUrl":"urn:id"}]}}"#;
+    for (mode, expected) in [
+        ("strict", StatusCode::BAD_REQUEST),
+        ("oops", StatusCode::BAD_REQUEST),
+        ("warn", StatusCode::OK),
+    ] {
+        let url = format!("/ds/upload?base=http://example.org/&csvwErrors={mode}");
+        let r = send(
+            &s.app,
+            multipart(
+                &url,
+                &[
+                    ("mapping", None, mapping),
+                    ("file", Some("bad.csv"), "id\nabc\n"),
+                ],
+            ),
+        )
+        .await;
+        assert_eq!(r.status, expected, "{}", r.text());
+        if mode == "warn" {
+            assert!(
+                !r.json()["tables"][0]["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn csv_bodies_use_the_default_mapping() {
     let s = server();
     let r = send(

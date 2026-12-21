@@ -6,6 +6,17 @@ use crate::{BackupError, Code, Manifest, Result, Source};
 use sparkles_core::store::{BackupCapture, CapturedFile, FileKind, FileSource, Store};
 use std::fs::{self, File};
 
+pub(crate) const TEXT_FEATURE: &str = "snapshot-text/1";
+pub(crate) const MAX_TEXT_SETTINGS: u64 = 16 << 20;
+
+pub(crate) fn text_settings(path: &str) -> bool {
+    path.strip_prefix("text-pin-")
+        .and_then(|p| p.strip_suffix(".json"))
+        .is_some_and(|s| {
+            uuid::Uuid::parse_str(s).is_ok_and(|id| !id.is_nil() && id.to_string() == s)
+        })
+}
+
 pub(crate) const FEATURE: &str = "retained-history/1";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -139,6 +150,34 @@ impl Retained {
                         open(format!("{}/{name}", g.name), FileKind::Immutable)?;
                     }
                 }
+            }
+            // Capture only settings. The index is derived from the retained RDF.
+            for id in Store::backup_text_pins(root, store.dataset_id())?.into_values() {
+                control.check()?;
+                let parent = root.join("history-text");
+                let dir = parent.join(id.to_string());
+                let path = dir.join("text.snapshot.json");
+                if !fs::symlink_metadata(&parent)?.is_dir()
+                    || !fs::symlink_metadata(&dir)?.is_dir()
+                    || !fs::symlink_metadata(&path)?.is_file()
+                {
+                    return Err(sparkles_core::Error::Corrupt(
+                        "invalid text pin metadata".into(),
+                    ));
+                }
+                let file = File::open(path)?;
+                let len = file.metadata()?.len();
+                if len > MAX_TEXT_SETTINGS {
+                    return Err(sparkles_core::Error::Corrupt(
+                        "oversized text pin metadata".into(),
+                    ));
+                }
+                files.push(CapturedFile {
+                    path: format!("text-pin-{id}.json"),
+                    kind: FileKind::Meta,
+                    len,
+                    src: FileSource::File(file),
+                });
             }
             metadata()
         })?;
@@ -282,6 +321,13 @@ impl std::io::Read for SummaryReader<'_> {
 
 pub(crate) fn validate(m: &Manifest) -> Result<()> {
     let required = m.requires.iter().any(|s| s == FEATURE);
+    let text = m.requires.iter().any(|s| s == TEXT_FEATURE);
+    if text != m.files.iter().any(|f| text_settings(&f.path)) || (text && !required) {
+        return Err(BackupError::invalid_backup(
+            "requires",
+            "inconsistent snapshot text inventory",
+        ));
+    }
     if !required && m.retained.is_empty() {
         return Ok(());
     }

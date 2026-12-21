@@ -675,6 +675,37 @@ fn callbacks_are_never_sampled_cached_or_reused_per_distinct_value() {
     assert_eq!(calls.load(Ordering::SeqCst), 4099);
 }
 
+#[test]
+fn dynamic_registered_targets_keep_callback_guards_and_multiplicity() {
+    let store = Store::in_memory(StoreOptions::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let opts = options(move |_: &ScalarContext<'_>, args: &[Term]| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(args[0].clone())
+    });
+    for name in [
+        "http://www.w3.org/2005/xpath-functions#apply",
+        "http://jena.apache.org/ARQ/function#eval",
+    ] {
+        for target in [format!("<{IRI}>"), "?f".into()] {
+            let source = format!(
+                "SELECT (<{name}>({target}, 'ok') AS ?v) {{ VALUES ?f {{ <{IRI}> <{IRI}> }} }}"
+            );
+            explain(store.snapshot(), &source, &opts).unwrap();
+            for _ in 0..2 {
+                let result = query(store.snapshot(), &source, &opts).unwrap();
+                assert_eq!(result.len(), 2);
+                assert_eq!(
+                    result.row(0).unwrap().values()[0],
+                    Some(Literal::from("ok").into())
+                );
+            }
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 16);
+}
+
 struct BadCardinality;
 impl ScalarFunction for BadCardinality {
     fn call(&self, _: &ScalarContext<'_>, _: &[Term]) -> ScalarResult {

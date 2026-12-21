@@ -2859,3 +2859,63 @@ async fn derived_layer_is_discarded_on_write_and_rerun_keeps_storage() {
         }
     }
 }
+
+/// Both header and body waits must release a stalled LOAD when the
+/// reason task is cancelled. A remote socket still waiting for EOF would leave
+/// the writer occupied until the outbound deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_import_releases_stalled_connection() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = open_app_state(dir.path(), StoreOptions::default(), |st| {
+        st.outbound.allow_private = true;
+        st.outbound.timeout = Duration::from_secs(60);
+    });
+    st.create("t", DbType::Persistent).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/onto.ttl", listener.local_addr().unwrap());
+    load(&st, "t", &format!("<urn:o> owl:imports <{url}> ."));
+    let app = router(st.clone());
+    let wait = Duration::from_secs(5);
+    for partial in [false, true] {
+        let r = post_json(
+            &app,
+            "/$/reason/t",
+            r#"{"profile":"rdfs","imports":"fetch"}"#,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        let id = r.json()["id"].as_str().unwrap().to_owned();
+        let (conn, _) = timeout(wait, listener.accept()).await.unwrap().unwrap();
+        let mut peer = BufReader::new(conn);
+        timeout(wait, async {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(peer.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if partial {
+            peer.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/turtle\r\nContent-Length: 1024\r\n\r\n<urn:").await.unwrap();
+        }
+        let r = send(&app, empty_req("DELETE", &format!("/$/tasks/{id}"))).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        match timeout(wait, peer.read(&mut [0]))
+            .await
+            .expect("stalled import remained connected")
+        {
+            Ok(n) => assert_eq!(n, 0),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+        let task = wait_task_done(&st, &id, wait, Duration::from_millis(20)).await;
+        assert_eq!(task.state, "cancelled", "{task:?}");
+        assert_eq!(st.get("t").unwrap().store.snapshot().commit, 1);
+    }
+}

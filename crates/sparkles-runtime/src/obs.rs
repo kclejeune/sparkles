@@ -109,7 +109,9 @@ pub struct StoreCounters {
     cache_hits: u64,
     cache_misses: u64,
     rcache_hits: u64,
+    scache_hits: u64,
     rcache_misses: u64,
+    scache_misses: u64,
 }
 
 impl StoreCounters {
@@ -120,7 +122,9 @@ impl StoreCounters {
             cache_hits: c.hits(),
             cache_misses: c.misses(),
             rcache_hits: r.hits(),
+            scache_hits: r.service.hits(),
             rcache_misses: r.misses(),
+            scache_misses: r.service.misses(),
         }
     }
 
@@ -133,7 +137,9 @@ impl StoreCounters {
             cache_hits: self.cache_hits,
             cache_misses: self.cache_misses,
             rcache_hits: self.rcache_hits,
+            scache_hits: self.scache_hits,
             rcache_misses: self.rcache_misses,
+            scache_misses: self.scache_misses,
         }
     }
 
@@ -143,7 +149,9 @@ impl StoreCounters {
         self.cache_hits = self.cache_hits.saturating_add(src.cache_hits);
         self.cache_misses = self.cache_misses.saturating_add(src.cache_misses);
         self.rcache_hits = self.rcache_hits.saturating_add(src.rcache_hits);
+        self.scache_hits = self.scache_hits.saturating_add(src.scache_hits);
         self.rcache_misses = self.rcache_misses.saturating_add(src.rcache_misses);
+        self.scache_misses = self.scache_misses.saturating_add(src.scache_misses);
     }
 
     fn sub(&self, b: &Self) -> Self {
@@ -155,7 +163,9 @@ impl StoreCounters {
             cache_hits: self.cache_hits.saturating_sub(b.cache_hits),
             cache_misses: self.cache_misses.saturating_sub(b.cache_misses),
             rcache_hits: self.rcache_hits.saturating_sub(b.rcache_hits),
+            scache_hits: self.scache_hits.saturating_sub(b.scache_hits),
             rcache_misses: self.rcache_misses.saturating_sub(b.rcache_misses),
+            scache_misses: self.scache_misses.saturating_sub(b.scache_misses),
         }
     }
 
@@ -168,7 +178,9 @@ impl StoreCounters {
             cache_hits: self.cache_hits.max(b.cache_hits),
             cache_misses: self.cache_misses.max(b.cache_misses),
             rcache_hits: self.rcache_hits.max(b.rcache_hits),
+            scache_hits: self.scache_hits.max(b.scache_hits),
             rcache_misses: self.rcache_misses.max(b.rcache_misses),
+            scache_misses: self.scache_misses.max(b.scache_misses),
         }
     }
 
@@ -177,7 +189,9 @@ impl StoreCounters {
             || self.cache_hits > 0
             || self.cache_misses > 0
             || self.rcache_hits > 0
+            || self.scache_hits > 0
             || self.rcache_misses > 0
+            || self.scache_misses > 0
     }
 }
 
@@ -1630,8 +1644,13 @@ struct DsGauges {
     rcache_bytes: u64,
     rcache_capacity: u64,
     rcache_entries: u64,
+    scache_entries: u64,
+    scache_bytes: u64,
+    scache_capacity: u64,
     rcache_hits: u64,
+    scache_hits: u64,
     rcache_misses: u64,
+    scache_misses: u64,
     /// published rebuilds per [`RebuildReason::ALL`]
     rebuilds: [RebuildHistogram; 2],
     /// the commit path's synchronization, group and fallback counters
@@ -1656,10 +1675,19 @@ fn add_store_counters(g: &mut DsGauges, c: &StoreCounters) {
     g.cache_hits = g.cache_hits.saturating_add(c.cache_hits);
     g.cache_misses = g.cache_misses.saturating_add(c.cache_misses);
     g.rcache_hits = g.rcache_hits.saturating_add(c.rcache_hits);
+    g.scache_hits = g.scache_hits.saturating_add(c.scache_hits);
     g.rcache_misses = g.rcache_misses.saturating_add(c.rcache_misses);
+    g.scache_misses = g.scache_misses.saturating_add(c.scache_misses);
     for (h, eff) in g.rebuilds.iter_mut().zip(&c.rebuilds) {
         add_rebuild(h, eff);
     }
+}
+
+fn service_requests(st: &AppState) -> BTreeMap<String, (u64, f64)> {
+    st.catalog
+        .caches()
+        .map(|c| c.results().service().requests())
+        .unwrap_or_default()
 }
 
 fn gauges(st: &AppState) -> BTreeMap<String, DsGauges> {
@@ -1675,6 +1703,7 @@ fn gauges(st: &AppState) -> BTreeMap<String, DsGauges> {
         Some(c) => (Some(c.blocks().usage()), Some(c.results().usage())),
         None => (None, None),
     };
+    let service_usage = st.catalog.caches().map(|c| c.results().service().usage());
     struct LiveSample {
         name: String,
         open_id: u64,
@@ -1691,6 +1720,9 @@ fn gauges(st: &AppState) -> BTreeMap<String, DsGauges> {
         rcache_bytes: u64,
         rcache_capacity: u64,
         rcache_entries: u64,
+        scache_entries: u64,
+        scache_bytes: u64,
+        scache_capacity: u64,
         commit: sparkles::store::CommitMetrics,
         counters: StoreCounters,
     }
@@ -1715,6 +1747,13 @@ fn gauges(st: &AppState) -> BTreeMap<String, DsGauges> {
                     entries: r.entries() as u64,
                 },
             };
+            let su = match &service_usage {
+                Some(u) => u.get(&r.namespace()).copied().unwrap_or_default(),
+                None => sparkles::index::NamespaceUsage {
+                    bytes: r.service.bytes(),
+                    entries: r.service.entries() as u64,
+                },
+            };
             LiveSample {
                 name: d.name.clone(),
                 open_id: d.open_id,
@@ -1731,6 +1770,9 @@ fn gauges(st: &AppState) -> BTreeMap<String, DsGauges> {
                 rcache_bytes: ru.bytes,
                 rcache_capacity: r.capacity(),
                 rcache_entries: ru.entries,
+                scache_entries: su.entries,
+                scache_bytes: su.bytes,
+                scache_capacity: r.service.capacity(),
                 commit: d.store.commit_metrics(),
                 counters: StoreCounters::read(&d.store),
             }
@@ -1762,6 +1804,9 @@ fn gauges(st: &AppState) -> BTreeMap<String, DsGauges> {
             g.rcache_bytes += s.rcache_bytes;
             g.rcache_capacity = s.rcache_capacity;
             g.rcache_entries += s.rcache_entries;
+            g.scache_entries += s.scache_entries;
+            g.scache_bytes += s.scache_bytes;
+            g.scache_capacity = g.scache_capacity.max(s.scache_capacity);
             g.commit.merge(&s.commit);
             add_store_counters(g, &s.counters);
         }
@@ -1841,6 +1886,9 @@ fn gauges(st: &AppState) -> BTreeMap<String, DsGauges> {
             g.rcache_bytes += s.rcache_bytes;
             g.rcache_capacity = s.rcache_capacity;
             g.rcache_entries += s.rcache_entries;
+            g.scache_entries += s.scache_entries;
+            g.scache_bytes += s.scache_bytes;
+            g.scache_capacity = g.scache_capacity.max(s.scache_capacity);
             g.commit.merge(&s.commit);
             add_store_counters(g, &effective);
         }
@@ -2532,7 +2580,60 @@ pub fn render_prometheus(st: &AppState) -> String {
     }
 
     type Field = fn(&DsGauges) -> u64;
-    let per_dataset: [(&str, &str, &str, Field); 10] = [
+    let requests = service_requests(st);
+    for (name, help, seconds) in [
+        (
+            "sparkles_service_requests_total",
+            "Completed SERVICE requests by endpoint host.",
+            false,
+        ),
+        (
+            "sparkles_service_request_seconds",
+            "Cumulative SERVICE transfer time in seconds.",
+            true,
+        ),
+    ] {
+        family(&mut o, name, "counter", help);
+        for (host, (count, elapsed)) in &requests {
+            let value = if seconds {
+                elapsed.to_string()
+            } else {
+                count.to_string()
+            };
+            let _ = writeln!(o, "{name}{{host=\"{}\"}} {value}", escape_label(host));
+        }
+    }
+    let per_dataset: [(&str, &str, &str, Field); 15] = [
+        (
+            "sparkles_service_cache_hits_total",
+            "counter",
+            "SERVICE cache hits.",
+            |g| g.scache_hits,
+        ),
+        (
+            "sparkles_service_cache_misses_total",
+            "counter",
+            "SERVICE cache misses.",
+            |g| g.scache_misses,
+        ),
+        (
+            "sparkles_service_cache_entries",
+            "gauge",
+            "SERVICE cache entries in memory.",
+            |g| g.scache_entries,
+        ),
+        (
+            "sparkles_service_cache_bytes",
+            "gauge",
+            "SERVICE cache bytes in memory.",
+            |g| g.scache_bytes,
+        ),
+        (
+            "sparkles_service_cache_capacity_bytes",
+            "gauge",
+            "Shared SERVICE cache capacity.",
+            |g| g.scache_capacity,
+        ),
         (
             "sparkles_dataset_quads",
             "gauge",
@@ -2985,6 +3086,13 @@ pub fn metrics_otel_snapshot(st: &AppState) -> OtelMetricsSnapshot {
                     "hits": g.cache_hits,
                     "misses": g.cache_misses,
                 },
+                "serviceCache": {
+                    "bytes": g.scache_bytes,
+                    "capacityBytes": g.scache_capacity,
+                    "entries": g.scache_entries,
+                    "hits": g.scache_hits,
+                    "misses": g.scache_misses,
+                },
                 "resultCache": {
                     "enabled": g.rcache_enabled,
                     "bytes": g.rcache_bytes,
@@ -3002,6 +3110,7 @@ pub fn metrics_otel_snapshot(st: &AppState) -> OtelMetricsSnapshot {
         .collect();
     let (status, states) = (server_status(st), dataset_states(st));
     let mut json = json!({
+        "serviceRequests": service_requests(st).into_iter().map(|(host, (requests, seconds))| json!({"host": host, "requests": requests, "seconds": seconds})).collect::<Vec<_>>(),
         "formatVersion": 1,
         "version": env!("CARGO_PKG_VERSION"),
         "uptimeSeconds": st.started.elapsed().as_secs_f64(),

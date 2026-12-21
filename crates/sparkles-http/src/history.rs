@@ -216,6 +216,41 @@ pub(super) async fn list_snapshots(
     })))
 }
 
+pub(super) async fn rebase_snapshot(
+    State(st): St,
+    Path((dataset_name, name)): Path<(String, String)>,
+) -> ApiResult {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    let ds = dataset(&st, &dataset_name)?;
+    if ds.dataset.snapshots().get(&name).is_none() {
+        return Err(err(StatusCode::NOT_FOUND, "snapshot does not exist"));
+    }
+    task_start_check(&st, None, &dataset_name)?;
+    let task = st.start_task_opts(
+        st.next_task_id(),
+        "rebase",
+        &dataset_name,
+        None,
+        true,
+        move |h| {
+            let snapshot = ds.dataset.snapshots().rebase(&name, &h.control())?;
+            h.set_detail(snapshot_json(&snapshot));
+            Ok(format!(
+                "rebased snapshot {name} at commit {}",
+                snapshot.seq
+            ))
+        },
+    );
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::LOCATION, format!("/$/tasks/{}", task.id))],
+        Json(task),
+    )
+        .into_response())
+}
+
 pub(super) async fn rebuild_snapshot_text(
     State(st): St,
     Path((dataset_name, name)): Path<(String, String)>,

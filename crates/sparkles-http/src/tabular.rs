@@ -185,6 +185,14 @@ pub(super) fn convert(
     let wopts = cx.wopts;
     let bad = |m: String| err(StatusCode::BAD_REQUEST, m);
     let kind = m.mapping_kind();
+    let lenient = match params.get("csvwErrors") {
+        None | Some("strict") => false,
+        Some("warn") => true,
+        Some(v) => return Err(bad(format!("csvwErrors {v:?}: use strict or warn"))),
+    };
+    if params.get("csvwErrors").is_some() && kind != Some(MappingKind::Csvw) {
+        return Err(bad("csvwErrors requires CSVW metadata".into()));
+    }
     let standard = match params.get("csvwMode") {
         None | Some("minimal") => false,
         Some("standard") => true,
@@ -249,7 +257,8 @@ pub(super) fn convert(
         }
         (_, Some(text)) => (
             Some(Arc::new(
-                tabular::csvw::parse(text, None).map_err(|e| bad(format!("mapping: {e}")))?,
+                tabular::csvw::parse_with(text, None, lenient)
+                    .map_err(|e| bad(format!("mapping: {e}")))?,
             )),
             m.template.clone(),
         ),
@@ -279,6 +288,7 @@ pub(super) fn convert(
         o.tsv = kind == tabular::TabularKind::Tsv;
         o.part = i;
         o.standard = standard;
+        o.lenient = lenient;
         o.limits.max_output_bytes = st.limits.max_decompressed_bytes;
         o.query.max_memory_bytes = st.limits.query_memory_bytes;
         o.query.max_rows_produced = st.limits.max_rows_produced;

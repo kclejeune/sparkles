@@ -842,11 +842,16 @@ impl Dataset {
             StoreHandle::Own(s) => s.root().map(Path::to_path_buf),
             StoreHandle::Branch(_) => None,
         };
-        let views = crate::incr::Runtime::open_with_pool(
+        let seed = match &store {
+            StoreHandle::Own(s) => s.take_cloned_views(),
+            StoreHandle::Branch(_) => Vec::new(),
+        };
+        let views = crate::incr::Runtime::open_seeded(
             views_root,
             store.dataset_id(),
             opts.views.clone(),
             opts.pool.clone(),
+            seed,
         );
         // backups and clones capture the views' definitions from the runtime, at the
         // same writer-lock boundary as the data
@@ -1754,6 +1759,40 @@ impl Dataset {
         )
     }
 
+    pub(crate) fn describe_handler(
+        &self,
+        mode: &crate::sparql::describe::DescribeMode,
+    ) -> Result<Option<Arc<dyn crate::sparql::describe::DescribeHandler>>> {
+        use crate::sparql::describe::{DescribeMode, StoredHandler};
+        let DescribeMode::Query(mode) = mode else {
+            return Ok(None);
+        };
+        let name = mode
+            .strip_prefix("query:")
+            .ok_or_else(|| Error::invalid("invalid handler name"))?;
+        let stored = self
+            .queries()
+            .get(name, None)
+            .filter(|s| s.definition.visibility.is_dataset())
+            .ok_or_else(|| Error::invalid("DESCRIBE requires a dataset-visible stored query"))?;
+        let def = stored.definition;
+        if def.parameters.len() != 1
+            || !def.parameters.get("resource").is_some_and(|p| {
+                matches!(
+                    p.kind,
+                    crate::stored::ParamType::Term | crate::stored::ParamType::Iri
+                )
+            })
+        {
+            return Err(Error::invalid(
+                "the handler must declare one resource parameter",
+            ));
+        }
+        let prefixes = self.store().prefixes().into_iter().collect::<Vec<_>>();
+        let q = crate::sparql::parse_query(&def.query, None, &prefixes)?;
+        Ok(Some(Arc::new(StoredHandler::new(mode.clone(), q)?)))
+    }
+
     /// Build default [`QueryOptions`] from already-sampled dataset and store settings
     /// without re-reading mutable setting locks.
     pub fn query_options_from_sampled(
@@ -1767,6 +1806,11 @@ impl Dataset {
         QueryOptions {
             rdfs,
             default_graph_extra,
+            describe_handler: self.describe_handler(&describe.mode).ok().flatten(),
+            no_cache: matches!(
+                describe.mode,
+                crate::sparql::describe::DescribeMode::Query(_)
+            ),
             describe,
             aggregate_errors: Some(aggregate_errors),
             pool: state.pool.clone(),
@@ -1811,7 +1855,7 @@ impl Dataset {
             o.default_graph_extra = defaults.default_graph_extra;
         }
         if o.describe == crate::sparql::describe::DescribeOptions::default() {
-            o.describe = defaults.describe;
+            o.describe = defaults.describe.clone();
         }
         if o.aggregate_errors.is_none() {
             o.aggregate_errors = defaults.aggregate_errors;
@@ -1825,6 +1869,10 @@ impl Dataset {
         if o.views.is_none() {
             o.views = defaults.views;
         }
+        if o.describe_handler.is_none() && o.describe.mode == defaults.describe.mode {
+            o.describe_handler = defaults.describe_handler;
+        }
+        o.no_cache |= o.describe_handler.is_some();
         o.defaults_applied = true;
         Cow::Owned(o)
     }

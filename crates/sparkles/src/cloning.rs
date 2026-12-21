@@ -301,6 +301,29 @@ pub(crate) fn clone_into_controlled(req: CloneIntoRequest<'_>) -> Result<CloneRe
     Ok(report)
 }
 
+/// An archive is a complete dataset. Selections and filtering belong to the exporter.
+pub const ARCHIVE_MEDIA_TYPE: &str = "application/vnd.sparkles.export";
+
+pub fn import_archive(
+    input: impl std::io::Read,
+    dst: &Path,
+    options: &StoreOptions,
+    ctl: &crate::task::Control,
+) -> crate::Result<CloneReport> {
+    ctl.check()?;
+    Store::import_archive(
+        input,
+        dst,
+        options,
+        &CloneOptions {
+            cancel: Some(ctl.cancel.flag()),
+            deadline: ctl.deadline,
+            progress: ctl.progress.as_fn(),
+            ..Default::default()
+        },
+    )
+}
+
 /// An in-memory clone, ready to be registered.
 pub struct MemoryClone {
     pub store: Store,

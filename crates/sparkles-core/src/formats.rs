@@ -708,6 +708,8 @@ pub const BACKUP_MANIFEST_FEATURES: &[&str] = &[
     "control/1",
     "fastcdc-2016/1",
     "retained-history/1",
+    #[cfg(feature = "text")]
+    "snapshot-text/1",
 ];
 
 /// A kind of dataset-managed definition that backups and clones carry beside the data,

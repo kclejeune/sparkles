@@ -54,6 +54,10 @@ pub fn write_options_with_dry_run(
         ),
         None => None,
     };
+    let preview = dry_run_ctx::parse_with_mode(st, params, headers, dry_run)?;
+    if st.read_only && (!st.allow_dry_runs || preview.is_none()) {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
     Ok(WriteOptions {
         bypass_validation: bypass,
         deadline: deadline.map(|d| std::time::Instant::now() + d),
@@ -69,7 +73,8 @@ pub fn write_options_with_dry_run(
         preview_focus: None,
         before_publish: None,
         graphs: None,
-        dry_run: dry_run_ctx::parse_with_mode(st, params, headers, dry_run)?,
+        max_bulk_preview_quads: Some(st.max_bulk_preview_quads),
+        dry_run: preview,
     })
 }
 

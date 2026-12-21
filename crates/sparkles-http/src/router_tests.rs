@@ -74,6 +74,25 @@ struct Server {
     app: Router,
 }
 
+#[tokio::test]
+async fn service_cache_setting_can_be_replaced_and_reset() {
+    let s = server_with_type(DbType::Persistent);
+    let uri = "/$/service-cache/ds";
+    let body = r#"{"disk":true,"diskMb":2,"ttlSeconds":17}"#;
+    let r = send(&s.app, req("PUT", uri, Some("application/json"), body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["diskCapacityBytes"], 2 << 20);
+    assert_eq!(get_json(&s.app, uri).await["ttlSeconds"], 17);
+    let stats = get_json(&s.app, "/$/stats/ds").await;
+    let service = &stats["serviceCache"];
+    assert_eq!(service["diskCapacityBytes"], 2 << 20);
+    assert_eq!(service["diskEntries"], 0);
+    assert_eq!(service["diskBytes"], 0);
+    let r = send(&s.app, req("DELETE", uri, None, "")).await;
+    assert_eq!(r.json()["disk"], false);
+    assert_eq!(get_json(&s.app, uri).await["diskEntries"], 0);
+}
+
 fn server() -> Server {
     server_with_type(DbType::Mem)
 }

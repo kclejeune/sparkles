@@ -1580,6 +1580,10 @@ slower at 12 threads, which is the stage's acceptance gate. The
 
 ### Streamed SERVICE, text and history readers
 
+Strict cursors accept JSON with results before the head by retaining the charged
+wire body and moving the head in front of the results for row-by-row decoding.
+This still delays the first solution until the response is complete.
+
 The second part of item 829 gives three of the refused kinds resumable readers that hold
 one page of their answer between pulls. They serve explicit streaming, and automatic
 execution runs these forms eagerly until a same-host A/B admits them. Each opens nothing

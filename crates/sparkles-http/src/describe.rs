@@ -161,6 +161,25 @@ ex:z ex:link ex:a .
         let (_, _, lines) = describe(&app, "").await;
         assert_eq!(lines.len(), 3, "{lines:?}");
 
+        let handler = r#"{"mode":"query:links"}"#;
+        assert_eq!(call(&app, put(handler)).await.0, StatusCode::BAD_REQUEST);
+        let definition = serde_json::from_value(serde_json::json!({
+            "query":"CONSTRUCT { ?resource <urn:copy> ?v } WHERE { ?resource <http://ex.org/p> ?v }",
+            "parameters":{"resource":{"type":"term"}}
+        })).unwrap();
+        st.get("d")
+            .unwrap()
+            .dataset
+            .queries()
+            .put("links", definition, Default::default())
+            .unwrap();
+        let (s, _, body) = call(&app, put(handler)).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let (_, _, lines) = describe(&app, "").await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("urn:copy"));
+        assert_eq!(describe(&app, "&describe=cbd").await.2.len(), 3);
+
         // the dataset's setting
         let (s, _, body) = call(&app, put(r#"{"mode": "scbd", "labels": true}"#)).await;
         assert_eq!(s, StatusCode::OK, "{body}");

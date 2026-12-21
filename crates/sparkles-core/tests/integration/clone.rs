@@ -69,6 +69,43 @@ fn source(dir: &std::path::Path) -> Store {
 }
 
 #[test]
+fn archive_round_trip_keeps_the_cut_and_rejects_damaged_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(dir.path());
+    src.set_prefix("example", "http://example.org/").unwrap();
+    let cut = src.snapshot().commit;
+    let expected = dump(&src);
+    upd(&src, "INSERT DATA { <urn:later> <urn:p> 1 }");
+    let mut archive = Vec::new();
+    src.export_archive(
+        &mut archive,
+        &CloneOptions {
+            at: Some(sparkles_core::history::At::Commit(cut)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let dst = dir.path().join("archive");
+    let import =
+        |bytes: &[u8]| Store::import_archive(bytes, &dst, &Default::default(), &Default::default());
+    for offset in [7, archive.len() - 1] {
+        archive[offset] ^= 1;
+        assert!(import(&archive).is_err());
+        assert!(!dst.exists());
+        archive[offset] ^= 1;
+    }
+    assert!(import(&archive[..archive.len() - 4]).is_err());
+    assert!(!dst.exists());
+    let report = import(&archive).unwrap();
+    assert_eq!(report.forked_from.id, src.dataset_id());
+    assert_eq!(report.forked_from.seq, cut);
+    let reopened = Store::open(&dst, Default::default()).unwrap();
+    assert_eq!(reopened.prefixes(), src.prefixes());
+    assert_eq!(dump(&reopened), expected);
+    assert_eq!(reopened.forked_from(), Some(report.forked_from));
+}
+
+#[test]
 fn a_clone_has_the_same_quads_and_blank_nodes() {
     let dir = tempfile::tempdir().unwrap();
     let src = source(dir.path());

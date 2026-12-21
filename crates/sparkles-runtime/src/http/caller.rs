@@ -109,7 +109,7 @@ pub fn request_options(st: &AppState, ds: &Dataset, params: &Params) -> QueryOpt
     opts.max_ontology_triples = Some(st.limits.max_ontology_triples);
     // cursor sorts write sorted runs here when they outgrow the memory budget
     opts.spill = st.spill.clone();
-    opts.no_cache = params.get("nocache").is_some_and(truthy);
+    opts.no_cache |= params.get("nocache").is_some_and(truthy);
     opts.default_graph_uris = params.all("default-graph-uri");
     opts.named_graph_uris = params.all("named-graph-uri");
     opts.allow_service = st.allow_service;

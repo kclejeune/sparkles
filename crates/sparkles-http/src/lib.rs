@@ -37,6 +37,7 @@ pub mod cursor;
 pub mod describe;
 mod diff;
 mod dry_run;
+mod service_cache;
 pub use dry_run::preview_json;
 mod entailments;
 mod explain;
@@ -324,6 +325,7 @@ pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
                 .delete(delete_dataset),
         )
         .route("/$/datasets/{ds}/clone", post(clone_dataset))
+        .route("/$/export/{ds}", get(datasets::export))
         .route("/$/datasets/{ds}/rename", post(rename_dataset))
         .route("/$/stats/{ds}", get(stats).post(stats))
         .route("/$/schema/{ds}", get(schema::summary))
@@ -561,6 +563,10 @@ pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
             get(history::get_snapshot).delete(history::delete_snapshot),
         )
         .route(
+            "/$/snapshots/{ds}/{name}/rebase",
+            post(history::rebase_snapshot),
+        )
+        .route(
             "/$/snapshots/{ds}/{name}/text",
             put(history::rebuild_snapshot_text).delete(history::drop_snapshot_text),
         )
@@ -596,7 +602,7 @@ pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
     // RDFS on read (`/$/rdfs`)
     let app = app.merge(sparkles_runtime::rdfs::routes());
     // DESCRIBE settings (`/$/describe`)
-    let app = app.merge(describe::routes());
+    let app = app.merge(describe::routes()).merge(service_cache::routes());
     let app = app.merge(aggerrors::routes());
     // model providers, memory settings and suggested examples (C18)
     let app = app.merge(sparkles_runtime::models::http::routes());

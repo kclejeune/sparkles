@@ -1327,6 +1327,7 @@ pub struct Ctx {
     _reader_lease: Option<Arc<()>>,
     pub(super) typed_path_limits: bool,
     pub extensions: Option<Arc<super::extensions::ExtensionRegistry>>,
+    pub describe_handler: Option<Arc<dyn super::describe::DescribeHandler>>,
     /// what query-time reasoning derived for this query (see [`super::reasoning`])
     pub reasoning: Option<Arc<super::reasoning::Applied>>,
     /// DESCRIBE continues the WHERE session as its graph walk reaches new resources.
@@ -1606,7 +1607,13 @@ struct MemoryFailure {
     refused_scopes: AtomicUsize,
 }
 
+struct GroupPlans {
+    context: usize,
+    leases: Vec<QueryMemoryLease>,
+}
+
 thread_local! {
+    static GROUP_PLANS: std::cell::RefCell<Option<GroupPlans>> = const { std::cell::RefCell::new(None) };
     /// The optional evaluation this thread runs, as the address of its context and
     /// whether a memory refusal met it (see [`Ctx::optional_eval`]).
     static OPTIONAL_EVAL: std::cell::Cell<Option<(usize, bool)>> =
@@ -2044,6 +2051,7 @@ impl Ctx {
             extension_ancestors: Vec::new(),
             typed_path_limits: false,
             extensions: None,
+            describe_handler: None,
             extension_failure: Default::default(),
             calls_extensions: false,
             callback_bnodes: Default::default(),
@@ -3492,8 +3500,35 @@ impl Ctx {
         })
     }
 
+    /// A worker planning one correlated group owns just its own scratch stack.
+    /// Nested Rayon jobs restore the interrupted job's stack even on unwind.
+    pub(super) fn with_group_plans<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<GroupPlans>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                GROUP_PLANS.replace(self.0.take());
+            }
+        }
+        let _restore = Restore(GROUP_PLANS.replace(Some(GroupPlans {
+            context: std::ptr::from_ref(self).addr(),
+            leases: Vec::new(),
+        })));
+        f()
+    }
+
+    fn with_plan_stack<T>(&self, f: impl FnOnce(&mut Vec<QueryMemoryLease>) -> T) -> T {
+        GROUP_PLANS.with_borrow_mut(|local| {
+            if let Some(group) = local
+                && group.context == std::ptr::from_ref(self).addr()
+            {
+                return f(&mut group.leases);
+            }
+            f(&mut self.plan_scratch_leases.lock())
+        })
+    }
+
     pub(super) fn retain_plan_lease(&self, lease: QueryMemoryLease) {
-        self.plan_scratch_leases.lock().push(lease);
+        self.with_plan_stack(|stack| stack.push(lease));
     }
 
     /// Credit for the prepared plan that stays live with this context.
@@ -3506,11 +3541,11 @@ impl Ctx {
     }
 
     pub(super) fn plan_lease_count(&self) -> usize {
-        self.plan_scratch_leases.lock().len()
+        self.with_plan_stack(|stack| stack.len())
     }
 
     pub(super) fn truncate_plan_leases(&self, len: usize) {
-        self.plan_scratch_leases.lock().truncate(len);
+        self.with_plan_stack(|stack| stack.truncate(len));
     }
 
     pub fn charge(&self, bytes: u64) -> Result<Charge<'_>> {

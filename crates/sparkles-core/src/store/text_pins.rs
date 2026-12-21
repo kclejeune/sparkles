@@ -101,15 +101,39 @@ impl Store {
         Ok(writer)
     }
 
+    /// Identify the immutable text settings to capture alongside retained history.
+    #[doc(hidden)]
+    pub fn backup_text_pins(
+        root: &Path,
+        dataset: uuid::Uuid,
+    ) -> Result<BTreeMap<String, uuid::Uuid>> {
+        Ok(crate::history::read_file(root, dataset)?
+            .pins
+            .into_iter()
+            .filter_map(|(name, pin)| Some((name, pin.text_index?)))
+            .collect())
+    }
+
     /// Rebuild or add an index without changing the RDF pin.
     pub fn rebuild_snapshot_text(
         &self,
         name: &str,
         controls: &crate::history::HistoryOptions,
     ) -> Result<crate::history::NamedSnapshot> {
+        self.rebuild_snapshot_text_with(name, controls, None)
+    }
+
+    /// A restore supplies the versioned settings captured with the original pin.
+    #[doc(hidden)]
+    pub fn rebuild_snapshot_text_with(
+        &self,
+        name: &str,
+        controls: &crate::history::HistoryOptions,
+        settings: Option<&[u8]>,
+    ) -> Result<crate::history::NamedSnapshot> {
         #[cfg(not(feature = "text"))]
         {
-            let _ = (name, controls);
+            let _ = (name, controls, settings);
             Err(crate::text::not_built())
         }
         #[cfg(feature = "text")]
@@ -127,23 +151,32 @@ impl Store {
                 memory: Some(self.history_cache_capacity()),
                 held: crate::history::READ_METADATA_BYTES,
             };
-            let old = limit
-                .lock(history)?
-                .pins
-                .get(name)
-                .and_then(|pin| pin.text_index);
+            let identity = |pin: &crate::history::Pin| (pin.seq, pin.created_ms, pin.text_index);
+            let captured = identity(&limit.lock(history)?.pins[name]);
+            let old = captured.2;
             let old_dir = old.map(|id| root.join(ROOT).join(id.to_string()));
-            let config = match old_dir
-                .as_deref()
-                .and_then(|dir| read_pin(dir, resolved.commit.seq).ok())
-            {
+            let metadata = match settings {
+                Some(bytes) => Some(decode_pin(bytes, resolved.commit.seq)?),
+                None => old_dir
+                    .as_deref()
+                    .and_then(|dir| read_pin(dir, resolved.commit.seq).ok()),
+            };
+            let config = match metadata {
                 Some(meta) => meta.config.with_dictionaries()?,
                 None => self.active_text_pin_config()?,
             };
             let live = self.snapshot();
             let (snapshot, _, _) = self.materialize_snapshot(&at, limit, resolved, &live)?;
-            let (id, bytes) =
-                self.build_text_pin(&snapshot, config, old_dir.as_deref(), controls)?;
+            drop(w);
+            let staged = self.build_text_pin(&snapshot, config, controls)?;
+            let w = self.text_pin_writer(controls)?;
+            let live = self.snapshot();
+            if history.lock().pins.get(name).map(identity) != Some(captured) {
+                return Err(Error::Conflict(format!(
+                    "snapshot '{name}' changed during text indexing"
+                )));
+            }
+            let (id, bytes) = self.install_text_pin(staged, old_dir.as_deref(), controls)?;
             let mut history = history.lock();
             self.replace_text_pin(root, &mut history, name, Some(id), bytes)?;
             let generation = crate::commit::generation_number(&live.generation.name);
@@ -218,9 +251,8 @@ impl Store {
         &self,
         snapshot: &Snapshot,
         config: crate::text::TextConfig,
-        old_dir: Option<&Path>,
         options: &crate::history::HistoryOptions,
-    ) -> Result<(uuid::Uuid, u64)> {
+    ) -> Result<tempfile::TempDir> {
         use crate::history::ReadControl;
         let root = self.root.as_deref().expect("persistent snapshot");
         let parent = root.join(ROOT);
@@ -237,6 +269,7 @@ impl Store {
             Ok(())
         };
         check()?;
+        self.failpoint("snapshot-text-building");
         crate::text::TextIndex::build_pin(stage, &config, snapshot, &check)?;
         let metadata = TextPin {
             seq: snapshot.commit,
@@ -248,8 +281,25 @@ impl Store {
         }
         write_atomic(&stage.join(META), &metadata)?;
         sync_dir(stage)?;
-        self.quota.check_rebuild(None, old_dir, stage)?;
         check()?;
+        Ok(staged)
+    }
+
+    /// Publish only after the caller has rechecked the pin under the writer.
+    #[cfg(feature = "text")]
+    pub(super) fn install_text_pin(
+        &self,
+        staged: tempfile::TempDir,
+        old_dir: Option<&Path>,
+        controls: &crate::history::HistoryOptions,
+    ) -> Result<(uuid::Uuid, u64)> {
+        use crate::history::ReadControl;
+        let root = self.root.as_deref().expect("persistent snapshot");
+        let parent = root.join(ROOT);
+        let stage = staged.path();
+        self.quota.invalidate();
+        self.quota.check_rebuild(None, old_dir, stage)?;
+        controls.check_read()?;
         let id = uuid::Uuid::new_v4();
         let path = parent.join(id.to_string());
         let bytes = dir_size(stage);
@@ -351,7 +401,12 @@ impl LazyTextPin {
 fn read_pin(path: &Path, seq: u64) -> Result<TextPin> {
     let bytes = crate::formats::read_bounded(&path.join(META), MAX_META_BYTES)?
         .ok_or_else(|| Error::Corrupt("snapshot text configuration is too large".into()))?;
-    let meta: TextPin = crate::formats::settings_from_slice(META, &bytes)?;
+    decode_pin(&bytes, seq)
+}
+
+#[cfg(feature = "text")]
+fn decode_pin(bytes: &[u8], seq: u64) -> Result<TextPin> {
+    let meta: TextPin = crate::formats::settings_from_slice(META, bytes)?;
     if meta.seq != seq {
         return Err(Error::Corrupt(
             "snapshot text index names a different commit".into(),
@@ -411,4 +466,47 @@ fn remove_dir(path: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+#[cfg(all(test, feature = "text"))]
+#[test]
+fn indexed_pin_build_allows_writes_and_compaction() {
+    use crate::history::At;
+    use crate::sparql::update::update;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), Default::default()).unwrap();
+    store.enable_text(Default::default()).unwrap();
+    update(
+        &store,
+        r#"INSERT DATA { <urn:a> <urn:p> "early" }"#,
+        &Default::default(),
+    )
+    .unwrap();
+    store.set_failpoint(
+        "snapshot-text-building",
+        Some(Arc::new(|s| {
+            assert!(s.writer.try_lock().is_some());
+            update(
+                s,
+                r#"INSERT DATA { <urn:b> <urn:p> "late" }"#,
+                &Default::default(),
+            )
+            .unwrap();
+            s.compact().unwrap();
+        })),
+    );
+    let (pin, created) = store
+        .create_snapshot_with_text("early", &At::Head, &Default::default())
+        .unwrap();
+    assert!(created && pin.text_bytes > 0);
+    assert_eq!(pin.seq, 1);
+    assert_eq!(store.snapshot().len(), 2);
+    assert_eq!(
+        store
+            .snapshot_at(&At::Snapshot("early".to_string()), &Default::default())
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
 }

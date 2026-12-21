@@ -530,6 +530,10 @@ pub struct AppState {
     /// how a query runs when its request names no `execution` (`serve --default-execution`)
     pub default_execution: sparkles::sparql::ExecutionMode,
     pub read_only: bool,
+    /// Permit validated write previews on a read-only server.
+    pub allow_dry_runs: bool,
+    /// Largest estimated bulk candidate a preview may build.
+    pub max_bulk_preview_quads: u64,
     /// honor `validate=false` on writes (skips write-time validation)
     pub allow_unvalidated_writes: bool,
     /// Maximum downstream response-body idle time, independently of query computation.
@@ -1448,6 +1452,8 @@ impl AppState {
             stream_idle_timeout: std::time::Duration::from_secs(60),
             stream_transfer_timeout: None,
             read_only: false,
+            allow_dry_runs: false,
+            max_bulk_preview_quads: 10_000_000,
             allow_service: true,
             outbound: Default::default(),
             spill: None,
@@ -1543,6 +1549,8 @@ impl AppState {
             stream_idle_timeout: std::time::Duration::from_secs(60),
             stream_transfer_timeout: None,
             read_only: false,
+            allow_dry_runs: false,
+            max_bulk_preview_quads: 10_000_000,
             allow_service: false,
             outbound: Default::default(),
             spill: None,
