@@ -130,7 +130,8 @@ pub enum DatasetKind {
     Memory,
 }
 impl DatasetKind {
-    /// Compatibility with the server's existing `type: mem` representation.
+    /// Compatibility alias for `DbType::Mem` in `sparkles-http`/`sparkles-runtime` (Lane S5).
+    #[doc(hidden)]
     #[allow(non_upper_case_globals)]
     pub const Mem: Self = Self::Memory;
 }
