@@ -108,6 +108,13 @@ Repositories hold commit-pinned, deduplicated backups on local disk or S3, and m
 
 ### Test a restore
 
+The [multi-dataset restore check](../benchmarks/recovery/README.md#catalog-recovery)
+exercises a stopped catalog, pinned history, changed grants, search and job
+quarantine. Keep the access file and the server key separately. A whole-server
+backup omits non-main branches even with history enabled. Verify each standalone
+branch restore before retiring its source. A branch captured after main enables
+jobs can fail validation because it lacks the control checkpoint.
+
 Run offline with `backup` feature and `jq` in an empty directory (never run `backup create --loc` on a live server directory):
 
 1. Load and verify `yes`:
