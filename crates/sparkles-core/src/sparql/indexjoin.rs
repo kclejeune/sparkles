@@ -1127,31 +1127,24 @@ impl Ranges<'_> {
     }
 
     fn get(&self, i: usize) -> (Key, Key) {
-        let mut b = [0u64; 4];
-        let n = match self {
+        match self {
             Ranges::Keys { prefix, keys } => {
-                b[..prefix.len()].copy_from_slice(prefix);
-                b[prefix.len()] = keys[i];
-                prefix.len() + 1
+                let mut lo = pad(prefix, 0);
+                lo[prefix.len()] = keys[i];
+                let mut hi = lo;
+                hi[prefix.len() + 1..].fill(u64::MAX);
+                (lo, hi)
             }
             Ranges::Star { keys, pats } => {
                 let (p, o) = pats[i % pats.len()];
-                b[0] = keys[i / pats.len()];
-                b[1] = p;
-                match o {
-                    Some(o) => {
-                        b[2] = o;
-                        3
-                    }
-                    None => 2,
-                }
+                let s = keys[i / pats.len()];
+                (
+                    [s, p, o.unwrap_or(0), 0],
+                    [s, p, o.unwrap_or(u64::MAX), u64::MAX],
+                )
             }
-            Ranges::All(prefix) => {
-                b[..prefix.len()].copy_from_slice(prefix);
-                prefix.len()
-            }
-        };
-        (pad(&b[..n], 0), pad(&b[..n], u64::MAX))
+            Ranges::All(prefix) => (pad(prefix, 0), pad(prefix, u64::MAX)),
+        }
     }
 
     /// The number of leading key columns that range `i` fixes: its rows are those whose
@@ -3130,6 +3123,39 @@ mod dense_ahead_tests {
                 // and two per output check in combine.
                 assert!(locks <= changes + 9, "{locks} locks for {changes} changes");
             }
+        }
+    }
+
+    #[test]
+    fn bounds_include_every_suffix_of_the_fixed_prefix() {
+        let check = |ranges: Ranges<'_>, i, prefix: &[u64]| {
+            assert_eq!(ranges.get(i), (pad(prefix, 0), pad(prefix, u64::MAX)));
+        };
+        let keys = [3, 7];
+        for n in 0..=3 {
+            let prefix = &[2, 4, 6][..n];
+            check(
+                Ranges::Keys {
+                    prefix,
+                    keys: &keys,
+                },
+                1,
+                &[prefix, &[7]].concat(),
+            );
+        }
+        let pats = [(4, None), (6, Some(0)), (8, Some(u64::MAX))];
+        for (i, prefix) in [&[7, 4][..], &[7, 6, 0], &[7, 8, u64::MAX]]
+            .into_iter()
+            .enumerate()
+        {
+            check(
+                Ranges::Star {
+                    keys: &keys,
+                    pats: &pats,
+                },
+                i + pats.len(),
+                prefix,
+            );
         }
     }
 
