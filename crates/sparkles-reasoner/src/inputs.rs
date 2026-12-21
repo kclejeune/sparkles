@@ -816,8 +816,15 @@ impl Inputs {
                         }
                     }
                     _ => {
+                        // Keep blank nodes distinct while grouping the mapping
+                        // triples, but omit parser-generated IDs from diagnostics.
+                        let subject = if node.starts_with("_:") {
+                            "an anonymous mapping entry"
+                        } else {
+                            &node
+                        };
                         warnings.insert(format!(
-                            "ontPolicy ignored {node}: expected absolute {key} and {alt}"
+                            "ontPolicy ignored {subject}: expected absolute {key} and {alt}"
                         ));
                     }
                 }

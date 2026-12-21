@@ -961,6 +961,26 @@ fn ontology_policy_normalizes_mappings_skips_and_processing() {
 }
 
 #[test]
+fn anonymous_policy_mapping_warnings_are_stable_across_reruns() {
+    let policy = br#"@prefix dm: <http://jena.hpl.hp.com/schemas/2003/03/ont-manager#> .
+        [] dm:publicURI <urn:missing> .
+        [] dm:publicURI <urn:complete> ; dm:altURL <urn:copy> .
+        <urn:named> dm:altURL <urn:orphan> ."#;
+    let mut inputs = Inputs::default();
+    for _ in 0..2 {
+        inputs.apply_ont_policy(policy, RdfFormat::Turtle).unwrap();
+        assert_eq!(inputs.location_mapping.map("urn:complete"), "urn:copy");
+        assert_eq!(
+            inputs.policy_warnings,
+            [
+                "ontPolicy ignored <urn:named>: expected absolute publicURI and altURL",
+                "ontPolicy ignored an anonymous mapping entry: expected absolute publicURI and altURL",
+            ]
+        );
+    }
+}
+
+#[test]
 fn skipped_imports_take_no_slots_and_neither_iri_nor_location_is_watched() {
     let store = Store::in_memory(StoreOptions::default());
     update(

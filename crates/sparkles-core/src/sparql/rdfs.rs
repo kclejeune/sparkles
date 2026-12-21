@@ -2449,15 +2449,27 @@ fn join(l: GraphPattern, r: GraphPattern) -> GraphPattern {
 }
 
 fn union(branches: Vec<GraphPattern>) -> GraphPattern {
-    let mut it = branches.into_iter();
-    let first = it.next().unwrap_or(GraphPattern::Values {
-        variables: Vec::new(),
-        bindings: Vec::new(),
-    });
-    it.fold(first, |l, r| GraphPattern::Union {
-        left: Box::new(l),
-        right: Box::new(r),
-    })
+    // A schema can contribute thousands of domain and range branches. Keep
+    // flattening and dropping the tree logarithmic in stack depth, and
+    // consume the branches in order without allocating intermediate vectors.
+    fn balanced(it: &mut std::vec::IntoIter<GraphPattern>, len: usize) -> GraphPattern {
+        match len {
+            0 => GraphPattern::Values {
+                variables: Vec::new(),
+                bindings: Vec::new(),
+            },
+            1 => it.next().expect("one remaining branch"),
+            _ => {
+                let mid = len / 2;
+                GraphPattern::Union {
+                    left: Box::new(balanced(it, mid)),
+                    right: Box::new(balanced(it, len - mid)),
+                }
+            }
+        }
+    }
+    let len = branches.len();
+    balanced(&mut branches.into_iter(), len)
 }
 
 /// `pattern` joined with a table whose columns are `cols`: a constant column keeps the

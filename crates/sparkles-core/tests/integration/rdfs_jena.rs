@@ -335,6 +335,44 @@ fn symmetric_description_includes_incoming_superproperties_and_derived_instances
 }
 
 #[test]
+fn virtual_type_path_plans_many_domain_branches_on_the_default_stack() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:first> <urn:p00000> <urn:o> .\n<urn:last> <urn:p16383> <urn:o> .".to_vec(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let domains: Vec<_> = (0..16384)
+        .map(|i| {
+            oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked(format!("urn:p{i:05}")),
+                oxrdf::vocab::rdfs::DOMAIN,
+                oxrdf::NamedNode::new_unchecked("urn:Class"),
+            )
+        })
+        .collect();
+    let opts = QueryOptions {
+        rdfs: Some(Arc::new(RdfsOnRead::fixed(RdfsSchema::from_triples(
+            &domains,
+        )))),
+        ..Default::default()
+    };
+    let result = query(store.snapshot(), "SELECT ?x { ?x a+ <urn:Class> }", &opts).unwrap();
+    let subjects: BTreeSet<_> = result
+        .rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.values()[0].as_ref().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        subjects,
+        BTreeSet::from(["<urn:first>".into(), "<urn:last>".into()])
+    );
+}
+
+#[test]
 fn virtual_path_tables_respect_planning_memory() {
     let store = store();
     for (path, predicate) in [
