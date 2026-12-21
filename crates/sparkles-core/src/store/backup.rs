@@ -10,11 +10,6 @@
 //! not affect the backup.
 
 use super::Store;
-#[allow(
-    dead_code,
-    reason = "private item 761 import machinery that stays unwired until item 650 consumers agree"
-)]
-mod transport;
 
 use crate::commit::CommitInfo;
 use crate::error::{Error, Result};
@@ -369,6 +364,7 @@ impl std::fmt::Debug for CheckedPrimaryCapture {
 
 /// Native source metadata only. Its actual checked data lease and encoded
 /// receiving bytes remain owned together; this is not an imported replay token.
+#[cfg(test)]
 struct PreparedNativeSource {
     primary: CheckedPrimaryCapture,
     descriptor: super::managed_history::Bytes,
@@ -376,10 +372,7 @@ struct PreparedNativeSource {
     _held: crate::access::Reservation,
 }
 
-#[allow(
-    dead_code,
-    reason = "private item 761 import machinery that stays unwired until item 650 consumers agree"
-)]
+#[cfg(test)]
 impl CheckedPrimaryCapture {
     fn describe_native(
         self,

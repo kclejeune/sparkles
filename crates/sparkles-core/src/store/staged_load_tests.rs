@@ -1711,3 +1711,175 @@ fn staging_prices_wide_terms_and_probes_a_duplicate_run_once() {
         Err(Error::Cancelled)
     ));
 }
+
+#[test]
+fn explicit_build_memory_budget_caps_staged_load_and_merge_allowances() {
+    let tight = crate::builder::BuildOptions::default().with_memory_budget(128 << 20);
+    let large = crate::builder::BuildOptions::default().with_memory_budget(4 << 30);
+
+    let tight_stage = crate::builder::staged_load_bytes_for(&tight);
+    let large_stage = crate::builder::staged_load_bytes_for(&large);
+    assert!(
+        tight_stage > 0 && tight_stage < (64 << 20),
+        "128 MiB explicit budget must cap staged_load_bytes_for proportionally, got {tight_stage}"
+    );
+    assert!(tight_stage < large_stage);
+
+    let tight_merge = crate::builder::merge_memory_bytes_for(&tight);
+    let large_merge = crate::builder::merge_memory_bytes_for(&large);
+    assert!(
+        tight_merge > 0 && tight_merge < (128 << 20),
+        "128 MiB explicit budget must cap merge_memory_bytes_for proportionally, got {tight_merge}"
+    );
+    assert!(tight_merge < large_merge);
+
+    let store = Store::in_memory(StoreOptions::default().with_build(tight.clone()));
+    let snap = store.snapshot();
+    assert!(
+        stage_row_limit(&snap, &tight) < stage_row_limit(&snap, &large),
+        "stage_row_limit must reflect explicit build memory_budget"
+    );
+    assert!(
+        crate::builder::change_log_bytes_for(&tight) < crate::builder::change_log_bytes_for(&large),
+        "change_log_bytes_for must reflect explicit build memory_budget"
+    );
+}
+
+#[test]
+fn explicit_build_memory_budget_staged_load_uses_reference_builder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options();
+    opts.build = opts.build.with_memory_budget(256 << 20);
+    let store = Store::open(dir.path(), opts).unwrap();
+    let mut base = String::new();
+    for i in 0..400 {
+        base.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+    }
+    store.load(&[source(&base)]).unwrap();
+    // Force PartialMode::Always to prove explicit memory_budget still bypasses
+    // partial and streaming merges in favor of the admitted reference Builder.
+    store.compaction.settings.lock().partial = Some(PartialMode::Always);
+    let mut delta = String::new();
+    for i in 0..20 {
+        delta.push_str(&format!("<urn:s{i}> <urn:p> \"v{}\" .\n", i + 1));
+    }
+    last_staged();
+    LAST_STAGED_BUDGET_FOR_TEST.set(None);
+    store.load(&[source(&delta)]).unwrap();
+    let (kinds, _, _) = last_staged().expect("expected staged load on nonempty store");
+    assert_eq!(
+        kinds,
+        ["reference"],
+        "explicit build memory_budget must route staged merge through Builder"
+    );
+    let (retained, builder_bytes, _) = LAST_STAGED_BUDGET_FOR_TEST
+        .get()
+        .expect("expected builder budget sample");
+    assert!(retained > 0);
+    assert!(builder_bytes >= MIN_BUILDER_BUDGET);
+    assert!(
+        retained + builder_bytes <= (256 << 20),
+        "retained staging ({retained}) + builder ({builder_bytes}) must not exceed explicit 256 MiB budget"
+    );
+    assert_eq!(store.snapshot().len(), 420);
+}
+
+#[test]
+fn explicit_build_memory_budget_deducts_staging_allowance_for_builder() {
+    let mut base = String::new();
+    for i in 0..400 {
+        base.push_str(&format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"));
+    }
+    let mut delta = String::new();
+    for i in 0..20 {
+        delta.push_str(&format!("<urn:s{i}> <urn:p> \"v{}\" .\n", i + 1));
+    }
+
+    // 1. 128 MiB explicit budget with an idle 256 MiB pool: staging cannot reserve
+    //    headroom above the 128 MiB minimum builder plan without exceeding 128 MiB,
+    //    so the load must fall back to the unstaged streaming builder.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options();
+        opts.build = opts.build.with_memory_budget(128 << 20);
+        let store = Store::open(dir.path(), opts).unwrap();
+        store.load(&[source(&base)]).unwrap();
+        let pool = crate::sparql::pool::QueryPool::new(256 << 20);
+        store.bind_bulk_pool(&pool);
+        last_staged();
+        LAST_STAGED_BUDGET_FOR_TEST.set(None);
+        store.load(&[source(&delta)]).unwrap();
+        assert!(
+            last_staged().is_none(),
+            "128 MiB explicit budget must fall back to unstaged load rather than over-admitting staging + builder"
+        );
+        assert!(LAST_STAGED_BUDGET_FOR_TEST.get().is_none());
+        assert_eq!(pool.granted(), 0);
+        assert_eq!(store.snapshot().len(), 420);
+    }
+
+    // 2. 256 MiB explicit budget with an idle 512 MiB pool: staging and builder
+    //    grants run concurrently, and their combined admission stays <= 256 MiB.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options();
+        opts.build = opts.build.with_memory_budget(256 << 20);
+        let store = Store::open(dir.path(), opts).unwrap();
+        store.load(&[source(&base)]).unwrap();
+        let pool = crate::sparql::pool::QueryPool::new(512 << 20);
+        store.bind_bulk_pool(&pool);
+        last_staged();
+        LAST_STAGED_BUDGET_FOR_TEST.set(None);
+        store.load(&[source(&delta)]).unwrap();
+        let (kinds, _, _) = last_staged().expect("256 MiB budget should allow staged load");
+        assert_eq!(kinds, ["reference"]);
+        let (retained, builder_bytes, peak_pool_granted) = LAST_STAGED_BUDGET_FOR_TEST
+            .get()
+            .expect("expected live builder budget sample");
+        assert!(retained > 0);
+        assert!(builder_bytes >= MIN_BUILDER_BUDGET);
+        assert!(
+            retained + builder_bytes <= (256 << 20),
+            "retained ({retained}) + builder ({builder_bytes}) exceeded 256 MiB"
+        );
+        assert!(
+            peak_pool_granted <= (256 << 20),
+            "concurrent stage + builder pool grant ({peak_pool_granted}) exceeded explicit 256 MiB budget"
+        );
+        assert_eq!(pool.granted(), 0);
+        assert_eq!(store.snapshot().len(), 420);
+    }
+
+    // 3. 192 MiB explicit budget with a 512 MiB pool that has 320 MiB already held
+    //    (leaving exactly 192 MiB free): staged load + builder must both fit inside
+    //    the 192 MiB headroom.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options();
+        opts.build = opts.build.with_memory_budget(192 << 20);
+        let store = Store::open(dir.path(), opts).unwrap();
+        store.load(&[source(&base)]).unwrap();
+        let pool = crate::sparql::pool::QueryPool::new(512 << 20);
+        let held_bytes = 320 << 20;
+        let _held = pool.try_grant(held_bytes).expect("reserve 320 MiB");
+        store.bind_bulk_pool(&pool);
+        last_staged();
+        LAST_STAGED_BUDGET_FOR_TEST.set(None);
+        store.load(&[source(&delta)]).unwrap();
+        let (kinds, _, _) = last_staged().expect("192 MiB budget should allow staged load");
+        assert_eq!(kinds, ["reference"]);
+        let (retained, builder_bytes, peak_pool_granted) = LAST_STAGED_BUDGET_FOR_TEST
+            .get()
+            .expect("expected live builder budget sample");
+        assert!(retained > 0);
+        assert!(builder_bytes >= MIN_BUILDER_BUDGET);
+        assert!(retained + builder_bytes <= (192 << 20));
+        assert!(
+            peak_pool_granted.saturating_sub(held_bytes) <= (192 << 20),
+            "concurrent stage + builder pool grant ({}) exceeded 192 MiB explicit budget",
+            peak_pool_granted.saturating_sub(held_bytes)
+        );
+        assert_eq!(pool.granted(), held_bytes);
+        assert_eq!(store.snapshot().len(), 420);
+    }
+}

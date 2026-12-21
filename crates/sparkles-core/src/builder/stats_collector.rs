@@ -32,9 +32,12 @@ impl StatsCredit for sparkles_budget::MemoryLease {
 }
 
 /// Incremental arrays and both signature maps share the builder's
-/// collector allowance through serialization.
-pub(crate) fn incremental_pool() -> Result<sparkles_budget::ParentHandle, Error> {
-    let plan = memory::BuildPlan::new(&mut super::BuildOptions::default())?;
+/// collector allowance through serialization, respecting any explicit
+/// [`super::BuildOptions::memory_budget`].
+pub(crate) fn incremental_pool_for(
+    opts: &super::BuildOptions,
+) -> Result<sparkles_budget::ParentHandle, Error> {
+    let plan = memory::BuildPlan::new(&mut opts.clone())?;
     Ok(memory::pool(plan.share(512)))
 }
 

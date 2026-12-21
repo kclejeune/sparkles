@@ -568,7 +568,10 @@ impl PyDataset {
         progress: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<u64> {
-        let mode: sparkles::io::ParseMode = parse_mode.parse().py(py)?;
+        let mode: sparkles::io::ParseMode = parse_mode
+            .parse::<sparkles::io::ParseMode>()
+            .map_err(sparkles::Error::from)
+            .py(py)?;
         let graph = opt(to_graph, iri_from_py)?;
         let table = crate::io::table_kind(format, path.as_deref())?;
         if let Some(kind) = table {
@@ -688,7 +691,10 @@ impl PyDataset {
         progress: Option<&Bound<'_, PyAny>>,
         timeout: Option<f64>,
     ) -> PyResult<u64> {
-        let mode: sparkles::io::ParseMode = parse_mode.parse().py(py)?;
+        let mode: sparkles::io::ParseMode = parse_mode
+            .parse::<sparkles::io::ParseMode>()
+            .map_err(sparkles::Error::from)
+            .py(py)?;
         let graph = opt(to_graph, iri_from_py)?;
         let sources = paths
             .iter()

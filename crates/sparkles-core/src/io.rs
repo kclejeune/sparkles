@@ -3,8 +3,9 @@
 
 pub use oxrdfio::RdfFormat;
 pub use sparkles_io::io::{
-    DataIssue, DataSyntax, OFN_MEDIA_TYPE, RdfSyntax, ReaderSource, SPARKLES_PREFIXES, SourceData,
-    check_data, format_for_media_type, standard_prefixes, well_known_prefixes, with_prefixes,
+    DataIssue, DataSyntax, OFN_MEDIA_TYPE, ParseMode, RdfSyntax, ReaderSource, SPARKLES_PREFIXES,
+    SourceData, check_data, format_for_media_type, standard_prefixes, well_known_prefixes,
+    with_prefixes,
 };
 
 use crate::codec::Codec;
@@ -14,51 +15,6 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
-
-/// Input parsing policy. Streaming avoids a whole decompressed document buffer;
-/// individual terms and syntax-specific parser state still occupy memory.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ParseMode {
-    /// Keep the parallel mapped-file path for uncompressed line formats and
-    /// Turtle. Compressed line formats use bounded parallel blocks. Other inputs
-    /// buffer at most 128 MiB for Turtle/TriG or 8 MiB for other syntaxes
-    /// before selecting a reader parser; sources can override this allowance.
-    /// A [`SourceData::Reader`] stream of a line-based syntax is parsed in bounded
-    /// parallel blocks whatever its compression, and other streams are probed like
-    /// compressed documents.
-    #[default]
-    Auto,
-    /// Parse directly from a reader, one quad at a time, in every RDF syntax.
-    Streaming,
-    /// Use the whole-document slice parser, decompressing into memory if needed.
-    Buffered,
-}
-
-impl ParseMode {
-    #[inline]
-    const fn to_io(self) -> sparkles_io::io::ParseMode {
-        match self {
-            ParseMode::Auto => sparkles_io::io::ParseMode::Auto,
-            ParseMode::Streaming => sparkles_io::io::ParseMode::Streaming,
-            ParseMode::Buffered => sparkles_io::io::ParseMode::Buffered,
-        }
-    }
-}
-
-impl std::str::FromStr for ParseMode {
-    type Err = Error;
-
-    fn from_str(value: &str) -> Result<Self> {
-        match value {
-            "auto" => Ok(Self::Auto),
-            "streaming" => Ok(Self::Streaming),
-            "buffered" => Ok(Self::Buffered),
-            _ => Err(Error::invalid(
-                "parse mode must be auto, streaming or buffered",
-            )),
-        }
-    }
-}
 
 pub struct Source {
     pub data: SourceData,
@@ -106,7 +62,7 @@ impl Source {
             data: &self.data,
             format: self.format,
             compression: self.compression.map(Codec::to_io),
-            parse_mode: self.parse_mode.to_io(),
+            parse_mode: self.parse_mode,
             auto_buffer_bytes: self.auto_buffer_bytes,
             max_decompressed: self.max_decompressed,
             graph: self.graph.as_ref(),

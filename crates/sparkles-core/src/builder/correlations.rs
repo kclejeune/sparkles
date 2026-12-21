@@ -497,8 +497,16 @@ pub(crate) fn node_sets_seen(
     seen: usize,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(Vec<CharSet>, Rest)> {
-    node_sets_with_links(dir, rdf_type, threads, seen, &[], interrupted)
-        .map(|(sets, rest, _)| (sets, rest))
+    node_sets_with_links(
+        dir,
+        rdf_type,
+        threads,
+        seen,
+        &[],
+        &super::BuildOptions::default(),
+        interrupted,
+    )
+    .map(|(sets, rest, _)| (sets, rest))
 }
 
 pub(crate) fn node_sets_with_links(
@@ -507,11 +515,13 @@ pub(crate) fn node_sets_with_links(
     threads: usize,
     seen: usize,
     predicates: &[super::PredicateStat],
+    opts: &super::BuildOptions,
     interrupted: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(Vec<CharSet>, Rest, links::Links)> {
     // Streaming compaction also reserves its binding parent allowance.
-    // Keep a local ceiling even when the caller supplies no parent.
-    let plan = memory::BuildPlan::new(&mut super::BuildOptions::default())?;
+    // Derive the local ceiling from the caller's build options so an explicit
+    // `BuildOptions::memory_budget` is respected instead of host defaults.
+    let plan = memory::BuildPlan::new(&mut opts.clone())?;
     node_sets_budgeted(
         dir,
         rdf_type,

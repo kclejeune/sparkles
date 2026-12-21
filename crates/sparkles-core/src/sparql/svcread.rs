@@ -15,7 +15,7 @@
 //! between two solutions. The JSON parser's buffer grows only while a token is
 //! incomplete, by doubling, and the XML parser's event buffer holds one event, so both
 //! stay within a small multiple of that window and a fixed read-ahead.
-use crate::sparql::ctx::{Ctx, OwnedCharge, RetainedCharge};
+use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::query_memory::QueryMemoryLease;
 use json_event_parser::{JsonEvent, LowLevelJsonParser};
 use oxrdf::{Term, Variable};
@@ -37,58 +37,66 @@ pub(super) const SLACK: u64 = 4 * 4096 + 8192;
 /// JSON response.
 const READ_STEP: usize = 4096;
 
-/// Credit held for the JSON staging buffer in either cursor or eager execution.
-pub(super) enum StagingCharge {
-    Cursor(OwnedCharge),
-    EagerRetained(RetainedCharge),
-    EagerLease { lease: QueryMemoryLease, limit: u64 },
+/// Credit held for the JSON staging and parser buffers in both cursor and eager
+/// execution, backed uniformly by [`QueryMemoryLease`].
+pub(super) struct StagingCharge {
+    ctx: Option<Arc<Ctx>>,
+    cursor: bool,
+    lease: QueryMemoryLease,
+    limit: u64,
 }
 
 impl StagingCharge {
     pub(super) fn from_cursor(charge: OwnedCharge) -> Self {
-        Self::Cursor(charge)
+        let (ctx, lease) = charge.into_parts();
+        let limit = ctx.mem_limit;
+        Self {
+            ctx: Some(ctx),
+            cursor: true,
+            lease,
+            limit,
+        }
     }
 
     pub(super) fn into_cursor(self) -> OwnedCharge {
-        match self {
-            Self::Cursor(charge) => charge,
-            Self::EagerRetained(_) | Self::EagerLease { .. } => {
-                unreachable!("cursor staging charge expected")
-            }
-        }
+        assert!(self.cursor, "cursor staging charge expected");
+        OwnedCharge::from_parts(self.ctx.expect("cursor staging context"), self.lease)
     }
 
     fn is_cursor(&self) -> bool {
-        matches!(self, Self::Cursor(_))
+        self.cursor
+    }
+
+    fn check(&self) -> crate::error::Result<()> {
+        if self.cursor
+            && let Some(ctx) = &self.ctx
+        {
+            ctx.check()?;
+        }
+        Ok(())
     }
 
     fn bytes(&self) -> u64 {
-        match self {
-            Self::Cursor(c) => c.bytes(),
-            Self::EagerRetained(c) => c.bytes(),
-            Self::EagerLease { lease, .. } => lease.bytes,
-        }
+        self.lease.bytes
     }
 
     fn resize(&mut self, bytes: u64) -> crate::error::Result<()> {
-        match self {
-            Self::Cursor(c) => c.resize(bytes),
-            Self::EagerRetained(c) => c.resize(bytes),
-            Self::EagerLease { lease, limit } => lease.resize(*limit, bytes),
-        }
+        self.lease.resize(self.limit, bytes).inspect_err(|e| {
+            if let Some(ctx) = &self.ctx {
+                ctx.note_mem_refusal(e);
+            }
+        })
     }
 }
 
 /// Start a zero-byte staging charge for an eager SERVICE response against `ctx`.
 pub(super) fn eager_charge(ctx: &Ctx) -> crate::error::Result<StagingCharge> {
-    if let Some(rc) = ctx.retained_charge(0)? {
-        Ok(StagingCharge::EagerRetained(rc))
-    } else {
-        Ok(StagingCharge::EagerLease {
-            lease: ctx.output_lease(0)?,
-            limit: ctx.mem_limit,
-        })
-    }
+    Ok(StagingCharge {
+        ctx: ctx.shared(),
+        cursor: false,
+        lease: ctx.memory_lease(0)?,
+        limit: ctx.mem_limit,
+    })
 }
 
 /// A replay cursor that holds its [`StagingCharge`] for both its raw buffer and any
@@ -1474,7 +1482,7 @@ impl<R: Read> Metered<R> {
         let base = charge.bytes();
         Self {
             inner,
-            charge: StagingCharge::Cursor(charge),
+            charge: StagingCharge::from_cursor(charge),
             base,
             late: false,
             precharged: true,
@@ -1486,9 +1494,7 @@ impl<R: Read> Metered<R> {
 
 impl<R: Read> Read for Metered<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let StagingCharge::Cursor(charge) = &self.charge {
-            charge.check().map_err(io::Error::other)?;
-        }
+        self.charge.check().map_err(io::Error::other)?;
         let n = self.inner.read(buf)?;
         if self.precharged {
             return Ok(n);

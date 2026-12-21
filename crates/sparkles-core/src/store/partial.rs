@@ -17,7 +17,7 @@
 mod six;
 use super::*;
 use crate::builder::correlations::{self, NodeTally, Rest, RestTally};
-use crate::builder::stats_collector::{StatsCredit, admit_vec_grow, incremental_pool};
+use crate::builder::stats_collector::{StatsCredit, admit_vec_grow, incremental_pool_for};
 use crate::builder::{CharSet, MAX_CHARSETS, PredicateStat};
 use crate::index::{BLOCK_ROWS, BlockMeta, PermWriter};
 use rayon::prelude::*;
@@ -555,7 +555,7 @@ pub(crate) fn write(
     dir: &Path,
     next_bnode: u64,
     prefixes: BTreeMap<String, String>,
-    patterns: bool,
+    bopts: &crate::builder::BuildOptions,
     interrupt: &crate::builder::InterruptFn,
 ) -> Result<IndexMeta> {
     let g = &snap.generation;
@@ -602,7 +602,7 @@ pub(crate) fn write(
         || {
             rayon::join(
                 || {
-                    let r = update_stats(snap, vocabulary, &incremental_pool()?);
+                    let r = update_stats(snap, vocabulary, &incremental_pool_for(bopts)?);
                     tracing::debug!(
                         target: "sparkles::store::partial",
                         "partial compaction: statistics updated in {:?}",
@@ -611,7 +611,7 @@ pub(crate) fn write(
                     r
                 },
                 || {
-                    if !patterns {
+                    if !bopts.patterns {
                         return Ok(crate::patterns::PatternInfo::skipped(
                             crate::patterns::DISABLED_FOR_BUILD,
                         ));
@@ -1253,7 +1253,7 @@ mod tests {
 
     // Leave exactly `bytes` free in the real collector pool.
     fn tight_pool(bytes: u64) -> (ParentHandle, MemoryLease) {
-        let pool = incremental_pool().unwrap();
+        let pool = incremental_pool_for(&crate::builder::BuildOptions::default()).unwrap();
         let Err(sparkles_budget::ParentRefused::Limit { limit, .. }) = pool.reserve(u64::MAX)
         else {
             panic!("expected a finite shared grant")
@@ -1315,7 +1315,7 @@ mod tests {
 
     #[test]
     fn incremental_maps_share_one_grant_and_release_it_after_refusal() {
-        let pool = incremental_pool().unwrap();
+        let pool = incremental_pool_for(&crate::builder::BuildOptions::default()).unwrap();
         let mut a = Placing::new(Vec::new(), None, 0, &pool).unwrap();
         let mut b = Placing::new(Vec::new(), None, 0, &pool).unwrap();
         let Err(Error::BudgetExceeded(budget)) = a.credit.try_admit(u64::MAX) else {

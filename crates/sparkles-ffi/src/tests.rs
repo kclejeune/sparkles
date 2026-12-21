@@ -913,7 +913,7 @@ fn automatic_construct_and_describe_stream_the_quads_of_eager() {
 /// Automatic execution runs a query with initial bindings eagerly, as the server does,
 /// and its rows are those of eager execution.
 #[test]
-fn automatic_execution_runs_initial_bindings_eagerly() {
+fn automatic_execution_streams_initial_bindings() {
     let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
     let data = (0..700)
         .map(|i| format!("<http://ex.org/s{i}> <http://ex.org/p> {} .\n", i % 7))
@@ -928,17 +928,16 @@ fn automatic_execution_runs_initial_bindings_eagerly() {
     };
     for text in [
         "SELECT ?s ?o { ?s <http://ex.org/p> ?o }",
-        // the template leaves out the bound variable, which only a prepared plan
-        // promotes into it
         "CONSTRUCT { ?s <http://ex.org/q> <http://ex.org/x> } WHERE { ?s <http://ex.org/p> ?o }",
     ] {
         let run = |auto: bool| {
             let q = ds.prepare_query(text.into(), bound()).unwrap();
             let e = q.execute_with(10, auto).unwrap();
             assert!(!e.done, "{text} with auto={auto}");
-            assert!(
-                !q.streams(),
-                "{text}: a query with initial bindings runs eagerly"
+            assert_eq!(
+                q.streams(),
+                auto,
+                "{text}: auto={auto} should match streaming cursor state"
             );
             let mut table = Vec::new();
             let mut out = rows(&e.batch, &mut table);
@@ -955,6 +954,45 @@ fn automatic_execution_runs_initial_bindings_eagerly() {
         assert_eq!(eager.len(), 100, "{text}");
         assert_eq!(run(true), eager);
     }
+}
+
+#[test]
+fn automatic_execution_preserves_prepared_template_only_construct_bindings() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let data = (0..25)
+        .map(|i| format!("<http://ex.org/x{i}> <http://ex.org/p> {i} .\n"))
+        .collect::<String>();
+    ds.load_bytes(data.into_bytes(), "text/turtle".into(), None, None)
+        .unwrap();
+    let text = "CONSTRUCT { ?s <http://ex.org/q> ?o } WHERE { ?x <http://ex.org/p> ?o }";
+    let plan = ds.prepare_plan(text.into(), qopts()).unwrap();
+    let mut vals = Vec::new();
+    write_term(
+        &mut vals,
+        &NamedNode::new("http://ex.org/boundSubject").unwrap().into(),
+        &|_| None,
+    );
+    let run = |auto: bool| {
+        let q = plan
+            .bind(vec!["s".into()], vals.clone(), None, None)
+            .unwrap();
+        let e = q.execute_with(5, auto).unwrap();
+        assert!(!e.done, "auto={auto}");
+        assert_eq!(q.streams(), auto, "auto={auto}");
+        let mut table = Vec::new();
+        let mut out = rows(&e.batch, &mut table);
+        let mut done = e.done;
+        while !done {
+            let b = q.next_batch(10).unwrap();
+            out.extend(rows(&b.batch, &mut table));
+            done = b.done;
+        }
+        out.sort_by_key(|row| format!("{row:?}"));
+        out
+    };
+    let eager = run(false);
+    assert_eq!(eager.len(), 25);
+    assert_eq!(run(true), eager);
 }
 
 /// A SELECT that automatic execution streams reports the cursor's timing, which is the

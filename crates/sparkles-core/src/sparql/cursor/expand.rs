@@ -18,56 +18,15 @@ use std::sync::Arc;
 
 /// Whether a plan node runs as an expanding operator over its input's batches.
 pub(super) fn eligible(node: &Node) -> bool {
-    auto_eligible(node)
-        || match &node.kind {
-            // A remote LATERAL sends its distinct inputs in bulk requests. It holds the
-            // rows of an unfilled request until more input arrives and keeps the answers
-            // of the inputs it has sent, so it sends the requests one eager call sends.
-            Kind::Lateral(spec) => spec.service.is_some() && node.children.len() == 1,
-            // A text or hybrid search over its group searches once per distinct query
-            // value and joins the hits to the rows with that value, and `maxHits` bounds
-            // each search. A hybrid search whose vector candidates come from its input
-            // ranks them all at once, so it reads its whole input.
-            Kind::TextSearch(spec) => spec.needs_input() && node.children.len() == 1,
-            Kind::HybridSearch(spec) => {
-                spec.needs_input()
-                    && !spec.vector.as_ref().is_some_and(|v| v.candidates)
-                    && node.children.len() == 1
-            }
-            // A vector search whose query vector the group binds searches once per
-            // distinct query value, and `k` bounds each search. With `candidates:join`
-            // it ranks the subjects of all of its rows at once, so it reads its whole
-            // input.
-            Kind::VectorSearch(spec) => {
-                spec.needs_input()
-                    && !spec.candidates
-                    && !spec.order_fallback
-                    && node.children.len() == 1
-            }
-            // History changes over the group look up the changes of each row's bound
-            // values, and `hist:limit` bounds each lookup.
-            Kind::HistoryChanges(_) => node.children.len() == 1,
-            // A spatial call whose arguments the group binds searches once per distinct
-            // binding of its arguments, and the limit bounds each search.
-            Kind::SpatialPf(spec) => spec.needs_input() && node.children.len() == 1,
-            _ => false,
-        }
-}
-
-/// Whether automatic execution counts a plan node as an expanding operator. A kind
-/// joins this set only in its own change, after a same-host comparison of its eager and
-/// streamed runs, so the kinds that [`eligible`] adds beyond it run as expanding
-/// operators only under an explicit streaming request.
-pub(super) fn auto_eligible(node: &Node) -> bool {
     match &node.kind {
         Kind::IndexJoin(_) | Kind::Assign(..) | Kind::Unfold { .. } | Kind::Unpack { .. } => {
             node.children.len() == 1
         }
-        // LATERAL evaluates its right side for each left row, and an ARQ property
-        // function solves each input row, so the output of an input batch is the
-        // output of those rows, and a prefix of the input gives a subset of the
-        // output.
-        Kind::Lateral(spec) => spec.service.is_none() && node.children.len() == 1,
+        // LATERAL evaluates its right side for each left row (remote LATERAL sends
+        // distinct inputs in bulk requests, holding unfilled rows until more input
+        // arrives and caching answers), and an ARQ property function solves each input
+        // row, so the output of an input batch is the output of those rows.
+        Kind::Lateral(_) => node.children.len() == 1,
         Kind::PropertyFn(_) => node.children.len() == 1,
         // A registered property function only when its registration declares that a
         // prefix of its input gives a prefix of its output.
@@ -78,6 +37,32 @@ pub(super) fn auto_eligible(node: &Node) -> bool {
             bound_from_left: true,
             spec,
         } => node.children.len() == 1 + usize::from(spec.edge_vars.is_some()),
+        // A text or hybrid search over its group searches once per distinct query
+        // value and joins the hits to the rows with that value, and `maxHits` bounds
+        // each search. A hybrid search whose vector candidates come from its input
+        // ranks them all at once, so it reads its whole input.
+        Kind::TextSearch(spec) => spec.needs_input() && node.children.len() == 1,
+        Kind::HybridSearch(spec) => {
+            spec.needs_input()
+                && !spec.vector.as_ref().is_some_and(|v| v.candidates)
+                && node.children.len() == 1
+        }
+        // A vector search whose query vector the group binds searches once per
+        // distinct query value, and `k` bounds each search. With `candidates:join`
+        // it ranks the subjects of all of its rows at once, so it reads its whole
+        // input.
+        Kind::VectorSearch(spec) => {
+            spec.needs_input()
+                && !spec.candidates
+                && !spec.order_fallback
+                && node.children.len() == 1
+        }
+        // History changes over the group look up the changes of each row's bound
+        // values, and `hist:limit` bounds each lookup.
+        Kind::HistoryChanges(_) => node.children.len() == 1,
+        // A spatial call whose arguments the group binds searches once per distinct
+        // binding of its arguments, and the limit bounds each search.
+        Kind::SpatialPf(spec) => spec.needs_input() && node.children.len() == 1,
         _ => false,
     }
 }

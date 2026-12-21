@@ -1163,22 +1163,11 @@ pub(super) fn check_allowed(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// The solutions of one response, as terms by variable name, with each solution
-/// admitted on `charge` before it is kept, for the eager SERVICE without `loop`, which
-/// holds the rows on `charge` until it has made its table of them.
-pub(super) fn fetch_rows_charged(
-    ctx: &Ctx,
-    url: &NamedNode,
-    query: &str,
-    charge: &Charge<'_>,
-) -> Result<Rows> {
-    fetch_rows_within(ctx, url, query, None, Some(charge))
-}
-
-/// [`fetch_rows_charged`] drawing on `share` in place of the request's outbound budget,
-/// with what each solution adds admitted on `charge` before it is copied: the variable
-/// names with the first one, the row with its terms, and the growth of the rows'
-/// vector. The query's cancellation and deadline are polled before each copy.
+/// Fetch the solutions of one response, as terms by variable name, drawing on `share`
+/// in place of the request's outbound budget, with what each solution adds admitted on
+/// `charge` before it is copied: the variable names with the first one, the row with its
+/// terms, and the growth of the rows' vector. The query's cancellation and deadline are
+/// polled before each copy.
 fn fetch_rows_within(
     ctx: &Ctx,
     url: &NamedNode,

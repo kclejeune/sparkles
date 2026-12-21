@@ -569,12 +569,12 @@ impl FfiQuery {
         }))
     }
 
-    /// Run the query as `execute` does, or in [`ExecutionMode::Auto`] when `auto` is set,
-    /// the query is outside a write transaction and it has no initial bindings. Automatic
-    /// execution streams every query and `next_batch` then reads the cursor, so a failure
-    /// can come from a later batch as well as from this call. The timing of a streamed query
-    /// covers the work done for its first batch, which is the whole query's when that
-    /// batch ends the rows.
+    /// Run the query as `execute` does, or in [`ExecutionMode::Auto`] when `auto` is set
+    /// and the query is outside a write transaction. Automatic execution streams every
+    /// query (including queries with initial bindings) and `next_batch` then reads the
+    /// cursor, so a failure can come from a later batch as well as from this call. The
+    /// timing of a streamed query covers the work done for its first batch, which is the
+    /// whole query's when that batch ends the rows.
     ///
     /// [`ExecutionMode::Auto`]: sparkles::sparql::ExecutionMode::Auto
     pub fn execute_with(&self, first_rows: u32, auto: bool) -> FfiResult<Delivery<Execution>> {
@@ -588,7 +588,6 @@ impl FfiQuery {
                 ExecutionMode::Eager
             },
             in_transaction: !self.cursor_allowed,
-            // as on the server, a query with initial bindings runs eagerly
             initial_bindings: !self.opts.initial_bindings.is_empty(),
             ..Consumer::default()
         })
@@ -611,10 +610,23 @@ impl FfiQuery {
             batch_bytes: MAX_BATCH_BYTES,
             fallback: sparkles::sparql::FallbackPolicy::AllowMaterialization,
         };
+        let promoted;
+        let query_opts = if matches!(
+            self.parsed_kind,
+            Some(FfiQueryKind::Construct | FfiQueryKind::Describe)
+        ) && !self.opts.initial_bindings.is_empty()
+        {
+            let mut o = self.opts.clone();
+            promote_graph_bindings(&mut o);
+            promoted = o;
+            &promoted
+        } else {
+            &self.opts
+        };
         let execution = sparkles::sparql::query_execution(
             self.snap.clone(),
             &self.text,
-            &self.opts,
+            query_opts,
             &options,
             mode,
         )?;

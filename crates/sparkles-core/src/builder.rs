@@ -30,7 +30,7 @@ mod hotkeys;
 mod iostat;
 mod labels;
 mod lines;
-mod memory;
+pub(crate) mod memory;
 #[doc(hidden)]
 pub use memory::{capacity as memory_capacity, headroom as memory_headroom};
 pub mod quad_runs;
@@ -69,18 +69,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
     pub threads: usize,
-    /// Quads per partial vocabulary batch.
-    pub batch_quads: usize,
-    /// Bytes of distinct vocabulary keys per batch: a batch also ends here, so data with
-    /// long literals (abstracts) does not hold `batch_quads` of them per parser thread.
-    pub batch_key_bytes: usize,
-    /// Max quads sorted in memory at once (32 bytes each).
-    pub sort_mem_quads: usize,
-    /// Memory for the keys that recur across batches, which are then written once for
-    /// the whole load instead of once per batch (see [`hotkeys`]). They are held until
-    /// the parse ends, together with a filter of at most [`hotkeys::SEEN_BYTES`]. Zero turns
-    /// this off.
-    pub hot_key_bytes: usize,
+    /// Working-set memory budget for the bulk build, in bytes (`None`: derived
+    /// automatically from physical or cgroup memory capacity).
+    pub memory_budget: Option<u64>,
+    /// Test-only override for quads per partial vocabulary batch.
+    #[cfg(test)]
+    pub(crate) batch_quads: Option<usize>,
+    /// Test-only override for distinct vocabulary key bytes per batch.
+    #[cfg(test)]
+    pub(crate) batch_key_bytes: Option<usize>,
+    /// Test-only override for max quads sorted in memory at once.
+    #[cfg(test)]
+    pub(crate) sort_mem_quads: Option<usize>,
+    /// Test-only override for recurring hot-key memory.
+    #[cfg(test)]
+    pub(crate) hot_key_bytes: Option<usize>,
     /// First blank node id to allocate.
     pub first_bnode: u64,
     /// Build the predicate patterns (`patterns.bin`, see [`crate::patterns`]).
@@ -101,14 +104,45 @@ pub struct BuildOptions {
     pub node_sets_seen: usize,
 }
 
+impl BuildOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+
+    pub fn with_memory_budget(mut self, bytes: u64) -> Self {
+        self.memory_budget = Some(bytes);
+        self
+    }
+
+    pub fn with_patterns(mut self, patterns: bool) -> Self {
+        self.patterns = patterns;
+        self
+    }
+
+    pub fn with_vocab_codec(mut self, codec: VocabCodec) -> Self {
+        self.vocab_codec = Some(codec);
+        self
+    }
+}
+
 impl Default for BuildOptions {
     fn default() -> Self {
         BuildOptions {
             threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
-            batch_quads: 4_000_000,
-            batch_key_bytes: 128 << 20,
-            sort_mem_quads: 64_000_000,
-            hot_key_bytes: 1 << 30,
+            memory_budget: None,
+            #[cfg(test)]
+            batch_quads: None,
+            #[cfg(test)]
+            batch_key_bytes: None,
+            #[cfg(test)]
+            sort_mem_quads: None,
+            #[cfg(test)]
+            hot_key_bytes: None,
             first_bnode: 0,
             patterns: true,
             pattern_bytes: crate::patterns::DEFAULT_BUDGET,
@@ -498,20 +532,27 @@ pub enum Slot<'a> {
 
 /// The same optional history allowance applies to staged loads and recovery,
 /// where a reference builder need not exist. No headroom means no detail.
-pub(crate) fn change_log_bytes() -> usize {
-    BuildPlan::new(&mut BuildOptions::default()).map_or(0, BuildPlan::change_tap_bytes)
+pub(crate) fn change_log_bytes_for(opts: &BuildOptions) -> usize {
+    BuildPlan::new(&mut opts.clone()).map_or(0, BuildPlan::change_tap_bytes)
 }
 
 /// Streaming compaction never allocates a bulk sort. Give its concurrent
-/// working sets the corresponding host-scaled phase allowance.
-pub(crate) fn merge_memory_bytes() -> u64 {
-    BuildPlan::new(&mut BuildOptions::default()).map_or(0, |plan| plan.share(1792) as u64)
+/// working sets the corresponding build-plan phase allowance, respecting any
+/// explicit [`BuildOptions::memory_budget`].
+pub(crate) fn merge_memory_bytes_checked(opts: &BuildOptions) -> Result<u64> {
+    BuildPlan::new(&mut opts.clone()).map(|plan| plan.share(1792) as u64)
+}
+
+#[cfg(test)]
+pub(crate) fn merge_memory_bytes_for(opts: &BuildOptions) -> u64 {
+    merge_memory_bytes_checked(opts).unwrap_or(0)
 }
 
 /// Bound the simultaneous row and key buffers of an incremental merge by
-/// the same share as the reference build's in-memory sort.
-pub(crate) fn staged_load_bytes() -> usize {
-    BuildPlan::new(&mut BuildOptions::default()).map_or(0, |plan| plan.share(768))
+/// the same share as the reference build's in-memory sort, respecting any
+/// explicit [`BuildOptions::memory_budget`].
+pub(crate) fn staged_load_bytes_for(opts: &BuildOptions) -> usize {
+    BuildPlan::new(&mut opts.clone()).map_or(0, |plan| plan.share(768))
 }
 
 /// All parsers share one generation estimate. Count compressed batches
@@ -558,6 +599,11 @@ pub(crate) fn preview_too_large(limit: u64) -> Error {
 }
 
 impl Builder {
+    #[cfg(test)]
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.memory.bytes
+    }
+
     /// Start building an index generation in `dir` (must be empty or not exist).
     pub fn new(dir: &Path, mut opts: BuildOptions) -> Result<Builder> {
         let memory = BuildPlan::new(&mut opts)?;
@@ -609,7 +655,7 @@ impl Builder {
             dir: dir.to_path_buf(),
             tmp,
             next_bnode: AtomicU64::new(opts.first_bnode),
-            hot: hotkeys::HotKeys::new(opts.hot_key_bytes as u64),
+            hot: hotkeys::HotKeys::new(memory.hot_key_bytes as u64),
             opts,
             memory,
             collector_pool: memory::pool(memory.share(512)),
@@ -938,7 +984,7 @@ impl Builder {
         // The first batch of each parser thread looks for no hot keys, so that a load
         // of one batch per thread does not fill the filter of seen keys. Its keys are
         // not recorded as seen either, which loses little on a load of many batches.
-        if self.opts.hot_key_bytes > 0 && id >= self.opts.threads.max(1) {
+        if self.memory.hot_key_bytes > 0 && id >= self.opts.threads.max(1) {
             rank.par_iter_mut()
                 .enumerate()
                 .with_min_len(1 << 12)
@@ -1135,7 +1181,7 @@ impl Builder {
         let plan = Plan::new(self.named_graphs.load(Ordering::Relaxed));
         let mut built = if total_in
             <= self
-                .opts
+                .memory
                 .sort_mem_quads
                 .min(self.memory.share(768) / size_of::<Key>()) as u64
         {
@@ -1302,9 +1348,9 @@ impl Builder {
         buf: &mut Vec<Key>,
     ) -> Result<()> {
         let n: usize = chunk.iter().map(|b| b.quads as usize).sum();
-        if n > self.opts.sort_mem_quads {
+        if n > self.memory.sort_mem_quads {
             return Err(memory::exceeded(
-                self.opts.sort_mem_quads * size_of::<Key>(),
+                self.memory.sort_mem_quads * size_of::<Key>(),
                 n.saturating_mul(size_of::<Key>()),
             ));
         }
@@ -1394,7 +1440,7 @@ impl Builder {
         hot: &[u64],
         plan: &Plan,
     ) -> Result<Vec<Vec<tempfile::TempPath>>> {
-        let budget = self.opts.sort_mem_quads.max(1) as u64;
+        let budget = self.memory.sort_mem_quads.max(1) as u64;
         let mut chunks: Vec<&[BatchInfo]> = Vec::new();
         let mut start = 0;
         let mut size = 0;
@@ -1562,7 +1608,7 @@ impl Builder {
                     runs::Regroup::new(
                         self.tmp.path(),
                         perm.name(),
-                        (self.opts.sort_mem_quads / 4).min(bytes / size_of::<Key>()),
+                        (self.memory.sort_mem_quads / 4).min(bytes / size_of::<Key>()),
                         self.memory.fan_in,
                         self.interrupt.clone(),
                     )
@@ -2277,8 +2323,8 @@ impl Encoder<'_> {
         if self.taken.is_multiple_of(INTERRUPT_EVERY) {
             self.b.interrupted()?;
         }
-        if self.quads.len() >= self.b.opts.batch_quads
-            || self.keys.bytes() >= self.b.opts.batch_key_bytes
+        if self.quads.len() >= self.b.memory.batch_quads
+            || self.keys.bytes() >= self.b.memory.batch_key_bytes
         {
             self.flush()?;
         }
@@ -2380,7 +2426,7 @@ mod tests {
             Builder::admitted(
                 &dir.path().join(name),
                 BuildOptions {
-                    batch_key_bytes: 4096,
+                    batch_key_bytes: Some(4096),
                     pattern_bytes: 1,
                     ..Default::default()
                 },
@@ -2469,7 +2515,7 @@ mod tests {
         let b = Builder::new(
             dir.path(),
             BuildOptions {
-                batch_quads: 1,
+                batch_quads: Some(1),
                 ..Default::default()
             },
         )
@@ -2548,7 +2594,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut opts = BuildOptions {
             threads: 1,
-            batch_quads: 2,
+            batch_quads: Some(2),
             ..Default::default()
         };
         let plan = BuildPlan::for_capacity(&mut opts, Some(256 << 20)).unwrap();
@@ -2835,35 +2881,31 @@ mod tests {
             (meta.quads, meta.terms, perms)
         };
         let small = build(BuildOptions {
-            batch_quads: 7,
-            batch_key_bytes: usize::MAX,
-            sort_mem_quads: 50,
+            batch_quads: Some(7),
+            batch_key_bytes: Some(usize::MAX),
+            sort_mem_quads: Some(50),
             threads: 3,
-            hot_key_bytes: 1 << 20,
-            first_bnode: 0,
-            patterns: true,
-            pattern_bytes: crate::patterns::DEFAULT_BUDGET,
-            vocab_codec: None,
-            node_sets_seen: correlations::MAX_NODE_SETS_SEEN,
+            hot_key_bytes: Some(1 << 20),
+            ..Default::default()
         });
         let no_hot = build(BuildOptions {
-            batch_quads: 7,
-            sort_mem_quads: 50,
+            batch_quads: Some(7),
+            sort_mem_quads: Some(50),
             threads: 3,
-            hot_key_bytes: 0,
+            hot_key_bytes: Some(0),
             ..Default::default()
         });
         let hot_spent = build(BuildOptions {
-            batch_quads: 7,
-            sort_mem_quads: 50,
+            batch_quads: Some(7),
+            sort_mem_quads: Some(50),
             threads: 3,
-            hot_key_bytes: 400,
+            hot_key_bytes: Some(400),
             ..Default::default()
         });
         // batches that end at a few keys' bytes rather than at a quad count
         let short = build(BuildOptions {
-            batch_key_bytes: 100,
-            sort_mem_quads: 50,
+            batch_key_bytes: Some(100),
+            sort_mem_quads: Some(50),
             threads: 3,
             ..Default::default()
         });
@@ -2905,8 +2947,8 @@ mod tests {
         for data in [&nq, &default_only] {
             for opts in [
                 BuildOptions {
-                    batch_quads: 13,
-                    sort_mem_quads: 40,
+                    batch_quads: Some(13),
+                    sort_mem_quads: Some(40),
                     threads: 2,
                     ..Default::default()
                 },
@@ -2979,8 +3021,8 @@ mod tests {
             (meta.quads, stats)
         };
         let (quads, external) = stats(BuildOptions {
-            batch_quads: 5,
-            sort_mem_quads: 20,
+            batch_quads: Some(5),
+            sort_mem_quads: Some(20),
             threads: 2,
             ..Default::default()
         });

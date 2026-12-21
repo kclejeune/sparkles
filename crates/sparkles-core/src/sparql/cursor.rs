@@ -44,6 +44,16 @@ mod propertyfn;
 mod ripple;
 mod seeded;
 mod service;
+pub(super) use service::{
+    EagerServiceOutput, is_non_suppressible as is_non_suppressible_service_error,
+};
+pub(super) fn collect_service_eager<'ctx>(
+    ctx: &'ctx Ctx,
+    shared: &Arc<Ctx>,
+    node: &Node,
+) -> Result<EagerServiceOutput<'ctx>> {
+    service::Service::collect_eager(ctx, shared, node)
+}
 mod spatial;
 mod text;
 mod topk;
@@ -63,12 +73,6 @@ pub enum FallbackPolicy {
 /// How the strict policy's refusal of an eager fallback begins, so that code that turns
 /// other errors into values, as an EXISTS in an expression does, can tell it apart.
 pub(crate) const REFUSAL: &str = "cursor requires materialization at ";
-
-/// How the strict policy's refusal of a SERVICE response that gives its results before
-/// the variables of its head begins. Every other SERVICE error begins with words of its
-/// own or with the endpoint's URL, which the query names, and puts what an endpoint sent
-/// after them, so an endpoint cannot make its failure read as this refusal.
-pub(crate) const LATE_HEAD: &str = "a strict cursor cannot stream a SERVICE response whose results come before the variables of its head: ";
 
 impl FallbackPolicy {
     /// The policy for work an operator decides on at its first pull: the strict one when
@@ -90,6 +94,27 @@ pub struct CursorOptions {
     /// Target bytes of IDs per batch; a single wide row may exceed the target.
     pub batch_bytes: usize,
     pub fallback: FallbackPolicy,
+}
+
+impl CursorOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_batch_rows(mut self, rows: usize) -> Self {
+        self.batch_rows = rows;
+        self
+    }
+
+    pub fn with_batch_bytes(mut self, bytes: usize) -> Self {
+        self.batch_bytes = bytes;
+        self
+    }
+
+    pub fn with_fallback(mut self, fallback: FallbackPolicy) -> Self {
+        self.fallback = fallback;
+        self
+    }
 }
 
 impl Default for CursorOptions {
@@ -3726,7 +3751,7 @@ enum State {
     /// A vector search below ORDER BY DESC(...) LIMIT k, with a generic scan fallback.
     VectorOrder(Box<topk::VectorOrder>),
     /// A SERVICE leaf (both streaming non-SILENT and budget-buffered SILENT).
-    Service(Box<service::Service>),
+    Service(Box<service::Service<'static>>),
     /// A leaf ARQ property function (`Kind::PropertyFn` without plan inputs), streamed
     /// under the memory budget.
     PropertyFn(Box<propertyfn::PropertyFn>),
@@ -6476,6 +6501,11 @@ impl PendingBuffer {
     fn clear(&mut self) {
         self.buf = None;
         self.at = 0;
+    }
+
+    #[inline]
+    fn take_whole(&mut self) -> Option<Buffer> {
+        if self.at == 0 { self.buf.take() } else { None }
     }
 
     #[inline]

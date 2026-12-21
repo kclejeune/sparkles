@@ -773,6 +773,7 @@ impl FloorMap<'_> {
 /// Executor optimizations that can be switched off for diagnosis (every one of them has
 /// a generic fallback with the same results). `SPARKLES_DISABLE_OPTIMIZATIONS` holds a
 /// comma-separated list of names that are off by default in a process.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Optimizations {
     /// numeric range FILTERs on a scan's sorted column read only the matching id ranges
@@ -1652,9 +1653,6 @@ enum ResourceRefusal {
     /// decides how to run at its first pull, such as an in-process SERVICE call inside
     /// an EXISTS. It fails the query, as the same refusal does outside an expression.
     Refused(String),
-    /// The strict cursor policy's refusal of a SERVICE response it cannot stream, such as
-    /// one that gives its results before its head. It keeps its SERVICE error.
-    ServiceRefused(String),
     UnconfiguredExtension,
     DegradedIndex(crate::store::AuxiliaryIndex),
     Corrupt(String),
@@ -1664,14 +1662,9 @@ enum ResourceRefusal {
 }
 
 impl ResourceRefusal {
-    /// The refusal `error` records, if any. A SERVICE refusal is recognised by its fixed
-    /// beginning, which no endpoint controls (see [`super::cursor::LATE_HEAD`]), and only
-    /// under a strict cursor, the only policy that makes it.
-    fn from_error(error: &Error, strict: bool) -> Option<Self> {
+    /// The refusal `error` records, if any.
+    fn from_error(error: &Error) -> Option<Self> {
         match error {
-            Error::Service(message) if strict && message.starts_with(super::cursor::LATE_HEAD) => {
-                Some(Self::ServiceRefused(message.clone()))
-            }
             Error::BudgetExceeded(budget) => Some(Self::Budget(*budget)),
             Error::Cancelled => Some(Self::Cancelled),
             Error::Timeout => Some(Self::Timeout),
@@ -1706,7 +1699,6 @@ impl ResourceRefusal {
             Self::Timeout => Error::Timeout,
             Self::NotPermitted(message) => Error::NotPermitted(message),
             Self::Refused(message) => Error::Unsupported(message),
-            Self::ServiceRefused(message) => Error::Service(message),
             Self::UnconfiguredExtension => super::extensions::unconfigured(),
             Self::DegradedIndex(index) => crate::store::DegradedIndex::error(index),
             Self::Corrupt(message) => Error::Corrupt(message),
@@ -2777,8 +2769,7 @@ impl Ctx {
         if is_memory_refusal(error) && self.note_optional_refusal() {
             return;
         }
-        let strict = self.strict_cursor.load(Ordering::Relaxed);
-        if let Some(refusal) = ResourceRefusal::from_error(error, strict) {
+        if let Some(refusal) = ResourceRefusal::from_error(error) {
             let failure = &self.memory_failure;
             failure.failure.lock().get_or_insert(refusal);
             failure.failed.store(true, Ordering::Release);
@@ -3892,6 +3883,30 @@ impl Ctx {
 
     pub fn var_name(&self, v: VarId) -> String {
         self.var_names.read()[v as usize].clone()
+    }
+
+    /// Exact heap bytes needed to copy the variable names of `vars` into a `Vec<String>`.
+    pub(super) fn var_names_bytes(&self, vars: &[VarId]) -> u64 {
+        if vars.is_empty() {
+            return 0;
+        }
+        let names = self.var_names.read();
+        let vec_bytes = (vars.len() as u64).saturating_mul(std::mem::size_of::<String>() as u64);
+        let str_bytes: u64 = vars.iter().map(|&v| names[v as usize].len() as u64).sum();
+        vec_bytes.saturating_add(str_bytes)
+    }
+
+    /// Copy variable names for `vars` using exact pre-sized allocations.
+    pub(super) fn copy_var_names(&self, vars: &[VarId]) -> Vec<String> {
+        let names = self.var_names.read();
+        let mut out = Vec::with_capacity(vars.len());
+        for &v in vars {
+            let src = &names[v as usize];
+            let mut owned = String::with_capacity(src.len());
+            owned.push_str(src);
+            out.push(owned);
+        }
+        out
     }
 
     pub fn nvars(&self) -> usize {
@@ -7415,9 +7430,6 @@ impl OwnedCharge {
         }
         Ok(())
     }
-    pub(crate) fn check(&self) -> Result<()> {
-        self.ctx.check()
-    }
     /// Adopt the actual predecoded payload guard; the existing cursor ledger is
     /// required and checked before the source is consumed.
     pub(super) fn adopt_charge(&mut self, source: &mut Option<Charge<'_>>) -> Result<()> {
@@ -7444,6 +7456,9 @@ impl OwnedCharge {
     }
     pub(super) fn into_parts(self) -> (Arc<Ctx>, QueryMemoryLease) {
         (self.ctx, self.lease)
+    }
+    pub(super) fn from_parts(ctx: Arc<Ctx>, lease: QueryMemoryLease) -> Self {
+        Self { ctx, lease }
     }
 }
 

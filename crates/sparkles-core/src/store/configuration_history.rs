@@ -30,11 +30,11 @@ pub(super) use imported::reidentify::{
     write_clone_destination_with_sync,
 };
 pub(super) use imported::{
-    MAX_MEMBERS as SOURCE_MEMBER_LIMIT, SourceFile as SourceFilePin, SourceManifest,
-    Sources as OriginalSources, encode_first_destination_origin, encode_native_descriptor,
+    MAX_MEMBERS as SOURCE_MEMBER_LIMIT, SourceFile as SourceFilePin, Sources as OriginalSources,
     opening_origin_info, original_branch_table_document, original_history_document,
-    source_member as source_metadata_member, verify_staged_native_source,
 };
+#[cfg(test)]
+pub(super) use imported::{encode_native_descriptor, source_member as source_metadata_member};
 
 pub(super) fn load_disk_closure_for_family(
     root: &Path,
@@ -539,6 +539,3 @@ impl Store {
         Ok(binding)
     }
 }
-
-#[cfg(test)]
-pub(super) use imported::{canonical_descriptor_test_value, canonical_origin_test_value};

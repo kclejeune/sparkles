@@ -791,12 +791,10 @@ fn is_eager_suppressible(ctx: &Ctx, err: &Error) -> bool {
 /// Whether `err` may be suppressed under `SERVICE SILENT` on the streaming cursor path,
 /// matching [`super::cursor::service`]. Cancellation, timeouts and strict cursor
 /// materialization refusals propagate to the caller.
-fn is_cursor_suppressible(ctx: &Ctx, err: &Error, fallback: FallbackPolicy) -> bool {
-    let strict_policy = fallback.at_pull(ctx) == FallbackPolicy::RejectMaterialization;
+fn is_cursor_suppressible(ctx: &Ctx, err: &Error) -> bool {
     !matches!(err, Error::Cancelled)
         && is_eager_suppressible(ctx, err)
         && !matches!(err, Error::Unsupported(m) if m.starts_with(super::cursor::REFUSAL))
-        && !matches!(err, Error::Service(m) if strict_policy && m.starts_with(super::cursor::LATE_HEAD))
 }
 
 /// Retained memory bytes of a ground `Vec<Term>` for `QueryPool` charging.
@@ -1322,7 +1320,7 @@ fn fetch_cursor_table(
             let n = remote.len();
             Ok((remote, n))
         }
-        Err(e) if spec.silent && is_cursor_suppressible(ctx, &e, fallback) => {
+        Err(e) if spec.silent && is_cursor_suppressible(ctx, &e) => {
             drop(remote);
             remote_charge.resize(0)?;
             ctx.produced(1)?;
@@ -1353,7 +1351,7 @@ pub(super) fn execute_cursor(
 
     // Check SERVICE permission / enabled flag BEFORE decoding or charging join keys.
     if let Err(e) = super::enhancer::check_allowed(ctx) {
-        if spec.silent && is_cursor_suppressible(ctx, &e, fallback) {
+        if spec.silent && is_cursor_suppressible(ctx, &e) {
             ctx.produced(1)?;
             let out = finish_join(ctx, spec, left, &Table::unit(), out_vars)?;
             return Ok((out, BoundServiceStats::default()));
@@ -1615,12 +1613,8 @@ mod tests {
 
         for err in [Error::Cancelled, Error::Timeout] {
             assert!(
-                !is_cursor_suppressible(&ctx, &err, FallbackPolicy::AllowMaterialization),
-                "cursor SILENT must propagate {err:?} under AllowMaterialization"
-            );
-            assert!(
-                !is_cursor_suppressible(&ctx, &err, FallbackPolicy::RejectMaterialization),
-                "cursor SILENT must propagate {err:?} under RejectMaterialization"
+                !is_cursor_suppressible(&ctx, &err),
+                "cursor SILENT must propagate {err:?}"
             );
         }
         assert!(!is_eager_suppressible(&ctx, &Error::Timeout));

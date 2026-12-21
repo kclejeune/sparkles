@@ -333,6 +333,9 @@ thread_local! {
     /// How the last staged load on this thread went: (merge kinds, off-lock attempts, under lock).
     pub(super) static LAST_STAGED_FOR_TEST: std::cell::RefCell<Option<(Vec<&'static str>, usize, bool)>> =
         const { std::cell::RefCell::new(None) };
+    /// Last staged reference builder admission sample: (retained stage bytes, builder plan bytes, live pool granted).
+    pub(super) static LAST_STAGED_BUDGET_FOR_TEST: std::cell::Cell<Option<(u64, u64, u64)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Move a staged build to its generation's name.
@@ -352,16 +355,31 @@ fn stage_max() -> usize {
     STAGE_MAX_QUADS
 }
 
+/// Minimum budget required to admit a reference [`Builder`].
+const MIN_BUILDER_BUDGET: u64 = 128 << 20;
+
+/// Staging allowance bounded by both the build plan's staging share and, when
+/// an explicit [`crate::builder::BuildOptions::memory_budget`] is set, the
+/// headroom above [`MIN_BUILDER_BUDGET`] so concurrent staging and builder
+/// admission never exceed the explicit budget.
+fn effective_stage_allowance(build: &crate::builder::BuildOptions) -> u64 {
+    let base = crate::builder::staged_load_bytes_for(build) as u64;
+    match build.memory_budget {
+        Some(budget) => base.min(budget.saturating_sub(MIN_BUILDER_BUDGET)),
+        None => base,
+    }
+}
+
 /// At the merge peak, the staged and fresh rows coexist with one permutation
 /// of the fresh keys and the output of merging it with the head's inserts.
 /// This also covers growing the row vector and keeping two stages on rebase.
-fn stage_row_limit(head: &Snapshot) -> usize {
+fn stage_row_limit(head: &Snapshot, build: &crate::builder::BuildOptions) -> usize {
     #[cfg(test)]
     let allowance = STAGE_BYTES_FOR_TEST
         .get()
-        .unwrap_or_else(crate::builder::staged_load_bytes);
+        .unwrap_or_else(|| effective_stage_allowance(build) as usize);
     #[cfg(not(test))]
-    let allowance = crate::builder::staged_load_bytes();
+    let allowance = effective_stage_allowance(build) as usize;
     let old = head.delta.ins[Perm::Spo.index()].len();
     let per_row = 2 * size_of::<[Id; 4]>() + 2 * size_of::<Key>();
     // Smaller runs use persistent inserts. Only a run at least as large
@@ -739,7 +757,7 @@ impl Stage {
     ) -> Result<Option<Stage>> {
         // A concurrent commit can grow the existing side of the key merge.
         // Fall back before forking the new head or copying the staged rows.
-        if self.rows.len() > stage_row_limit(&head)
+        if self.rows.len() > stage_row_limit(&head, &store.opts.build)
             || head_bytes(&self.head)
                 .checked_add(head_bytes(&head))
                 .is_none_or(|n| n > self.head_room)
@@ -841,15 +859,18 @@ impl Store {
         };
         let _rebuilding = compaction::Rebuilding::start(&self.compaction.rebuilding);
         // The fork, the merge and a concurrent rebase precede the reference
-        // builder. Fall through to its streaming parser when staging cannot fit.
+        // builder. Fall through to its streaming parser when staging cannot fit
+        // alongside the minimum builder budget.
+        let stage_allowance = effective_stage_allowance(&self.opts.build);
+        if stage_allowance == 0 {
+            return Ok(None);
+        }
         let stage_grant = if let Some(pool) = self.bulk_pool() {
-            let bytes = (pool.capacity() / 4)
-                .min(crate::builder::staged_load_bytes() as u64)
-                .min(
-                    pool.capacity()
-                        .saturating_sub(pool.granted())
-                        .saturating_sub(128 << 20),
-                );
+            let bytes = (pool.capacity() / 4).min(stage_allowance).min(
+                pool.capacity()
+                    .saturating_sub(pool.granted())
+                    .saturating_sub(MIN_BUILDER_BUDGET),
+            );
             if bytes == 0 {
                 return Ok(None);
             }
@@ -860,21 +881,22 @@ impl Store {
         } else {
             None
         };
-        let Some(parsed) = self.stage_sources(
-            sources,
-            captured,
-            o,
-            stage_grant
-                .as_ref()
-                .map_or_else(|| crate::builder::staged_load_bytes() as u64, |g| g.bytes()),
-        )?
-        else {
+        let retained_stage_bytes = stage_grant.as_ref().map_or(stage_allowance, |g| g.bytes());
+        let Some(parsed) = self.stage_sources(sources, captured, o, retained_stage_bytes)? else {
             return Ok(None);
         };
         self.failpoint("staged-load-parsed");
         let input = parsed.quads;
-        self.publish_staged(parsed, kind, o, hook, skip_if_unchanged, sources)
-            .map(|published| published.map(|receipt| (input, receipt)))
+        self.publish_staged(
+            parsed,
+            retained_stage_bytes,
+            kind,
+            o,
+            hook,
+            skip_if_unchanged,
+            sources,
+        )
+        .map(|published| published.map(|receipt| (input, receipt)))
     }
 
     /// Whether a bulk load of `sources` under `o` is staged (see the module's notes).
@@ -924,7 +946,7 @@ impl Store {
         o: &crate::guard::WriteOptions,
         allowance: u64,
     ) -> std::result::Result<Option<Parsed>, SparqlLoadError> {
-        let max = stage_row_limit(&head);
+        let max = stage_row_limit(&head, &self.opts.build);
         let fork_bytes = head_bytes(&head);
         if max == 0 || allowance <= fork_bytes {
             return Ok(None);
@@ -1018,9 +1040,11 @@ impl Store {
     /// generation cannot be moved into the branch's directory, which lies on another
     /// filesystem than the stage: the caller loads the sources without a stage, with
     /// `hook` still in place.
+    #[allow(clippy::too_many_arguments)]
     fn publish_staged(
         &self,
         parsed: Parsed,
+        retained_stage_bytes: u64,
         kind: CommitKind,
         o: &crate::guard::WriteOptions,
         hook: &mut Option<crate::guard::CommitHook<'_>>,
@@ -1056,7 +1080,7 @@ impl Store {
             } else {
                 None
             };
-            let built = self.build_staged(&stage, o, &mut kinds)?;
+            let built = self.build_staged(&stage, retained_stage_bytes, o, &mut kinds)?;
             #[cfg(test)]
             let _ = BEFORE_RECONCILE_FOR_TEST.try_with(|f| {
                 if let Some(f) = f.borrow_mut().as_mut() {
@@ -1125,6 +1149,7 @@ impl Store {
     fn build_staged(
         &self,
         stage: &Stage,
+        retained_stage_bytes: u64,
         o: &crate::guard::WriteOptions,
         kinds: &mut Vec<&'static str>,
     ) -> std::result::Result<(BuiltGeneration, Snapshot), SparqlLoadError> {
@@ -1152,9 +1177,11 @@ impl Store {
             .building(&dir);
             // The partial and streaming compaction plans own independent
             // budgets. In particular their base vocabulary remap can dwarf
-            // this stage's rows. When a process pool is bound, use its
-            // admitted builder before either merge can allocate scratch.
+            // this stage's rows. When a process pool or explicit build
+            // `memory_budget` is configured, use the admitted builder before
+            // either merge can allocate scratch.
             if self.bulk_pool().is_none()
+                && self.opts.build.memory_budget.is_none()
                 && let Some((meta, how)) =
                     self.build_merged(&view, &dir, stage.end_bnode, &interrupt)?
             {
@@ -1163,10 +1190,29 @@ impl Store {
             }
             kinds.push("reference");
             let mut bopts = self.build_options(&view.generation);
+            if let Some(budget) = bopts.memory_budget {
+                let remaining = budget.saturating_sub(retained_stage_bytes);
+                if remaining < MIN_BUILDER_BUDGET {
+                    return Err(Error::BudgetExceeded(crate::error::Budget {
+                        kind: crate::error::BudgetKind::Memory,
+                        limit: budget,
+                        requested: retained_stage_bytes.saturating_add(MIN_BUILDER_BUDGET),
+                    }));
+                }
+                bopts.memory_budget = Some(remaining);
+            }
             bopts.first_bnode = stage.end_bnode;
             let builder = Builder::admitted(&dir, bopts, self.bulk_pool())?
                 .with_volume(volume)
                 .with_interrupt(interrupt.clone());
+            #[cfg(test)]
+            let _ = LAST_STAGED_BUDGET_FOR_TEST.try_with(|c| {
+                c.set(Some((
+                    retained_stage_bytes,
+                    builder.memory_bytes() as u64,
+                    self.bulk_pool().map_or(0, |p| p.granted()),
+                )));
+            });
             write_snapshot(&builder, &view, None, |_| Ok(true), &[])?;
             builder.add_prefixes(self.prefixes());
             let meta = builder.finish()?;
@@ -1404,7 +1450,8 @@ impl Store {
         // In that case only the distinct new state supplies evidence.
         let mut extra_over_cap = false;
         let history_cap = self.bulk_change_cap();
-        let history_byte_limit = history_cap.map_or(0, |_| changelog::change_bytes());
+        let history_byte_limit =
+            history_cap.map_or(0, |_| changelog::change_bytes_for(&self.opts.build));
         if let Some(cap) = history_cap {
             built.change_bytes = history_byte_limit;
             let held = stage.rows.capacity().saturating_mul(size_of::<[Id; 4]>());

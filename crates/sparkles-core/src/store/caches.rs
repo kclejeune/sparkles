@@ -168,6 +168,39 @@ impl CacheSizes {
             history: 128 << 20,
         }
     }
+
+    /// Cache sizes scaled to `capacity` (physical or cgroup RAM in bytes), capped at the
+    /// default large-host profile (`1856 MiB` total). Keeps the 4 core caches within one
+    /// quarter of available capacity so embedded stores do not OOM small containers.
+    pub fn for_capacity(capacity: Option<u64>) -> CacheSizes {
+        const FALLBACK_CAPACITY: u64 = 512 << 20;
+        const MIB: u64 = 1 << 20;
+        let full = CacheSizes::default();
+        let total = full.blocks + full.results + full.service + full.history;
+        let budget = capacity.unwrap_or(FALLBACK_CAPACITY) / 4;
+        if budget >= total {
+            return full;
+        }
+        let scale = |tier: u64| {
+            let bytes = (u128::from(tier) * u128::from(budget) / u128::from(total)) as u64;
+            if bytes >= MIB {
+                bytes / MIB * MIB
+            } else {
+                bytes
+            }
+        };
+        CacheSizes {
+            blocks: scale(full.blocks),
+            results: scale(full.results),
+            service: scale(full.service),
+            history: scale(full.history),
+        }
+    }
+
+    /// Cache sizes scaled to the current host or cgroup memory capacity.
+    pub fn for_host() -> CacheSizes {
+        Self::for_capacity(crate::builder::memory::capacity())
+    }
 }
 
 struct Inner {
@@ -284,5 +317,33 @@ mod retained_tests {
             assert_eq!(budget.used(), 0);
             assert_eq!(pool.domain_stats().retained_reserved, 0);
         }
+    }
+
+    #[test]
+    fn host_scaled_cache_and_store_options_respect_small_hosts_and_overrides() {
+        let small = CacheSizes::for_capacity(Some(512 << 20));
+        let small_total = small.blocks + small.results + small.service + small.history;
+        assert!(small_total <= (128 << 20), "{small:?}");
+        assert!(small.blocks > 0 && small.history > 0);
+
+        let large = CacheSizes::for_capacity(Some(16 << 30));
+        assert_eq!(large, CacheSizes::default());
+
+        let unknown = CacheSizes::for_capacity(None);
+        assert_eq!(unknown, small);
+
+        let opts = crate::store::StoreOptions::for_capacity(Some(512 << 20));
+        assert_eq!(opts.cache_bytes, small.blocks);
+        assert_eq!(opts.geo_budget_bytes, 256 << 20);
+
+        let overridden = opts
+            .with_cache_bytes(42 << 20)
+            .with_geo_budget_bytes(99 << 20);
+        assert_eq!(overridden.cache_bytes, 42 << 20);
+        assert_eq!(overridden.geo_budget_bytes, 99 << 20);
+
+        let large_opts = crate::store::StoreOptions::for_capacity(Some(32 << 30));
+        assert_eq!(large_opts.cache_bytes, 1 << 30);
+        assert_eq!(large_opts.geo_budget_bytes, 4 << 30);
     }
 }
