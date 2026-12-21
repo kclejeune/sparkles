@@ -1279,6 +1279,18 @@ fn late_heads_in_exists_match_eager() {
     );
 }
 
+#[test]
+fn strict_service_rejects_duplicate_heads_across_the_results_probe() {
+    let body = br#"{"head":{},"results":{"bindings":[{}]},"head":{"vars":[]}}"#;
+    let ep = Endpoint::start(Arc::new(move || (200, vec![Part::Bytes(body.to_vec())])));
+    let q = format!("SELECT ?s {{ SERVICE <{}> {{ ?s ?p ?o }} }}", ep.url);
+    let mut cursor = select_cursor(store().snapshot(), &q, &opts(), &strict(1)).unwrap();
+    assert!(matches!(
+        cursor.next_batch(),
+        Err(Error::Service(message)) if message.contains("duplicate SPARQL JSON head")
+    ));
+}
+
 /// Truncated or trailing-malformed late-head JSON responses never emit partial rows and
 /// never populate the service cache, under both `SILENT SERVICE` and permissive
 /// non-`SILENT SERVICE`.

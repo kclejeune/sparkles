@@ -282,6 +282,19 @@ impl std::io::Write for Limited<'_> {
 }
 
 impl McpServer {
+    /// Subscribe under the watch lock on a blocking thread. Only the receiver
+    /// crosses back to the runtime while the previous page settles.
+    pub(super) async fn wait_for_live_read(&self, uri: &str) -> Result<(), tokio::task::JoinError> {
+        let server = self.clone();
+        let uri = uri.to_owned();
+        let pending = tokio::task::spawn_blocking(move || server.pending_live_read(&uri)).await?;
+        if let Some(mut pending) = pending {
+            // Settlement drops the sender without publishing a value.
+            let _ = pending.changed().await;
+        }
+        Ok(())
+    }
+
     pub(super) fn pending_live_read(&self, uri: &str) -> Option<tokio::sync::watch::Receiver<()>> {
         let entry = self.live.lock().get(uri)?.clone();
         let watch = entry.lock();

@@ -789,10 +789,8 @@ fn is_eager_suppressible(ctx: &Ctx, err: &Error) -> bool {
 }
 
 /// Whether `err` may be suppressed under `SERVICE SILENT` on the streaming cursor path,
-/// matching [`super::cursor::service`]: propagates `Error::Cancelled`, `Error::Timeout`,
-/// strict cursor materialization refusals (`REFUSAL`), and strict late-head refusals
-/// (`LATE_HEAD`, including from strict local calls) whenever the caller's pull policy is
-/// `RejectMaterialization`.
+/// matching [`super::cursor::service`]. Cancellation, timeouts and strict cursor
+/// materialization refusals propagate to the caller.
 fn is_cursor_suppressible(ctx: &Ctx, err: &Error, fallback: FallbackPolicy) -> bool {
     let strict_policy = fallback.at_pull(ctx) == FallbackPolicy::RejectMaterialization;
     !matches!(err, Error::Cancelled)

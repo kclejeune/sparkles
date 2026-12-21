@@ -428,16 +428,20 @@ impl ServerHandler for Adapter {
         // watch lock, then resolve the URI and check access again as usual.
         if delivery.is_some()
             && self.transport == Transport::Stdio
-            && let Some(mut pending) = server.pending_live_read(&request.uri)
             && let Some(deadline) = prep.as_ref().and_then(|p| p.control().deadline)
         {
             tokio::select! {
                 biased;
-                () = ctx.ct.cancelled() => return Err(McpError::internal_error("live read cancelled", None)),
-                () = tokio::time::sleep_until(deadline.into()) => {
-                    return Err(context_error(ContextError::Tool(server.call_error(&call, sparkles::Error::Timeout))));
+                () = ctx.ct.cancelled() => {
+                    return Err(McpError::internal_error("live read cancelled", None));
                 }
-                _ = pending.changed() => {}
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    let error = server.call_error(&call, sparkles::Error::Timeout);
+                    return Err(context_error(ContextError::Tool(error)));
+                }
+                result = self.server.wait_for_live_read(&request.uri) => {
+                    result.map_err(|_| McpError::internal_error("live watch lookup failed", None))?;
+                }
             }
         }
         let work = server.read_resource(&request.uri, call);

@@ -297,7 +297,7 @@ impl Service {
     }
 
     /// Whether this reader buffers its full answer before emitting its first row
-    /// (`SILENT` SERVICE, or a permissive non-`SILENT` reader whose remote JSON response
+    /// (`SILENT` SERVICE, or any non-`SILENT` reader whose remote JSON response
     /// placed results before head variables).
     pub(super) fn full_input_before_output(&self) -> bool {
         self.silent || self.buffered_before_output

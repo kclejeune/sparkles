@@ -217,6 +217,39 @@ async fn cancelled_live_frame_preserves_the_page() {
 }
 
 #[tokio::test]
+async fn stdio_live_read_expires_while_the_watch_is_locked() {
+    let server = server_with(
+        &[("t", &[FIXTURE])],
+        McpConfig {
+            max_timeout: Duration::from_millis(250),
+            ..Default::default()
+        },
+    );
+    let uri = watch(&server).await;
+    let mut client = Client::start(server.clone());
+    let entry = server.live.lock()[&uri].clone();
+    let (locked, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        let _guard = entry.lock();
+        locked.send(()).unwrap();
+        // Bound a regression that stalls the only runtime thread.
+        wait.recv_timeout(Duration::from_secs(5))
+    });
+    ready.await.unwrap();
+    let reply = client
+        .request(42, "resources/read", json!({"_meta":m(), "uri":uri}))
+        .await;
+    let _ = release.send(());
+    holder
+        .await
+        .unwrap()
+        .expect("deadline must win before unlock");
+    assert_eq!(reply["error"]["data"]["code"], "timeout", "{reply}");
+    assert_eq!(read(&server, &uri).await["events"][0]["event"], "snapshot");
+}
+
+#[tokio::test]
 async fn refused_live_frame_releases_the_page_before_the_transport_hook() {
     use crate::mcp::retained::{
         Framing, RetainedResourceParams, RetainedResourceResult, StagedResponse,
