@@ -1,5 +1,7 @@
 name: Server release
 on:
+  release:
+    types: [published]
   push:
     tags: ['v*']
   workflow_dispatch:
@@ -18,6 +20,7 @@ concurrency:
 
 jobs:
   preflight:
+    if: github.event_name != 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -90,7 +93,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: index
-        run: python3 scripts/server_publish.py "$IMAGE" "$VERSION" images "$GITHUB_OUTPUT" ${{ matrix.variant == 'ocr' && '--ocr' || '' }}
+        run: python3 scripts/server_publish.py "$IMAGE" "$VERSION" --publish images --output "$GITHUB_OUTPUT" ${{ matrix.variant == 'ocr' && '--ocr' || '' }}
       - uses: actions/attest@v4
         with:
           subject-name: ${{ env.IMAGE }}
@@ -143,8 +146,13 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish and compare the OCI chart
         run: |
-          helm push "dist/sparkles-$VERSION.tgz" "oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts"
-          helm pull "oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts/sparkles" --version "$VERSION"
+          chart="oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts"
+          if ! helm pull "$chart/sparkles" --version "$VERSION" 2>helm-error; then
+            cat helm-error >&2
+            grep -Eiq 'not found|manifest unknown|name unknown' helm-error
+            helm push "dist/sparkles-$VERSION.tgz" "$chart"
+            helm pull "$chart/sparkles" --version "$VERSION"
+          fi
           cmp "sparkles-$VERSION.tgz" "dist/sparkles-$VERSION.tgz"
       - uses: helm/kind-action@v1
         with: {install_only: true}
@@ -153,4 +161,77 @@ jobs:
           docker pull "ghcr.io/$GITHUB_REPOSITORY:$VERSION"
           SKIP_BUILD=1 SPARKLES_CHART="$PWD/sparkles-$VERSION.tgz" scripts/helm-smoke.sh "ghcr.io/$GITHUB_REPOSITORY:$VERSION"
       - name: Leave the verified release for maintainer publication
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Sparkles $VERSION" --notes-file notes.md dist/*
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --json isDraft,assets > release.json; then
+            jq -e '.isDraft' release.json
+            for file in dist/*; do
+              name=$(basename "$file")
+              if jq -e --arg name "$name" '.assets | any(.name == $name)' release.json; then
+                gh release download "$GITHUB_REF_NAME" -p "$name" -D staged
+                if [[ $name == SHA256SUMS.sigstore.json ]]; then
+                  for subject in dist/*; do
+                    [[ $subject == "$file" ]] && continue
+                    gh attestation verify "$subject" --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" \
+                      --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --bundle "staged/$name"
+                  done
+                else
+                  cmp "$file" "staged/$name"
+                fi
+              else
+                gh release upload "$GITHUB_REF_NAME" "$file"
+              fi
+            done
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Sparkles $VERSION" --notes-file notes.md dist/*
+          fi
+
+  # A maintainer publishes the draft after the tag run. Verify the public
+  # assets and both native image variants before moving any rolling tag.
+  installed:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    uses: ./.github/workflows/release-smoke.yml
+
+  promote:
+    needs: installed
+    if: needs.installed.outputs.version != '' && vars.SERVER_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    environment: server-release
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        registry: [docker.io, ghcr.io]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.installed.outputs.version }}
+      IMAGE: ${{ matrix.registry == 'docker.io' && format('docker.io/{0}', vars.DOCKERHUB_IMAGE) || format('ghcr.io/{0}', github.repository) }}
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {pattern: 'tested-indexes-*', path: tested}
+      - run: cmp tested/tested-indexes-rocky8/indexes.txt tested/tested-indexes-rocky8-arm64/indexes.txt
+      - uses: docker/setup-buildx-action@v3
+      - run: sudo apt-get update && sudo apt-get install -y skopeo
+      - uses: docker/login-action@v3
+        if: matrix.registry == 'docker.io'
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/login-action@v3
+        if: matrix.registry == 'ghcr.io'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          for suffix in '' -ocr; do
+            python3 scripts/server_publish.py "$IMAGE" "$VERSION" --promote tested/tested-indexes-rocky8/indexes.txt ${suffix:+--ocr}
+          done

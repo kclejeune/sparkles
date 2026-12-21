@@ -540,17 +540,21 @@ class RuntimeTrustAndReadiness(unittest.TestCase):
             with self.assertRaises(ConnectionResetError): runtime.request("/ds/sparql")
             self.assertEqual(call.call_count, 1)
 
-    def test_smoke_forces_missing_system_trust(self):
+    def test_smoke_masks_default_store_without_setting_private_trust(self):
         calls = []
         def execute(command, **kwargs):
             calls.append(command)
             return subprocess.CompletedProcess(command, 0, "127.0.0.1:3030", "")
-        runtime = self.runtime(execute)
-        with patch.object(runtime, "request", return_value=(b"", "")), patch.object(runtime, "binary", return_value=""):
-            runtime.start()
-        self.assertIn("SSL_CERT_FILE=/absent.pem", calls[0])
-        self.assertIn("SSL_CERT_DIR=/absent", calls[0])
-        self.assertFalse(any("sparkles-trust" in arg for arg in calls[0]))
+        for name in ("debian11", "alpine", "rocky8"):
+            runtime = self.runtime(execute)
+            runtime.image = artifact.IMAGES["runtimes"][name]
+            calls.clear()
+            with patch.object(runtime, "request", return_value=(b"", "")), patch.object(runtime, "binary", return_value=""):
+                runtime.start()
+            self.assertEqual("/etc/ssl:ro,nosuid,nodev" in calls[0], name != "rocky8")
+            self.assertEqual("--otel-logs" in calls[0], name != "rocky8")
+            self.assertFalse(any("SSL_CERT_" in arg or "sparkles-trust" in arg for arg in calls[0]))
+
 
 class ElfContracts(unittest.TestCase):
     def test_linux_candidate_architecture_linkage_and_versions(self):
@@ -751,45 +755,82 @@ class ReleasePreflight(unittest.TestCase):
             publish.tags("latest", "", [])
         self.assertIn(b"/Count 1", images.pdf())
 
-    def test_publisher_checks_both_platforms_before_push_and_never_replaces_a_tag(self):
-        amd = json.dumps({"Os": "linux", "Architecture": "amd64", "Digest": "sha256:" + "a" * 64})
-        for status, message, error in ((0, "", ValueError), (1, "access denied", RuntimeError),
-                                       (1, "manifest unknown", ValueError)):
-            with self.subTest(message=message), patch.object(publish, "run", side_effect=["", amd, amd]), \
-                    patch.object(subprocess, "run", return_value=SimpleNamespace(
-                        returncode=status, stderr=message)) as command:
-                with self.assertRaises(error):
-                    publish.publish("example/server", "1.2.3", "", self.work)
-                command.assert_called_once()
-                self.assertIn("inspect", command.call_args.args[0])
+    def test_rolling_tags_wait_for_published_release_and_installed_smokes(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        early, promote = workflow.split("\n  promote:\n")
+        self.assertNotIn("--promote", early)
+        self.assertIn("--publish images", early)
+        self.assertIn("needs: [preflight, images]", early)
+        self.assertLess(early.index('gh attestation verify "oci://'), early.index("  draft:"))
+        self.assertLess(early.index("scripts/helm-smoke.sh"), early.index("gh release create"))
+        self.assertIn("types: [published]", early)
+        self.assertIn("github.event_name == 'release'", early)
+        self.assertIn("uses: ./.github/workflows/release-smoke.yml", early)
+        self.assertIn("needs: installed", promote)
+        self.assertLess(promote.index("cmp tested/"), promote.index("--promote"))
+        smoke = (ROOT / ".github/workflows/release-smoke.yml").read_text()
+        self.assertLess(smoke.index('gh attestation verify "oci://'), smoke.index("scripts/server_image.py"))
+        self.assertLess(smoke.index("scripts/server_image.py"), smoke.index(">> indexes.txt"))
 
-    def test_publisher_matches_index_to_checked_digests_before_rolling_tags(self):
+    def test_retry_and_initial_publish_check_both_architectures_and_only_use_immutable_tags(self):
         ids = {"amd64": "sha256:" + "a" * 64, "arm64": "sha256:" + "b" * 64}
         info = [json.dumps({"Os": "linux", "Architecture": arch, "Digest": digest})
                 for arch, digest in ids.items()]
         manifests = [{"platform": {"os": "linux", "architecture": arch}, "digest": digest}
                      for arch, digest in ids.items()]
-        for index in (manifests[:1], manifests):
-            raw = json.dumps({"manifests": index}).encode()
-            with self.subTest(index=index), patch.object(publish, "run", side_effect=["", *info]), \
-                    patch.object(subprocess, "check_output", return_value=raw), \
-                    patch.object(subprocess, "run", return_value=SimpleNamespace(
-                        returncode=1, stderr="manifest unknown")) as command:
-                args = ("example/server", "1.2.3", "-ocr", self.work)
-                if len(index) == 1:
-                    with self.assertRaisesRegex(ValueError, "published index"):
-                        publish.publish(*args)
-                    self.assertEqual(command.call_count, 4)
-                    continue
-                digest = publish.publish(*args)
-                self.assertEqual(digest, "sha256:" + hashlib.sha256(raw).hexdigest())
-                calls = [call.args[0] for call in command.call_args_list]
-                for call, (arch, expected) in zip(calls[1:3], ids.items()):
-                    self.assertIn("--preserve-digests", call)
-                    self.assertTrue(call[-2].endswith(f"image-{arch}-ocr.tar"))
-                    self.assertEqual(call[-1], f"docker://example/server@{expected}")
-                self.assertEqual([c[-2:] for c in calls[4:]], [
-                    [f"example/server:{tag}-ocr", f"example/server@{digest}"] for tag in ("1.2", "latest")])
+        args = ("example/server", "1.2.3", "-ocr", self.work)
+        for existing in (True, False):
+            for index in (manifests[:1], [manifests[0], dict(manifests[1], digest=ids["amd64"])], manifests):
+                raw = json.dumps({"manifests": index}).encode()
+                result = SimpleNamespace(returncode=0 if existing else 1, stdout=raw, stderr=b"manifest unknown")
+                with self.subTest(existing=existing, index=index), patch.object(publish, "run", side_effect=info), \
+                        patch.object(subprocess, "check_output", return_value=raw), \
+                        patch.object(subprocess, "run", return_value=result) as command:
+                    if index == manifests:
+                        self.assertEqual(publish.publish(*args), "sha256:" + hashlib.sha256(raw).hexdigest())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "published index"):
+                            publish.publish(*args)
+                    calls = [call.args[0] for call in command.call_args_list]
+                    self.assertIn("inspect", calls[0])
+                    self.assertEqual(len(calls), 1 if existing else 4)
+                    if not existing:
+                        for call, (arch, expected) in zip(calls[1:3], ids.items()):
+                            self.assertIn("--preserve-digests", call)
+                            self.assertTrue(call[-2].endswith(f"image-{arch}-ocr.tar"))
+                            self.assertEqual(call[-1], f"docker://example/server@{expected}")
+                        self.assertIn("example/server:1.2.3-ocr", calls[3])
+
+    def test_publisher_fails_before_writes_on_wrong_platform_or_registry_error(self):
+        amd = json.dumps({"Os": "linux", "Architecture": "amd64", "Digest": "sha256:" + "a" * 64})
+        with patch.object(publish, "run", side_effect=[amd, amd]), patch.object(subprocess, "run") as command:
+            with self.assertRaisesRegex(ValueError, "platform"):
+                publish.publish("example/server", "1.2.3", "", self.work)
+            command.assert_not_called()
+        with patch.object(publish, "run", side_effect=[amd, amd.replace("amd64", "arm64")]), \
+                patch.object(subprocess, "run", return_value=SimpleNamespace(
+                    returncode=1, stderr=b"access denied")) as command:
+            with self.assertRaisesRegex(RuntimeError, "access denied"):
+                publish.publish("example/server", "1.2.3", "", self.work)
+            command.assert_called_once()
+            self.assertIn("inspect", command.call_args.args[0])
+
+    def test_promote_uses_verified_digest_and_refuses_unreleased_or_changed_indexes(self):
+        digest = "sha256:" + hashlib.sha256(b"tested").hexdigest()
+        record = self.work / "indexes.txt"
+        args = ("example/server", "1.2.3", "-ocr", record)
+        record.write_text(f"example/server:1.2.3-ocr {digest}\n")
+        with patch.object(publish, "run", side_effect=["v1.2.2", "v1.2.3", "v1.2.3"]), \
+                patch.object(subprocess, "check_output", side_effect=[b"changed", b"tested"]), \
+                patch.object(subprocess, "run") as command:
+            with self.assertRaisesRegex(ValueError, "not public"):
+                publish.promote(*args)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                publish.promote(*args)
+            command.assert_not_called()
+            publish.promote(*args)
+            self.assertEqual([call.args[0][-2:] for call in command.call_args_list], [
+                [f"example/server:{tag}-ocr", f"example/server@{digest}"] for tag in ("1.2", "latest")])
 
 
 class WorkflowContracts(unittest.TestCase):

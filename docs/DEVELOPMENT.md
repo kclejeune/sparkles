@@ -1733,9 +1733,10 @@ mise run server:artifact:smoke -- \
   .artifacts/server-candidate/SHA256SUMS 0.1.0 rocky8 .artifacts/server-smoke-rocky8
 ```
 
-Repeat with `debian11` and a separate output directory. Both runs point
-`SSL_CERT_FILE` and `SSL_CERT_DIR` at missing paths. Each container has a 1 GiB
-memory limit, no extra swap, a 256-process limit and one CPU.
+Repeat with `debian11` and a separate output directory. The Debian and Alpine
+checks mask `/etc/ssl` without setting private CA paths. Rocky Linux uses its
+native store. Each container has a 1 GiB memory limit, no extra swap, a
+256-process limit and one CPU.
 
 ### Publishing the server
 
@@ -1755,11 +1756,17 @@ rule for `sha-*` test images. Clearing the dry-run input on `main` publishes onl
 commit-tagged test images.
 
 Both standard and `-ocr` variants use the audited GNU binary and run as uid 10001.
-The publisher pushes each tested manifest by digest, checks the index membership and
-updates the minor and `latest` tags for current releases. It refuses an existing
-version tag. The draft contains server archives, debug companions, the chart,
-`SHA256SUMS` and a Sigstore bundle. The maintainer publishes the draft after
-checking the workflow results. Installed checks run after publication and weekly.
+The publisher pushes each tested manifest by digest and verifies the immutable
+version index. Retry failed jobs with the original candidate artifacts. An
+existing index must contain exactly the two tested platform digests. An existing
+chart must match the packaged bytes. The draft contains server archives, debug
+companions, the chart, `SHA256SUMS` and a Sigstore bundle.
+
+The maintainer publishes the draft after checking the workflow results.
+The publication event triggers the installed checks. Both architectures must
+verify the attestations and run the same image digests before the publisher
+advances the minor and `latest` tags. Only published stable releases count
+towards those tags. Weekly and manual install checks leave tags unchanged.
 
 Verify a downloaded archive against the signed checksums and GitHub provenance.
 Replace the example version and target with the selected release.

@@ -33,7 +33,13 @@ pub(crate) mod service;
 
 #[doc(hidden)]
 #[cfg(feature = "sparkles-tls")]
-pub use sparkles_tls::fallback_roots;
+pub use sparkles_tls::{fallback_der, fallback_roots};
+
+#[doc(hidden)]
+#[cfg(not(feature = "sparkles-tls"))]
+pub fn fallback_der() -> impl Iterator<Item = &'static [u8]> {
+    std::iter::empty()
+}
 
 #[doc(hidden)]
 #[cfg(not(feature = "sparkles-tls"))]
@@ -1040,7 +1046,6 @@ impl OutboundPolicy {
     ) -> reqwest::Result<reqwest::blocking::Client> {
         let redirect = self.redirect_policy(failed, redirected.clone(), false);
         let mut b = reqwest::blocking::Client::builder()
-            .tls_certs_merge(fallback_roots())
             .connect_timeout(self.connect_timeout)
             .timeout(self.timeout)
             .redirect(redirect)
@@ -1056,6 +1061,12 @@ impl OutboundPolicy {
                 deadline,
             }))
             .user_agent(concat!("sparkles/", env!("CARGO_PKG_VERSION")));
+        #[cfg(feature = "sparkles-tls")]
+        if !self.tls.is_custom()
+            && let Some(config) = sparkles_tls::fallback_config()
+        {
+            b = b.tls_backend_preconfigured(config.clone());
+        }
         if let Some(pem) = &self.tls.extra_roots_pem {
             b = b.tls_certs_merge(reqwest::Certificate::from_pem_bundle(pem)?);
         }
@@ -1124,7 +1135,6 @@ impl OutboundPolicy {
     ) -> crate::Result<reqwest::Client> {
         let redirected = Arc::new(AtomicBool::new(false));
         let mut builder = reqwest::Client::builder()
-            .tls_certs_merge(fallback_roots())
             .connect_timeout(self.connect_timeout)
             .redirect(self.redirect_policy(failed, redirected.clone(), authenticated))
             .no_proxy()
@@ -1145,6 +1155,12 @@ impl OutboundPolicy {
         let build_error = |e: reqwest::Error| {
             crate::Error::Invalid(hidden(url, "the HTTP client could not be built", &e))
         };
+        #[cfg(feature = "sparkles-tls")]
+        if !self.tls.is_custom()
+            && let Some(config) = sparkles_tls::fallback_config()
+        {
+            builder = builder.tls_backend_preconfigured(config.clone());
+        }
         if let Some(pem) = &self.tls.extra_roots_pem {
             builder = builder
                 .tls_certs_merge(reqwest::Certificate::from_pem_bundle(pem).map_err(build_error)?);

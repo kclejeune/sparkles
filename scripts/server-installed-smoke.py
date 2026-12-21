@@ -83,6 +83,12 @@ class Runtime(Queries):
         # No image is built and no runtime packages or libraries are installed.
         artifact.require(all(value > 0 for value in self.user),
                          "installed smoke requires a non-root host UID and GID")
+        # Exercise all three OTLP HTTP exporters on the minimal images without
+        # configuring private CA paths or sending telemetry outside the container.
+        minimal = self.image in (artifact.IMAGES["runtimes"]["debian11"], artifact.IMAGES["runtimes"]["alpine"])
+        trust = (["--tmpfs", "/etc/ssl:ro,nosuid,nodev",
+                  "--env", "OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:1",
+                  "--env", "OTEL_EXPORTER_OTLP_TIMEOUT=100"] if minimal else [])
         # Even a timed-out create may leave the uniquely named container behind.
         self.created = True
         self.docker("create", "--name", self.name, "--pull=never", f"--platform=linux/{self.arch}",
@@ -95,10 +101,11 @@ class Runtime(Queries):
                     "--env", "XDG_CONFIG_HOME=/tmp/config", "--env", "XDG_CACHE_HOME=/tmp/cache",
                     "--env", "XDG_STATE_HOME=/tmp/state", "--env", "SPARKLES_UI_DIR=",
                     "--env", "LD_LIBRARY_PATH=", "--publish", "127.0.0.1::3030",
-                    "--env", "SSL_CERT_FILE=/absent.pem", "--env", "SSL_CERT_DIR=/absent",
+                    *trust,
                     "--entrypoint", "/opt/sparkles/bin/sparkles", self.image,
                     "--memory-profile", "small", "serve", "--data", "/data",
-                    "--host", "0.0.0.0", "--port", "3030", "--allow-open-network")
+                    "--host", "0.0.0.0", "--port", "3030", "--allow-open-network",
+                    *(["--otel", "--otel-logs"] if minimal else []))
         self.docker("start", self.name)
         address = self.docker("port", self.name, "3030/tcp").stdout.strip()
         artifact.require(address.startswith("127.0.0.1:") and address.count("\n") == 0,
@@ -160,8 +167,7 @@ class Native(Queries):
 
     def __init__(self, binary, data, logs):
         self.exe, self.data, self.logs = binary, data, logs
-        self.env = dict(os.environ, RUST_LOG="info", NO_COLOR="1", SPARKLES_UI_DIR="",
-                        SSL_CERT_FILE=str(data / "missing.pem"), SSL_CERT_DIR=str(data / "missing"))
+        self.env = dict(os.environ, RUST_LOG="info", NO_COLOR="1", SPARKLES_UI_DIR="")
         self.child = None
 
     def binary(self, *args):

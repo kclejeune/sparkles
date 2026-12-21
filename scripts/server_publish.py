@@ -29,15 +29,17 @@ def tags(version, suffix, git_tags):
     return result
 
 
+def index_digest(raw, digests):
+    manifests = json.loads(raw).get("manifests", [])
+    if len(manifests) != 2 or any(m["platform"]["os"] != "linux" for m in manifests) or {
+            m["platform"]["architecture"]: m["digest"] for m in manifests} != digests:
+        raise ValueError("published index differs from the tested manifests")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
 def publish(repo, version, suffix, directory):
-    names = tags(version, suffix, run("git", "tag", "--list", "v*").splitlines())
-    reference = f"{repo}:{names[0]}"
-    existing = subprocess.run(["skopeo", "inspect", "--raw", "docker://" + reference],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    if existing.returncode == 0:
-        raise ValueError(f"refusing to replace {reference}")
-    if not re.search("manifest unknown|name unknown", existing.stderr, re.I):
-        raise RuntimeError(existing.stderr)
+    """Publish only the immutable tag, or reuse the exact tested pair after interruption."""
+    reference = f"{repo}:{tags(version, suffix, [])[0]}"
     sources = {arch: f"oci-archive:{directory}/image-{arch}{suffix}.tar" for arch in ("amd64", "arm64")}
     digests = {}
     for arch, source in sources.items():
@@ -48,31 +50,57 @@ def publish(repo, version, suffix, directory):
         if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
             raise ValueError("invalid image digest")
         digests[arch] = digest
+    inspect = ["skopeo", "inspect", "--raw", "docker://" + reference]
+    existing = subprocess.run(inspect, capture_output=True)
+    if existing.returncode == 0:
+        return index_digest(existing.stdout, digests)
+    message = existing.stderr.decode(errors="replace")
+    if not re.search("manifest unknown|name unknown", message, re.I):
+        raise RuntimeError(message)
     for arch, source in sources.items():
         subprocess.run(["skopeo", "copy", "--preserve-digests", source,
                         f"docker://{repo}@{digests[arch]}"], check=True)
     subprocess.run(["docker", "buildx", "imagetools", "create", "-t", reference,
                     *(f"{repo}@{digest}" for digest in digests.values())], check=True)
+    return index_digest(subprocess.check_output(inspect), digests)
+
+
+def promote(repo, version, suffix, tested):
+    """Promote exactly the index verified and run by both native smoke jobs."""
+    published = run("gh", "api", "--paginate", "repos/{owner}/{repo}/releases", "--jq",
+                    ".[] | select(.draft == false and .prerelease == false) | .tag_name").splitlines()
+    if f"v{version}" not in published:
+        raise ValueError("release is not public")
+    immutable, *rolling = tags(version, suffix, published)
+    reference = f"{repo}:{immutable}"
+    matches = [line.split() for line in tested.read_text().splitlines() if line.startswith(reference + " ")]
+    if len(matches) != 1 or len(matches[0]) != 2 or not re.fullmatch(r"sha256:[a-f0-9]{64}", matches[0][1]):
+        raise ValueError("expected one tested index digest")
+    digest = matches[0][1]
     raw = subprocess.check_output(["skopeo", "inspect", "--raw", "docker://" + reference])
-    manifests = json.loads(raw)["manifests"]
-    if len(manifests) != 2 or any(m["platform"]["os"] != "linux" for m in manifests) or {
-            m["platform"]["architecture"]: m["digest"] for m in manifests} != digests:
-        raise ValueError("published index differs from the tested manifests")
-    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-    for name in names[1:]:
+    if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("version tag changed after verification")
+    for name in rolling:
         subprocess.run(["docker", "buildx", "imagetools", "create", "-t", f"{repo}:{name}",
                         f"{repo}@{digest}"], check=True)
-    return digest
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo")
     parser.add_argument("version")
-    parser.add_argument("directory", type=Path)
-    parser.add_argument("output", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--publish", type=Path, metavar="IMAGE_DIR")
+    mode.add_argument("--promote", type=Path, metavar="TESTED_INDEXES")
     parser.add_argument("--ocr", action="store_true")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    digest = publish(args.repo, args.version, "-ocr" if args.ocr else "", args.directory)
-    with args.output.open("a") as stream:
-        print(f"digest={digest}", file=stream)
+    suffix = "-ocr" if args.ocr else ""
+    if args.promote:
+        promote(args.repo, args.version, suffix, args.promote)
+    else:
+        if not args.output:
+            parser.error("--publish requires --output")
+        digest = publish(args.repo, args.version, suffix, args.publish)
+        with args.output.open("a") as stream:
+            print(f"digest={digest}", file=stream)

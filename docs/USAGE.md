@@ -49,10 +49,8 @@ and [architecture](ARCHITECTURE.md) for the engine design.
 
 Linux is the primary production server platform. The CLI also supports macOS for
 local administration, imports, queries and encrypted backup operations.
-A Linux host needs the system CA certificates, the `ca-certificates` package on Debian,
-Ubuntu and Rocky Linux. The built-in HTTP client loads them when it starts, even for a
-loopback command such as `sparkles ping`, and minimal container images often leave them
-out.
+Linux HTTP clients use the system CA store when available. The server and CLI
+also start on [minimal images without a CA store](#images-and-variants).
 
 ```sh
 sparkles serve --data ./data --port 3030   # UI at http://localhost:3030/ui/
@@ -8314,7 +8312,8 @@ The build runs in stages. It first builds the formatter's WebAssembly module wit
 wasm-bindgen CLI of the version that `Cargo.lock` pins, and then the UI with that module,
 as `mise run ui:wasm` and `mise run ui:build` do. Then
 `cargo build --release --locked -p sparkles-server` embeds the UI into the binary with the
-default features. Node and pnpm are the versions that `mise.toml` pins. Rust and wasm-bindgen match the repository pins. The runtime image is Debian bookworm slim with CA certificates, for outbound
+default features. Node, pnpm, Rust and wasm-bindgen match the repository pins.
+The runtime image uses Debian bookworm slim with CA certificates for outbound
 HTTPS to SERVICE endpoints, OIDC providers, S3 and embedding providers. The server runs
 in it as the unprivileged user `sparkles` (uid and gid 10001). The image is about 185 MB,
 or 64 MB compressed, of which the binary takes 89 MB. The workspace's release profile
@@ -8337,9 +8336,13 @@ them.
 [Release builds](DEVELOPMENT.md#server-artifact-candidates) use the audited GNU
 binary for each Linux architecture. Both the standard and OCR images include
 CA certificates. On Linux, the server and CLI use bundled Mozilla roots for
-HTTP when no native certificates load, including when `SSL_CERT_FILE` and
-`SSL_CERT_DIR` point to empty or missing paths. To restrict trust to a private
-CA, supply a nonempty valid trust store. An empty file does not disable HTTPS.
+HTTP, including OTLP HTTP and S3, when the default system store is absent or empty.
+Restart the process after installing a system store to refresh that choice.
+
+Setting `SSL_CERT_FILE` or `SSL_CERT_DIR` disables the bundled fallback. Client
+construction fails if the configured paths supply no usable roots. Extra PEM
+roots for outbound requests and a replica's `ca_file` also suppress the fallback.
+They supplement the native store when one exists.
 
 The `Dockerfile` builds two images. The default target is the image described above. The
 `ocr` target builds the server with the `pdf-ocr` feature and adds PDFium and ONNX

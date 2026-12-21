@@ -81,7 +81,6 @@ pub fn build_client(
 ) -> Result<reqwest::Client> {
     validate_primary_url(&spec.primary, spec.allow_http)?;
     let mut builder = reqwest::Client::builder()
-        .tls_certs_merge(sparkles::outbound::fallback_roots())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(
@@ -105,6 +104,8 @@ pub fn build_client(
         let cert = reqwest::Certificate::from_pem(&pem)
             .with_context(|| format!("parsing replication CA {}", ca_path.display()))?;
         builder = builder.add_root_certificate(cert);
+    } else {
+        builder = builder.tls_certs_merge(sparkles::outbound::fallback_roots());
     }
 
     if let (Some(cert_path), Some(key_path)) = (&spec.client_cert_file, &spec.client_key_file) {

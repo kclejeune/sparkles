@@ -6619,7 +6619,9 @@ name = "sparkles-tls"
 version = "0.1.0"
 dependencies = [
  "reqwest",
+ "rustls",
  "rustls-native-certs",
+ "tempfile",
  "webpki-root-certs",
 ]
 

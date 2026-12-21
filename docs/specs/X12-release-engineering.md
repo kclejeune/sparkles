@@ -646,18 +646,23 @@ meet the glibc 2.28 floor and musl binaries must be static. The native Windows j
 runs storage, catalog and backup tests before packaging. Its restart test exercises
 recovery after process termination. The other platforms check graceful shutdown.
 
-The server and CLI use bundled Mozilla certificates when their Unix HTTP verifier
-finds no native roots. Bare Debian and Alpine run the installed smoke without a
-donor bundle. Configured trust stores and caller-supplied Rust client builders retain
-their own policy.
+The server and CLI use bundled Mozilla certificates when the default Unix CA
+store is absent or empty. This includes OTLP HTTP and S3. Outbound clients reuse
+parsed trust anchors. Explicit `SSL_CERT_FILE` or `SSL_CERT_DIR` settings disable
+fallback, even when the paths are unreadable or contain no usable certificates.
+Outbound `extra_roots_pem` and replication `ca_file` also skip the bundle.
+Caller-supplied Rust client builders retain their own policy. The Debian and
+Alpine install tests hide the system store without configuring private paths.
 
 The release workflow checks the tag, source branch, manifest versions and changelog.
 Publication requires the server release environment and repository configuration
 in [Development](../DEVELOPMENT.md#server-artifact-candidates). Docker Hub is primary
 under the configured repository name. GHCR mirrors both variants and hosts the OCI
 chart. Both images reuse the audited GNU archive. GitHub signs SLSA provenance for
-the release files and image indexes. A maintainer publishes the draft. The installed
-workflow verifies the release again after publication and weekly.
+the release files and image indexes. Retries accept a version tag only if both
+native manifest digests match the tested images. A maintainer publishes the draft.
+Both architectures verify and run the public images by digest before the publisher
+moves rolling tags. Weekly checks repeat the installed tests without moving tags.
 
 Hosted acceptance of the expanded matrix and the first registry publication remain
 under item 59. Binding publication remains under item 58. The workflows do not add

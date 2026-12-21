@@ -99,6 +99,61 @@ fn protocol(signal: &str) -> anyhow::Result<Protocol> {
     }
 }
 
+/// Keep the SDK's client unless the platform has no CA store. When injecting
+/// a client, reproduce the SDK's timeout precedence and build its blocking
+/// runtime on a separate thread so startup also works inside Tokio.
+fn http_exporter<T: opentelemetry_otlp::WithHttpConfig>(
+    exporter: T,
+    signal_timeout: &str,
+) -> anyhow::Result<T> {
+    use opentelemetry_otlp::{OTEL_EXPORTER_OTLP_TIMEOUT, OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT};
+    let roots = sparkles::outbound::fallback_roots().collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Ok(exporter);
+    }
+    let timeout = [signal_timeout, OTEL_EXPORTER_OTLP_TIMEOUT]
+        .into_iter()
+        .find_map(|key| env(key)?.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(OTEL_EXPORTER_OTLP_TIMEOUT_DEFAULT);
+    let http = std::thread::Builder::new()
+        .spawn(move || {
+            reqwest::blocking::Client::builder()
+                .tls_certs_merge(roots)
+                .timeout(timeout)
+                .build()
+        })?
+        .join()
+        .map_err(|_| anyhow::anyhow!("OTLP HTTP client initialization panicked"))??;
+    Ok(exporter.with_http_client(http))
+}
+
+#[test]
+fn http_exporters_use_default_trust() {
+    use opentelemetry_otlp::*;
+    http_exporter(
+        SpanExporter::builder().with_http(),
+        OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    http_exporter(
+        MetricExporter::builder().with_http(),
+        OTEL_EXPORTER_OTLP_METRICS_TIMEOUT,
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    http_exporter(
+        LogExporter::builder().with_http(),
+        OTEL_EXPORTER_OTLP_LOGS_TIMEOUT,
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+}
+
 fn host_name() -> Option<String> {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
@@ -192,7 +247,11 @@ impl Providers {
             let _rt = build(protos.0);
             let e = match protos.0 {
                 Protocol::Grpc => SpanExporter::builder().with_tonic().build()?,
-                Protocol::HttpProtobuf => SpanExporter::builder().with_http().build()?,
+                Protocol::HttpProtobuf => http_exporter(
+                    SpanExporter::builder().with_http(),
+                    opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+                )?
+                .build()?,
             };
             Some(
                 SdkTracerProvider::builder()
@@ -207,7 +266,11 @@ impl Providers {
             let _rt = build(protos.1);
             let e = match protos.1 {
                 Protocol::Grpc => MetricExporter::builder().with_tonic().build()?,
-                Protocol::HttpProtobuf => MetricExporter::builder().with_http().build()?,
+                Protocol::HttpProtobuf => http_exporter(
+                    MetricExporter::builder().with_http(),
+                    opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_TIMEOUT,
+                )?
+                .build()?,
             };
             Some(
                 meter_provider_builder(settings.metrics_max_datasets)
@@ -222,7 +285,11 @@ impl Providers {
             let _rt = build(protos.2);
             let e = match protos.2 {
                 Protocol::Grpc => LogExporter::builder().with_tonic().build()?,
-                Protocol::HttpProtobuf => LogExporter::builder().with_http().build()?,
+                Protocol::HttpProtobuf => http_exporter(
+                    LogExporter::builder().with_http(),
+                    opentelemetry_otlp::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT,
+                )?
+                .build()?,
             };
             Some(
                 SdkLoggerProvider::builder()

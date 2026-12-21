@@ -1,7 +1,9 @@
 name: Installed server release
 on:
-  release:
-    types: [published]
+  workflow_call:
+    outputs:
+      version:
+        value: ${{ jobs.select.outputs.version }}
   schedule:
     - cron: '35 7 * * 3'
   workflow_dispatch:
@@ -85,12 +87,23 @@ jobs:
         env:
           HUB: ${{ vars.DOCKERHUB_IMAGE }}
         run: |
+          sudo apt-get update && sudo apt-get install -y skopeo
           for registry in "docker.io/$HUB" "ghcr.io/$GITHUB_REPOSITORY"; do
             for suffix in '' -ocr; do
-              ref="$registry:$VERSION$suffix"
+              tag="$registry:$VERSION$suffix"
+              digest="sha256:$(skopeo inspect --raw "docker://$tag" | sha256sum | cut -d' ' -f1)"
+              ref="$registry@$digest"
               gh attestation verify "oci://$ref" --repo "$GITHUB_REPOSITORY" \
                 --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-digest "$(git rev-parse HEAD)"
               docker pull "$ref"
               python scripts/server_image.py "$ref" "$VERSION" ${suffix:+--ocr}
+              echo "$tag $digest" >> indexes.txt
             done
           done
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'release' && startsWith(matrix.runtime, 'rocky')
+        with:
+          name: tested-indexes-${{ matrix.runtime }}
+          path: indexes.txt
+          if-no-files-found: error
+          overwrite: true
