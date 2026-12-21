@@ -580,8 +580,8 @@ pub(super) fn is_blocking(json: &str) -> bool {
 
 pub(super) fn config(mode: GuardMode, baseline: BaselinePolicy, shapes: &str) -> ValidationConfig {
     ValidationConfig {
-        format: guard::CONFIG_FORMAT,
-        language: Some(sparkles_core::guard::GuardLanguage::Shacl),
+        format: 2,
+        language: None,
         mode,
         shapes: ShapesSource {
             inline: Some(shapes.to_string()),

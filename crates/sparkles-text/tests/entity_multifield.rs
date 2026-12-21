@@ -1528,7 +1528,6 @@ fn dictionary_init_retry_and_fingerprint_verification_on_reopen() {
     // 2. Install dictionary v1 and retry create on the SAME directory -> succeeds!
     let src1 = dict_dir.path().join("src1.txt");
     std::fs::write(&src1, "研究 100\n生命 100\n").unwrap();
-    #[allow(deprecated)]
     let bytes1 = compile(&src1, Layout::Frequency).unwrap();
     install("zh-dict", &bytes1).unwrap();
 
@@ -1555,7 +1554,6 @@ fn dictionary_init_retry_and_fingerprint_verification_on_reopen() {
     // 3. Replace installed dictionary with v2 -> reopen refuses mixed analysis!
     let src2 = dict_dir.path().join("src2.txt");
     std::fs::write(&src2, "研究 100\n生命 100\n科学 500\n").unwrap();
-    #[allow(deprecated)]
     let bytes2 = compile(&src2, Layout::Frequency).unwrap();
     install("zh-dict", &bytes2).unwrap();
 

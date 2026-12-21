@@ -1434,7 +1434,6 @@ impl<'a> Env<'a> {
                     .into_iter()
                     .chain(opts.timeout.map(|t| Instant::now() + t))
                     .min(),
-                #[allow(deprecated)]
                 cancellation: crate::merge_cancellation(
                     opts.cancel.as_ref(),
                     opts.cancellation.as_ref(),

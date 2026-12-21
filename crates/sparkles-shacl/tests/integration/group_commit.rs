@@ -37,8 +37,8 @@ fn options() -> StoreOptions {
 
 fn cfg(shapes: ShapesSource) -> ValidationConfig {
     ValidationConfig {
-        format: guard::CONFIG_FORMAT,
-        language: Some(sparkles_core::guard::GuardLanguage::Shacl),
+        format: 1,
+        language: None,
         mode: GuardMode::Reject,
         shapes,
         data_graph: DataGraphSel::Named("default".into()),

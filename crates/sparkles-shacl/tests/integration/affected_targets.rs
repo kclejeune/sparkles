@@ -307,8 +307,8 @@ fn a_strict_write_guard_rejects_a_property_function_downstream_violation() {
     };
     let store = list_store();
     let config = ValidationConfig {
-        format: guard::CONFIG_FORMAT,
-        language: Some(sparkles_core::guard::GuardLanguage::Shacl),
+        format: 2,
+        language: None,
         mode: GuardMode::Reject,
         shapes: ShapesSource {
             inline: Some(LIST_QUERY_SHAPES.into()),

@@ -893,42 +893,276 @@ pub(crate) enum PayloadFormat {
     Malformed(String),
 }
 
-/// Parses the leading `"format"` integer of a Tantivy commit payload
-/// (`{"format":3,"kind":"entity","fields":N}`).
+/// Structurally parses the top-level `"format"` member of a JSON commit payload without
+/// failing open on malformed JSON, nested keys, negative numbers, or integers wider than
+/// `u32::MAX`.
 #[cfg(any(feature = "text", test))]
 pub(crate) fn parse_payload_format(payload: &str) -> PayloadFormat {
-    let s = payload.trim();
-    let Some(rest) = s.strip_prefix('{').and_then(|r| r.strip_suffix('}')) else {
-        return PayloadFormat::Malformed("commit payload is not a JSON object".into());
-    };
-    let rest = rest.trim_start();
-    let Some(after_key) = rest.strip_prefix("\"format\"") else {
-        return PayloadFormat::Absent;
-    };
-    let Some(after_colon) = after_key.trim_start().strip_prefix(':') else {
-        return PayloadFormat::Malformed("expected ':' after 'format'".into());
-    };
-    let after_colon = after_colon.trim_start();
-    let digits_len = after_colon
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    if digits_len == 0 {
-        return PayloadFormat::Malformed(
-            "commit payload 'format' must be a non-negative integer".into(),
-        );
+    struct Json<'a> {
+        bytes: &'a [u8],
+        pos: usize,
     }
-    let raw = &after_colon[..digits_len];
-    let tail = after_colon[digits_len..].trim_start();
-    if !tail.is_empty() && !tail.starts_with(',') {
-        return PayloadFormat::Malformed(format!(
-            "commit payload 'format' must be a non-negative integer, got {raw:?}"
-        ));
+
+    impl<'a> Json<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn expect(&mut self, ch: u8) -> std::result::Result<(), String> {
+            if self.peek() == Some(ch) {
+                self.pos += 1;
+                Ok(())
+            } else {
+                Err(format!("expected '{}' at byte {}", ch as char, self.pos))
+            }
+        }
+
+        fn parse_string(&mut self) -> std::result::Result<String, String> {
+            self.expect(b'"')?;
+            let mut out = String::new();
+            while let Some(&b) = self.bytes.get(self.pos) {
+                self.pos += 1;
+                match b {
+                    b'"' => return Ok(out),
+                    b'\\' => {
+                        let Some(&esc) = self.bytes.get(self.pos) else {
+                            return Err("unterminated escape in JSON string".into());
+                        };
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000C}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                if self.pos + 4 > self.bytes.len() {
+                                    return Err("truncated \\u escape".into());
+                                }
+                                let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                                    .map_err(|_| "invalid \\u escape".to_owned())?;
+                                let code = u32::from_str_radix(hex, 16)
+                                    .map_err(|_| "invalid hex in \\u escape".to_owned())?;
+                                self.pos += 4;
+                                if let Some(c) = char::from_u32(code) {
+                                    out.push(c);
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
+                            }
+                            _ => return Err(format!("invalid escape '\\{}'", esc as char)),
+                        }
+                    }
+                    0x00..=0x1F => return Err("unescaped control character in JSON string".into()),
+                    _ => {
+                        // Back up one byte and decode full UTF-8 char
+                        let start = self.pos - 1;
+                        let rest = std::str::from_utf8(&self.bytes[start..])
+                            .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
+                        let ch = rest.chars().next().unwrap();
+                        out.push(ch);
+                        self.pos = start + ch.len_utf8();
+                    }
+                }
+            }
+            Err("unterminated JSON string".into())
+        }
+
+        fn parse_number_token(&mut self) -> std::result::Result<&'a str, String> {
+            let start = self.pos;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b'0') => self.pos += 1,
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return Err(format!("invalid JSON number at byte {start}")),
+            }
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                let frac_start = self.pos;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+                if self.pos == frac_start {
+                    return Err("missing digits after decimal point".into());
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                let exp_start = self.pos;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+                if self.pos == exp_start {
+                    return Err("missing exponent digits".into());
+                }
+            }
+            Ok(std::str::from_utf8(&self.bytes[start..self.pos]).unwrap())
+        }
+
+        fn skip_value(&mut self, depth: usize) -> std::result::Result<(), String> {
+            if depth > 64 {
+                return Err("JSON nesting depth exceeded".into());
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b'"') => {
+                    self.parse_string()?;
+                    Ok(())
+                }
+                Some(b'{') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    loop {
+                        self.skip_ws();
+                        self.parse_string()?;
+                        self.skip_ws();
+                        self.expect(b':')?;
+                        self.skip_value(depth + 1)?;
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err("expected ',' or '}' in JSON object".into()),
+                        }
+                    }
+                }
+                Some(b'[') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    loop {
+                        self.skip_value(depth + 1)?;
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => {
+                                self.pos += 1;
+                                return Ok(());
+                            }
+                            _ => return Err("expected ',' or ']' in JSON array".into()),
+                        }
+                    }
+                }
+                Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
+                    self.pos += 4;
+                    Ok(())
+                }
+                Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
+                    self.pos += 5;
+                    Ok(())
+                }
+                Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
+                    self.pos += 4;
+                    Ok(())
+                }
+                Some(b'-' | b'0'..=b'9') => {
+                    self.parse_number_token()?;
+                    Ok(())
+                }
+                _ => Err(format!("unexpected token at byte {}", self.pos)),
+            }
+        }
     }
-    match raw.parse::<u32>() {
-        Ok(v) => PayloadFormat::Version(v),
-        Err(_) => PayloadFormat::OutOfRange(raw.to_owned()),
+
+    let mut j = Json {
+        bytes: payload.as_bytes(),
+        pos: 0,
+    };
+    j.skip_ws();
+    if let Err(e) = j.expect(b'{') {
+        return PayloadFormat::Malformed(format!("commit payload is not a JSON object: {e}"));
     }
+    j.skip_ws();
+    let mut found: Option<PayloadFormat> = None;
+    if j.peek() != Some(b'}') {
+        loop {
+            j.skip_ws();
+            let key = match j.parse_string() {
+                Ok(k) => k,
+                Err(e) => return PayloadFormat::Malformed(e),
+            };
+            j.skip_ws();
+            if let Err(e) = j.expect(b':') {
+                return PayloadFormat::Malformed(e);
+            }
+            j.skip_ws();
+            if key == "format" {
+                if found.is_some() {
+                    return PayloadFormat::Malformed(
+                        "duplicate top-level 'format' field in commit payload".into(),
+                    );
+                }
+                let raw = match j.parse_number_token() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return PayloadFormat::Malformed(
+                            "commit payload 'format' must be a non-negative integer".into(),
+                        );
+                    }
+                };
+                if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return PayloadFormat::Malformed(format!(
+                        "commit payload 'format' must be a non-negative integer, got {raw:?}"
+                    ));
+                }
+                found = Some(match raw.parse::<u32>() {
+                    Ok(v) => PayloadFormat::Version(v),
+                    Err(_) => PayloadFormat::OutOfRange(raw.to_owned()),
+                });
+            } else if let Err(e) = j.skip_value(1) {
+                return PayloadFormat::Malformed(e);
+            }
+            j.skip_ws();
+            match j.peek() {
+                Some(b',') => j.pos += 1,
+                Some(b'}') => break,
+                _ => {
+                    return PayloadFormat::Malformed(
+                        "expected ',' or '}' in commit payload JSON".into(),
+                    );
+                }
+            }
+        }
+    }
+    j.pos += 1; // consume '}'
+    j.skip_ws();
+    if j.pos != j.bytes.len() {
+        return PayloadFormat::Malformed("trailing bytes after commit payload JSON object".into());
+    }
+    found.unwrap_or(PayloadFormat::Absent)
 }
 
 // -------------------------------------------------- lossless raw fields encoding --
@@ -4009,6 +4243,18 @@ mod tests {
             PayloadFormat::Version(3)
         );
         assert_eq!(
+            parse_payload_format(r#"{"kind":"entity","format":3}"#),
+            PayloadFormat::Version(3)
+        );
+        assert_eq!(
+            parse_payload_format(r#"{"nested":{"format":99},"format":3}"#),
+            PayloadFormat::Version(3)
+        );
+        assert_eq!(
+            parse_payload_format(r#"{"note":"\"format\":99","seq":1}"#),
+            PayloadFormat::Absent
+        );
+        assert_eq!(
             parse_payload_format(r#"{"format":2,"seq":42}"#),
             PayloadFormat::Version(2)
         );
@@ -4022,6 +4268,14 @@ mod tests {
             PayloadFormat::Malformed(_)
         ));
         assert!(matches!(
+            parse_payload_format(r#"{"format":03}"#),
+            PayloadFormat::Malformed(_)
+        ));
+        assert!(matches!(
+            parse_payload_format(r#"{"format":3,garbage}"#),
+            PayloadFormat::Malformed(_)
+        ));
+        assert!(matches!(
             parse_payload_format(r#"{"format":"3"}"#),
             PayloadFormat::Malformed(_)
         ));
@@ -4031,6 +4285,10 @@ mod tests {
         ));
         assert!(matches!(
             parse_payload_format(r#"not json"#),
+            PayloadFormat::Malformed(_)
+        ));
+        assert!(matches!(
+            parse_payload_format(r#"{"format":3,"format":99}"#),
             PayloadFormat::Malformed(_)
         ));
         assert!(matches!(

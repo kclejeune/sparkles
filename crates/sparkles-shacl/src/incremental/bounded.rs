@@ -59,7 +59,6 @@ impl<'a> Work<'a> {
     }
 }
 
-#[allow(deprecated)]
 pub(super) fn check_controls(opts: &ValidateOptions, deadline: Option<Instant>) -> Result<()> {
     if let Some(c) =
         crate::validate::merge_cancellation(opts.cancel.as_ref(), opts.cancellation.as_ref())

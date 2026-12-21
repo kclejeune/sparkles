@@ -99,7 +99,6 @@ pub enum Layout {
     /// mecab-ko-dic, for `ko-dict`
     KoDic = 2,
     /// a word list with frequencies, for legacy `zh-dict`
-    #[deprecated(note = "use Layout::SmartCn for zh-dict")]
     Frequency = 3,
     /// Lucene's SmartChineseAnalyzer word + bigram dictionary, for `zh-dict`
     SmartCn = 4,
@@ -113,14 +112,13 @@ impl Layout {
         match name {
             "ja-dict" => Some(Layout::Ipadic),
             "ko-dict" => Some(Layout::KoDic),
-            "zh-dict" => Some(Layout::SmartCn),
+            "zh-dict" => Some(Layout::Frequency),
             _ => None,
         }
     }
 
     /// Whether a compiled dictionary with this layout can serve analyzer `name`.
     /// `zh-dict` accepts both [`Layout::SmartCn`] and [`Layout::Frequency`].
-    #[allow(deprecated)]
     pub fn matches_name(self, name: &str) -> bool {
         match name {
             "ja-dict" | "ja-dict-normal" | "ja-dict-extended" => self == Layout::Ipadic,
@@ -130,7 +128,6 @@ impl Layout {
         }
     }
 
-    #[allow(deprecated)]
     fn from_u8(b: u8) -> Option<Layout> {
         match b {
             1 => Some(Layout::Ipadic),
@@ -335,7 +332,6 @@ fn entry_of(
             };
             (strings.id(left_pos), base, parts)
         }
-        #[allow(deprecated)]
         Layout::Frequency | Layout::SmartCn => (NONE, NONE, NONE),
     };
     Ok(Entry {
@@ -625,7 +621,6 @@ pub fn compile(source: &Path, layout: Layout) -> Result<Vec<u8>> {
         return Ok(out);
     }
     let parts = match layout {
-        #[allow(deprecated)]
         Layout::Frequency => parse_frequency(source)?,
         _ => parse_mecab(source, layout)?,
     };
@@ -784,6 +779,9 @@ pub struct Dictionary {
     data: Arc<DictData>,
     mode: JapaneseMode,
     user: Option<Arc<UserDictionary>>,
+    /// When true, reproduce pre-upgrade v1 scalar-aligned unknown runs and scalar-category
+    /// search-mode penalties (matching pre-upgrade v1 immutable snapshot pins).
+    legacy_morph_v1: bool,
     /// the SHA-256 of the compiled `.sdict` file bytes, hex
     pub sha256: String,
 }
@@ -884,6 +882,7 @@ impl Dictionary {
                 data,
                 mode: JapaneseMode::Search,
                 user: None,
+                legacy_morph_v1: false,
                 sha256,
             });
         }
@@ -1007,6 +1006,7 @@ impl Dictionary {
             data,
             mode: JapaneseMode::Search,
             user: None,
+            legacy_morph_v1: false,
             sha256: raw_sha256,
         })
     }
@@ -1020,6 +1020,9 @@ impl Dictionary {
     /// Unlike [`Self::sha256`] (the raw `.sdict` file digest), this changes whenever
     /// indexed token streams change.
     pub fn fingerprint(&self) -> String {
+        if self.legacy_morph_v1 {
+            return self.data.sha256.clone();
+        }
         effective_fingerprint(
             self.data.layout,
             &self.data.sha256,
@@ -1028,16 +1031,27 @@ impl Dictionary {
         )
     }
 
-    /// Legacy v1 morphological mode has been removed; always returns `false`.
-    #[deprecated(note = "legacy_morph_v1 compatibility has been removed")]
-    pub fn matches_legacy_morph_v1(&self, _recorded: Option<&str>) -> bool {
-        false
+    /// Whether `recorded` matches the pre-upgrade v1 index digest (raw `.sdict` SHA-256
+    /// with no user dictionary and Kuromoji search mode) for this `Ipadic` or `KoDic`
+    /// dictionary. Used to keep immutable pre-upgrade snapshot pins searchable.
+    pub fn matches_legacy_morph_v1(&self, recorded: Option<&str>) -> bool {
+        matches!(self.data.layout, Layout::Ipadic | Layout::KoDic)
+            && self.mode == JapaneseMode::Search
+            && recorded == Some(self.data.sha256.as_str())
     }
 
-    /// Legacy v1 morphological mode has been removed; returns a normal handle clone.
-    #[deprecated(note = "legacy_morph_v1 compatibility has been removed")]
+    /// Returns a lightweight handle sharing the same compiled tables configured with
+    /// pre-upgrade v1 scalar-aligned unknown runs, scalar-category search-mode penalties,
+    /// and no user dictionary, matching immutable snapshot text pins created before the
+    /// UTF-16 lattice revision.
     pub fn with_legacy_morph_v1(&self) -> Dictionary {
-        self.clone()
+        Dictionary {
+            data: self.data.clone(),
+            mode: JapaneseMode::Search,
+            user: None,
+            legacy_morph_v1: true,
+            sha256: self.data.sha256.clone(),
+        }
     }
 
     /// The Kuromoji segmentation mode (`Search` by default; ignored for non-IPADIC
@@ -1053,6 +1067,7 @@ impl Dictionary {
             data: self.data.clone(),
             mode,
             user: self.user.clone(),
+            legacy_morph_v1: false,
             sha256: self.data.sha256.clone(),
         }
     }
@@ -1079,6 +1094,7 @@ impl Dictionary {
             data: self.data.clone(),
             mode: self.mode,
             user,
+            legacy_morph_v1: false,
             sha256: self.data.sha256.clone(),
         })
     }
@@ -1447,7 +1463,6 @@ fn load_sidecar_user_dict(
     let parsed = match layout {
         Layout::Ipadic => UserDictionary::parse_japanese(&text)?,
         Layout::KoDic => UserDictionary::parse_korean(&text)?,
-        #[allow(deprecated)]
         Layout::Frequency | Layout::SmartCn => None,
     };
     Ok((Some(stamp), parsed.map(Arc::new)))
@@ -1535,6 +1550,7 @@ where
             data,
             mode,
             user,
+            legacy_morph_v1: false,
             sha256,
         });
         detach_matching(
@@ -1728,7 +1744,6 @@ fn tokens(dict: &Dictionary, text: &str) -> Vec<Token> {
                 text,
             );
         }
-        #[allow(deprecated)]
         Layout::Frequency => {}
     }
     use super::standard::{Kind, typed_tokens};

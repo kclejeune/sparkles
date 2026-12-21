@@ -62,9 +62,8 @@ pub enum DictError {
     Io(#[from] std::io::Error),
 }
 
-/// Token length cap shared by the standard and Snowball analyzers, aligned with Lucene's
-/// default `maxTokenLength` (`255`).
-pub const MAX_TOKEN: usize = 255;
+/// Token length cap shared by the standard and Snowball analyzers.
+pub const MAX_TOKEN: usize = 40;
 
 /// A language analyzer: Tantivy's Snowball stemmer for the language, after the stop
 /// words of the language are removed (where Tantivy has a list for it), `porter`, the
@@ -215,8 +214,8 @@ pub enum Analyzer {
     /// splitting of unknown words; feature `text-cjk-dict`)
     #[serde(rename = "ja-dict-extended")]
     JaDictExtended,
-    /// Chinese words found in an installed SmartChineseAnalyzer dictionary (feature
-    /// `text-cjk-dict`)
+    /// Chinese words found in an installed SmartChineseAnalyzer dictionary (or legacy
+    /// word list with frequencies; feature `text-cjk-dict`)
     #[serde(rename = "zh-dict")]
     ZhDict,
     /// Korean words found in an installed mecab-ko-dic dictionary, after Lucene's Nori
@@ -774,11 +773,33 @@ fn lucene_analyzer(a: Analyzer) -> tantivy::tokenizer::TextAnalyzer {
 /// stemmed.
 #[cfg(feature = "text")]
 pub fn normalizer(analyzer: Option<Analyzer>) -> tantivy::tokenizer::TextAnalyzer {
+    #[cfg(feature = "cjk-dict")]
+    let zh_smartcn = analyzer == Some(Analyzer::ZhDict)
+        && dict::load("zh-dict")
+            .ok()
+            .is_some_and(|d| d.layout() == dict::Layout::SmartCn);
+    #[cfg(not(feature = "cjk-dict"))]
+    let zh_smartcn = false;
+    normalizer_for_zh_smartcn(analyzer, zh_smartcn)
+}
+
+/// Like [`normalizer`], but uses the caller's resolved `zh-dict` layout (`zh_smartcn`)
+/// instead of probing the on-disk dictionary directory, so an open index generation keeps
+/// normalizing expanded terms according to its own registered tokenizer even if the file
+/// on disk is replaced.
+#[cfg(feature = "text")]
+pub fn normalizer_for_zh_smartcn(
+    analyzer: Option<Analyzer>,
+    zh_smartcn: bool,
+) -> tantivy::tokenizer::TextAnalyzer {
     use filters::{self as f, MapFilter};
     use lucene_lang as ll;
     use tantivy::tokenizer::{AsciiFoldingFilter, LowerCaser, RawTokenizer, TextAnalyzer};
     fn width(s: &str) -> Option<String> {
         Some(cjk::fold_word(s))
+    }
+    fn width_legacy(s: &str) -> Option<String> {
+        Some(cjk::fold_legacy(s))
     }
     let raw = || TextAnalyzer::builder(RawTokenizer::default()).dynamic();
     let java = || raw().filter_dynamic(MapFilter(f::lowercase));
@@ -787,11 +808,26 @@ pub fn normalizer(analyzer: Option<Analyzer>) -> tantivy::tokenizer::TextAnalyze
             .filter_dynamic(LowerCaser)
             .filter_dynamic(AsciiFoldingFilter)
             .build(),
-        // Nori and SmartChineseAnalyzer fold no widths.
-        Some(Analyzer::KoDict | Analyzer::ZhDict) => java().build(),
+        Some(Analyzer::Cjk) => raw()
+            .filter_dynamic(MapFilter(width_legacy))
+            .filter_dynamic(LowerCaser)
+            .build(),
+        // Nori folds no widths
+        Some(Analyzer::KoDict) => java().build(),
+        Some(Analyzer::ZhDict) => {
+            // Lucene's SmartChineseAnalyzer.normalize applies LowerCaseFilter only (no
+            // width folding), whereas legacy jieba Frequency dictionaries fold widths.
+            if zh_smartcn {
+                java().build()
+            } else {
+                raw()
+                    .filter_dynamic(MapFilter(width))
+                    .filter_dynamic(MapFilter(f::lowercase))
+                    .build()
+            }
+        }
         Some(
-            Analyzer::Cjk
-            | Analyzer::CjkLucene
+            Analyzer::CjkLucene
             | Analyzer::JaDict
             | Analyzer::JaDictNormal
             | Analyzer::JaDictExtended,

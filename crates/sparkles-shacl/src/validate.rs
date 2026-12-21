@@ -45,7 +45,7 @@ pub struct ValidateOptions {
     /// Cancellation sources for this validation.
     pub cancellation: Option<sparkles_core::task::Cancellation>,
     /// Legacy single-flag cancellation source; prefer [`ValidateOptions::cancellation`].
-    #[deprecated(note = "use cancellation instead")]
+    /// Retained until downstream callers migrate in S5.
     pub cancel: Option<Arc<AtomicBool>>,
     /// Stop with [`TooManyResults`] once the report would hold more results than this.
     pub max_results: Option<usize>,
@@ -83,7 +83,6 @@ impl std::fmt::Display for TooManyResults {
 impl std::error::Error for TooManyResults {}
 
 impl Default for ValidateOptions {
-    #[allow(deprecated)]
     fn default() -> Self {
         ValidateOptions {
             data_graph: None,
@@ -131,7 +130,6 @@ pub(crate) struct ValidationControls {
 }
 
 impl ValidationControls {
-    #[allow(deprecated)]
     fn new(opts: &ValidateOptions) -> Self {
         Self {
             deadline: normalize_deadline(opts.deadline, opts.timeout, Instant::now()),

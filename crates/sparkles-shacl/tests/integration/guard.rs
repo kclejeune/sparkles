@@ -19,8 +19,8 @@ const P: &str = "PREFIX ex: <http://ex.org/> ";
 
 fn cfg(mode: GuardMode) -> ValidationConfig {
     ValidationConfig {
-        format: guard::CONFIG_FORMAT,
-        language: Some(sparkles_core::guard::GuardLanguage::Shacl),
+        format: 1,
+        language: None,
         mode,
         shapes: ShapesSource {
             graphs: Some(vec!["urn:shapes".into()]),
@@ -353,21 +353,26 @@ fn configurations_are_written_as_format_2_and_format_1_still_reads() {
         inline: Some(SHAPES.into()),
         ..Default::default()
     };
+    // given as format 1: written as format 2 with the language
     enable(&s, c);
     let j: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join(guard::CONFIG_FILE)).unwrap()).unwrap();
-    assert_eq!(j["format"], guard::CONFIG_FORMAT);
+    assert_eq!(j["format"], 2);
     assert_eq!(j["language"], "shacl");
     drop(s);
-    // Files missing `language` or using retired format 2 are refused cleanly.
-    for bad in [
+    // a format 1 file (an older Sparkles wrote it) installs and rejects as before
+    std::fs::write(
+        root.join(guard::CONFIG_FILE),
         r#"{"format":1,"mode":"reject","shapes":{"file":"validation-shapes.ttl"}}"#,
-        r#"{"format":2,"language":"shacl","mode":"reject","shapes":{"file":"validation-shapes.ttl"}}"#,
-    ] {
-        std::fs::write(root.join(guard::CONFIG_FILE), bad).unwrap();
-        let s = Store::open(&root, StoreOptions::default()).unwrap();
-        assert!(guard::install(&s).is_err(), "{bad}");
-    }
+    )
+    .unwrap();
+    let s = Store::open(&root, StoreOptions::default()).unwrap();
+    let g = guard::install(&s).unwrap().unwrap();
+    assert_eq!((g.config().format, g.config().language), (1, None));
+    assert!(matches!(
+        upd(&s, "INSERT DATA { ex:b a ex:Person }"),
+        Err(Error::Rejected(_))
+    ));
 }
 
 const UNIQUE: &str = r#"

@@ -342,16 +342,36 @@ impl<'a> Lattice<'a> {
                 continue;
             }
             let first = self.cs[pos];
+            if self.d.legacy_morph_v1 && !first.is_char_start {
+                pos += 1;
+                continue;
+            }
             let cat = &self.d.data.categories[first.class as usize];
             if !any_matches || cat.invoke {
-                let mut len = 1;
+                let mut len =
+                    if self.d.legacy_morph_v1 && pos + 1 < n && !self.cs[pos + 1].is_char_start {
+                        2
+                    } else {
+                        1
+                    };
                 if cat.group {
                     while pos + len < n
                         && len < MAX_UNKNOWN
                         && self.cs[pos + len].class == first.class
                         && self.cs[pos + len].punct() == first.punct()
                     {
-                        len += 1;
+                        let step = if self.d.legacy_morph_v1
+                            && pos + len + 1 < n
+                            && !self.cs[pos + len + 1].is_char_start
+                        {
+                            2
+                        } else {
+                            1
+                        };
+                        if len + step > MAX_UNKNOWN {
+                            break;
+                        }
+                        len += step;
                     }
                 }
                 for e in self.unknown(first.class) {
@@ -404,7 +424,15 @@ impl<'a> Lattice<'a> {
             return 0;
         }
         let word = &self.cs[from..end];
-        let all_kanji = word.iter().all(|c| self.d.data.kanji.contains(&c.class));
+        let all_kanji = if self.d.legacy_morph_v1 {
+            // Pre-upgrade v1 stored one category per Unicode scalar (the high surrogate's
+            // category for astral scalars), while measuring length in UTF-16 code units.
+            word.iter()
+                .filter(|c| c.is_char_start)
+                .all(|c| self.d.data.kanji.contains(&c.class))
+        } else {
+            word.iter().all(|c| self.d.data.kanji.contains(&c.class))
+        };
         if all_kanji {
             (len - 2) * 3000
         } else if len > 7 {
@@ -615,10 +643,19 @@ impl<'a> Lattice<'a> {
                 }
             }
             let first = self.cs[pos];
+            if self.d.legacy_morph_v1 && !first.is_char_start {
+                pos += 1;
+                continue;
+            }
             let cat = &self.d.data.categories[first.class as usize];
             if !any_matches || cat.invoke {
                 let mut class = first.class;
-                let mut len = 1;
+                let mut len =
+                    if self.d.legacy_morph_v1 && pos + 1 < n && !self.cs[pos + 1].is_char_start {
+                        2
+                    } else {
+                        1
+                    };
                 if cat.group {
                     let mut script = first.script();
                     let common = |s: u16| s == SCRIPT_COMMON || s == SCRIPT_INHERITED;
@@ -634,7 +671,18 @@ impl<'a> Lattice<'a> {
                             && (ch.java & DIGIT) == (first.java & DIGIT)
                             && self.d.data.categories[ch.class as usize].group
                         {
-                            len += 1;
+                            let step = if self.d.legacy_morph_v1
+                                && pos + len + 1 < n
+                                && !self.cs[pos + len + 1].is_char_start
+                            {
+                                2
+                            } else {
+                                1
+                            };
+                            if len + step > MAX_UNKNOWN {
+                                break;
+                            }
+                            len += step;
                         } else {
                             break;
                         }

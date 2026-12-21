@@ -57,17 +57,14 @@ use std::time::Instant;
 /// A shapes file copied into the database directory.
 pub const SHAPES_FILE: &str = sparkles_core::guard::config::SHACL_SHAPES_FILE;
 
-/// The `format` of a SHACL `validation.json`.
-pub const CONFIG_FORMAT: u32 = 1;
-
-/// Write-time SHACL validation of one dataset (`validation.json`, format 1 with
-/// `"language": "shacl"`).
+/// Write-time SHACL validation of one dataset (`validation.json`, format 2 with
+/// `"language": "shacl"`; format 1 files, without `language`, are read too).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ValidationConfig {
-    #[serde(default = "current_format")]
+    #[serde(default = "one")]
     pub format: u32,
-    /// `shacl`
+    /// format 2: `shacl` (format 1 files have none)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<GuardLanguage>,
     pub mode: GuardMode,
@@ -89,8 +86,8 @@ pub struct ValidationConfig {
     pub updated: Option<String>,
 }
 
-fn current_format() -> u32 {
-    CONFIG_FORMAT
+fn one() -> u32 {
+    1
 }
 fn violation() -> Severity {
     Severity::Violation
@@ -130,19 +127,16 @@ pub struct ShapesSource {
 impl ValidationConfig {
     /// Check the fields (not the shapes).
     pub fn check(&self) -> Result<()> {
-        if self.format != CONFIG_FORMAT {
-            bail!(
-                "unknown validation.json format {} (expected {CONFIG_FORMAT})",
-                self.format
-            );
+        if !(1..=2).contains(&self.format) {
+            bail!("unknown validation.json format {}", self.format);
         }
-        match self.language {
-            Some(GuardLanguage::Shacl) => {}
-            Some(l) => bail!(
+        if let Some(l) = self.language
+            && l != GuardLanguage::Shacl
+        {
+            bail!(
                 "this is a configuration for write-time {} validation, not SHACL",
                 l.title()
-            ),
-            None => bail!("validation.json requires \"language\": \"shacl\""),
+            );
         }
         if !(self.timeout_seconds.is_finite() && self.timeout_seconds > 0.0) {
             bail!("timeoutSeconds must be a positive number");
@@ -1540,7 +1534,7 @@ fn prepare(
     cfg.check()?;
     let (shapes, file_shapes) = load_shapes(&cfg, root, snap)?;
     let loaded = Loaded::new(shapes);
-    cfg.format = CONFIG_FORMAT;
+    cfg.format = 2;
     cfg.language = Some(GuardLanguage::Shacl);
     if establish {
         cfg.updated = Some(sparkles_core::guard::config::now_rfc3339());

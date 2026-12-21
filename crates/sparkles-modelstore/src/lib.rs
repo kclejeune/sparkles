@@ -516,9 +516,9 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
         .map_err(|e| Error::Invalid(format!("{}: {e}", dir.join(MANIFEST).display())))
 }
 
-/// Moved to `sparkles_embed::sentence_transformers_files`. Kept temporarily until
-/// downstream callers migrate out of `sparkles-modelstore`.
-#[deprecated(note = "moved to sparkles_embed::sentence_transformers_files")]
+/// Moved to `sparkles_embed::sentence_transformers_files`. Retained here without
+/// deprecation warning until downstream callers in `sparkles-runtime` and
+/// `sparkles-server` migrate in Lane S5.
 pub fn sentence_transformers_files(path: &str) -> bool {
     let (dir, file) = match path.rsplit_once('/') {
         Some((d, f)) => (Some(d), f),
