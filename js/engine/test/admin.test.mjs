@@ -1771,3 +1771,83 @@ test('fetching ontology reads refuse a manual transaction before writer admissio
     await tx.rollback();
   }
 });
+
+test('algorithm stats read a historical or private snapshot and preserve the head', async (t) => {
+  const ds = t.resource(Dataset.memory());
+  await ds.update('INSERT DATA { <urn:a> <urn:p> <urn:b> }');
+  await ds.algorithms.projections.put('edges', { predicates: ['urn:p'] });
+  const request = { algorithm: 'wcc', projection: 'edges' };
+  const at = (await ds.history.commit()).seq;
+  await ds.snapshots.create('base');
+  await ds.update('INSERT DATA { <urn:b> <urn:p> <urn:c> }');
+  assert.equal((await ds.algorithms.stats(request, { at })).nodes, 2);
+  assert.equal((await ds.algorithms.stats(request, { at: 'snapshot:base' })).nodes, 2);
+  await assert.rejects(ds.algorithms.stats(request, { maxMemoryBytes: 1 }), BudgetExceededError);
+  const tx = await ds.beginTransaction();
+  try {
+    await tx.update('INSERT DATA { <urn:c> <urn:p> <urn:d> }');
+    assert.equal((await tx.algorithmStats(request)).nodes, 4);
+    assert.equal((await ds.algorithms.stats(request)).nodes, 3);
+    await assert.rejects(tx.algorithmStats(request, { at }));
+    await assert.rejects(tx.algorithmStats(request, { maxMemoryBytes: 1 }), BudgetExceededError);
+    await assert.rejects(tx.algorithmStats(request, { timeout: 0 }), QueryTimeoutError);
+    await assert.rejects(tx.algorithmStats(request, { signal: AbortSignal.abort() }));
+    assert.equal((await tx.algorithmStats(request)).nodes, 4);
+  } finally {
+    await tx.rollback();
+  }
+  await assert.rejects(tx.algorithmStats(request), InvalidInputError);
+  assert.equal((await ds.algorithms.stats(request)).nodes, 3);
+});
+
+test('algorithm stats refuse history behind an owned writer', async (t) => {
+  const catalog = t.resource(Catalog.memory());
+  const ds = t.resource(await catalog.create('graph', { kind: 'mem' }));
+  const alias = t.resource(await catalog.get('graph'));
+  const request = { algorithm: 'wcc', projection: { predicates: ['urn:p'] } };
+  await ds.update('INSERT DATA { <urn:a> <urn:p> <urn:b> }');
+  await ds.snapshots.create('base');
+  await ds.update('INSERT DATA { <urn:b> <urn:p> <urn:c> }');
+  const read = async () => {
+    await assert.rejects(
+      ds.algorithms.stats(request, { at: 'snapshot:base', timeout: 500 }),
+      ConflictError,
+    );
+    await assert.rejects(
+      alias.algorithms.stats(request, { at: 'snapshot:base', timeout: 500 }),
+      ConflictError,
+    );
+    assert.equal((await ds.algorithms.stats(request)).nodes, 3);
+  };
+  await ds.transaction(read);
+  const tx = await ds.beginTransaction();
+  try {
+    await read();
+  } finally {
+    await tx.rollback();
+  }
+  assert.equal((await ds.algorithms.stats(request, { at: 'snapshot:base' })).nodes, 2);
+});
+
+test('algorithm stats budget includes cold history replay', async () => {
+  const path = await temp();
+  const request = { algorithm: 'wcc', projection: { predicates: ['urn:p'] } };
+  let ds = await Dataset.open(path);
+  try {
+    const extra = Array.from({ length: 5000 }, (_, i) => `<urn:s${i}> <urn:q> <urn:b> .`);
+    await ds.load(['<urn:a> <urn:p> <urn:b> .', ...extra].join('\n'), { format: 'nt' });
+    const at = (await ds.history.commit()).seq;
+    await ds.snapshots.create('base');
+    await ds.update('INSERT DATA { <urn:b> <urn:p> <urn:c> }');
+    await ds.close();
+    ds = await Dataset.open(path);
+    await assert.rejects(
+      ds.algorithms.stats(request, { at, maxMemoryBytes: 65536 }),
+      BudgetExceededError,
+    );
+    assert.equal((await ds.algorithms.stats(request, { at })).nodes, 2);
+  } finally {
+    await ds.close();
+    await rm(path, { recursive: true, force: true });
+  }
+});

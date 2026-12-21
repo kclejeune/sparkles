@@ -7234,10 +7234,9 @@ runtime, which has its own statuses, and the reasoner's `reasoning-budget` and
 
 The `sparkles` Python package embeds the same engine. It is built from
 `crates/sparkles-py` with PyO3 and maturin into an abi3 wheel, which works on CPython
-3.10 and later. The release workflow builds wheels for Linux (manylinux 2.28 and
-musllinux 1.2, on x86_64 and aarch64) and for macOS on Apple silicon, and a source
-distribution. The package is not on PyPI. Build and install it from the
-repository:
+3.10 and later. The release workflow builds wheels for manylinux 2.28, musllinux
+1.2, macOS and Windows on x64 and arm64, plus a source distribution. The package is
+not on PyPI. Build and install it from the repository:
 
 ```sh
 mise run py:build                                  # target/wheels/sparkles_rdf-*.whl
@@ -7351,8 +7350,27 @@ update or commit has already succeeded, its successful result is returned even i
 cancellation races its acknowledgement. Other native errors keep their existing classes
 and fields.
 
-The async API covers a subset of administration and bulk operations. For example,
-`clone_to` supports async calls, while `clone_to_memory` requires the synchronous API.
+The worker consumes file iterables for `await ds.load_files(paths)` and applies
+RDF Patch with `await ds.apply_patch(patch)`. Both use the same format checks as
+the synchronous API. If an old dataset requires migration, dump it with the
+writer release and load the dump into a new dataset. An unsupported dataset
+fails to open before any bulk write starts.
+
+The async handles include stored queries, mappings, projections and algorithms.
+`await ds.algorithms.stats(request, at="snapshot:base")` reads a named snapshot.
+`await tx.algorithm_stats(request)` sees pending edits inside a transaction.
+The synchronous calls take the same arguments. A transaction fixes its own
+view, so only the dataset call accepts `at`. A historical read that would
+wait on the caller's own transaction raises `ConflictError`. The memory
+limit covers both snapshot reconstruction and the algorithm.
+
+`await ds.clone_to_memory()` returns an independent async dataset. Close it
+separately, even after closing the source. For backups, open a named dataset
+with `async with await aio.Dataset.from_catalog(catalog, "books") as ds`.
+Keep the synchronous catalog open for the duration. Closing this async handle
+leaves other catalog handles usable. With an open `BackupRepository`,
+`await ds.backups(repository).create("first")` saves the dataset and
+`await ds.backups(repository).verify("first")` checks the backup.
 
 ### Datasets, loading and queries
 
@@ -7818,8 +7836,8 @@ nix build .#sparkles-jena     # or the flake's package, in result/share/java
 ```
 
 The SDK jar depends on `sparkles-jena-natives`, which holds the verified native
-libraries for each platform. The release workflow collects builds for five platforms,
-and the Nix package includes the library for the host it was built on. For Fuseki,
+libraries for each platform. The release workflow collects x64 and arm64 builds
+for glibc Linux, macOS and Windows. The Nix package includes the host library. For Fuseki,
 `sparkles-jena-all` bundles the SDK, its supporting libraries and the native libraries
 that are available. Local checks run on Linux x86_64. The loader extracts the native
 library into the temporary directory on first use. The system property
@@ -8106,6 +8124,14 @@ Run `mise run node:build` from the repository root to build the three ES modules
 their TypeScript declarations and the host addon. The packages are unpublished.
 `nix build .#sparkles-node` produces npm archives with the host addon and
 pinned dependencies. See the [JavaScript build instructions](DEVELOPMENT.md#javascript-bindings).
+
+The release workflow packages x64 and arm64 addons for Linux with glibc or
+musl, macOS and Windows. The engine selects the installed addon for the host.
+`await ds.algorithms.stats(request, { at })` reads a retained commit, timestamp
+or named snapshot. In a transaction, `await tx.algorithmStats(request)` includes
+private edits. Both calls accept a signal, timeout and memory limit. Historical
+reads charge replay to this limit and raise `ConflictError` if the caller
+holds the writer.
 
 ### Query in Node.js
 

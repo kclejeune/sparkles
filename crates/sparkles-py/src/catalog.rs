@@ -181,6 +181,16 @@ impl PyCatalog {
         let ds = py.detach(|| cat.get(name));
         ds.map(|ds| self.wrap(py, name, ds)).transpose()
     }
+    // An async owner closes its handle independently of the synchronous lookup cache.
+    fn _async_dataset(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyDataset>> {
+        let cat = self.catalog(py)?;
+        let ds = py
+            .detach(|| cat.get(name))
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(name.to_owned()))?;
+        self.catalog(py)?;
+        let path = ds.store().root().map(|p| p.display().to_string());
+        owned(py, ds, path, Some(self.group.clone()))
+    }
     fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyDataset>> {
         self.get(py, name)?
             .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(name.to_owned()))

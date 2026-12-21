@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-const expected = process.argv[2]?.replace(/^node-v/, '');
-if (!expected) throw Error('Pass a node-vVERSION release tag');
+const expected = process.argv[2]?.replace(/^(?:node-)?v/, '');
+if (!expected) throw Error('Pass a vVERSION or node-vVERSION release tag');
 const root = fileURLToPath(new URL('../', import.meta.url));
 for (const path of [
   'common',

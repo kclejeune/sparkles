@@ -103,7 +103,7 @@ class Transaction:
     async def _invoke(
         self,
         method: str,
-        value: str,
+        value: Any,
         options: dict[str, Any],
         cancel: CancelToken | None,
     ) -> Any:
@@ -124,6 +124,11 @@ class Transaction:
             except BaseException as cleanup:
                 raise cancelled from cleanup
             raise
+
+    async def algorithm_stats(
+        self, request: Any, *, cancel: CancelToken | None = None, **options: Any
+    ) -> dict[str, Any]:
+        return await self._invoke("algorithm_stats", request, options, cancel)
 
     async def query(
         self, query: str, *, cancel: CancelToken | None = None, **options: Any

@@ -987,6 +987,7 @@ for arg in sys.argv:
             (out / "dist/SHA256SUMS").touch()
         (out / "sparkles").touch()
         (out / "libsparkles_ffi.so").touch()
+        (out / "libsparkles_node.so").touch()
         (out / "uniffi").mkdir()
 """)
             (scripts / "uname").write_text('#!/usr/bin/env bash\necho "$ARCH"\n')
@@ -995,12 +996,19 @@ for arg in sys.argv:
             for arch in ("x86_64", "aarch64"):
                 env = dict(os.environ, ARCH=arch, JVM_PROFILE="dev",
                            PATH=str(scripts) + os.pathsep + os.environ["PATH"])
-                for kind, abi in (("server", "gnu"), ("server", "musl"), ("jvm", "gnu")):
+                wrong_abi = subprocess.run(["bash", scripts / "ci-linux-artifact.sh", "node", "musl"],
+                                           env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(wrong_abi.returncode, 2)
+                self.assertFalse(wrong_abi.stdout)
+                for kind, abi in (("server", "gnu"), ("server", "musl"), ("jvm", "gnu"), ("node", "gnu")):
                     result = subprocess.run(["bash", scripts / "ci-linux-artifact.sh", kind, abi],
                                             env=env, capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     calls = [json.loads(line) for line in result.stdout.splitlines()]
-                    self.assertIn("CARGO_BUILD_JOBS=2" if kind == "jvm" else "CARGO_BUILD_JOBS=1", calls[0])
+                    self.assertIn("CARGO_BUILD_JOBS=2" if kind != "server" else "CARGO_BUILD_JOBS=1", calls[0])
+                    if kind == "node":
+                        cpu = "x64" if arch == "x86_64" else "arm64"
+                        self.assertTrue((scripts.parent / f"js/engine/native/sparkles.linux-{cpu}-gnu.node").is_file())
                     if kind == "server":
                         runtime = calls[1][-3]
                         if abi == "gnu":

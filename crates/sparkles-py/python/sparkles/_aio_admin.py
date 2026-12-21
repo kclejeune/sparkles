@@ -814,10 +814,14 @@ class Indexes(_HandleBase):
 @final
 class StoredQueries(_HandleBase):
     async def list(
-        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+        self,
+        *,
+        owner: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
     ) -> builtins.list[dict[str, Any]]:
         return await self._call(
-            lambda ds: ds.queries.list(), cancel=cancel, timeout=timeout
+            lambda ds: ds.queries.list(owner=owner), cancel=cancel, timeout=timeout
         )
 
     async def get(
@@ -825,11 +829,12 @@ class StoredQueries(_HandleBase):
         name: str,
         *,
         version: int | None = None,
+        owner: str | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any] | None:
         return await self._call(
-            lambda ds: ds.queries.get(name, version=version),
+            lambda ds: ds.queries.get(name, version=version, owner=owner),
             cancel=cancel,
             timeout=timeout,
         )
@@ -838,11 +843,14 @@ class StoredQueries(_HandleBase):
         self,
         name: str,
         *,
+        owner: str | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
-    ) -> builtins.list[dict[str, Any]]:
+    ) -> builtins.list[dict[str, Any]] | None:
         return await self._call(
-            lambda ds: ds.queries.versions(name), cancel=cancel, timeout=timeout
+            lambda ds: ds.queries.versions(name, owner=owner),
+            cancel=cancel,
+            timeout=timeout,
         )
 
     async def put(
@@ -854,9 +862,11 @@ class StoredQueries(_HandleBase):
         description: str | None = None,
         results: str | None = None,
         mcp: bool = True,
+        kind: str = "query",
         author: str | None = None,
         message: str | None = None,
         if_version: int | None = None,
+        owner: str | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
@@ -868,6 +878,8 @@ class StoredQueries(_HandleBase):
                 description=description,
                 results=results,
                 mcp=mcp,
+                kind=kind,
+                owner=owner,
                 author=author,
                 message=message,
                 if_version=if_version,
@@ -882,11 +894,12 @@ class StoredQueries(_HandleBase):
         name: str,
         *,
         if_version: int | None = None,
+        owner: str | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> bool:
         return await self._call(
-            lambda ds: ds.queries.delete(name, if_version=if_version),
+            lambda ds: ds.queries.delete(name, if_version=if_version, owner=owner),
             cancel=cancel,
             timeout=timeout,
             write=True,
@@ -898,6 +911,7 @@ class StoredQueries(_HandleBase):
         params: Mapping[str, Any] | None = None,
         *,
         version: int | None = None,
+        owner: str | None = None,
         cancel: CancelToken | None = None,
         progress: Callable[[float, str], None] | None = None,
         timeout: float | None = None,
@@ -908,6 +922,7 @@ class StoredQueries(_HandleBase):
                 name,
                 params,
                 version=version,
+                owner=owner,
                 cancel=tok,
                 progress=prog,
                 timeout=rem,
@@ -918,6 +933,353 @@ class StoredQueries(_HandleBase):
             timeout=timeout,
         )
 
+    async def update(
+        self,
+        name: Any,
+        params: Any = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.queries.update(
+                name, params, cancel=tok, timeout=rem, **options
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
 
 def _materialize_quads(quads: Iterable[Any]) -> list[Any]:
     return list(quads)
+
+
+@final
+class Projections(_HandleBase):
+    async def list(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.algorithms.projections.list(), cancel=cancel, timeout=timeout
+        )
+
+    async def get(
+        self,
+        name: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.algorithms.projections.get(name),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def put(
+        self,
+        name: Any,
+        definition: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.algorithms.projections.put(name, definition, **options),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def delete(
+        self,
+        name: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.algorithms.projections.delete(name, **options),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+
+@final
+class Algorithms(_HandleBase):
+    @property
+    def projections(self) -> Projections:
+        return Projections(self._owner)
+
+    async def query_text(
+        self,
+        request: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.algorithms.query_text(request, **options),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def run(
+        self,
+        request: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.algorithms.run(
+                request, cancel=tok, timeout=rem, **options
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def stats(
+        self,
+        request: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.algorithms.stats(
+                request, cancel=tok, timeout=rem, **options
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def run_write(
+        self,
+        request: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.algorithms.run_write(
+                request, cancel=tok, timeout=rem, progress=prog, **options
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            progress=progress,
+            write=True,
+        )
+
+
+@final
+class Backups(_HandleBase):
+    def __init__(self, owner: _AdminOwner, repository: Any) -> None:
+        super().__init__(owner)
+        self._repository = repository
+
+    async def create(
+        self,
+        name: Any = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.backups(self._repository).create(
+                name, cancel=tok, timeout=rem, progress=prog, **options
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            progress=progress,
+            write=True,
+        )
+
+    async def list(
+        self,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.backups(self._repository).list(**options),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def get(
+        self,
+        name: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.backups(self._repository).get(name),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    async def delete(
+        self,
+        name: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.backups(self._repository).delete(name),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def verify(
+        self,
+        name: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.backups(self._repository).verify(
+                name, cancel=tok, timeout=rem, progress=prog, **options
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            progress=progress,
+        )
+
+    async def restore_to_dir(
+        self,
+        name: Any,
+        directory: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.backups(self._repository).restore_to_dir(
+                name, directory, cancel=tok, timeout=rem, progress=prog, **options
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            progress=progress,
+            write=True,
+        )
+
+    async def run_policy(
+        self,
+        policy: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        progress: Callable[[float, str], None] | None = None,
+    ) -> Any:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.backups(self._repository).run_policy(
+                policy, cancel=tok, timeout=rem, progress=prog
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            progress=progress,
+            write=True,
+        )
+
+
+@final
+class StoredMappings(_HandleBase):
+    async def list(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.mappings.list(), cancel=cancel, timeout=timeout
+        )
+
+    async def get(
+        self,
+        name: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.mappings.get(name, **options), cancel=cancel, timeout=timeout
+        )
+
+    async def versions(
+        self,
+        name: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.mappings.versions(name), cancel=cancel, timeout=timeout
+        )
+
+    async def put(
+        self,
+        name: Any,
+        text: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.mappings.put(name, text, **options),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def delete(
+        self,
+        name: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._call(
+            lambda ds: ds.mappings.delete(name, **options),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )
+
+    async def run(
+        self,
+        name: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.mappings.run(
+                name, cancel=tok, timeout=rem, **options
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
+        )

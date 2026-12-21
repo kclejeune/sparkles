@@ -1090,14 +1090,19 @@ impl PyDataset {
     /// Apply an RDF Patch, in the text form or (`binary`) the RDF Thrift form, as one
     /// commit of kind `patch`. `data` is the patch as `str` or `bytes`. A `TA` row
     /// aborts the patch and nothing is applied.
-    #[pyo3(signature = (data, binary = false, *, message = None))]
+    #[pyo3(signature = (data, binary = false, *, message = None, cancel = None, timeout = None))]
     fn apply_patch(
         &self,
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
         binary: bool,
         message: Option<String>,
+        cancel: Option<&Bound<'_, PyAny>>,
+        timeout: Option<f64>,
     ) -> PyResult<PyPatchStats> {
+        let deadline = interrupt::parse_deadline(timeout)?;
+        let cancellation = interrupt::additional(cancel)?;
+        let flag = interrupt::flag(cancel)?;
         let bytes: Vec<u8> = if let Ok(s) = data.cast::<PyString>() {
             s.to_str()?.as_bytes().to_vec()
         } else if let Ok(b) = data.cast::<PyBytes>() {
@@ -1118,6 +1123,9 @@ impl PyDataset {
                         binary,
                         write: sparkles::guard::WriteOptions {
                             message,
+                            deadline,
+                            cancel: Some(flag),
+                            cancellation,
                             ..Default::default()
                         },
                     },

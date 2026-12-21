@@ -21,6 +21,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/crates/sparkles-py/python/sparkles" "$work/crates/sparkles-core/tests" "$work/crates/sparkles"
 mkdir -p "$work/testsuite/memory"
+cp -r "$root/testsuite/formats" "$work/testsuite/"
 cp "$root/testsuite/memory/demo21-core.json" "$work/testsuite/memory/"
 cp -r "$root/crates/sparkles-py/tests" "$work/crates/sparkles-py/tests"
 cp -r "$root/crates/sparkles-core/tests/patch" "$work/crates/sparkles-core/tests/patch"

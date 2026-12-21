@@ -78,8 +78,8 @@ pub trait AuthorityFence: Send + Sync {
 
 thread_local! {
     /// The authority guards of the commits this thread is publishing.
-    static FENCES: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// Allocate the stack on first use to bound the Node addon's ELF TLS segment.
+    static FENCES: Box<std::cell::RefCell<Vec<Box<dyn std::any::Any>>>> = Box::default();
 }
 
 /// Releases the authority guards a commit kept in this thread's slot, also when the
@@ -118,7 +118,7 @@ pub(super) fn publish_hook(
     authority: Option<Arc<dyn AuthorityFence>>,
     first: impl Fn() -> Result<Option<Box<dyn std::any::Any>>> + Send + Sync + 'static,
 ) -> (Release, crate::guard::PublishHook) {
-    let release = Release(FENCES.with(|f| f.borrow().len()));
+    let release = Release(FENCES.with(|f| f.as_ref().borrow().len()));
     let hook = crate::guard::PublishHook::new(move || {
         if let Some(guard) = first()? {
             FENCES.with(|f| f.borrow_mut().push(guard));

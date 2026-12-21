@@ -216,8 +216,8 @@ x86_64 and aarch64 and for macOS 11 on arm64, plus an sdist. Phase 2 adds:
 * **PyPy 3.11** wheels (`pp311`), which PyO3 supports, built for manylinux x86_64 and
   aarch64 and macOS arm64, and tested with the same suite.
 * **Async wrappers** belong to [P01](P01-python-bindings.md#async-datasets-and-cursors).
-  Its initial query, cursor and transaction surface is available. Further async
-  administration and bulk coverage remains under item 58.
+  Queries, cursors, transactions, administration and bulk operations share the
+  async worker and native cancellation controls.
 
 ### 3.3 JVM
 
@@ -635,6 +635,25 @@ capabilities and remaining work are described by the spec status and Outcome.
   as CI tools, which are never linked into a binary.
 
 ## Outcome
+
+### Language distributions and provenance
+
+Item 58 keeps each trusted publisher in its own workflow. All three respond
+directly to the canonical version tag. A binding-specific retry checks the
+canonical commit. Manual builds stop at tested candidates. The collector checks
+eight Python wheels and an sdist, eleven npm archives and twenty Maven files.
+Publishers create and verify GitHub attestations tied to the source commit and
+workflow, then reconcile immutable files before upload. The installed-package
+workflow verifies those attestations on the public downloads. Central records
+the manifest digest in the deployment name and waits for manual release after
+validation. A retry without a receipt requires the deployment ID or a check
+that the Portal has no deployment for this version.
+
+The installed-package workflow checks ten triples with SELECT and ASK on both
+architectures of Linux, macOS and Windows. It runs the JVM bundle before staging
+and after public release. CPython 3.10 coverage excludes Windows arm64. PyPy,
+free-threaded wheels and musl JVM builds follow in Wave G. The remaining v1
+acceptance is hosted publication and verification of public installs.
 
 ### Server distributions and provenance
 

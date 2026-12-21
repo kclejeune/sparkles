@@ -17,6 +17,14 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const out = resolve(process.argv[2] ?? join(root, 'packed'));
 mkdirSync(out, { recursive: true });
 const seen = new Set();
+// Windows installs npm and pnpm as command shims. Git Bash resolves those
+// without passing archive paths through cmd.exe or interpolating shell code.
+function run(tool, args) {
+  const options = { stdio: ['ignore', 'ignore', 'inherit'] };
+  if (process.platform === 'win32')
+    execFileSync('bash', ['-c', 'exec "$@"', 'pack', tool, ...args], options);
+  else execFileSync(tool, args, options);
+}
 function pack(path) {
   path = realpathSync(path);
   const pkg = JSON.parse(readFileSync(join(path, 'package.json')));
@@ -26,18 +34,14 @@ function pack(path) {
       if (!existsSync(join(path, name))) throw Error(`Missing ${name} for ${pkg.name}`);
   seen.add(pkg.name);
   if (pkg.name.startsWith('@sparkles-rdf/'))
-    execFileSync('pnpm', ['--dir', path, 'pack', '--pack-destination', out], {
-      stdio: ['ignore', 'ignore', 'inherit'],
-    });
+    run('pnpm', ['--dir', path, 'pack', '--pack-destination', out]);
   else {
     // npm extraction ignores hard-link entries. pnpm stores identical declaration
     // files as hard links, so copy each file independently before repacking.
     const copy = mkdtempSync(join(tmpdir(), 'sparkles-node-dependency-'));
     try {
       cpSync(path, copy, { recursive: true, dereference: true });
-      execFileSync('npm', ['pack', copy, '--pack-destination', out, '--ignore-scripts'], {
-        stdio: ['ignore', 'ignore', 'inherit'],
-      });
+      run('npm', ['pack', copy, '--pack-destination', out, '--ignore-scripts']);
     } finally {
       rmSync(copy, { recursive: true, force: true });
     }

@@ -1,14 +1,18 @@
 """Async facade over Sparkles' native query, bulk I/O and administration types."""
 
 import builtins
+import os
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from typing import Any, Protocol, TypeVar, final
 
 from . import administration as _admin
 from ._inference import EffectiveInference, InferenceOverrides, InferencePolicy
 from ._sparkles import (
+    Backup,
+    BackupRepository,
     BlankNode,
     CancelToken,
+    Catalog,
     ChangePage,
     Commit,
     Diff,
@@ -38,6 +42,10 @@ from ._sparkles import (
 )
 
 __all__ = [
+    "StoredMappings",
+    "Backups",
+    "Algorithms",
+    "Projections",
     "BatchStream",
     "Branches",
     "Dataset",
@@ -414,13 +422,18 @@ class Indexes:
 @final
 class StoredQueries:
     async def list(
-        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+        self,
+        *,
+        owner: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
     ) -> builtins.list[dict[str, Any]]: ...
     async def get(
         self,
         name: str,
         *,
         version: int | None = None,
+        owner: str | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any] | None: ...
@@ -428,9 +441,10 @@ class StoredQueries:
         self,
         name: str,
         *,
+        owner: str | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
-    ) -> builtins.list[dict[str, Any]]: ...
+    ) -> builtins.list[dict[str, Any]] | None: ...
     async def put(
         self,
         name: str,
@@ -440,9 +454,11 @@ class StoredQueries:
         description: str | None = None,
         results: str | None = None,
         mcp: bool = True,
+        kind: str = "query",
         author: str | None = None,
         message: str | None = None,
         if_version: int | None = None,
+        owner: str | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]: ...
@@ -451,6 +467,7 @@ class StoredQueries:
         name: str,
         *,
         if_version: int | None = None,
+        owner: str | None = None,
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> bool: ...
@@ -460,11 +477,22 @@ class StoredQueries:
         params: Mapping[str, Any] | None = None,
         *,
         version: int | None = None,
+        owner: str | None = None,
         cancel: CancelToken | None = None,
         progress: Callable[[float, str], None] | None = None,
         timeout: float | None = None,
         **query_kwargs: Any,
     ) -> _QueryResult: ...
+    async def update(
+        self,
+        name: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        version: int | None = None,
+        owner: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]: ...
 
 @final
 class PreparedQuery:
@@ -614,6 +642,8 @@ class Dataset:
         union_default_graph: bool = False,
         group_commit: bool = True,
     ) -> None: ...
+    @classmethod
+    async def from_catalog(cls, catalog: Catalog, name: str) -> Dataset: ...
     @property
     def closed(self) -> bool: ...
     async def __aenter__(self) -> Dataset: ...
@@ -891,6 +921,7 @@ class Dataset:
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> str: ...
+    async def clone_to_memory(self, *, at: int | str | None = None, graphs: Iterable[str] | None = None, inferences: str = "copy", cancel: CancelToken | None = None, progress: Callable[[float, str], None] | None = None, timeout: float | None = None) -> Dataset: ...
     async def clone_to(
         self,
         directory: _Path,
@@ -925,6 +956,24 @@ class Dataset:
     async def clear_cache(
         self, *, cancel: CancelToken | None = None, timeout: float | None = None
     ) -> None: ...
+    async def run_mapping(
+        self,
+        text: str,
+        *,
+        kind: str | None = None,
+        sources: Mapping[str, str | os.PathLike[str]] | None = None,
+        connections: Mapping[str, str] | None = None,
+        directory: str | os.PathLike[str] | None = None,
+        base: str | None = None,
+        graph: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]: ...
+    @property
+    def algorithms(self) -> Algorithms: ...
+    @property
+    def mappings(self) -> StoredMappings: ...
+    def backups(self, repository: BackupRepository) -> Backups: ...
     @property
     def snapshots(self) -> Snapshots: ...
     @property
@@ -1033,6 +1082,16 @@ class GraphCursor(AsyncIterator[Quad]):
 
 @final
 class Transaction:
+    async def algorithm_stats(
+        self,
+        request: Mapping[str, Any],
+        *,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
+        timeout: float | None = None,
+        max_memory_bytes: int | None = None,
+        cancel: CancelToken | None = None,
+    ) -> dict[str, Any]: ...
     def __init__(
         self,
         dataset: Dataset,
@@ -1174,3 +1233,196 @@ class Transaction:
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> list[Quad]: ...
+
+@final
+class Projections:
+    async def list(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> builtins.list[dict[str, Any]]: ...
+    async def get(
+        self,
+        name: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None: ...
+    async def put(
+        self,
+        name: str,
+        definition: Mapping[str, Any],
+        *,
+        author: str | None = None,
+        if_revision: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]: ...
+    async def delete(
+        self,
+        name: str,
+        *,
+        if_revision: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> bool: ...
+
+@final
+class Algorithms:
+    @property
+    def projections(self) -> Projections: ...
+    async def query_text(
+        self,
+        request: Mapping[str, Any],
+        *,
+        summary: bool = False,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> str: ...
+    async def run(
+        self,
+        request: Mapping[str, Any],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> _QueryResult: ...
+    async def stats(
+        self,
+        request: Mapping[str, Any],
+        *,
+        at: int | str | None = None,
+        include_inferred: bool | None = None,
+        inference: InferenceOverrides | None = None,
+        timeout: float | None = None,
+        max_memory_bytes: int | None = None,
+        cancel: CancelToken | None = None,
+    ) -> dict[str, Any]: ...
+    async def run_write(
+        self,
+        request: Mapping[str, Any],
+        *,
+        author: str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]: ...
+
+@final
+class Backups:
+    def __init__(self, owner: Dataset, repository: BackupRepository) -> None: ...
+    async def create(
+        self,
+        name: str | None = None,
+        *,
+        note: str | None = None,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Backup: ...
+    async def list(
+        self,
+        *,
+        policy: str | None = None,
+        limit: int | None = None,
+        before: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> builtins.list[Backup]: ...
+    async def get(
+        self,
+        name: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None: ...
+    async def delete(
+        self,
+        name: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> bool: ...
+    async def verify(
+        self,
+        name: str,
+        *,
+        level: str = "exists",
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]: ...
+    async def restore_to_dir(
+        self,
+        name: str,
+        directory: _Path,
+        *,
+        identity: str = "auto",
+        check: str = "quick",
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]: ...
+    async def run_policy(
+        self,
+        policy: Mapping[str, Any],
+        *,
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]: ...
+
+@final
+class StoredMappings:
+    async def list(
+        self, *, cancel: CancelToken | None = None, timeout: float | None = None
+    ) -> builtins.list[dict[str, Any]]: ...
+    async def get(
+        self,
+        name: str,
+        *,
+        version: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None: ...
+    async def versions(
+        self,
+        name: str,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> builtins.list[dict[str, Any]] | None: ...
+    async def put(
+        self,
+        name: str,
+        text: str,
+        *,
+        kind: str | None = None,
+        description: str | None = None,
+        author: str | None = None,
+        message: str | None = None,
+        if_version: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]: ...
+    async def delete(
+        self,
+        name: str,
+        *,
+        if_version: int | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> bool: ...
+    async def run(
+        self,
+        name: str,
+        *,
+        version: int | None = None,
+        sources: Mapping[str, str | os.PathLike[str]] | None = None,
+        connections: Mapping[str, str] | None = None,
+        directory: str | os.PathLike[str] | None = None,
+        base: str | None = None,
+        replace: bool = False,
+        author: str | None = None,
+        message: str | None = None,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]: ...

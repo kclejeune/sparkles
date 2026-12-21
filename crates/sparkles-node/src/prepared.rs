@@ -167,8 +167,8 @@ impl NativePreparedQuery {
             let _permit = query_permit(&v, &flag, deadline).await?;
             let first = first_batch_option(&v);
             blocking(move || {
-                let applied = read_options(&shared.ds, &v, flag, false, deadline)?;
-                let snap = query_snapshot(&shared.ds, &v, &applied)?;
+                let mut applied = read_options(&shared.ds, &v, flag, false, deadline)?;
+                let snap = query_snapshot(&shared.ds, &v, &mut applied)?;
                 let result = execute_prepared_on(snap, &text, kind, &executor, applied)?;
                 NativeResult::query(result).with_first(first)
             })

@@ -1,0 +1,31 @@
+name: Native binding build tools
+description: Install Boxington and route Cargo invocations from packaging tools through it.
+runs:
+  using: composite
+  steps:
+    - if: (runner.os == 'macOS' && runner.arch == 'X64') || (runner.os == 'Windows' && runner.arch == 'ARM64')
+      shell: bash
+      run: cargo install --locked --version '=1.29.1' mbx
+    - if: "!((runner.os == 'macOS' && runner.arch == 'X64') || (runner.os == 'Windows' && runner.arch == 'ARM64'))"
+      uses: jdx/mr-boxington-action@v1.7.3
+      with:
+        backend: local
+        version: 1.29.1
+        cache-links: false
+    - shell: bash
+      run: |
+        test "$(mbx --version)" = "mbx 1.29.1"
+        mbx setup --yes
+        case "$RUNNER_OS" in
+          Linux) shim="${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin" ;;
+          macOS)
+            shim="$HOME/.local/share/mbx/bin"
+            if [[ ! -x "$shim/cargo" ]]; then shim="$HOME/Library/Application Support/mbx/bin"; fi ;;
+          Windows)
+            for base in "$LOCALAPPDATA" "$APPDATA" "$HOME/.local/share"; do
+              shim="$base/mbx/bin"
+              if test -x "$shim/cargo.exe"; then break; fi
+            done ;;
+        esac
+        test -x "$shim/cargo" || test -x "$shim/cargo.exe"
+        echo "$shim" >> "$GITHUB_PATH"

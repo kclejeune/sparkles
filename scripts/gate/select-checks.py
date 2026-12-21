@@ -229,6 +229,7 @@ WORKFLOW_UNMAPPED = {
     "server-artifacts.yml",
     "release.yml",
     "release-smoke.yml",
+    "package-smoke.yml",
     "nix.yml",
     "codeql.yml",
 }
@@ -316,6 +317,7 @@ SCREEN_SKIP = [
     "scripts/gate/*", "scripts/bench-tests/*", "scripts/ci.sh", "scripts/ci-*", "scripts/premerge.sh",
     "scripts/changed-crates.py", "scripts/nextest-slow.py", "scripts/py-test.sh", "scripts/jvm-*.sh",
     "scripts/node-native.sh", "scripts/with-lock.py", "scripts/test-*", "scripts/third-party-licenses.py",
+    "scripts/package_publish.py", "scripts/package-smoke.py",
     "scripts/server-artifact*", "scripts/check-doc-*", "scripts/client-types.py", "scripts/api-compat*",
     "scripts/build-fmt-wasm.sh", "scripts/codex-review.sh", "scripts/install-mbx-container.sh",
     # Crates the screen never runs: OWL classification, SHACL, SHACLC and ShEx validation,

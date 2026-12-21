@@ -140,7 +140,7 @@ impl Probe {
         }
     }
 
-    pub(super) fn finish(mut self, result: &Result<String>) -> Result<()> {
+    pub(super) fn finish<T>(mut self, result: &Result<T>) -> Result<()> {
         set_check_observer(None);
         self.release_holder();
         let deadline = Instant::now() + Duration::from_secs(1);

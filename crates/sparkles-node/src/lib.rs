@@ -446,16 +446,19 @@ fn resolved_read_options(
 fn query_snapshot(
     ds: &Dataset,
     v: &Value,
-    opts: &QueryOptions,
+    opts: &mut QueryOptions,
 ) -> sparkles::Result<Arc<sparkles::store::Snapshot>> {
     let Some(at) = v["at"].as_str() else {
         return Ok(ds.snapshot());
     };
-    let history = sparkles::history::HistoryOptions {
-        cancel: opts.cancel.clone(),
-        deadline: opts.deadline,
-    };
-    Ok(ds.store().snapshot_at(&at.parse()?, &history)?.0)
+    let at = at.parse()?;
+    let prep = sparkles::access::Preparation::for_request(opts)?;
+    let snapshot = ds.store().snapshot_at_controlled(&at, &prep)?;
+    // The snapshot retains its replay reservation for the life of the query.
+    opts.max_memory_bytes = opts
+        .max_memory_bytes
+        .map(|cap| cap.saturating_sub(prep.used()));
+    Ok(snapshot)
 }
 
 fn eager_query(
@@ -465,8 +468,8 @@ fn eager_query(
     flag: Arc<AtomicBool>,
     deadline: Option<Instant>,
 ) -> sparkles::Result<QueryResult> {
-    let opts = read_options(ds, v, flag, false, deadline)?;
-    sparkles::sparql::query(query_snapshot(ds, v, &opts)?, text, &opts)
+    let mut opts = read_options(ds, v, flag, false, deadline)?;
+    sparkles::sparql::query(query_snapshot(ds, v, &mut opts)?, text, &opts)
 }
 /// How a query with options `v` runs, by the one execution policy. The default is
 /// automatic execution, and a write transaction (`in_transaction`) has no cursors.
@@ -508,7 +511,7 @@ fn open_cursor_with(
     ds: &Dataset,
     text: &str,
     v: &Value,
-    opts: QueryOptions,
+    mut opts: QueryOptions,
     mode: sparkles::sparql::ExecutionMode,
 ) -> sparkles::Result<OpenCursor> {
     let cursor_opts = sparkles::sparql::CursorOptions {
@@ -529,7 +532,7 @@ fn open_cursor_with(
         },
     };
     sparkles::sparql::query_execution(
-        query_snapshot(ds, v, &opts)?,
+        query_snapshot(ds, v, &mut opts)?,
         text,
         &opts,
         &cursor_opts,
@@ -2081,6 +2084,43 @@ impl Drop for NativeTransaction {
 
 #[napi]
 impl NativeTransaction {
+    /// Use the same worker and write-view inference policy as transaction queries.
+    #[napi]
+    pub async fn algorithm_stats(
+        &self,
+        request: String,
+        options: String,
+        cancel: &Cancellation,
+    ) -> napi::Result<String> {
+        let worker = self.inner.clone();
+        let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
+        let dataset = self
+            .dataset
+            .upgrade()
+            .ok_or_else(|| invalid("the dataset is closed"))?;
+        let flag = cancel.flag.clone();
+        blocking(move || {
+            let worker = worker.lock();
+            worker
+                .as_ref()
+                .ok_or_else(|| EngineError::invalid("transaction ended"))?
+                .run(move |tx| {
+                    let opts = read_options(&dataset.ds, &v, flag, true, deadline)?;
+                    let req = sparkles::sparql::algorun::AlgoRequest::from_json(
+                        serde_json::from_str(&request)
+                            .map_err(|e| EngineError::invalid(e.to_string()))?,
+                    )?;
+                    let text = dataset
+                        .ds
+                        .algorithms()
+                        .stats_of(tx.snapshot(), &req, &opts)?;
+                    Ok(text.as_str().to_owned())
+                })
+        })
+        .await
+    }
+
     /// Insert (or remove) the quads of a request in the binary form of `input.rs`, and
     /// answer the number that changed.
     ///

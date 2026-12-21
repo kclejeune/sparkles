@@ -9,9 +9,13 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any, Generic, TypeVar, final
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, final
 
 from ._aio_admin import (
+    StoredMappings,
+    Backups,
+    Algorithms,
+    Projections,
     Branches,
     GeoIndex,
     History,
@@ -40,9 +44,16 @@ from ._inference import InferenceOverrides
 from ._sparkles import CancelToken
 from ._sparkles import Dataset as _NativeDataset
 
+if TYPE_CHECKING:
+    from ._sparkles import Catalog
+
 _T = TypeVar("_T")
 _C = TypeVar("_C", bound="_Cursor[Any]")
 __all__ = [
+    "StoredMappings",
+    "Backups",
+    "Algorithms",
+    "Projections",
     "BatchStream",
     "Branches",
     "Dataset",
@@ -223,6 +234,26 @@ class PreparedQuery(_PreparedBase):
         )
 
 
+def _clone_graphs(
+    graphs: Iterable[Any] | None, token: CancelToken, deadline: float | None
+) -> list[Any] | None:
+    def check() -> None:
+        if token.cancelled:
+            raise CancelledError("clone cancelled")
+        _remaining(deadline)
+
+    check()
+    if graphs is None:
+        return None
+    selected = []
+    for graph in graphs:
+        check()
+        selected.append(graph)
+    # The iterator may have blocked or cancelled on its final next() call.
+    check()
+    return selected
+
+
 @final
 class Dataset:
     """A lazy native dataset whose calls and final thread join stay off the loop."""
@@ -242,6 +273,21 @@ class Dataset:
         self._native: _NativeDataset | None = None
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
+
+    @classmethod
+    async def from_catalog(cls, catalog: Catalog, name: str) -> Dataset:
+        """Open a named handle with its own lifetime inside the catalog."""
+        owner = cls()
+        try:
+            owner._native = await owner._worker.call(
+                lambda: catalog._async_dataset(name),
+                _token(),
+                discard=lambda value: value.close(),
+            )
+            return owner
+        except BaseException:
+            await owner.aclose()
+            raise
 
     @property
     def closed(self) -> bool:
@@ -450,21 +496,28 @@ class Dataset:
         progress: Callable[[float, str], None] | None = None,
         timeout: float | None = None,
     ) -> int:
-        path_list = list(paths)
-        return await self._controlled(
-            lambda ds, tok, prog, rem: ds.load_files(
-                path_list,
+        deadline = _deadline({"timeout": timeout})
+
+        def load(ds: _NativeDataset, tok: CancelToken, prog: Any, _: float | None) -> int:
+            # The native multi-file loader requires all paths for a single commit.
+            files = []
+            for path in paths:
+                if tok.cancelled:
+                    raise CancelledError("load_files cancelled")
+                _remaining(deadline)
+                files.append(path)
+            return ds.load_files(
+                files,
                 to_graph=to_graph,
                 parse_mode=parse_mode,
                 auto_buffer_bytes=auto_buffer_bytes,
                 cancel=tok,
                 progress=prog,
-                timeout=rem,
-            ),
-            cancel=cancel,
-            progress=progress,
-            timeout=timeout,
-            write=True,
+                timeout=_remaining(deadline),
+            )
+
+        return await self._controlled(
+            load, cancel=cancel, progress=progress, timeout=timeout, write=True
         )
 
     async def dump(
@@ -530,8 +583,10 @@ class Dataset:
         cancel: CancelToken | None = None,
         timeout: float | None = None,
     ) -> Any:
-        return await self._call(
-            lambda ds: ds.apply_patch(data, binary, message=message),
+        return await self._controlled(
+            lambda ds, tok, _, rem: ds.apply_patch(
+                data, binary, message=message, cancel=tok, timeout=rem
+            ),
             cancel=cancel,
             timeout=timeout,
             write=True,
@@ -778,7 +833,7 @@ class Dataset:
         timeout: float | None = None,
     ) -> str:
         return await self._call(
-            lambda ds: ds.backup(directory), cancel=cancel, timeout=timeout
+            lambda ds: ds.backup(directory), cancel=cancel, timeout=timeout, write=True
         )
 
     async def clone_to(
@@ -792,21 +847,58 @@ class Dataset:
         progress: Callable[[float, str], None] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        graph_list = None if graphs is None else list(graphs)
+        deadline = _deadline({"timeout": timeout})
         return await self._controlled(
-            lambda ds, tok, prog, rem: ds.clone_to(
+            lambda ds, tok, prog, _: ds.clone_to(
                 directory,
                 at=at,
-                graphs=graph_list,
+                graphs=_clone_graphs(graphs, tok, deadline),
                 inferences=inferences,
                 cancel=tok,
                 progress=prog,
-                timeout=rem,
+                timeout=_remaining(deadline),
             ),
             cancel=cancel,
             progress=progress,
             timeout=timeout,
+            write=True,
         )
+
+    async def clone_to_memory(
+        self,
+        *,
+        at: int | str | None = None,
+        graphs: Iterable[str] | None = None,
+        inferences: str = "copy",
+        cancel: CancelToken | None = None,
+        progress: Callable[[float, str], None] | None = None,
+        timeout: float | None = None,
+    ) -> Dataset:
+        """Return an independent owner, closing any unclaimed native clone."""
+        loop = self._worker._bind()
+        deadline = _deadline({"timeout": timeout})
+        native = await self._ensure_open()
+        token = _token(cancel)
+        bridge = _ProgressBridge(loop, progress)
+        try:
+            clone = await self._worker.call(
+                lambda: native.clone_to_memory(
+                    at=at,
+                    graphs=_clone_graphs(graphs, token, deadline),
+                    inferences=inferences,
+                    cancel=token,
+                    progress=bridge.callback,
+                    timeout=_remaining(deadline),
+                ),
+                token,
+                discard=lambda value: value.close(),
+            )
+        finally:
+            bridge.close()
+        owner = Dataset()
+        owner._worker._bind()
+        owner._native = clone
+        return owner
 
     async def stats(
         self,
@@ -838,7 +930,14 @@ class Dataset:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         return await self._call(
-            lambda ds: ds.explain(query, base_iri=base_iri, prefixes=prefixes, at=at, include_inferred=include_inferred, inference=inference),
+            lambda ds: ds.explain(
+                query,
+                base_iri=base_iri,
+                prefixes=prefixes,
+                at=at,
+                include_inferred=include_inferred,
+                inference=inference,
+            ),
             cancel=cancel,
             timeout=timeout,
         )
@@ -846,9 +945,35 @@ class Dataset:
     async def clear_cache(
         self, *, cancel: CancelToken | None = None, timeout: float | None = None
     ) -> None:
-        await self._call(
-            lambda ds: ds.clear_cache(), cancel=cancel, timeout=timeout
+        await self._call(lambda ds: ds.clear_cache(), cancel=cancel, timeout=timeout)
+
+    async def run_mapping(
+        self,
+        text: Any,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> Any:
+        return await self._controlled(
+            lambda ds, tok, prog, rem: ds.run_mapping(
+                text, cancel=tok, timeout=rem, **options
+            ),
+            cancel=cancel,
+            timeout=timeout,
+            write=True,
         )
+
+    @property
+    def algorithms(self) -> Algorithms:
+        return Algorithms(self)
+
+    @property
+    def mappings(self) -> StoredMappings:
+        return StoredMappings(self)
+
+    def backups(self, repository: Any) -> Backups:
+        return Backups(self, repository)
 
     @property
     def snapshots(self) -> Snapshots:

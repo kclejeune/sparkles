@@ -139,9 +139,9 @@ def parse_elf(header, program, dynamic, versions, arch="x86_64", kind="gnu"):
         require("INTERP" not in program and not interpreter and "(NEEDED)" not in dynamic
                 and "GLIBC_" not in versions, "musl server must be static")
         return {"arch": arch, "static": True}
-    if kind == "jvm":
+    if kind in ("jvm", "node"):
         require("DYN" in header and not interpreter and "INTERP" not in program,
-                "JVM native must be a shared library")
+                "binding native must be a shared library")
     else:
         require(interpreter == [loader], "unexpected GNU interpreter")
     needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic)
@@ -454,7 +454,7 @@ def main():
     assembly.add_argument("--builder", required=True)
     auditing = commands.add_parser(
         "audit", help="check a built binary against the glibc 2.28 baseline and print the report")
-    auditing.add_argument("--kind", choices=("gnu", "musl", "jvm"), default="gnu")
+    auditing.add_argument("--kind", choices=("gnu", "musl", "jvm", "node"), default="gnu")
     auditing.add_argument("--arch", choices=("x86_64", "aarch64"), default="x86_64")
     auditing.add_argument("--binary", type=Path, required=True)
     checking = commands.add_parser("verify")
