@@ -599,6 +599,11 @@ pub(crate) fn preview_too_large(limit: u64) -> Error {
 }
 
 impl Builder {
+    #[cfg(test)]
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.memory.bytes
+    }
+
     /// Start building an index generation in `dir` (must be empty or not exist).
     pub fn new(dir: &Path, mut opts: BuildOptions) -> Result<Builder> {
         let memory = BuildPlan::new(&mut opts)?;
