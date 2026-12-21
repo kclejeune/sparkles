@@ -1,0 +1,96 @@
+name: Installed server release
+on:
+  release:
+    types: [published]
+  schedule:
+    - cron: '35 7 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+  attestations: read
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.select.outputs.version }}
+    steps:
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ -z "$TAG" ]]; then
+            TAG=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+              --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          fi
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+  install:
+    needs: select
+    if: needs.select.outputs.version != ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, runtime: rocky8}
+          - {target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, runtime: debian11}
+          - {target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm, runtime: rocky8-arm64}
+          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04, runtime: alpine}
+          - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm, runtime: alpine}
+          - {target: aarch64-apple-darwin, runner: macos-15, runtime: native}
+          - {target: x86_64-apple-darwin, runner: macos-15-intel, runtime: native}
+          - {target: x86_64-pc-windows-msvc, runner: windows-2025, runtime: native}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.select.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      RUNTIME: ${{ matrix.runtime }}
+      PYTHONUTF8: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/v${{ needs.select.outputs.version }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.13'}
+      - name: Verify release downloads before extraction
+        run: |
+          extension=tar.gz
+          if [[ $RUNNER_OS == Windows ]]; then extension=zip; fi
+          archive="sparkles-$VERSION-$TARGET.$extension"
+          gh release download "v$VERSION" -p "$archive" -p SHA256SUMS -p SHA256SUMS.sigstore.json
+          for subject in SHA256SUMS "$archive"; do
+            gh attestation verify "$subject" --repo "$GITHUB_REPOSITORY" --bundle SHA256SUMS.sigstore.json \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-digest "$(git rev-parse HEAD)"
+          done
+          if [[ $RUNTIME != native ]]; then
+            image=$(python -c 'import json,os; print(json.load(open("scripts/server-artifact-images.json"))["runtimes"][os.environ["RUNTIME"]])')
+            docker pull "$image"
+          fi
+          python scripts/server-installed-smoke.py --archive "$archive" --checksums SHA256SUMS \
+            --target "$TARGET" --version "$VERSION" --runtime "$RUNTIME" --out .artifacts/smoke
+      - name: Verify both registries and run the installed images on each architecture
+        if: startsWith(matrix.runtime, 'rocky')
+        env:
+          HUB: ${{ vars.DOCKERHUB_IMAGE }}
+        run: |
+          for registry in "docker.io/$HUB" "ghcr.io/$GITHUB_REPOSITORY"; do
+            for suffix in '' -ocr; do
+              ref="$registry:$VERSION$suffix"
+              gh attestation verify "oci://$ref" --repo "$GITHUB_REPOSITORY" \
+                --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-digest "$(git rev-parse HEAD)"
+              docker pull "$ref"
+              python scripts/server_image.py "$ref" "$VERSION" ${suffix:+--ocr}
+            done
+          done

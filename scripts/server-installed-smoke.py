@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Test an extracted candidate in a pinned clean runtime container; never build."""
+"""Test an extracted candidate on a native runner or in a clean container; never build."""
 import argparse
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
-import ssl
-import stat
 import tempfile
 import time
 import urllib.error
@@ -33,94 +32,7 @@ def expected_bindings(extra=False):
             for subject, value in values]
 
 
-def debian_trust_fixture(output, execute=None):
-    """Extract one pinned public CA data file without starting the donor image."""
-    execute = execute or subprocess.run
-    fixture = artifact.IMAGES["debian_trust_fixture"]
-    artifact.require(fixture["version"] == 1 and fixture["donor_runtime"] == "rocky8", "unsupported trust fixture")
-    image = artifact.IMAGES["runtimes"][fixture["donor_runtime"]]
-    name = "sparkles-ca-donor-" + uuid.uuid4().hex
-    target = output / "debian-ca-bundle.pem"
-    def docker(*args, check=True):
-        result = execute(["docker", *map(str, args)], capture_output=True, text=True, timeout=45)
-        if check and result.returncode:
-            raise RuntimeError(f"docker {args[0]} failed: {result.stderr.strip()}")
-        return result
-    try:
-        docker("create", "--name", name, "--pull=never", "--platform=linux/amd64", image)
-        docker("cp", f"{name}:{fixture['path']}", target)
-    finally:
-        removal = docker("rm", "--force", name, check=False)
-        artifact.require(removal.returncode == 0 or "No such container" in removal.stderr,
-                         "failed to remove CA donor")
-    artifact.require(target.exists() and not target.is_symlink() and stat.S_ISREG(target.stat().st_mode),
-                     "trust fixture must be a regular file")
-    artifact.require(target.stat().st_size == fixture["size"] and artifact.sha256(target) == fixture["sha256"],
-                     "trust fixture size or digest mismatch")
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.load_verify_locations(cafile=str(target))
-    artifact.require(bool(context.get_ca_certs()), "trust fixture contains no CA certificates")
-    return target, {**fixture, "donor_image": image, "file": target.name}
-
-
-class Runtime:
-    def __init__(self, image, root, data, logs, execute=None, user=None, trust_file=None):
-        self.image, self.root, self.data, self.logs = image, root, data, logs
-        self.execute = execute or subprocess.run
-        self.user = user if user is not None else (os.getuid(), os.getgid())
-        self.name = "sparkles-installed-" + uuid.uuid4().hex
-        self.trust_file = trust_file
-        self.created = False
-        self.base = None
-
-    def docker(self, *args, check=True, timeout=45):
-        result = self.execute(["docker", *map(str, args)], capture_output=True, text=True,
-                              timeout=timeout)
-        if check and result.returncode:
-            raise RuntimeError(f"docker {args[0]} failed: {result.stderr.strip()}")
-        return result
-
-    def binary(self, *args):
-        return self.docker("exec", self.name, "/opt/sparkles/bin/sparkles", *args).stdout
-
-    def start(self):
-        # No image is built and no runtime packages or libraries are installed.
-        artifact.require(all(value > 0 for value in self.user),
-                         "installed smoke requires a non-root host UID and GID")
-        # Even a timed-out create may leave the uniquely named container behind.
-        self.created = True
-        trust = (["--mount", f"type=bind,source={self.trust_file},target=/opt/sparkles-trust/ca.pem,readonly",
-                  "--env", "SSL_CERT_FILE=/opt/sparkles-trust/ca.pem"] if self.trust_file else [])
-        self.docker("create", "--name", self.name, "--pull=never", "--platform=linux/amd64",
-                    "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                    "--memory=1g", "--memory-swap=1g", "--pids-limit=256", "--cpus=1",
-                    "--user", f"{self.user[0]}:{self.user[1]}",
-                    "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
-                    "--mount", f"type=bind,source={self.root},target=/opt/sparkles,readonly",
-                    "--mount", f"type=bind,source={self.data},target=/data",
-                    "--env", "XDG_CONFIG_HOME=/tmp/config", "--env", "XDG_CACHE_HOME=/tmp/cache",
-                    "--env", "XDG_STATE_HOME=/tmp/state", "--env", "SPARKLES_UI_DIR=",
-                    "--env", "LD_LIBRARY_PATH=", "--publish", "127.0.0.1::3030",
-                    *trust, "--entrypoint", "/opt/sparkles/bin/sparkles", self.image,
-                    "--memory-profile", "small", "serve", "--data", "/data",
-                    "--host", "0.0.0.0", "--port", "3030", "--allow-open-network")
-        self.docker("start", self.name)
-        address = self.docker("port", self.name, "3030/tcp").stdout.strip()
-        artifact.require(address.startswith("127.0.0.1:") and address.count("\n") == 0,
-                         "runtime must publish only one loopback port")
-        self.base = "http://" + address
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            try:
-                self.request("/$/ready")
-                self.binary("ping", "--quiet", "--timeout", "4", "127.0.0.1:3030")
-                return
-            except (urllib.error.URLError, TimeoutError, ConnectionError):
-                state = self.docker("inspect", "--format={{.State.Running}}", self.name).stdout.strip()
-                artifact.require(state == "true", "installed server exited during startup")
-                time.sleep(0.2)
-        raise RuntimeError("installed server did not become ready within 120 seconds")
-
+class Queries:
     def request(self, path, data=None, content_type=None):
         headers = {"Accept": "application/sparql-results+json"}
         if content_type:
@@ -146,6 +58,64 @@ class Runtime:
         artifact.require(count["results"]["bindings"][0]["count"]["value"] == str(11 if extra else 10),
                          "wrong dataset count")
 
+
+class Runtime(Queries):
+    def __init__(self, image, root, data, logs, execute=None, user=None, arch="amd64"):
+        self.image, self.root, self.data, self.logs = image, root, data, logs
+        self.execute = execute or subprocess.run
+        self.user = user if user is not None else (os.getuid(), os.getgid())
+        self.name = "sparkles-installed-" + uuid.uuid4().hex
+        self.arch = arch
+        self.created = False
+        self.base = None
+
+    def docker(self, *args, check=True, timeout=45):
+        result = self.execute(["docker", *map(str, args)], capture_output=True, text=True,
+                              timeout=timeout)
+        if check and result.returncode:
+            raise RuntimeError(f"docker {args[0]} failed: {result.stderr.strip()}")
+        return result
+
+    def binary(self, *args):
+        return self.docker("exec", self.name, "/opt/sparkles/bin/sparkles", *args).stdout
+
+    def start(self):
+        # No image is built and no runtime packages or libraries are installed.
+        artifact.require(all(value > 0 for value in self.user),
+                         "installed smoke requires a non-root host UID and GID")
+        # Even a timed-out create may leave the uniquely named container behind.
+        self.created = True
+        self.docker("create", "--name", self.name, "--pull=never", f"--platform=linux/{self.arch}",
+                    "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                    "--memory=1g", "--memory-swap=1g", "--pids-limit=256", "--cpus=1",
+                    "--user", f"{self.user[0]}:{self.user[1]}",
+                    "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
+                    "--mount", f"type=bind,source={self.root},target=/opt/sparkles,readonly",
+                    "--mount", f"type=bind,source={self.data},target=/data",
+                    "--env", "XDG_CONFIG_HOME=/tmp/config", "--env", "XDG_CACHE_HOME=/tmp/cache",
+                    "--env", "XDG_STATE_HOME=/tmp/state", "--env", "SPARKLES_UI_DIR=",
+                    "--env", "LD_LIBRARY_PATH=", "--publish", "127.0.0.1::3030",
+                    "--env", "SSL_CERT_FILE=/absent.pem", "--env", "SSL_CERT_DIR=/absent",
+                    "--entrypoint", "/opt/sparkles/bin/sparkles", self.image,
+                    "--memory-profile", "small", "serve", "--data", "/data",
+                    "--host", "0.0.0.0", "--port", "3030", "--allow-open-network")
+        self.docker("start", self.name)
+        address = self.docker("port", self.name, "3030/tcp").stdout.strip()
+        artifact.require(address.startswith("127.0.0.1:") and address.count("\n") == 0,
+                         "runtime must publish only one loopback port")
+        self.base = "http://" + address
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            try:
+                self.request("/$/ready")
+                self.binary("ping", "--quiet", "--timeout", "4", "127.0.0.1:3030")
+                return
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                state = self.docker("inspect", "--format={{.State.Running}}", self.name).stdout.strip()
+                artifact.require(state == "true", "installed server exited during startup")
+                time.sleep(0.2)
+        raise RuntimeError("installed server did not become ready within 120 seconds")
+
     def stop(self):
         self.docker("stop", "--time", "30", self.name, timeout=40)
         state = json.loads(self.docker("inspect", "--format={{json .State}}", self.name).stdout)
@@ -163,32 +133,100 @@ class Runtime:
                 artifact.require(not self.created, "failed to remove installed-smoke container")
 
 
-def smoke(archive, checksums, version, runtime, output):
-    artifact.require(runtime in artifact.IMAGES["runtimes"], "unsupported runtime image")
+def exercise(process, generation):
+    if generation == 0:
+        triples = "".join(f'<urn:sparkles:smoke:{i:02}> <{PREDICATE}> "{i}"^^<{XSD}> .\n'
+                          for i in range(10)).encode()
+        for dataset, kind in (("ephemeral", "mem"), ("durable", "persistent")):
+            process.request("/$/datasets", json.dumps({"dbName": dataset, "dbType": kind}).encode(),
+                            "application/json")
+            process.request(f"/{dataset}/data", triples, "application/n-triples")
+            process.answers(dataset)
+        update = f'INSERT DATA {{ <urn:sparkles:smoke:extra> <{PREDICATE}> "10"^^<{XSD}> }}'
+        process.request("/durable/update", update.encode(), "application/sparql-update")
+        process.answers("durable", extra=True)
+    else:
+        process.answers("durable", extra=True)
+        try:
+            result = process.query("ephemeral", "SELECT (COUNT(*) AS ?n) { ?s ?p ?o }")
+            artifact.require(result["results"]["bindings"][0]["n"]["value"] == "0",
+                             "memory dataset unexpectedly persisted data")
+        except urllib.error.HTTPError as error:
+            artifact.require(error.code == 404, "unexpected memory dataset reopen response")
+
+
+class Native(Queries):
+    """Exercise the installed executable outside the source tree on Windows and macOS."""
+
+    def __init__(self, binary, data, logs):
+        self.exe, self.data, self.logs = binary, data, logs
+        self.env = dict(os.environ, RUST_LOG="info", NO_COLOR="1", SPARKLES_UI_DIR="",
+                        SSL_CERT_FILE=str(data / "missing.pem"), SSL_CERT_DIR=str(data / "missing"))
+        self.child = None
+
+    def binary(self, *args):
+        return subprocess.run([self.exe, *args], cwd=self.data, env=self.env,
+                              check=True, capture_output=True, timeout=45, text=True).stdout
+
+    def start(self):
+        with self.logs.open("wb") as log:
+            self.child = subprocess.Popen([self.exe, "--memory-profile", "small", "serve", "--data",
+                                           self.data, "--host", "127.0.0.1", "--port", "0"],
+                                          cwd=self.data, env=self.env, stdout=log, stderr=log)
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and self.child.poll() is None:
+            match = re.search(rb"listening on http://127[.]0[.]0[.]1:([0-9]+)/", self.logs.read_bytes())
+            if match:
+                self.base = f"http://127.0.0.1:{int(match[1])}"
+                try:
+                    self.request("/$/ready")
+                    self.binary("ping", self.base)
+                    return
+                except (urllib.error.URLError, TimeoutError, ConnectionError):
+                    pass
+            time.sleep(0.2)
+        raise RuntimeError(self.logs.read_text(errors="replace"))
+
+    def stop(self):
+        artifact.require(self.child.poll() is None, "installed server exited before shutdown")
+        self.child.terminate()
+        result = self.child.wait(timeout=40)
+        # TerminateProcess on Windows is an abrupt stop. The second open checks WAL recovery.
+        artifact.require(os.name == "nt" or result == 0, "installed server failed shutdown")
+
+    def cleanup(self):
+        if self.child and self.child.poll() is None:
+            self.child.kill()
+            self.child.wait()
+
+
+def smoke(archive, checksums, version, runtime, output, target=artifact.TARGET):
+    artifact.require(runtime == "native" or runtime in artifact.IMAGES["runtimes"], "unsupported runtime image")
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
-    image = artifact.IMAGES["runtimes"][runtime]
-    user = (os.getuid(), os.getgid())
+    native = runtime == "native"
+    image = None if native else artifact.IMAGES["runtimes"][runtime]
+    user = (None, None) if native else (os.getuid(), os.getgid())
     receipt = {"passed": False, "runtime": runtime, "image": image,
                "container_user": {"uid": user[0], "gid": user[1]},
                "archive_sha256": artifact.sha256(archive), "version": version}
     try:
-        artifact.require(all(value > 0 for value in user),
+        artifact.require(native or all(value > 0 for value in user),
                          "installed smoke requires a non-root host UID and GID")
         with tempfile.TemporaryDirectory(prefix="sparkles-installed-") as temporary:
             work = Path(temporary)
-            root, record = artifact.verify(archive, checksums, work / "installed", version)
-            artifact.require(record.get("builder") == artifact.IMAGES["builder"], "wrong builder identity")
+            root, record = artifact.verify(archive, checksums, work / "installed", version, target)
+            artifact.require(record.get("builder") == artifact.BUILDERS[target], "wrong builder identity")
             artifact.require(record.get("default_features_requested") is True, "defaults were not requested")
             receipt["commit"] = record["commit"]
             # The pinned runtime must already exist locally; pulling is a separate explicit step.
-            trust_file = None
-            if runtime == "debian11":
-                trust_file, receipt["trust_fixture"] = debian_trust_fixture(output)
             data = work / "data"
             data.mkdir()
             for generation in range(2):
-                process = Runtime(image, root, data, output / f"server-{generation}.log", user=user, trust_file=trust_file)
+                logs = output / f"server-{generation}.log"
+                process = (Native(root / artifact.executable(target), data, logs) if native else
+                           Runtime(image, root, data, logs, user=user,
+                                   arch="arm64" if target.startswith("aarch64") else "amd64"))
                 try:
                     process.start()
                     artifact.require(process.binary("--version").strip() == f"sparkles {version}",
@@ -210,25 +248,7 @@ def smoke(archive, checksums, version, runtime, output):
                         payload, mime = process.request("/ui/" if asset == "index.html" else "/ui/" + asset)
                         artifact.require(mime in types and hashlib.sha256(payload).hexdigest() ==
                                          record["ui"]["files"][asset], "wrong embedded UI asset")
-                    if generation == 0:
-                        triples = "".join(f'<urn:sparkles:smoke:{i:02}> <{PREDICATE}> "{i}"^^<{XSD}> .\n'
-                                          for i in range(10)).encode()
-                        for dataset, kind in (("ephemeral", "mem"), ("durable", "persistent")):
-                            process.request("/$/datasets", json.dumps({"dbName": dataset, "dbType": kind}).encode(),
-                                            "application/json")
-                            process.request(f"/{dataset}/data", triples, "application/n-triples")
-                            process.answers(dataset)
-                        update = f'INSERT DATA {{ <urn:sparkles:smoke:extra> <{PREDICATE}> "10"^^<{XSD}> }}'
-                        process.request("/durable/update", update.encode(), "application/sparql-update")
-                        process.answers("durable", extra=True)
-                    else:
-                        process.answers("durable", extra=True)
-                        try:
-                            result = process.query("ephemeral", "SELECT (COUNT(*) AS ?n) { ?s ?p ?o }")
-                            artifact.require(result["results"]["bindings"][0]["n"]["value"] == "0",
-                                             "memory dataset unexpectedly persisted data")
-                        except urllib.error.HTTPError as error:
-                            artifact.require(error.code == 404, "unexpected memory dataset reopen response")
+                    exercise(process, generation)
                     process.stop()
                 finally:
                     process.cleanup()
@@ -242,10 +262,11 @@ def main():
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--checksums", type=Path, required=True)
     parser.add_argument("--version", required=True)
-    parser.add_argument("--runtime", choices=artifact.IMAGES["runtimes"], required=True)
+    parser.add_argument("--target", choices=artifact.BUILDERS, default=artifact.TARGET)
+    parser.add_argument("--runtime", choices=[*artifact.IMAGES["runtimes"], "native"], required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    smoke(args.archive, args.checksums, args.version, args.runtime, args.out)
+    smoke(args.archive, args.checksums, args.version, args.runtime, args.out, args.target)
 
 
 if __name__ == "__main__":

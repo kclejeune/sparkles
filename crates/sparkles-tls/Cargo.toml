@@ -1,0 +1,16 @@
+[package]
+name = "sparkles-tls"
+description = "HTTP trust roots for Sparkles clients on minimal systems"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies]
+rustls-native-certs = "0.8"
+webpki-root-certs = "1"
+
+[lints]
+workspace = true

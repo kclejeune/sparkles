@@ -22,6 +22,7 @@ Sparkles bundles deployment targets, readiness probes, layered settings, memory 
 ### Deployment
 
 - [NixOS](../USAGE.md#deploying-on-nixos) configures `services.sparkles` under systemd, and [Home Manager](../USAGE.md#home-manager) configures `programs.sparkles` for the CLI and agent hooks.
+- [Server distributions](../DEVELOPMENT.md#server-artifact-candidates) include the CLI, embedded UI, man pages, completions, OpenAPI and license notices. Signed release files carry a separate Sigstore bundle.
 - [Docker and Compose](../USAGE.md#docker) ship an unprivileged server and UI image, with Compose binding loopback by default.
 - [Kubernetes Helm](../USAGE.md#kubernetes-helm) deploys a single-replica StatefulSet once the image and authentication configuration are supplied.
 - [Source builds](../DEVELOPMENT.md#building-from-source) compile the single binary with the required Cargo features.

@@ -36,7 +36,7 @@ ARG RUST_VERSION=1.99.1
 ARG NODE_VERSION=24.21.0
 ARG PNPM_VERSION=10.34.5
 # must equal the wasm-bindgen crate's version in Cargo.lock (scripts/build-fmt-wasm.sh checks)
-ARG WASM_BINDGEN_VERSION=0.2.129
+ARG WASM_BINDGEN_VERSION=0.2.130
 # the builders and the runtime use the same Debian release, so the binary finds the glibc
 # it was linked against
 ARG DEBIAN_RELEASE=bookworm
@@ -184,14 +184,14 @@ RUN apt-get update \
     && install -d -o sparkles -g sparkles /data
 COPY scripts/docker-healthcheck.sh /usr/local/bin/sparkles-healthcheck
 COPY LICENSE THIRD_PARTY_LICENSES.md /usr/share/doc/sparkles/
-COPY --from=ui /src/ui/build/licenses.txt /usr/share/doc/sparkles/THIRD_PARTY_LICENSES-UI.md
+COPY THIRD_PARTY_LICENSES-UI.md /usr/share/doc/sparkles/
 
 LABEL org.opencontainers.image.title="Sparkles" \
       org.opencontainers.image.description="RDF database with a Jena/Fuseki-compatible SPARQL server and web UI" \
       org.opencontainers.image.source="https://github.com/kclejeune/sparkles" \
       org.opencontainers.image.licenses="Apache-2.0"
 
-USER sparkles:sparkles
+USER 10001:10001
 WORKDIR /data
 VOLUME /data
 EXPOSE 3030
@@ -209,13 +209,23 @@ CMD ["serve", "--data", "/data", "--host", "0.0.0.0", "--port", "3030"]
 
 # The OCR variant. The libraries' license notices are in /usr/share/doc/pdfium and
 # /usr/share/doc/onnxruntime.
-FROM base AS ocr
+FROM base AS ocr-base
 COPY --from=ocr-libs /out/lib/ /usr/local/lib/sparkles/
 COPY --from=ocr-libs /out/doc/ /usr/share/doc/
 ENV PDFIUM_LIB_PATH=/usr/local/lib/sparkles/libpdfium.so \
     ORT_DYLIB_PATH=/usr/local/lib/sparkles/libonnxruntime.so
-COPY --from=server-ocr /out/sparkles /usr/local/bin/sparkles
 LABEL org.opencontainers.image.title="Sparkles (OCR)"
+
+# CI supplies the verified manylinux distribution as a named BuildKit context.
+# Both images contain exactly the binary covered by the release checksum.
+FROM base AS distribution
+COPY --from=server-dist /bin/sparkles /usr/local/bin/sparkles
+
+FROM ocr-base AS distribution-ocr
+COPY --from=server-dist /bin/sparkles /usr/local/bin/sparkles
+
+FROM ocr-base AS ocr
+COPY --from=server-ocr /out/sparkles /usr/local/bin/sparkles
 
 # The default image. It is the last stage, so `docker build .` builds it.
 FROM base AS runtime

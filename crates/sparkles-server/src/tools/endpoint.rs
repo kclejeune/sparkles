@@ -122,6 +122,7 @@ impl Endpoint {
             );
         }
         let mut b = Client::builder()
+            .tls_certs_merge(sparkles::outbound::fallback_roots())
             .connect_timeout(std::time::Duration::from_secs(30))
             .user_agent(concat!("sparkles/", env!("CARGO_PKG_VERSION")));
         b = b.timeout(a.timeout.map(std::time::Duration::from_secs_f64));

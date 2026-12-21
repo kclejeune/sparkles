@@ -4,6 +4,12 @@
 
 ### Wave F
 
+- Server candidates include seven native archives, separate debug symbols,
+  checksums and two multi-architecture images. The release workflow signs build
+  provenance, publishes the images and Helm chart and prepares a draft release.
+- Server and CLI HTTP clients use bundled Mozilla roots when no native certificates
+  load on Linux. A configured nonempty trust store retains its authority.
+
 - The server sizes automatic caches and query memory from Linux cgroup v1
   and v2 headroom and reports current headroom alongside startup sizing.
 - Version 1 deployments accept server limits and locks. Text administration

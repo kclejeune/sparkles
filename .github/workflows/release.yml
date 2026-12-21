@@ -1,0 +1,156 @@
+name: Server release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        type: boolean
+        default: true
+        description: Check all candidates without publishing. Clear on main to push test images only.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+        with: {fetch-depth: 0, persist-credentials: false}
+      - id: check
+        env:
+          ENABLED: ${{ vars.SERVER_PUBLISH }}
+          HUB: ${{ vars.DOCKERHUB_IMAGE }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            git merge-base --is-ancestor HEAD origin/main
+            python3 scripts/server_preflight.py release "$GITHUB_REF_NAME"
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          elif [[ $DRY_RUN == true ]]; then
+            exit 0
+          else
+            [[ $GITHUB_REF == refs/heads/main ]]
+            echo "version=sha-${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ $ENABLED == true ]]; then
+            [[ $HUB =~ ^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$ ]]
+            echo publish=true >> "$GITHUB_OUTPUT"
+          fi
+
+  candidates:
+    needs: preflight
+    uses: ./.github/workflows/server-artifacts.yml
+
+  images:
+    needs: [preflight, candidates]
+    if: needs.preflight.outputs.publish == 'true'
+    environment: server-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [standard, ocr]
+        registry: [docker.io, ghcr.io]
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      IMAGE: ${{ matrix.registry == 'docker.io' && format('docker.io/{0}', vars.DOCKERHUB_IMAGE) || format('ghcr.io/{0}', github.repository) }}
+    steps:
+      - uses: actions/checkout@v5
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {pattern: 'server-images-*', path: images, merge-multiple: true}
+      - uses: docker/setup-buildx-action@v3
+      - run: sudo apt-get update && sudo apt-get install -y skopeo
+      - uses: docker/login-action@v3
+        if: matrix.registry == 'docker.io'
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/login-action@v3
+        if: matrix.registry == 'ghcr.io'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: index
+        run: python3 scripts/server_publish.py "$IMAGE" "$VERSION" images "$GITHUB_OUTPUT" ${{ matrix.variant == 'ocr' && '--ocr' || '' }}
+      - uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA"
+
+  draft:
+    needs: [preflight, images]
+    if: github.event_name == 'push' && needs.preflight.outputs.publish == 'true'
+    environment: server-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {name: server-distributions, path: dist}
+      - run: |
+          python3 scripts/server_preflight.py release "$GITHUB_REF_NAME" > notes.md
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+      - uses: actions/attest@v4
+        id: provenance
+        with:
+          subject-path: dist/*
+      - name: Verify every release subject with the signed SLSA bundle
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          for file in dist/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" --bundle "$BUNDLE"
+          done
+          cp "$BUNDLE" dist/SHA256SUMS.sigstore.json
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and compare the OCI chart
+        run: |
+          helm push "dist/sparkles-$VERSION.tgz" "oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts"
+          helm pull "oci://ghcr.io/$GITHUB_REPOSITORY_OWNER/charts/sparkles" --version "$VERSION"
+          cmp "sparkles-$VERSION.tgz" "dist/sparkles-$VERSION.tgz"
+      - uses: helm/kind-action@v1
+        with: {install_only: true}
+      - name: Exercise the published chart and image in kind
+        run: |
+          docker pull "ghcr.io/$GITHUB_REPOSITORY:$VERSION"
+          SKIP_BUILD=1 SPARKLES_CHART="$PWD/sparkles-$VERSION.tgz" scripts/helm-smoke.sh "ghcr.io/$GITHUB_REPOSITORY:$VERSION"
+      - name: Leave the verified release for maintainer publication
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Sparkles $VERSION" --notes-file notes.md dist/*

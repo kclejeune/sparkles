@@ -81,6 +81,7 @@ pub fn build_client(
 ) -> Result<reqwest::Client> {
     validate_primary_url(&spec.primary, spec.allow_http)?;
     let mut builder = reqwest::Client::builder()
+        .tls_certs_merge(sparkles::outbound::fallback_roots())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(

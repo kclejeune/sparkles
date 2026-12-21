@@ -20,7 +20,7 @@ helm install sparkles deploy/helm/sparkles -n sparkles --create-namespace \
 
 | Key | Default | Description |
 |---|---|---|
-| `image.repository` | `sparkles` | Server image; the project publishes no images, so build and push one from the repository `Dockerfile`. |
+| `image.repository` | `ghcr.io/kclejeune/sparkles` | The release image mirror. Override this for a locally built image. |
 | `image.tag` | the chart's appVersion | The image tag. |
 | `image.pullPolicy` | `IfNotPresent` | |
 | `imagePullSecrets` | `[]` | Pull secrets for private registries. |

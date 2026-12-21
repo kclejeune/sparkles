@@ -25,22 +25,13 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# what ships: the server binary on the platforms of flake.nix, and the formatter's
-# WebAssembly module the UI embeds
-ROOTS = [
-    (
-        "sparkles-server",
-        [
-            "x86_64-unknown-linux-gnu",
-            "aarch64-unknown-linux-gnu",
-            "x86_64-apple-darwin",
-            "aarch64-apple-darwin",
-        ],
-    ),
-    ("sparkles-fmt-wasm", ["wasm32-unknown-unknown"]),
+BINDING_TARGETS = [
+    "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc",
 ]
-BINDING_TARGETS = [*ROOTS[0][1], "x86_64-pc-windows-msvc"]
 NODE_TARGETS = [*BINDING_TARGETS, "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+# The server ships on the same targets as Node, with the formatter Wasm in the UI.
+ROOTS = [("sparkles-server", NODE_TARGETS), ("sparkles-fmt-wasm", ["wasm32-unknown-unknown"])]
 # file names (case-insensitive) that carry a license or a notice
 LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense|patents?)([-._].*)?$", re.I)
 

@@ -107,7 +107,7 @@ out=$(render -f "$chart/ci/models-image-values.yaml")
 sts=$(yq 'select(.kind == "StatefulSet")' <<< "$out")
 [[ $(yq '.spec.template.spec.volumes[] | select(.name == "models") | .image.reference' <<< "$sts") == registry.example.org/sparkles-models:qwen3-embedding-0.6b ]] || fail "image: image volume"
 [[ $(yq '.spec.template.spec.containers[0].volumeMounts[] | select(.name == "models") | .subPath' <<< "$sts") == models ]] || fail "image: subPath"
-[[ $(yq '.spec.template.spec.containers[0].image' <<< "$sts") == sparkles:0.1.0-ocr ]] || fail "image: OCR image"
+[[ $(yq '.spec.template.spec.containers[0].image' <<< "$sts") == ghcr.io/kclejeune/sparkles:0.1.0-ocr ]] || fail "image: OCR image"
 args=$(server_args <<< "$out")
 has_arg "$args" --pdf-ocr-models image
 has_arg "$args" /ocr-models image

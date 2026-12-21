@@ -765,6 +765,7 @@ pub fn run(url: &str, token: Option<String>, insecure: bool) -> Result<()> {
     let remote = crate::remote::Remote::open(Some(url), insecure)?;
     let token = token.filter(|t| !t.is_empty()).or(remote.token);
     let client = reqwest::Client::builder()
+        .tls_certs_merge(sparkles::outbound::fallback_roots())
         .connect_timeout(CONNECT_TIMEOUT)
         .user_agent(concat!("sparkles/", env!("CARGO_PKG_VERSION")))
         .build()

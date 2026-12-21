@@ -7,9 +7,8 @@ nameOverride: ""
 fullnameOverride: ""
 
 image:
-  # -- The server image. The project publishes none, so build and push your own
-  # (docs/USAGE.md#docker).
-  repository: sparkles
+  # -- The GHCR mirror of the server image. Override for local builds.
+  repository: ghcr.io/kclejeune/sparkles
   # -- The image tag. Defaults to the chart's appVersion.
   tag: ""
   pullPolicy: IfNotPresent

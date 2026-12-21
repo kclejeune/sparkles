@@ -16,7 +16,7 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-sparkles = { workspace = true, features = ["zstd", "brotli"] }
+sparkles = { workspace = true, features = ["zstd", "brotli", "bundled-roots"] }
 sparkles-runtime.workspace = true
 sparkles-http.workspace = true
 sparkles-openapi.workspace = true

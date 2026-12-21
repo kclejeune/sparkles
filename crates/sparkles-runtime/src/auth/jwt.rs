@@ -136,6 +136,7 @@ pub const MAX_IDP_BODY: usize = 1 << 20;
 /// HTTP never uses a proxy, since the proxy would then see the codes and tokens.
 pub fn idp_client(base: &str) -> Result<reqwest::Client> {
     let b = reqwest::Client::builder()
+        .tls_certs_merge(sparkles::outbound::fallback_roots())
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none());
     let loopback = reqwest::Url::parse(base).is_ok_and(|u| {

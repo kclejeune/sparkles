@@ -1,4 +1,4 @@
-# Unpublished Linux candidates. No registry/release/tag operations.
+# Unpublished server candidates. No registry/release/tag operations.
 #
 # mbx builds in local mode with no remote cache and no saved store. A saved store took
 # about 3.4 GB of GitHub's 10 GB repository cache, which pushed the CI test build's caches
@@ -6,10 +6,27 @@
 name: Server artifact candidates
 
 on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_call:
+    inputs:
+      github-hosted:
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths: &paths
       - '.github/workflows/server-artifacts.yml'
+      - '.github/workflows/release*.yml'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'deploy/**'
+      - 'nix/**'
+      - 'flake.*'
+      - 'scripts/docker-healthcheck.sh'
+      - 'scripts/helm-*.sh'
+      - 'scripts/server_*'
+      - 'scripts/third-party-licenses.py'
       - 'scripts/server-artifact*'
       - 'scripts/ci-linux-artifact.sh'
       - 'scripts/install-mbx-container.sh'
@@ -73,50 +90,7 @@ jobs:
           git -C "$GITHUB_WORKSPACE" status --porcelain --untracked-files=normal
           # END SERVER ARTIFACT WORKSPACE TRUST
       - name: Admit builder capacity and tools before setup
-        run: |
-          /opt/python/cp313-cp313/bin/python3 - <<'PY'
-          # BEGIN SERVER ARTIFACT PREFLIGHT
-          import json
-          import os
-          from pathlib import Path
-          import platform
-          import shutil
-
-          gib = 1024 ** 3
-          memory = {}
-          for line in Path('/proc/meminfo').read_text().splitlines():
-              fields = line.split()
-              if fields and fields[0] in ('MemTotal:', 'MemAvailable:'):
-                  memory[fields[0][:-1]] = int(fields[1]) * 1024
-          tools = ('bash', 'git', 'curl', 'cc', 'c++', 'cmake', 'perl', 'readelf', 'objcopy')
-          capacity = {
-              'system': platform.system(),
-              'machine': platform.machine(),
-              'os_release': Path('/etc/os-release').read_text(),
-              'cpu_count': os.cpu_count() or 0,
-              'host_memory_total_bytes': memory.get('MemTotal', 0),
-              'host_memory_available_bytes': memory.get('MemAvailable', 0),
-              'workspace_free_bytes': shutil.disk_usage('.').free,
-              'missing_tools': [tool for tool in tools if shutil.which(tool) is None],
-          }
-          failures = []
-          if capacity['system'] != 'Linux' or capacity['machine'] != 'x86_64':
-              failures.append('requires Linux x86_64')
-          if capacity['cpu_count'] < 4:
-              failures.append('requires at least 4 host CPUs')
-          if capacity['host_memory_total_bytes'] < 15 * gib:
-              failures.append('requires at least 15 GiB physical host memory')
-          if capacity['host_memory_available_bytes'] < 14 * gib:
-              failures.append('requires at least 14 GiB available host memory')
-          if capacity['workspace_free_bytes'] < 24 * gib:
-              failures.append('requires at least 24 GiB free workspace storage')
-          if capacity['missing_tools']:
-              failures.append('missing native build tools')
-          print(json.dumps({'capacity': capacity, 'failures': failures}, sort_keys=True))
-          if failures:
-              raise SystemExit('server artifact preflight refused: ' + '; '.join(failures))
-          # END SERVER ARTIFACT PREFLIGHT
-          PY
+        run: /opt/python/cp313-cp313/bin/python3 scripts/server_preflight.py capacity
       - name: Use the builder's Python 3.13
         run: echo /opt/python/cp313-cp313/bin >> "$GITHUB_PATH"
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -181,44 +155,195 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: server-candidate-${{ matrix.arch }}-unknown-linux-${{ matrix.abi }}
-          path: .artifacts/server-${{ matrix.arch }}-unknown-linux-${{ matrix.abi }}/sparkles-${{ matrix.arch }}-unknown-linux-${{ matrix.abi }}.tar.gz
+          path: .artifacts/server-${{ matrix.arch }}-unknown-linux-${{ matrix.abi }}/dist/*
           include-hidden-files: true
           if-no-files-found: error
 
   installed:
-    needs: build
-    runs-on: ubuntu-24.04
+    needs: [build, linux]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        runtime: [rocky8, debian11]
+        include:
+          - {runtime: rocky8, target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04}
+          - {runtime: debian11, target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04}
+          - {runtime: rocky8-arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm}
+          - {runtime: alpine, target: x86_64-unknown-linux-musl, runner: ubuntu-24.04}
+          - {runtime: alpine, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm}
     steps:
       - uses: actions/checkout@v5
         with: {persist-credentials: false}
       - uses: actions/download-artifact@v4
         with:
-          name: server-candidate-x86_64-unknown-linux-gnu
+          name: server-candidate-${{ matrix.target }}
           path: .artifacts/server-candidate
       - name: Pull the pinned clean runtime and test the installed archive
         shell: bash
         env:
           RUNTIME: ${{ matrix.runtime }}
+          TARGET: ${{ matrix.target }}
         run: |
           image=$(python3 -c 'import json,os; print(json.load(open("scripts/server-artifact-images.json"))["runtimes"][os.environ["RUNTIME"]])')
-          docker pull --platform=linux/amd64 "$image"
-          if [[ "$RUNTIME" == debian11 ]]; then
-            donor=$(python3 -c 'import json; j=json.load(open("scripts/server-artifact-images.json")); print(j["runtimes"][j["debian_trust_fixture"]["donor_runtime"]])')
-            docker pull --platform=linux/amd64 "$donor"
-          fi
+          docker pull "$image"
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
           python3 scripts/server-installed-smoke.py \
-            --archive ".artifacts/server-candidate/sparkles-$version-x86_64-unknown-linux-gnu.tar.gz" \
-            --checksums .artifacts/server-candidate/SHA256SUMS \
+            --archive ".artifacts/server-candidate/sparkles-$version-$TARGET.tar.gz" \
+            --checksums .artifacts/server-candidate/SHA256SUMS --target "$TARGET" \
             --version "$version" --runtime "$RUNTIME" --out ".artifacts/smoke-$RUNTIME"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: installed-server-${{ matrix.runtime }}
+          name: installed-server-${{ matrix.runtime }}-${{ matrix.target }}
           path: .artifacts/smoke-${{ matrix.runtime }}
           if-no-files-found: error
+
+  desktop:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: aarch64-apple-darwin, runner: macos-15}
+          - {target: x86_64-apple-darwin, runner: macos-15-intel}
+          - {target: x86_64-pc-windows-msvc, runner: windows-2025}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: packed
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      PYTHONUTF8: '1'
+      TARGET: ${{ matrix.target }}
+      BUILDER: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {name: server-ui, path: ui/build}
+      - uses: actions/setup-python@v6
+        with: {python-version: '3.13'}
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with: {cache: false, rustflags: ''}
+      # Boxington publishes Apple silicon archives only. Bootstrap the same
+      # pinned tool from crates.io before building the Intel server with mbx.
+      - if: matrix.runner == 'macos-15-intel'
+        run: |
+          cargo install --locked --version '=1.29.1' mbx
+          mbx setup --yes
+          shim="$HOME/.local/share/mbx/bin"
+          if [[ ! -x "$shim/cargo" ]]; then shim="$HOME/Library/Application Support/mbx/bin"; fi
+          test -x "$shim/cargo"
+          echo "$shim" >> "$GITHUB_PATH"
+      - uses: jdx/mr-boxington-action@v1.7.3
+        if: matrix.runner != 'macos-15-intel'
+        with:
+          backend: local
+          version: 1.29.1
+          cache-links: false
+      - name: Check Windows storage and catalog before packaging
+        if: runner.os == 'Windows'
+        run: |
+          mbx check --locked --workspace
+          mbx test --locked -p sparkles-core --lib store::
+          mbx test --locked -p sparkles --lib catalog::
+          mbx test --locked -p sparkles-backup --lib
+      - name: Package and exercise the installed native archive
+        run: |
+          mbx build --locked --release -p sparkles-server --bin sparkles --target "$TARGET"
+          exe=sparkles
+          extension=tar.gz
+          if [[ $RUNNER_OS == Windows ]]; then exe=sparkles.exe; extension=zip; fi
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          python scripts/server-artifact.py pack --binary "target/$TARGET/release/$exe" \
+            --target "$TARGET" --builder "$BUILDER" --out .artifacts/dist
+          python scripts/server-installed-smoke.py --target "$TARGET" --runtime native \
+            --archive ".artifacts/dist/sparkles-$version-$TARGET.$extension" \
+            --checksums .artifacts/dist/SHA256SUMS --version "$version" --out .artifacts/smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-candidate-${{ matrix.target }}
+          path: .artifacts/dist/*
+          if-no-files-found: error
+
+  collect:
+    needs: [installed, desktop]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {pattern: 'server-candidate-*', path: .artifacts/candidates}
+      - run: python3 scripts/server_preflight.py collect .artifacts/candidates .artifacts/dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-distributions
+          path: .artifacts/dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  images:
+    needs: [build, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04}
+          - {arch: arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with:
+          name: server-candidate-${{ matrix.target }}
+          path: .artifacts/dist
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and test both image variants without publishing
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          stem="sparkles-$version-$TARGET"
+          python3 scripts/server-artifact.py verify --archive ".artifacts/dist/$stem.tar.gz" \
+            --checksums .artifacts/dist/SHA256SUMS --version "$version" --target "$TARGET" --out .artifacts/verified
+          for suffix in '' -ocr; do
+            file=".artifacts/image-$ARCH$suffix.tar"
+            docker buildx build --build-context "server-dist=.artifacts/verified/$stem" \
+              --label "org.opencontainers.image.version=$version" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --target "distribution$suffix" --provenance=false --output "type=oci,dest=$file" .
+            skopeo copy "oci-archive:$file" "docker-daemon:sparkles:test$suffix"
+            python3 scripts/server_image.py "sparkles:test$suffix" "$version" ${suffix:+--ocr}
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-images-${{ matrix.arch }}
+          path: .artifacts/image-*.tar
+          if-no-files-found: error
+          compression-level: 0
+
+  nix-image:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+        with: {persist-credentials: false}
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa
+        with:
+          extra-conf: |
+            accept-flake-config = true
+            max-jobs = 2
+            cores = 2
+      - run: nix build .#image

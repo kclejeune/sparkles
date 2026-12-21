@@ -8314,9 +8314,7 @@ The build runs in stages. It first builds the formatter's WebAssembly module wit
 wasm-bindgen CLI of the version that `Cargo.lock` pins, and then the UI with that module,
 as `mise run ui:wasm` and `mise run ui:build` do. Then
 `cargo build --release --locked -p sparkles-server` embeds the UI into the binary with the
-default features. Node and pnpm are the versions that `mise.toml` pins. Rust is a fixed
-stable release named in the `Dockerfile`, because `rust-toolchain.toml` only asks for
-"stable". The runtime image is Debian bookworm slim with CA certificates, for outbound
+default features. Node and pnpm are the versions that `mise.toml` pins. Rust and wasm-bindgen match the repository pins. The runtime image is Debian bookworm slim with CA certificates, for outbound
 HTTPS to SERVICE endpoints, OIDC providers, S3 and embedding providers. The server runs
 in it as the unprivileged user `sparkles` (uid and gid 10001). The image is about 185 MB,
 or 64 MB compressed, of which the binary takes 89 MB. The workspace's release profile
@@ -8335,6 +8333,13 @@ Docker's build cache, about 3.5 GB after a build, and `docker builder prune` rem
 them.
 
 ### Images and variants
+
+[Release builds](DEVELOPMENT.md#server-artifact-candidates) use the audited GNU
+binary for each Linux architecture. Both the standard and OCR images include
+CA certificates. On Linux, the server and CLI use bundled Mozilla roots for
+HTTP when no native certificates load, including when `SSL_CERT_FILE` and
+`SSL_CERT_DIR` point to empty or missing paths. To restrict trust to a private
+CA, supply a nonempty valid trust store. An empty file does not disable HTTPS.
 
 The `Dockerfile` builds two images. The default target is the image described above. The
 `ocr` target builds the server with the `pdf-ocr` feature and adds PDFium and ONNX
@@ -8585,9 +8590,9 @@ the new one starts. The chart does not deploy [read replicas](specs/F10-replicat
 
 ### Installing the chart
 
-The project publishes no image, so build one and push it to a registry that the cluster
-can pull from. [Images and variants](#images-and-variants) shows the builds.
-Replace the example registry and `0.1.0` tag with the image built locally.
+The chart defaults to `ghcr.io/kclejeune/sparkles` at its application version.
+For an unpublished version, [build an image](#images-and-variants) and push it
+to a registry the cluster can reach. Set the repository and tag as shown below.
 Prepare an `auth.toml` file before creating the Secret. For the Ingress
 example, supply the matching host, controller and TLS Secret in the namespace.
 

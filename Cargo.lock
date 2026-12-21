@@ -5848,6 +5848,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sparesults",
+ "sparkles-tls",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5906,6 +5907,7 @@ dependencies = [
  "sparkles-graph",
  "sparkles-io",
  "sparkles-text",
+ "sparkles-tls",
  "stacker",
  "tantivy",
  "tempfile",
@@ -6610,6 +6612,15 @@ dependencies = [
  "tantivy-fst",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sparkles-tls"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "rustls-native-certs",
+ "webpki-root-certs",
 ]
 
 [[package]]

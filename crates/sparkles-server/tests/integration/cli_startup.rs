@@ -573,3 +573,33 @@ fn deployment_limits_reach_the_running_server() {
         .unwrap();
     assert_eq!(oversized.status(), 413);
 }
+
+#[cfg(feature = "auth")]
+#[test]
+fn serve_and_ping_without_system_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = dir.path().join("certs");
+    let file = dir.path().join("empty.pem");
+    for empty in [false, true] {
+        if empty {
+            std::fs::create_dir(&certs).unwrap();
+            std::fs::write(&file, []).unwrap();
+        }
+        let (_child, port) = common::ServerProcess::start(
+            common::serve()
+                .arg("--data")
+                .arg(dir.path().join("data"))
+                .env("SSL_CERT_FILE", &file)
+                .env("SSL_CERT_DIR", &certs),
+            &dir.path().join(format!("serve-{empty}.log")),
+        );
+        common::wait_ready(port);
+        let ping = common::cli()
+            .args(["ping", &format!("http://127.0.0.1:{port}")])
+            .env("SSL_CERT_FILE", &file)
+            .env("SSL_CERT_DIR", &certs)
+            .output()
+            .unwrap();
+        assert!(ping.status.success(), "{ping:?}");
+    }
+}

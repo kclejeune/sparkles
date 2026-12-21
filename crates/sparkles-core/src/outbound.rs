@@ -31,6 +31,16 @@
 
 pub(crate) mod service;
 
+#[doc(hidden)]
+#[cfg(feature = "sparkles-tls")]
+pub use sparkles_tls::fallback_roots;
+
+#[doc(hidden)]
+#[cfg(not(feature = "sparkles-tls"))]
+pub fn fallback_roots() -> impl Iterator<Item = reqwest::Certificate> {
+    std::iter::empty()
+}
+
 use ipnet::IpNet;
 use parking_lot::Mutex;
 use reqwest::Url;
@@ -1030,6 +1040,7 @@ impl OutboundPolicy {
     ) -> reqwest::Result<reqwest::blocking::Client> {
         let redirect = self.redirect_policy(failed, redirected.clone(), false);
         let mut b = reqwest::blocking::Client::builder()
+            .tls_certs_merge(fallback_roots())
             .connect_timeout(self.connect_timeout)
             .timeout(self.timeout)
             .redirect(redirect)
@@ -1113,6 +1124,7 @@ impl OutboundPolicy {
     ) -> crate::Result<reqwest::Client> {
         let redirected = Arc::new(AtomicBool::new(false));
         let mut builder = reqwest::Client::builder()
+            .tls_certs_merge(fallback_roots())
             .connect_timeout(self.connect_timeout)
             .redirect(self.redirect_policy(failed, redirected.clone(), authenticated))
             .no_proxy()

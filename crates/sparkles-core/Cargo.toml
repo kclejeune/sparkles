@@ -48,6 +48,7 @@ percent-encoding.workspace = true
 # fn:normalize-unicode (already built for URL handling)
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 reqwest.workspace = true
+sparkles-tls = { workspace = true, optional = true }
 # the outbound policy: CIDR allowlists, DNS lookups off reqwest's runtime thread
 ipnet.workspace = true
 tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
