@@ -311,7 +311,7 @@ jobs:
         with: {fetch-depth: 0, persist-credentials: false}
       - id: check
         run: |
-          git merge-base --is-ancestor HEAD origin/main
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
           python3 scripts/package_publish.py npm check >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with: {name: npm-candidates, path: dist}

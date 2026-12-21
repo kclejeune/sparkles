@@ -229,6 +229,7 @@ class Selection(unittest.TestCase):
 
     def test_the_screen_skips_only_changes_that_cannot_reach_query_execution(self):
         self.assertEqual(self.sel(BATCH_31)["screen"][0], False)
+        self.assertFalse(self.sel(["scripts/package_publish.py", "scripts/package-smoke.py"])["screen"][0])
         self.assertEqual(self.sel(["docs/ROADMAP.md", "crates/sparkles-core/src/sparql_tests.rs",
                                    "crates/sparkles-core/tests/w3c.rs", ".github/workflows/ci.yml",
                                    "scripts/gate/gate.sh", "crates/sparkles-py/src/lib.rs"])["screen"][0], False)

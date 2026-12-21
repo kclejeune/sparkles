@@ -234,6 +234,26 @@ class PreparedQuery(_PreparedBase):
         )
 
 
+def _clone_graphs(
+    graphs: Iterable[Any] | None, token: CancelToken, deadline: float | None
+) -> list[Any] | None:
+    def check() -> None:
+        if token.cancelled:
+            raise CancelledError("clone cancelled")
+        _remaining(deadline)
+
+    check()
+    if graphs is None:
+        return None
+    selected = []
+    for graph in graphs:
+        check()
+        selected.append(graph)
+    # The iterator may have blocked or cancelled on its final next() call.
+    check()
+    return selected
+
+
 @final
 class Dataset:
     """A lazy native dataset whose calls and final thread join stay off the loop."""
@@ -827,15 +847,16 @@ class Dataset:
         progress: Callable[[float, str], None] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        deadline = _deadline({"timeout": timeout})
         return await self._controlled(
-            lambda ds, tok, prog, rem: ds.clone_to(
+            lambda ds, tok, prog, _: ds.clone_to(
                 directory,
                 at=at,
-                graphs=None if graphs is None else list(graphs),
+                graphs=_clone_graphs(graphs, tok, deadline),
                 inferences=inferences,
                 cancel=tok,
                 progress=prog,
-                timeout=rem,
+                timeout=_remaining(deadline),
             ),
             cancel=cancel,
             progress=progress,
@@ -863,7 +884,7 @@ class Dataset:
             clone = await self._worker.call(
                 lambda: native.clone_to_memory(
                     at=at,
-                    graphs=None if graphs is None else list(graphs),
+                    graphs=_clone_graphs(graphs, token, deadline),
                     inferences=inferences,
                     cancel=token,
                     progress=bridge.callback,

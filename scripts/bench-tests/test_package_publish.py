@@ -7,10 +7,12 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -241,7 +243,8 @@ class Packages(unittest.TestCase):
         state = {"deploymentId": deployment, "deploymentName": name, "deploymentState": "VALIDATED"}
         with (
             contextlib.chdir(self.root),
-            patch.dict(os.environ, MAVEN_USERNAME="user", MAVEN_PASSWORD="password", MAVEN_DEPLOYMENT_ID=""),
+            patch.dict(os.environ, MAVEN_USERNAME="user", MAVEN_PASSWORD="password", MAVEN_DEPLOYMENT_ID="",
+                       GITHUB_REF_NAME="v" + VERSION, GITHUB_RUN_ATTEMPT="1", MAVEN_CONFIRMED_ABSENT=""),
             patch.object(pub.subprocess, "check_output") as portal,
             patch.object(pub, "central_bundle") as bundle,
             contextlib.redirect_stdout(io.StringIO()),
@@ -259,7 +262,8 @@ class Packages(unittest.TestCase):
         self.collect("maven")
         with (
             contextlib.chdir(self.root),
-            patch.dict(os.environ, MAVEN_USERNAME="user", MAVEN_PASSWORD="password", MAVEN_DEPLOYMENT_ID=""),
+            patch.dict(os.environ, MAVEN_USERNAME="user", MAVEN_PASSWORD="password", MAVEN_DEPLOYMENT_ID="",
+                       GITHUB_REF_NAME="v" + VERSION, GITHUB_RUN_ATTEMPT="1", MAVEN_CONFIRMED_ABSENT=""),
             patch.object(pub.subprocess, "check_output", side_effect=TimeoutError) as portal,
             patch.object(pub, "central_bundle"),
         ):
@@ -323,6 +327,99 @@ class Packages(unittest.TestCase):
             git.return_value = "different"
             with self.assertRaisesRegex(ValueError, "differs"):
                 pub.check_tag("npm", "node-v" + VERSION)
+
+    def test_binding_retry_and_missing_receipts_require_portal_decision(self):
+        self.maven()
+        self.collect("maven")
+        deployment = "deadbeef-1234-5678-90ab-123456789abc"
+        name = f"sparkles-{VERSION}-{pub.digest(self.dist / 'SHA256SUMS').hexdigest()}"
+        status = json.dumps({"deploymentId": deployment, "deploymentName": name,
+                             "deploymentState": "VALIDATED"}).encode()
+        with (
+            contextlib.chdir(self.root),
+            patch.dict(os.environ, MAVEN_USERNAME="user", MAVEN_PASSWORD="password",
+                       MAVEN_DEPLOYMENT_ID="", MAVEN_CONFIRMED_ABSENT="123/1",
+                       GITHUB_REF_NAME="jvm-v" + VERSION, GITHUB_RUN_ID="456", GITHUB_RUN_ATTEMPT="1"),
+            patch.object(pub.subprocess, "check_output") as portal,
+            patch.object(pub, "central_bundle") as bundle,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(ValueError, "Portal"):
+                pub.stage_maven(self.dist, VERSION)
+            with patch.dict(os.environ, GITHUB_REF_NAME="v" + VERSION, GITHUB_RUN_ATTEMPT="2"):
+                with self.assertRaisesRegex(ValueError, "Portal"):
+                    pub.stage_maven(self.dist, VERSION)
+            bundle.assert_not_called()
+            portal.assert_not_called()
+            portal.side_effect = [status, deployment.encode(), status]
+            with patch.dict(os.environ, MAVEN_DEPLOYMENT_ID=deployment):
+                pub.stage_maven(self.dist, VERSION)
+            bundle.assert_not_called()
+            self.assertIn("status?id=", portal.call_args.args[0][-1])
+            receipt = Path("receipts/central-deployment-1")
+            receipt.mkdir(parents=True)
+            (receipt / "deployment.txt").write_text("unconfirmed")
+            with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2", MAVEN_CONFIRMED_ABSENT="456/2"):
+                pub.stage_maven(self.dist, VERSION)
+            bundle.assert_called_once()
+            self.assertEqual(Path("deployment.txt").read_text().strip(), deployment)
+
+    def test_ancestry_does_not_follow_a_colliding_tag(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
+
+        git("init", "-q")
+        git("commit", "--allow-empty", "-qm", "main")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("commit", "--allow-empty", "-qm", "unreleased")
+        git("tag", "origin/main")
+        for workflow in ("python-wheels", "jvm-bindings", "node-packages"):
+            text = (ROOT / ".github/workflows" / (workflow + ".yml")).read_text()
+            guard = next(line.strip().split() for line in text.splitlines()
+                         if line.strip().startswith("git merge-base --is-ancestor"))
+            result = subprocess.run(guard, cwd=self.root, capture_output=True)
+            self.assertEqual(result.returncode, 1, workflow)
+
+    def test_smoke_sources_and_verification_tokens_are_isolated(self):
+        smoke = (ROOT / ".github/workflows/package-smoke.yml").read_text()
+        install = smoke.split("\n  install:\n")[1]
+        self.assertNotIn("GH_TOKEN", install.split("    steps:")[0])
+        checks = [step for step in install.split("\n      - ") if "GH_TOKEN" in step]
+        self.assertEqual(len(checks), 3)
+        for step in checks:
+            self.assertIn("bash verify.sh", step)
+            for consumer in ("pip install", "npm install", "node ", "gradlew", "docker run"):
+                self.assertNotIn(consumer, step)
+        self.assertIn("maven-candidates, path: installed/maven", install)
+        self.assertIn("inputs.registry != 'staged'", install)
+        self.assertIn("test -s SHA256SUMS", install)
+        self.assertNotIn("if [[ -f SHA256SUMS", install)
+        self.assertIn("github.event_name != 'release'", install)
+
+    def test_staged_smoke_requires_verified_jar_and_pom(self):
+        workflow = (ROOT / ".github/workflows/package-smoke.yml").read_text()
+        step = next(step for step in workflow.split("\n      - ") if "test -s SHA256SUMS" in step)
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        self.assertNotIn("curl", script)
+
+        def check():
+            return subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", script], cwd=self.root, capture_output=True,
+                env=dict(os.environ, VERSION=VERSION, RUNNER_OS="Linux"),
+            ).returncode
+
+        jar = self.root / f"sparkles-jena-all-{VERSION}.jar"
+        pom = jar.with_suffix(".pom")
+        jar.write_bytes(b"bundle")
+        pom.write_bytes(b"metadata")
+        self.assertNotEqual(check(), 0)
+        sums = self.root / "SHA256SUMS"
+        sums.write_text(f"{pub.digest(jar).hexdigest()}  {jar.name}\n")
+        self.assertNotEqual(check(), 0)
+        sums.write_text(sums.read_text() + f"{pub.digest(pom).hexdigest()}  {pom.name}\n")
+        self.assertEqual(check(), 0)
+        jar.write_bytes(b"changed")
+        self.assertNotEqual(check(), 0)
 
     def test_workflow_publication_guards_and_smoke(self):
         workflows = ROOT / ".github/workflows"

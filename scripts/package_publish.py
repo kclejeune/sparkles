@@ -352,9 +352,21 @@ def stage_maven(dist, version):
     deployment = os.getenv("MAVEN_DEPLOYMENT_ID")
     if not deployment:
         receipts = {p.read_text().strip() for p in Path("receipts").glob("*/deployment.txt")}
-        require(len(receipts) <= 1, "ambiguous Central deployments")
+        uncertain = "unconfirmed" in receipts
+        receipts.discard("unconfirmed")
+        require(len(receipts) <= 1 and "" not in receipts, "ambiguous Central deployments")
         deployment = next(iter(receipts), None)
-        require(deployment != "unconfirmed", "check the Portal for an uncertain upload before retrying")
+        # An independent binding tag cannot see the canonical run's receipts.
+        # A cancelled runner can also lose its response before saving a receipt.
+        attempt = os.getenv("GITHUB_RUN_ATTEMPT", "1")
+        retry = os.getenv("GITHUB_REF_NAME", "").startswith("jvm-v") or attempt != "1"
+        if not deployment and (uncertain or retry):
+            run = os.getenv("GITHUB_RUN_ID")
+            require(
+                run and os.getenv("MAVEN_CONFIRMED_ABSENT") == f"{run}/{attempt}",
+                "check the Portal for an uncertain upload before retrying. "
+                "Set MAVEN_DEPLOYMENT_ID or confirm absence for this run and attempt.",
+            )
     if not deployment:
         bundle = Path("central.zip")
         central_bundle(dist, version, bundle)

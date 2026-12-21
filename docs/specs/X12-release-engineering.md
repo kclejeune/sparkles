@@ -642,9 +642,12 @@ Item 58 keeps each trusted publisher in its own workflow. All three respond
 directly to the canonical version tag. A binding-specific retry checks the
 canonical commit. Manual builds stop at tested candidates. The collector checks
 eight Python wheels and an sdist, eleven npm archives and twenty Maven files.
-Publishers verify source-bound attestations and reconcile immutable files before
-upload. A Central deployment records the manifest digest in its name and waits
-for manual release after validation.
+Publishers create and verify GitHub attestations tied to the source commit and
+workflow, then reconcile immutable files before upload. The installed-package
+workflow verifies those attestations on the public downloads. Central records
+the manifest digest in the deployment name and waits for manual release after
+validation. A retry without a receipt requires the deployment ID or a check
+that the Portal has no deployment for this version.
 
 The installed-package workflow checks ten triples with SELECT and ASK on both
 architectures of Linux, macOS and Windows. It runs the JVM bundle before staging

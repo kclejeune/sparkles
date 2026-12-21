@@ -446,16 +446,19 @@ fn resolved_read_options(
 fn query_snapshot(
     ds: &Dataset,
     v: &Value,
-    opts: &QueryOptions,
+    opts: &mut QueryOptions,
 ) -> sparkles::Result<Arc<sparkles::store::Snapshot>> {
     let Some(at) = v["at"].as_str() else {
         return Ok(ds.snapshot());
     };
-    let history = sparkles::history::HistoryOptions {
-        cancel: opts.cancel.clone(),
-        deadline: opts.deadline,
-    };
-    Ok(ds.store().snapshot_at(&at.parse()?, &history)?.0)
+    let at = at.parse()?;
+    let prep = sparkles::access::Preparation::for_request(opts)?;
+    let snapshot = ds.store().snapshot_at_controlled(&at, &prep)?;
+    // The snapshot retains its replay reservation for the life of the query.
+    opts.max_memory_bytes = opts
+        .max_memory_bytes
+        .map(|cap| cap.saturating_sub(prep.used()));
+    Ok(snapshot)
 }
 
 fn eager_query(
@@ -465,8 +468,8 @@ fn eager_query(
     flag: Arc<AtomicBool>,
     deadline: Option<Instant>,
 ) -> sparkles::Result<QueryResult> {
-    let opts = read_options(ds, v, flag, false, deadline)?;
-    sparkles::sparql::query(query_snapshot(ds, v, &opts)?, text, &opts)
+    let mut opts = read_options(ds, v, flag, false, deadline)?;
+    sparkles::sparql::query(query_snapshot(ds, v, &mut opts)?, text, &opts)
 }
 /// How a query with options `v` runs, by the one execution policy. The default is
 /// automatic execution, and a write transaction (`in_transaction`) has no cursors.
@@ -508,7 +511,7 @@ fn open_cursor_with(
     ds: &Dataset,
     text: &str,
     v: &Value,
-    opts: QueryOptions,
+    mut opts: QueryOptions,
     mode: sparkles::sparql::ExecutionMode,
 ) -> sparkles::Result<OpenCursor> {
     let cursor_opts = sparkles::sparql::CursorOptions {
@@ -529,7 +532,7 @@ fn open_cursor_with(
         },
     };
     sparkles::sparql::query_execution(
-        query_snapshot(ds, v, &opts)?,
+        query_snapshot(ds, v, &mut opts)?,
         text,
         &opts,
         &cursor_opts,

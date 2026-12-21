@@ -89,6 +89,11 @@ impl PyAlgorithms {
         let req = parse_request(request)?;
         let (mut opts, at) = crate::dataset::query_options(&args)?;
         crate::dataset::apply_defaults(py, &ds, &mut opts, &args)?;
+        if at.is_some() {
+            // Resolving even a named snapshot fences the writer. Check the Python
+            // owner here, before run_again can hand the call to another thread.
+            crate::dataset::check_transaction(py, &ds)?;
+        }
         let token = args.cancel.as_ref().and(opts.cancel.clone());
         let text = crate::interrupt::run_again(py, token, move |flag| {
             let mut opts = opts.clone();
@@ -96,15 +101,12 @@ impl PyAlgorithms {
             let snap = match &at {
                 None => ds.snapshot(),
                 Some(at) => {
-                    ds.store()
-                        .snapshot_at(
-                            at,
-                            &sparkles::history::HistoryOptions {
-                                cancel: opts.cancel.clone(),
-                                deadline: opts.deadline,
-                            },
-                        )?
-                        .0
+                    let prep = sparkles::access::Preparation::for_request(&opts)?;
+                    let snap = ds.store().snapshot_at_controlled(at, &prep)?;
+                    opts.max_memory_bytes = opts
+                        .max_memory_bytes
+                        .map(|cap| cap.saturating_sub(prep.used()));
+                    snap
                 }
             };
             ds.algorithms().stats_of(snap, &req, &opts)
@@ -126,10 +128,15 @@ impl PyAlgorithms {
     ) -> PyResult<Bound<'py, PyAny>> {
         let ds = self.write(py)?;
         let req = parse_request(request)?;
-        let report = crate::interrupt::controlled(py, cancel, progress, timeout, move |ctl| {
-            ds.algorithms()
-                .run_write(&req, &QueryOptions::default(), author.map(Into::into), &ctl)
-        })?;
+        let opts = QueryOptions {
+            cancellation: crate::interrupt::additional(cancel)?,
+            ..Default::default()
+        };
+        let report =
+            crate::interrupt::controlled_write(py, cancel, progress, timeout, move |ctl| {
+                ds.algorithms()
+                    .run_write(&req, &opts, author.map(Into::into), &ctl)
+            })?;
         admin::to_py(py, &report)
     }
 }

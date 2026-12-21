@@ -71,17 +71,16 @@ jobs:
     env:
       VERSION: ${{ needs.select.outputs.version }}
       TARGET: ${{ matrix.target }}
-      GH_TOKEN: ${{ github.token }}
       PYPI: ${{ inputs.registry == 'pypi' || (inputs.registry == 'all' || !inputs.registry) && vars.PYPI_PUBLISH == 'true' }}
       NPM: ${{ inputs.registry == 'npm' || (inputs.registry == 'all' || !inputs.registry) && vars.NPM_PUBLISH == 'true' }}
-      MAVEN: ${{ inputs.registry == 'maven' || inputs.registry == 'staged' || (inputs.registry == 'all' || !inputs.registry) && vars.MAVEN_PUBLISH == 'true' }}
+      MAVEN: ${{ github.event_name != 'release' && (inputs.registry == 'maven' || inputs.registry == 'staged' || (inputs.registry == 'all' || !inputs.registry) && vars.MAVEN_PUBLISH == 'true') }}
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
           ref: ${{ inputs.registry == 'staged' && github.sha || format('refs/tags/v{0}', needs.select.outputs.version) }}
       - run: |
-          mkdir installed
+          mkdir -p installed/maven
           cat > installed/verify.sh <<'EOF'
           set -euo pipefail
           workflow="$1"
@@ -99,13 +98,74 @@ jobs:
           cd installed
           cp ../scripts/package-smoke.py .
           python -m pip download --only-binary=:all: --no-deps "sparkles-rdf==$VERSION"
-          bash verify.sh python-wheels ./*.whl
-          python -m pip install --no-index ./*.whl
-          python -I package-smoke.py
           if [[ $RUNNER_OS == Linux ]]; then
             docker run --rm -v "$PWD:/io" -w /io python:3.13-alpine \
               python -m pip download --only-binary=:all: --no-deps "sparkles-rdf==$VERSION"
-            bash verify.sh python-wheels ./*musllinux*.whl
+          fi
+      - if: env.NPM == 'true'
+        uses: actions/setup-node@v5
+        with: {node-version: '24'}
+      - if: env.NPM == 'true'
+        run: |
+          cd installed
+          cp ../js/scripts/{installed-smoke,verify-installed}.mjs .
+          npm pack --ignore-scripts "@sparkles-rdf/common@$VERSION" "@sparkles-rdf/client@$VERSION" \
+            "@sparkles-rdf/engine@$VERSION" "@sparkles-rdf/engine-$TARGET@$VERSION"
+          if [[ $RUNNER_OS == Linux ]]; then
+            mkdir alpine
+            cp installed-smoke.mjs verify-installed.mjs ./*-common-*tgz ./*-client-*tgz ./*-engine-[0-9]*tgz alpine
+            npm pack --ignore-scripts --pack-destination alpine "@sparkles-rdf/engine-${TARGET%-gnu}-musl@$VERSION"
+          fi
+      - if: inputs.registry == 'staged'
+        uses: actions/download-artifact@v4
+        with: {name: maven-candidates, path: installed/maven}
+      - if: inputs.registry == 'staged'
+        working-directory: installed/maven
+        run: |
+          test -s SHA256SUMS
+          for ext in jar pom; do
+            awk -v file="sparkles-jena-all-$VERSION.$ext" '$2 == file { found++ } END { exit found != 1 }' SHA256SUMS
+          done
+          if [[ $RUNNER_OS == macOS ]]; then shasum -a 256 -c SHA256SUMS
+          else sha256sum --check --strict SHA256SUMS; fi
+      - if: env.MAVEN == 'true' && inputs.registry != 'staged'
+        working-directory: installed/maven
+        run: |
+          coordinate="io/github/kclejeune/sparkles-jena-all/$VERSION"
+          for ext in jar pom; do
+            curl --retry 3 -fsSLO "https://repo.maven.apache.org/maven2/$coordinate/sparkles-jena-all-$VERSION.$ext"
+          done
+      # Finish all authenticated checks before executing any installed package.
+      - if: env.MAVEN == 'true' && inputs.registry != 'staged'
+        working-directory: installed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash verify.sh jvm-bindings maven/*.jar maven/*.pom
+      - if: env.PYPI == 'true'
+        working-directory: installed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash verify.sh python-wheels ./*.whl
+      - if: env.NPM == 'true'
+        working-directory: installed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash verify.sh node-packages ./*.tgz
+          if [[ $RUNNER_OS == Linux ]]; then bash verify.sh node-packages alpine/*.tgz; fi
+      - if: env.MAVEN == 'true'
+        working-directory: installed/maven
+        run: |
+          coordinate="io/github/kclejeune/sparkles-jena-all/$VERSION"
+          bundle="sparkles-jena-all-$VERSION"
+          mkdir -p "verified/$coordinate"
+          cp "$bundle.jar" "$bundle.pom" "verified/$coordinate/"
+      - if: env.PYPI == 'true'
+        working-directory: installed
+        run: |
+          python -m pip install --no-index --find-links . "sparkles-rdf==$VERSION"
+          python -I package-smoke.py
+          if [[ $RUNNER_OS == Linux ]]; then
             docker run --rm -v "$PWD:/io:ro" -w /io python:3.13-alpine \
               sh -ec 'pip install --no-index ./*musllinux*.whl && python -I package-smoke.py'
           fi
@@ -118,24 +178,13 @@ jobs:
           python -m pip install --no-index --find-links . "sparkles-rdf==$VERSION"
           python -I package-smoke.py
       - if: env.NPM == 'true'
-        uses: actions/setup-node@v5
-        with: {node-version: '24'}
-      - if: env.NPM == 'true'
+        working-directory: installed
         run: |
-          cd installed
-          cp ../js/scripts/{installed-smoke,verify-installed}.mjs .
-          npm pack --ignore-scripts "@sparkles-rdf/common@$VERSION" "@sparkles-rdf/client@$VERSION" \
-            "@sparkles-rdf/engine@$VERSION" "@sparkles-rdf/engine-$TARGET@$VERSION"
-          bash verify.sh node-packages ./*.tgz
           npm init -y
           npm install --ignore-scripts --include=optional "@sparkles-rdf/engine@$VERSION" "@sparkles-rdf/client@$VERSION"
           node verify-installed.mjs "$VERSION" "$TARGET"
           node installed-smoke.mjs
           if [[ $RUNNER_OS == Linux ]]; then
-            mkdir alpine
-            cp installed-smoke.mjs verify-installed.mjs ./*-common-*tgz ./*-client-*tgz ./*-engine-[0-9]*tgz alpine
-            npm pack --ignore-scripts --pack-destination alpine "@sparkles-rdf/engine-${TARGET%-gnu}-musl@$VERSION"
-            bash verify.sh node-packages alpine/*.tgz
             docker run --rm -v "$PWD/alpine:/io" -w /io -e VERSION -e TARGET="${TARGET%-gnu}-musl" node:24-alpine \
               sh -ec 'npm init -y
                 npm install --ignore-scripts --include=optional "@sparkles-rdf/engine@$VERSION" "@sparkles-rdf/client@$VERSION"
@@ -162,30 +211,11 @@ jobs:
       - if: env.NPM == 'true' && runner.os != 'Windows'
         working-directory: installed
         run: deno run --allow-read --allow-write --allow-env --allow-sys --allow-ffi installed-smoke.mjs
-      - if: inputs.registry == 'staged'
-        uses: actions/download-artifact@v4
-        with: {name: maven-candidates, path: installed}
-      - if: env.MAVEN == 'true'
-        run: |
-          cd installed
-          coordinate="io/github/kclejeune/sparkles-jena-all/$VERSION"
-          bundle="sparkles-jena-all-$VERSION"
-          if [[ -f SHA256SUMS ]]; then
-            if [[ $RUNNER_OS == macOS ]]; then shasum -a 256 -c SHA256SUMS
-            else sha256sum --check --strict SHA256SUMS; fi
-          else
-            for file in "$bundle.jar" "$bundle.pom"; do
-              curl --retry 3 -fsSLO "https://repo.maven.apache.org/maven2/$coordinate/$file"
-              bash verify.sh jvm-bindings "$file"
-            done
-          fi
-          mkdir -p "verified/$coordinate"
-          cp "$bundle.jar" "$bundle.pom" "verified/$coordinate/"
       - if: env.MAVEN == 'true'
         uses: actions/setup-java@v5
         with: {distribution: microsoft, java-version: '17'}
       - if: env.MAVEN == 'true'
-        run: &jena ./jvm/gradlew --no-daemon -p jvm/release-smoke -PverifiedRepo=../../installed/verified -PsmokeVersion="$VERSION" run
+        run: &jena ./jvm/gradlew --no-daemon -p jvm/release-smoke -PverifiedRepo=../../installed/maven/verified -PsmokeVersion="$VERSION" run
       - if: env.MAVEN == 'true'
         uses: actions/setup-java@v5
         with: {distribution: microsoft, java-version: '21'}

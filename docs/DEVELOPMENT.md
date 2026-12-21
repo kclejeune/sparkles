@@ -1633,8 +1633,9 @@ so the original tested archives remain available.
 
 Each registry has a separate GitHub environment. Restrict its deployment tags and
 configure required reviewers before enabling the corresponding repository variable.
-The publisher verifies SHA-256 checksums and GitHub attestations tied to the source
-commit and workflow. It retains the manifest and Sigstore bundle. It checks the
+The publisher checks the SHA-256 manifest, creates GitHub attestations tied to
+the source commit and workflow, and verifies them before upload. It retains the
+manifest and Sigstore bundle. It checks the
 whole registry version before writing. Matching files are skipped and a conflict
 stops the release. A rebuilt archive with different bytes needs investigation.
 
@@ -1660,16 +1661,25 @@ Fuseki bundle before the publisher signs the SDK, native libraries, classifiers,
 bundle and metadata. The Central Portal validates a single user-managed deployment.
 Check its contents before releasing it in the Portal.
 
-A retry within the same run reads the saved Central deployment ID. After an
-uncertain upload, check the Portal before retrying. Set `MAVEN_DEPLOYMENT_ID`
-in the environment to resume that deployment, then clear it. The deployment name
-must match the version and manifest digest. A partial public release blocks a
-new upload. Allow Central to finish propagating before running the check again.
+A retry within the same run reads the saved Central deployment ID. A separate
+`jvm-vX.Y.Z` run, a retry without a receipt or an uncertain upload requires a
+Portal check. If a deployment exists, set `MAVEN_DEPLOYMENT_ID` in the `maven`
+environment to resume it. The name must match the version and manifest digest.
+A partial public release blocks a new upload until Central finishes propagating.
 
-`package-smoke.yml` checks public packages on release, weekly and on demand.
-Select a registry and version to verify a manual Central release. PyPI and npm
-also invoke it immediately after publishing. Each runner verifies the downloaded
-archive against its release commit and publishing workflow before loading it.
+If the Portal confirms there is no deployment, clear `MAVEN_DEPLOYMENT_ID` and
+set `MAVEN_CONFIRMED_ABSENT` to the run ID and attempt number separated by a
+slash, for example `123456/2` for the first rerun. Set it before approving the
+publisher job or rerunning the failed job. Clear the recovery variable after
+use. A later attempt needs its own Portal check.
+
+`package-smoke.yml` checks public packages weekly and on demand. PyPI and npm
+also invoke it immediately after publishing and on a GitHub release. Central
+requires separate approval, so the GitHub release event skips Maven. After
+releasing in the Portal, select Maven and the version for a manual smoke run.
+The staged JVM check requires the local manifest. Public checks verify the
+publisher's GitHub attestations against the release commit and workflow before
+running the installed packages without a GitHub token.
 The npm check compares the integrity hashes of the packages selected during
 installation with the attested tarballs, including the native addon.
 The smoke programs insert ten triples and check SELECT and ASK on Linux, macOS

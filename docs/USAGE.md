@@ -7360,7 +7360,9 @@ The async handles include stored queries, mappings, projections and algorithms.
 `await ds.algorithms.stats(request, at="snapshot:base")` reads a named snapshot.
 `await tx.algorithm_stats(request)` sees pending edits inside a transaction.
 The synchronous calls take the same arguments. A transaction fixes its own
-view, so only the dataset call accepts `at`.
+view, so only the dataset call accepts `at`. A historical read that would
+wait on the caller's own transaction raises `ConflictError`. The memory
+limit covers both snapshot reconstruction and the algorithm.
 
 `await ds.clone_to_memory()` returns an independent async dataset. Close it
 separately, even after closing the source. For backups, open a named dataset
@@ -8127,7 +8129,9 @@ The release workflow packages x64 and arm64 addons for Linux with glibc or
 musl, macOS and Windows. The engine selects the installed addon for the host.
 `await ds.algorithms.stats(request, { at })` reads a retained commit, timestamp
 or named snapshot. In a transaction, `await tx.algorithmStats(request)` includes
-private edits. Both calls accept a signal, timeout and memory limit.
+private edits. Both calls accept a signal, timeout and memory limit. Historical
+reads charge replay to this limit and raise `ConflictError` if the caller
+holds the writer.
 
 ### Query in Node.js
 

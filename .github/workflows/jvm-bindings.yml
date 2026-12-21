@@ -321,7 +321,7 @@ jobs:
         with: {fetch-depth: 0, persist-credentials: false}
       - id: check
         run: |
-          git merge-base --is-ancestor HEAD origin/main
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
           python3 scripts/package_publish.py maven check >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with: {name: maven-candidates, path: dist}
@@ -355,6 +355,7 @@ jobs:
           MAVEN_SIGNING_KEY: ${{ secrets.MAVEN_SIGNING_KEY }}
           MAVEN_SIGNING_PASSWORD: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
           MAVEN_DEPLOYMENT_ID: ${{ vars.MAVEN_DEPLOYMENT_ID }}
+          MAVEN_CONFIRMED_ABSENT: ${{ vars.MAVEN_CONFIRMED_ABSENT }}
         run: python3 scripts/package_publish.py maven publish
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('deployment.txt') != ''

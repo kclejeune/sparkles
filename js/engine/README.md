@@ -288,7 +288,9 @@ For graph algorithm statistics, `await ds.algorithms.stats(request, { at })`
 selects a retained snapshot. Pin an in-memory commit with `ds.snapshots.create`
 before advancing the head. `await tx.algorithmStats(request)` uses the transaction
 view and includes uncommitted updates. Both calls support `signal`, `timeout`,
-`maxMemoryBytes`, `includeInferred` and `inference`.
+`maxMemoryBytes`, `includeInferred` and `inference`. The memory limit includes
+snapshot reconstruction. Finish an open transaction before calling dataset
+statistics with `at` on the same handle or the call raises `ConflictError`.
 
 ## Platforms and development
 

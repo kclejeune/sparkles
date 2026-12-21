@@ -656,7 +656,9 @@ impl NativeDataset {
                 .check_transaction_caller(None)
                 .map_err(err)?;
         }
-        if fetch {
+        let v = parse(&options)?;
+        if fetch || (op == "algo.stats" && !v["at"].is_null()) {
+            // Both imports and historical snapshots wait on the branch writer.
             // Manual transactions have no JavaScript callback context. Test
             // ownership on the caller thread before waiting for its permit.
             let store = shared.ds.store();
@@ -683,7 +685,6 @@ impl NativeDataset {
                 _ => store.check_transaction_caller(None).map_err(err)?,
             }
         }
-        let v = parse(&options)?;
         let deadline = operation_deadline(&v).map_err(err)?;
         let flag = cancel.flag.clone();
         crate::progress::spawn(env, on_progress, move |progress| async move {
@@ -896,9 +897,9 @@ fn run_admin(
         "algo.stats" => {
             #[cfg(feature = "failpoints")]
             let probe = algo_stats_probe::Probe::install(ctl)?;
-            let opts = read_options(ds, v, ctl.cancel.flag(), false, ctl.deadline)?;
+            let mut opts = read_options(ds, v, ctl.cancel.flag(), false, ctl.deadline)?;
             let result = ds.algorithms().stats_of(
-                query_snapshot(ds, v, &opts)?,
+                query_snapshot(ds, v, &mut opts)?,
                 &sparkles::sparql::algorun::AlgoRequest::from_json(a["request"].clone())?,
                 &opts,
             );
@@ -1056,8 +1057,8 @@ fn run_admin(
             deadline: ctl.deadline,
         })?)?,
         "explain" => {
-            let (opts, effective) = resolved_read_options(ds, v, flag, false, ctl.deadline)?;
-            let (text, plan) = sparkles::sparql::explain(query_snapshot(ds, v, &opts)?, text(a, "query")?, &opts)?;
+            let (mut opts, effective) = resolved_read_options(ds, v, flag, false, ctl.deadline)?;
+            let (text, plan) = sparkles::sparql::explain(query_snapshot(ds, v, &mut opts)?, text(a, "query")?, &opts)?;
             json!({ "text": text, "plan": plan, "inference": effective })
         }
         "clearCache" => {

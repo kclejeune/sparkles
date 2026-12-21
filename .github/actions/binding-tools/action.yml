@@ -14,6 +14,7 @@ runs:
         cache-links: false
     - shell: bash
       run: |
+        test "$(mbx --version)" = "mbx 1.29.1"
         mbx setup --yes
         case "$RUNNER_OS" in
           Linux) shim="${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin" ;;
