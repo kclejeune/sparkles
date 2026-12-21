@@ -176,7 +176,7 @@ fn bulk_blank_node_overflow_preserves_generation_and_history() {
     let before = store.head_commit();
     let expected = dump(&store);
     let current = current_generation(dir.path());
-    let last = Id::LOCAL_BNODE_BIT - 1;
+    let last = crate::branch::bnode_range_start(2) - 2;
     store.writer.lock().next_bnode = last;
     for tail in [
         "_:second <urn:p> <urn:o> .",

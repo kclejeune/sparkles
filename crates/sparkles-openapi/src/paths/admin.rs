@@ -253,6 +253,12 @@ pub(super) fn datasets(p: &mut Paths) {
             .ok_inline("Renamed.", obj_schema! { *"name": string(), *"renamedFrom": string() })
             .errors(&[400, 409]);
 
+        GET "/$/export/{ds}" => "exportArchive", "Export one dataset snapshot"
+            .see("clone")
+            .params(&["branch", "at"])
+            .resp("200", "A Sparkles archive with a checked trailer.", Some(media_content([("application/vnd.sparkles.export", binary())])))
+            .errors(&[400, 403, 410]);
+
         POST "/$/datasets/{ds}/clone" => "cloneDataset", "Clone a dataset"
             .doc("Copies one consistent snapshot into a new persistent dataset. Parameters come from the query string, a form or a JSON body.")
             .see("clone")
@@ -261,6 +267,7 @@ pub(super) fn datasets(p: &mut Paths) {
             .param("at")
             .body(false, "The clone's parameters.", media_content([
                 ("application/json", sref("CloneRequest")),
+                ("application/vnd.sparkles.export", binary()),
                 ("application/x-www-form-urlencoded", sref("CloneRequest")),
             ]))
             .task()
@@ -891,6 +898,7 @@ pub(super) fn mappings(p: &mut Paths) {
             .q_str("graph", "Write every triple into this graph. A mapping whose graph maps name another graph is `400` with code `mapping-graph-conflict`.")
             .q_str("base", "The base IRI of generated relative IRIs.")
             .q_bool("lookup", "A CONSTRUCT template: read the dataset's head while mapping.")
+            .q_enum("csvwErrors", &["strict", "warn"], "CSVW errors fail the request by default. The warn mode reports recoverable errors and uses CSVW defaults.")
             .q_enum("csvwMode", &["minimal", "standard"], "A CSVW mapping: standard mode.")
             .q_enum("csvwCheck", &["keys", "none"], "A CSVW mapping: check primary and foreign keys.")
             .param("ifMatch")

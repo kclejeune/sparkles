@@ -995,3 +995,55 @@ fn history_performance() {
     read(&s, "the head - 10 after reopening", head - 10);
     diff(&s, "one commit at the end after reopening", head - 1, head);
 }
+
+#[test]
+fn rebase_refuses_an_unadmitted_build_and_cleans_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path(), Default::default());
+    let (old, _) = s.create_snapshot("mid", &At::Commit(2), None).unwrap();
+    let pool = sparkles_core::sparql::pool::QueryPool::new(1 << 20);
+    s.bind_bulk_pool(&pool);
+    assert!(matches!(
+        s.rebase_snapshot("mid", &Default::default()),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(s.named_snapshot("mid").unwrap().generation, old.generation);
+    drop(s);
+    let orphan = dir.path().join(".rebase-interrupted");
+    std::fs::create_dir(&orphan).unwrap();
+    let _s = open(dir.path(), Default::default());
+    assert!(!orphan.exists());
+}
+
+#[test]
+fn rebase_releases_wal_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path(), Default::default());
+    let (old, _) = s
+        .create_snapshot("mid", &At::Commit(2), Some("kept".into()))
+        .unwrap();
+    let expected = at(&s, "snapshot:mid").unwrap();
+    let pin = s.rebase_snapshot("mid", &Default::default()).unwrap();
+    assert_ne!(pin.generation, old.generation);
+    let generation = pin.generation.unwrap();
+    assert!(!dir.path().join(&generation).join("wal.log").exists());
+    assert!(!dir.path().join(old.generation.unwrap()).exists());
+    assert_eq!(s.head_commit().seq, 3);
+    assert_eq!(at(&s, "snapshot:mid").unwrap(), expected);
+    assert_eq!(
+        s.rebase_snapshot("mid", &Default::default())
+            .unwrap()
+            .generation
+            .as_ref(),
+        Some(&generation)
+    );
+    drop(s);
+    let s = open(dir.path(), Default::default());
+    assert_eq!(at(&s, "snapshot:mid").unwrap(), expected);
+    assert_eq!(
+        s.named_snapshot("mid").unwrap().note.as_deref(),
+        Some("kept")
+    );
+    assert!(s.delete_snapshot("mid").unwrap());
+    assert!(!dir.path().join(generation).exists());
+}

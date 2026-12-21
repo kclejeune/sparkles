@@ -41,6 +41,11 @@ python = "Dataset.algorithms.stats"
 jvm = "planned: a typed handle after the Python and Node.js ones"
 node = "Dataset.algorithms.stats"
 
+["algorithms.stats_of"]
+python = "planned: statistics on transaction and historical snapshot handles"
+jvm = "SparklesAlgorithms.stats"
+node = "planned: statistics on transaction and historical snapshot handles"
+
 ["backup.policy.next_runs"]
 python = "preview_schedule"
 jvm = "SparklesHelpers.previewSchedule"
@@ -195,6 +200,11 @@ node = "Catalog.attach"
 python = "Catalog.backup_files"
 jvm = "SparklesCatalog.backupFiles"
 node = "Catalog.backupFiles"
+
+["store.export_archive"]
+python = "planned: portable archive streams"
+node = "planned: portable archive streams"
+jvm = "planned: portable archive streams"
 
 ["catalog.clone_dataset"]
 python = "Catalog.clone_dataset"
@@ -1201,6 +1211,21 @@ python = "Dataset.settings.quota.set"
 jvm = "DatasetGraphSparkles.settings().quota().set"
 node = "Dataset.settings.quota.set"
 
+["settings.service_cache.reset"]
+python = "planned: SERVICE cache settings handle"
+jvm = "planned: SERVICE cache settings handle"
+node = "planned: SERVICE cache settings handle"
+
+["settings.service_cache.set"]
+python = "planned: SERVICE cache settings handle"
+jvm = "planned: SERVICE cache settings handle"
+node = "planned: SERVICE cache settings handle"
+
+["settings.service_cache.status"]
+python = "planned: SERVICE cache settings handle"
+jvm = "planned: SERVICE cache settings handle"
+node = "planned: SERVICE cache settings handle"
+
 ["settings.retention.set"]
 python = "Dataset.settings.retention.set"
 jvm = "DatasetGraphSparkles.settings().retention().set"
@@ -1230,6 +1255,11 @@ node = "Dataset.snapshots.get"
 python = "Dataset.snapshots.list"
 jvm = "DatasetGraphSparkles.snapshots().list"
 node = "Dataset.snapshots.list"
+
+["snapshots.rebase"]
+python = "planned: typed snapshot rebase"
+jvm = "planned: typed snapshot rebase"
+node = "planned: typed snapshot rebase"
 
 ["snapshots.rebuild_text"]
 python = "planned: typed snapshot text index administration"

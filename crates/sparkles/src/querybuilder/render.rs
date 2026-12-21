@@ -359,6 +359,21 @@ impl Renderer {
             }
             Element::Minus(w) => format!("MINUS {}", self.group(w)),
             Element::Lateral(w) => format!("LATERAL {}", self.group(w)),
+            Element::Semijoin(w) => format!("SEMIJOIN {}", self.group(w)),
+            Element::Antijoin(w) => format!("ANTIJOIN {}", self.group(w)),
+            Element::Let(v, e) => {
+                let v = self.node(v, Pos::VarDecl);
+                format!("LET ({v} := {})", self.expr(e))
+            }
+            Element::Unfold(e, v, index) => {
+                let e = self.expr(e);
+                let v = self.node(v, Pos::VarDecl);
+                let index = index
+                    .as_ref()
+                    .map(|i| format!(", {}", self.node(i, Pos::VarDecl)))
+                    .unwrap_or_default();
+                format!("UNFOLD({e} AS {v}{index})")
+            }
             Element::Graph(g, w) => {
                 let g = self.node(g, Pos::Term);
                 format!("GRAPH {g} {}", self.group(w))

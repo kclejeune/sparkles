@@ -80,6 +80,9 @@ fn metrics(put: &mut dyn FnMut(&str, J)) {
             *"buckets": array(int()) => "Cumulative counts. The last one, for +Inf, equals `count`.",
             *"responseBytes": int(),
         }),
+        *"serviceRequests": array(obj_schema! {
+            *"host": string(), *"requests": int(), *"seconds": num(),
+        }),
         *"datasets": array(obj_schema! {
             *"name": string(),
             *"quads": int(),
@@ -96,6 +99,10 @@ fn metrics(put: &mut dyn FnMut(&str, J)) {
             *"rateLimited": or_null(counters("Rate-limited requests, by class.")),
             *"blockCache": block_cache,
             *"resultCache": result_cache,
+            *"serviceCache": obj_schema! {
+                *"bytes": int(), *"capacityBytes": int(), *"entries": int(),
+                *"hits": int(), *"misses": int(),
+            },
             *"geo": or_null(geo),
             *"groupCommit": boolean() => "Whether concurrent commits of this persistent dataset share one synchronization.",
             *"commits": obj_schema! {

@@ -952,7 +952,11 @@ design remains part of its original record.
 
 ## Outcome
 
-Materialized mappings over the implemented CSV, TSV, JSON, local Parquet and SQLite sources are available. The JVM and Node.js bindings expose stored and direct mapping runs. JSON and JSON Lines keep numeric tokens as written. Stored HTTP writes support task handoff and preserve template lookup identities. Remaining Phase 1 gaps are items 230, 233, 234, 236, 237, 238 and 450. Native Rust `Dataset::run_mapping_with` carries complete structured write options through direct mapping conversion and final load while preserving the existing `run_mapping` and `RunOptions` APIs, and stored runs apply the same controls to conversion. Python direct and stored mapping runs propagate cancellation, timeouts and Python signal interrupts through the write controls. Virtual graphs remain under item 43.
+CSVW metadata and cell errors can use the warning policy through the CLI
+and HTTP conversion and upload routes. Strict parsing remains the default. The
+warning policy returns diagnostics alongside the conversion or load report.
+
+Materialized mappings over the implemented CSV, TSV, JSON, local Parquet and SQLite sources are available. The JVM and Node.js bindings expose stored and direct mapping runs. JSON and JSON Lines keep numeric tokens as written. Stored HTTP writes support task handoff and preserve template lookup identities. Remaining Phase 1 gaps are items 230, 233, 234, 236, 237 and 238. Native Rust `Dataset::run_mapping_with` carries complete structured write options through direct mapping conversion and final load while preserving the existing `run_mapping` and `RunOptions` APIs, and stored runs apply the same controls to conversion. Python direct and stored mapping runs propagate cancellation, timeouts and Python signal interrupts through the write controls. Virtual graphs remain under item 43.
 
 See the [delivery record](OUTCOME.md#outcome) for implementation departures,
 validation, measurements and the detailed follow-ups. The [landing page](README.md)

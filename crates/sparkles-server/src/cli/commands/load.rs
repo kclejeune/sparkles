@@ -17,6 +17,9 @@ use std::time::Instant;
 pub struct LoadArgs {
     #[arg(long, required_unless_present = "server")]
     pub loc: Option<PathBuf>,
+    /// Report the candidate change as JSON without committing to the local database.
+    #[arg(long, requires = "loc", conflicts_with_all = ["create", "receipt"])]
+    dry_run: bool,
     /// Write a versioned receipt to stdout for each completed write
     #[arg(long, value_parser = ["json", "jsonl"])]
     receipt: Option<String>,
@@ -87,6 +90,7 @@ pub fn run(
         loc,
         create,
         receipt,
+        dry_run,
         graph,
         mut files,
         format,
@@ -286,10 +290,14 @@ pub fn run(
     let t = Instant::now();
     let wopts = sparkles::guard::WriteOptions {
         message,
+        dry_run: dry_run.then(Default::default),
         ..Default::default()
     };
-    let (input, r) =
-        store.load_counted_with(&sources, sparkles::commit::CommitKind::Load, &wopts)?;
+    let result = store.load_counted_with(&sources, sparkles::commit::CommitKind::Load, &wopts);
+    if dry_run {
+        return super::update::local_preview(&loc, &store, &sparkles::preview::catch(result)?);
+    }
+    let (input, r) = result?;
     if receipt.is_some() {
         crate::cli::report::receipt(&loc, &store.branch_name(), "load", &r, false)?;
     }

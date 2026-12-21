@@ -68,22 +68,48 @@ class QueryOptions:
     max_rows: int | None = None
     streaming: bool = False
     aggregate_errors: str | None = None
+    max_rows_produced: int | None = None
+    memory_mb: int | None = None
+    max_result_mb: int | None = None
+    no_cache: bool = False
+    describe: str | None = None
+    describe_labels: bool | None = None
+    describe_reifiers: bool | None = None
+    describe_max_triples: int | None = None
+    describe_max_depth: int | None = None
 
     def params(self) -> dict[str, str]:
         if self.timeout is not None and (
             not math.isfinite(self.timeout) or self.timeout <= 0
         ):
             raise InvalidInputError("timeout must be finite and positive")
-        if self.max_rows is not None:
-            unsigned(self.max_rows)
+        for limit in (
+            self.max_rows,
+            self.max_rows_produced,
+            self.memory_mb,
+            self.max_result_mb,
+            self.describe_max_triples,
+            self.describe_max_depth,
+        ):
+            if limit is not None:
+                unsigned(limit)
         if self.aggregate_errors not in (None, "jena", "spec", "sparkles"):
             raise UnsupportedError("unknown aggregate error mode")
         return {
-            key: str(value)
+            key: str(value).lower() if isinstance(value, bool) else str(value)
             for key, value in (
                 ("at", self.at),
                 ("timeout", self.timeout),
                 ("max-rows", self.max_rows),
+                ("max-rows-produced", self.max_rows_produced),
+                ("memory-mb", self.memory_mb),
+                ("max-result-mb", self.max_result_mb),
+                ("nocache", "true" if self.no_cache else None),
+                ("describe", self.describe),
+                ("describe-labels", self.describe_labels),
+                ("describe-reifiers", self.describe_reifiers),
+                ("describe-max-triples", self.describe_max_triples),
+                ("describe-max-depth", self.describe_max_depth),
                 ("execution", "streaming" if self.streaming else None),
                 ("aggregate-errors", self.aggregate_errors),
             )

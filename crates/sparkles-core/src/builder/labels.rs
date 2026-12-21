@@ -18,6 +18,7 @@ const SHARDS: usize = 32;
 /// Blank node labels shared by every parser of one document.
 pub struct LabelScope {
     shards: Vec<Mutex<Shard>>,
+    pub(super) archive_ordinals: Option<u64>,
     hash: RandomState,
     tmp: PathBuf,
     per_shard: usize,
@@ -33,15 +34,18 @@ struct Shard {
 }
 
 fn allocate(next: &AtomicU64) -> Result<u64> {
-    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-        (n < crate::id::Id::LOCAL_BNODE_BIT).then(|| n + 1)
-    })
+    next.try_update(
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        crate::branch::advance_bnode,
+    )
     .map_err(|_| Error::invalid("bulk blank node id overflow"))
 }
 
 impl LabelScope {
     pub(super) fn new(tmp: &Path, bytes: usize, disk: ParseDisk) -> Self {
         Self {
+            archive_ordinals: None,
             shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
             hash: RandomState::new(),
             tmp: tmp.into(),
@@ -51,6 +55,24 @@ impl LabelScope {
     }
 
     pub(super) fn get(&self, label: &str, next: &AtomicU64) -> Result<u64> {
+        if let Some(ordinals) = self.archive_ordinals {
+            let id = crate::store::parse_bnode_label(label)
+                .ok_or_else(|| Error::invalid("invalid stored blank node in archive"))?
+                .payload();
+            let ordinal = crate::branch::bnode_ordinal(id);
+            // A branch export can continue allocating in a nonzero range.
+            // As in WriteTxn::bnode_allocated, other ranges can be inherited
+            // from a fork or merge and need only have been issued.
+            let frontier = next.load(Ordering::Relaxed);
+            if ordinal >= ordinals
+                || (ordinal == crate::branch::bnode_ordinal(frontier) && id >= frontier)
+            {
+                return Err(Error::invalid(
+                    "blank node outside archive allocation range",
+                ));
+            }
+            return Ok(id);
+        }
         let bytes = label.as_bytes();
         let hash = self.hash.hash_one(bytes);
         let mut shard = self.shards[hash as usize % SHARDS].lock();
@@ -213,10 +235,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blank_node_ids_stop_before_query_local_payloads() {
-        let next = AtomicU64::new(crate::id::Id::LOCAL_BNODE_BIT - 1);
-        assert_eq!(allocate(&next).unwrap(), crate::id::Id::LOCAL_BNODE_BIT - 1);
-        assert!(allocate(&next).is_err());
+    fn blank_node_ids_stop_before_other_ordinals_and_query_local_payloads() {
+        for boundary in [
+            crate::branch::bnode_range_start(2),
+            crate::id::Id::LOCAL_BNODE_BIT,
+        ] {
+            let next = AtomicU64::new(boundary - 2);
+            assert_eq!(allocate(&next).unwrap(), boundary - 2);
+            assert!(allocate(&next).is_err());
+            assert_eq!(next.load(Ordering::Relaxed), boundary - 1);
+        }
     }
 
     #[test]

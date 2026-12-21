@@ -434,6 +434,8 @@ pub struct Builder {
     next_bnode: AtomicU64,
     prefixes: Mutex<BTreeMap<String, String>>,
     input_quads: AtomicU64,
+    // Includes the rows staged before parsing, shared by all parser workers.
+    preview_rows: Option<(u64, AtomicU64)>,
     /// whether a quad is in a graph other than the default graph
     named_graphs: AtomicBool,
     progress: Option<MessageFn>,
@@ -547,6 +549,14 @@ impl ParseDisk {
     }
 }
 
+pub(crate) fn preview_too_large(limit: u64) -> Error {
+    Error::Component(Box::new(crate::error::ComponentError::new(
+        "preview",
+        "preview-too-large",
+        format!("bulk preview exceeds {limit} quads. Use dryRun=estimate or a clone"),
+    )))
+}
+
 impl Builder {
     /// Start building an index generation in `dir` (must be empty or not exist).
     pub fn new(dir: &Path, mut opts: BuildOptions) -> Result<Builder> {
@@ -614,6 +624,7 @@ impl Builder {
             next_batch: AtomicUsize::new(0),
             prefixes: Mutex::new(BTreeMap::new()),
             input_quads: AtomicU64::new(0),
+            preview_rows: None,
             named_graphs: AtomicBool::new(false),
             progress: None,
             interrupt: None,
@@ -746,6 +757,10 @@ impl Builder {
         self.parse_document(src, 1).map(|p| self.add_prefixes(p))
     }
 
+    pub(crate) fn cap_preview(&mut self, limit: u64) {
+        self.preview_rows = Some((limit, AtomicU64::new(self.input_quads())));
+    }
+
     /// Parse independent documents in bounded windows. Each active document
     /// takes one encoder slot and an equal part of the shared label and
     /// decoded-buffer allowances. One-shot streams and explicitly buffered
@@ -789,6 +804,7 @@ impl Builder {
     ) -> std::result::Result<BTreeMap<String, String>, AddSourceError> {
         struct TrackedSink<'a, S> {
             src: &'a Source,
+            preview_rows: Option<&'a (u64, AtomicU64)>,
             inner: S,
             sink_err: Arc<Mutex<Option<Error>>>,
         }
@@ -796,6 +812,14 @@ impl Builder {
             fn quad(&mut self, q: Quad) -> Result<()> {
                 if self.src.skip_dump_record(&q) {
                     return Ok(());
+                }
+                if let Some((limit, rows)) = self.preview_rows
+                    && rows.fetch_add(1, Ordering::Relaxed) >= *limit
+                {
+                    self.sink_err
+                        .lock()
+                        .get_or_insert_with(|| preview_too_large(*limit));
+                    return Err(Error::Cancelled);
                 }
                 self.inner.quad(q).map_err(|e| {
                     self.sink_err.lock().get_or_insert(e);
@@ -818,6 +842,7 @@ impl Builder {
         let sink_err: Arc<Mutex<Option<Error>>> = Arc::new(Mutex::new(None));
         match lines::parse(src, self.memory, documents, || TrackedSink {
             src,
+            preview_rows: self.preview_rows.as_ref(),
             inner: {
                 // Successful parsers explicitly finish their sinks. On an
                 // error, discard any incomplete batch without retrying I/O.
@@ -857,6 +882,14 @@ impl Builder {
             self.memory.share(512),
             self.parse_disk.clone(),
         ))
+    }
+
+    pub(crate) fn archive_encoder(&self, next_ordinal: u64) -> Encoder<'_> {
+        let mut scope = self.new_scope();
+        Arc::get_mut(&mut scope)
+            .expect("fresh label scope")
+            .archive_ordinals = Some(next_ordinal);
+        self.encoder(scope)
     }
 
     pub fn encoder(&self, scope: Arc<LabelScope>) -> Encoder<'_> {

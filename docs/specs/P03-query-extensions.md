@@ -256,6 +256,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+Computed function IRIs participate in registered scalar dispatch. A plan with a
+dynamic target conservatively accounts for registered callbacks. A literal target
+selects the registered implementation by IRI.
+
 The Rust scalar slice provides immutable registry builders and identities, arity and
 collision checks, owned RDF terms, descriptors that are volatile by default, handling
 of callback errors and panics, bounds on argument and output terms, and cancellation

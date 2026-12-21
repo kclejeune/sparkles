@@ -852,6 +852,35 @@ fn parse_literal(s: &str) -> Node {
     }
 }
 
+/// A checked ARQ property path for a triple pattern's predicate.
+#[derive(Clone, Debug)]
+pub struct Path(Node);
+
+impl IntoNode for Path {
+    fn into_node(self) -> Node {
+        self.0
+    }
+}
+
+impl Path {
+    pub fn distinct(p: impl IntoNode) -> Self {
+        Self(parse_path(&format!("distinct({})", p.into_node())))
+    }
+    pub fn multi(p: impl IntoNode) -> Self {
+        Self(parse_path(&format!("multi({})", p.into_node())))
+    }
+    pub fn shortest(p: impl IntoNode) -> Self {
+        Self(parse_path(&format!("shortest({})", p.into_node())))
+    }
+    pub fn inverse_seq(left: impl IntoNode, right: impl IntoNode) -> Self {
+        Self(parse_path(&format!(
+            "({})^({})",
+            left.into_node(),
+            right.into_node()
+        )))
+    }
+}
+
 /// Accepts property path syntax: IRIs, prefixed names, `a`, `^ / | ( ) * + ? !`, and
 /// Jena ARQ's ranges (`{2}`, `{1,3}`, `{2,}`, `{,3}`, `{*}`, `{+}`).
 fn parse_path(s: &str) -> Node {
@@ -865,7 +894,7 @@ fn parse_path(s: &str) -> Node {
     for (t, _, _) in &toks {
         match t {
             Tok::Iri | Tok::PName(_) | Tok::Ws => {}
-            Tok::Ident(a) if a == "a" => {}
+            Tok::Ident(a) if matches!(a.as_str(), "a" | "distinct" | "shortest" | "multi") => {}
             Tok::Punct('(') => {
                 depth += 1;
                 has_op = true;

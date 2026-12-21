@@ -1575,6 +1575,55 @@ pub fn register_metrics_on(meter: &Meter, st: Arc<AppState>) {
             Observe::F64(|j, f| per_dataset(j, f, |d| d["resultCache"]["misses"].as_f64())),
         ),
         (
+            "sparkles.service_cache.size",
+            "By",
+            "Bytes held by the SERVICE cache.",
+            Kind::Gauge,
+            Observe::F64(|j, f| per_dataset(j, f, |d| d["serviceCache"]["bytes"].as_f64())),
+        ),
+        (
+            "sparkles.service_cache.capacity",
+            "By",
+            "Capacity of the SERVICE cache.",
+            Kind::Gauge,
+            Observe::F64(|j, f| per_dataset(j, f, |d| d["serviceCache"]["capacityBytes"].as_f64())),
+        ),
+        (
+            "sparkles.service_cache.entries",
+            "{entry}",
+            "Entries in the SERVICE cache.",
+            Kind::Gauge,
+            Observe::F64(|j, f| per_dataset(j, f, |d| d["serviceCache"]["entries"].as_f64())),
+        ),
+        (
+            "sparkles.service_cache.hits",
+            "{hit}",
+            "SERVICE cache hits.",
+            Kind::Counter,
+            Observe::F64(|j, f| per_dataset(j, f, |d| d["serviceCache"]["hits"].as_f64())),
+        ),
+        (
+            "sparkles.service_cache.misses",
+            "{miss}",
+            "SERVICE cache misses.",
+            Kind::Counter,
+            Observe::F64(|j, f| per_dataset(j, f, |d| d["serviceCache"]["misses"].as_f64())),
+        ),
+        (
+            "sparkles.service.requests",
+            "{request}",
+            "Completed SERVICE requests.",
+            Kind::Counter,
+            Observe::F64(|j, f| per_host(j, f, "requests")),
+        ),
+        (
+            "sparkles.service.request_seconds",
+            "s",
+            "Cumulative SERVICE transfer time.",
+            Kind::Counter,
+            Observe::F64(|j, f| per_host(j, f, "seconds")),
+        ),
+        (
             "sparkles.geo.rows",
             "{row}",
             "Rows of the spatial index by part (base, overlay, tail).",
@@ -1755,6 +1804,14 @@ fn observe_histogram_buckets_u64(
 
 fn str_of(v: &J) -> String {
     v.as_str().unwrap_or_default().to_string()
+}
+
+fn per_host(j: &J, f: &mut dyn FnMut(f64, Vec<KeyValue>), field: &str) {
+    for sample in j["serviceRequests"].as_array().into_iter().flatten() {
+        if let (Some(host), Some(value)) = (sample["host"].as_str(), sample[field].as_f64()) {
+            f(value, vec![KeyValue::new("host", host.to_owned())]);
+        }
+    }
 }
 
 fn per_dataset(j: &J, f: &mut dyn FnMut(f64, Vec<KeyValue>), get: fn(&J) -> Option<f64>) {

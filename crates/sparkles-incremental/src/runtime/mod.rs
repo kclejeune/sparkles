@@ -382,7 +382,21 @@ impl Runtime {
         opts: RuntimeOptions,
         pool: Option<Arc<QueryPool>>,
     ) -> Arc<Runtime> {
-        let reg = Registry::load(root.as_deref());
+        Self::open_seeded(root, dataset, opts, pool, Vec::new())
+    }
+
+    /// Open with the paused definitions captured for a memory clone.
+    pub fn open_seeded(
+        root: Option<PathBuf>,
+        dataset: uuid::Uuid,
+        opts: RuntimeOptions,
+        pool: Option<Arc<QueryPool>>,
+        seed: Vec<definitions::StoredView>,
+    ) -> Arc<Runtime> {
+        let mut reg = Registry::load(root.as_deref());
+        for stored in seed {
+            reg.insert_stored(stored);
+        }
         let defs = RwLock::new(reg.defs());
         Arc::new(Runtime {
             branch: Default::default(),

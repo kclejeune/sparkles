@@ -1024,7 +1024,7 @@ impl Store {
                 },
             }
         };
-        target.compact_inner(o, Some((self, source)), None)
+        target.compact_inner(o, Some((self, source)), None, false)
     }
 
     /// The dataset's own compaction settings (`compaction.json` of a persistent store).
@@ -1231,7 +1231,7 @@ impl Store {
     /// and says why in [`CompactReport::abandoned`]. Only one compaction of a store runs
     /// at a time ([`Error::Conflict`] otherwise).
     pub fn compact_with(&self, o: &CompactOptions) -> Result<CompactReport> {
-        self.compact_inner(o, None, None)
+        self.compact_inner(o, None, None, false)
     }
 
     /// Report progress at the unlocked build, index preparation and replay
@@ -1250,11 +1250,176 @@ impl Store {
             opts.progress = Some(Arc::new(move |message| progress.report(0.1, message)));
         }
         ctl.check()?;
-        let report = self.compact_inner(&opts, None, Some(ctl))?;
+        let report = self.compact_inner(&opts, None, Some(ctl), false)?;
         if report.abandoned.is_none() {
             ctl.progress.report(1.0, "compacted");
         }
         Ok(report)
+    }
+
+    /// Rebuild one retained RDF state as a base-only generation. Reserve the
+    /// number immediately below a new CURRENT, so the normal scanner, leases,
+    /// retention and offline tools all use the existing generation format.
+    pub fn rebase_snapshot(
+        &self,
+        name: &str,
+        ctl: &crate::task::Control,
+    ) -> Result<crate::history::NamedSnapshot> {
+        use crate::history::{At, HistoryOptions};
+        ctl.check()?;
+        let (Some(root), Some(hist)) = (&self.root, &self.history) else {
+            return Err(Error::HistoryUnsupported(
+                "rebasing needs a persistent dataset".into(),
+            ));
+        };
+        let pin = self
+            .named_snapshot(name)
+            .ok_or_else(|| Error::invalid("unknown snapshot"))?;
+        let controls = HistoryOptions {
+            cancel: Some(ctl.cancel.flag()),
+            deadline: ctl.deadline,
+        };
+        let (snap, resolved) = self.snapshot_at(&At::Snapshot(name.to_owned()), &controls)?;
+        let base = resolved.commit;
+        if base.seq != pin.seq {
+            return Err(Error::Conflict("snapshot changed before rebase".into()));
+        }
+        let next_bnode = {
+            let w = self.lock_writer_writable(&crate::guard::WriteOptions {
+                cancel: controls.cancel.clone(),
+                deadline: ctl.deadline,
+                ..Default::default()
+            })?;
+            let h = hist.lock();
+            let current = commit::generation_number(&self.snapshot().generation.name);
+            if let Some(owner) = h.owner(pin.seq, current, w.head.seq)
+                && h.gens
+                    .get(&owner)
+                    .is_some_and(|g| g.base.seq == pin.seq && g.end == pin.seq)
+                && (owner != current || w.head.seq == pin.seq)
+            {
+                return Ok(pin);
+            }
+            w.next_bnode
+        };
+        // Build before switching CURRENT. No published path names partial files.
+        ctl.progress.report(0.05, "building snapshot");
+        let stage = tempfile::Builder::new()
+            .prefix(".rebase-")
+            .tempdir_in(root)?;
+        let dir = stage.path().join("base");
+        self.build_from_snapshot(
+            &dir,
+            &snap,
+            None,
+            next_bnode,
+            self.opts.min_free_disk_bytes,
+            self.prefixes(),
+            |_| {
+                ctl.check()?;
+                Ok(true)
+            },
+            || ctl.progress.report(0.35, "indexing snapshot"),
+        )?;
+        drop(snap);
+        ctl.check()?;
+        ctl.progress.report(0.55, "compacting live data");
+        let report = self.compact_inner(
+            &CompactOptions {
+                cancel: controls.cancel.clone(),
+                ..Default::default()
+            },
+            None,
+            Some(ctl),
+            true,
+        )?;
+        if let Some(why) = report.abandoned {
+            return Err(Error::Conflict(why));
+        }
+        let number = commit::generation_number(&report.generation) - 1;
+        let generation = commit::generation_name(number);
+        let dst = root.join(&generation);
+        let activated = self.configuration_activated();
+        let binding = if activated {
+            let prep = crate::access::Preparation::new(ctl.clone(), 64 << 20)?;
+            self.configuration_binding_at(pin.seq, &prep)?
+        } else {
+            crate::history::ConfigurationBinding::LegacyUnbound
+        };
+        write_synced(
+            &dir.join("commit.json"),
+            &commit::gen_commit_bytes_for(
+                self.dataset_id(),
+                "compaction",
+                &base,
+                activated,
+                binding,
+            ),
+        )?;
+        sync_dir(&dir)?;
+        let bytes = dir_size(&dir);
+        ctl.progress.report(0.95, "publishing snapshot");
+        let w = self.lock_writer_writable(&crate::guard::WriteOptions {
+            cancel: controls.cancel,
+            deadline: ctl.deadline,
+            ..Default::default()
+        })?;
+        let current = commit::generation_number(&self.snapshot().generation.name);
+        let mut h = hist.lock();
+        let Some(p) = h.pins.get(name) else {
+            return Err(Error::Conflict("snapshot removed during rebase".into()));
+        };
+        if p.seq != pin.seq
+            || p.created_ms != pin.created_ms
+            || activated != self.configuration_activated()
+            || current != number + 1
+            || dst.try_exists()?
+            || h.gens.contains_key(&number)
+        {
+            return Err(Error::Conflict(
+                "snapshot or generation changed during rebase".into(),
+            ));
+        }
+        if report.base_commit == pin.seq {
+            // Compaction itself made the requested commit a base.
+            return Ok(self.named(&h, name, p, current, w.head.seq));
+        }
+        let mut owners = h
+            .pins
+            .values()
+            .filter(|p| p.seq != pin.seq)
+            .filter_map(|p| h.owner(p.seq, current, w.head.seq))
+            .filter(|o| *o != current)
+            .collect::<BTreeSet<_>>();
+        owners.insert(number);
+        if owners.len() > self.opts.history_max_generations {
+            return Err(Error::Conflict(
+                "history-limit: rebase would retain too many generations".into(),
+            ));
+        }
+        ctl.check()?;
+        std::fs::rename(&dir, &dst)?;
+        h.gens.insert(
+            number,
+            crate::history::GenEntry {
+                name: generation,
+                dir: dst,
+                base,
+                end: pin.seq,
+                bytes,
+            },
+        );
+        // Only release the old owner's hold after the new directory is durable.
+        sync_dir(root)?;
+        let result = self.named(&h, name, &h.pins[name], current, w.head.seq);
+        let retired = self.retire_locked(&mut h, current, w.head.seq);
+        drop(h);
+        drop(w);
+        for d in retired {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        ctl.progress.report(1.0, "rebased snapshot");
+        Ok(result)
     }
 
     fn compact_inner(
@@ -1262,6 +1427,7 @@ impl Store {
         o: &CompactOptions,
         relink: Option<(&Store, RelinkSource)>,
         control: Option<&crate::task::Control>,
+        reserve_pin: bool,
     ) -> Result<CompactReport> {
         let t0 = Instant::now();
         self.check_branch_writable()?;
@@ -1339,7 +1505,10 @@ impl Store {
                 Some(root) => {
                     w.settle_compaction_cleanup(root)?;
                     let cur = commit::generation_number(&snap.generation.name);
-                    let n = cur.max(self.compaction.reserved.load(Ordering::Relaxed)) + 1;
+                    let n = cur
+                        .max(self.compaction.reserved.load(Ordering::Relaxed))
+                        .checked_add(if reserve_pin { 2 } else { 1 })
+                        .ok_or_else(|| Error::invalid("generation number overflow"))?;
                     self.compaction.reserved.store(n, Ordering::Relaxed);
                     let name = format!("gen-{n:04}");
                     let dir = root.join(&name);
@@ -2212,7 +2381,8 @@ impl Store {
                 requested: limit.saturating_add(1),
             }));
         }
-        let mut builder = Builder::new(dir, bopts)?.with_interrupt(interrupt.clone());
+        let mut builder =
+            Builder::admitted(dir, bopts, self.bulk_pool())?.with_interrupt(interrupt.clone());
         if let Some(p) = &o.progress {
             builder = builder.with_progress(p.clone());
         }

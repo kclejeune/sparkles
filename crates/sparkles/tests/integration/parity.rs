@@ -84,6 +84,10 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("renameDataset", "catalog.rename", |_| {
             any::<sparkles::Catalog>().rename("d", "renamed");
         }),
+        op!("exportArchive", "store.export_archive", |ds| {
+            ds.store()
+                .export_archive(std::io::sink(), &Default::default());
+        }),
         op!("cloneDataset", "catalog.clone_dataset", |_| {
             any::<sparkles::Catalog>().clone_dataset(
                 "d",
@@ -169,6 +173,15 @@ fn entries() -> Vec<(&'static str, Entry)> {
         }),
         op!("explainPost", "dataset.explain", |ds| {
             ds.explain("ASK {}", &Default::default());
+        }),
+        op!("getServiceCache", "settings.service_cache.status", |ds| {
+            ds.settings().service_cache().status();
+        }),
+        op!("setServiceCache", "settings.service_cache.set", |ds| {
+            ds.settings().service_cache().set(Default::default());
+        }),
+        op!("deleteServiceCache", "settings.service_cache.reset", |ds| {
+            ds.settings().service_cache().reset();
         }),
         op!("getDescribe", "settings.describe.get", |ds| {
             ds.settings().describe().get();
@@ -320,6 +333,9 @@ fn entries() -> Vec<(&'static str, Entry)> {
         }),
         op!("deleteSnapshot", "snapshots.delete", |ds| {
             ds.snapshots().delete("s");
+        }),
+        op!("rebaseSnapshot", "snapshots.rebase", |ds| {
+            ds.snapshots().rebase("s", &Default::default());
         }),
         op!("rebuildSnapshotText", "snapshots.rebuild_text", |ds| {
             ds.snapshots().rebuild_text("s", &Default::default());
@@ -1505,6 +1521,7 @@ const EXTRA_KEYS: &[&str] = &[
     "algorithms.query_text",
     "algorithms.run_write",
     "algorithms.stats",
+    "algorithms.stats_of",
     "catalog.open",
     "catalog.memory",
     "catalog.inspect",
@@ -1574,6 +1591,8 @@ fn check_library_only_calls(ds: &Dataset, cat: &sparkles::Catalog) {
     let _ = sparkles::evidence::binding::claim_states(ds, None, None, "", &[], &any());
     ds.algorithms().query_text(&any(), false);
     ds.algorithms().stats(&any(), &Default::default());
+    ds.algorithms()
+        .stats_of(ds.snapshot(), &any(), &Default::default());
     ds.algorithms().run_write(
         &any(),
         &Default::default(),

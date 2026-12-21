@@ -349,6 +349,15 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The server exposes per-dataset memory cache use and counters, plus request counts
+and elapsed seconds grouped by endpoint host. Host labels omit credentials and paths.
+The first 100 hosts have individual labels and overflow shares a label. The admin
+route [controls the disk cache](../API.md#service-cache). Blocking outbound requests
+reserve time from the shared request budget and return the unused balance on drop.
+The document fetcher and SPARQL `LOAD` share a reader that checks cancellation
+while it waits for headers and body chunks. Cancelling a reasoning task with
+`imports=fetch` closes a stalled connection without publishing the pending load.
+
 **Delivered.** The design landed on 2026-10-03 as §3 to §8 describe it:
 - `sparql/enhancer.rs` with the option parser, the merge with an inner SERVICE, the
   substitution of values into the algebra, both bulk forms, the planning of remote loops

@@ -559,6 +559,7 @@ pub(crate) fn host_shards() -> usize {
 
 /// The storage of remote SERVICE results that stores can share.
 pub struct ServiceStore {
+    requests: parking_lot::Mutex<std::collections::BTreeMap<String, (u64, f64)>>,
     pub(crate) retained: crate::store::caches::Retained,
     cache: Option<Inner>,
     max_entry_bytes: u64,
@@ -574,6 +575,7 @@ impl ServiceStore {
     fn with_shards(bytes: u64, shards: usize) -> ServiceStore {
         ServiceStore {
             retained: Default::default(),
+            requests: Default::default(),
             cache: (bytes > 0).then(|| bounded_cache(bytes, shards, Weighter)),
             max_entry_bytes: bytes / 8,
             keep_gate: std::sync::Mutex::new(()),
@@ -590,6 +592,11 @@ impl ServiceStore {
 
     pub fn entries(&self) -> usize {
         self.cache.as_ref().map_or(0, |c| c.len())
+    }
+
+    /// Completed HTTP transfers by endpoint host, shared across cache namespaces.
+    pub fn requests(&self) -> std::collections::BTreeMap<String, (u64, f64)> {
+        self.requests.lock().clone()
     }
 
     /// Bytes and entries by namespace, in one pass.
@@ -671,6 +678,18 @@ pub struct ServiceCache {
 }
 
 impl ServiceCache {
+    pub(crate) fn observe(&self, host: &str, seconds: f64) {
+        let mut requests = self.store.requests.lock();
+        let host = if host.len() > 253 || (requests.len() >= 100 && !requests.contains_key(host)) {
+            "$other"
+        } else {
+            host
+        };
+        let sample = requests.entry(host.to_owned()).or_default();
+        sample.0 = sample.0.saturating_add(1);
+        sample.1 += seconds;
+    }
+
     /// A cache of its own, of at most `bytes` (0 turns it off).
     pub fn new(bytes: u64) -> ServiceCache {
         ServiceCache::view(Arc::new(ServiceStore::new(bytes)), 0, false)
@@ -1262,6 +1281,21 @@ mod tests {
 
     /// The largest entry `put` accepts is kept, whatever number of shards the host asks
     /// for. The default asks for four per CPU, so 128 on a host with 32 CPUs.
+    #[test]
+    fn request_series_share_the_host_cap_across_datasets() {
+        let store = Arc::new(ServiceStore::new(0));
+        let a = ServiceCache::attach(&store, 1);
+        let b = ServiceCache::attach(&store, 2);
+        for i in 0..110 {
+            a.observe(&format!("h{i}.example"), 0.5);
+        }
+        b.observe("h1.example", 0.25);
+        let requests = store.requests();
+        assert_eq!(requests.len(), 101);
+        assert_eq!(requests["h1.example"], (2, 0.75));
+        assert_eq!(requests["$other"], (10, 5.0));
+    }
+
     #[test]
     fn entries_up_to_an_eighth_fit_their_shard_on_any_host() {
         let budget = 64u64 << 10;

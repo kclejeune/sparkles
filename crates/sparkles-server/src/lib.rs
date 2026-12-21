@@ -172,6 +172,7 @@ fn run() -> Result<ExitCode> {
             | Cmd::Compact(_)
             | Cmd::Stats(_)
             | Cmd::Clone(_)
+            | Cmd::Export(_)
             | Cmd::Patch(_)
             | Cmd::Revert(_)
             | Cmd::CherryPick(_)
@@ -394,6 +395,7 @@ fn run_command(
         Cmd::Replication(cmd) => replication::cli::run(cmd),
         Cmd::Backup(args) => commands::backup::run(args, opts),
         Cmd::Clone(args) => commands::clone::run(args, opts),
+        Cmd::Export(args) => commands::clone::export(args, opts),
         Cmd::Check(args) => commands::check::run(args),
         Cmd::Migrate(args) => commands::migrate::run(args),
         Cmd::Branch { cmd } => commands::branch::run_branch(cmd, opts),

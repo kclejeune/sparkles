@@ -81,6 +81,25 @@ pub struct QueryLimits {
     pub memory_mib: Option<std::num::NonZeroU64>,
 }
 
+/// Per-query DESCRIBE overrides. Unset fields inherit the dataset setting.
+#[derive(Clone, Debug, Default)]
+pub struct DescribeOptions {
+    pub mode: Option<String>,
+    pub labels: Option<bool>,
+    pub reifiers: Option<bool>,
+    pub max_triples: Option<std::num::NonZeroU64>,
+    pub max_depth: Option<std::num::NonZeroU32>,
+}
+
+impl From<&str> for DescribeOptions {
+    fn from(mode: &str) -> Self {
+        Self {
+            mode: Some(mode.to_owned()),
+            ..Default::default()
+        }
+    }
+}
+
 /// Options of a query.
 #[derive(Clone, Debug, Default)]
 pub struct QueryOptions {
@@ -90,6 +109,9 @@ pub struct QueryOptions {
     pub(crate) reasoning: Option<bool>,
     inference: InferenceOverrides,
     limits: QueryLimits,
+    describe: Option<DescribeOptions>,
+    no_cache: bool,
+    max_result_mb: Option<std::num::NonZeroU64>,
     pub(crate) aggregate_errors: Option<AggregateErrors>,
     pub(crate) default_graphs: Vec<String>,
     pub(crate) named_graphs: Vec<String>,
@@ -126,6 +148,61 @@ impl QueryOptions {
     pub fn limits(mut self, limits: QueryLimits) -> Self {
         self.limits = limits;
         self
+    }
+    pub fn describe(mut self, options: impl Into<DescribeOptions>) -> Self {
+        self.describe = Some(options.into());
+        self
+    }
+    pub fn no_cache(mut self, enabled: bool) -> Self {
+        self.no_cache = enabled;
+        self
+    }
+    pub fn max_rows(mut self, limit: std::num::NonZeroU64) -> Self {
+        self.limits.max_rows = Some(limit);
+        self
+    }
+    pub fn max_rows_produced(mut self, limit: std::num::NonZeroU64) -> Self {
+        self.limits.max_rows_produced = Some(limit);
+        self
+    }
+    pub fn memory_mb(mut self, limit: std::num::NonZeroU64) -> Self {
+        self.limits.memory_mib = Some(limit);
+        self
+    }
+    pub fn max_result_mb(mut self, limit: std::num::NonZeroU64) -> Self {
+        self.max_result_mb = Some(limit);
+        self
+    }
+    fn query_params(&self) -> Result<Vec<(&'static str, String)>> {
+        let mut params = self.limit_params()?;
+        if self.no_cache {
+            params.push(("nocache", "true".into()));
+        }
+        if let Some(limit) = self.max_result_mb {
+            limit
+                .get()
+                .checked_mul(1 << 20)
+                .ok_or_else(|| Error::config("result limit overflows bytes"))?;
+            params.push(("max-result-mb", limit.to_string()));
+        }
+        if let Some(d) = &self.describe {
+            if let Some(mode) = &d.mode {
+                params.push(("describe", mode.clone()));
+            }
+            if let Some(x) = d.labels {
+                params.push(("describe-labels", x.to_string()));
+            }
+            if let Some(x) = d.reifiers {
+                params.push(("describe-reifiers", x.to_string()));
+            }
+            if let Some(x) = d.max_triples {
+                params.push(("describe-max-triples", x.to_string()));
+            }
+            if let Some(x) = d.max_depth {
+                params.push(("describe-max-depth", x.to_string()));
+            }
+        }
+        Ok(params)
     }
     pub(crate) fn limit_params(&self) -> Result<Vec<(&'static str, String)>> {
         let mut params = Vec::new();
@@ -533,7 +610,7 @@ impl Endpoint {
     /// Explain a Sparkles query without executing it.
     pub async fn explain(&self, query: &str, opts: &QueryOptions) -> Result<Explanation> {
         self.sparkles_only("explain")?;
-        if opts.limits != QueryLimits::default() {
+        if !opts.query_params()?.is_empty() {
             return Err(Error::config("Explain does not support query limits"));
         }
         if opts.execution.is_some()
@@ -585,7 +662,7 @@ impl Endpoint {
         for pair in opts
             .inference_params()?
             .into_iter()
-            .chain(opts.limit_params()?)
+            .chain(opts.query_params()?)
         {
             self.sparkles_only(pair.0)?;
             extra.push(pair);
@@ -1412,5 +1489,39 @@ mod tests {
                 .is_err()
         );
         assert!(Client::new("http://example.org").is_ok());
+    }
+}
+
+#[test]
+fn describe_and_budget_params_are_independent() {
+    use std::num::NonZeroU64;
+    let n = NonZeroU64::new(42).unwrap();
+    let opts = QueryOptions::new()
+        .max_rows(n)
+        .max_rows_produced(n)
+        .memory_mb(n)
+        .max_result_mb(n)
+        .no_cache(true)
+        .describe(DescribeOptions {
+            labels: Some(false),
+            reifiers: Some(true),
+            max_depth: std::num::NonZeroU32::new(1),
+            max_triples: Some(n),
+            .."scbd".into()
+        });
+    let params = opts.query_params().unwrap();
+    for (k, v) in [
+        ("describe", "scbd"),
+        ("describe-labels", "false"),
+        ("describe-reifiers", "true"),
+        ("describe-max-triples", "42"),
+        ("describe-max-depth", "1"),
+        ("nocache", "true"),
+        ("memory-mb", "42"),
+        ("max-result-mb", "42"),
+        ("max-rows", "42"),
+        ("max-rows-produced", "42"),
+    ] {
+        assert!(params.contains(&(k, v.to_owned())));
     }
 }

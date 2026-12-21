@@ -328,6 +328,9 @@ the repository prefix and enforce the create condition on its blob and manifest 
 
 ### Recovery of managed definitions
 
+In-memory clones also seed the view registry with the captured definitions.
+Their paused state uses the same `cloned` reason as a persistent clone.
+
 Roadmap item 220 landed on 2026-10-30. Backups and persistent clones carry the nested
 definitions of the views of [F13](../F13-incremental-views-and-provenance.md). The
 mechanism is generic over the definition kinds that `formats::DEFINITIONS` registers.

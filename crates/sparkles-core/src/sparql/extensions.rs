@@ -940,8 +940,14 @@ impl ExtensionRegistry {
                 name: AggregateFunction::Custom(n),
                 ..
             }) if self.aggregates.contains_key(n.as_str()) => Err(()),
-            Algebra::Expr(Expression::FunctionCall(Function::Custom(n), _))
-                if self.scalars.contains_key(n.as_str()) =>
+            Algebra::Expr(Expression::FunctionCall(Function::Custom(n), args))
+                if self.scalars.contains_key(n.as_str())
+                    || (super::expr::is_dynamic_call(n.as_str())
+                        && match args.first() {
+                            Some(Expression::NamedNode(target)) => self.scalars.contains_key(target.as_str()),
+                            Some(_) => !self.scalars.is_empty(),
+                            None => false,
+                        }) =>
             {
                 Err(())
             }

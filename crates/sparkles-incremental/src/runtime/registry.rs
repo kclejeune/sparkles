@@ -142,16 +142,18 @@ impl Registry {
     }
 
     fn load_views(&mut self, root: &std::path::Path) -> Result<()> {
-        definitions::read_views(root, |stored| {
-            let mut entry = ViewEntry::new(&stored.name, stored.def, stored.paused.as_ref());
-            if stored.file.kind == definitions::FAILED_VIEW {
-                entry.failed = Some(stored.file.bytes);
-            }
-            if stored.newer.is_some() {
-                self.newer = stored.newer;
-            }
-            self.views.insert(stored.name, entry);
-        })
+        definitions::read_views(root, |stored| self.insert_stored(stored))
+    }
+
+    pub(super) fn insert_stored(&mut self, stored: definitions::StoredView) {
+        let mut entry = ViewEntry::new(&stored.name, stored.def, stored.paused.as_ref());
+        if stored.file.kind == definitions::FAILED_VIEW {
+            entry.failed = Some(stored.file.bytes);
+        }
+        if stored.newer.is_some() {
+            self.newer = stored.newer;
+        }
+        self.views.insert(stored.name, entry);
     }
 
     /// The target inference and aggregate-error reading at the registry's current

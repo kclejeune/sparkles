@@ -149,6 +149,9 @@ pub struct ResultCacheCounts {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct ServiceCacheCounts {
+    pub disk_entries: usize,
+    pub disk_bytes: u64,
+    pub disk_capacity_bytes: u64,
     pub enabled: bool,
     pub entries: usize,
     pub bytes: u64,
@@ -298,6 +301,7 @@ impl Dataset {
         let store = self.store();
         let cache = store.cache();
         let rcache = store.result_cache();
+        let disk = rcache.service.disk();
         let h = store.history();
         // The registry reports the current head. Omit the live counts if
         // publication switched snapshots while the sample was being taken.
@@ -357,6 +361,9 @@ impl Dataset {
                 misses: rcache.misses(),
             },
             service_cache: ServiceCacheCounts {
+                disk_entries: disk.as_ref().map_or(0, |d| d.entries()),
+                disk_bytes: disk.as_ref().map_or(0, |d| d.bytes()),
+                disk_capacity_bytes: disk.as_ref().map_or(0, |d| d.capacity()),
                 enabled: rcache.service.enabled(),
                 entries: rcache.service.entries(),
                 bytes: rcache.service.bytes(),

@@ -448,6 +448,16 @@ public class JenaClients {
     static void queries(String ds) {
         check("query: load data with RDFConnectionRemote.put", () -> loadBase(ds));
 
+        check("query: a join preserves projected duplicates after filtering", () -> {
+            String text = "PREFIX ex: <http://example.org/> SELECT ?name WHERE { "
+                + "?s a ex:Person ; ex:name ?name . VALUES ?n { 1 2 3 } FILTER (?n < 3) } ORDER BY ?name";
+            try (QueryExec qe = QueryExecHTTP.service(ds + "/sparql").query(text).build()) {
+                List<String> names = new ArrayList<>();
+                qe.select().forEachRemaining(row -> names.add(row.get("name").getLiteralLexicalForm()));
+                expectEq(List.of("Alice", "Alice", "Bob", "Bob"), names, "names");
+            }
+        });
+
         String[][] selectFormats = {
             { "json", WebContent.contentTypeResultsJSON },
             { "xml", WebContent.contentTypeResultsXML },

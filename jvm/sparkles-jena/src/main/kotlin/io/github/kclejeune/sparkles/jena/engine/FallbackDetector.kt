@@ -83,7 +83,7 @@ internal object FallbackDetector {
         serviceBulks = ServiceExecutorRegistry.get().bulkChain.toList()
     }
 
-    private fun hooks(context: Context): String? {
+    fun hooks(context: Context): String? {
         val stage = StageBuilder.getGenerator(context)
         if (stage != null && stage !== stageAtInit && stage !== StageBuilder.standardGenerator() && stage !== StageBuilder.executeInline) return "a custom ARQ stage generator"
         val executor = QC.getFactory(context)

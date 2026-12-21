@@ -541,7 +541,11 @@ impl Catalog {
         )?;
         for e in std::fs::read_dir(databases.path())? {
             let e = e?;
-            if e.file_name().to_string_lossy().starts_with(".clone-") {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if e.file_type()?.is_dir()
+                && (name.starts_with(".clone-") || name.starts_with(".archive-"))
+            {
                 std::fs::remove_dir_all(e.path())?;
             }
         }
@@ -2354,6 +2358,35 @@ impl Catalog {
         ctl.progress.report(1.0, "registered");
         Ok((dataset, report))
     }
+    /// Adopt only a complete and verified transfer under the reserved name.
+    pub fn import_archive_reserved(
+        &self,
+        input: impl std::io::Read,
+        reservation: Reservation,
+        options: &crate::store::StoreOptions,
+        ctl: &crate::task::Control,
+        before_publish: impl FnOnce() -> crate::Result<()>,
+    ) -> Result<(Dataset, crate::store::CloneReport)> {
+        self.check_reservation(&reservation)?;
+        self.check_manageable()?;
+        let dst = self.database_dir(reservation.name())?;
+        ctl.check()?;
+        let report = crate::store::Store::import_archive_with(
+            input,
+            &dst,
+            options,
+            &crate::store::CloneOptions {
+                cancel: Some(ctl.cancel.flag()),
+                deadline: ctl.deadline,
+                progress: ctl.progress.as_fn(),
+                ..Default::default()
+            },
+            self.inner.pool.as_ref(),
+            before_publish,
+        )?;
+        Ok((self.adopt(reservation)?, report))
+    }
+
     pub fn backup_files(&self) -> Result<Vec<BackupFile>> {
         let Some(dir) = self.dir() else {
             return Ok(Vec::new());

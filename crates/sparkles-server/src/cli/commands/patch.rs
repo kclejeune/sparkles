@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 pub struct PatchArgs {
     #[arg(long, required_unless_present = "server")]
     loc: Option<PathBuf>,
+    /// Report the candidate change as JSON without committing to the local database.
+    #[arg(long, requires = "loc", conflicts_with_all = ["create", "receipt"])]
+    dry_run: bool,
     /// Write a versioned receipt to stdout for each completed write
     #[arg(long, value_parser = ["jsonl"])]
     receipt: Option<String>,
@@ -84,6 +87,9 @@ fn decoded(path: &Path) -> Result<Box<dyn Read>> {
 
 pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
     crate::cli::common::single_stdin(&a.files)?;
+    if a.dry_run && a.files.len() != 1 {
+        anyhow::bail!("--dry-run previews one patch commit at a time");
+    }
     a.input
         .check(a.files.iter().any(|p| p.as_os_str() == "-"))?;
     let message = a
@@ -108,6 +114,21 @@ pub fn run(a: PatchArgs, opts: StoreOptions, no_validate: bool) -> Result<()> {
         return crate::cli::common::no_remote(&ds, a.insecure_http);
     };
     let store = crate::cli::common::open_for_write(&loc, opts, no_validate, a.create)?;
+    if a.dry_run {
+        let path = &a.files[0];
+        let result = store.apply_patch(
+            decoded(path)?,
+            &PatchOptions {
+                binary: binary(path, a.format.as_deref()),
+                write: sparkles::guard::WriteOptions {
+                    message,
+                    dry_run: Some(Default::default()),
+                    ..Default::default()
+                },
+            },
+        );
+        return super::update::local_preview(&loc, &store, &sparkles::preview::catch(result)?);
+    }
     let many = a.files.len() > 1;
     let mut committed = 0;
     for path in &a.files {

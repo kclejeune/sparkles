@@ -532,6 +532,10 @@ pub struct AppState {
     /// how a query runs when its request names no `execution` (`serve --default-execution`)
     pub default_execution: sparkles::sparql::ExecutionMode,
     pub read_only: bool,
+    /// Permit validated write previews on a read-only server.
+    pub allow_dry_runs: bool,
+    /// Largest estimated bulk candidate a preview may build.
+    pub max_bulk_preview_quads: u64,
     /// honor `validate=false` on writes (skips write-time validation)
     pub allow_unvalidated_writes: bool,
     /// Maximum downstream response-body idle time, independently of query computation.
@@ -1452,6 +1456,8 @@ impl AppState {
             stream_idle_timeout: std::time::Duration::from_secs(60),
             stream_transfer_timeout: None,
             read_only: false,
+            allow_dry_runs: false,
+            max_bulk_preview_quads: 10_000_000,
             allow_service: true,
             outbound: Default::default(),
             spill: None,
@@ -1548,6 +1554,8 @@ impl AppState {
             stream_idle_timeout: std::time::Duration::from_secs(60),
             stream_transfer_timeout: None,
             read_only: false,
+            allow_dry_runs: false,
+            max_bulk_preview_quads: 10_000_000,
             allow_service: false,
             outbound: Default::default(),
             spill: None,
@@ -3030,6 +3038,21 @@ impl TaskHandle {
     #[cfg_attr(not(any(test, feature = "backup")), allow(dead_code))]
     pub fn set_state(&self, state: &str) {
         self.update(|t| t.state = state.to_string());
+    }
+
+    /// Close cancellation before publishing a completed build. The same
+    /// lock serializes this decision with cancel_task and server shutdown.
+    pub fn begin_publication(&self) -> sparkles::Result<()> {
+        let mut tasks = self.state.tasks.lock();
+        let task = tasks
+            .iter_mut()
+            .find(|t| t.id == self.id && t.active())
+            .ok_or(sparkles::Error::Cancelled)?;
+        if task.cancel.load(Ordering::Relaxed) {
+            return Err(sparkles::Error::Cancelled);
+        }
+        task.cancellable = false;
+        Ok(())
     }
 
     /// Whether a cancel request is accepted from now on (e.g. no longer once a restore

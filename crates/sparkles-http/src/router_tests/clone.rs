@@ -630,3 +630,91 @@ async fn clones_wait_for_a_clone_slot() {
     assert_eq!(wait_task(&st, &b.id).await.state, "done");
     assert_eq!(st.task_queue.counts(), (0, 0));
 }
+
+#[tokio::test]
+async fn archive_round_trip_and_failed_import_release_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = prod(dir.path());
+    let app = router(st.clone());
+    let src = st.get("prod").unwrap();
+    src.store.compact().unwrap();
+    src.store.create_branch("dev", &Default::default()).unwrap();
+    load_rdf(
+        &src.store,
+        "<urn:later> <urn:p> 7 .",
+        oxrdfio::RdfFormat::Turtle,
+    );
+    assert_eq!(count(&app, "prod", ALL).await, 6);
+    let export = get_uri(&app, "/$/export/prod?branch=dev").await;
+    assert_eq!(export.status, StatusCode::OK, "{}", export.text());
+    assert_eq!(export.content_type, sparkles::cloning::ARCHIVE_MEDIA_TYPE);
+    let mut corrupt = export.body.clone();
+    corrupt.pop();
+    for (bytes, expected) in [(corrupt, "failed"), (export.body, "done")] {
+        let r = send(
+            &app,
+            Request::post("/$/datasets/prod/clone?name=restored")
+                .header(header::CONTENT_TYPE, sparkles::cloning::ARCHIVE_MEDIA_TYPE)
+                .body(Body::from(bytes))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        let task = wait_task(&st, r.json()["id"].as_str().unwrap()).await;
+        assert_eq!(task.state, expected, "{task:?}");
+        if expected == "failed" {
+            assert!(st.get("restored").is_none());
+        }
+    }
+    assert_eq!(count(&app, "restored", ALL).await, 5);
+    let info = info(&app, "restored").await.json();
+    let branch = src.store.branch_id_of("dev").unwrap();
+    assert_ne!(branch, src.store.dataset_id());
+    assert_eq!(info["forkedFrom"]["seq"], 1);
+    assert_eq!(info["forkedFrom"]["id"], src.store.dataset_id().to_string());
+    assert_eq!(info["origin"]["source"]["branchId"], branch.to_string());
+}
+
+#[tokio::test]
+async fn archive_publication_and_task_cancellation_are_exclusive() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = prod(dir.path());
+    let mut wire = Vec::new();
+    st.get("prod")
+        .unwrap()
+        .store
+        .export_archive(&mut wire, &Default::default())
+        .unwrap();
+    for cancel_first in [true, false] {
+        let id = st.next_task_id();
+        let reservation = st.reserve("copy", &id).unwrap();
+        let server = st.clone();
+        let bytes = wire.clone();
+        let task_id = id.clone();
+        st.start_task_opts(id.clone(), "clone", "prod", Some("copy"), true, move |h| {
+            server.catalog.import_archive_reserved(
+                bytes.as_slice(),
+                reservation,
+                &server.store_opts,
+                &h.control(),
+                || {
+                    if cancel_first {
+                        assert!(matches!(server.cancel_task(&task_id), Some(Ok(_))));
+                    }
+                    h.begin_publication()?;
+                    assert!(matches!(server.cancel_task(&task_id), Some(Err(_))));
+                    Ok(())
+                },
+            )?;
+            Ok("published".into())
+        });
+        let task = wait_task(&st, &id).await;
+        assert_eq!(
+            task.state,
+            if cancel_first { "cancelled" } else { "done" },
+            "{task:?}"
+        );
+        assert_eq!(st.get("copy").is_none(), cancel_first);
+        assert_eq!(dir.path().join("databases/copy").exists(), !cancel_first);
+    }
+}

@@ -526,7 +526,7 @@ pub(super) async fn gsp_on(
             .await
         }
         Method::PUT | Method::POST => {
-            if st.read_only {
+            if st.read_only && !st.allow_dry_runs {
                 return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
             }
             history::reject_at(&params)?;
@@ -557,6 +557,17 @@ pub(super) async fn gsp_on(
                     .into(),
                 };
             let replace = method == Method::PUT;
+            if let Some(response) = estimate(
+                &params,
+                &headers,
+                &body,
+                restricted,
+                &ds.store,
+                replace,
+                replace && matches!(target, Target::Dataset),
+            )? {
+                return Ok(response);
+            }
             let wanted = receipt_wanted(&params, &headers);
             let (mut wopts, _cancel_on_drop) =
                 body_write_options(&st, &params, &headers, Some(&p))?;
@@ -649,7 +660,7 @@ pub(super) async fn gsp_on(
             .map_err(|e| with_timeout(e, timeout))
         }
         Method::DELETE => {
-            if st.read_only {
+            if st.read_only && !st.allow_dry_runs {
                 return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
             }
             history::reject_at(&params)?;
@@ -735,6 +746,77 @@ pub(super) async fn gsp_on(
     }
 }
 
+/// A sizing request never opens a transaction or reads RDF. Never use its
+/// untrusted size as the admission decision for an actual preview.
+fn estimate(
+    params: &Params,
+    headers: &HeaderMap,
+    body: &axum::body::Body,
+    restricted: bool,
+    store: &sparkles::store::Store,
+    replace: bool,
+    drop_all: bool,
+) -> ApiResult<Option<Response>> {
+    use axum::body::HttpBody;
+    let flags = params.all("dryRun");
+    if !flags.iter().any(|f| f == "estimate") {
+        return Ok(None);
+    }
+    if flags.len() != 1 || headers.contains_key(dry_run::SPARKLES_DRY_RUN) {
+        return Err(err(StatusCode::BAD_REQUEST, "send dryRun=estimate alone"));
+    }
+    if restricted {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "estimating a rebuild requires access to the whole dataset",
+        ));
+    }
+    let bytes = body
+        .size_hint()
+        .exact()
+        .or_else(|| {
+            headers
+                .get(header::CONTENT_LENGTH)?
+                .to_str()
+                .ok()?
+                .parse()
+                .ok()
+        })
+        .ok_or_else(|| {
+            err(
+                StatusCode::LENGTH_REQUIRED,
+                "dryRun=estimate requires Content-Length",
+            )
+        })?;
+    let current = store.snapshot().len();
+    let incoming = bytes.div_ceil(80);
+    let threshold = store.options().bulk_threshold;
+    let bulk = incoming
+        > if !replace && current == 0 {
+            threshold.min(8192)
+        } else {
+            threshold
+        };
+    let rows = if bulk && !drop_all {
+        current.saturating_add(incoming)
+    } else {
+        incoming
+    };
+    let disk = rows.saturating_mul(112);
+    // Model one pass at a nominal 100 MiB/s. This is a sizing hint only.
+    let millis = disk.saturating_mul(1000).div_ceil(100 << 20);
+    Ok(Some(
+        (
+            [(dry_run::SPARKLES_DRY_RUN, "true")],
+            Json(json!({
+                "dryRun": "estimate", "estimatedQuads": incoming, "bulk": bulk,
+                "estimatedBuildQuads": rows, "estimatedDiskBytes": disk, "estimatedMillis": millis,
+            })),
+        )
+            .into_response(),
+    ))
+}
+
 pub(super) async fn upload(
     State(st): St,
     Path(name): Path<String>,
@@ -742,13 +824,28 @@ pub(super) async fn upload(
     uri: Uri,
     request: axum::extract::Request,
 ) -> ApiResult {
-    if st.read_only {
+    if st.read_only && !st.allow_dry_runs {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     history::reject_at(&params)?;
     let wanted = receipt_wanted(&params, &headers);
+    let grants = request
+        .extensions()
+        .get::<Principal>()
+        .and_then(|p| p.view(&name, sparkles_runtime::auth::Endpoint::Upload));
+    if let Some(response) = estimate(
+        &params,
+        &headers,
+        request.body(),
+        grants.is_some(),
+        &ds.store,
+        false,
+        false,
+    )? {
+        return Ok(response);
+    }
     let (mut wopts, _cancel_on_drop) = body_write_options(
         &st,
         &params,
@@ -756,10 +853,7 @@ pub(super) async fn upload(
         request.extensions().get::<Principal>(),
     )?;
     // each quad must land in a graph the caller may write
-    wopts.opts.graphs = request
-        .extensions()
-        .get::<Principal>()
-        .and_then(|p| p.view(&name, sparkles_runtime::auth::Endpoint::Upload));
+    wopts.opts.graphs = grants;
     let restricted = wopts.opts.graphs.is_some();
     // `If-Match` names the head the upload expects, as on a Graph Store write: a
     // template that read the dataset (`lookup=true`) then commits only on that state

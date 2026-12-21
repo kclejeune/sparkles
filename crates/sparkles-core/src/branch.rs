@@ -45,6 +45,14 @@ pub fn bnode_ordinal(payload: u64) -> u64 {
     payload >> BNODE_COUNTER_BITS
 }
 
+/// The last counter value records exhaustion so the persisted frontier always
+/// belongs to the allocating branch, even after a restart.
+pub(crate) fn advance_bnode(payload: u64) -> Option<u64> {
+    let next = payload.checked_add(1)?;
+    (payload < crate::id::Id::LOCAL_BNODE_BIT && bnode_ordinal(next) == bnode_ordinal(payload))
+        .then_some(next)
+}
+
 /// Maximum byte length of a hierarchical `git/<remote>/<ref>` tracking branch name. It
 /// matches the limit `branch.json` enforces on every branch name.
 pub const MAX_GIT_TRACKING_BRANCH_BYTES: usize = 64;

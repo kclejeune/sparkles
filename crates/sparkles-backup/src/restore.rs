@@ -427,6 +427,13 @@ impl Repository {
                     .any(|feature| feature == "evidence-configuration-history/1");
             let control_required = m.requires.iter().any(|feature| feature == "control/1");
             let (source, captured) = (m.dataset.id, m.commit.seq);
+            let text_count = m
+                .files
+                .iter()
+                .filter(|f| crate::history::text_settings(&f.path))
+                .count();
+            let opts = o.store_opts.clone();
+            let cancel = o.ctl.cancel.clone();
             blocking(move || {
                 // Refuse a newer dataset before reidentification or publication,
                 // including restores that request no integrity check.
@@ -441,6 +448,20 @@ impl Repository {
                     )?;
                 }
                 sparkles_core::control::check_restored(&dir, control_required, source, captured)?;
+                // Reidentification drops derived references. Capture their names
+                // first, and rebuild under the final identity before publication.
+                let pins = if text_count == 0 {
+                    Default::default()
+                } else {
+                    Store::backup_text_pins(&dir, source)?
+                };
+                if pins.len() != text_count {
+                    return Err(BackupError::new(
+                        Code::RestoreMismatch,
+                        "snapshot text inventory mismatch",
+                    )
+                    .into());
+                }
                 if let Some(from) = forked_from {
                     if configuration_required {
                         sparkles_core::commit::reidentify_configuration_history(
@@ -453,6 +474,19 @@ impl Repository {
                 }
                 if let Some(next) = next_ordinal {
                     sparkles_core::commit::reserve_branch_ordinals(&dir, dataset_id, next as u64)?;
+                }
+                if !pins.is_empty() {
+                    let store = Store::open_for_restore_verification(&dir, opts, dataset_id)?;
+                    let controls = sparkles_core::history::HistoryOptions {
+                        cancel: Some(cancel),
+                        deadline: None,
+                    };
+                    for (name, id) in pins {
+                        let path = dir.join(format!("text-pin-{id}.json"));
+                        let settings = std::fs::read(&path)?;
+                        store.rebuild_snapshot_text_with(&name, &controls, Some(&settings))?;
+                        std::fs::remove_file(path)?;
+                    }
                 }
                 let mut f = OpenOptions::new()
                     .write(true)

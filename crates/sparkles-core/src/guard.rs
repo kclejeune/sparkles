@@ -173,6 +173,9 @@ pub struct WriteOptions {
     /// does not refuse it. A form's check of a session branch it has not created uses it
     /// (spec U02 §2.6). Without `dry_run` it does nothing.
     pub preview_as_new_branch: bool,
+    /// Maximum input rows of a candidate bulk rebuild, including retained rows.
+    /// Applies only to a dry run.
+    pub max_bulk_preview_quads: Option<u64>,
     /// Run after the write is parsed, indexed and validated, right before it is
     /// published, for a transaction and for a bulk rebuild. An `Err` abandons the write,
     /// and nothing is published. The Python bindings use it to run the main thread's

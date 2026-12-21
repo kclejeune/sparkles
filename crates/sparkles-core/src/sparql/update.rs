@@ -553,6 +553,37 @@ impl Request<'_> {
         Ok(())
     }
 
+    /// Initial imports and transactional refreshes both use the request's
+    /// cancellation controls during the GET and while parsing its body.
+    fn load_response(
+        &self,
+        url: &str,
+        deadline: Option<Instant>,
+    ) -> Result<crate::outbound::Response, crate::outbound::SendFailure> {
+        let policy = &self.opts.outbound;
+        let flag = self.opts.cancel.clone();
+        let cancellation = self.opts.cancellation.clone();
+        let abort: Option<crate::outbound::AbortCheck> = if flag.is_some() || cancellation.is_some()
+        {
+            Some(Arc::new(move || {
+                (flag
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    || cancellation.as_ref().is_some_and(|c| c.check().is_err()))
+                .then_some(true)
+            }))
+        } else {
+            None
+        };
+        policy.get_controlled(
+            &self.budget,
+            url,
+            LOAD_ACCEPT,
+            deadline.unwrap_or_else(|| Instant::now() + policy.timeout),
+            abort,
+        )
+    }
+
     /// Query context for a WHERE clause, under the request's limits.
     fn ctx(&self, snap: Arc<crate::store::Snapshot>) -> Ctx {
         let snap = super::with_union_default(snap, self.opts);
@@ -3250,13 +3281,8 @@ fn prepare_load_source(
         )));
     }
     let policy = &opts.outbound;
-    let timeout = wopts.deadline.map_or(policy.timeout, |d| {
-        d.saturating_duration_since(Instant::now())
-    });
-    let resp = policy
-        .send_classified(&req.budget, url, timeout, |client, u| {
-            client.get(u).header("Accept", LOAD_ACCEPT)
-        })
+    let resp = req
+        .load_response(url, wopts.deadline)
         .map_err(|f| match f {
             SendFailure::Refused(m) => {
                 SparqlLoadError::Store(Error::NotPermitted(format!("LOAD <{url}>: {m}")))
@@ -3470,19 +3496,15 @@ fn load_into(
         ));
     }
     let policy = &opts.outbound;
-    // within the update's deadline too
-    let timeout = req.deadline.map_or(policy.timeout, |d| {
-        d.saturating_duration_since(Instant::now())
-    });
-    let resp = policy
-        .send(&req.budget, url, timeout, |client, u| {
-            client.get(u).header("Accept", LOAD_ACCEPT)
+    let resp = req.load_response(url, req.deadline).map_err(|f| {
+        if let Err(e) = req.check() {
+            return e;
+        }
+        let f = f.into_failure();
+        f.into_error(&format!("LOAD <{url}>"), |m| {
+            Error::invalid(format!("LOAD {url}: {m}"))
         })
-        .map_err(|f| {
-            f.into_error(&format!("LOAD <{url}>"), |m| {
-                Error::invalid(format!("LOAD {url}: {m}"))
-            })
-        })?;
+    })?;
     if !resp.status.is_success() {
         return Err(Error::invalid(format!("LOAD {url}: {}", resp.status)));
     }

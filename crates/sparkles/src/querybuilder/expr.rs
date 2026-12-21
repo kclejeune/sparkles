@@ -477,6 +477,13 @@ pub fn replace(e: impl IntoExpr, pattern: &str, replacement: &str) -> Expr {
 
 // ----------------------------------------------------------------- aggregates ----
 
+impl Expr {
+    /// Collect values into an ARQ list.
+    pub fn fold(e: impl IntoExpr) -> Expr {
+        agg("FOLD", e)
+    }
+}
+
 fn agg(name: &'static str, e: impl IntoExpr) -> Expr {
     Expr(E::Aggregate {
         name,

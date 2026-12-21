@@ -249,6 +249,11 @@ pub(super) fn history(p: &mut Paths) {
             .see("named-snapshots-and-retention")
             .no_content("Deleted.");
 
+        POST "/$/snapshots/{ds}/{name}/rebase" => "rebaseSnapshot", "Rebase a retained snapshot"
+            .see("named-snapshots-and-retention")
+            .accepted("The rebase task.", "Task")
+            .errors(&[404, 409]);
+
         PUT "/$/snapshots/{ds}/{name}/text" => "rebuildSnapshotText", "Rebuild a named snapshot's full-text index"
             .see("named-snapshots-and-retention")
             .ok("The snapshot.", "NamedSnapshot")
@@ -470,6 +475,15 @@ pub(super) fn settings(p: &mut Paths) {
             "RdfsStatus",
             "RdfsRequest",
             "rdfs-on-read",
+        ),
+        (
+            "/$/service-cache/{ds}",
+            "SPARQL",
+            "SERVICE cache setting",
+            "ServiceCache",
+            "ServiceCacheStatus",
+            "ServiceCacheSetting",
+            "service-cache",
         ),
         (
             "/$/describe/{ds}",

@@ -250,6 +250,7 @@ impl DescribeSetting {
     }
 
     pub fn set(&self, o: DescribeOptions) -> Result<()> {
+        self.ds.describe_handler(&o.mode)?;
         self.ds.store().set_describe_settings(Some(o))
     }
 
@@ -378,7 +379,7 @@ impl DescribeStatus {
     /// defaults.
     pub fn of(o: &DescribeOptions) -> DescribeStatus {
         DescribeStatus {
-            mode: o.mode,
+            mode: o.mode.clone(),
             labels: o.labels,
             reifiers: o.reifiers,
             max_triples: o.max_triples,

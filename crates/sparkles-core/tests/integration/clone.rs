@@ -68,6 +68,260 @@ fn source(dir: &std::path::Path) -> Store {
     s
 }
 
+// Change the SPKX header or insert a block and reseal the trailer, so the
+// regression exercises the decoder rather than the digest check.
+fn edited_archive(
+    original: &[u8],
+    edit: impl FnOnce(&mut serde_json::Value),
+    extra: &[u8],
+) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let end = 12 + u32::from_be_bytes(original[8..12].try_into().unwrap()) as usize;
+    let mut header = serde_json::from_slice(&original[12..end]).unwrap();
+    edit(&mut header);
+    let header = serde_json::to_vec(&header).unwrap();
+    let mut bytes = original[..8].to_vec();
+    for block in [header.as_slice(), extra] {
+        if !block.is_empty() {
+            bytes.extend_from_slice(&(block.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(block);
+        }
+    }
+    bytes.extend_from_slice(&original[end..original.len() - 32]);
+    let digest = Sha256::digest(&bytes);
+    bytes.extend_from_slice(&digest);
+    bytes
+}
+
+#[test]
+fn archive_prefix_declarations_are_refused_under_a_tight_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(dir.path());
+    let mut archive = Vec::new();
+    src.export_archive(&mut archive, &Default::default())
+        .unwrap();
+    // A compact Thrift prefixDecl for each key. These entries would build
+    // an independent prefix map even though the archive has its own header.
+    let mut prefixes = Vec::new();
+    for i in 0..8192 {
+        prefixes.extend_from_slice(&[0x1c, 0x18, 4]);
+        prefixes.extend_from_slice(format!("{i:04}").as_bytes());
+        prefixes.extend_from_slice(b"\x18\x04urn:\0\0");
+    }
+    let wire = edited_archive(&archive, |_| {}, &prefixes);
+    let dst = dir.path().join("copy");
+    // Leave only one MiB above the minimum builder grant.
+    let pool = sparkles_core::sparql::pool::QueryPool::new(129 << 20);
+    let err = Store::import_archive_with(
+        wire.as_slice(),
+        &dst,
+        &Default::default(),
+        &Default::default(),
+        Some(&pool),
+        || Ok(()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("prefix declaration"), "{err}");
+    assert_eq!(pool.domain_stats().work_reserved, 0);
+    assert!(!dst.exists());
+}
+
+#[test]
+fn archive_blank_node_frontier_cannot_roll_into_another_ordinal() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(dir.path());
+    src.create_branch("first", &Default::default()).unwrap();
+    src.create_branch("second", &Default::default()).unwrap();
+    let second = src.branch("second").unwrap();
+    upd(&second, "INSERT DATA { <urn:existing> <urn:p> [] }");
+    let boundary = 2u64 << 43;
+    let existing = "SELECT ?o { <urn:existing> <urn:p> ?o }";
+    assert_eq!(select(&second, existing), [format!("_:b{boundary:x}")]);
+    let mut archive = Vec::new();
+    second
+        .export_archive(&mut archive, &Default::default())
+        .unwrap();
+    let dst = dir.path().join("copy");
+    let import = |next: u64| {
+        let wire = edited_archive(
+            &archive,
+            |h| {
+                h["nextOrdinal"] = 3.into();
+                h["nextBnode"] = next.into();
+            },
+            &[],
+        );
+        Store::import_archive(
+            wire.as_slice(),
+            &dst,
+            &Default::default(),
+            &Default::default(),
+        )
+    };
+    let err = import(boundary - 1).unwrap_err();
+    assert!(err.to_string().contains("blank node"), "{err}");
+    assert!(!dst.exists());
+
+    // Even a frontier with one safe increment left must stop at exhaustion.
+    import(boundary - 2).unwrap();
+    let copy = Store::open(&dst, Default::default()).unwrap();
+    upd(&copy, "INSERT DATA { <urn:fresh> <urn:p> [] }");
+    drop(copy);
+    let copy = Store::open(&dst, Default::default()).unwrap();
+    let before = dump(&copy);
+    assert!(
+        update(
+            &copy,
+            "INSERT DATA { <urn:overflow> <urn:p> [] }",
+            &Default::default()
+        )
+        .is_err()
+    );
+    let mut txn = copy.write();
+    let id = txn.new_bnode();
+    assert!(!txn.bnode_allocated(id));
+    let err = txn.commit().unwrap_err();
+    assert!(err.to_string().contains("blank node"), "{err}");
+    assert_eq!(dump(&copy), before);
+    assert_eq!(select(&copy, existing), [format!("_:b{boundary:x}")]);
+}
+
+#[test]
+fn branch_archive_validates_the_active_blank_node_frontier() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(dir.path());
+    src.create_branch("dev", &Default::default()).unwrap();
+    let dev = src.branch("dev").unwrap();
+    upd(&dev, "INSERT DATA { <urn:dev> <urn:p> [] }");
+    let old = select(&dev, "SELECT ?o { <urn:dev> <urn:p> ?o }");
+    let stored = sparkles_core::store::parse_bnode_label(old[0].strip_prefix("_:").unwrap())
+        .unwrap()
+        .payload();
+    let ordinal = sparkles_core::branch::bnode_ordinal(stored);
+    assert_ne!(ordinal, 0);
+    let mut archive = Vec::new();
+    dev.export_archive(&mut archive, &Default::default())
+        .unwrap();
+    let dst = dir.path().join("copy");
+    let import =
+        |bytes: &[u8]| Store::import_archive(bytes, &dst, &Default::default(), &Default::default());
+    let collision = edited_archive(
+        &archive,
+        |h| {
+            assert_eq!(h["nextBnode"], stored + 1);
+            h["nextBnode"] = stored.into();
+        },
+        &[],
+    );
+    let err = import(&collision).unwrap_err();
+    assert!(
+        err.to_string().contains("outside archive allocation range"),
+        "{err}"
+    );
+    assert!(!dst.exists());
+    let unissued = edited_archive(&archive, |h| h["nextOrdinal"] = ordinal.into(), &[]);
+    let err = import(&unissued).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid archive metadata"),
+        "{err}"
+    );
+    assert!(!dst.exists());
+    import(&archive).unwrap();
+    let copy = Store::open(&dst, Default::default()).unwrap();
+    assert_eq!(dump(&dev), dump(&copy));
+    upd(&copy, "INSERT DATA { <urn:fresh> <urn:p> [] }");
+    let fresh = select(&copy, "SELECT ?o { <urn:fresh> <urn:p> ?o }");
+    assert_eq!(select(&copy, "SELECT ?o { <urn:dev> <urn:p> ?o }"), old);
+    assert_ne!(old, fresh);
+    assert_eq!(fresh[0], format!("_:b{:x}", stored + 1));
+}
+
+#[test]
+fn archive_round_trip_keeps_the_cut_and_rejects_damaged_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(dir.path());
+    src.set_prefix("example", "http://example.org/").unwrap();
+    let cut = src.snapshot().commit;
+    let expected = dump(&src);
+    upd(&src, "INSERT DATA { <urn:later> <urn:p> 1 }");
+    let mut archive = Vec::new();
+    src.export_archive(
+        &mut archive,
+        &CloneOptions {
+            at: Some(sparkles_core::history::At::Commit(cut)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let dst = dir.path().join("archive");
+    let import =
+        |bytes: &[u8]| Store::import_archive(bytes, &dst, &Default::default(), &Default::default());
+    assert!(
+        import(b"not data")
+            .unwrap_err()
+            .to_string()
+            .contains("missing SPKX")
+    );
+    assert!(
+        import(b"SPKX\0\0\0\x02")
+            .unwrap_err()
+            .to_string()
+            .contains("version 2")
+    );
+    for offset in [7, archive.len() - 1] {
+        archive[offset] ^= 1;
+        assert!(import(&archive).is_err());
+        assert!(!dst.exists());
+        archive[offset] ^= 1;
+    }
+    assert!(import(&archive[..archive.len() - 4]).is_err());
+    assert!(!dst.exists());
+    let pool = sparkles_core::sparql::pool::QueryPool::new(1 << 20);
+    for wire in [b"SPKX\0\0\0\x01\x04\0\0\0".as_slice(), archive.as_slice()] {
+        let err = Store::import_archive_with(
+            wire,
+            &dst,
+            &Default::default(),
+            &Default::default(),
+            Some(&pool),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, sparkles_core::Error::BudgetExceeded(_)),
+            "{err}"
+        );
+        assert_eq!(pool.granted(), 0);
+        assert!(!dst.exists());
+    }
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let opts = CloneOptions {
+        cancel: Some(cancel.clone()),
+        ..Default::default()
+    };
+    let result = Store::import_archive_with(
+        archive.as_slice(),
+        &dst,
+        &Default::default(),
+        &opts,
+        None,
+        || {
+            assert!(!dst.exists());
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(sparkles_core::Error::Cancelled)));
+    assert!(!dst.exists());
+    let report = import(&archive).unwrap();
+    assert_eq!(report.forked_from.id, src.dataset_id());
+    assert_eq!(report.forked_from.seq, cut);
+    let reopened = Store::open(&dst, Default::default()).unwrap();
+    assert_eq!(reopened.prefixes(), src.prefixes());
+    assert_eq!(dump(&reopened), expected);
+    assert_eq!(reopened.forked_from(), Some(report.forked_from));
+}
+
 #[test]
 fn a_clone_has_the_same_quads_and_blank_nodes() {
     let dir = tempfile::tempdir().unwrap();

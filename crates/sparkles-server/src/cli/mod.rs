@@ -541,6 +541,8 @@ pub(crate) enum Cmd {
     /// Copy a database into a new, independent one (same data and blank nodes, new
     /// dataset id)
     Clone(commands::clone::CloneArgs),
+    /// Write a portable archive of a dataset at a single commit.
+    Export(commands::clone::ExportArgs),
     /// The branches of a database: list, create, show, delete, protect
     Branch {
         #[command(subcommand)]

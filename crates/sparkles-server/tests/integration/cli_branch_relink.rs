@@ -70,6 +70,23 @@ fn fixture(dir: &Path) -> Store {
 }
 
 #[test]
+fn local_commands_override_the_server_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(fixture(dir.path()));
+    for args in [
+        &["branch", "list", "--loc", "db"][..],
+        &["branch", "relink", "--loc", "db", "dev"],
+    ] {
+        let output = common::cli_in(dir.path())
+            .args(args)
+            .env("SPARKLES_SERVER", "http://127.0.0.1:1")
+            .output()
+            .unwrap();
+        common::assert_success(&output, args);
+    }
+}
+
+#[test]
 fn relink_preserves_reopened_identity_state_blank_nodes_and_pin() {
     let dir = tempfile::tempdir().unwrap();
     let store = fixture(dir.path());
@@ -200,8 +217,14 @@ fn refusals_leave_existing_state_and_missing_paths_untouched() {
             stderr(&output)
         );
     }
+    let missing_dataset = run(
+        dir.path(),
+        &["branch", "relink", "--server", "http://127.0.0.1:1", "dev"],
+    );
+    assert_eq!(missing_dataset.status.code(), Some(1));
+    #[cfg(feature = "auth")]
+    assert!(stderr(&missing_dataset).contains("--dataset NAME is required with --server"));
     for args in [
-        vec!["branch", "relink", "--server", "http://127.0.0.1:1", "dev"],
         vec![
             "branch", "relink", "--loc", "missing", "dev", "--format", "yaml",
         ],

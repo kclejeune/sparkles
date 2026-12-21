@@ -94,9 +94,9 @@ pub use body::{PatchBody, PatchFormat, RdfBody, UploadPart};
 pub use client::{CallOptions, Client, ClientBuilder, TokenSource};
 pub use dataset::{CommitsOptions, Dataset, Load, UpdateBatch, UploadOptions};
 pub use endpoint::{
-    AggregateErrors, Endpoint, Execution, Explanation, InferenceMode, InferenceOverrides,
-    InferenceProfile, QueryLimits, QueryMethod, QueryOptions, ReadOptions, UpdateOptions,
-    WriteOptions,
+    AggregateErrors, DescribeOptions, Endpoint, Execution, Explanation, InferenceMode,
+    InferenceOverrides, InferenceProfile, QueryLimits, QueryMethod, QueryOptions, ReadOptions,
+    UpdateOptions, WriteOptions,
 };
 pub use error::{Error, Result, StatusCause, StatusError};
 pub use history::{BranchDeleteOptions, DiffOptions, HistoryOptions};

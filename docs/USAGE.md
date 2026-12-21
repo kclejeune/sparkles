@@ -236,8 +236,14 @@ the owning dataset and selected branch UUIDs in `datasetId` and `branchId`.
 The status is 0 for `commit` and `no-change`, and 1 for a refused candidate. A
 refused candidate still produces a report. In JSON, `wouldCommit: true` accompanies
 a candidate receipt. A false value accompanies the unchanged head receipt. Read
-`outcome` for the admission result. `--commit-digests` and remote targets are usage errors with
-`--dry-run` and exit 2.
+`outcome` for the admission result. `--commit-digests` conflicts with `--dry-run`. Remote update previews require
+the server's preview-only update representation.
+
+`load --dry-run`, `patch --dry-run` and `infer --dry-run` print a JSON report for
+an existing local database. A patch preview takes one file. Inference previews
+use graph storage and cannot fetch or refresh imports. A read-only server
+accepts write previews only with `--allow-dry-runs`. The
+[bulk estimate](API.md#write-previews) sizes an upload before it runs.
 
 Add `dryRun=true` to an update, a Graph Store write or an upload to see what it would do
 without doing it. The write runs against the current data, passes the dataset's
@@ -2141,6 +2147,11 @@ A local load or upload gives a blank node bound by the WHERE clause a new identi
 A [stored mapping run](API.md#stored-mappings) keeps the original identity for lookup
 results. A server lookup reads only graphs the caller may read.
 
+CSVW processing is strict by default. With `--csvw-errors warn`, `sparkles csv`
+and `sparkles load` report recoverable metadata and cell errors as warnings
+and use the CSVW defaults. An HTTP upload accepts `csvwErrors=warn` or
+`csvwErrors=strict`.
+
 CSVW's standard mode, with `--csvw-mode standard`, adds a description of the table
 group, of each table and of each row, with its row number and source URL, around the
 triples of the default minimal mode. In standard mode, or with `--csvw-check keys`, the
@@ -3437,9 +3448,11 @@ without changing its data, UUID or commit head:
 ```sh
 sparkles branch relink --loc db dev
 sparkles branch relink --loc db dev --format json
+sparkles branch relink --server http://localhost:3030 --dataset ds dev
 ```
 
-Relinking works on a stopped database and takes its exclusive directory lock. The
+Remote relinking waits for the server task and prints its result.
+Local relinking takes the stopped database's exclusive directory lock. The
 branch's own writes are kept as a sparse overlay on main's index, and older indexes stay
 on disk while readers or history need them. `main` and branches that already have their
 own index cannot be relinked. Progress goes to stderr, and Ctrl-C cancels the

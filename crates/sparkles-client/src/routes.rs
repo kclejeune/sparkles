@@ -23,6 +23,13 @@ pub struct Op {
 }
 
 const QUERY_PARAMS: &[&str] = &[
+    "describe",
+    "describe-labels",
+    "describe-reifiers",
+    "describe-max-triples",
+    "describe-max-depth",
+    "max-result-mb",
+    "nocache",
     "default-graph-uri",
     "named-graph-uri",
     "timeout",

@@ -61,13 +61,25 @@ public final class SparklesHttpClient {
     }
 
     /** Null fields inherit server defaults. Timeout is the server's computation budget. */
-    public record Options(String at, Execution execution, Reasoning reasoning, Duration timeout, Long maxRows) {
+    public record Options(String at, Execution execution, Reasoning reasoning, Duration timeout, Long maxRows,
+                          Long maxRowsProduced, Long memoryMb, Long maxResultMb, boolean noCache, Describe describe) {
+        public Options(String at, Execution execution, Reasoning reasoning, Duration timeout, Long maxRows) {
+            this(at, execution, reasoning, timeout, maxRows, null, null, null, false, null);
+        }
         public static final Options DEFAULT = new Options(null, null, null, null, null);
         public Options {
             if (at != null && at.isBlank()) throw new IllegalArgumentException("empty reference");
             if (timeout != null && (timeout.isNegative() || timeout.isZero()))
                 throw new IllegalArgumentException("timeout must be positive");
-            if (maxRows != null && maxRows < 1) throw new IllegalArgumentException("maxRows must be positive");
+            for (Long bound : new Long[]{maxRows, maxRowsProduced, memoryMb, maxResultMb})
+                if (bound != null && bound < 1) throw new IllegalArgumentException("query limits must be positive");
+        }
+    }
+
+    public record Describe(String mode, Boolean labels, Boolean reifiers, Long maxTriples, Integer maxDepth) {
+        public Describe {
+            if ((maxTriples != null && maxTriples < 0) || (maxDepth != null && maxDepth < 0))
+                throw new IllegalArgumentException("negative DESCRIBE limit");
         }
     }
 
@@ -233,6 +245,18 @@ public final class SparklesHttpClient {
         addOption(params, caps, "execution", o.execution() == null ? null : o.execution().name().toLowerCase(Locale.ROOT));
         addOption(params, caps, "reasoning", o.reasoning() == null ? null : o.reasoning().name().toLowerCase(Locale.ROOT));
         addOption(params, caps, "max-rows", o.maxRows() == null ? null : o.maxRows().toString());
+        addOption(params, caps, "max-rows-produced", java.util.Objects.toString(o.maxRowsProduced(), null));
+        addOption(params, caps, "memory-mb", java.util.Objects.toString(o.memoryMb(), null));
+        addOption(params, caps, "max-result-mb", java.util.Objects.toString(o.maxResultMb(), null));
+        if (o.noCache()) addOption(params, caps, "nocache", "true");
+        if (o.describe() != null) {
+            Describe d = o.describe();
+            addOption(params, caps, "describe", d.mode());
+            addOption(params, caps, "describe-labels", java.util.Objects.toString(d.labels(), null));
+            addOption(params, caps, "describe-reifiers", java.util.Objects.toString(d.reifiers(), null));
+            addOption(params, caps, "describe-max-triples", java.util.Objects.toString(d.maxTriples(), null));
+            addOption(params, caps, "describe-max-depth", java.util.Objects.toString(d.maxDepth(), null));
+        }
         if (o.timeout() != null) {
             BigDecimal seconds = BigDecimal.valueOf(o.timeout().getSeconds()).add(BigDecimal.valueOf(o.timeout().getNano(), 9));
             addOption(params, caps, "timeout", seconds.stripTrailingZeros().toPlainString());

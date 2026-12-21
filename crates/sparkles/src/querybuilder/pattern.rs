@@ -33,6 +33,10 @@ pub(crate) enum Element {
     Union(Vec<WhereBuilder>),
     Minus(WhereBuilder),
     Lateral(WhereBuilder),
+    Semijoin(WhereBuilder),
+    Antijoin(WhereBuilder),
+    Let(Node, Expr),
+    Unfold(Expr, Node, Option<Node>),
     Graph(Node, WhereBuilder),
     Service(Node, bool, WhereBuilder),
     Filter(Expr),
@@ -106,6 +110,26 @@ impl WhereBuilder {
     /// elements before it, with that solution's values substituted.
     pub fn lateral(self, f: impl FnOnce(WhereBuilder) -> WhereBuilder) -> Self {
         self.push(Element::Lateral(sub(f)))
+    }
+
+    /// Add an ARQ `SEMIJOIN` pattern.
+    pub fn semijoin(self, f: impl FnOnce(WhereBuilder) -> WhereBuilder) -> Self {
+        self.push(Element::Semijoin(sub(f)))
+    }
+
+    /// Add an ARQ `ANTIJOIN` pattern.
+    pub fn antijoin(self, f: impl FnOnce(WhereBuilder) -> WhereBuilder) -> Self {
+        self.push(Element::Antijoin(sub(f)))
+    }
+
+    /// Add an ARQ `LET` pattern.
+    pub fn let_(self, v: impl IntoNode, e: impl IntoExpr) -> Self {
+        self.push(Element::Let(v.into_node(), e.into_expr()))
+    }
+
+    /// Add an ARQ `UNFOLD` pattern.
+    pub fn unfold(self, e: impl IntoExpr, v: impl IntoNode, index: Option<Node>) -> Self {
+        self.push(Element::Unfold(e.into_expr(), v.into_node(), index))
     }
 
     /// `GRAPH g { … }` (`g` is an IRI or a variable).

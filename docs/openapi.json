@@ -108,11 +108,6 @@
         "in": "query",
         "name": "describe",
         "schema": {
-          "enum": [
-            "cbd",
-            "scbd",
-            "outgoing"
-          ],
           "type": "string"
         }
       },
@@ -796,6 +791,69 @@
         },
         "description": "The request conflicts with the current state."
       },
+      "DeleteDone": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/WriteCount"
+                },
+                {
+                  "$ref": "#/components/schemas/Receipt"
+                },
+                {
+                  "$ref": "#/components/schemas/DryRunReport"
+                }
+              ]
+            }
+          },
+          "application/rdf-patch": {
+            "schema": {
+              "type": "string"
+            }
+          },
+          "application/x-sparkles+json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/WriteCount"
+                },
+                {
+                  "$ref": "#/components/schemas/Receipt"
+                }
+              ]
+            }
+          }
+        },
+        "description": "The write's count, with a receipt when asked, or a dry run's report. A dry run with `Accept: application/rdf-patch` gets the change as RDF Patch.",
+        "headers": {
+          "Sparkles-Branch": {
+            "description": "The branch, when it is not `main`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          "Sparkles-Branch-Id": {
+            "description": "The branch's id, when it is not `main`.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          "Sparkles-Commit": {
+            "description": "The commit a read saw, or a write produced.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          "Sparkles-Dataset-Id": {
+            "description": "The dataset id.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "Error": {
         "content": {
           "application/json": {
@@ -1211,6 +1269,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/DryRunReport"
+                },
+                {
+                  "$ref": "#/components/schemas/DryRunEstimate"
                 }
               ]
             }
@@ -6820,6 +6881,26 @@
           },
           "name": {
             "type": "string"
+          },
+          "remote": {
+            "properties": {
+              "at": {
+                "type": "string"
+              },
+              "branch": {
+                "type": "string"
+              },
+              "credential": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url"
+            ],
+            "type": "object"
           }
         },
         "required": [
@@ -8487,6 +8568,50 @@
               }
             ]
           },
+          "serviceCache": {
+            "description": "The in-memory SERVICE cache and disk tier for this dataset.",
+            "properties": {
+              "bytes": {
+                "type": "integer"
+              },
+              "capacityBytes": {
+                "type": "integer"
+              },
+              "diskBytes": {
+                "type": "integer"
+              },
+              "diskCapacityBytes": {
+                "type": "integer"
+              },
+              "diskEntries": {
+                "type": "integer"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "entries": {
+                "type": "integer"
+              },
+              "hits": {
+                "type": "integer"
+              },
+              "misses": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "enabled",
+              "entries",
+              "bytes",
+              "capacityBytes",
+              "hits",
+              "misses",
+              "diskEntries",
+              "diskBytes",
+              "diskCapacityBytes"
+            ],
+            "type": "object"
+          },
           "state": {
             "description": "`open` or `degraded` while an auxiliary index is unavailable.",
             "type": "string"
@@ -8776,11 +8901,6 @@
             ]
           },
           "mode": {
-            "enum": [
-              "cbd",
-              "scbd",
-              "outgoing"
-            ],
             "type": "string"
           },
           "reifiers": {
@@ -8807,11 +8927,6 @@
             ]
           },
           "mode": {
-            "enum": [
-              "cbd",
-              "scbd",
-              "outgoing"
-            ],
             "type": "string"
           },
           "modes": {
@@ -9540,6 +9655,44 @@
           "object",
           "added",
           "removed"
+        ],
+        "type": "object"
+      },
+      "DryRunEstimate": {
+        "description": "The size estimate for an RDF upload with `dryRun=estimate`. The server reads the declared length and leaves the dataset unchanged.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#write-previews"
+        },
+        "properties": {
+          "bulk": {
+            "type": "boolean"
+          },
+          "dryRun": {
+            "enum": [
+              "estimate"
+            ],
+            "type": "string"
+          },
+          "estimatedBuildQuads": {
+            "type": "integer"
+          },
+          "estimatedDiskBytes": {
+            "type": "integer"
+          },
+          "estimatedMillis": {
+            "type": "integer"
+          },
+          "estimatedQuads": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dryRun",
+          "estimatedQuads",
+          "estimatedBuildQuads",
+          "estimatedDiskBytes",
+          "estimatedMillis",
+          "bulk"
         ],
         "type": "object"
       },
@@ -21275,6 +21428,33 @@
                   "description": "Rows produced by all operators of queries and updates.",
                   "type": "integer"
                 },
+                "serviceCache": {
+                  "properties": {
+                    "bytes": {
+                      "type": "integer"
+                    },
+                    "capacityBytes": {
+                      "type": "integer"
+                    },
+                    "entries": {
+                      "type": "integer"
+                    },
+                    "hits": {
+                      "type": "integer"
+                    },
+                    "misses": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "bytes",
+                    "capacityBytes",
+                    "entries",
+                    "hits",
+                    "misses"
+                  ],
+                  "type": "object"
+                },
                 "walBytes": {
                   "type": "integer"
                 }
@@ -21295,6 +21475,7 @@
                 "rateLimited",
                 "blockCache",
                 "resultCache",
+                "serviceCache",
                 "geo",
                 "groupCommit",
                 "commits"
@@ -21378,6 +21559,28 @@
             },
             "type": "array"
           },
+          "serviceRequests": {
+            "items": {
+              "properties": {
+                "host": {
+                  "type": "string"
+                },
+                "requests": {
+                  "type": "integer"
+                },
+                "seconds": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "host",
+                "requests",
+                "seconds"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
           "uptimeSeconds": {
             "type": "number"
           },
@@ -21397,6 +21600,7 @@
           "rebuildDurationBucketBounds",
           "active",
           "requests",
+          "serviceRequests",
           "datasets"
         ],
         "type": "object"
@@ -31798,6 +32002,51 @@
           "overrides",
           "status",
           "etag"
+        ],
+        "type": "object"
+      },
+      "ServiceCacheSetting": {
+        "properties": {
+          "disk": {
+            "type": "boolean"
+          },
+          "diskMb": {
+            "type": "integer"
+          },
+          "ttlSeconds": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ServiceCacheStatus": {
+        "properties": {
+          "disk": {
+            "type": "boolean"
+          },
+          "diskBytes": {
+            "type": "integer"
+          },
+          "diskCapacityBytes": {
+            "type": "integer"
+          },
+          "diskEntries": {
+            "type": "integer"
+          },
+          "setting": {
+            "$ref": "#/components/schemas/ServiceCacheSetting"
+          },
+          "ttlSeconds": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "setting",
+          "disk",
+          "diskCapacityBytes",
+          "diskBytes",
+          "diskEntries",
+          "ttlSeconds"
         ],
         "type": "object"
       },
@@ -43537,6 +43786,14 @@
                 "$ref": "#/components/schemas/CloneRequest"
               }
             },
+            "application/vnd.sparkles.export": {
+              "schema": {
+                "schema": {
+                  "contentMediaType": "application/octet-stream",
+                  "type": "string"
+                }
+              }
+            },
             "application/x-www-form-urlencoded": {
               "schema": {
                 "$ref": "#/components/schemas/CloneRequest"
@@ -44573,6 +44830,63 @@
           }
         ],
         "summary": "Set the evidence settings",
+        "tags": [
+          "Datasets"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
+    "/$/export/{ds}": {
+      "get": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#clone"
+        },
+        "operationId": "exportArchive",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
+            "$ref": "#/components/parameters/at"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/vnd.sparkles.export": {
+                "schema": {
+                  "schema": {
+                    "contentMediaType": "application/octet-stream",
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "description": "A Sparkles archive with a checked trailer."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Export one dataset snapshot",
         "tags": [
           "Datasets"
         ],
@@ -69505,6 +69819,181 @@
         "x-sparkles-permission": "server-admin"
       }
     },
+    "/$/service-cache/{ds}": {
+      "delete": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#service-cache"
+        },
+        "operationId": "deleteServiceCache",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceCacheStatus"
+                }
+              }
+            },
+            "description": "The SERVICE cache setting after the removal."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Remove the SERVICE cache setting",
+        "tags": [
+          "SPARQL"
+        ],
+        "x-sparkles-permission": "admin"
+      },
+      "get": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#service-cache"
+        },
+        "operationId": "getServiceCache",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceCacheStatus"
+                }
+              }
+            },
+            "description": "The SERVICE cache setting."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get the SERVICE cache setting",
+        "tags": [
+          "SPARQL"
+        ],
+        "x-sparkles-permission": "admin"
+      },
+      "put": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#service-cache"
+        },
+        "operationId": "setServiceCache",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServiceCacheSetting"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceCacheStatus"
+                }
+              }
+            },
+            "description": "The new SERVICE cache setting."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Set the SERVICE cache setting",
+        "tags": [
+          "SPARQL"
+        ],
+        "x-sparkles-permission": "admin"
+      }
+    },
     "/$/settings": {
       "get": {
         "description": "The path of `serve --settings`, when it and the model configuration were last read, the last reload error, and the declared dataset names that match no dataset. Needs server `admin`.",
@@ -70251,6 +70740,72 @@
           "History"
         ],
         "x-sparkles-permission": "read"
+      }
+    },
+    "/$/snapshots/{ds}/{name}/rebase": {
+      "post": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#named-snapshots-and-retention"
+        },
+        "operationId": "rebaseSnapshot",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/name"
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Task"
+                }
+              }
+            },
+            "description": "The rebase task."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Rebase a retained snapshot",
+        "tags": [
+          "History"
+        ],
+        "x-sparkles-permission": "admin"
       }
     },
     "/$/snapshots/{ds}/{name}/text": {
@@ -75606,7 +76161,7 @@
         ],
         "responses": {
           "200": {
-            "$ref": "#/components/responses/WriteDone"
+            "$ref": "#/components/responses/DeleteDone"
           },
           "201": {
             "description": "Created."
@@ -75965,9 +76520,6 @@
             "$ref": "#/components/parameters/timeout"
           },
           {
-            "$ref": "#/components/parameters/dryRun"
-          },
-          {
             "$ref": "#/components/parameters/changes"
           },
           {
@@ -76060,6 +76612,24 @@
             "name": "threads",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "description": "Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large.",
+            "in": "query",
+            "name": "dryRun",
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "enum": [
+                    "estimate"
+                  ],
+                  "type": "string"
+                }
+              ]
             }
           },
           {
@@ -76341,6 +76911,9 @@
                     },
                     {
                       "$ref": "#/components/schemas/DryRunReport"
+                    },
+                    {
+                      "$ref": "#/components/schemas/DryRunEstimate"
                     }
                   ]
                 }
@@ -76470,6 +77043,9 @@
           "408": {
             "$ref": "#/components/responses/Timeout"
           },
+          "411": {
+            "description": "An estimate needs the request size."
+          },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
           },
@@ -76562,9 +77138,6 @@
           },
           {
             "$ref": "#/components/parameters/timeout"
-          },
-          {
-            "$ref": "#/components/parameters/dryRun"
           },
           {
             "$ref": "#/components/parameters/changes"
@@ -76660,6 +77233,24 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "description": "Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large.",
+            "in": "query",
+            "name": "dryRun",
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "enum": [
+                    "estimate"
+                  ],
+                  "type": "string"
+                }
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -76689,6 +77280,9 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "411": {
+            "description": "An estimate needs the request size."
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
@@ -77614,6 +78208,18 @@
             }
           },
           {
+            "description": "Handle recoverable CSVW errors with warnings and defaults in warn mode.",
+            "in": "query",
+            "name": "csvwErrors",
+            "schema": {
+              "enum": [
+                "strict",
+                "warn"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "A CSVW mapping: standard mode adds the table group, table and row descriptions.",
             "in": "query",
             "name": "csvwMode",
@@ -77774,7 +78380,7 @@
         },
         "responses": {
           "200": {
-            "$ref": "#/components/responses/WriteDone"
+            "$ref": "#/components/responses/DeleteDone"
           },
           "204": {
             "description": "The graph was deleted."
@@ -78108,6 +78714,18 @@
             }
           },
           {
+            "description": "Handle recoverable CSVW errors with warnings and defaults in warn mode.",
+            "in": "query",
+            "name": "csvwErrors",
+            "schema": {
+              "enum": [
+                "strict",
+                "warn"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "A CSVW mapping: standard mode adds the table group, table and row descriptions.",
             "in": "query",
             "name": "csvwMode",
@@ -78150,9 +78768,6 @@
           },
           {
             "$ref": "#/components/parameters/timeout"
-          },
-          {
-            "$ref": "#/components/parameters/dryRun"
           },
           {
             "$ref": "#/components/parameters/changes"
@@ -78248,6 +78863,24 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "description": "Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large.",
+            "in": "query",
+            "name": "dryRun",
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "enum": [
+                    "estimate"
+                  ],
+                  "type": "string"
+                }
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -78274,6 +78907,9 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "411": {
+            "description": "An estimate needs the request size."
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
@@ -78369,6 +79005,18 @@
             }
           },
           {
+            "description": "Handle recoverable CSVW errors with warnings and defaults in warn mode.",
+            "in": "query",
+            "name": "csvwErrors",
+            "schema": {
+              "enum": [
+                "strict",
+                "warn"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "A CSVW mapping: standard mode adds the table group, table and row descriptions.",
             "in": "query",
             "name": "csvwMode",
@@ -78411,9 +79059,6 @@
           },
           {
             "$ref": "#/components/parameters/timeout"
-          },
-          {
-            "$ref": "#/components/parameters/dryRun"
           },
           {
             "$ref": "#/components/parameters/changes"
@@ -78509,6 +79154,24 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "description": "Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large.",
+            "in": "query",
+            "name": "dryRun",
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "enum": [
+                    "estimate"
+                  ],
+                  "type": "string"
+                }
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -78535,6 +79198,9 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "411": {
+            "description": "An estimate needs the request size."
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
@@ -80315,6 +80981,18 @@
             "name": "lookup",
             "schema": {
               "type": "boolean"
+            }
+          },
+          {
+            "description": "CSVW errors fail the request by default. The warn mode reports recoverable errors and uses CSVW defaults.",
+            "in": "query",
+            "name": "csvwErrors",
+            "schema": {
+              "enum": [
+                "strict",
+                "warn"
+              ],
+              "type": "string"
             }
           },
           {
@@ -85123,6 +85801,18 @@
             }
           },
           {
+            "description": "CSVW errors fail the request by default. The warn mode reports recoverable errors and uses CSVW defaults.",
+            "in": "query",
+            "name": "csvwErrors",
+            "schema": {
+              "enum": [
+                "strict",
+                "warn"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "A CSVW mapping: standard mode adds the table group, table and row descriptions.",
             "in": "query",
             "name": "csvwMode",
@@ -85162,9 +85852,6 @@
           },
           {
             "$ref": "#/components/parameters/timeout"
-          },
-          {
-            "$ref": "#/components/parameters/dryRun"
           },
           {
             "$ref": "#/components/parameters/changes"
@@ -85260,6 +85947,24 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "description": "Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large.",
+            "in": "query",
+            "name": "dryRun",
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "enum": [
+                    "estimate"
+                  ],
+                  "type": "string"
+                }
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -85322,6 +86027,9 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "411": {
+            "description": "An estimate needs the request size."
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
@@ -85419,6 +86127,18 @@
             "in": "query",
             "name": "source",
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Handle recoverable CSVW errors with warnings and defaults in warn mode.",
+            "in": "query",
+            "name": "csvwErrors",
+            "schema": {
+              "enum": [
+                "strict",
+                "warn"
+              ],
               "type": "string"
             }
           },
@@ -85577,7 +86297,7 @@
         },
         "responses": {
           "200": {
-            "$ref": "#/components/responses/WriteDone"
+            "$ref": "#/components/responses/DeleteDone"
           },
           "204": {
             "description": "The graph was deleted."
@@ -85908,6 +86628,18 @@
             }
           },
           {
+            "description": "Handle recoverable CSVW errors with warnings and defaults in warn mode.",
+            "in": "query",
+            "name": "csvwErrors",
+            "schema": {
+              "enum": [
+                "strict",
+                "warn"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "A CSVW mapping: standard mode adds the table group, table and row descriptions.",
             "in": "query",
             "name": "csvwMode",
@@ -85944,9 +86676,6 @@
           },
           {
             "$ref": "#/components/parameters/timeout"
-          },
-          {
-            "$ref": "#/components/parameters/dryRun"
           },
           {
             "$ref": "#/components/parameters/changes"
@@ -86042,6 +86771,24 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "description": "Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large.",
+            "in": "query",
+            "name": "dryRun",
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "enum": [
+                    "estimate"
+                  ],
+                  "type": "string"
+                }
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -86068,6 +86815,9 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "411": {
+            "description": "An estimate needs the request size."
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"
@@ -86166,6 +86916,18 @@
             }
           },
           {
+            "description": "Handle recoverable CSVW errors with warnings and defaults in warn mode.",
+            "in": "query",
+            "name": "csvwErrors",
+            "schema": {
+              "enum": [
+                "strict",
+                "warn"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "A CSVW mapping: standard mode adds the table group, table and row descriptions.",
             "in": "query",
             "name": "csvwMode",
@@ -86202,9 +86964,6 @@
           },
           {
             "$ref": "#/components/parameters/timeout"
-          },
-          {
-            "$ref": "#/components/parameters/dryRun"
           },
           {
             "$ref": "#/components/parameters/changes"
@@ -86300,6 +87059,24 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "description": "Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large.",
+            "in": "query",
+            "name": "dryRun",
+            "schema": {
+              "oneOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "enum": [
+                    "estimate"
+                  ],
+                  "type": "string"
+                }
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -86326,6 +87103,9 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "411": {
+            "description": "An estimate needs the request size."
           },
           "412": {
             "$ref": "#/components/responses/PreconditionFailed"

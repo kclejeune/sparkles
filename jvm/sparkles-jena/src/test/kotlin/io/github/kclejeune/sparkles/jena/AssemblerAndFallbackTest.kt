@@ -126,6 +126,14 @@ class AssemblerAndFallbackTest {
             val context = Context().also { FunctionRegistry.set(it, registry) }
             val result = QueryExec.dataset(ds).query("SELECT (<$iri>(4) AS ?n) {}").context(context).build().use { it.select().next().get("n").literalValue.toString() }
             assertEquals("99", result); assertEquals(1, ds.stats().fallbackQueries)
+            org.apache.jena.update.UpdateAction.parseExecute(
+                "INSERT DATA { <urn:a> <urn:p> _:b . _:b <urn:q> 1, 2, 3 }", ds,
+            )
+            val joined = "SELECT ?s (<$iri>(?n) AS ?answer) { ?s <urn:p> ?b . ?b <urn:q> ?n FILTER(?n < 3) }"
+            QueryExec.dataset(ds).query(joined).context(context).build().use {
+                val rows = it.select().asSequence().map { row -> row.get("answer").literalValue.toString() }.toList()
+                assertEquals(listOf("99", "99"), rows)
+            }
             assertSame(old, FunctionRegistry.get().get(iri))
         }
     }

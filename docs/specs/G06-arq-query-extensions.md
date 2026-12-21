@@ -784,6 +784,17 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+A registered DESCRIBE handler supplies a deterministic local CONSTRUCT.
+The eager and streamed paths reuse the caller's query context for each resource,
+including graph permissions, cancellation and the result limit. Dataset settings
+refer to a public stored query by name.
+
+The Rust query builder renders LET, UNFOLD, FOLD, SEMIJOIN, ANTIJOIN and the
+ARQ path forms. The Rust, Python and JVM HTTP clients expose DESCRIBE controls,
+query budgets and cache bypass. Large local LATERAL groups can execute on Rayon
+in batches of 256, with results collected in group order. The planner continues
+to refuse evaluation of `shortest`.
+
 **Delivered.** Phase 1 landed on 2026-10-02 as designed in §2 to §6:
 - `SparqlParser::with_arq_syntax` in the vendored spargebra, on by default, with
   `LATERAL` (spargebra's `sep-0006` code, now switched on), path ranges as

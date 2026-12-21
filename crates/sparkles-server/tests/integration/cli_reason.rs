@@ -257,3 +257,28 @@ fn datalog_and_shacl_af_write_inferences() {
         assert_eq!(json(run(dir, &args, 0))["boolean"], true, "{value}");
     }
 }
+
+#[test]
+fn unchanged_inference_returns_an_empty_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data.ttl"), DATA).unwrap();
+    run(
+        dir.path(),
+        &["load", "--create", "--loc", "db", "data.ttl"],
+        0,
+    );
+    let mut args = vec![
+        "infer",
+        "--loc",
+        "db",
+        "--profile",
+        "rdfs",
+        "--storage",
+        "graph",
+    ];
+    run(dir.path(), &args, 0);
+    args.push("--dry-run");
+    let report = json(run(dir.path(), &args, 0));
+    assert_eq!(report["outcome"], "no-change", "{report}");
+    assert_eq!(report["wouldCommit"], false);
+}

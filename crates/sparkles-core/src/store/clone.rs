@@ -15,6 +15,8 @@
 //! so a compaction or bulk commit that switches generations meanwhile keeps the old
 //! directory until the clone has its copy.
 
+mod archive;
+
 use super::{
     CommitInfo, CommitKind, Error, Generation, Id, IndexMeta, LeaseGuard, Perm, ProgressFn, Result,
     Snapshot, Store, StoreOptions, dir_size, sync_dir, write_atomic, write_synced,
@@ -592,6 +594,7 @@ impl Store {
         }
         report(opts, 0.95, "configuring indexes");
         store.copy_memory_requests(&cap.definitions)?;
+        store.seed_cloned_views(&cap.definitions)?;
         self.configure_indexes(&store)?;
         report(opts, 1.0, "done");
         let report = CloneReport {

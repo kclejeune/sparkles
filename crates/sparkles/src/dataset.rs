@@ -80,6 +80,64 @@ pub struct Dataset {
     pub(crate) alias: Option<Arc<str>>,
 }
 
+// Query options are sampled before the statement is parsed. Resolve a named
+// handler only when a DESCRIBE actually requests a resource.
+struct LazyDescribe {
+    mode: String,
+    dataset: Dataset,
+    resolved: std::sync::OnceLock<Arc<dyn crate::sparql::describe::DescribeHandler>>,
+}
+
+impl std::fmt::Debug for LazyDescribe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LazyDescribe")
+    }
+}
+
+impl crate::sparql::describe::DescribeHandler for LazyDescribe {
+    fn construct(&self, mode: &str, resource: &Term) -> Result<Arc<spargebra::Query>> {
+        if mode != self.mode {
+            return Err(Error::invalid("unregistered DESCRIBE mode"));
+        }
+        if let Some(handler) = self.resolved.get() {
+            return handler.construct(mode, resource);
+        }
+        let mode_key = crate::sparql::describe::DescribeMode::Query(mode.to_string());
+        let handler = self
+            .dataset
+            .describe_handler(&mode_key)?
+            .ok_or_else(|| Error::invalid("unavailable DESCRIBE handler"))?;
+        self.resolved
+            .get_or_init(|| handler)
+            .construct(mode, resource)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn named_describe_does_not_disable_select_or_ask_caching() {
+    use crate::sparql::describe::{DescribeMode, DescribeOptions};
+    let ds = Dataset::from_store(Store::in_memory(StoreOptions {
+        result_cache_min_ms: 0.0,
+        ..Default::default()
+    }));
+    ds.update("INSERT DATA { <urn:s> <urn:p> 1 }").unwrap();
+    ds.store()
+        .set_describe_settings(Some(DescribeOptions {
+            mode: DescribeMode::Query("query:missing".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert!(!ds.query_options().no_cache);
+    for query in ["SELECT ?s WHERE { ?s <urn:p> ?o }", "ASK { ?s <urn:p> ?o }"] {
+        ds.query(query).unwrap();
+        let hits = ds.store().result_cache().hits();
+        ds.query(query).unwrap();
+        assert!(ds.store().result_cache().hits() > hits, "{query}");
+    }
+    assert!(ds.query("DESCRIBE <urn:s>").is_err());
+}
+
 impl AsRef<Store> for Dataset {
     fn as_ref(&self) -> &Store {
         self.store()
@@ -842,11 +900,16 @@ impl Dataset {
             StoreHandle::Own(s) => s.root().map(Path::to_path_buf),
             StoreHandle::Branch(_) => None,
         };
-        let views = crate::incr::Runtime::open_with_pool(
+        let seed = match &store {
+            StoreHandle::Own(s) => s.take_cloned_views(),
+            StoreHandle::Branch(_) => Vec::new(),
+        };
+        let views = crate::incr::Runtime::open_seeded(
             views_root,
             store.dataset_id(),
             opts.views.clone(),
             opts.pool.clone(),
+            seed,
         );
         // backups and clones capture the views' definitions from the runtime, at the
         // same writer-lock boundary as the data
@@ -1754,6 +1817,40 @@ impl Dataset {
         )
     }
 
+    pub(crate) fn describe_handler(
+        &self,
+        mode: &crate::sparql::describe::DescribeMode,
+    ) -> Result<Option<Arc<dyn crate::sparql::describe::DescribeHandler>>> {
+        use crate::sparql::describe::{DescribeMode, StoredHandler};
+        let DescribeMode::Query(mode) = mode else {
+            return Ok(None);
+        };
+        let name = mode
+            .strip_prefix("query:")
+            .ok_or_else(|| Error::invalid("invalid handler name"))?;
+        let stored = self
+            .queries()
+            .get(name, None)
+            .filter(|s| s.definition.visibility.is_dataset())
+            .ok_or_else(|| Error::invalid("DESCRIBE requires a dataset-visible stored query"))?;
+        let def = stored.definition;
+        if def.parameters.len() != 1
+            || !def.parameters.get("resource").is_some_and(|p| {
+                matches!(
+                    p.kind,
+                    crate::stored::ParamType::Term | crate::stored::ParamType::Iri
+                )
+            })
+        {
+            return Err(Error::invalid(
+                "the handler must declare one resource parameter",
+            ));
+        }
+        let prefixes = self.store().prefixes().into_iter().collect::<Vec<_>>();
+        let q = crate::sparql::parse_query(&def.query, None, &prefixes)?;
+        Ok(Some(Arc::new(StoredHandler::new(mode.clone(), q)?)))
+    }
+
     /// Build default [`QueryOptions`] from already-sampled dataset and store settings
     /// without re-reading mutable setting locks.
     pub fn query_options_from_sampled(
@@ -1767,6 +1864,16 @@ impl Dataset {
         QueryOptions {
             rdfs,
             default_graph_extra,
+            describe_handler: match &describe.mode {
+                crate::sparql::describe::DescribeMode::Query(mode) => {
+                    Some(Arc::new(LazyDescribe {
+                        mode: mode.clone(),
+                        dataset: self.clone(),
+                        resolved: Default::default(),
+                    }))
+                }
+                _ => None,
+            },
             describe,
             aggregate_errors: Some(aggregate_errors),
             pool: state.pool.clone(),
@@ -1811,7 +1918,7 @@ impl Dataset {
             o.default_graph_extra = defaults.default_graph_extra;
         }
         if o.describe == crate::sparql::describe::DescribeOptions::default() {
-            o.describe = defaults.describe;
+            o.describe = defaults.describe.clone();
         }
         if o.aggregate_errors.is_none() {
             o.aggregate_errors = defaults.aggregate_errors;
@@ -1824,6 +1931,9 @@ impl Dataset {
         }
         if o.views.is_none() {
             o.views = defaults.views;
+        }
+        if o.describe_handler.is_none() && o.describe.mode == defaults.describe.mode {
+            o.describe_handler = defaults.describe_handler;
         }
         o.defaults_applied = true;
         Cow::Owned(o)

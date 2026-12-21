@@ -897,7 +897,7 @@ pub(super) async fn update_endpoint(
     headers: HeaderMap,
     UpdateBody(body): UpdateBody,
 ) -> ApiResult {
-    if st.read_only {
+    if st.read_only && !st.allow_dry_runs {
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(&st, &name)?;
@@ -1264,7 +1264,14 @@ async fn execute_update_with_mode(
         validation::write_options_with_dry_run(&st, &params, &headers, opts.timeout, dry_run)?;
     opts.write.graphs = opts.graphs.clone();
     opts.write.author = author(&p);
+    if headers.contains_key(header::IF_MATCH) {
+        opts.write.precondition =
+            conditional::write_precondition(&headers, ds.store.dataset_id(), &Target::Dataset);
+    }
     adjust(&mut opts)?;
+    if st.read_only && opts.write.dry_run.is_none() {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
     // a client that disconnects drops this future: the update stops at its next check
     // (or while it waits for the writer lock) and commits nothing
     let (cancel, _cancel_on_drop) = cancel_on_drop();

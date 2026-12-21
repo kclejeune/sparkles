@@ -4273,6 +4273,10 @@ fn extension_charged<'c>(
     Err(TypeError)
 }
 
+pub(super) fn is_dynamic_call(iri: &str) -> bool {
+    iri.strip_prefix(FN) == Some("apply") || iri.strip_prefix(AFN) == Some("eval")
+}
+
 /// ARQ's `fn:apply` and `afn:eval`: call the extension function or cast whose IRI the
 /// first argument is with the other arguments.
 fn dynamic_call_charged<'c>(
@@ -4288,6 +4292,9 @@ fn dynamic_call_charged<'c>(
     if is_cast(&iri) {
         let x = arg_charged(rest, 0, row, ctx)?;
         return cast_charged(&NamedNode::new_unchecked(&*iri), x, ctx);
+    }
+    if let Some(descriptor) = ctx.extensions.as_ref().and_then(|r| r.scalar(&iri)) {
+        return registered(descriptor, rest, row, ctx).map(ChargedVal::uncharged);
     }
     // the dynamic functions themselves are not called this way, so that a call cannot
     // nest without end, and neither is se:cacheRm, whose right the planner checks on
@@ -4443,6 +4450,21 @@ pub(super) fn compile_expression<T>(
         E::If(a, c, d) => Expr::If(bx(a)?, bx(c)?, bx(d)?),
         E::Coalesce(l) => Expr::Coalesce(compile_list(l)?),
         E::FunctionCall(f, args) => {
+            // Resolve a literal callback IRI exactly as a direct call. A computed
+            // target keeps the dynamic dispatch and the registry-wide guard.
+            if let Function::Custom(name) = f
+                && is_dynamic_call(name.as_str())
+                && let Some((E::NamedNode(target), rest)) = args.split_first()
+                && let Some(desc) = ctx
+                    .extensions
+                    .as_ref()
+                    .and_then(|r| r.scalar(target.as_str()))
+            {
+                return Ok(Expr::Call(
+                    Func::Registered(desc.clone()),
+                    compile_list(rest)?,
+                ));
+            }
             let args = compile_list(args)?;
             let f = match f {
                 Function::Custom(n) if is_cast(n.as_str()) => Func::Cast(n.clone()),

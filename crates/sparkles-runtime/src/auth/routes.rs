@@ -69,6 +69,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     // POST: Fuseki's `?state=offline|active`
     ("/$/datasets/{ds}", &["GET", "POST", "DELETE"]),
     ("/$/datasets/{ds}/clone", &["POST"]),
+    ("/$/export/{ds}", &["GET"]),
     ("/$/datasets/{ds}/rename", &["POST"]),
     ("/$/stats/{ds}", &["GET", "POST"]),
     // Fuseki's routes (`http/fuseki.rs`)
@@ -334,10 +335,12 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/vector/{ds}/{name}/projection", &["GET", "POST"]),
     ("/$/snapshots/{ds}", &["GET", "POST"]),
     ("/$/snapshots/{ds}/{name}", &["GET", "DELETE"]),
+    ("/$/snapshots/{ds}/{name}/rebase", &["POST"]),
     ("/$/snapshots/{ds}/{name}/text", &["PUT", "DELETE"]),
     ("/$/history/{ds}", &["GET", "PUT"]),
     ("/$/validation/{ds}", &["GET", "PUT", "DELETE"]),
     ("/$/rdfs/{ds}", &["GET", "PUT", "DELETE"]),
+    ("/$/service-cache/{ds}", &["GET", "PUT", "DELETE"]),
     ("/$/describe/{ds}", &["GET", "PUT", "DELETE"]),
     ("/$/aggregate-errors/{ds}", &["GET", "PUT", "DELETE"]),
     ("/$/quota/{ds}", &["GET", "PUT", "DELETE"]),
@@ -841,12 +844,14 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/vector/{ds}/{name}/rebuild"
         | "/$/vector/{ds}/{name}/reembed"
         | "/$/datasets/{ds}/clone"
+        | "/$/export/{ds}"
         | "/$/compact/{ds}"
         | "/$/compaction/{ds}"
         | "/$/backup/{ds}"
         | "/$/cache/clear/{ds}"
         | "/$/snapshots/{ds}"
         | "/$/snapshots/{ds}/{name}"
+        | "/$/snapshots/{ds}/{name}/rebase"
         | "/$/snapshots/{ds}/{name}/text"
         | "/$/history/{ds}"
         // a stored mapping names connections, and can read any table they reach
@@ -855,6 +860,7 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/graphql/{ds}"
         | "/$/rdfs/{ds}"
         | "/$/describe/{ds}"
+        | "/$/service-cache/{ds}"
         | "/$/aggregate-errors/{ds}" => Dataset(Admin),
         // backups: the listing is filtered by the handler (names and types for dataset
         // admins); a backup's handlers also check that it belongs to `{ds}`, and a

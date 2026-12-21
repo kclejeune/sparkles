@@ -616,3 +616,27 @@ def test_chunked_graph_and_explicit_rows_close(wire):
         ds.close()
         with pytest.raises(StopIteration):
             next(rows)
+
+
+def test_query_budget_and_describe_options() -> None:
+    assert QueryOptions(
+        max_rows_produced=40,
+        memory_mb=16,
+        max_result_mb=3,
+        no_cache=True,
+        describe="scbd",
+        describe_reifiers=False,
+        describe_labels=True,
+        describe_max_triples=12,
+        describe_max_depth=2,
+    ).params() == {
+        "max-rows-produced": "40",
+        "memory-mb": "16",
+        "max-result-mb": "3",
+        "nocache": "true",
+        "describe": "scbd",
+        "describe-reifiers": "false",
+        "describe-labels": "true",
+        "describe-max-triples": "12",
+        "describe-max-depth": "2",
+    }

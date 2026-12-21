@@ -345,6 +345,9 @@ validators (`sparkles_shacl`, `sparkles_shex`).
 | `sparkles_block_cache_capacity_bytes`, `sparkles_result_cache_capacity_bytes` | gauge. The size of the shared cache. The caches are sized once for the server, so these carry no label. | |
 | `sparkles_block_cache_hits_total`, `…_misses_total` | counter | `dataset` |
 | `sparkles_result_cache_bytes`, `…_entries` | gauge. What the dataset holds in the shared result cache. | `dataset` |
+| `sparkles_service_cache_hits_total`, `…_misses_total` | counter | `dataset` |
+| `sparkles_service_cache_entries`, `…_bytes`, `…_capacity_bytes` | gauge | `dataset` |
+| `sparkles_service_requests_total`, `sparkles_service_request_seconds` | counter | `host` |
 | `sparkles_result_cache_hits_total`, `…_misses_total` | counter | `dataset` |
 | `sparkles_validation_total` | counter | `dataset`, `language` = `shacl` \| `shex`, `status` = `passed` \| `warned` \| `rejected` \| `skipped` \| `bypassed` \| `timeout` \| `error` |
 | `sparkles_validation_duration_seconds` | histogram (1 ms … 300 s) | `dataset`, `language`, `strategy` = `full` \| `incremental` |
@@ -910,7 +913,7 @@ type DatasetStats = {
   quota: DatasetQuota | null;   // persistent datasets: the storage quota and its usage
   cache: { entries: number; bytes: number; hits: number; misses: number };        // decoded-block cache (--cache-mb)
   resultCache: { enabled: boolean; entries: number; bytes: number; hits: number; misses: number }; // query (sub)result cache (--result-cache-mb)
-  serviceCache: { enabled: boolean; entries: number; bytes: number; capacityBytes: number; hits: number; misses: number }; // remote SERVICE results (--service-cache-mb)
+  serviceCache: { diskEntries: number; diskBytes: number; diskCapacityBytes: number; enabled: boolean; entries: number; bytes: number; capacityBytes: number; hits: number; misses: number }; // remote SERVICE results (--service-cache-mb)
   reasoning: ReasoningStatus | null;
   geo: GeoStatus | null;   // the spatial index (see GeoSPARQL)
   datasets: { [path: string]: FusekiCounters };   // Fuseki's form, under "/ds"
@@ -1858,6 +1861,34 @@ clone work as soon as the task is done. Cancelling the task or passing its deadl
 stops that build too, and the time it takes counts in the reported `millis`. The spatial
 and vector indexes build in the background once the clone is open, and queries give the
 same answers without them in the meantime.
+
+#### Archive transfer
+
+`GET /$/export/{ds}` streams `application/vnd.sparkles.export` for a dataset admin.
+The `branch` and `at` parameters select the source. A clone POST with that media
+type takes the destination in `?name=NEW`. A JSON clone request can instead name
+a remote dataset with `{"name":"NEW","remote":{"url":"https://a.example/prod","branch":"dev","at":"commit:57","credential":"prod"}}`.
+The optional credential names an operator-provided bearer file under
+`.source-credentials` in the server data directory. Its basename is the lowercase
+hex SHA-256 of `archive:`, the name, a newline and the normalized source dataset
+URL, followed by `.bearer`. Authenticated downloads use verified HTTPS or
+loopback and refuse redirects. The outbound policy and upload size limits apply.
+
+Export uses the source server's default timeout and export byte limit. A
+`timeout` query parameter does not extend the deadline. For a remote clone,
+the receiving server applies the shortest of its default timeout,
+`--outbound-timeout` and `--outbound-request-timeout` to the download.
+The smaller of `--outbound-max-mb` and `--outbound-request-max-mb` caps the
+archive response. The per-response default is 256 MiB and 60 seconds. The
+aggregate defaults are four times those limits.
+
+Archive imports require admin access to the destination's main branch. They
+verify the version, digest and counts before publishing a new persistent
+dataset. Cancellation closes before publication. The clone preserves blank
+node identities and prefixes. The `forkedFrom` record names the owning
+dataset UUID and commit sequence. The origin's `source.branchId` identifies
+the branch whose sequence was copied. Managed graphs, source manifests, archived merge proposals and failed
+view definitions require a local copy or backup.
 
 **How the copy is made.** A source whose quads are all in its current generation has had
 no change since its last compaction or bulk load. A clone of such a source, at the head
@@ -3923,6 +3954,15 @@ The builder has `lateral(|w| …)`, and its path syntax accepts ranges
 ARQ's `JSON` query form and its `EXISTS { … }` and `NOT EXISTS { … }` group elements are
 not supported.
 
+### Service cache
+
+`GET /$/service-cache/{ds}` returns the stored setting and the effective
+`disk`, `diskCapacityBytes`, `ttlSeconds`, `diskEntries` and `diskBytes`.
+All three methods require dataset admin access. A read-only server permits only GET.
+`PUT` replaces the setting with a JSON object such as
+`{"disk":true,"diskMb":256,"ttlSeconds":600}`. `DELETE` restores the defaults.
+The disk tier requires a persistent dataset. A TTL of zero keeps entries until eviction.
+
 ### SERVICE options: loop, bulk and cache
 
 Sparkles reads the options of Jena's service enhancer (`jena-serviceenhancer`) at the
@@ -4103,7 +4143,12 @@ A DESCRIBE query returns a description of each IRI and blank node that it names 
 its WHERE clause binds. The dataset sets the default [description mode](specs/G06-arq-query-extensions.md#11-phase-2-configurable-describe).
 A request can override it.
 
-There are three modes.
+The three built-in modes are always available. To register a stored handler,
+send `{"mode":"query:links"}` to `PUT /$/describe/{ds}`. The dataset-visible stored
+query `links` must declare one `resource` parameter of type `term` or `iri` and
+contain a deterministic local CONSTRUCT without FROM. Each resource binds
+`?resource` under the caller's graph permissions. The merged graph shares one
+`maxTriples` limit. A request can still select a built-in mode.
 
 | Mode | What a description holds |
 |---|---|
@@ -4287,8 +4332,19 @@ generation, validates and measures it, then deletes it.
 
 A dry run keeps the write's timeout, query budgets, validation options and commit
 message. Graph Store writes and uploads also evaluate `If-Match` and `If-None-Match`.
-A dry run needs the permission the write needs, and a read-only server refuses it
-like any write.
+A dry run needs the permission the write needs. A read-only server refuses it
+unless started with `--allow-dry-runs`. An update can use `If-Match` to check
+the dataset head under the writer lock.
+
+On an RDF Graph Store PUT or POST or a file upload, `dryRun=estimate` uses the
+body size and current quad count without parsing the body. An unknown length
+returns 411. A restricted graph view cannot request a dataset estimate.
+The JSON response reports `bulk`, `estimatedQuads`, `estimatedBuildQuads`,
+`estimatedDiskBytes` and `estimatedMillis`. The estimate assumes 80 input bytes
+and 112 working bytes per quad with one pass at 100 MiB/s. Compression, mapping
+expansion and indexing can change the actual cost. A real bulk preview above
+`--max-bulk-preview-quads` returns 413 with code `preview-too-large`. The default
+is 10 million input rows including the rows retained during the rebuild.
 
 `changes=N`, from 0 to 10,000, lists up to `N` changed quads. A response looks like this:
 
@@ -7073,6 +7129,7 @@ not copy the log.
 | POST | `/$/snapshots/{ds}` | Pins a commit. The body is `{ name, at?: selector (default head), note?, expires?, warm?, text? }`, as JSON, a form or the query string. `expires` is an RFC 3339 time or a duration from now (`90s`, `30m`, `12h`, `7d`, `2w`). `warm: true` keeps the pinned state materialized. `text: true` builds a full-text index for the pin on a persistent dataset. Returns `201` and `Location` for a new pin. Returns `200` when an existing pin meets the request, or `409` when it pins another commit or lacks a requested text index. `409` with `code: "history-limit"` beyond `--max-snapshots` (256) or `--history-max-generations` (8). `410` if the commit is no longer readable. |
 | GET | `/$/snapshots/{ds}/{name}` | `NamedSnapshot` |
 | DELETE | `/$/snapshots/{ds}/{name}` | `204`. Generations that only this snapshot kept are removed. |
+| POST | `/$/snapshots/{ds}/{name}/rebase` | Starts a cancellable task to rebuild the pin as a base generation. Returns `202` and the task location. |
 | PUT | `/$/snapshots/{ds}/{name}/text` | Builds or replaces the pin's full-text index and returns `NamedSnapshot`. |
 | DELETE | `/$/snapshots/{ds}/{name}/text` | Releases the index and keeps the RDF pin. Returns `204`. |
 | GET | `/$/history/{ds}` | `HistoryStatus` |

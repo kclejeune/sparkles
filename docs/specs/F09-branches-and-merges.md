@@ -1521,6 +1521,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The branch relink command can submit the server's cancellable relink task
+and follow its result. Archive transfers preserve the selected source commit in the
+clone's lineage.
+
 Merge, revert and cherry-pick requests accept `expect.targetId` alongside the existing
 head expectations. The UUID pins the resolved target branch incarnation and returns
 412 if it changed. The head check retains its existing `409 head-moved` behavior.

@@ -355,7 +355,8 @@ impl Repository {
         }
         let mut paths = HashSet::new();
         for f in &files {
-            let allowed = (!retained.is_empty() && f.path == "history.json")
+            let allowed = (!retained.is_empty()
+                && (f.path == "history.json" || crate::history::text_settings(&f.path)))
                 || layout::valid_backup_path(&f.path)
                 || defined.contains_key(&f.path);
             if !allowed || !paths.insert(f.path.as_str()) {
@@ -565,6 +566,12 @@ impl Repository {
         }
         if !retained.is_empty() {
             requires.push(crate::history::FEATURE.into());
+            if entries
+                .iter()
+                .any(|entry| crate::history::text_settings(&entry.path))
+            {
+                requires.push(crate::history::TEXT_FEATURE.into());
+            }
         }
         let manifest = Manifest {
             members: Vec::new(),

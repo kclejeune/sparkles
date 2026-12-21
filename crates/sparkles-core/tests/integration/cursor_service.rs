@@ -1208,11 +1208,9 @@ fn an_exists_over_an_in_process_call_keeps_the_strict_policy() {
     assert_eq!(auto(&snap, &nested, &o), eager(&snap, &nested, &o).unwrap());
 }
 
-/// The strict refusal of a response whose head comes late fails the query inside FILTER
-/// EXISTS and NOT EXISTS too, over the remote directly and through an in-process call,
-/// rather than reading as a false filter. A permissive cursor answers as eager does.
+/// Both cursor policies accept late heads through local and remote EXISTS.
 #[test]
-fn a_late_head_refusal_inside_exists_fails_the_query() {
+fn late_heads_in_exists_match_eager() {
     let s = store();
     let snap = s.snapshot();
     let late = Endpoint::start(Arc::new(|| {
@@ -1247,11 +1245,9 @@ fn a_late_head_refusal_inside_exists_fails_the_query() {
     for inner in [&direct, &nested] {
         for filter in ["EXISTS", "NOT EXISTS"] {
             let q = format!("SELECT ?a {{ ?a <urn:b> ?w FILTER {filter} {{ {inner} }} }}");
-            let r = streamed(&snap, &q, &o, &strict(4));
-            assert!(
-                matches!(&r, Err(Error::Service(m)) if m.contains("before the variables of its head")),
-                "{filter} {inner}: {:?}",
-                r.map(|(rows, _)| rows)
+            assert_eq!(
+                streamed(&snap, &q, &o, &strict(4)).unwrap().0,
+                eager(&snap, &q, &o).unwrap()
             );
             let allow = CursorOptions {
                 fallback: FallbackPolicy::AllowMaterialization,
@@ -1265,18 +1261,13 @@ fn a_late_head_refusal_inside_exists_fails_the_query() {
         }
     }
 
-    // An enclosing `SERVICE SILENT` around an in-process callee that calls a non-SILENT
-    // late-head endpoint propagates the strict refusal under `RejectMaterialization` and
-    // yields the bindings under `AllowMaterialization`.
     let silent_nested = format!(
         "SELECT ?x ?s ?o {{ SERVICE SILENT <http://local/sparql> {{ ?x <urn:p> ?v SERVICE <{}> {{ ?s ?p ?o }} }} }}",
         late.url
     );
-    let r = streamed(&snap, &silent_nested, &o, &strict(4));
-    assert!(
-        matches!(&r, Err(Error::Service(m)) if m.contains("before the variables of its head")),
-        "enclosing SILENT must propagate strict callee LATE_HEAD: {:?}",
-        r.map(|(rows, _)| rows)
+    assert_eq!(
+        streamed(&snap, &silent_nested, &o, &strict(4)).unwrap().0,
+        eager(&snap, &silent_nested, &o).unwrap()
     );
     let allow = CursorOptions {
         fallback: FallbackPolicy::AllowMaterialization,
@@ -1516,13 +1507,9 @@ fn auto(snap: &Arc<Snapshot>, q: &str, o: &QueryOptions) -> Vec<Vec<Option<Term>
     }
 }
 
-/// A JSON response that gives its results before the variables of its head, which
-/// sparesults buffers whole. A strict cursor refuses it by name as soon as it has read
-/// the start of the results, while the endpoint still holds the rest back. A permissive
-/// one answers it as eager does, under a charge for the buffered answer, so a budget the
-/// whole answer outgrows refuses it.
+/// Both policies charge the raw answer until the late head arrives.
 #[test]
-fn a_response_whose_head_comes_late_is_refused_or_charged() {
+fn late_head_is_charged_and_decoded_in_batches() {
     let s = store();
     let snap = s.snapshot();
     let gate = Arc::new(Gate::default());
@@ -1538,17 +1525,6 @@ fn a_response_whose_head_comes_late_is_refused_or_charged() {
         )
     }));
     let q = format!("SELECT ?s ?o {{ SERVICE <{}> {{ ?s ?p ?o }} }}", late.url);
-    let started = Instant::now();
-    let mut cursor = select_cursor(snap.clone(), &q, &opts(), &strict(4)).unwrap();
-    let r = cursor.next_batch().map(|b| b.map(|b| b.len()));
-    assert!(
-        matches!(&r, Err(Error::Service(m)) if m.contains("before the variables of its head")),
-        "{r:?}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "refused before the gate"
-    );
     gate.open();
     let allow = CursorOptions {
         fallback: FallbackPolicy::AllowMaterialization,
@@ -1556,6 +1532,10 @@ fn a_response_whose_head_comes_late_is_refused_or_charged() {
     };
     let expected = eager(&snap, &q, &opts()).unwrap();
     assert_eq!(expected.len(), 10);
+    assert_eq!(
+        streamed(&snap, &q, &opts(), &strict(4)).unwrap().0,
+        expected
+    );
     // Drive the permissive ten-row cursor directly so we inspect the Service plan node
     // initially, immediately after the first batch, after the last rows, and after None.
     let mut cursor = select_cursor(snap.clone(), &q, &opts(), &allow).unwrap();
@@ -1652,6 +1632,9 @@ fn a_response_whose_head_comes_late_is_refused_or_charged() {
         max_memory_bytes: Some(4 << 20),
         ..opts()
     };
+    assert!(
+        matches!(streamed(&snap, &q, &tight, &strict(4)), Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory)
+    );
     let r = streamed(&snap, &q, &tight, &allow).map(|(rows, _)| rows.len());
     assert!(
         matches!(&r, Err(Error::BudgetExceeded(b)) if b.kind == BudgetKind::Memory),

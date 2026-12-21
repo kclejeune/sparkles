@@ -5640,6 +5640,16 @@ impl Store {
             store.refresh_follower_holds(store.opts.replication_hold_ttl_ms);
         }
         if collect_on_open {
+            // Only the exclusive writer opening this store can discard an
+            // interrupted rebase. Read-only historical opens share its root.
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                if entry.file_name().to_string_lossy().starts_with(".rebase-")
+                    && entry.file_type()?.is_dir()
+                {
+                    std::fs::remove_dir_all(entry.path())?;
+                }
+            }
             store.collect_history(gen_no, head.seq);
         }
         if store.branching.ident.is_none()
@@ -7113,7 +7123,58 @@ impl Store {
             }
             None => self.pin_configuration_at(at, seq, &preparation)?,
         };
+        #[cfg(feature = "text")]
+        let (w, staged, _lease) = if let Some(controls) = text {
+            // Keep the RDF cut reconstructable even if a writer compacts or
+            // replaces the head while the detached index is being built.
+            let config = self.active_text_pin_config()?;
+            let live = self.snapshot();
+            let (snapshot, _, _) = self.materialize_snapshot(
+                at,
+                crate::history::ReadLimit {
+                    options: controls,
+                    memory: Some(self.history_cache_capacity()),
+                    held: crate::history::READ_METADATA_BYTES,
+                },
+                r.clone(),
+                &live,
+            )?;
+            let lease = {
+                let mut h = hist.lock();
+                let generation = h
+                    .owner(seq, current, head.seq)
+                    .ok_or_else(|| self.history_gone(&h, seq, head.seq, None, Some(r.commit)))?;
+                let label = format!("index snapshot {name}");
+                let id = h.lease(generation, &label);
+                let collector = self.collector();
+                LeaseGuard {
+                    generation,
+                    label,
+                    release: Some(Box::new(move || {
+                        if let Some(c) = collector {
+                            c.release(id);
+                        }
+                    })),
+                }
+            };
+            drop(w);
+            let staged = self.build_text_pin(&snapshot, config, controls)?;
+            (
+                self.text_pin_writer(controls)?,
+                Some((staged, controls)),
+                Some(lease),
+            )
+        } else {
+            (w, None, None)
+        };
+        let head = w.head;
+        let current = commit::generation_number(&self.snapshot().generation.name);
         let mut h = hist.lock();
+        if h.pins.contains_key(name) || h.pins.len() >= self.opts.max_snapshots {
+            return Err(Error::Conflict(format!(
+                "snapshot '{name}' or snapshot limit changed during build"
+            )));
+        }
         let Some(owner) = h.owner(seq, current, head.seq) else {
             return Err(self.history_gone(&h, seq, head.seq, None, Some(r.commit)));
         };
@@ -7135,21 +7196,9 @@ impl Store {
             )));
         }
         #[cfg(feature = "text")]
-        let (text_index, text_bytes) = if let Some(controls) = text {
+        let (text_index, text_bytes) = if let Some((staged, controls)) = staged {
             drop(h);
-            let config = self.active_text_pin_config()?;
-            let live = self.snapshot();
-            let (snapshot, _, _) = self.materialize_snapshot(
-                at,
-                crate::history::ReadLimit {
-                    options: controls,
-                    memory: Some(self.history_cache_capacity()),
-                    held: crate::history::READ_METADATA_BYTES,
-                },
-                r,
-                &live,
-            )?;
-            let (id, bytes) = self.build_text_pin(&snapshot, config, None, controls)?;
+            let (id, bytes) = self.install_text_pin(staged, None, controls)?;
             h = hist.lock();
             (Some(id), bytes)
         } else {
@@ -11717,6 +11766,20 @@ impl Store {
         let rows = existing
             .saturating_add(incoming)
             .saturating_add(estimated_quads(extra));
+        let preview_limit = o.dry_run.as_ref().and(o.max_bulk_preview_quads);
+        let admit = |count: u64| -> std::result::Result<(), SparqlLoadError> {
+            if let Some(limit) = preview_limit
+                && count > limit
+            {
+                return Err(SparqlLoadError::Store(crate::builder::preview_too_large(
+                    limit,
+                )));
+            }
+            Ok(())
+        };
+        // Reject known oversize inputs before staging. Unknown streams are
+        // checked in the parser sink before each row reaches the encoder.
+        admit(rows)?;
         // Even an in-memory dataset builds in a real temporary directory.
         let volume = crate::disk::Reservation::new(
             self.root.as_deref().unwrap_or(&dir),
@@ -11807,6 +11870,10 @@ impl Store {
                 drop(extra_quads);
             }
             let before = builder.input_quads();
+            admit(before)?;
+            if let Some(limit) = preview_limit {
+                builder.cap_preview(limit);
+            }
             builder
                 .add_sources_classified(extra)
                 .map_err(|(index, e)| match e {
@@ -11816,6 +11883,7 @@ impl Store {
                     ),
                     crate::builder::AddSourceError::Sink(e) => SparqlLoadError::Store(e),
                 })?;
+            admit(builder.input_quads())?;
             parsed = builder.input_quads() - before;
             builder
                 .grow_volume(estimate(builder.input_quads()))
@@ -11963,7 +12031,7 @@ impl Store {
     ) -> Result<IndexMeta> {
         let mut bopts = self.build_options(&snap.generation);
         bopts.first_bnode = next_bnode;
-        let mut builder = Builder::new(gdir, bopts)?;
+        let mut builder = Builder::admitted(gdir, bopts, self.bulk_pool())?;
         let floor = reserve.unwrap_or(0);
         let need = compaction::rebuild_disk_need(
             snap.generation.disk_bytes(),
@@ -13295,18 +13363,15 @@ impl WriteTxn<'_> {
             }
             Term::Triple(_) => {
                 crate::nesting::check_triple_term(t)?;
-                let mut next = self.guard.next_bnode;
                 let mut key = Vec::new();
                 id::write_term_key_with(t, &mut key, &mut |b| {
                     if let Some(id) = labels.get(b.as_str()) {
                         return id.payload();
                     }
-                    let id = Id::bnode(next);
-                    next += 1;
+                    let id = self.new_bnode();
                     labels.insert(b.as_str().to_string(), id);
                     id.payload()
                 });
-                self.guard.next_bnode = next;
                 self.intern_key(&key)
             }
             t => self.intern(t),
@@ -13375,9 +13440,15 @@ impl WriteTxn<'_> {
         self.base.generation.dvocab.find(key).map(Id::delta)
     }
 
+    /// Allocate a stored blank node. Exhausting this branch's range aborts the
+    /// transaction and returns a query-local placeholder that cannot be stored.
     pub fn new_bnode(&mut self) -> Id {
         let id = self.guard.next_bnode;
-        self.guard.next_bnode += 1;
+        let Some(next) = crate::branch::advance_bnode(id) else {
+            self.abort(&Error::invalid("blank node range exhausted"));
+            return Id::bnode(Id::LOCAL_BNODE_BIT);
+        };
+        self.guard.next_bnode = next;
         Id::bnode(id)
     }
 
@@ -16692,6 +16763,43 @@ mod tests {
             // a rebuild leaves the quads in the base, a transaction in the delta
             assert_eq!(!snap.delta.is_empty(), transactional, "{n}");
         }
+    }
+
+    #[test]
+    fn unknown_length_bulk_preview_stops_before_the_tail() {
+        use std::io::Read;
+        struct LongStream(std::io::Cursor<Vec<u8>>, Arc<AtomicBool>);
+        impl Read for LongStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                if n == 0 {
+                    self.1.store(true, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        let exhausted = Arc::new(AtomicBool::new(false));
+        let data = b"<urn:s> <urn:p> <urn:o> .\n".repeat(500_000);
+        let src = Source::from_reader(
+            LongStream(std::io::Cursor::new(data), exhausted.clone()),
+            RdfFormat::NTriples,
+            None,
+        );
+        let store = Store::in_memory(StoreOptions {
+            bulk_threshold: 0,
+            ..Default::default()
+        });
+        let opts = crate::guard::WriteOptions {
+            dry_run: Some(Default::default()),
+            max_bulk_preview_quads: Some(2),
+            ..Default::default()
+        };
+        let err = store
+            .load_with(&[src], CommitKind::Load, &opts)
+            .unwrap_err();
+        assert_eq!(err.code(), "preview-too-large", "{err}");
+        assert!(!exhausted.load(Ordering::Relaxed));
+        assert!(store.snapshot().is_empty());
     }
 
     #[test]

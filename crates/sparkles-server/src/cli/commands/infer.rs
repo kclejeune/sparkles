@@ -195,6 +195,9 @@ pub enum EqualityArg {
 
 #[derive(clap::Args)]
 pub struct InferRunArgs {
+    /// Preview the inferred graph change without publishing data or reasoning settings.
+    #[arg(long)]
+    pub dry_run: bool,
     /// Keep derived facts in the stored graph or a disposable layer
     #[arg(long, value_enum)]
     pub storage: Option<StorageArg>,
@@ -318,6 +321,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         None => (false, run),
     };
     let InferRunArgs {
+        dry_run,
         storage,
         equality,
         loc,
@@ -357,6 +361,20 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             || clear)
     {
         bail!("--ont-policy applies to a materialization or --query-only");
+    }
+    if dry_run
+        && (clear
+            || status
+            || diff.is_some()
+            || query_default.is_some()
+            || query_only
+            || why.is_some()
+            || why_not.is_some()
+            || count_only
+            || export.is_some()
+            || check)
+    {
+        bail!("--dry-run applies to inference materialization only");
     }
     if count_only || export.is_some() {
         return export_cli(
@@ -567,6 +585,9 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             .unwrap_or_default();
         let mut fetched = fetched_before.clone();
         if inputs.imports == sparkles_reasoner::ImportMode::Fetch || refresh_imports {
+            if dry_run {
+                bail!("--dry-run cannot fetch or refresh imports");
+            }
             let qopts = QueryOptions {
                 outbound: outbound.local_policy()?,
                 ..Default::default()
@@ -625,12 +646,16 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                 .unwrap_or_default(),
             _ => sparkles_reasoner::Storage::Graph,
         };
-        let r = sparkles_reasoner::materialize_request_incremental(
+        if dry_run && storage == sparkles_reasoner::Storage::Layer {
+            bail!("--dry-run requires graph storage");
+        }
+        let result = sparkles_reasoner::materialize_request_incremental(
             &store,
             &profile_request,
             &extras,
             sparkles_reasoner::Incremental { since, cache: None },
             &sparkles_reasoner::ReasonOptions {
+                dry_run,
                 storage,
                 same_as_compression: equality != Some(sparkles_reasoner::Equality::Rules),
                 inputs: inputs.clone(),
@@ -640,7 +665,20 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                 promotion_ceiling: promotion_ceiling.clone(),
                 ..Default::default()
             },
-        )?;
+        );
+        if dry_run {
+            let report = match result {
+                // Incremental inference can finish without opening a write.
+                Ok(_) => store
+                    .write_as(sparkles::commit::CommitKind::Reason)
+                    .preview(Default::default())?,
+                Err(error) => {
+                    sparkles::preview::catch::<()>(Err(error.downcast::<sparkles::Error>()?))?
+                }
+            };
+            return super::update::local_preview(&loc, &store, &report);
+        }
+        let r = result?;
         // lets `sparkles serve` pick the inferences up for this database, with
         // the database's automatic re-run setting kept
         let mut info = reasoning::recorded_request(

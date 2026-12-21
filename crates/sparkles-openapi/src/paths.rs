@@ -254,6 +254,15 @@ pub(super) fn analysis_params(o: Op) -> Op {
     .q_int("threads", "HTTP uses the server reasoning pool.")
 }
 
+fn bulk_params(o: Op) -> Op {
+    let mut o = write_params(o);
+    o.params
+        .retain(|p| p["$ref"] != "#/components/parameters/dryRun");
+    o.query("dryRun", one_of([boolean(), string_enum(&["estimate"])]),
+        "Preview a write or estimate its size from Content-Length. An estimate returns estimatedQuads, estimatedBuildQuads, estimatedDiskBytes, estimatedMillis and bulk. An oversized bulk preview returns 413 preview-too-large.")
+        .resp("411", "An estimate needs the request size.", None).errors(&[413])
+}
+
 /// The answer of a Graph Store write or an upload.
 fn write_ok(o: Op, status: &str) -> Op {
     o.resp_ref(status, "WriteDone")
@@ -304,15 +313,21 @@ pub(super) fn shared_responses() -> Map<String, J> {
             "content": rdf(),
         },
     );
-    m.insert("WriteDone".into(), props! {
-        "description": "The write's count, with a receipt when asked, or a dry run's report. A dry run with `Accept: application/rdf-patch` gets the change as RDF Patch.".into(),
-        "headers": commit_headers(),
-        "content": media_content([
-            ("application/json", any_of([sref("WriteCount"), sref("Receipt"), sref("DryRunReport")])),
-            ("application/x-sparkles+json", all_of([sref("WriteCount"), sref("Receipt")])),
-            ("application/rdf-patch", string()),
-        ]),
-    });
+    for (name, estimate) in [("WriteDone", true), ("DeleteDone", false)] {
+        let mut replies = vec![sref("WriteCount"), sref("Receipt"), sref("DryRunReport")];
+        if estimate {
+            replies.push(sref("DryRunEstimate"));
+        }
+        m.insert(name.into(), props! {
+            "description": "The write's count, with a receipt when asked, or a dry run's report. A dry run with `Accept: application/rdf-patch` gets the change as RDF Patch.".into(),
+            "headers": commit_headers(),
+            "content": media_content([
+                ("application/json", any_of(replies)),
+                ("application/x-sparkles+json", all_of([sref("WriteCount"), sref("Receipt")])),
+                ("application/rdf-patch", string()),
+            ]),
+        });
+    }
     m.insert(
         "TaskStarted".into(),
         props! {
@@ -372,6 +387,11 @@ fn table_params(o: Op) -> Op {
     .q_str(
         "source",
         "A CSV or TSV body: the file name the mapping reads it as, when the mapping reads several.",
+    )
+    .q_enum(
+        "csvwErrors",
+        &["strict", "warn"],
+        "Handle recoverable CSVW errors with warnings and defaults in warn mode.",
     )
     .q_enum(
         "csvwMode",
@@ -439,7 +459,7 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
         .pipe(selector)
         .pipe(|o| write_ok(o, "200"))
         .resp("201", "The graph was created.", None)
-        .pipe(write_params)
+        .pipe(bulk_params)
         .pipe(write_errors)
     };
     for m in methods {
@@ -458,7 +478,7 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
                 ]))
                 .pipe(table_params)
                 .pipe(selector)
-                .pipe(|o| write_ok(o, "200"))
+                .resp_ref("200", "DeleteDone")
                 .resp("204", "The graph was deleted.", None)
                 .pipe(write_params)
                 .pipe(write_errors),
@@ -598,7 +618,7 @@ fn protocol(p: &mut Paths) {
         .see("per-dataset-sparql-protocol-fuseki-compatible")
         .params(&["gspGraph", "gspDefault"])
         .body(true, "A query, an update or RDF data.", J::Object(post_body));
-    let mut o = query_params(write_params(o));
+    let mut o = query_params(bulk_params(o));
     // This endpoint accepts queries and writes. Its single profile parameter names
     // either query I/O profiling or the preview's reasoning program.
     o.params
@@ -609,7 +629,7 @@ fn protocol(p: &mut Paths) {
             "The results, the update's statistics or the write's count.",
             Some(query_results().extra(
                 "application/json",
-                props! { "schema": any_of([sref("UpdateResult"), sref("WriteCount"), sref("PatchResult"), sref("Receipt"), sref("DryRunReport")]) },
+                props! { "schema": any_of([sref("UpdateResult"), sref("WriteCount"), sref("PatchResult"), sref("Receipt"), sref("DryRunReport"), sref("DryRunEstimate")]) },
             )),
             commit_headers(),
         )
@@ -626,13 +646,13 @@ fn protocol(p: &mut Paths) {
             .see("per-dataset-sparql-protocol-fuseki-compatible")
             .params(&["gspGraph", "gspDefault", "ifMatch", "ifNoneMatch"]);
         if m == PUT {
-            o = o.body_ref("RdfData");
+            o = write_ok(o.body_ref("RdfData"), "200").pipe(bulk_params);
+        } else {
+            o = o.resp_ref("200", "DeleteDone").pipe(write_params);
         }
         p.add(
-            write_ok(o, "200")
-                .resp("201", "Created.", None)
+            o.resp("201", "Created.", None)
                 .resp("204", "Deleted.", None)
-                .pipe(write_params)
                 .pipe(write_errors),
         );
     }
@@ -731,6 +751,7 @@ fn protocol(p: &mut Paths) {
             .q_str("mapping", "A stored mapping to use instead of a `mapping` part.")
             .q_int("mappingVersion", "The stored mapping's version (the latest by default).")
             .q_enum("mappingKind", &["rml", "yarrrml", "csvw", "template"], "The kind of the `mapping` part when its content does not tell.")
+            .q_enum("csvwErrors", &["strict", "warn"], "CSVW errors fail the request by default. The warn mode reports recoverable errors and uses CSVW defaults.")
             .q_enum("csvwMode", &["minimal", "standard"], "A CSVW mapping: standard mode adds the table group, table and row descriptions.")
             .q_enum("csvwCheck", &["keys", "none"], "A CSVW mapping: check primary and foreign keys (the default in standard mode).")
             .q_bool("lookup", "A CONSTRUCT template: read the dataset's head while mapping. The report gives `lookupCommit`, and `If-Match` makes the commit fail when the head moved.")
@@ -746,7 +767,7 @@ fn protocol(p: &mut Paths) {
                 ("text/tab-separated-values", string()),
             ]))
             .pipe(|o| write_ok(o, "200"))
-            .pipe(write_params)
+            .pipe(bulk_params)
             .pipe(write_errors),
     );
     for (m, id) in [(POST, "patchPost"), (PATCH, "patch")] {
@@ -953,6 +974,12 @@ mod tests {
         let upload = &paths.entries["/{ds}/upload"]["post"]["responses"]["200"];
         assert_eq!(upload["$ref"], "#/components/responses/WriteDone");
         let shared = shared_responses();
+        for (name, expected) in [("WriteDone", true), ("DeleteDone", false)] {
+            let choices = shared[name]["content"]["application/json"]["schema"]["anyOf"]
+                .as_array()
+                .unwrap();
+            assert_eq!(choices.contains(&sref("DryRunEstimate")), expected);
+        }
         for (response, result) in [
             (update, "UpdateResult"),
             (&shared["WriteDone"], "WriteCount"),

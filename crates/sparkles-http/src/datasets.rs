@@ -437,8 +437,40 @@ pub(super) async fn clone_dataset(
     Extension(p): Extension<Principal>,
     uri: Uri,
     headers: HeaderMap,
-    AdminBody(body): AdminBody,
+    body: axum::body::Body,
 ) -> ApiResult {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    if content_type(&headers) == sparkles::cloning::ARCHIVE_MEDIA_TYPE {
+        let params = Params::from_query(&uri);
+        return transfer(
+            st,
+            source,
+            p,
+            params.get("name").unwrap_or_default(),
+            Some(body),
+            None,
+        )
+        .await;
+    }
+    let body = read_body(body, st.limits.max_admin_body_bytes, "--max-admin-body-mb").await?;
+    if content_type(&headers) == "application/json"
+        && let Ok(v) = serde_json::from_slice::<J>(&body)
+        && let Some(remote) = v.get("remote")
+    {
+        let remote = serde_json::from_value(remote.clone())
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid remote: {e}")))?;
+        return transfer(
+            st,
+            source,
+            p,
+            v["name"].as_str().unwrap_or_default(),
+            None,
+            Some(remote),
+        )
+        .await;
+    }
     let actor = sparkles_runtime::audit::Actor::request(&p);
     let result = clone_dataset_inner(st, source.clone(), p, uri, headers, body, &actor).await;
     if let Err(error) = &result {
@@ -927,4 +959,203 @@ pub(super) async fn compact(State(st): St, Path(name): Path<String>, uri: Uri) -
     task_start_check(&st, Some("compact"), &name)?;
     let task = sparkles_runtime::compaction::start_compaction(&st, ds, None);
     Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+}
+
+pub(super) async fn export(
+    State(st): St,
+    Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+) -> ApiResult {
+    if p.view(&name, sparkles_runtime::auth::Endpoint::GspR)
+        .is_some()
+    {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "export requires the complete dataset",
+        ));
+    }
+    let ds = dataset(&st, &name)?;
+    let at = history::at_param(&Params::from_query(&uri))?;
+    let opts = sparkles::store::CloneOptions {
+        at,
+        deadline: std::time::Instant::now().checked_add(st.default_timeout),
+        label: "export".into(),
+        ..Default::default()
+    };
+    let stream = stream::serialize_timed(
+        st.limits.max_export_bytes,
+        stream_timeouts(&st),
+        move |w| ds.store.export_archive(w, &opts),
+        |end| stream_end_log("archive export", &end),
+    )
+    .await?;
+    let abort = stream.abort_handle();
+    let body = match stream {
+        stream::Serialized::Whole { body, .. } => axum::body::Body::from(body),
+        stream::Serialized::Streamed(body) | stream::Serialized::Timed { body, .. } => body,
+    };
+    let mut response = (
+        [(header::CONTENT_TYPE, sparkles::cloning::ARCHIVE_MEDIA_TYPE)],
+        body,
+    )
+        .into_response();
+    if let Some(abort) = abort {
+        response.extensions_mut().insert(abort);
+    }
+    Ok(response)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteArchive {
+    url: String,
+    branch: Option<String>,
+    at: Option<String>,
+    credential: Option<String>,
+}
+
+async fn remote_archive(st: &AppState, remote: RemoteArchive) -> ApiResult<axum::body::Body> {
+    let invalid = || err(StatusCode::BAD_REQUEST, "expected a remote dataset URL");
+    let mut url = url::Url::parse(&remote.url).map_err(|_| invalid())?;
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.scheme(), "http" | "https")
+    {
+        return Err(invalid());
+    }
+    let dataset = url
+        .path_segments()
+        .and_then(|mut p| p.next_back())
+        .filter(|d| sparkles_runtime::state::valid_name(d))
+        .ok_or_else(invalid)?
+        .to_owned();
+    let token = remote
+        .credential
+        .map(|key| {
+            sparkles_runtime::resources::load::archive_credential(&st.data_dir, url.as_str(), &key)
+        })
+        .transpose()?;
+    url.path_segments_mut()
+        .map_err(|_| invalid())?
+        .pop()
+        .extend(["$", "export", &dataset]);
+    if let Some(branch) = remote.branch {
+        url.query_pairs_mut().append_pair("branch", &branch);
+    }
+    if let Some(at) = remote.at {
+        url.query_pairs_mut().append_pair("at", &at);
+    }
+    let policy = &st.outbound;
+    let deadline = std::time::Instant::now()
+        + st.default_timeout
+            .min(policy.timeout)
+            .min(policy.request_timeout);
+    let download = policy
+        .open_source_download(url.as_str(), deadline, 0, token.as_deref())
+        .await?;
+    if download.status() != StatusCode::OK {
+        return Err(err(
+            StatusCode::BAD_GATEWAY,
+            format!("remote export returned {}", download.status()),
+        ));
+    }
+    let limit = policy.max_response_bytes.min(policy.max_request_bytes);
+    let chunks =
+        futures_util::stream::try_unfold((download, limit), |(mut download, left)| async move {
+            let Some(chunk) = download.chunk().await? else {
+                return Ok::<_, sparkles::Error>(None);
+            };
+            let bytes = chunk.as_ref();
+            let left = left.checked_sub(bytes.len() as u64).ok_or_else(|| {
+                sparkles::Error::invalid("remote archive exceeds outbound byte budget")
+            })?;
+            let bytes = Bytes::copy_from_slice(bytes);
+            drop(chunk);
+            Ok(Some((bytes, (download, left))))
+        });
+    Ok(axum::body::Body::from_stream(chunks))
+}
+
+async fn transfer(
+    st: Arc<AppState>,
+    source: String,
+    p: Principal,
+    name: &str,
+    body: Option<axum::body::Body>,
+    remote: Option<RemoteArchive>,
+) -> ApiResult {
+    let name = name.trim_start_matches('/').to_owned();
+    if !sparkles_runtime::state::valid_name(&name) {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid target name"));
+    }
+    if p.level(&format!("{name}@main")) != Some(Level::Admin) {
+        return Err(err(StatusCode::FORBIDDEN, "target admin access required"));
+    }
+    task_start_check(&st, None, &source)?;
+    let id = st.next_task_id();
+    let reservation = st
+        .reserve(&name, &id)
+        .map_err(sparkles_runtime::http::errors::conflict)?;
+    // The upload must finish before the HTTP response. Remote downloads
+    // run inside the cancellable task and use the server's async reactor.
+    let data = match (body, remote) {
+        (Some(b), None) => Ok(spool(b, &mut BodyBudget::new(&st.limits)).await?),
+        (None, Some(r)) => Err((tokio::runtime::Handle::current(), r)),
+        _ => return Err(err(StatusCode::BAD_REQUEST, "choose one archive source")),
+    };
+    let server = st.clone();
+    let mut audit = sparkles_runtime::audit::PendingClone::new(
+        sparkles_runtime::audit::Actor::request(&p),
+        name.clone(),
+    );
+    let from = source.clone();
+    let task = st.start_task_opts(id, "clone", &source, Some(&name), true, move |handle| {
+        let ctl = handle.control();
+        let data = match data {
+            Ok(upload) => upload,
+            Err((runtime,remote)) => {
+                ctl.progress.report(0.01,"downloading remote archive");
+                let download = async {
+                    let body = remote_archive(&server,remote).await?;
+                    spool(body, &mut BodyBudget::new(&server.limits)).await
+                };
+                let result = runtime.block_on(async {
+                    tokio::pin!(download);
+                    loop {
+                        ctl.check()?;
+                        tokio::select! {
+                            answer = &mut download => break answer.map_err(|e| sparkles::Error::invalid(
+                                format!("remote archive failed ({})",e.status()))),
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                        }
+                    }
+                });
+                if result.is_err() { audit.failed("archive-download"); }
+                result?
+            }
+        };
+        ctl.progress.report(0.3,"building archive");
+        let mut reader: Box<dyn std::io::Read + '_> = match &data {
+            Spooled::Memory(bytes, _) => Box::new(bytes.as_slice()),
+            Spooled::File(file) => Box::new(std::io::BufReader::new(file.reopen()?)),
+        };
+        let result = server.catalog.import_archive_reserved(&mut reader, reservation, &server.store_opts, &ctl, || handle.begin_publication());
+        let (created, report) = match result {
+            Ok(result) => result,
+            Err(e) => { audit.failed(e.code()); return Err(e.into()); }
+        };
+        audit.completed(created.dataset_id(), &from, &report);
+        handle.set_detail(json!({"method":"rebuild","type":"persistent","quads":report.quads,
+            "graphs":report.graphs,"bytes":report.bytes,"millis":report.millis,"forkedFrom":report.forked_from}));
+        Ok(format!("imported {} quads", report.quads))
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        [(header::LOCATION, format!("/$/tasks/{}", task.id))],
+        Json(task),
+    )
+        .into_response())
 }

@@ -52,22 +52,8 @@ fn stats(
 ) -> FfiResult<Vec<u8>> {
     op.control.check()?;
     let req = request(bytes)?;
-    let mut prefixes = sparkles::io::standard_prefixes();
-    prefixes.extend(ds.store().prefixes());
-    let prefixes: Vec<_> = prefixes.into_iter().collect();
-    let (query, _) = sparkles::sparql::algorun::query_text(&req, &prefixes, true)?;
-    let result = sparkles::sparql::query(snap, &query, &options(ds, opts, op))?;
-    let rows = result.rows()?;
-    let text = rows
-        .iter()
-        .next()
-        .and_then(|row| row.values().first().cloned().flatten())
-        .map(|term| match term {
-            oxrdf::Term::Literal(l) => l.value().to_string(),
-            t => t.to_string(),
-        })
-        .ok_or_else(|| FfiError::new(ErrorKind::Invalid, "the run has no nodes to report on"))?;
-    let value: serde_json::Value = serde_json::from_str(&text)
+    let text = ds.algorithms().stats_of(snap, &req, &options(ds, opts, op))?;
+    let value: serde_json::Value = serde_json::from_str(text.as_str())
         .map_err(|e| FfiError::new(ErrorKind::Invalid, e.to_string()))?;
     encode(&value)
 }

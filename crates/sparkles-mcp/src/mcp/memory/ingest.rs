@@ -1573,6 +1573,7 @@ impl Tools<'_> {
             precondition,
             no_wait: false,
             preview_as_new_branch: false,
+            max_bulk_preview_quads: opts.write.max_bulk_preview_quads,
             preview_focus: None,
             before_publish: None,
             graphs: opts.graphs.clone(),
