@@ -4858,7 +4858,8 @@ impl Ctx {
             return Ok(None);
         }
         id::validate_key_framing(&key)?;
-        let scratch = (key.capacity() as u64).saturating_mul(2);
+        // Growth has finished. Only the final buffer overlaps the decoded value.
+        let scratch = key.capacity() as u64;
         cover(scratch.saturating_add(self.value_key_decode_bytes(&key)?))?;
         self.check()?;
         Ok(Some(decode_value_key(&key)))

@@ -1979,6 +1979,7 @@ impl Vocab {
         if let Some((v, r)) = self.local(id) {
             return v.get_with_shared_prefix_checked_in(r, key, reserve, f);
         }
+        // Check offsets before reserving scratch for a possibly corrupt block.
         if id >= self.len
             || self
                 .block_range_at::<true>(id as usize / FC_BLOCK)

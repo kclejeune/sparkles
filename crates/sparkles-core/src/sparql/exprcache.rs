@@ -2511,8 +2511,13 @@ mod tests {
             .unwrap();
         assert!(matches!(decoded, super::super::value::Value::Str(s) if &*s == "value 000000 "));
         let payload = requests.pop().unwrap();
-        let scratch = requests.into_iter().max().unwrap();
-        assert!(payload >= scratch + 128 + 8 * "value 000000 ".len() as u64);
+        let growth = requests.into_iter().max().unwrap();
+        let key = crate::id::term_key(&oxrdf::Literal::new_simple_literal("value 000000 ").into());
+        assert_eq!(growth, 2 * key.len() as u64);
+        assert_eq!(
+            payload,
+            key.len() as u64 + ctx.value_key_decode_bytes(&key).unwrap()
+        );
         for limit in [0, payload - 1] {
             let result = ctx.merge_vocab_value(id, |bound| {
                 if bound > limit {
