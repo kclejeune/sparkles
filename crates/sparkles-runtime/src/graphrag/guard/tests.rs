@@ -624,6 +624,54 @@ fn controlled_disclosure_row_temporaries_release_before_the_next_row() {
 }
 
 #[test]
+fn repeated_disclosure_links_do_not_hide_a_change_of_graph_or_footprint() {
+    use sparkles::access::Preparation;
+    use sparkles::task::Control;
+    let c = caller("reports", &[]);
+    let fp = footprint(Some(&view(&[A], &[], c.clone())), &[A], &c);
+    let other = "urn:x-sparkles:graphrag:other";
+    let mut data = with_footprint(&fp);
+    for quad in fp.quads(other) {
+        data.push_str(&nq(&quad));
+    }
+    for graph in [REPORTS, other] {
+        for row in 0..128 {
+            data.push_str(&format!(
+                "<{graph}> {{ <urn:report:{row:03}> <{}> <{}> . }}\n",
+                gr("disclosure"),
+                fp.iri()
+            ));
+        }
+        data.push_str(&format!(
+            "<{graph}> {{ <urn:report:999> <{}> <urn:unknown> . }}\n",
+            gr("disclosure"),
+        ));
+    }
+    let s = store(&data);
+    let view = reader(&[A, REPORTS, other]);
+    for compact in [false, true] {
+        if compact {
+            s.compact().unwrap();
+        }
+        let snap = s.snapshot();
+        let guard = Arc::new(Guard::new());
+        for warm in [false, true] {
+            if warm {
+                assert!(guard.index(&snap).proven(&view).is_empty());
+            }
+            let prep = Preparation::new(Control::none(), 2 << 20).unwrap();
+            let before = prep.used();
+            assert!(
+                controlled_exemptions(&guard, &snap, &view, &prep)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(prep.used(), before);
+        }
+    }
+}
+
+#[test]
 fn controlled_disclosure_rows_repeating_across_many_graphs_match_the_real_guard() {
     use sparkles::access::Preparation;
     use sparkles::task::Control;

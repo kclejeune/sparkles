@@ -278,11 +278,19 @@ fn read_index(snap: &GuardSnapshot<'_>, preparation: &Preparation) -> Result<Own
     // Disclosure can only disqualify a graph with a covers row. Never
     // materialize an uncovered graph, even if each report names a new one.
     if !index.graphs.is_empty() {
+        // A pair can only set the missing flag, never clear it. Repeated
+        // links from consecutive subjects therefore need no further probes.
+        // Keep both IDs local to this scan of the pinned snapshot.
+        let mut previous = None;
         predicate(
             snap,
             &gr("disclosure"),
             preparation,
             |[_, _, object, id]| {
+                if previous == Some((id, object)) {
+                    return Ok(());
+                }
+                previous = Some((id, object));
                 if Some(id) != dg
                     && let Some(graph) = index.graphs.get_mut(&id)
                     && !graph.state.missing
@@ -616,6 +624,7 @@ fn coverage(
     Ok(Decision::Proven)
 }
 
+#[inline]
 fn proven(
     snap: &GuardSnapshot<'_>,
     name: &str,
@@ -624,7 +633,7 @@ fn proven(
     preparation: &Preparation,
 ) -> Result<bool> {
     preparation.check()?;
-    if name == DISCLOSURE_GRAPH || state.missing || state.footprints.is_empty() {
+    if state.missing || state.footprints.is_empty() || name == DISCLOSURE_GRAPH {
         return Ok(false);
     }
     for fp in &state.footprints {
