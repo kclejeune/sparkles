@@ -1,12 +1,12 @@
 #![cfg(feature = "text")]
 
 use sparkles_text::entity::{
-    DEFAULT_GRAPH_IRI, ENTITY_FORMAT_VERSION, LEGACY_FORMAT_VERSION_V1, LEGACY_FORMAT_VERSION_V2,
-    MAX_BM25F_K1, MAX_FIELD_BOOST, META_FILE_NAME, MIN_WRITER_HEAP_BYTES, encode_meta,
+    DEFAULT_GRAPH_IRI, ENTITY_FORMAT_VERSION, MAX_BM25F_K1, MAX_FIELD_BOOST, META_FILE_NAME,
+    MIN_WRITER_HEAP_BYTES,
 };
 use sparkles_text::{
     Analyzer, Bm25fParams, EntityConfig, EntityDocument, EntityError, EntityFieldConfig, EntityId,
-    EntityIndex, EntityMemoryBudget, EntitySearchOptions, GraphFilter, standard_analyzer,
+    EntityIndex, EntityMemoryBudget, EntitySearchOptions, GraphFilter,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1264,177 +1264,28 @@ fn refuses_unknown_format_versions_and_malformed_commit_payloads() {
     ));
 }
 
-/// P2 #7: Backward compatibility with real Sparkles v1 & v2 term-key encodings
-/// (`<iri`, binary 9-byte blank nodes with non-UTF-8 bytes, multi-literal quad granularity).
+/// Pre-v1 format versions 1 and 2 are cleanly refused with `UnsupportedFormatVersion`.
 #[test]
-fn backward_compatible_with_legacy_single_field_v1_and_v2_real_term_keys() {
-    use tantivy::schema::{
-        BytesOptions, FAST, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing,
-        TextOptions,
-    };
-
-    // --- Legacy Format Version 1 (stored `s`, `g`) with real Sparkles `<iri` keys ---
-    let dir_v1 = TempDir::new("legacy-v1");
+fn refuses_retired_v1_and_v2_format_versions() {
+    let dir = TempDir::new("retired-v1-v2");
+    let cfg = EntityConfig::new(vec![EntityFieldConfig::new("title", ["rdfs:label"])]);
     {
-        let mut sb = Schema::builder();
-        let s = sb.add_bytes_field("s", BytesOptions::default().set_indexed().set_stored());
-        let g = sb.add_text_field("g", STRING | STORED);
-        let text = sb.add_text_field(
-            "text",
-            TextOptions::default().set_indexing_options(
-                TextFieldIndexing::default()
-                    .set_tokenizer("sparkles_standard")
-                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
-            ),
-        );
-        let index = tantivy::Index::create_in_dir(dir_v1.path(), sb.build()).unwrap();
-        index
-            .tokenizers()
-            .register("sparkles_standard", standard_analyzer());
-        let mut writer: tantivy::IndexWriter = index
-            .writer_with_num_threads(1, MIN_WRITER_HEAP_BYTES)
+        let mut idx = EntityIndex::create_with_budget(dir.path(), cfg, test_budget()).unwrap();
+        idx.upsert_entity(EntityDocument::new(EntityId::new("ex:a")).with_field("title", "hello"))
             .unwrap();
-
-        let mut d1 = tantivy::TantivyDocument::default();
-        d1.add_bytes(s, b"<http://example.org/b1");
-        d1.add_text(g, DEFAULT_GRAPH_IRI);
-        d1.add_text(text, "The Quick Brown Fox");
-        writer.add_document(d1).unwrap();
-
-        let mut d2 = tantivy::TantivyDocument::default();
-        d2.add_bytes(s, b"<http://example.org/b2");
-        d2.add_text(g, "http://example.org/g1");
-        d2.add_text(text, "Brown Bears");
-        writer.add_document(d2).unwrap();
-
-        let mut prepared = writer.prepare_commit().unwrap();
-        prepared.set_payload(r#"{"format":1,"seq":10,"epoch":1}"#);
-        prepared.commit().unwrap();
+        idx.commit().unwrap();
     }
-
-    let mut idx_v1 = EntityIndex::open(dir_v1.path()).unwrap();
-    assert_eq!(idx_v1.format_version(), LEGACY_FORMAT_VERSION_V1);
-    assert!(idx_v1.is_read_only());
-
-    let hits = idx_v1.search("brown", &EntitySearchOptions::new()).unwrap();
-    assert_eq!(
-        subjects(&hits),
-        vec!["http://example.org/b2", "http://example.org/b1"]
-    );
-    // Subject filter round-trips plain IRI against stored `<iri` bytes
-    let filtered = idx_v1
-        .search(
-            "brown",
-            &EntitySearchOptions::new().with_subject("http://example.org/b1"),
-        )
-        .unwrap();
-    assert_eq!(subjects(&filtered), vec!["http://example.org/b1"]);
-    assert!(matches!(
-        idx_v1.delete_entity(&EntityId::new("http://example.org/b1")),
-        Err(EntityError::ReadOnlyFormat { version: 1 })
-    ));
-
-    // --- Legacy Format Version 2 (fast `s`, `g`) with `<iri`, binary blank nodes, and
-    //     multiple matching literals for one (subject, graph) ---
-    let dir_v2 = TempDir::new("legacy-v2");
-    let bn1 = [b'_', 0xFF, 0xFE, 0x00, 0x01, 0x80, 0x81, 0x82, 0x83];
-    let bn2 = [b'_', 0xFF, 0xFD, 0x00, 0x01, 0x80, 0x81, 0x82, 0x83];
-    {
-        let mut sb = Schema::builder();
-        let s = sb.add_bytes_field("s", BytesOptions::default().set_indexed().set_fast());
-        let g = sb.add_text_field("g", STRING | FAST);
-        let text = sb.add_text_field(
-            "text",
-            TextOptions::default().set_indexing_options(
-                TextFieldIndexing::default()
-                    .set_tokenizer("sparkles_english-lucene")
-                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
-            ),
-        );
-        let index = tantivy::Index::create_in_dir(dir_v2.path(), sb.build()).unwrap();
-        index.tokenizers().register(
-            "sparkles_english-lucene",
-            sparkles_text::language_analyzer(Analyzer::EnglishLucene),
-        );
-        let mut writer: tantivy::IndexWriter = index
-            .writer_with_num_threads(1, MIN_WRITER_HEAP_BYTES)
-            .unwrap();
-
-        // Two distinct matching quads for one IRI subject in the same graph
-        for lit in ["Running fast in the rain", "Running slow on the trail"] {
-            let mut d = tantivy::TantivyDocument::default();
-            d.add_bytes(s, b"<http://example.org/runner");
-            d.add_text(g, "http://example.org/g2");
-            d.add_text(text, lit);
-            writer.add_document(d).unwrap();
-        }
-        // Two distinct binary blank-node subjects containing invalid UTF-8 bytes
-        for bn in [bn1, bn2] {
-            let mut d = tantivy::TantivyDocument::default();
-            d.add_bytes(s, &bn);
-            d.add_text(g, DEFAULT_GRAPH_IRI);
-            d.add_text(text, "Running blank node");
-            writer.add_document(d).unwrap();
-        }
-
-        let mut prepared = writer.prepare_commit().unwrap();
-        prepared.set_payload(r#"{"format":2,"seq":20,"epoch":2}"#);
-        prepared.commit().unwrap();
-
-        let meta_bytes = encode_meta(
-            LEGACY_FORMAT_VERSION_V2,
-            &EntityConfig::single_field(Some(Analyzer::EnglishLucene)),
-        )
-        .unwrap();
-        std::fs::write(dir_v2.path().join(META_FILE_NAME), meta_bytes).unwrap();
+    let meta_path = dir.path().join(META_FILE_NAME);
+    let original_meta = std::fs::read(&meta_path).unwrap();
+    for retired in [1u32, 2] {
+        let mut m = original_meta.clone();
+        m[8..12].copy_from_slice(&retired.to_le_bytes());
+        std::fs::write(&meta_path, &m).unwrap();
+        assert!(matches!(
+            EntityIndex::open(dir.path()),
+            Err(EntityError::UnsupportedFormatVersion { found, .. }) if found == u64::from(retired)
+        ));
     }
-
-    let mut idx_v2 = EntityIndex::open(dir_v2.path()).unwrap();
-    assert_eq!(idx_v2.format_version(), LEGACY_FORMAT_VERSION_V2);
-    assert!(idx_v2.is_read_only());
-
-    // Multi-literal granularity on legacy v2: both quads for `http://example.org/runner` match
-    let named_hits = idx_v2
-        .search(
-            "run",
-            &EntitySearchOptions::new()
-                .with_graph(GraphFilter::NamedOnly)
-                .with_subject("http://example.org/runner"),
-        )
-        .unwrap();
-    assert_eq!(named_hits.len(), 2);
-    assert!(
-        named_hits
-            .iter()
-            .all(|h| h.id.subject == "http://example.org/runner"
-                && h.id.graph == "http://example.org/g2")
-    );
-
-    // Distinct binary blank-node keys decode cleanly without lossy UTF-8 collapse and
-    // round-trip through `with_subject`
-    let bn_hits = idx_v2
-        .search(
-            "run",
-            &EntitySearchOptions::new().with_graph(GraphFilter::Default),
-        )
-        .unwrap();
-    assert_eq!(bn_hits.len(), 2);
-    assert_ne!(bn_hits[0].id.subject, bn_hits[1].id.subject);
-    assert!(subjects(&bn_hits).contains(&"_:bfffe000180818283"));
-    assert!(subjects(&bn_hits).contains(&"_:bfffd000180818283"));
-
-    let bn1_filtered = idx_v2
-        .search(
-            "run",
-            &EntitySearchOptions::new().with_subject("_:bfffe000180818283"),
-        )
-        .unwrap();
-    assert_eq!(subjects(&bn1_filtered), vec!["_:bfffe000180818283"]);
-
-    assert!(matches!(
-        idx_v2.set_field(&EntityId::new("http://example.org/runner"), "text", vec![]),
-        Err(EntityError::ReadOnlyFormat { version: 2 })
-    ));
 }
 
 /// P2 #4: Bounded top-k orders ties by `EntityId` across the cutoff and across segments.
@@ -2032,122 +1883,6 @@ fn incremental_commit_enforces_max_pending_deletes_preserving_staging() {
     assert_eq!(idx.num_entities().unwrap(), 0);
 }
 
-/// R2 P2 #5: Real F03 v2 schema (`key`, `s`, `p`, `o` fast literal key, `g`, `lang`,
-/// non-stored `text`, no `entity.meta`), unambiguous `urn:x-sparkles:rawkey:61` IRI, and
-/// `include_fields: true` populated from fast `o` vocabulary keys.
-#[test]
-fn legacy_v2_real_f03_schema_rawkey_iri_and_include_fields_from_o() {
-    use tantivy::schema::{
-        BytesOptions, FAST, IndexRecordOption, STRING, Schema, TextFieldIndexing, TextOptions,
-    };
-
-    let dir = TempDir::new("real-f03-v2");
-    {
-        // Exact F03 format-2 schema from crates/sparkles-core/src/text.rs:1052-1082
-        let mut sb = Schema::builder();
-        let bytes_indexed = BytesOptions::default().set_indexed();
-        let key = sb.add_bytes_field("key", bytes_indexed.clone());
-        let s = sb.add_bytes_field("s", bytes_indexed.set_fast());
-        let p = sb.add_text_field("p", STRING | FAST);
-        let o = sb.add_bytes_field("o", BytesOptions::default().set_fast());
-        let g = sb.add_text_field("g", STRING | FAST);
-        let lang = sb.add_text_field("lang", STRING);
-        let text = sb.add_text_field(
-            "text",
-            TextOptions::default().set_indexing_options(
-                TextFieldIndexing::default()
-                    .set_tokenizer("sparkles_standard")
-                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
-            ),
-        );
-        let index = tantivy::Index::create_in_dir(dir.path(), sb.build()).unwrap();
-        index
-            .tokenizers()
-            .register("sparkles_standard", standard_analyzer());
-        let mut writer: tantivy::IndexWriter = index
-            .writer_with_num_threads(1, MIN_WRITER_HEAP_BYTES)
-            .unwrap();
-
-        // 1. Real IRI colliding with `urn:x-sparkles:rawkey:61`
-        let mut d1 = tantivy::TantivyDocument::default();
-        d1.add_bytes(key, b"k1");
-        d1.add_bytes(s, b"<urn:x-sparkles:rawkey:61");
-        d1.add_text(p, "http://www.w3.org/2000/01/rdf-schema#label");
-        d1.add_bytes(o, b"\"Alpha Quokka\xFF@en");
-        d1.add_text(g, DEFAULT_GRAPH_IRI);
-        d1.add_text(lang, "en");
-        d1.add_text(text, "Alpha Quokka");
-        writer.add_document(d1).unwrap();
-
-        // 2. Decoy with plain `s = b"a"` (0x61) — must NOT match `with_subject("urn:x-sparkles:rawkey:61")`
-        let mut d2 = tantivy::TantivyDocument::default();
-        d2.add_bytes(key, b"k2");
-        d2.add_bytes(s, b"a");
-        d2.add_text(p, "http://www.w3.org/2000/01/rdf-schema#label");
-        d2.add_bytes(o, b"\"Decoy Quokka\xFF");
-        d2.add_text(g, DEFAULT_GRAPH_IRI);
-        d2.add_text(text, "Decoy Quokka");
-        writer.add_document(d2).unwrap();
-
-        // 3. Second literal for `<urn:x-sparkles:rawkey:61` (multi-literal quad granularity)
-        let mut d3 = tantivy::TantivyDocument::default();
-        d3.add_bytes(key, b"k3");
-        d3.add_bytes(s, b"<urn:x-sparkles:rawkey:61");
-        d3.add_text(p, "http://www.w3.org/2000/01/rdf-schema#comment");
-        d3.add_bytes(o, b"\"Second Quokka Literal\xFF");
-        d3.add_text(g, DEFAULT_GRAPH_IRI);
-        d3.add_text(text, "Second Quokka Literal");
-        writer.add_document(d3).unwrap();
-
-        let mut prepared = writer.prepare_commit().unwrap();
-        prepared.set_payload(r#"{"format":2,"seq":7,"epoch":1,"config":"abc"}"#);
-        prepared.commit().unwrap();
-    }
-
-    // Open WITHOUT any `entity.meta` — pure F03 format-2 directory
-    let idx = EntityIndex::open(dir.path()).unwrap();
-    assert_eq!(idx.format_version(), LEGACY_FORMAT_VERSION_V2);
-    assert!(idx.is_read_only());
-
-    // Filtering by `urn:x-sparkles:rawkey:61` matches ONLY the real IRI's 2 quads (not decoy `b"a"`)
-    // AND `include_fields: true` recovers full original literals from fast column `o`!
-    let hits = idx
-        .search(
-            "quokka",
-            &EntitySearchOptions::new()
-                .with_subject("urn:x-sparkles:rawkey:61")
-                .with_include_fields(true),
-        )
-        .unwrap();
-    assert_eq!(hits.len(), 2);
-    assert!(
-        hits.iter()
-            .all(|h| h.id.subject == "urn:x-sparkles:rawkey:61")
-    );
-    let mut lits: Vec<String> = hits
-        .iter()
-        .flat_map(|h| h.fields.as_ref().unwrap()["text"].clone())
-        .collect();
-    lits.sort();
-    assert_eq!(lits, vec!["Alpha Quokka", "Second Quokka Literal"]);
-
-    // Streaming `include_fields: true` also decodes fast `o` cleanly
-    let mut streamed_lits = Vec::new();
-    idx.stream_matches(
-        "quokka",
-        &EntitySearchOptions::new()
-            .with_subject("urn:x-sparkles:rawkey:61")
-            .with_include_fields(true),
-        |h| {
-            streamed_lits.extend(h.fields.unwrap()["text"].clone());
-            Ok(true)
-        },
-    )
-    .unwrap();
-    streamed_lits.sort();
-    assert_eq!(streamed_lits, vec!["Alpha Quokka", "Second Quokka Literal"]);
-}
-
 /// R3 P2 #1: One-token quoted prefix (`"bro"*` or mixed-analyzer `"the bro"*` after
 /// English stop-word removal) preserves full prefix coverage past 50 terms per segment,
 /// while multi-token positional phrases retain their 50-term per-segment expansion cap.
@@ -2204,144 +1939,6 @@ fn one_token_quoted_prefix_covers_all_matches_past_50() {
         .search(r#"title:"quick bro"*"#, &EntitySearchOptions::new())
         .unwrap();
     assert_eq!(positional_hits.len(), 50);
-}
-
-/// R3 P2 #2: Canonical legacy blank node `_:b80` (`0x5f || u64_be(0x80)`) never collides
-/// with the legal IRI `<urn:x-sparkles:rawkey:5f0000000000000080>` in the same legacy v2
-/// index, while genuine non-canonical raw bytes still round-trip via `urn:x-sparkles:rawkey:...`.
-#[test]
-fn legacy_v2_rawkey_iri_does_not_collide_with_canonical_blank_node() {
-    use tantivy::schema::{
-        BytesOptions, FAST, IndexRecordOption, STRING, Schema, TextFieldIndexing, TextOptions,
-    };
-
-    let dir = TempDir::new("legacy-v2-bn80-collision");
-    let bn80 = [b'_', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
-    let bn80_iri = "urn:x-sparkles:rawkey:5f0000000000000080";
-    let non_canonical = [b'(', 0xFF, 0xFE];
-
-    {
-        let mut sb = Schema::builder();
-        let bytes_indexed = BytesOptions::default().set_indexed();
-        let key = sb.add_bytes_field("key", bytes_indexed.clone());
-        let s = sb.add_bytes_field("s", bytes_indexed.set_fast());
-        let p = sb.add_text_field("p", STRING | FAST);
-        let o = sb.add_bytes_field("o", BytesOptions::default().set_fast());
-        let g = sb.add_text_field("g", STRING | FAST);
-        let lang = sb.add_text_field("lang", STRING);
-        let text = sb.add_text_field(
-            "text",
-            TextOptions::default().set_indexing_options(
-                TextFieldIndexing::default()
-                    .set_tokenizer("sparkles_standard")
-                    .set_index_option(IndexRecordOption::WithFreqsAndPositions),
-            ),
-        );
-        let index = tantivy::Index::create_in_dir(dir.path(), sb.build()).unwrap();
-        index
-            .tokenizers()
-            .register("sparkles_standard", standard_analyzer());
-        let mut writer: tantivy::IndexWriter = index
-            .writer_with_num_threads(1, MIN_WRITER_HEAP_BYTES)
-            .unwrap();
-
-        // 1. Canonical blank node `_:b80`
-        let mut d1 = tantivy::TantivyDocument::default();
-        d1.add_bytes(key, b"k1");
-        d1.add_bytes(s, &bn80);
-        d1.add_text(p, "http://www.w3.org/2000/01/rdf-schema#label");
-        d1.add_bytes(o, b"\"Blank Node Quokka\xFF");
-        d1.add_text(g, DEFAULT_GRAPH_IRI);
-        d1.add_text(lang, "");
-        d1.add_text(text, "Blank Node Quokka");
-        writer.add_document(d1).unwrap();
-
-        // 2. Legal IRI whose hex suffix equals `bn80`
-        let mut d2 = tantivy::TantivyDocument::default();
-        d2.add_bytes(key, b"k2");
-        d2.add_bytes(s, format!("<{bn80_iri}").as_bytes());
-        d2.add_text(p, "http://www.w3.org/2000/01/rdf-schema#label");
-        d2.add_bytes(o, b"\"IRI Quokka\xFF@en");
-        d2.add_text(g, DEFAULT_GRAPH_IRI);
-        d2.add_text(lang, "en");
-        d2.add_text(text, "IRI Quokka");
-        writer.add_document(d2).unwrap();
-
-        // 3. Genuine non-canonical raw binary key
-        let mut d3 = tantivy::TantivyDocument::default();
-        d3.add_bytes(key, b"k3");
-        d3.add_bytes(s, &non_canonical);
-        d3.add_text(p, "http://www.w3.org/2000/01/rdf-schema#label");
-        d3.add_bytes(o, b"\"Raw Binary Quokka\xFF");
-        d3.add_text(g, DEFAULT_GRAPH_IRI);
-        d3.add_text(lang, "");
-        d3.add_text(text, "Raw Binary Quokka");
-        writer.add_document(d3).unwrap();
-
-        let mut prepared = writer.prepare_commit().unwrap();
-        prepared.set_payload(r#"{"format":2,"seq":1,"epoch":1,"config":"abc"}"#);
-        prepared.commit().unwrap();
-    }
-
-    let idx = EntityIndex::open(dir.path()).unwrap();
-    assert_eq!(idx.format_version(), LEGACY_FORMAT_VERSION_V2);
-
-    // Unfiltered returns all 3 distinct subjects
-    let all = idx
-        .search(
-            "quokka",
-            &EntitySearchOptions::new().with_include_fields(true),
-        )
-        .unwrap();
-    assert_eq!(all.len(), 3);
-    assert!(subjects(&all).contains(&"_:b80"));
-    assert!(subjects(&all).contains(&bn80_iri));
-    assert!(subjects(&all).contains(&"urn:x-sparkles:rawkey:28fffe"));
-
-    // Filtering by `urn:x-sparkles:rawkey:5f0000000000000080` returns ONLY the IRI, NOT `_:b80`
-    let iri_hits = idx
-        .search(
-            "quokka",
-            &EntitySearchOptions::new()
-                .with_subject(bn80_iri)
-                .with_include_fields(true),
-        )
-        .unwrap();
-    assert_eq!(subjects(&iri_hits), vec![bn80_iri]);
-    assert_eq!(
-        iri_hits[0].fields.as_ref().unwrap()["text"],
-        vec!["IRI Quokka"]
-    );
-
-    // Filtering by `_:b80` returns ONLY the blank node
-    let bn_hits = idx
-        .search(
-            "quokka",
-            &EntitySearchOptions::new()
-                .with_subject("_:b80")
-                .with_include_fields(true),
-        )
-        .unwrap();
-    assert_eq!(subjects(&bn_hits), vec!["_:b80"]);
-    assert_eq!(
-        bn_hits[0].fields.as_ref().unwrap()["text"],
-        vec!["Blank Node Quokka"]
-    );
-
-    // Filtering by non-canonical raw key returns ONLY the raw binary key
-    let raw_hits = idx
-        .search(
-            "quokka",
-            &EntitySearchOptions::new()
-                .with_subject("urn:x-sparkles:rawkey:28fffe")
-                .with_include_fields(true),
-        )
-        .unwrap();
-    assert_eq!(subjects(&raw_hits), vec!["urn:x-sparkles:rawkey:28fffe"]);
-    assert_eq!(
-        raw_hits[0].fields.as_ref().unwrap()["text"],
-        vec!["Raw Binary Quokka"]
-    );
 }
 
 /// R3 P2 #3: Stale sibling staging directories matching the exact current PID & initial

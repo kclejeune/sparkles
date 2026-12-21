@@ -481,8 +481,8 @@ impl ShaclEngine {
         let Some(mut vo) = self.cfg.validate_options(snap) else {
             return Ok(None);
         };
-        vo.cancel = o.cancel.clone();
-        vo.cancellation = o.cancellation.clone();
+        vo.cancellation =
+            crate::validate::merge_cancellation(o.cancel.as_ref(), o.cancellation.as_ref());
         vo.deadline = o.deadline;
         let (data, ids) = match other {
             Some(other) => DataGraph::new_reusing(
@@ -638,8 +638,10 @@ impl ShaclEngine {
         let tuning = *self.tuning.read();
         let controls = ValidateOptions {
             deadline: Some(deadline),
-            cancel: c.opts.cancel.clone(),
-            cancellation: c.opts.cancellation.clone(),
+            cancellation: crate::validate::merge_cancellation(
+                c.opts.cancel.as_ref(),
+                c.opts.cancellation.as_ref(),
+            ),
             ..Default::default()
         };
         let mut extra;
@@ -1011,8 +1013,10 @@ impl GuardEngine for ShaclEngine {
             && let Some(mut options) = self.cfg.validate_options(&c.view)
         {
             options.deadline = Some(deadline);
-            options.cancel = c.opts.cancel.clone();
-            options.cancellation = c.opts.cancellation.clone();
+            options.cancellation = crate::validate::merge_cancellation(
+                c.opts.cancel.as_ref(),
+                c.opts.cancellation.as_ref(),
+            );
             options.max_results = Some(ctx.limit(c.opts));
             options.parallel = false;
             let shapes = &new_loaded.as_ref().unwrap_or(loaded).shapes;

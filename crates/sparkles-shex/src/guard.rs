@@ -712,8 +712,7 @@ impl ShexEngine {
             exclude_graphs: graphs.exclude_graphs,
             timeout: None,
             deadline: o.deadline.into_iter().chain([deadline]).min(),
-            cancel: o.cancel.clone(),
-            cancellation: o.cancellation.clone(),
+            cancellation: crate::merge_cancellation(o.cancel.as_ref(), o.cancellation.as_ref()),
             only_nonconformant: true,
             // a guard never runs SERVICE
             selector_query: Some(sparkles_core::sparql::QueryOptions {

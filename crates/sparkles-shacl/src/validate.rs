@@ -42,8 +42,10 @@ pub struct ValidateOptions {
     pub timeout: Option<Duration>,
     /// Absolute bound shared with an enclosing operation, without phase renewal.
     pub deadline: Option<Instant>,
-    /// Additional cancellation sources, checked with the existing single flag.
+    /// Cancellation sources for this validation.
     pub cancellation: Option<sparkles_core::task::Cancellation>,
+    /// Legacy single-flag cancellation source; prefer [`ValidateOptions::cancellation`].
+    /// Retained until downstream callers migrate in S5.
     pub cancel: Option<Arc<AtomicBool>>,
     /// Stop with [`TooManyResults`] once the report would hold more results than this.
     pub max_results: Option<usize>,
@@ -51,12 +53,11 @@ pub struct ValidateOptions {
     /// sub-expression is one unit, and so is each node that a concatenation or a mapping
     /// appends. The nodes that a read of the data returns are not counted, so a large
     /// result is fine. A shared sub-expression counts each time it is evaluated, so a
-    /// doubling expression graph stops here and not after exhausting memory. The name
-    /// predates the accounting and the field counts units of work, not nodes. At the
+    /// doubling expression graph stops here and not after exhausting memory. At the
     /// default the ids a concatenation appends take 128 MiB, which is a floor, because
     /// the output and the appended vector are both live and each worker thread of a
     /// parallel validation can hold one.
-    pub max_expr_nodes: u64,
+    pub max_expr_work: u64,
     /// The memory budget of each SPARQL query that a constraint, a node expression or a
     /// rule runs, in bytes. `None` keeps the query engine's default.
     pub query_memory: Option<u64>,
@@ -64,8 +65,8 @@ pub struct ValidateOptions {
     pub query_memory_parent: Option<sparkles_budget::ParentHandle>,
 }
 
-/// The default of [`ValidateOptions::max_expr_nodes`].
-pub const DEFAULT_MAX_EXPR_NODES: u64 = 1 << 24;
+/// The default of [`ValidateOptions::max_expr_work`].
+pub const DEFAULT_MAX_EXPR_WORK: u64 = 1 << 24;
 
 /// A report that would hold more than [`ValidateOptions::max_results`] results.
 #[derive(Debug)]
@@ -94,7 +95,7 @@ impl Default for ValidateOptions {
             cancellation: None,
             cancel: None,
             max_results: None,
-            max_expr_nodes: DEFAULT_MAX_EXPR_NODES,
+            max_expr_work: DEFAULT_MAX_EXPR_WORK,
             query_memory: None,
             query_memory_parent: None,
         }
@@ -110,9 +111,21 @@ pub(crate) fn normalize_deadline(
     deadline.into_iter().chain(relative).min()
 }
 
+pub(crate) fn merge_cancellation(
+    cancel: Option<&Arc<AtomicBool>>,
+    cancellation: Option<&sparkles_core::task::Cancellation>,
+) -> Option<sparkles_core::task::Cancellation> {
+    let flag = cancel.map(|c| sparkles_core::task::Cancellation::from_flags([Arc::clone(c)]));
+    match (flag, cancellation) {
+        (Some(a), Some(b)) => Some(a.combine(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b.clone()),
+        (None, None) => None,
+    }
+}
+
 pub(crate) struct ValidationControls {
     pub deadline: Option<Instant>,
-    pub cancel: Option<Arc<AtomicBool>>,
     pub cancellation: Option<sparkles_core::task::Cancellation>,
 }
 
@@ -120,23 +133,15 @@ impl ValidationControls {
     fn new(opts: &ValidateOptions) -> Self {
         Self {
             deadline: normalize_deadline(opts.deadline, opts.timeout, Instant::now()),
-            cancel: opts.cancel.clone(),
-            cancellation: opts.cancellation.clone(),
+            cancellation: merge_cancellation(opts.cancel.as_ref(), opts.cancellation.as_ref()),
         }
     }
 
     pub(crate) fn active(&self) -> bool {
-        self.deadline.is_some() || self.cancel.is_some() || self.cancellation.is_some()
+        self.deadline.is_some() || self.cancellation.is_some()
     }
 
     fn check(&self) -> sparkles_core::Result<()> {
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
-        {
-            return Err(sparkles_core::Error::Cancelled);
-        }
         if let Some(cancellation) = &self.cancellation {
             cancellation.check()?;
         }
@@ -462,8 +467,8 @@ pub(crate) struct Engine<'a> {
     pub(crate) pool: Option<Arc<rayon::ThreadPool>>,
     pub controls: ValidationControls,
     pub(crate) max_results: Option<usize>,
-    /// the most nodes one node expression evaluation may work through
-    pub max_expr_nodes: u64,
+    /// the most units of work one node expression evaluation may take
+    pub max_expr_work: u64,
     /// the memory budget of each query ([`ValidateOptions::query_memory`])
     pub query_memory: Option<u64>,
     pub query_limits: Option<sparkles_core::sparql::QueryOptions>,
@@ -588,7 +593,7 @@ impl<'a> Engine<'a> {
             pool: opts.pool.clone(),
             controls,
             max_results: opts.max_results,
-            max_expr_nodes: opts.max_expr_nodes,
+            max_expr_work: opts.max_expr_work,
             query_memory: opts.query_memory,
             query_limits: None,
             query_memory_parent: opts.query_memory_parent.clone(),

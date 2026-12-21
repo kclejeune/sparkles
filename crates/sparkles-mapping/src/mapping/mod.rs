@@ -28,10 +28,9 @@ pub use model::Mapping;
 
 use oxrdf::Quad;
 use oxrdfio::{RdfFormat, RdfSerializer};
-use sparkles_core::error::{Budget, BudgetKind, Error, Result};
+use sparkles_core::error::{Error, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// `rr:defaultGraph` and its RML-Core twin: a graph map with this constant writes to the
 /// default graph.
@@ -302,8 +301,7 @@ impl Inputs {
     }
 }
 
-/// A timeout or cancellation check, called every 65,536 rows.
-pub type Check = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+pub use crate::io::Check;
 
 /// How a run reads and what it may spend.
 #[derive(Clone)]
@@ -338,30 +336,6 @@ impl Default for RunOptions {
     }
 }
 
-/// A writer that fails past a byte limit.
-struct Counting<W> {
-    inner: W,
-    n: u64,
-    limit: Option<u64>,
-}
-
-const OUTPUT_LIMIT: &str = "sparkles: mapping output limit";
-
-impl<W: Write> Write for Counting<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.n += buf.len() as u64;
-        if let Some(l) = self.limit
-            && self.n > l
-        {
-            return Err(std::io::Error::other(OUTPUT_LIMIT));
-        }
-        self.inner.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 /// Run a mapping and serialize its quads in `format`. A triples-only format gets the
 /// default graph's triples and fails on a quad in a named graph.
 pub fn write(
@@ -392,22 +366,8 @@ pub fn write(
         }
     }
     let ser = sparkles_core::io::with_prefixes(RdfSerializer::from_format(format), prefixes);
-    let mut w = ser.for_writer(Counting {
-        inner: out,
-        n: 0,
-        limit,
-    });
-    let map_io = |e: std::io::Error| -> Error {
-        if e.to_string() == OUTPUT_LIMIT {
-            Error::BudgetExceeded(Budget {
-                kind: BudgetKind::DecompressedBytes,
-                limit: limit.unwrap_or(0),
-                requested: limit.unwrap_or(0) + 1,
-            })
-        } else {
-            Error::Io(e)
-        }
-    };
+    let mut w = ser.for_writer(crate::io::Counting::new(out, limit));
+    let map_io = |e: std::io::Error| crate::io::map_output_io_error(limit, e);
     let quads = format.supports_datasets();
     let stats = run(m, inputs, opts, &mut |q: Quad| {
         if quads {
@@ -435,20 +395,8 @@ pub fn to_nquads_file(
     opts: &RunOptions,
     dir: Option<&Path>,
 ) -> Result<(tempfile::TempPath, Stats)> {
-    let mut b = tempfile::Builder::new();
-    b.prefix("sparkles-map-").suffix(".nq");
-    let f = match dir {
-        Some(d) => b.tempfile_in(d)?,
-        None => b.tempfile()?,
-    };
-    let (file, path) = f.into_parts();
-    let stats = write(
-        m,
-        inputs,
-        opts,
-        std::io::BufWriter::with_capacity(1 << 20, file),
-        RdfFormat::NQuads,
-    )?;
+    let (writer, path) = crate::io::create_temp_file("sparkles-map-", ".nq", dir)?;
+    let stats = write(m, inputs, opts, writer, RdfFormat::NQuads)?;
     Ok((path, stats))
 }
 
@@ -459,8 +407,5 @@ pub fn source(
     graph: Option<oxrdf::NamedNode>,
     name: &str,
 ) -> sparkles_core::io::Source {
-    let mut s = sparkles_core::io::Source::from_bytes(Vec::new(), RdfFormat::NQuads, graph);
-    s.data = sparkles_core::io::SourceData::File(path.to_path_buf());
-    s.name = name.to_string();
-    s
+    crate::io::rdf_source(path, RdfFormat::NQuads, graph, name)
 }

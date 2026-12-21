@@ -67,8 +67,6 @@ pub enum Fallback {
     /// a shape has a SHACL-SPARQL constraint or component whose query is not anchored at
     /// the focus node, or a node expression that reads the graph away from it
     Sparql,
-    /// retained for validation summaries written before recursive path analysis
-    Recursive,
     /// a bulk write, whose new generation renumbers terms
     Bulk,
     /// too many affected focus nodes, or a reverse traversal visited too many nodes
@@ -76,12 +74,11 @@ pub enum Fallback {
 }
 
 impl Fallback {
-    pub const ALL: [Fallback; 7] = [
+    pub const ALL: [Fallback; 6] = [
         Fallback::Baseline,
         Fallback::Shapes,
         Fallback::Subclass,
         Fallback::Sparql,
-        Fallback::Recursive,
         Fallback::Bulk,
         Fallback::Budget,
     ];
@@ -92,7 +89,6 @@ impl Fallback {
             Fallback::Shapes => "shapes",
             Fallback::Subclass => "subclass",
             Fallback::Sparql => "sparql",
-            Fallback::Recursive => "recursive",
             Fallback::Bulk => "bulk",
             Fallback::Budget => "budget",
         }

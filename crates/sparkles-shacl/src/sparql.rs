@@ -1464,7 +1464,7 @@ impl Engine<'_> {
                 self.data,
                 sparkles_core::sparql::QueryOptions {
                     deadline: self.controls.deadline,
-                    cancel: self.controls.cancel.clone(),
+                    cancel: None,
                     cancellation: self.controls.cancellation.clone(),
                     max_rows: opts.max_rows,
                     max_memory_bytes: self
@@ -1487,9 +1487,6 @@ impl Engine<'_> {
             ctx.cancellation = self.controls.cancellation.clone();
             if let Some(m) = self.query_memory {
                 ctx.mem_limit = ctx.mem_limit.min(m);
-            }
-            if let Some(c) = &self.controls.cancel {
-                ctx.cancel = c.clone();
             }
             ctx.dataset.default = Some(self.data.sel.ids(&self.data.snap)?);
             ctx

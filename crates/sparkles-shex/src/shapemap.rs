@@ -735,6 +735,7 @@ fn sparql_nodes(
     let parsed = selector_query(q).map_err(SchemaError::new)?;
     let snap = &data.snap;
     let base = opts.selector_query.clone().unwrap_or_default();
+    let cancellation = crate::merge_cancellation(opts.cancel.as_ref(), opts.cancellation.as_ref());
     let qo = sparkles_core::sparql::QueryOptions {
         timeout: None,
         deadline: base
@@ -743,8 +744,8 @@ fn sparql_nodes(
             .chain(opts.deadline)
             .chain(deadline)
             .min(),
-        cancel: opts.cancel.clone(),
-        cancellation: match (&base.cancellation, &opts.cancellation) {
+        cancel: None,
+        cancellation: match (&base.cancellation, &cancellation) {
             (Some(a), Some(b)) => Some(a.combine(b)),
             (a, b) => a.clone().or_else(|| b.clone()),
         },
@@ -831,8 +832,8 @@ pub(crate) fn output_root(
         snap.clone(),
         opts.selector_query.as_ref().unwrap_or(&DEFAULT),
         deadline.into_iter().chain(opts.deadline).chain(timed).min(),
-        opts.cancel.clone(),
-        opts.cancellation.clone(),
+        None,
+        crate::merge_cancellation(opts.cancel.as_ref(), opts.cancellation.as_ref()),
     )
 }
 
