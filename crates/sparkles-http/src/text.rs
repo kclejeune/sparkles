@@ -3,6 +3,16 @@
 use super::*;
 #[cfg(feature = "text")]
 use sparkles::store::AuxiliaryIndex;
+#[cfg(feature = "text")]
+use sparkles_runtime::settings::index::TextInput;
+
+#[cfg(feature = "text")]
+fn invalid_text(e: impl std::fmt::Display) -> ApiError {
+    err(
+        StatusCode::BAD_REQUEST,
+        format!("invalid text configuration: {e}"),
+    )
+}
 
 #[cfg(feature = "text")]
 pub(super) async fn text_status(
@@ -36,12 +46,10 @@ pub(super) async fn text_enable(
     let cfg: sparkles::text::TextConfig = if body.iter().all(u8::is_ascii_whitespace) {
         Default::default()
     } else {
-        serde_json::from_slice(&body).map_err(|e| {
-            err(
-                StatusCode::BAD_REQUEST,
-                format!("invalid text configuration: {e}"),
-            )
-        })?
+        serde_json::from_slice::<TextInput>(&body)
+            .map_err(invalid_text)?
+            .into_config()
+            .map_err(invalid_text)?
     };
     task_start_check(&st, Some("text-rebuild"), &name)?;
     let task = st.start_task("text-rebuild", &name, move |h| {
@@ -161,12 +169,11 @@ pub(super) fn text_create_option(v: &J) -> ApiResult<Option<sparkles::text::Text
     match v {
         J::Null | J::Bool(false) => Ok(None),
         J::Bool(true) => Ok(Some(Default::default())),
-        J::Object(_) => serde_json::from_value(v.clone()).map(Some).map_err(|e| {
-            err(
-                StatusCode::BAD_REQUEST,
-                format!("invalid text configuration: {e}"),
-            )
-        }),
+        J::Object(_) => serde_json::from_value::<TextInput>(v.clone())
+            .map_err(invalid_text)?
+            .into_config()
+            .map(Some)
+            .map_err(invalid_text),
         _ => Err(err(
             StatusCode::BAD_REQUEST,
             "text must be true, false or a configuration object",

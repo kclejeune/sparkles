@@ -4,6 +4,14 @@
 
 ### Wave F
 
+- The server sizes automatic caches and query memory from Linux cgroup v1
+  and v2 headroom and reports current headroom alongside startup sizing.
+- Version 1 deployments accept server limits and locks. Text administration
+  checks file versions, and the migration guide covers text, spatial and
+  named vector configurations separately.
+- OpenAPI describes `Sparkles-Write-Source` and retryable write backpressure.
+  A malformed identifier returns `400` even when the query pool is busy.
+
 - Native Graphalytics tests compare BFS, WCC, PageRank, CDLP, LCC and SSSP
   against the pinned directed and undirected examples.
 - Permissive SERVICE reads replay late-head JSON in place. Fuseki assembler

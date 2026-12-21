@@ -133,14 +133,11 @@ fn run() -> Result<ExitCode> {
     let mut cli = Cli::from_arg_matches_mut(&mut matches)
         .unwrap_or_else(|err| err.format(&mut command).exit());
     if let Some(m) = serve_matches {
-        let flags = cache_flags(&cli);
-        if let Cmd::Serve(args) = &mut cli.cmd {
-            let plan = commands::serve::plan::compile(args, &m, flags)?;
-            if args.dry_run {
-                serde_json::to_writer_pretty(std::io::stdout().lock(), &plan)?;
-                println!();
-                return Ok(ExitCode::SUCCESS);
-            }
+        let plan = commands::serve::plan::compile(&mut cli, &m)?;
+        if matches!(&cli.cmd, Cmd::Serve(args) if args.dry_run) {
+            serde_json::to_writer_pretty(std::io::stdout().lock(), &plan)?;
+            println!();
+            return Ok(ExitCode::SUCCESS);
         }
     }
     // Resolve the facade before checking branch support or selecting a handler.

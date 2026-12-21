@@ -740,6 +740,11 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+Automatic cache and pool sizing uses [startup headroom](../USAGE.md#memory-and-caches)
+under the visible v1 and v2 cgroup limits. The pool receives half the allowance
+left after caches and stays enabled at zero if the allowance is exhausted.
+Unknown capacity gives a 512 MiB sizing allowance.
+
 Algorithm SERVICE calls now share the query ledger and pool admission with ordinary
 query work. Native allocation and output leases use one admission transaction, and a
 refused increment changes neither live ownership nor the successful native peak.

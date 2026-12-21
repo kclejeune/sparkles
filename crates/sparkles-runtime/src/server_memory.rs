@@ -19,7 +19,18 @@ use std::time::{Duration, Instant};
 
 /// A set of defaults for the memory flags. A flag given on the command line overrides
 /// the profile, and the profile overrides the built-in default.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    clap::ValueEnum,
+    serde::Deserialize,
+    serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Profile {
     #[default]
     Default,
@@ -170,8 +181,12 @@ pub fn derived_table_cache_stats() -> Option<J> {
     }
 }
 
-/// Use the same mount roots, ancestors and limits as the bulk builder.
-pub use sparkles::builder::memory_capacity as available_memory;
+/// Take one startup sample so caches, transfers and the query pool share
+/// the same allowance even as the server starts allocating memory.
+pub fn available_memory() -> Option<u64> {
+    static STARTUP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *STARTUP.get_or_init(sparkles::builder::memory_headroom)
+}
 
 /// Explicit zero disables pooling. An automatically exhausted budget instead
 /// keeps an enabled zero-byte pool, so charges cannot bypass admission.
@@ -326,6 +341,9 @@ async fn admit_inner(
         && req.headers().contains_key(feed::SOURCE)
         && let Some(pool) = st.catalog.pool()
     {
+        if let Err(err) = feed::identifier(req.headers()) {
+            return err.into_response();
+        }
         let want = initial_grant(&st, pool);
         let Some(grant) = pool.try_grant_below(want, pool.capacity() / 2) else {
             pool.note_rejected();
@@ -593,7 +611,7 @@ async fn acquire_engine(
 
 /// `GET /$/server/memory`: the pool, the caches and their bytes per dataset.
 pub fn report(st: &AppState) -> J {
-    let detected = available_memory();
+    let detected = sparkles::builder::memory_capacity();
     let pool = match st.catalog.pool() {
         Some(p) => {
             let s = p.stats();
@@ -681,7 +699,8 @@ pub fn report(st: &AppState) -> J {
     };
     json!({
         "detectedMemoryBytes": detected,
-        "sizingMemoryBytes": detected.unwrap_or(FALLBACK_CAPACITY),
+        "sizingMemoryBytes": available_memory().unwrap_or(FALLBACK_CAPACITY),
+        "headroomBytes": sparkles::builder::memory_headroom(),
         "http": st.admission.transfers.report(),
         "profile": st.admission.profile.name(),
         "queryMemoryBytes": st.limits.query_memory_bytes,

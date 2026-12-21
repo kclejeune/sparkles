@@ -829,7 +829,8 @@ pub(super) fn queries(p: &mut Paths) {
             let headers = commit_headers().extra("Sparkles-Query-Version", ver_hdr);
             o = o
                 .resp_h("200", "A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked.", Some(content), headers)
-                .errors(&[400, 403, 404, 405, 408, 409, 412, 413, 415, 422, 503, 507]);
+                .errors(&[400, 403, 404, 405, 408, 409, 412, 413, 415, 422, 507])
+                .pipe(super::write_source);
         } else {
             o = o
                 .param("timeout")

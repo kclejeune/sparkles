@@ -891,6 +891,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The vector admin migration tests cover one named definition per request.
+Submitting the entire `vector.json` document returns `400` with guidance on
+selecting a definition. The active index remains available.
+
 **Delivered.** Phase 1 landed on 2026-09-30 (`9b06c89`). It added the `spk:vector`
 datatype (`urn:x-sparkles:vector`) with the §4.1 grammar, the functions `spk:cosine`,
 `spk:dot`, `spk:euclidean` and `spk:dimension`, and an exact top-k `spk:vectorSearch`

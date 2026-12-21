@@ -36,6 +36,7 @@ mod handoff;
 mod helpers;
 mod temporal;
 use helpers::*;
+mod index_admin;
 mod inline;
 mod loads;
 mod mappings;

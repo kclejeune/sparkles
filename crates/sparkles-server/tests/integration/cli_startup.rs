@@ -477,3 +477,41 @@ fn deployment_reopens_after_drain_and_excludes_a_second_writer() {
         );
     }
 }
+
+#[test]
+fn deployment_limits_reach_the_running_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("deployment.json");
+    std::fs::write(
+        &file,
+        r#"{
+        "version":1,
+        "server":{"maxRows":123,"maxUpdateBodyMb":1,"cacheMb":9,"totalQueryMemoryMb":64},
+        "datasets":[{"name":"test","storage":"memory"}],
+        "locked":["maxUpdateBodyMb"]
+    }"#,
+    )
+    .unwrap();
+    let mut s = start(
+        &dir.path().join("data"),
+        &["--deployment", file.to_str().unwrap(), "--max-rows", "456"],
+        &dir.path().join("serve.log"),
+    );
+    assert_eq!(settled(&mut s).0, 200);
+    let (_, status) = get(&format!("{}/$/server", s.base)).unwrap();
+    assert_eq!(status["limits"]["maxRows"], 456, "{status}");
+    assert_eq!(status["limits"]["maxUpdateBodyBytes"], 1 << 20);
+    let (_, memory) = get(&format!("{}/$/server/memory", s.base)).unwrap();
+    assert_eq!(memory["pool"]["capacityBytes"], 64 << 20);
+    assert_eq!(memory["caches"]["block"]["capacityBytes"], 9 << 20);
+    let oversized = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{}/test/update", s.base))
+        .header("content-type", "application/sparql-update")
+        .body(" ".repeat((1 << 20) + 1))
+        .send()
+        .unwrap();
+    assert_eq!(oversized.status(), 413);
+}

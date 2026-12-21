@@ -5622,7 +5622,9 @@ type Commit = {
 
 **Ordered observations.** A SPARQL Update client can send `Sparkles-Write-Source`
 with a source identifier of 1 to 128 ASCII letters, digits, dots, underscores, colons
-or hyphens. A repeated or malformed header returns `400`. The client sends observations
+or hyphens. Direct, dataset URL and stored updates accept the header. A repeated
+or malformed header returns `400` before feed admission, even when the pool
+cannot admit another source. The client sends observations
 in source order and waits for each receipt before sending the next observation.
 Sparkles admits one active update per source, client rate-limit identity and dataset
 branch. Different sources can share a group commit. A disconnect leaves the source
@@ -12666,11 +12668,15 @@ estimated bytes as `memory`, not the process's resident memory.
 `sparkles serve --total-query-memory-mb N` sets the pool. An explicit zero disables it.
 The automatic pool takes half the memory remaining after the configured caches.
 The small profile caps this pool at 2048 MiB. Both profiles use the smaller of
-physical memory and the visible Linux cgroup limits, or 512 MiB if both are
-unknown. An exhausted automatic allowance refuses positive charges.
+physical memory and the headroom of each visible Linux memory cgroup at
+startup, or 512 MiB if both are unknown. An exhausted automatic allowance refuses positive charges.
 
 `GET /$/server/memory` reports detected capacity in `detectedMemoryBytes` and
-the capacity used for sizing in `sizingMemoryBytes`. The pool reports
+the fixed startup allowance in `sizingMemoryBytes`. The current estimate in
+`headroomBytes` discounts the working set at each finite limit as described in
+[memory and caches](USAGE.md#memory-and-caches). The two live readings are
+`null` when capacity is unknown. A fresh reading does not resize the pool.
+The pool reports
 `retainedCapacityBytes` and `retainedReservedBytes` separately from work grants.
 These estimates can include data pinned by readers after cache eviction.
 

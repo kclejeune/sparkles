@@ -149,6 +149,26 @@ fn query_form() -> J {
     .desc("The query and, optionally, any query-string parameter of the operation.")
 }
 
+fn write_source(o: Op) -> Op {
+    o.header(
+        "Sparkles-Write-Source",
+        string().min_len(1).max_len(128).pattern("^[A-Za-z0-9._:-]+$"),
+        "For SPARQL updates, send one source identifier per request. A malformed or repeated header returns 400. Only one write per branch, principal and source may be active at a time.",
+    )
+    .resp_h(
+        "503",
+        "Service unavailable. A busy source or full feed returns code `write-backpressure` with `Retry-After: 1`. Other service and memory refusals can also return 503.",
+        Some(serde_json::json!({"application/json": {
+            "schema": sref("Error"),
+            "example": {
+                "code": "write-backpressure",
+                "error": "another write from this source is active or the observation feed is full"
+            }
+        }})),
+        headers! { "Retry-After": hdr("Seconds to wait before retrying.", int()) },
+    )
+}
+
 fn update_form() -> J {
     open_schema! {
         *"update": string(),
@@ -589,7 +609,8 @@ fn protocol(p: &mut Paths) {
             commit_headers(),
         )
         .resp("201", "A graph was created.", None)
-        .errors(&[400, 408, 412, 413, 415, 422, 503, 507]),
+        .errors(&[400, 408, 412, 413, 415, 422, 507])
+        .pipe(write_source),
     );
     for (m, id, summary) in [
         (PUT, "datasetPut", "Replace a graph or the dataset"),
@@ -678,7 +699,8 @@ fn protocol(p: &mut Paths) {
                 ("application/rdf-patch", string()),
                 ("text/rdf-patch", string()),
             ]).extra("application/rdf-patch+thrift", binary())), preview_headers.clone())
-            .errors(&[400, 401, 403, 404, 405, 408, 413, 415, 429, 501, 503])
+            .errors(&[400, 401, 403, 404, 405, 408, 413, 415, 429, 501])
+            .pipe(write_source)
             .json_inline_h("412", "Apply returns precondition-failed when the reviewed owner, branch or head differs or the selected branch was renamed before publication. A dry run that evaluates a failed precondition returns a marked report.", update_refusal("precondition-failed", [sref("Error")]), preview_headers.clone())
             .resp_h("422", "A write validation rejection or a marked dry-run report with outcome rejected.", Some(media_content([
                 ("application/json", update_refusal("rejected", [sref("Error")])),
@@ -880,6 +902,42 @@ mod tests {
                 .iter()
                 .any(|p| p["name"] == "provenance")
         );
+    }
+
+    #[test]
+    fn write_source_is_specific_to_sparql_update_posts() {
+        let mut paths = Paths::new(|_, _| Some(RouteNeed::Dataset("write")), "server-admin");
+        protocol(&mut paths);
+        admin::queries(&mut paths);
+        for path in ["/{ds}", "/{ds}/update", "/{ds}/queries/{name}"] {
+            let post = &paths.entries[path]["post"];
+            let header = post["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == "Sparkles-Write-Source")
+                .unwrap();
+            assert_eq!(header["in"], "header");
+            assert_eq!(
+                header["schema"],
+                json!({"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._:-]+$"})
+            );
+            assert!(post["responses"]["400"].is_object());
+            let busy = &post["responses"]["503"];
+            assert!(busy["headers"]["Retry-After"].is_object());
+            assert_eq!(busy["content"]["application/json"]["schema"], sref("Error"));
+            assert_eq!(
+                busy["content"]["application/json"]["example"]["code"],
+                "write-backpressure"
+            );
+        }
+        for path in ["/{ds}/upload", "/{ds}/sparql", "/{ds}/data"] {
+            assert!(
+                !paths.entries[path]
+                    .to_string()
+                    .contains("Sparkles-Write-Source")
+            );
+        }
     }
 
     #[test]

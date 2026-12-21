@@ -29,6 +29,11 @@ The recorded dates and measurements below describe their original delivery stage
 
 ## Outcome
 
+Text administration accepts unversioned configurations and checks the
+`text.json` format marker before scheduling a build. An omitted `languages`
+still selects no language analyzers. Any change requires measurements of
+stemming and rebuild costs.
+
 **Delivered.** Phase 1 landed on 2026-09-30 (`1120061`), right after durable commit
 identity, and mostly as specified. Each quad is one Tantivy 0.26.2 document, keyed by a hash
 of its terms' vocabulary keys. A planner leaf applies the graph, predicate, language and

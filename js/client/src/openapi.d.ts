@@ -14390,6 +14390,10 @@ export interface components {
                 serviceBytes: number;
                 serviceEntries: number;
             }[];
+            /** @description Physical capacity bounded by visible cgroup limits. */
+            detectedMemoryBytes?: number | null;
+            /** @description Current allowance after subtracting constrained cgroup working sets. Null if unknown. */
+            headroomBytes?: number | null;
             pool: {
                 admissionWaitSeconds?: number;
                 admitted?: number;
@@ -14405,6 +14409,8 @@ export interface components {
             profile: "default" | "small";
             /** @description The budget of one query (`--query-memory-mb`), `null` when unlimited. */
             queryMemoryBytes: number | null;
+            /** @description Startup allowance for automatic cache and pool sizing, including the fallback. */
+            sizingMemoryBytes?: number;
             spill?: {
                 /** @description The disk all queries' spill files may reserve together (`--spill-max-mb`). */
                 capacityBytes?: number;
@@ -32649,6 +32655,8 @@ export interface operations {
                 "Sparkles-Min-Commit-Wait"?: components["parameters"]["sparklesMinCommitWait"];
                 /** @description Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls). */
                 "Sparkles-Dataset-Id"?: components["parameters"]["sparklesDatasetId"];
+                /** @description For SPARQL updates, send one source identifier per request. A malformed or repeated header returns 400. Only one write per branch, principal and source may be active at a time. */
+                "Sparkles-Write-Source"?: string;
             };
             path: {
                 /** @description The dataset name. */
@@ -32739,7 +32747,23 @@ export interface operations {
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
             422: components["responses"]["Unprocessable"];
-            503: components["responses"]["Unavailable"];
+            /** @description Service unavailable. A busy source or full feed returns code `write-backpressure` with `Retry-After: 1`. Other service and memory refusals can also return 503. */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "write-backpressure",
+                     *       "error": "another write from this source is active or the observation feed is full"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
@@ -35045,6 +35069,8 @@ export interface operations {
                 "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
                 /** @description `true` runs the write as a preview. */
                 "Sparkles-Dry-Run"?: components["parameters"]["dryRunHeader"];
+                /** @description For SPARQL updates, send one source identifier per request. A malformed or repeated header returns 400. Only one write per branch, principal and source may be active at a time. */
+                "Sparkles-Write-Source"?: string;
             };
             path: {
                 /** @description The dataset name. */
@@ -35112,7 +35138,23 @@ export interface operations {
             413: components["responses"]["PayloadTooLarge"];
             415: components["responses"]["UnsupportedMediaType"];
             422: components["responses"]["Unprocessable"];
-            503: components["responses"]["Unavailable"];
+            /** @description Service unavailable. A busy source or full feed returns code `write-backpressure` with `Retry-After: 1`. Other service and memory refusals can also return 503. */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "write-backpressure",
+                     *       "error": "another write from this source is active or the observation feed is full"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
@@ -36022,6 +36064,8 @@ export interface operations {
                 "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
                 /** @description `true` runs the write as a preview. */
                 "Sparkles-Dry-Run"?: components["parameters"]["dryRunHeader"];
+                /** @description For SPARQL updates, send one source identifier per request. A malformed or repeated header returns 400. Only one write per branch, principal and source may be active at a time. */
+                "Sparkles-Write-Source"?: string;
             };
             path: {
                 /** @description The dataset name. */
@@ -36156,7 +36200,23 @@ export interface operations {
             };
             429: components["responses"]["TooManyRequests"];
             501: components["responses"]["NotImplemented"];
-            503: components["responses"]["Unavailable"];
+            /** @description Service unavailable. A busy source or full feed returns code `write-backpressure` with `Retry-After: 1`. Other service and memory refusals can also return 503. */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "code": "write-backpressure",
+                     *       "error": "another write from this source is active or the observation feed is full"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description A budget or storage error or a marked dry-run report with outcome storage-refused. */
             507: {
                 headers: {

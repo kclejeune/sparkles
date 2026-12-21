@@ -2089,10 +2089,11 @@ fn enable_text_for(st: &state::AppState, spec: &str) -> Result<()> {
     let (name, cfg) = match spec.split_once('=') {
         Some((n, path)) => (
             n,
-            serde_json::from_slice(
+            serde_json::from_slice::<settings::index::TextInput>(
                 &std::fs::read(path).with_context(|| format!("reading {path}"))?,
             )
-            .with_context(|| format!("{path}: invalid full-text configuration"))?,
+            .with_context(|| format!("{path}: invalid full-text configuration"))?
+            .into_config()?,
         ),
         None => (spec, sparkles::text::TextConfig::default()),
     };
@@ -2153,6 +2154,10 @@ fn parse_stream_timeout(text: &str) -> std::result::Result<Duration, String> {
     let seconds: f64 = text
         .parse()
         .map_err(|_| "expected positive seconds".to_owned())?;
+    stream_timeout(seconds)
+}
+
+fn stream_timeout(seconds: f64) -> std::result::Result<Duration, String> {
     if !seconds.is_finite() || seconds <= 0.0 {
         return Err("expected finite positive seconds".into());
     }

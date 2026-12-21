@@ -246,6 +246,10 @@ a one-shot input requires explicit staging.
 
 ## Deployment and operations
 
+[Versioned deployments](USAGE.md#deployment-limits) set and lock server limits.
+Automatic caches and the query pool share a startup estimate of Linux cgroup
+headroom. The [memory report](API.md#query-memory-pool) also shows the current estimate.
+
 [Readiness](operations/README.md#startup-and-shutdown) reports log replay progress
 and identifies unavailable full-text, vector and spatial indexes. Affected datasets
 continue serving ordinary RDF reads and writes.
