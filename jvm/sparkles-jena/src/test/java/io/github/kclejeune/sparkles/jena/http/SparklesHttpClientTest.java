@@ -53,6 +53,7 @@ class SparklesHttpClientTest {
     private volatile String discovery = DOC;
     private volatile String path, method, request, contentType;
     private final AtomicInteger calls = new AtomicInteger();
+    private final AtomicInteger discoveryCalls = new AtomicInteger();
     private HttpServer server;
     private SparklesHttpClient client;
 
@@ -61,6 +62,7 @@ class SparklesHttpClientTest {
         server.createContext("/prefix/", exchange -> {
             try (exchange) {
                 if (exchange.getRequestURI().getPath().equals("/prefix/$/openapi.json")) {
+                    discoveryCalls.incrementAndGet();
                     send(exchange, 200, JSON, discovery);
                     return;
                 }
@@ -108,14 +110,18 @@ class SparklesHttpClientTest {
         }
     }
 
-    @Test void unsupported_options_and_preview_send_no_operation() {
+    @Test void unsupported_options_and_preview_send_no_operation() throws Exception {
         var unsupported = new SparklesHttpClient.Options(null, SparklesHttpClient.Execution.EAGER, null, null, null);
         assertThrows(UnsupportedOperationException.class, () -> client.ask("ASK {}", unsupported));
         assertThrows(UnsupportedOperationException.class, () -> client.upload(
                 () -> { throw new AssertionError("opened unsupported upload"); }, Lang.NTRIPLES, null, false));
+        assertEquals(1, discoveryCalls.get());
         discovery = "{}";
+        client.refreshCapabilities();
+        assertEquals(2, discoveryCalls.get());
         assertThrows(UnsupportedOperationException.class, () -> client.update("CLEAR ALL"));
         assertThrows(UnsupportedOperationException.class, () -> client.preview("CLEAR ALL", 0));
+        assertEquals(2, discoveryCalls.get());
         assertThrows(IllegalArgumentException.class, () -> client.preview("CLEAR ALL", 10001));
         assertEquals(0, calls.get());
     }

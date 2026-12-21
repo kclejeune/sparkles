@@ -50,6 +50,7 @@ public final class SparklesHttpClient {
     private final String dataset;
     private final String name;
     private final String branch;
+    private volatile Capabilities cachedCapabilities;
 
     public enum Execution { AUTO, EAGER, STREAMING }
     public enum Reasoning { TRUE, FALSE, MATERIALIZED, DEMAND, AUTO }
@@ -159,10 +160,12 @@ public final class SparklesHttpClient {
         return checkType(response, expected, expected.equals(JSON));
     }
 
-    private static InputStream checkType(HttpResponse<InputStream> response, String expected, boolean allowLegacy) throws IOException {
+    private static InputStream checkType(HttpResponse<InputStream> response, String expected, boolean allowSparklesJson) throws IOException {
         String type = response.headers().firstValue("Content-Type").orElse("").split(";", 2)[0].trim();
+        // Server update and Graph Store receipts return application/x-sparkles+json when receipt=true
+        // (see crates/sparkles-http/src/commits.rs and docs/API.md).
         if (!type.equalsIgnoreCase(expected) &&
-                !(allowLegacy && type.equalsIgnoreCase("application/x-sparkles+json"))) {
+                !(allowSparklesJson && type.equalsIgnoreCase("application/x-sparkles+json"))) {
             response.body().close();
             throw new IOException("expected " + expected + ", got " + type);
         }
@@ -191,21 +194,32 @@ public final class SparklesHttpClient {
         return doc;
     }
 
-    /** Discover advertised parameters, including OpenAPI parameter references. */
+    /** Discover advertised parameters, cached per client instance. */
     public Capabilities capabilities() throws IOException, InterruptedException {
+        Capabilities cached = cachedCapabilities;
+        if (cached != null) return cached;
+        return refreshCapabilities();
+    }
+
+    /** Re-fetch `/$/openapi.json` and replace the cached capabilities for this client. */
+    public Capabilities refreshCapabilities() throws IOException, InterruptedException {
         var response = send(HttpRequest.newBuilder(URI.create(root + "/$/openapi.json"))
                 .header("Cache-Control", "no-store"), JSON);
+        Capabilities discovered;
         if (response.statusCode() == 404 || response.statusCode() == 405) {
             response.body().close();
-            return new Capabilities(Set.of(), Set.of(), Set.of(), false, false, false, false);
+            discovered = new Capabilities(Set.of(), Set.of(), Set.of(), false, false, false, false);
+        } else {
+            JsonObject doc = json(checked(response, JSON));
+            Set<String> reasoning = new HashSet<>(), execution = new HashSet<>();
+            Set<String> options = parameters(doc, Routes.queryPost, reasoning, execution);
+            JsonElement media = object(doc, "paths", Routes.update.path, "post", "requestBody", "content").get(PREVIEW);
+            discovered = new Capabilities(options, Set.copyOf(reasoning), Set.copyOf(execution),
+                    media != null && media.isJsonObject(), receipts(doc, Routes.update),
+                    receipts(doc, Routes.gspPost), receipts(doc, Routes.gspPut));
         }
-        JsonObject doc = json(checked(response, JSON));
-        Set<String> reasoning = new HashSet<>(), execution = new HashSet<>();
-        Set<String> options = parameters(doc, Routes.queryPost, reasoning, execution);
-        JsonElement media = object(doc, "paths", Routes.update.path, "post", "requestBody", "content").get(PREVIEW);
-        return new Capabilities(options, Set.copyOf(reasoning), Set.copyOf(execution),
-                media != null && media.isJsonObject(), receipts(doc, Routes.update),
-                receipts(doc, Routes.gspPost), receipts(doc, Routes.gspPut));
+        cachedCapabilities = discovered;
+        return discovered;
     }
 
     private static boolean receipts(JsonObject doc, Routes route) throws IOException {

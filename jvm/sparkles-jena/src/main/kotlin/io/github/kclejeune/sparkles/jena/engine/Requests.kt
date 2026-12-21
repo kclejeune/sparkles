@@ -67,12 +67,24 @@ private fun Context.long(s: Symbol): Long? = when (val v = get<Any>(s)) {
     else -> v.toString().trim().toLongOrNull()
 }
 
-/** The overall timeout of `ARQ.queryTimeout` in milliseconds, as a backstop to Jena's own. */
+private const val TIMEOUT_BACKSTOP_SLACK_MS = 1000L
+
+private fun Context.positiveLimit(s: Symbol): ULong? {
+    val value = long(s) ?: return null
+    require(value > 0) { "${s.symbol} must be positive, not $value" }
+    return value.toULong()
+}
+
+/**
+ * The overall timeout of `ARQ.queryTimeout` in milliseconds, as a backstop to Jena's own.
+ * Adding [TIMEOUT_BACKSTOP_SLACK_MS] lets Jena's cancel timer fire first before the native
+ * deadline cuts off the request (clamped to avoid `Long` overflow).
+ */
 private fun timeoutMs(context: Context): Long? = when (val v = context.get<Any>(ARQ.queryTimeout)) {
     null -> null
     is Number -> v.toLong()
     else -> v.toString().split(',').lastOrNull()?.trim()?.toLongOrNull()
-}?.takeIf { it > 0 }?.let { it + 1000 }
+}?.takeIf { it > 0 }?.let { minOf(it, Long.MAX_VALUE - TIMEOUT_BACKSTOP_SLACK_MS) + TIMEOUT_BACKSTOP_SLACK_MS }
 
 /** The engine's options for a query or update on `dsg` in `context`. */
 internal fun requestOptions(dsg: DatasetGraphSparkles, context: Context, input: Binding?): QueryOpts {
@@ -88,9 +100,9 @@ internal fun requestOptions(dsg: DatasetGraphSparkles, context: Context, input: 
         includeInferred = if (context.isDefined(Sparkles.INCLUDE_INFERRED)) context.isTrue(Sparkles.INCLUDE_INFERRED) else null,
         inference = context.get<InferenceOverrides>(Sparkles.INFERENCE)?.bytes(),
         timeoutMs = timeoutMs(context)?.toULong(),
-        maxRows = context.long(Sparkles.MAX_ROWS)?.toULong(),
-        maxMemoryBytes = context.long(Sparkles.MAX_MEMORY_BYTES)?.toULong(),
-        maxRowsProduced = context.long(Sparkles.MAX_ROWS_PRODUCED)?.toULong(),
+        maxRows = context.positiveLimit(Sparkles.MAX_ROWS),
+        maxMemoryBytes = context.positiveLimit(Sparkles.MAX_MEMORY_BYTES),
+        maxRowsProduced = context.positiveLimit(Sparkles.MAX_ROWS_PRODUCED),
         allowService = !context.isFalse(ARQ.httpServiceAllowed),
         allowPrivateNetwork = dsg.options.outboundPolicy == SparklesOutbound.OPEN,
         bindingNames = names,
