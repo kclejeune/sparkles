@@ -212,7 +212,7 @@ pub fn pool_capacity(
     )
 }
 
-fn configured_cache_bytes(caches: &CacheSizes, derived_tables: u64) -> u64 {
+fn cache_tiers(caches: &CacheSizes, derived_tables: u64) -> [u64; 5] {
     [
         caches.blocks,
         caches.results,
@@ -220,8 +220,27 @@ fn configured_cache_bytes(caches: &CacheSizes, derived_tables: u64) -> u64 {
         caches.history,
         derived_tables,
     ]
-    .into_iter()
-    .fold(0u64, u64::saturating_add)
+}
+
+/// Shared retained allowance for the caches and one generation of each index.
+/// Preview supplies the resolved budgets before the process-wide caches exist.
+pub fn checked_retained_capacity(
+    caches: &CacheSizes,
+    derived_tables: u64,
+    vector: u64,
+    geo: u64,
+) -> anyhow::Result<u64> {
+    cache_tiers(caches, derived_tables)
+        .into_iter()
+        .chain([vector, if cfg!(feature = "geo") { geo } else { 0 }])
+        .try_fold(0u64, u64::checked_add)
+        .ok_or_else(|| anyhow::anyhow!("combined retained capacity overflows"))
+}
+
+fn configured_cache_bytes(caches: &CacheSizes, derived_tables: u64) -> u64 {
+    cache_tiers(caches, derived_tables)
+        .into_iter()
+        .fold(0u64, u64::saturating_add)
 }
 
 fn pool_capacity_for_memory(available: u64, caches: &CacheSizes, derived_tables: u64) -> u64 {

@@ -868,6 +868,8 @@ of each visible Linux cgroup ancestor. It resolves mount roots through
 On v1 it checks the memory controller and its hierarchical limit. At each
 finite limit Sparkles subtracts usage less reclaimable inactive file pages.
 It uses `inactive_file` on v2 and prefers `total_inactive_file` on v1.
+For an inherited v1 `hierarchical_memory_limit`, only the visible group's
+`memory.usage_in_bytes` contributes to the working set.
 Missing usage leaves the limit intact. A missing inactive count gives no credit.
 Unlimited groups impose no bound. Without either capacity source the server
 assumes 512 MiB. Explicit cache sizes take priority

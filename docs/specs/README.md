@@ -108,7 +108,7 @@ every later extension or compatibility goal is built.
 |---|---|---|
 | [A01](A01-shared-entity-representation/README.md) | Versioned entity profiles, cross-domain fixtures, offline replay and managed integration over C25, C27, C26 and F22 records. | implemented |
 | [CI](CI-commit-identity.md) | Durable dataset IDs, gap-free commit sequences, commit receipts, `/$/commits`, `sparkles log`, change digests, ETags and the change feed. | implemented (Phases 1–3) |
-| [C01](C01-observability-and-budgets.md) | Request IDs, access logs, readiness, degraded derived-index status, WAL replay progress, metrics parity, OpenTelemetry, budgets and disconnect cancellation. Container headroom (1735) and streaming observability (467) remain open. | implemented in part |
+| [C01](C01-observability-and-budgets.md) | Sparkles supports request IDs, access logs, readiness, derived-index health, WAL replay progress, metrics, OpenTelemetry, budgets, disconnect cancellation and container headroom. Wave G covers further diagnostics (1735) and streaming observability (467). | implemented in part |
 | [C02](C02-schema-discovery.md) | Server-computed dataset schema at `GET /$/schema/{ds}` with VoID exports, SHACL constraints, class profiles, commit diffs, drafted shapes, CLI and UI browser. | implemented |
 | [C03](C03-graphql/README.md) | Read-only GraphQL endpoint per dataset with `@rdf`-mapped schemas drafted from shapes or data, compiled to batched SPARQL under caller views and budgets. | implemented in part (Phase 1) |
 | [C05](C05-tabular-imports.md) | CSV and TSV imports using default mappings, W3C CSVW metadata or Tarql-style CONSTRUCT templates in `sparkles load`, `sparkles csv` and HTTP uploads. | implemented |

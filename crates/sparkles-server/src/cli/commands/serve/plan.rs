@@ -72,6 +72,7 @@ struct Server {
     idle_unload: Option<u32>,
     #[cfg(feature = "backup")]
     backup_max_tasks: Option<usize>,
+    #[cfg(feature = "reasoning")]
     reason_threads: Option<usize>,
     reason_max_inferred: Option<usize>,
     metrics_max_datasets: Option<usize>,
@@ -530,6 +531,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     limit!("idleUnload", a.idle_unload);
     #[cfg(feature = "backup")]
     limit!("backupMaxTasks", a.backup_max_tasks);
+    #[cfg(feature = "reasoning")]
     limit!("reasonThreads", a.reason_threads);
     limit!("reasonMaxInferred", a.reason_max_inferred);
     limit!("metricsMaxDatasets", a.metrics_max_datasets);
@@ -795,15 +797,32 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     #[cfg(feature = "fmt")]
     ensure!(a.format_timeout > 0., "--format-timeout must be positive");
     ensure!(a.view_pass_timeout > 0., "invalid --view-pass-timeout");
+    // Declared prefixes count against the resolved limit during preview and
+    // every later settings reload, including when a deployment overrides it.
+    settings::prefixes::set_max(cli.max_prefixes);
     let files = validate_files(a, generated_auth)?;
     let watch = watch_config_enabled(a.watch_config, a.no_watch_config, !files.is_empty());
     let caches = server_memory::cache_sizes(&flags);
+    let derived_tables = server_memory::derived_table_cache_bytes(&flags);
     let pool = server_memory::pool_capacity(
         a.total_query_memory_mb,
         flags.memory_profile,
         &caches,
-        server_memory::derived_table_cache_bytes(&flags),
+        derived_tables,
     );
+    if let Some(work) = pool {
+        let retained = server_memory::checked_retained_capacity(
+            &caches,
+            derived_tables,
+            cli.vector_memory_mb << 20,
+            a.geo_mb << 20,
+        )?;
+        // QueryPool::with_retained_capacity also checks the final sum.
+        ensure!(
+            work.checked_add(retained).is_some(),
+            "combined work and retained capacity overflows"
+        );
+    }
     let mut references = BTreeMap::new();
     for (key, file) in [
         ("settings", &a.settings),
@@ -930,6 +949,63 @@ mod tests {
         let over = plan(&["--deployment", path, "--max-rows", "7", "--max-tasks", "4"]).unwrap();
         assert_eq!(over["server"]["maxTasks"], 4);
         assert_eq!(over["provenance"]["maxTasks"], "flag");
+    }
+
+    #[test]
+    fn deployment_checks_retained_and_total_pool_capacity() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("deployment.json");
+        let args = ["--deployment", input.to_str().unwrap()];
+        let half = 1_u64 << 43; // 2^63 bytes in MiB.
+        for (server, message) in [
+            (json!({"cacheMb": half, "resultCacheMb": half}), "retained"),
+            (json!({"cacheMb": half, "vectorMemoryMb": half}), "retained"),
+            #[cfg(feature = "geo")]
+            (json!({"cacheMb": half, "geoMb": half}), "retained"),
+            #[cfg(feature = "reasoning")]
+            (
+                json!({"cacheMb": half, "derivedTableCacheMb": half}),
+                "retained",
+            ),
+            (
+                json!({"cacheMb": half, "totalQueryMemoryMb": half}),
+                "combined",
+            ),
+        ] {
+            std::fs::write(&input, json!({"version":1,"server":server}).to_string()).unwrap();
+            let error = plan(&args).unwrap_err().to_string();
+            assert!(
+                error.contains(message) && error.contains("overflow"),
+                "{error}"
+            );
+        }
+        // An explicit zero disables the pool, so startup has no retained allowance.
+        std::fs::write(
+            &input,
+            json!({"version":1,"server":{
+                "cacheMb":half, "resultCacheMb":half, "totalQueryMemoryMb":0
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(plan(&args).unwrap()["memory"]["poolBytes"].is_null());
+    }
+
+    #[test]
+    fn deployment_reason_threads_requires_reasoning() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("deployment.json");
+        std::fs::write(&input, r#"{"version":1,"server":{"reasonThreads":3}}"#).unwrap();
+        let result = plan(&["--deployment", input.to_str().unwrap()]);
+        #[cfg(feature = "reasoning")]
+        assert_eq!(result.unwrap()["server"]["reasonThreads"], 3);
+        #[cfg(not(feature = "reasoning"))]
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("invalid deployment")
+        );
     }
 
     #[test]

@@ -334,10 +334,10 @@ pub struct ServeArgs {
     pub max_ontology_triples: usize,
     /// Estimated memory that all queries and updates may hold together, in MiB: the
     /// query memory pool. A request waits for a share of it before it runs, and a
-    /// query whose state outgrows what is left fails with `503`. The default is
-    /// half of the memory available to the process (its cgroup limit or the physical
-    /// memory) less the caches, and at least 256 MiB; `small` sets 2048. 0 turns the
-    /// pool off.
+    /// query whose state outgrows what is left fails with `503`. The default is half
+    /// the memory left after caches, based on physical RAM and cgroup headroom at
+    /// startup. The `small` profile caps this at 2048 MiB. An automatic size of zero
+    /// keeps admission checks active. An explicit 0 turns the pool off.
     #[arg(long, help_heading = "Memory and spill")]
     pub total_query_memory_mb: Option<u64>,
     /// Whether streamed sorts, groupings, DISTINCT and joins that outgrow their memory

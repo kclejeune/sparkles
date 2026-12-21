@@ -40,7 +40,9 @@ fail validation.
 
 The following optional fields belong to `server` in version 1. The
 [serve options](../docs/USAGE.md#serve-options) give the units, defaults and
-zero values. A build without a feature rejects fields specific to that feature.
+zero values. A build without reasoning rejects `reasonThreads` and
+`derivedTableCacheMb`. The formatting limits require formatting support and
+`backupMaxTasks` requires backup support.
 
 - Deadlines include `timeout`, `updateTimeout`, `maxTimeout`, `streamIdleTimeout`,
   `streamTransferTimeout`, `shutdownGrace` and `queryAdmissionWait`.
