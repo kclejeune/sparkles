@@ -334,10 +334,10 @@ pub struct ServeArgs {
     pub max_ontology_triples: usize,
     /// Estimated memory that all queries and updates may hold together, in MiB: the
     /// query memory pool. A request waits for a share of it before it runs, and a
-    /// query whose state outgrows what is left fails with `503`. The default is
-    /// half of the memory available to the process (its cgroup limit or the physical
-    /// memory) less the caches, and at least 256 MiB; `small` sets 2048. 0 turns the
-    /// pool off.
+    /// query whose state outgrows what is left fails with `503`. The default is half
+    /// the memory left after caches, based on physical RAM and cgroup headroom at
+    /// startup. The `small` profile caps this at 2048 MiB. An automatic size of zero
+    /// keeps admission checks active. An explicit 0 turns the pool off.
     #[arg(long, help_heading = "Memory and spill")]
     pub total_query_memory_mb: Option<u64>,
     /// Whether streamed sorts, groupings, DISTINCT and joins that outgrow their memory
@@ -2089,10 +2089,11 @@ fn enable_text_for(st: &state::AppState, spec: &str) -> Result<()> {
     let (name, cfg) = match spec.split_once('=') {
         Some((n, path)) => (
             n,
-            serde_json::from_slice(
+            serde_json::from_slice::<settings::index::TextInput>(
                 &std::fs::read(path).with_context(|| format!("reading {path}"))?,
             )
-            .with_context(|| format!("{path}: invalid full-text configuration"))?,
+            .with_context(|| format!("{path}: invalid full-text configuration"))?
+            .into_config()?,
         ),
         None => (spec, sparkles::text::TextConfig::default()),
     };
@@ -2153,6 +2154,10 @@ fn parse_stream_timeout(text: &str) -> std::result::Result<Duration, String> {
     let seconds: f64 = text
         .parse()
         .map_err(|_| "expected positive seconds".to_owned())?;
+    stream_timeout(seconds)
+}
+
+fn stream_timeout(seconds: f64) -> std::result::Result<Duration, String> {
     if !seconds.is_finite() || seconds <= 0.0 {
         return Err("expected finite positive seconds".into());
     }

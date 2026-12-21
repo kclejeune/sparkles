@@ -54,15 +54,8 @@ impl Feeds {
     }
 }
 
-/// Take at most half the pool's initial grants for concurrently executing feed writes,
-/// allowing one writer even on a pool sized for a single request. The pool still checks
-/// actual growth and all ordinary query and update limits apply.
-pub fn admit(
-    st: &AppState,
-    ds: &crate::state::Dataset,
-    principal: &crate::auth::Principal,
-    headers: &HeaderMap,
-) -> ApiResult<Option<Permit>> {
+/// Check before both pool and per-source admission, including when full.
+pub(super) fn identifier(headers: &HeaderMap) -> ApiResult<Option<&str>> {
     let mut values = headers.get_all(SOURCE).iter();
     let Some(source) = values.next() else {
         return Ok(None);
@@ -78,13 +71,28 @@ pub fn admit(
             "Sparkles-Write-Source must be a single identifier of 1 to 128 ASCII letters, digits, dots, underscores, colons or hyphens",
         ));
     }
+    Ok(Some(std::str::from_utf8(source).expect("ASCII")))
+}
+
+/// Take at most half the pool's initial grants for concurrently executing feed writes,
+/// allowing one writer even on a pool sized for a single request. The pool still checks
+/// actual growth and all ordinary query and update limits apply.
+pub fn admit(
+    st: &AppState,
+    ds: &crate::state::Dataset,
+    principal: &crate::auth::Principal,
+    headers: &HeaderMap,
+) -> ApiResult<Option<Permit>> {
+    let Some(source) = identifier(headers)? else {
+        return Ok(None);
+    };
     let limit = st.catalog.pool().map_or(MAX_ACTIVE, |pool| {
         (pool.capacity() / initial_grant(st, pool).max(1) / 2).clamp(1, MAX_ACTIVE as u64) as usize
     });
     let key = Key {
         branch: ds.store.branch_id(),
         principal: principal.rate_key(),
-        source: std::str::from_utf8(source).expect("ASCII").to_owned(),
+        source: source.to_owned(),
     };
     st.admission.feeds.enter(key, limit).map(Some)
 }

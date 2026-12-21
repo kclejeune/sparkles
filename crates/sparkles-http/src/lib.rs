@@ -83,6 +83,7 @@ mod ontology {
     pub(super) use self::summary as entity;
     pub(super) use self::summary as hierarchy;
     pub(super) use self::summary as individuals;
+    pub(super) use self::summary as iri_policy;
     pub(super) use self::summary as kept_classification;
     pub(super) use self::summary as parse;
     pub(super) use self::summary as remove_entity;

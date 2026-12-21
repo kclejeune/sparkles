@@ -100,8 +100,7 @@ query screens including large predicates and short WatDiv `F`/`C` queries).
 Verify the packages and server images that deployments install across the six
 remaining workstreams. Close language-binding and MCP parity,
 large Graphalytics runs, strict SERVICE streaming, Fuseki assembly, history and
-mapping gaps, RDFS reads, import policy,
-container memory headroom and v1 API compatibility checks. Publish candidate
+mapping gaps, RDFS reads, import policy and v1 API compatibility checks. Publish candidate
 packages and images, restore multiple datasets with branches, pinned evidence,
 paused jobs, search indexes and changed permissions alongside Demos 2.1 and 2.4
 and embedded startup checks, then finalize the release documentation.

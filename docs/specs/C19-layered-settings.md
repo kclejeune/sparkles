@@ -571,6 +571,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The version 1 deployment document resolves server limits and locks at startup.
+The [deployment plan](../../deploy/README.md#server-limits) and the running
+server share one compiler. Reloading `--settings` leaves those limits in place.
+
 The whole-setting lock `queryReasoning` protects the policy the library stores in
 `query-reasoning.json`. An entry in `defaults.locked` or `datasets.NAME.locked` prevents
 the server from changing the policy. Repeating the same policy at startup or over

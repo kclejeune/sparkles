@@ -477,3 +477,99 @@ fn deployment_reopens_after_drain_and_excludes_a_second_writer() {
         );
     }
 }
+
+#[test]
+fn deployment_prefix_limits_match_dry_run_and_startup() {
+    for (limit, count, allowed) in [(2000, 1001, true), (1, 2, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let settings = dir.path().join("settings.json");
+        let file = dir.path().join("deployment.json");
+        let log = dir.path().join("serve.log");
+        let prefixes: serde_json::Map<_, _> = (0..count)
+            .map(|i| {
+                (
+                    format!("custom{i}"),
+                    J::from(format!("https://example.org/{i}/")),
+                )
+            })
+            .collect();
+        std::fs::write(
+            &settings,
+            serde_json::json!({"defaults":{"prefixes":prefixes}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "version":1, "server":{"data":data, "settings":settings, "maxPrefixes":limit},
+                "datasets":[{"name":"test", "storage":"memory"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args = ["--deployment", file.to_str().unwrap()];
+        let dry = common::serve()
+            .args(args)
+            .arg("--dry-run")
+            .output()
+            .unwrap();
+        let message = String::from_utf8_lossy(&dry.stderr);
+        assert_eq!(dry.status.success(), allowed, "{limit}: {message}");
+        assert!(!data.exists());
+        if allowed {
+            let plan: J = serde_json::from_slice(&dry.stdout).unwrap();
+            assert_eq!(plan["server"]["maxPrefixes"], limit);
+            let mut s = start(&data, &args, &log);
+            assert_eq!(settled(&mut s).0, 200);
+        } else {
+            assert!(message.contains("invalid settings"), "{message}");
+            let child = common::ServerProcess::spawn(
+                common::serve().args(args),
+                std::fs::File::create(&log).unwrap(),
+            );
+            assert!(!child.wait_for_exit(Duration::from_secs(10), &log).success());
+            let message = std::fs::read_to_string(&log).unwrap();
+            assert!(message.contains("invalid settings"), "{message}");
+            assert!(!data.exists());
+        }
+    }
+}
+
+#[test]
+fn deployment_limits_reach_the_running_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("deployment.json");
+    std::fs::write(
+        &file,
+        r#"{
+        "version":1,
+        "server":{"maxRows":123,"maxUpdateBodyMb":1,"cacheMb":9,"totalQueryMemoryMb":64},
+        "datasets":[{"name":"test","storage":"memory"}],
+        "locked":["maxUpdateBodyMb"]
+    }"#,
+    )
+    .unwrap();
+    let mut s = start(
+        &dir.path().join("data"),
+        &["--deployment", file.to_str().unwrap(), "--max-rows", "456"],
+        &dir.path().join("serve.log"),
+    );
+    assert_eq!(settled(&mut s).0, 200);
+    let (_, status) = get(&format!("{}/$/server", s.base)).unwrap();
+    assert_eq!(status["limits"]["maxRows"], 456, "{status}");
+    assert_eq!(status["limits"]["maxUpdateBodyBytes"], 1 << 20);
+    let (_, memory) = get(&format!("{}/$/server/memory", s.base)).unwrap();
+    assert_eq!(memory["pool"]["capacityBytes"], 64 << 20);
+    assert_eq!(memory["caches"]["block"]["capacityBytes"], 9 << 20);
+    let oversized = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{}/test/update", s.base))
+        .header("content-type", "application/sparql-update")
+        .body(" ".repeat((1 << 20) + 1))
+        .send()
+        .unwrap();
+    assert_eq!(oversized.status(), 413);
+}

@@ -615,6 +615,11 @@ No code from another project is copied.
 
 ## Outcome
 
+OpenAPI describes the optional `Sparkles-Write-Source` identifier on direct,
+dataset URL and stored SPARQL updates. The server rejects malformed identifiers
+with `400` before reserving feed capacity. A full feed or overlapping source
+returns `503` with `write-backpressure` and `Retry-After: 1`.
+
 For item 847, every permutation holds a segment directory, including an empty
 permutation. The whole-column reference decoder builds one entry per block
 from the test writer's metadata. A stored permutation still requires its

@@ -814,20 +814,21 @@ pub struct AppStateBuilder {
 fn catalog_options(store: &StoreOptions, work: Option<u64>) -> Result<sparkles::CatalogOptions> {
     let mut options: sparkles::CatalogOptions = store.clone().into();
     if let Some(work) = work {
-        let retained = [
-            store.cache_bytes,
-            store.result_cache_bytes,
-            store.service_cache_bytes,
-            store.history_cache_bytes,
-            #[cfg(feature = "geo")]
-            store.geo_budget_bytes,
+        #[cfg(feature = "reasoning")]
+        let derived_tables = sparkles_reasoner::tables::capacity();
+        #[cfg(not(feature = "reasoning"))]
+        let derived_tables = 0;
+        let retained = crate::server_memory::checked_retained_capacity(
+            &sparkles::store::caches::CacheSizes {
+                blocks: store.cache_bytes,
+                results: store.result_cache_bytes,
+                service: store.service_cache_bytes,
+                history: store.history_cache_bytes,
+            },
+            derived_tables,
             sparkles::vector::budget(),
-            #[cfg(feature = "reasoning")]
-            sparkles_reasoner::tables::capacity(),
-        ]
-        .into_iter()
-        .try_fold(0u64, u64::checked_add)
-        .ok_or_else(|| anyhow::anyhow!("combined retained capacity overflows"))?;
+            store.geo_budget_bytes,
+        )?;
         options.dataset.pool = Some(sparkles::sparql::pool::QueryPool::with_retained_capacity(
             work, retained,
         )?);

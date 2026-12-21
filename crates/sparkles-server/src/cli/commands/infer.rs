@@ -1892,6 +1892,7 @@ ex:c ex:sameTown ex:d .
         assert!(!blocked.exists());
     }
 
+    #[cfg(feature = "reasoning")]
     #[test]
     fn cli_profile_auto_persists_reroutes_on_bare_rerun_and_keeps_query_default_independent() {
         let dir = tempfile::tempdir().unwrap();
@@ -2016,6 +2017,7 @@ ex:c ex:sameTown ex:d .
         assert_eq!(qsetting.requested_profile.as_deref(), Some("auto"));
     }
 
+    #[cfg(feature = "reasoning")]
     #[test]
     fn bare_cli_rerun_preserves_persisted_promotion_ceiling() {
         #[derive(clap::Parser)]

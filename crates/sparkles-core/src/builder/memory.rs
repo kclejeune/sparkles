@@ -88,6 +88,16 @@ impl BuildPlan {
 
 /// Physical memory limited by the tightest visible v1 or v2 ancestor.
 pub fn capacity() -> Option<u64> {
+    detect(false)
+}
+
+/// Server sizing also discounts the working set of each constrained ancestor.
+/// Bulk builds keep their capacity-based plan, independent of transient usage.
+pub fn headroom() -> Option<u64> {
+    detect(true)
+}
+
+fn detect(account_usage: bool) -> Option<u64> {
     #[cfg(target_os = "macos")]
     let physical = {
         let mut bytes = 0u64;
@@ -115,11 +125,20 @@ pub fn capacity() -> Option<u64> {
             .ok()?
             .checked_mul(1024)
     });
-    let limit = std::fs::read("/proc/self/cgroup").ok().and_then(|cg| {
-        cgroup_limit(
+    detect_with(physical, account_usage, |path| std::fs::read(path).ok())
+}
+
+fn detect_with(
+    physical: Option<u64>,
+    account_usage: bool,
+    read: impl Fn(&Path) -> Option<Vec<u8>>,
+) -> Option<u64> {
+    let limit = read(Path::new("/proc/self/cgroup")).and_then(|cg| {
+        cgroup_bound(
             &cg,
-            std::fs::read("/proc/self/mountinfo").ok().as_deref(),
-            |p| std::fs::read_to_string(p).ok(),
+            read(Path::new("/proc/self/mountinfo")).as_deref(),
+            account_usage,
+            |p| String::from_utf8(read(p)?).ok(),
         )
     });
     physical.into_iter().chain(limit).min()
@@ -154,9 +173,10 @@ fn has_memory(controllers: &[u8]) -> bool {
 
 // Resolve mount roots before walking ancestors. A namespace can expose an
 // ancestor as /.. without exposing the intermediate path to the process.
-fn cgroup_limit(
+fn cgroup_bound(
     cg: &[u8],
     mounts: Option<&[u8]>,
+    account_usage: bool,
     read: impl Fn(&Path) -> Option<String>,
 ) -> Option<u64> {
     let mut unified = None;
@@ -190,10 +210,10 @@ fn cgroup_limit(
             continue;
         };
         let mut fs = line[sep + 3..].split(|&b| b == b' ');
-        let (group, files) = match (fs.next(), unified, legacy) {
-            (Some(b"cgroup2"), Some(group), _) => (group, ["memory.max", "memory.high"]),
+        let (group, v2) = match (fs.next(), unified, legacy) {
+            (Some(b"cgroup2"), Some(group), _) => (group, true),
             (Some(b"cgroup"), _, Some(group)) if fs.nth(1).is_some_and(has_memory) => {
-                (group, ["memory.limit_in_bytes", "memory.stat"])
+                (group, false)
             }
             _ => continue,
         };
@@ -213,33 +233,62 @@ fn cgroup_limit(
         };
         for ancestor in suffix.ancestors() {
             let base = mount.join(ancestor);
-            for file in files {
-                let Some(contents) = read(&base.join(file)) else {
-                    continue;
-                };
+            let number = |file: &str| read(&base.join(file))?.trim().parse::<u64>().ok();
+            let stats = if v2 {
+                None
+            } else {
+                read(&base.join("memory.stat"))
+            };
+            let bounds = if v2 {
+                [number("memory.max"), number("memory.high")]
+            } else {
                 // A v1 mount may hide a tighter ancestor above its root.
-                let value = if file == "memory.stat" {
-                    contents.lines().find_map(|line| {
-                        let mut fields = line.split_ascii_whitespace();
-                        if fields.next()? == "hierarchical_memory_limit" {
-                            fields.next()
-                        } else {
-                            None
-                        }
-                    })
+                [
+                    number("memory.limit_in_bytes"),
+                    stat(stats.as_deref(), "hierarchical_memory_limit"),
+                ]
+            };
+            // The unlimited v1 value is LONG_MAX rounded down to a page.
+            let Some(mut bound) = bounds
+                .into_iter()
+                .flatten()
+                .filter(|&n| n < (1 << 63) - 65536)
+                .min()
+            else {
+                continue;
+            };
+            if account_usage
+                && let Some(usage) = number(if v2 {
+                    "memory.current"
                 } else {
-                    Some(contents.trim())
+                    "memory.usage_in_bytes"
+                })
+            {
+                // Usage includes descendants. On v1 prefer the corresponding
+                // hierarchical count and fall back to local reclaimable pages.
+                let inactive = if v2 {
+                    stat(read(&base.join("memory.stat")).as_deref(), "inactive_file")
+                } else {
+                    stat(stats.as_deref(), "total_inactive_file")
+                        .or_else(|| stat(stats.as_deref(), "inactive_file"))
                 };
-                // The unlimited v1 value is LONG_MAX rounded down to a page.
-                if let Some(n) = value.and_then(|s| s.parse::<u64>().ok())
-                    && n < (1 << 63) - 65536
-                {
-                    limit = Some(limit.map_or(n, |old: u64| old.min(n)));
-                }
+                bound = bound.saturating_sub(usage.saturating_sub(inactive.unwrap_or(0)));
             }
+            limit = Some(limit.map_or(bound, |old: u64| old.min(bound)));
         }
     }
     limit
+}
+
+fn stat(stats: Option<&str>, name: &str) -> Option<u64> {
+    stats?.lines().find_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next()? == name {
+            fields.next()?.parse().ok()
+        } else {
+            None
+        }
+    })
 }
 
 /// Credit shared by independently growing buffers in one phase. A lease
@@ -285,6 +334,94 @@ pub(super) fn refused(e: sparkles_budget::ParentRefused) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cgroup_limit(
+        cg: &[u8],
+        mounts: Option<&[u8]>,
+        read: impl Fn(&Path) -> Option<String>,
+    ) -> Option<u64> {
+        cgroup_bound(cg, mounts, false, read)
+    }
+
+    #[test]
+    fn v2_headroom_uses_each_ancestors_own_working_set() {
+        let read = |path: &Path| {
+            Some(
+                match path.to_str()? {
+                    "/proc/self/cgroup" => "0::/tenant x/job\n",
+                    "/proc/self/mountinfo" => {
+                        "malformed\n1 2 3 /tenant\\040x /cg\\040v2 rw shared:1 - cgroup2 none rw\n"
+                    }
+                    "/cg v2/job/memory.max" => "512",
+                    "/cg v2/job/memory.current" => "100",
+                    "/cg v2/memory.max" => "max",
+                    "/cg v2/memory.high" => "900",
+                    "/cg v2/memory.current" => "850",
+                    "/cg v2/memory.stat" => {
+                        "active_file 800\ntotal_inactive_file 666\ninactive_file 150\n"
+                    }
+                    _ => return None,
+                }
+                .as_bytes()
+                .to_vec(),
+            )
+        };
+        assert_eq!(detect_with(Some(4096), false, read), Some(512));
+        assert_eq!(detect_with(Some(4096), true, read), Some(200));
+        assert_eq!(detect_with(Some(128), true, read), Some(128));
+    }
+
+    #[test]
+    fn v1_headroom_uses_hierarchical_limit_and_total_inactive_file() {
+        for (stats, usage, expected) in [
+            ("inactive_file 10\ntotal_inactive_file 60", "80", 80),
+            ("inactive_file 10", "80", 30),
+            ("inactive_file bad", "80", 20),
+            ("inactive_file 120", "90", 100),
+            ("", "110", 0),
+            ("", "missing", 100),
+        ] {
+            let room = cgroup_bound(
+                b"4:memory,cpu:/pod/x",
+                Some(b"1 2 3 /pod /m rw - cgroup none rw,memory,cpu"),
+                true,
+                |path| match path.to_str()? {
+                    "/m/x/memory.limit_in_bytes" => Some("9223372036854771712".into()),
+                    "/m/x/memory.usage_in_bytes" => Some(usage.into()),
+                    "/m/x/memory.stat" => Some(format!("hierarchical_memory_limit 100\n{stats}")),
+                    _ => None,
+                },
+            );
+            assert_eq!(room, Some(expected), "{stats}");
+        }
+    }
+
+    #[test]
+    fn absent_or_unlimited_controllers_leave_host_capacity_intact() {
+        for limit in [
+            None,
+            Some("max"),
+            Some("invalid"),
+            Some("-1"),
+            Some("9223372036854771712"),
+        ] {
+            let read = |path: &Path| {
+                Some(
+                    match path.to_str()? {
+                        "/proc/self/cgroup" => "0::/x\n1:memory:/x",
+                        "/sys/fs/cgroup/x/memory.max"
+                        | "/sys/fs/cgroup/memory/x/memory.limit_in_bytes" => limit?,
+                        _ => return None,
+                    }
+                    .as_bytes()
+                    .to_vec(),
+                )
+            };
+            assert_eq!(detect_with(Some(100), true, read), Some(100));
+            assert_eq!(detect_with(None, true, read), None);
+        }
+        assert_eq!(detect_with(Some(100), true, |_| None), Some(100));
+    }
 
     #[test]
     fn process_capacity_keeps_raw_names_and_does_not_follow_a_sibling_mount() {

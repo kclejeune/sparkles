@@ -123,6 +123,9 @@ fn server_memory(put: &mut dyn FnMut(&str, J)) {
     let cache_use = obj_schema! { *"capacityBytes": int(), *"bytes": int(), *"entries": int() };
     put_obj! { put, "ServerMemory", "The query memory pool and the caches the datasets share, with each dataset's bytes in them.", "budgets" => {
         *"profile": string_enum(&["default", "small"]),
+        "detectedMemoryBytes": nullable("integer") => "Physical capacity bounded by visible cgroup limits.",
+        "sizingMemoryBytes": int() => "Startup allowance for automatic cache and pool sizing, including the fallback.",
+        "headroomBytes": nullable("integer") => "Current allowance after subtracting constrained cgroup working sets. Null if unknown.",
         *"queryMemoryBytes": nullable("integer") => "The budget of one query (`--query-memory-mb`), `null` when unlimited.",
         *"pool": obj_schema! {
             *"enabled": boolean(),

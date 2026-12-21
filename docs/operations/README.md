@@ -56,6 +56,11 @@ Manage [model providers and budgets](../API.md#server-settings) with `sparkles s
 
 ### Memory and resource limits
 
+Check the [deployment limits](../USAGE.md#deployment-limits) with `serve --dry-run`.
+On `/$/server/memory`, `sizingMemoryBytes` gives the startup estimate and
+`headroomBytes` gives the current allowance. After `503 write-backpressure`,
+wait for the interval in `Retry-After` before retrying the same observation.
+
 Inspect startup limits, `GET /$/server/memory`, and `sparkles_query_pool_*`. [Memory profiles](../USAGE.md#memory-and-caches) set per-consumer defaults (overridable by flags) rather than capping total RSS.
 
 | Symptom | Check |

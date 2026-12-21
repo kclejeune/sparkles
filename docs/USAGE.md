@@ -461,6 +461,38 @@ Help omits the tuning flags `--default-execution`, `--request-cpus`,
 - [Rate limits and proxies](#rate-limits-and-proxies) · [Outbound requests and remote caches](#outbound-requests-and-remote-caches) · [Process caches and warm-up](#process-caches-and-warm-up) · [Imports and external resources](#imports-and-external-resources)
 - [Storage engine settings](#storage-engine-settings) · [Inference limits](#inference-limits)
 
+#### Deployment limits
+
+`sparkles serve --deployment deployment.json --dry-run` checks the same version 1
+JSON document that startup reads. The plan reports the effective limits under
+`server`, their sources under `provenance` and the computed cache and pool sizes
+under `memory`. Starting without `--dry-run` applies them. Changes to the
+deployment file take effect on restart. The separate `--settings` file retains
+its existing reload and runtime override rules.
+
+```json
+{
+  "version": 1,
+  "server": {
+    "maxRows": 5000000,
+    "maxUpdateBodyMb": 32,
+    "streamIdleTimeout": 15,
+    "memoryProfile": "small",
+    "queryMemoryMb": 512,
+    "totalQueryMemoryMb": 1024,
+    "maxTasks": 2
+  },
+  "locked": ["maxUpdateBodyMb"]
+}
+```
+
+The names follow the flags in camel case. Durations are in seconds and memory
+and disk sizes are in MiB. Zero has the same meaning as on the command line.
+An explicit flag takes precedence over an environment value, then the deployment
+value, then the default. A locked field needs a declared value and rejects a
+conflicting override. An unknown field or unsupported version stops startup.
+The [deployment reference](../deploy/README.md#server-limits) lists the fields.
+
 #### Listening and browser access
 
 | Flag | Default | Meaning |
@@ -829,10 +861,18 @@ more, and a smaller cache costs speed when the working set no longer fits. Use `
 when memory matters more than the last bit of speed, and read the resolved values in the
 log line that `serve` writes at start.
 
-Both profiles size automatic caches together within a quarter of physical memory
-or the tightest visible Linux cgroup limit, whichever is smaller. Sparkles checks
-ancestors and includes the v2 pressure threshold `memory.high`. If neither source
-reports capacity, the server assumes 512 MiB. Explicit cache sizes take priority
+Both profiles size automatic caches together within a quarter of the startup
+allowance. Sparkles takes the smaller of physical RAM and the remaining memory
+of each visible Linux cgroup ancestor. It resolves mount roots through
+`/proc/self/mountinfo` and checks both `memory.max` and `memory.high` on v2.
+On v1 it checks the memory controller and its hierarchical limit. At each
+finite limit Sparkles subtracts usage less reclaimable inactive file pages.
+It uses `inactive_file` on v2 and prefers `total_inactive_file` on v1.
+For an inherited v1 `hierarchical_memory_limit`, only the visible group's
+`memory.usage_in_bytes` contributes to the working set.
+Missing usage leaves the limit intact. A missing inactive count gives no credit.
+Unlimited groups impose no bound. Without either capacity source the server
+assumes 512 MiB. Explicit cache sizes take priority
 and can exceed the automatic allowance. The remaining caches shrink in proportion
 to their profile sizes, rounded down to whole MiB. A cache can shrink to zero.
 
@@ -1384,6 +1424,23 @@ default, and `index text` from `--text-dicts` or `$SPARKLES_TEXT_DICTS`. The
 that open a dataset whose index uses a dictionary read `$SPARKLES_TEXT_DICTS`. The
 server keeps each compiled dictionary it uses in memory. A store whose installed
 dictionary has changed rebuilds its text index with the new one when it opens.
+
+#### Migrating index configurations to the admin API
+
+A text or spatial `PUT` returns `202` and a build task. Check the task before
+using the index. A configuration version the server cannot read returns `400`
+before it starts a build. Existing files remain in place.
+
+- `PUT /$/text/{ds}` accepts an unversioned object or a `text.json` object
+  with `format` equal to 1. Omitting `languages` leaves language stemming off.
+  A change to this default requires measurements of stemming and rebuild costs.
+- `PUT /$/geo/{ds}` accepts `formatVersion` 1. An old `geo.json` without
+  `wgs84` keeps that option off on disk. Send `"wgs84": false` explicitly to
+  preserve that behaviour because a new request defaults to true.
+- `PUT /$/vector/{ds}/{name}` takes one definition from the `indexes` map in
+  `vector.json`. Send each entry under its own name. Sending the whole file
+  returns `400`. Creation returns `201` and replacement returns `200`. Both
+  responses include `index` and `task`.
 
 ### Build a vector index
 

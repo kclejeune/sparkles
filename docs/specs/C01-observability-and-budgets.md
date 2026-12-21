@@ -894,6 +894,12 @@ adoption entry existed in the former central provenance registry.
 
 ## Outcome
 
+The server uses the bulk loader's mount and ancestor resolution for Linux
+cgroup v1 and v2. Automatic sizing takes one startup sample of the tightest
+remaining allowance after reclaimable file pages. The memory report also
+samples live headroom. The [Wave G follow-ups](../ROADMAP-DETAILS.md#deferred-tail-phases-of-narrowed-v1-umbrellas)
+retain the remaining runtime diagnostics.
+
 **Executor extension.** [X05](X05-streaming-query-execution.md) specifies cursor-owned
 batches and state, cumulative limits across batches, and reporting at response
 completion. Its Phases 1, 2 and 4 shipped, and Phase 3 shipped without disk spill, so the

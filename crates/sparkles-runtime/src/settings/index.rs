@@ -103,3 +103,20 @@ fn source(
         }
     })
 }
+
+/// Accept the existing bare admin object and a versioned text.json. Check
+/// the file marker before an enable task can replace the active configuration.
+#[derive(Deserialize)]
+pub struct TextInput {
+    #[serde(default)]
+    format: Value,
+    #[serde(flatten)]
+    config: sparkles::text::TextConfig,
+}
+
+impl TextInput {
+    pub fn into_config(self) -> sparkles::error::Result<sparkles::text::TextConfig> {
+        sparkles::formats::check_settings("text.json", &serde_json::json!({"format":self.format}))?;
+        Ok(self.config)
+    }
+}

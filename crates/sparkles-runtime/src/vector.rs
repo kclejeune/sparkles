@@ -141,7 +141,7 @@ async fn create(
     let request: VectorIndexRequest = serde_json::from_slice(&body).map_err(|e| {
         err(
             StatusCode::BAD_REQUEST,
-            format!("invalid vector index configuration: {e}"),
+            format!("invalid vector index configuration: {e}. Send one index definition from vector.json indexes, with its name in the URL"),
         )
     })?;
     let dimension = match request.dimension {

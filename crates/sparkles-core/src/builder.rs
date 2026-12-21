@@ -32,7 +32,7 @@ mod labels;
 mod lines;
 mod memory;
 #[doc(hidden)]
-pub use memory::capacity as memory_capacity;
+pub use memory::{capacity as memory_capacity, headroom as memory_headroom};
 pub mod quad_runs;
 mod runs;
 pub(crate) mod stats_collector;

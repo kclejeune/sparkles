@@ -31,6 +31,73 @@ struct Server {
     readiness: Option<Readiness>,
     query_memory_mb: Option<u64>,
     total_query_memory_mb: Option<u64>,
+    max_timeout: Option<f64>,
+    update_timeout: Option<f64>,
+    query_admission_wait: Option<f64>,
+    classify_memory_mb: Option<u64>,
+    max_ontology_triples: Option<usize>,
+    max_rows: Option<usize>,
+    max_rows_produced: Option<u64>,
+    max_query_body_mb: Option<u64>,
+    max_update_body_mb: Option<u64>,
+    max_admin_body_mb: Option<u64>,
+    max_upload_mb: Option<u64>,
+    max_decompressed_mb: Option<u64>,
+    max_result_mb: Option<u64>,
+    max_export_mb: Option<u64>,
+    max_live_queries: Option<usize>,
+    max_live_queries_per_principal: Option<usize>,
+    view_threads: Option<std::num::NonZeroUsize>,
+    view_pass_timeout: Option<f64>,
+    reason_max_derived: Option<usize>,
+    geo_op_vertices: Option<u64>,
+    schema_max_entries: Option<usize>,
+    #[cfg(feature = "fmt")]
+    format_max_mb: Option<u64>,
+    #[cfg(feature = "fmt")]
+    format_memory_mb: Option<u64>,
+    #[cfg(feature = "fmt")]
+    format_timeout: Option<f64>,
+    spill_max_mb: Option<u64>,
+    query_spill_mb: Option<u64>,
+    views_memory: Option<u64>,
+    reason_cache_triples: Option<usize>,
+    geo_mb: Option<u64>,
+    min_free_disk_mb: Option<u64>,
+    max_mem_dataset_mb: Option<u64>,
+    max_dataset_mb: Option<u64>,
+    max_tasks: Option<usize>,
+    max_clones: Option<usize>,
+    open_threads: Option<u32>,
+    idle_unload: Option<u32>,
+    #[cfg(feature = "backup")]
+    backup_max_tasks: Option<usize>,
+    #[cfg(feature = "reasoning")]
+    reason_threads: Option<usize>,
+    reason_max_inferred: Option<usize>,
+    metrics_max_datasets: Option<usize>,
+    memory_profile: Option<server_memory::Profile>,
+    cache_mb: Option<u64>,
+    result_cache_mb: Option<u64>,
+    service_cache_mb: Option<u64>,
+    history_cache_mb: Option<u64>,
+    #[cfg(feature = "reasoning")]
+    derived_table_cache_mb: Option<u64>,
+    service_cache_disk_mb: Option<u64>,
+    vector_memory_mb: Option<u64>,
+    algo_threads: Option<usize>,
+    algo_max_threads_per_call: Option<usize>,
+    algo_cache_mb: Option<u64>,
+    algo_exact_betweenness_max: Option<usize>,
+    history_max_generations: Option<usize>,
+    change_log_mb: Option<u64>,
+    max_snapshots: Option<usize>,
+    max_branches: Option<usize>,
+    max_branch_depth: Option<usize>,
+    max_prefixes: Option<usize>,
+    pattern_memory_mb: Option<usize>,
+    stream_idle_timeout: Option<f64>,
+    stream_transfer_timeout: Option<f64>,
     settings: Option<PathBuf>,
     auth_config: Option<PathBuf>,
     backup_config: Option<PathBuf>,
@@ -192,7 +259,8 @@ fn datasets(
                     };
                     match kind {
                         "text" => {
-                            serde_json::from_value::<sparkles::text::TextConfig>(read()?)?;
+                            serde_json::from_value::<settings::index::TextInput>(read()?)?
+                                .into_config()?;
                         }
                         "geo" => {
                             serde_json::from_value::<sparkles::geo::GeoConfig>(read()?)?
@@ -320,11 +388,10 @@ fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
 
 /// Resolve once before initializing telemetry, opening a store or generating files.
 /// Clap retains the distinction between a default and an explicit equal value.
-pub(crate) fn compile(
-    a: &mut ServeArgs,
-    m: &clap::ArgMatches,
-    flags: server_memory::CacheFlags,
-) -> Result<Value> {
+pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Value> {
+    let crate::Cmd::Serve(a) = &mut cli.cmd else {
+        unreachable!("deployment plans apply only to serve")
+    };
     let deployment = match &a.deployment {
         Some(path) => serde_json::from_slice::<Deployment>(&std::fs::read(path)?).map_err(|e| {
             anyhow::anyhow!(
@@ -397,6 +464,134 @@ pub(crate) fn compile(
         "total_query_memory_mb",
         a.total_query_memory_mb,
         s.total_query_memory_mb.map(Some)
+    );
+    // Global limits must reach store_opts as well as the dry-run report.
+    // Use the same typed slots, source tracking and locks as the original fields.
+    let mut limits = serde_json::Map::new();
+    macro_rules! limit {
+        ($key:literal, $target:ident.$field:ident) => {{
+            layer!(
+                $key,
+                stringify!($field),
+                $target.$field,
+                s.$field.map(Into::into)
+            );
+            let value = json!($target.$field);
+            if $key.ends_with("Mb") || $key == "viewsMemory" {
+                ensure!(
+                    value.as_u64().is_none_or(|n| n <= u64::MAX >> 20),
+                    "{} overflows bytes",
+                    $key
+                );
+            }
+            limits.insert($key.into(), value);
+        }};
+    }
+    limit!("maxTimeout", a.max_timeout);
+    limit!("updateTimeout", a.update_timeout);
+    limit!("queryAdmissionWait", a.query_admission_wait);
+    limit!("classifyMemoryMb", a.classify_memory_mb);
+    limit!("maxOntologyTriples", a.max_ontology_triples);
+    limit!("maxRows", a.max_rows);
+    limit!("maxRowsProduced", a.max_rows_produced);
+    limit!("maxQueryBodyMb", a.max_query_body_mb);
+    limit!("maxUpdateBodyMb", a.max_update_body_mb);
+    limit!("maxAdminBodyMb", a.max_admin_body_mb);
+    limit!("maxUploadMb", a.max_upload_mb);
+    limit!("maxDecompressedMb", a.max_decompressed_mb);
+    limit!("maxResultMb", a.max_result_mb);
+    limit!("maxExportMb", a.max_export_mb);
+    limit!("maxLiveQueries", a.max_live_queries);
+    limit!(
+        "maxLiveQueriesPerPrincipal",
+        a.max_live_queries_per_principal
+    );
+    limit!("viewThreads", a.view_threads);
+    limit!("viewPassTimeout", a.view_pass_timeout);
+    limit!("reasonMaxDerived", a.reason_max_derived);
+    limit!("geoOpVertices", a.geo_op_vertices);
+    limit!("schemaMaxEntries", a.schema_max_entries);
+    #[cfg(feature = "fmt")]
+    limit!("formatMaxMb", a.format_max_mb);
+    #[cfg(feature = "fmt")]
+    limit!("formatMemoryMb", a.format_memory_mb);
+    #[cfg(feature = "fmt")]
+    limit!("formatTimeout", a.format_timeout);
+    limit!("spillMaxMb", a.spill_max_mb);
+    limit!("querySpillMb", a.query_spill_mb);
+    limit!("viewsMemory", a.views_memory);
+    limit!("reasonCacheTriples", a.reason_cache_triples);
+    limit!("geoMb", a.geo_mb);
+    limit!("minFreeDiskMb", a.min_free_disk_mb);
+    limit!("maxMemDatasetMb", a.max_mem_dataset_mb);
+    limit!("maxDatasetMb", a.max_dataset_mb);
+    limit!("maxTasks", a.max_tasks);
+    limit!("maxClones", a.max_clones);
+    limit!("openThreads", a.open_threads);
+    limit!("idleUnload", a.idle_unload);
+    #[cfg(feature = "backup")]
+    limit!("backupMaxTasks", a.backup_max_tasks);
+    #[cfg(feature = "reasoning")]
+    limit!("reasonThreads", a.reason_threads);
+    limit!("reasonMaxInferred", a.reason_max_inferred);
+    limit!("metricsMaxDatasets", a.metrics_max_datasets);
+    limit!("memoryProfile", cli.memory_profile);
+    limit!("cacheMb", cli.cache_mb);
+    limit!("resultCacheMb", cli.result_cache_mb);
+    limit!("serviceCacheMb", cli.service_cache_mb);
+    limit!("historyCacheMb", cli.history_cache_mb);
+    #[cfg(feature = "reasoning")]
+    limit!("derivedTableCacheMb", cli.derived_table_cache_mb);
+    limit!("serviceCacheDiskMb", cli.service_cache_disk_mb);
+    limit!("vectorMemoryMb", cli.vector_memory_mb);
+    limit!("algoThreads", cli.algo_threads);
+    limit!("algoMaxThreadsPerCall", cli.algo_max_threads_per_call);
+    limit!("algoCacheMb", cli.algo_cache_mb);
+    limit!("algoExactBetweennessMax", cli.algo_exact_betweenness_max);
+    limit!("historyMaxGenerations", cli.history_max_generations);
+    limit!("changeLogMb", cli.change_log_mb);
+    limit!("maxSnapshots", cli.max_snapshots);
+    limit!("maxBranches", cli.max_branches);
+    limit!("maxBranchDepth", cli.max_branch_depth);
+    limit!("maxPrefixes", cli.max_prefixes);
+    limit!("patternMemoryMb", cli.pattern_memory_mb);
+    let stream = |seconds: f64| stream_timeout(seconds).map_err(anyhow::Error::msg);
+    layer!(
+        "streamIdleTimeout",
+        "stream_idle_timeout",
+        a.stream_idle_timeout,
+        s.stream_idle_timeout
+            .map(stream)
+            .transpose()
+            .context("invalid streamIdleTimeout")?
+    );
+    layer!(
+        "streamTransferTimeout",
+        "stream_transfer_timeout",
+        a.stream_transfer_timeout,
+        s.stream_transfer_timeout
+            .map(stream)
+            .transpose()
+            .context("invalid streamTransferTimeout")?
+            .map(Some)
+    );
+    limits.insert(
+        "streamIdleTimeout".into(),
+        json!(a.stream_idle_timeout.as_secs_f64()),
+    );
+    limits.insert(
+        "streamTransferTimeout".into(),
+        json!(a.stream_transfer_timeout.map(|d| d.as_secs_f64())),
+    );
+    ensure!(
+        a.classify_memory_mb != Some(0),
+        "classifyMemoryMb must be positive"
+    );
+    ensure!(a.open_threads != Some(0), "openThreads must be positive");
+    ensure!(a.idle_unload != Some(0), "idleUnload must be positive");
+    ensure!(
+        a.spill_max_mb != Some(0) || a.spill == Some(SpillMode::Off),
+        "--spill-max-mb must be positive"
     );
     layer!("settings", "settings", a.settings, s.settings.map(Some));
     layer!(
@@ -502,7 +697,10 @@ pub(crate) fn compile(
             a.timeout = f.timeout;
             provenance.insert("timeout", "fuseki");
         }
-        a.update_timeout = a.update_timeout.or(f.update_timeout);
+        if a.update_timeout.is_none() && f.update_timeout.is_some() {
+            a.update_timeout = f.update_timeout;
+            provenance.insert("updateTimeout", "fuseki");
+        }
         if f.read_only && !a.read_only {
             ensure!(
                 !deployment.locked.contains("readOnly"),
@@ -518,6 +716,14 @@ pub(crate) fn compile(
         }
         a.prepared = Some(converted);
     }
+    limits.insert(
+        "updateTimeout".into(),
+        json!(a.update_timeout.unwrap_or(0.)),
+    );
+    let flags = crate::cli::common::cache_flags(cli);
+    let crate::Cmd::Serve(a) = &cli.cmd else {
+        unreachable!()
+    };
     let datasets = datasets(a, a.prepared.as_ref())?;
     ensure!(!a.host.is_empty(), "empty host");
     exposure::check(
@@ -591,15 +797,32 @@ pub(crate) fn compile(
     #[cfg(feature = "fmt")]
     ensure!(a.format_timeout > 0., "--format-timeout must be positive");
     ensure!(a.view_pass_timeout > 0., "invalid --view-pass-timeout");
+    // Declared prefixes count against the resolved limit during preview and
+    // every later settings reload, including when a deployment overrides it.
+    settings::prefixes::set_max(cli.max_prefixes);
     let files = validate_files(a, generated_auth)?;
     let watch = watch_config_enabled(a.watch_config, a.no_watch_config, !files.is_empty());
     let caches = server_memory::cache_sizes(&flags);
+    let derived_tables = server_memory::derived_table_cache_bytes(&flags);
     let pool = server_memory::pool_capacity(
         a.total_query_memory_mb,
         flags.memory_profile,
         &caches,
-        server_memory::derived_table_cache_bytes(&flags),
+        derived_tables,
     );
+    if let Some(work) = pool {
+        let retained = server_memory::checked_retained_capacity(
+            &caches,
+            derived_tables,
+            cli.vector_memory_mb << 20,
+            a.geo_mb << 20,
+        )?;
+        // QueryPool::with_retained_capacity also checks the final sum.
+        ensure!(
+            work.checked_add(retained).is_some(),
+            "combined work and retained capacity overflows"
+        );
+    }
     let mut references = BTreeMap::new();
     for (key, file) in [
         ("settings", &a.settings),
@@ -631,7 +854,7 @@ pub(crate) fn compile(
             overrides.insert(key, v);
         }
     }
-    Ok(json!({
+    let mut plan = json!({
         "version": 1,
         "server": {
             "host": a.host, "port": a.port, "data": a.data, "unixSocket": a.unix_socket,
@@ -649,7 +872,9 @@ pub(crate) fn compile(
         },
         "skipped": ["bind listeners", "acquire catalog and store locks", "open registered datasets",
             "validate stored data", "resolve runtime secrets"]
-    }))
+    });
+    plan["server"].as_object_mut().unwrap().extend(limits);
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -677,11 +902,137 @@ mod tests {
         let serve = m.subcommand_matches("serve").unwrap();
         check_watch_flags(serve).map_err(anyhow::Error::msg)?;
         let mut cli = crate::Cli::from_arg_matches(&m)?;
-        let flags = crate::cli::common::cache_flags(&cli);
-        let crate::Cmd::Serve(ref mut a) = cli.cmd else {
-            unreachable!()
-        };
-        compile(a, serve, flags)
+        compile(&mut cli, serve)
+    }
+
+    #[test]
+    fn deployment_limits_are_optional_typed_and_lockable() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("deployment.json");
+        let path = input.to_str().unwrap();
+        let args = ["--deployment", path];
+        std::fs::write(&input, r#"{"version":1}"#).unwrap();
+        assert_eq!(plan(&args).unwrap(), plan(&[]).unwrap());
+        let limits = json!({
+            "maxRows": 7, "maxRowsProduced": 0, "maxResultMb": 5,
+            "maxUpdateBodyMb": 6, "maxUploadMb": 9, "maxDecompressedMb": 11,
+            "classifyMemoryMb": 22, "maxOntologyTriples": 13,
+            "maxDatasetMb": 8, "maxMemDatasetMb": 12, "minFreeDiskMb": 0,
+            "maxTasks": 3, "maxClones": 1, "openThreads": 2,
+            "querySpillMb": 33, "spillMaxMb": 45, "queryAdmissionWait": 0.25,
+            "streamIdleTimeout": 0.5, "streamTransferTimeout": 8.0,
+            "updateTimeout": 1.5, "maxTimeout": 22.0, "cacheMb": 9,
+            "vectorMemoryMb": 7, "geoMb": 8, "maxLiveQueries": 3, "memoryProfile":"small"
+        });
+        std::fs::write(
+            &input,
+            json!({"version":1,"server":limits,
+            "locked":["maxRows","cacheMb"]})
+            .to_string(),
+        )
+        .unwrap();
+        let resolved = plan(&args).unwrap();
+        for (k, v) in limits.as_object().unwrap() {
+            assert_eq!(resolved["server"][k], *v, "{k}");
+            assert_eq!(resolved["provenance"][k], "deployment", "{k}");
+        }
+        assert_eq!(resolved["memory"]["blockCacheBytes"], 9 << 20);
+        assert_eq!(resolved["memory"]["queryMemoryMb"], 1024);
+        for flag in ["--max-rows", "--cache-mb"] {
+            assert!(
+                plan(&["--deployment", path, flag, "2"])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("locked")
+            );
+        }
+        let over = plan(&["--deployment", path, "--max-rows", "7", "--max-tasks", "4"]).unwrap();
+        assert_eq!(over["server"]["maxTasks"], 4);
+        assert_eq!(over["provenance"]["maxTasks"], "flag");
+    }
+
+    #[test]
+    fn deployment_checks_retained_and_total_pool_capacity() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("deployment.json");
+        let args = ["--deployment", input.to_str().unwrap()];
+        let half = 1_u64 << 43; // 2^63 bytes in MiB.
+        for (server, message) in [
+            (json!({"cacheMb": half, "resultCacheMb": half}), "retained"),
+            (json!({"cacheMb": half, "vectorMemoryMb": half}), "retained"),
+            #[cfg(feature = "geo")]
+            (json!({"cacheMb": half, "geoMb": half}), "retained"),
+            #[cfg(feature = "reasoning")]
+            (
+                json!({"cacheMb": half, "derivedTableCacheMb": half}),
+                "retained",
+            ),
+            (
+                json!({"cacheMb": half, "totalQueryMemoryMb": half}),
+                "combined",
+            ),
+        ] {
+            std::fs::write(&input, json!({"version":1,"server":server}).to_string()).unwrap();
+            let error = plan(&args).unwrap_err().to_string();
+            assert!(
+                error.contains(message) && error.contains("overflow"),
+                "{error}"
+            );
+        }
+        // An explicit zero disables the pool, so startup has no retained allowance.
+        std::fs::write(
+            &input,
+            json!({"version":1,"server":{
+                "cacheMb":half, "resultCacheMb":half, "totalQueryMemoryMb":0
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(plan(&args).unwrap()["memory"]["poolBytes"].is_null());
+    }
+
+    #[test]
+    fn deployment_reason_threads_requires_reasoning() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("deployment.json");
+        std::fs::write(&input, r#"{"version":1,"server":{"reasonThreads":3}}"#).unwrap();
+        let result = plan(&["--deployment", input.to_str().unwrap()]);
+        #[cfg(feature = "reasoning")]
+        assert_eq!(result.unwrap()["server"]["reasonThreads"], 3);
+        #[cfg(not(feature = "reasoning"))]
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("invalid deployment")
+        );
+    }
+
+    #[test]
+    fn deployment_refuses_bad_limits_before_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("deployment.json");
+        for invalid in [
+            json!({"maxRows":-1}),
+            json!({"maxRow":2}),
+            json!({"maxTasks":1.5}),
+            json!({"maxDatasetMb":1_u64<<44}),
+            json!({"streamTransferTimeout":0}),
+            json!({"streamIdleTimeout":-1}),
+            json!({"openThreads":0}),
+            json!({"idleUnload":0}),
+            json!({"classifyMemoryMb":0}),
+            json!({"viewThreads":0}),
+            json!({"spillMaxMb":0}),
+            json!({"queryAdmissionWait":-0.1}),
+            json!({"updateTimeout":1e30}),
+        ] {
+            std::fs::write(&input, json!({"version":1,"server":invalid}).to_string()).unwrap();
+            assert!(
+                plan(&["--deployment", input.to_str().unwrap()]).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
@@ -760,10 +1111,16 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let file = root.path().join("test.json");
             let path = file.to_str().unwrap();
-            std::fs::write(&file, r#"{"version":1,"server":{"port":3100}}"#).unwrap();
+            std::fs::write(
+                &file,
+                r#"{"version":1,"server":{"port":3100,"streamIdleTimeout":7}}"#,
+            )
+            .unwrap();
             let p = plan(&["--deployment", path]).unwrap();
             assert_eq!(p["server"]["port"], 3200);
             assert_eq!(p["provenance"]["port"], "environment");
+            assert_eq!(p["provenance"]["streamIdleTimeout"], "environment");
+            assert_eq!(p["server"]["streamIdleTimeout"], 3.5);
             assert_eq!(p["memory"]["overrides"], json!({}));
             std::fs::write(
                 &file,
@@ -788,6 +1145,7 @@ mod tests {
             .arg("deployment_environment_and_flags_respect_locks")
             .env(CHILD, "1")
             .env("SPARKLES_PORT", "3200")
+            .env("SPARKLES_STREAM_IDLE_TIMEOUT", "3.5")
             .status()
             .unwrap();
         assert!(status.success());

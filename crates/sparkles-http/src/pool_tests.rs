@@ -159,6 +159,14 @@ async fn server_memory_lists_the_caches_per_dataset() {
     let (status, _, body) = get(&s.app, "/$/server/memory").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let j: J = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        j["sizingMemoryBytes"],
+        sparkles_runtime::server_memory::available_memory().unwrap_or(512 * MB)
+    );
+    assert!(j.get("headroomBytes").is_some());
+    if let Some(capacity) = j["detectedMemoryBytes"].as_u64() {
+        assert!(j["headroomBytes"].as_u64().unwrap() <= capacity);
+    }
     assert_eq!(j["pool"]["enabled"], true);
     assert_eq!(j["pool"]["capacityBytes"], 256 * MB);
     assert_eq!(j["caches"]["shared"], true);
@@ -974,4 +982,38 @@ async fn feed_admission_leaves_the_rest_of_the_pool_for_readers() {
     assert_eq!(get(&s.app, Q).await.0, StatusCode::OK);
     drop(busy);
     assert_eq!(pool(&s).granted(), 0);
+}
+
+#[tokio::test]
+async fn malformed_feed_identifier_precedes_backpressure() {
+    let s = server(64, Duration::ZERO);
+    let _busy = pool(&s).try_grant(32 * MB).unwrap();
+    for path in ["/ds", "/ds/update"] {
+        for (values, expected) in [
+            (vec![""], StatusCode::BAD_REQUEST),
+            (vec!["a", "b"], StatusCode::BAD_REQUEST),
+            (vec!["a,b"], StatusCode::BAD_REQUEST),
+            (vec!["x y"], StatusCode::BAD_REQUEST),
+            (vec![&"x".repeat(129)], StatusCode::BAD_REQUEST),
+            (
+                vec![&"A1.b_c:-".repeat(16)],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let mut req =
+                Request::post(path).header(header::CONTENT_TYPE, "application/sparql-update");
+            for value in values {
+                req = req.header("Sparkles-Write-Source", value);
+            }
+            let response = s
+                .app
+                .clone()
+                .oneshot(req.body(Body::from("INSERT DATA {}")).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+        }
+    }
+    assert_eq!(pool(&s).stats().rejected, 2);
+    assert_eq!(pool(&s).granted(), 32 * MB);
 }

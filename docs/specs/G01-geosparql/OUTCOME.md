@@ -33,6 +33,10 @@ The recorded dates and measurements below describe their original delivery stage
 
 ## Outcome
 
+The admin migration tests distinguish a saved configuration that omits
+`wgs84` from a new request. Sending the saved effective value explicitly
+preserves it. An unsupported `formatVersion` leaves the active index intact.
+
 **Delivered.** Phases 1 and 2 landed on 2026-10-01, and part of Phase 3 on 2026-10-02.
 [PROVENANCE.md](PROVENANCE.md#geosparql) lists the dependencies. The Phase 3 work covers
 these items.

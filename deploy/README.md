@@ -14,8 +14,8 @@ sparkles serve --deployment deploy/deployment.json --dry-run --allow-open-networ
 ```
 
 A document has `version`, `server`, `datasets` and `locked`. Only `version` is
-required. The server fields are `host`, `port`, `data`, `timeout`, `shutdownGrace`,
-`watchConfig`, `readOnly`, `readiness`, `queryMemoryMb`, `totalQueryMemoryMb`,
+required. In addition to the [limits](#server-limits), the server fields are
+`host`, `port`, `data`, `watchConfig`, `readOnly`, `readiness`,
 `settings`, `authConfig`, `backupConfig`, `rateLimitConfig`, `replicationConfig`,
 `modelConfig` and `fusekiConfig`. Durations are in seconds. Readiness accepts
 `degraded`, `ignoreFailed` or `requireAll`. Relative paths use the working
@@ -35,6 +35,35 @@ fields take `"default"` or `{"file": "/etc/sparkles/plan/example.json"}`.
 A default guard checks an existing guard at startup. Fuseki conversion contributes
 datasets to the same plan. Conflicting definitions and duplicate writer paths
 fail validation.
+
+## Server limits
+
+The following optional fields belong to `server` in version 1. The
+[serve options](../docs/USAGE.md#serve-options) give the units, defaults and
+zero values. A build without reasoning rejects `reasonThreads` and
+`derivedTableCacheMb`. The formatting limits require formatting support and
+`backupMaxTasks` requires backup support.
+
+- Deadlines include `timeout`, `updateTimeout`, `maxTimeout`, `streamIdleTimeout`,
+  `streamTransferTimeout`, `shutdownGrace` and `queryAdmissionWait`.
+- Requests and results use `maxRows`, `maxRowsProduced`, `maxResultMb`,
+  `maxExportMb`, `maxQueryBodyMb`, `maxUpdateBodyMb`, `maxAdminBodyMb`,
+  `maxUploadMb` and `maxDecompressedMb`.
+- Memory and spill use `memoryProfile`, `queryMemoryMb`, `totalQueryMemoryMb`,
+  `cacheMb`, `resultCacheMb`, `serviceCacheMb`, `historyCacheMb`,
+  `derivedTableCacheMb`, `serviceCacheDiskMb`, `spillMaxMb` and `querySpillMb`.
+- Storage uses `minFreeDiskMb`, `maxDatasetMb`, `maxMemDatasetMb`, `changeLogMb`,
+  `historyMaxGenerations`, `maxSnapshots`, `maxBranches`, `maxBranchDepth`,
+  `maxPrefixes` and `patternMemoryMb`.
+- Background work uses `maxTasks`, `maxClones`, `backupMaxTasks`, `openThreads`,
+  `idleUnload` and `metricsMaxDatasets`. Views use `maxLiveQueries`,
+  `maxLiveQueriesPerPrincipal`, `viewThreads`, `viewPassTimeout` and `viewsMemory`.
+- Reasoning and schema reads use `classifyMemoryMb`, `maxOntologyTriples`,
+  `reasonMaxDerived`, `reasonMaxInferred`, `reasonCacheTriples`, `reasonThreads`
+  and `schemaMaxEntries`. Formatting uses `formatMaxMb`, `formatMemoryMb` and
+  `formatTimeout`.
+- Search and graph algorithms use `geoMb`, `geoOpVertices`, `vectorMemoryMb`,
+  `algoThreads`, `algoMaxThreadsPerCall`, `algoCacheMb` and `algoExactBetweennessMax`.
 
 ## Package rendering
 
