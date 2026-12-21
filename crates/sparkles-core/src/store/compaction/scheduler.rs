@@ -94,7 +94,10 @@ impl CompactionScheduler {
                             Ok(_) | Err(Error::Cancelled) => (),
                             Err(error) => {
                                 failures = failures.saturating_add(1);
-                                tracing::warn!(%error, failures, "automatic compaction failed");
+                                tracing::warn!(
+                                    target: "sparkles::store::compaction::scheduler",
+                                    %error, failures, "automatic compaction failed"
+                                );
                             }
                         }
                         ended = Some(Instant::now());
@@ -120,7 +123,10 @@ impl Drop for CompactionScheduler {
             // worker under the writer lock. Let that publication return
             // normally and the cancellation flag end the worker loop.
             if worker.thread().id() != thread::current().id() && worker.join().is_err() {
-                tracing::error!("automatic compaction worker panicked");
+                tracing::error!(
+                    target: "sparkles::store::compaction::scheduler",
+                    "automatic compaction worker panicked"
+                );
             }
         }
     }

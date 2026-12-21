@@ -535,26 +535,27 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     limit!("reasonThreads", a.reason_threads);
     limit!("reasonMaxInferred", a.reason_max_inferred);
     limit!("metricsMaxDatasets", a.metrics_max_datasets);
-    limit!("memoryProfile", cli.memory_profile);
-    limit!("cacheMb", cli.cache_mb);
-    limit!("resultCacheMb", cli.result_cache_mb);
-    limit!("serviceCacheMb", cli.service_cache_mb);
-    limit!("historyCacheMb", cli.history_cache_mb);
+    let store = &mut cli.store;
+    limit!("memoryProfile", store.memory_profile);
+    limit!("cacheMb", store.cache_mb);
+    limit!("resultCacheMb", store.result_cache_mb);
+    limit!("serviceCacheMb", store.service_cache_mb);
+    limit!("historyCacheMb", store.history_cache_mb);
     #[cfg(feature = "reasoning")]
-    limit!("derivedTableCacheMb", cli.derived_table_cache_mb);
-    limit!("serviceCacheDiskMb", cli.service_cache_disk_mb);
-    limit!("vectorMemoryMb", cli.vector_memory_mb);
-    limit!("algoThreads", cli.algo_threads);
-    limit!("algoMaxThreadsPerCall", cli.algo_max_threads_per_call);
-    limit!("algoCacheMb", cli.algo_cache_mb);
-    limit!("algoExactBetweennessMax", cli.algo_exact_betweenness_max);
-    limit!("historyMaxGenerations", cli.history_max_generations);
-    limit!("changeLogMb", cli.change_log_mb);
-    limit!("maxSnapshots", cli.max_snapshots);
-    limit!("maxBranches", cli.max_branches);
-    limit!("maxBranchDepth", cli.max_branch_depth);
-    limit!("maxPrefixes", cli.max_prefixes);
-    limit!("patternMemoryMb", cli.pattern_memory_mb);
+    limit!("derivedTableCacheMb", store.derived_table_cache_mb);
+    limit!("serviceCacheDiskMb", store.service_cache_disk_mb);
+    limit!("vectorMemoryMb", store.vector_memory_mb);
+    limit!("algoThreads", store.algo_threads);
+    limit!("algoMaxThreadsPerCall", store.algo_max_threads_per_call);
+    limit!("algoCacheMb", store.algo_cache_mb);
+    limit!("algoExactBetweennessMax", store.algo_exact_betweenness_max);
+    limit!("historyMaxGenerations", store.history_max_generations);
+    limit!("changeLogMb", store.change_log_mb);
+    limit!("maxSnapshots", store.max_snapshots);
+    limit!("maxBranches", store.max_branches);
+    limit!("maxBranchDepth", store.max_branch_depth);
+    limit!("maxPrefixes", store.max_prefixes);
+    limit!("patternMemoryMb", store.pattern_memory_mb);
     let stream = |seconds: f64| stream_timeout(seconds).map_err(anyhow::Error::msg);
     layer!(
         "streamIdleTimeout",
@@ -720,7 +721,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         "updateTimeout".into(),
         json!(a.update_timeout.unwrap_or(0.)),
     );
-    let flags = crate::cli::common::cache_flags(cli);
+    let flags = crate::cli::common::cache_flags(store);
     let crate::Cmd::Serve(a) = &cli.cmd else {
         unreachable!()
     };
@@ -799,7 +800,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
     ensure!(a.view_pass_timeout > 0., "invalid --view-pass-timeout");
     // Declared prefixes count against the resolved limit during preview and
     // every later settings reload, including when a deployment overrides it.
-    settings::prefixes::set_max(cli.max_prefixes);
+    settings::prefixes::set_max(store.max_prefixes);
     let files = validate_files(a, generated_auth)?;
     let watch = watch_config_enabled(a.watch_config, a.no_watch_config, !files.is_empty());
     let caches = server_memory::cache_sizes(&flags);
@@ -814,7 +815,7 @@ pub(crate) fn compile(cli: &mut crate::Cli, m: &clap::ArgMatches) -> Result<Valu
         let retained = server_memory::checked_retained_capacity(
             &caches,
             derived_tables,
-            cli.vector_memory_mb << 20,
+            store.vector_memory_mb << 20,
             a.geo_mb << 20,
         )?;
         // QueryPool::with_retained_capacity also checks the final sum.

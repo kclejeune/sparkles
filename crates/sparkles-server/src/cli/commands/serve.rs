@@ -1218,23 +1218,20 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     }
     // the files `--watch-config` reloads on change, taken before they move: every file
     // that a SIGHUP reads again
-    let reloadable: Vec<PathBuf> = {
-        let mut v: Vec<PathBuf> = [
-            &settings,
-            &models.model_config,
-            &auth_config,
-            &rate_limit_config,
-            &replication_config,
-            &peer_roster_file,
-        ]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
+    let reloadable: Vec<PathBuf> = [
+        &settings,
+        &models.model_config,
+        &auth_config,
+        &rate_limit_config,
+        &replication_config,
+        &peer_roster_file,
         #[cfg(feature = "backup")]
-        v.extend(backup_config.clone());
-        v
-    };
+        &backup_config,
+    ]
+    .into_iter()
+    .flatten()
+    .cloned()
+    .collect();
     let watch_config = watch_config_enabled(watch_config, no_watch_config, !reloadable.is_empty());
     let watched = if watch_config { reloadable } else { Vec::new() };
     let caches = cli_cache_sizes;

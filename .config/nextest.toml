@@ -70,8 +70,7 @@ max-threads = 1
 [[profile.default.overrides]]
 filter = """\
 (package(sparkles-fmt) & test(=lint::tests_embedded::many_holders_of_one_query_keep_to_the_deadline)) | \
-(package(sparkles-core) & test(=store::family_tests::cohort_waits_cover_earlier_permits_only)) | \
-(package(sparkles) & binary(nesting) & test(=a_basic_graph_pattern_past_the_plan_limit_is_refused))\
+(package(sparkles-core) & test(=store::family_tests::cohort_waits_cover_earlier_permits_only))\
 """
 test-group = "host-timing"
 

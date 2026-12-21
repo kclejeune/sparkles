@@ -17,7 +17,9 @@ use sparkles::sparql::{QueryKind, QueryOptions};
 use sparkles::store::{Chunk, ReplaceTarget};
 use sparkles::{Error, id::Id};
 use sparkles_runtime::auth::{Level, Principal, ServerPerm};
-use sparkles_runtime::obs::{CancelOnDrop, Op, RequestReport};
+#[cfg(any(feature = "ontology", feature = "shacl"))]
+use sparkles_runtime::obs::CancelOnDrop;
+use sparkles_runtime::obs::{Op, RequestReport};
 use sparkles_runtime::state::{AppState, Dataset, DbType, now, uptime_secs};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

@@ -3160,8 +3160,7 @@ mod tests {
             let mut want = serial_out.into_inner();
             want.sort();
 
-            // Parallel chunked stream with small chunk size so dozens of chunks run
-            // across 4 workers and blank nodes span chunk boundaries, plus oversized line.
+            // Small chunks spread blank node labels across chunk boundaries.
             for compressed in [true, false] {
                 let bytes = if compressed {
                     gzip(doc.as_bytes())
@@ -3174,18 +3173,20 @@ mod tests {
                 let src = Source::from_reader(reader, format, None);
                 let (out, finished) = (Mutex::new(Vec::new()), Mutex::new(0));
                 let parser = source_parser(&src.as_source_ref()).unwrap();
+                // A worker can return its sink before the next chunk starts. Check
+                // dispatch directly, even when every chunk reuses the same sink.
+                // A single-thread pool deliberately parses inline.
+                let parallel = rayon::current_num_threads() > 1;
                 parse_stream(&src.as_source_ref(), parser, 4, 2048, 8192, || {
+                    assert_eq!(rayon::current_thread_index().is_some(), parallel);
                     Collect(&out, Vec::new(), &finished)
                 })
                 .unwrap();
                 let mut got = out.into_inner();
                 got.sort();
                 assert_eq!(got, want, "{format} compressed={compressed}");
-                assert!(
-                    *finished.lock() > 1 && *finished.lock() <= 4,
-                    "expected parallel sinks for {format}, got {}",
-                    *finished.lock()
-                );
+                let sinks = finished.into_inner();
+                assert!((1..=4).contains(&sinks), "{format} used {sinks} sinks");
             }
         }
     }

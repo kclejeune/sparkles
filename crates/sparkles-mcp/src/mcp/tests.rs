@@ -503,15 +503,16 @@ fn expected_input_schemas() -> Vec<(&'static str, Value)> {
         ),
         (
             "check_query",
-            json!({"type":"object","additionalProperties":false,"required":["query"],"properties":{
+            super::schemas::rq(
+                json!({"type":"object","additionalProperties":false,"required":["query"],"properties":{
                 "dataset": ds,
                 "query": {"type":"string","minLength":1,"maxLength":65536,"description":"A SPARQL query; the dataset prefixes are predeclared"},
                 "explain": {"type":"boolean","default":false,"description":"Add the plan's estimated rows and the no-limit and large-estimate warnings of explain_query"},
                 "maxSuggestions": {"type":"integer","minimum":0,"maximum":10,"default":3,"description":"Suggestions per issue"},
                 "terms": {"type":"boolean","default":false,"description":"List every constant IRI of the query with its kind, label, count and whether it occurs"},
-                "reasoning": rs,
                 "timeoutSeconds": to,
                 "atCommit": at, "at": sel}}),
+            ),
         ),
         (
             "similar_queries",
@@ -582,12 +583,13 @@ fn expected_input_schemas() -> Vec<(&'static str, Value)> {
         ),
         (
             "why_empty",
-            json!({"type":"object","additionalProperties":false,"required":["query"],"properties":{
+            super::schemas::rq(
+                json!({"type":"object","additionalProperties":false,"required":["query"],"properties":{
                 "dataset": ds,
                 "query": {"type":"string","minLength":1,"maxLength":65536,"description":"The SPARQL query that returned no rows; the dataset prefixes are predeclared"},
-                "reasoning": rs,
                 "timeoutSeconds": to,
                 "atCommit": at, "at": sel}}),
+            ),
         ),
         #[cfg(feature = "reasoning")]
         (

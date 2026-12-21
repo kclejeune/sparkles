@@ -354,10 +354,7 @@ impl ReasonCmd {
                 args
             }
         };
-        Ok(Cmd::Infer(InferCommandArgs {
-            cmd: None,
-            args: *args,
-        }))
+        Ok(Cmd::Infer(InferCommandArgs { cmd: None, args }))
     }
 }
 

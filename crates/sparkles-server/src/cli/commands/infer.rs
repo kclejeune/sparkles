@@ -26,7 +26,7 @@ pub struct InferCommandArgs {
     #[command(subcommand)]
     pub cmd: Option<InferCmd>,
     #[command(flatten)]
-    pub args: InferArgs,
+    pub args: Box<InferArgs>,
 }
 
 #[derive(Subcommand)]
@@ -305,7 +305,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         max_depth,
         count_only,
         export,
-    } = args;
+    } = *args;
     if let Some(InferCmd::Export(export_args)) = cmd {
         return export_cli(export_args, opts);
     }
@@ -1466,7 +1466,7 @@ mod infer_cli_tests {
                     "json",
                 ])
                 .unwrap();
-                assert!(explicit.no_validate);
+                assert!(explicit.store.no_validate);
                 assert!(matches!(explicit.log_format, LogFormat::Json));
                 let Cmd::Infer(InferCommandArgs {
                     cmd: Some(InferCmd::Run(run)),

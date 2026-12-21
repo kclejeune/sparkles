@@ -3,8 +3,10 @@
 
 use super::*;
 
+#[cfg(feature = "shacl")]
+pub use sparkles_runtime::http::validation_ctx::write_options;
 pub use sparkles_runtime::http::validation_ctx::{
-    SPARKLES_VALIDATION, with_validation, write_options, write_options_with_dry_run,
+    SPARKLES_VALIDATION, with_validation, write_options_with_dry_run,
 };
 
 #[cfg(any(feature = "shacl", feature = "shex"))]

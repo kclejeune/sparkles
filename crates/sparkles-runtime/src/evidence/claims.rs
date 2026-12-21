@@ -558,6 +558,7 @@ impl sparkles::evidence::AuthorityFence for CallerFence {
     }
 }
 
+#[cfg(feature = "mcp")]
 pub fn record_json(r: &sparkles::evidence::ProposedRecord) -> J {
     wire::record_json(r)
 }
