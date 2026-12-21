@@ -111,9 +111,11 @@ Repositories hold commit-pinned, deduplicated backups on local disk or S3, and m
 The [multi-dataset restore check](../benchmarks/recovery/README.md#catalog-recovery)
 exercises a stopped catalog, pinned history, changed grants, search and job
 quarantine. Keep the access file and the server key separately. A whole-server
-backup omits non-main branches even with history enabled. Verify each standalone
-branch restore before retiring its source. A branch captured after main enables
-jobs can fail validation because it lacks the control checkpoint.
+backup [omits non-main branches](../specs/F09-branches-and-merges.md#branch-aware-backups)
+even with history enabled. Capture each branch separately with
+`backup create --branch NAME`. Restoring it creates a new dataset without
+main's job settings, queued work or deliveries. Run `backup verify` with
+`--level restore` on each capture before retiring its source.
 
 Run offline with `backup` feature and `jq` in an empty directory (never run `backup create --loc` on a live server directory):
 

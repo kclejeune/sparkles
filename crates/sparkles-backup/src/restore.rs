@@ -874,7 +874,9 @@ impl Repository {
         std::fs::create_dir_all(&root)?;
         let tmp = root.join(format!("verify-{}", Uuid::new_v4()));
         let ro = RestoreOptions {
-            identity: Identity::Keep,
+            // A standalone branch must fork even in a disposable verification
+            // directory. Main keeps its identity because no ID is in use here.
+            identity: Identity::Auto,
             check: crate::CheckLevel::Full,
             id_in_use: Arc::new(|_| false),
             in_place_head: None,

@@ -280,8 +280,10 @@ and failed view preservation, optional retained history, verified repository cop
 create-only object-store conformance probes, [S3 Object Lock recovery](USAGE.md#recover-protected-s3-versions) through Rust, the CLI and HTTP
 and optional encryption, while live data files require host storage encryption.
 
-Whole-server backups retain named pins with history enabled. Review branches
-need [separate captures](operations/README.md#test-a-restore).
+Whole-server backups retain named pins with history enabled and
+[omit non-main branches](specs/F09-branches-and-merges.md#branch-aware-backups).
+[Standalone branch backups](operations/README.md#test-a-restore) exclude main's
+job settings and pending deliveries.
 
 [Deployment options](operations/README.md#deployment) include NixOS, Docker
 and Helm. [Server candidates](DEVELOPMENT.md#server-artifact-candidates) cover

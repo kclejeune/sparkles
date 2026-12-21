@@ -900,3 +900,34 @@ fn jobs_require_compatible_readers_on_open_and_restore() {
         );
     }
 }
+
+#[test]
+fn branch_backup_does_not_export_main_job_settings_or_effects() {
+    use crate::managed::{OwnerEntry, OwnerKind};
+    let (_tmp, _root, main) = setup();
+    main.create_branch("review", &Default::default()).unwrap();
+    let settings = crate::jobs::Settings {
+        enabled: true,
+        ..Default::default()
+    };
+    let bytes = settings.canonical();
+    main.enable_managed(
+        OwnerKind::Jobs,
+        OwnerEntry::for_settings(settings.profile, vec![], &bytes),
+        &bytes,
+    )
+    .unwrap();
+    transition(&main, &[("jobs/delivery/pending", "pending")], None).unwrap();
+    let branch = main.branch("review").unwrap();
+    branch.compact().unwrap();
+    let captured = branch.backup_capture("review").unwrap();
+    assert!(captured.file(crate::jobs::FILE).is_none());
+    assert!(captured.file(control::CHECKPOINT_FILE).is_none());
+    let own = main.backup_capture("main").unwrap();
+    assert!(own.file(crate::jobs::FILE).is_some());
+    assert!(own.file(control::CHECKPOINT_FILE).is_some());
+    assert_eq!(
+        get(&main, "jobs/delivery/pending").as_deref(),
+        Some("pending")
+    );
+}
