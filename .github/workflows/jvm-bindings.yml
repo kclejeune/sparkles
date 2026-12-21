@@ -1,17 +1,4 @@
-# The JVM bindings: native libraries for Linux on x86_64 and arm64 and for macOS on Apple
-# silicon, the jars with every native library inside, a compatibility matrix, and, for a
-# `jvm-v*` tag with publishing switched on, the release to Maven Central
-# (docs/DEVELOPMENT.md, "Releases"). The jobs run on standard GitHub-hosted runners
-# with Cargo and Gradle dependencies cached in GitHub Actions.
-#
-# mbx builds in local mode with no remote cache. Swatinem/rust-cache carries the Cargo
-# registry and the dependencies' part of the target directory between runs, and
-# actions/cache carries mbx's object store for each commit. Pushes to main save, and other
-# runs only restore. The jars and the compatibility matrix restore the Linux x86_64 dev
-# natives' caches, since they build the dev bindings generator on that platform.
-# Branch builds of the Linux x86_64 native use the runner that SPARKLES_RUNNER_LARGE
-# names and the other Linux x86_64 jobs the one SPARKLES_RUNNER names, when they are set.
-# Tags, publishing and fork pull requests always use GitHub's runners.
+# Tag and manual runs build all native targets. Only stable release pushes can publish.
 name: JVM bindings
 
 # Pushes to main and pull requests run when the JVM bindings or a crate the native library
@@ -19,8 +6,12 @@ name: JVM bindings
 on:
   push:
     branches: [main]
-    tags: ["jvm-v*"]
+    tags: ['v*', "jvm-v*"]
     paths: &paths
+      - ".github/actions/binding-tools/**"
+      - "scripts/package_publish.py"
+      - "scripts/server_publish.py"
+      - "scripts/server_preflight.py"
       - "crates/sparkles/**"
       - "crates/sparkles-graph/**"
       - "crates/sparkles-alloc/**"
@@ -86,29 +77,37 @@ env:
   # Pushes to main and pull requests build the bindings in the dev profile, which compiles
   # far faster than the release profile's thin LTO; tags and manual runs build what would
   # be published.
-  JVM_PROFILE: ${{ github.ref_type == 'branch' && github.event_name != 'workflow_dispatch' && 'dev' || 'release' }}
+  JVM_PROFILE: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'dev' || 'release' }}
 
 jobs:
   natives:
-    timeout-minutes: 90
+    timeout-minutes: 150
     # Pushes to main and pull requests build and test linux-x86_64 only. Tags and manual
     # runs build every platform, which the release jars need.
     strategy:
       fail-fast: false
       matrix:
-        platform: [linux-x86_64, linux-aarch64, macos-aarch64]
+        platform: [linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64, windows-x86_64, windows-aarch64]
         exclude:
-          - platform: ${{ github.ref_type == 'branch' && github.event_name != 'workflow_dispatch' && 'linux-aarch64' || 'none' }}
-          - platform: ${{ github.ref_type == 'branch' && github.event_name != 'workflow_dispatch' && 'macos-aarch64' || 'none' }}
+          - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'linux-aarch64' || 'none' }}
+          - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'macos-aarch64' || 'none' }}
+          - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'macos-x86_64' || 'none' }}
+          - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'windows-x86_64' || 'none' }}
+          - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'windows-aarch64' || 'none' }}
     # Linux x86_64 uses SPARKLES_RUNNER_LARGE for same-repository branch events. Tags
     # (releases) and fork pull requests use GitHub's runners.
-    runs-on: ${{ matrix.platform == 'macos-aarch64' && 'macos-15' || matrix.platform == 'linux-aarch64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.platform == 'macos-x86_64' && 'macos-15-intel' || matrix.platform == 'windows-x86_64' && 'windows-2025' || matrix.platform == 'windows-aarch64' && 'windows-11-arm' || matrix.platform == 'macos-aarch64' && 'macos-15' || matrix.platform == 'linux-aarch64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
+    defaults:
+      run:
+        shell: bash
     steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
-        with: { distribution: temurin, java-version: "17" }
+        with: { distribution: microsoft, java-version: "17" }
       # saves Gradle's caches from main only, by default
       - uses: gradle/actions/setup-gradle@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -135,23 +134,16 @@ jobs:
           restore-keys: mbx-store-jvm-${{ matrix.platform }}-${{ env.JVM_PROFILE }}-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add the native
       # libraries to the saved store
-      - uses: jdx/mr-boxington-action@v1.7.3
-        with:
-          backend: local
-          version: 1.29.1
-          cache-links: false
+      - uses: ./.github/actions/binding-tools
       - name: Disk space before build
         run: df -h "$GITHUB_WORKSPACE"
       - name: Build native library and generate matching bindings
         shell: bash
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/jvm-v* ]]; then
-            test "${GITHUB_REF_NAME#jvm-v}" = "$(sed -n 's/^version=//p' jvm/gradle.properties)"
-          fi
           if [[ "$RUNNER_OS" == Linux ]]; then
             scripts/ci-linux-artifact.sh jvm gnu
           else
-            scripts/jvm-native.sh
+            SPARKLES_JVM_LOCKED=1 scripts/jvm-native.sh
           fi
       - name: Disk space after build
         if: ${{ always() }}
@@ -180,6 +172,8 @@ jobs:
           [ "$JVM_PROFILE" = dev ] && dir=debug
           if [[ "$RUNNER_OS" == Linux ]]; then
             library=".artifacts/jvm-$(uname -m)-unknown-linux-gnu/libsparkles_ffi.so"
+          elif [[ "$RUNNER_OS" == Windows ]]; then
+            library="target/$dir/sparkles_ffi.dll"
           else
             library="target/$dir/libsparkles_ffi.dylib"
           fi
@@ -193,7 +187,7 @@ jobs:
   # The all-platform jars and the Java and Jena version matrix: pull requests, tags and
   # manual runs. A push to main stops after the natives job's tests.
   jars:
-    timeout-minutes: 30
+    timeout-minutes: 90
     needs: natives
     if: github.event_name != 'push' || github.ref_type == 'tag'
     # SPARKLES_RUNNER for same-repository branch events. Tags (releases) and fork pull
@@ -235,6 +229,17 @@ jobs:
           target/debug/uniffi-bindgen generate --library target/jvm/natives/linux-x86_64/libsparkles_ffi.so --language kotlin --no-format --metadata-no-deps --config crates/sparkles-ffi/bindgen.toml --out-dir target/jvm/uniffi
           cd jvm
           ./gradlew --no-daemon --console=plain -Psparkles.nativeDir=../target/jvm/natives :sparkles-jena:assemble :sparkles-jena-natives:assemble :sparkles-jena-all:assemble
+      - name: Stage the complete Maven repository locally
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        env:
+          SPARKLES_PUBLISH: "true"
+        run: |
+          cd jvm
+          ./gradlew --no-daemon --no-configuration-cache -Psparkles.nativeDir=../target/jvm/natives publish
+          python3 ../scripts/package_publish.py maven collect --source build/maven-staging
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        with: {name: maven-candidates, path: jvm/dist, if-no-files-found: error}
       - uses: actions/upload-artifact@v4
         with:
           name: jvm-jars
@@ -290,80 +295,72 @@ jobs:
           cd jvm
           ./gradlew --no-daemon --console=plain -Psparkles.nativeDir=../target/jvm/natives -Psparkles.javaVersion=${{ matrix.java }} -Psparkles.jenaVersion=${{ matrix.jena }} :sparkles-jena:test :sample-java:build
 
+  staged:
+    needs: jars
+    permissions: {contents: read, attestations: read}
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/package-smoke.yml
+    with: {registry: staged}
+
   publish:
-    timeout-minutes: 30
-    if: startsWith(github.ref, 'refs/tags/jvm-v') && vars.MAVEN_PUBLISH == 'true'
-    needs: [jars, compatibility]
+    needs: [staged, compatibility]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.MAVEN_PUBLISH == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     environment: maven
+    concurrency: publish-maven
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    outputs:
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
-        with: { distribution: temurin, java-version: "17" }
-      # saves Gradle's caches from main only, by default
-      - uses: gradle/actions/setup-gradle@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with: { cache: false, rustflags: "" }
-      # the Linux x86_64 dev natives' caches, which hold the dev bindings generator
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          cache-bin: false
-          env-vars: *rust-cache-env
-          workspaces: crates/sparkles-ffi -> ../../target
-          shared-key: jvm-linux-x86_64-dev
-          save-if: false
-      - uses: actions/cache/restore@v4
-        with:
-          path: *mbx-store
-          key: mbx-store-jvm-linux-x86_64-dev-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-jvm-linux-x86_64-dev-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
-      # local mode: no remote cache, and no link cache, which would add the native
-      # libraries to the saved store
-      - uses: jdx/mr-boxington-action@v1.7.3
-        with:
-          backend: local
-          version: 1.29.1
-          cache-links: false
+        with: {fetch-depth: 0, persist-credentials: false}
+      - id: check
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          python3 scripts/package_publish.py maven check >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
-        with: { pattern: "jvm-native-*", path: target/jvm/natives, merge-multiple: true }
-      # Maven Central through the Central Portal's OSSRH Staging API: Gradle deploys the
-      # signed artifacts with a Portal user token (MAVEN_USERNAME and MAVEN_PASSWORD), and
-      # the next step, in the same job because the API matches the upload by IP address,
-      # moves the deployment into the Portal. MAVEN_PUBLISH_URL overrides the deploy URL.
-      - name: Deploy signed Maven artifacts
+        with: {name: maven-candidates, path: dist}
+      - run: (cd dist && sha256sum --check --strict SHA256SUMS)
+      - uses: actions/attest@v4
+        id: provenance
+        with: {subject-path: 'dist/*'}
+      - name: Verify the source of every candidate
         env:
-          SPARKLES_PUBLISH: "true"
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          for file in dist/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/jvm-bindings.yml" --bundle "$BUNDLE"
+          done
+          cp "$BUNDLE" SHA256SUMS.sigstore.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maven-provenance-${{ github.run_attempt }}
+          path: |
+            dist/SHA256SUMS
+            SHA256SUMS.sigstore.json
+      - uses: actions/download-artifact@v4
+        if: github.run_attempt != '1'
+        with: {pattern: 'central-deployment-*', path: receipts}
+      - name: Sign and stage a user-managed Central bundle or reconcile an existing deployment
+        env:
           MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
           MAVEN_SIGNING_KEY: ${{ secrets.MAVEN_SIGNING_KEY }}
           MAVEN_SIGNING_PASSWORD: ${{ secrets.MAVEN_SIGNING_PASSWORD }}
-          MAVEN_PUBLISH_URL: ${{ vars.MAVEN_PUBLISH_URL || 'https://ossrh-staging-api.central.sonatype.com/service/local/staging/deploy/maven2/' }}
-        run: |
-          for name in MAVEN_USERNAME MAVEN_PASSWORD MAVEN_SIGNING_KEY; do
-            [ -n "${!name}" ] || { echo "the $name secret is not set" >&2; exit 1; }
-          done
-          version="${GITHUB_REF_NAME#jvm-v}"
-          grep -qx "version=$version" jvm/gradle.properties || { echo "tag $GITHUB_REF_NAME does not match jvm/gradle.properties" >&2; exit 1; }
-          mbx build --locked --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target --features bindgen --bin uniffi-bindgen
-          target/debug/uniffi-bindgen generate --library target/jvm/natives/linux-x86_64/libsparkles_ffi.so --language kotlin --no-format --metadata-no-deps --config crates/sparkles-ffi/bindgen.toml --out-dir target/jvm/uniffi
-          cd jvm
-          # The publication and classifier-jar tasks cannot be stored in the configuration cache.
-          ./gradlew --no-daemon --no-configuration-cache --console=plain -Pversion="$version" -Psparkles.nativeDir=../target/jvm/natives -Psparkles.publishUrl="$MAVEN_PUBLISH_URL" publish
-      # publishing_type user_managed leaves the deployment in the Portal for a person to
-      # release; set the MAVEN_PUBLISHING_TYPE variable to automatic to release when it
-      # validates.
-      - name: Move the deployment into the Central Portal
-        if: ${{ !vars.MAVEN_PUBLISH_URL }}
-        env:
-          MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
-          MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
-          PUBLISHING_TYPE: ${{ vars.MAVEN_PUBLISHING_TYPE || 'user_managed' }}
-        run: |
-          namespace=$(sed -n 's/^group=//p' jvm/gradle.properties)
-          token=$(printf '%s:%s' "$MAVEN_USERNAME" "$MAVEN_PASSWORD" | base64 -w0)
-          curl --fail-with-body --silent --show-error -X POST \
-            -H "Authorization: Bearer $token" \
-            "https://ossrh-staging-api.central.sonatype.com/manual/upload/defaultRepository/$namespace?publishing_type=$PUBLISHING_TYPE"
+          MAVEN_DEPLOYMENT_ID: ${{ vars.MAVEN_DEPLOYMENT_ID }}
+        run: python3 scripts/package_publish.py maven publish
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('deployment.txt') != ''
+        with:
+          name: central-deployment-${{ github.run_attempt }}
+          path: deployment.txt
 
   # Each push to main saves new caches under keys that end in the commit's SHA or a lock
   # hash, and the earlier entries would stay until GitHub's 10 GB repository limit evicts

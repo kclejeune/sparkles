@@ -79,3 +79,22 @@ def test_cancelled_mapping_runs_publish_nothing(tmp_path: Path) -> None:
         with pytest.raises(QueryTimeoutError):
             run(arg, sources=sources, timeout=0)
     assert count(ds) == 0
+
+
+def test_async_mapping_bulk_and_replace(tmp_path: Path) -> None:
+    import asyncio
+    from sparkles import aio
+
+    async def run() -> None:
+        async with aio.Dataset() as ds:
+            sources = {"people.csv": people(tmp_path)}
+            assert (await ds.run_mapping(YARRRML, sources=sources))["stats"]["rows"] == 2
+            await ds.mappings.put("people", YARRRML)
+            assert (await ds.mappings.list())[0]["name"] == "people"
+            await ds.mappings.run("people", sources=sources)
+            people(tmp_path, "id,name\n1,Ann\n")
+            await ds.mappings.run("people", sources=sources, replace=True)
+            assert await ds.count() == 1
+            assert await ds.mappings.delete("people")
+
+    asyncio.run(run())

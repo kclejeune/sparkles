@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Collect tested binding archives and reconcile immutable registry versions."""
+
+import argparse
+import base64
+from email.parser import BytesParser
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import urlopen
+import zipfile
+
+from server_preflight import ROOT, release_notes, versions, workspace_version
+from server_publish import tags as release_tags
+
+PLATFORMS = (
+    "linux-x64-gnu",
+    "linux-arm64-gnu",
+    "linux-x64-musl",
+    "linux-arm64-musl",
+    "darwin-x64",
+    "darwin-arm64",
+    "win32-x64-msvc",
+    "win32-arm64-msvc",
+)
+NPM = [f"@sparkles-rdf/engine-{platform}" for platform in PLATFORMS] + [
+    "@sparkles-rdf/common",
+    "@sparkles-rdf/engine",
+    "@sparkles-rdf/client",
+]
+JVM = {
+    f"{os_name}-{arch}": lib
+    for os_name, lib in (
+        ("linux", "libsparkles_ffi.so"),
+        ("macos", "libsparkles_ffi.dylib"),
+        ("windows", "sparkles_ffi.dll"),
+    )
+    for arch in ("x86_64", "aarch64")
+}
+ARTIFACTS = ("sparkles-jena", "sparkles-jena-natives", "sparkles-jena-all")
+GROUP = "io/github/kclejeune"
+CENTRAL = "https://repo.maven.apache.org/maven2/"
+PORTAL = "https://central.sonatype.com/api/v1/publisher/"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(path, algorithm="sha256"):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, algorithm)
+
+
+def check_tag(registry, tag, root=ROOT):
+    prefix = {"pypi": "py-", "npm": "node-", "maven": "jvm-"}[registry]
+    canonical = tag.removeprefix(prefix)
+    release_notes(root, canonical)
+    if tag != canonical:
+        # A binding-only retry must use the original release tree.
+        commit = subprocess.check_output(["git", "rev-parse", f"refs/tags/{canonical}^{{commit}}"], text=True)
+        require(commit.strip() == os.environ["GITHUB_SHA"], "retry differs from release commit")
+    return canonical[1:]
+
+
+def python_metadata(data, version):
+    metadata = BytesParser().parsebytes(data)
+    require(
+        metadata["Name"] == "sparkles-rdf" and metadata["Version"] == version,
+        "Python distribution metadata mismatch",
+    )
+
+
+def check_sdist(path, version):
+    root = f"sparkles_rdf-{version}/"
+    with tarfile.open(path, "r:gz") as archive:
+        python_metadata(archive.extractfile(root + "PKG-INFO").read(), version)
+        for member in (
+            "sparkles-py/Cargo.toml",
+            "sparkles-py/Cargo.lock",
+            "python/sparkles/aio.pyi",
+            "vendor/spargebra/Cargo.toml",
+            "vendor/oxrdfxml/Cargo.toml",
+        ):
+            entry = archive.getmember(root + member)
+            require(entry.isfile() and entry.size, f"missing source file {member}")
+
+
+def wheel_platform(path, version):
+    prefix = f"sparkles_rdf-{version}-cp310-abi3-"
+    require(path.name.startswith(prefix) and path.suffix == ".whl", f"invalid wheel {path}")
+    tags = path.name[len(prefix) : -4].split(".")
+    supported = {"win_amd64", "win_arm64"}
+    for arch in ("x86_64", "aarch64"):
+        supported.update([f"manylinux_2_28_{arch}", f"musllinux_1_2_{arch}"])
+    supported.update(["macosx_11_0_x86_64", "macosx_11_0_arm64"])
+    matches = supported.intersection(tags)
+    require(len(matches) == 1 and len(tags) == 1, f"unexpected wheel platform {tags}")
+    with zipfile.ZipFile(path) as wheel:
+        python_metadata(wheel.read(f"sparkles_rdf-{version}.dist-info/METADATA"), version)
+        for name in ("py.typed", "aio.pyi", "_sparkles.pyi"):
+            wheel.getinfo("sparkles/" + name)
+        extension = ".pyd" if tags[0].startswith("win_") else ".so"
+        native = [
+            member
+            for member in wheel.infolist()
+            if member.filename.startswith("sparkles/_sparkles.") and member.filename.endswith(extension)
+        ]
+        require(len(native) == 1 and native[0].file_size, f"missing native extension in {path}")
+    return matches.pop()
+
+
+def npm_name(path, version):
+    with tarfile.open(path, "r:gz") as archive:
+        pkg = json.load(archive.extractfile("package/package.json"))
+        name = pkg["name"]
+        require(
+            name in NPM
+            and pkg["version"] == version
+            and path.name == f"{name[1:].replace('/', '-')}-{version}.tgz",
+            f"wrong npm package {path}",
+        )
+        if name.startswith("@sparkles-rdf/engine-"):
+            target = name.removeprefix("@sparkles-rdf/engine-")
+            system, cpu, *_ = target.split("-")
+            require(
+                pkg["os"] == [system] and pkg["cpu"] == [cpu] and pkg["main"] == f"sparkles.{target}.node",
+                f"wrong platform metadata {name}",
+            )
+            if system == "linux":
+                require(pkg["libc"] == ["glibc" if target.endswith("-gnu") else "musl"], "wrong libc")
+            member = archive.getmember("package/" + pkg["main"])
+            require(member.isfile() and member.size, f"missing addon {name}")
+        else:
+            for entry in ("index.js", "index.d.ts"):
+                require(archive.getmember("package/dist/" + entry).size, f"missing {entry}")
+            if name == "@sparkles-rdf/engine":
+                require(
+                    pkg["optionalDependencies"] == {key: version for key in NPM[:-3]},
+                    "incomplete engine dependencies",
+                )
+            if name != "@sparkles-rdf/common":
+                require(pkg["dependencies"]["@sparkles-rdf/common"] == version, "wrong common dependency")
+    return name
+
+
+def jvm_paths(version):
+    for artifact in ARTIFACTS:
+        suffixes = [".pom", ".jar", "-sources.jar", "-javadoc.jar"]
+        if artifact != "sparkles-jena-all":
+            suffixes.append(".module")
+        if artifact == "sparkles-jena-natives":
+            suffixes.extend(f"-{platform}.jar" for platform in JVM)
+        for suffix in suffixes:
+            yield f"{GROUP}/{artifact}/{version}/{artifact}-{version}{suffix}"
+
+
+def check_jar(path, platforms):
+    checksums = {}
+    with zipfile.ZipFile(path) as jar:
+        root = "io/github/kclejeune/sparkles/native/"
+        for platform in platforms:
+            name = root + platform + "/" + JVM[platform]
+            with jar.open(name) as library:
+                actual = hashlib.file_digest(library, "sha256").hexdigest()
+            checksums[platform] = actual
+            require(
+                jar.getinfo(name).file_size and jar.read(name + ".sha256").decode().strip() == actual,
+                f"wrong native checksum for {platform}",
+            )
+        found = [n for n in jar.namelist() if n.startswith(root) and n.endswith((".dll", ".so", ".dylib"))]
+        require(len(found) == len(platforms), f"wrong native set in {path}")
+    return checksums
+
+
+def collect(registry, source, out, version):
+    """Reject missing targets and duplicate artifacts before any registry operation."""
+    files = {}
+    if registry == "maven":
+        for relative in jvm_paths(version):
+            path = source / relative
+            files[path.name] = path
+        expected = check_jar(files[f"sparkles-jena-natives-{version}.jar"], JVM)
+        require(check_jar(files[f"sparkles-jena-all-{version}.jar"], JVM) == expected, "inconsistent bundle")
+        for platform in JVM:
+            jar = files[f"sparkles-jena-natives-{version}-{platform}.jar"]
+            require(check_jar(jar, [platform])[platform] == expected[platform], f"inconsistent {platform}")
+    else:
+        for path in sorted(source.glob("*/*")):
+            if registry == "pypi":
+                if path.name == f"sparkles_rdf-{version}.tar.gz":
+                    key = "sdist"
+                    check_sdist(path, version)
+                else:
+                    key = wheel_platform(path, version)
+            else:
+                key = npm_name(path, version)
+            require(key not in files, f"duplicate {key}")
+            files[key] = path
+        if registry == "pypi":
+            require(len(files) == 9 and "sdist" in files, "incomplete Python matrix")
+        else:
+            require(files.keys() == set(NPM), "incomplete npm matrix")
+    out.mkdir()
+    for path in files.values():
+        require(not path.is_symlink() and path.is_file() and path.stat().st_size, f"invalid {path}")
+        shutil.copyfile(path, out / path.name)
+    (out / "SHA256SUMS").write_text(
+        "".join(f"{digest(p).hexdigest()}  {p.name}\n" for p in sorted(out.iterdir()))
+    )
+
+
+def remote(url, *, binary=False):
+    """Only a definite 404 means a file can still be published."""
+    try:
+        with urlopen(url, timeout=90) as stream:
+            if binary:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+            data = json.load(stream)
+            require(isinstance(data, dict), "invalid registry response")
+            return data
+    except HTTPError as error:
+        error.close()
+        if error.code != 404:
+            raise
+        return None
+
+
+def missing(registry, dist, version):
+    files = {p.name: p for p in dist.iterdir() if p.name != "SHA256SUMS"}
+    if registry == "pypi":
+        record = remote(f"https://pypi.org/pypi/sparkles-rdf/{version}/json")
+        for entry in record["urls"] if record is not None else []:
+            name = entry["filename"]
+            require(
+                not entry["yanked"]
+                and name in files
+                and entry["digests"]["sha256"] == digest(files.pop(name)).hexdigest(),
+                f"PyPI conflict for {name}",
+            )
+        return list(files.values())
+    if registry == "npm":
+        pending = []
+        for name in NPM:
+            path = files[f"{name[1:].replace('/', '-')}-{version}.tgz"]
+            data = remote(f"https://registry.npmjs.org/{quote(name, safe='@')}/{version}")
+            if data is None:
+                pending.append(path)
+            else:
+                integrity = "sha512-" + base64.b64encode(digest(path, "sha512").digest()).decode()
+                require(data["dist"]["integrity"] == integrity, f"npm conflict for {name}")
+        return pending
+    paths = list(jvm_paths(version))
+    pending = []
+    for relative in paths:
+        path = files[Path(relative).name]
+        checksum = remote(CENTRAL + relative, binary=True)
+        if checksum is None:
+            pending.append(path)
+        else:
+            require(checksum == digest(path).hexdigest(), f"Maven conflict for {relative}")
+    require(not pending or len(pending) == len(paths), "partial Central release, reconcile before retry")
+    return pending
+
+
+def publish_npm(pending, version):
+    # Resolve every dist-tag before writing. Retrying an older patch must not
+    # move latest away from a newer release, even on a partial publication.
+    plan = []
+    for path in pending:
+        name = npm_name(path, version)
+        latest = remote(f"https://registry.npmjs.org/{quote(name, safe='@')}/latest")
+        published = []
+        if latest is not None:
+            require(re.fullmatch(r"\d+\.\d+\.\d+", latest["version"]), "unexpected npm latest version")
+            published.append("v" + latest["version"])
+        tag = "latest" if "latest" in release_tags(version, "", published) else f"release-{version}"
+        plan.append((path, tag))
+    for path, tag in plan:
+        subprocess.run(
+            ["npm", "publish", path, "--tag", tag, "--ignore-scripts", "--access", "public", "--provenance"],
+            check=True,
+        )
+
+
+def central_bundle(dist, version, bundle):
+    """Sign the exact artifacts used by the staged smoke, without rebuilding them."""
+    with tempfile.TemporaryDirectory() as home, zipfile.ZipFile(bundle, "x") as archive:
+        gpg = ["gpg", "--homedir", home, "--batch"]
+        subprocess.run([*gpg, "--import"], input=os.environ["MAVEN_SIGNING_KEY"].encode(), check=True)
+        for relative in jvm_paths(version):
+            path = dist / Path(relative).name
+            signature = Path(home) / (path.name + ".asc")
+            subprocess.run(
+                [
+                    *gpg,
+                    "--pinentry-mode",
+                    "loopback",
+                    "--passphrase-fd",
+                    "0",
+                    "--armor",
+                    "--detach-sign",
+                    "--output",
+                    signature,
+                    path,
+                ],
+                input=os.environ["MAVEN_SIGNING_PASSWORD"].encode(),
+                check=True,
+            )
+            subprocess.run([*gpg, "--verify", signature, path], check=True)
+            archive.write(path, relative)
+            archive.write(signature, relative + ".asc")
+            for algorithm in ("md5", "sha1", "sha256", "sha512"):
+                archive.writestr(relative + "." + algorithm, digest(path, algorithm).hexdigest())
+
+
+def stage_maven(dist, version):
+    """Submit one user-managed deployment. A retry may identify an existing upload."""
+    token = base64.b64encode(
+        f"{os.environ['MAVEN_USERNAME']}:{os.environ['MAVEN_PASSWORD']}".encode()
+    ).decode()
+
+    def portal(endpoint, *args):
+        # Keep the token out of command lines, logs and redirected requests.
+        return subprocess.check_output(
+            [
+                "curl",
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--max-time",
+                "600",
+                "--header",
+                "@-",
+                *args,
+                PORTAL + endpoint,
+            ],
+            input=f"Authorization: Bearer {token}\n".encode(),
+        )
+
+    name = f"sparkles-{version}-{digest(dist / 'SHA256SUMS').hexdigest()}"
+    deployment = os.getenv("MAVEN_DEPLOYMENT_ID")
+    if not deployment:
+        receipts = {p.read_text().strip() for p in Path("receipts").glob("*/deployment.txt")}
+        require(len(receipts) <= 1, "ambiguous Central deployments")
+        deployment = next(iter(receipts), None)
+        require(deployment != "unconfirmed", "check the Portal for an uncertain upload before retrying")
+    if not deployment:
+        bundle = Path("central.zip")
+        central_bundle(dist, version, bundle)
+        # A lost HTTP response is not evidence that Central rejected the upload.
+        Path("deployment.txt").write_text("unconfirmed\n")
+        deployment = (
+            portal(f"upload?publishingType=USER_MANAGED&name={name}", "--form", f"bundle=@{bundle}")
+            .decode()
+            .strip()
+        )
+    require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", deployment), "invalid deployment ID")
+    print(f"Central deployment {deployment} ({name})", flush=True)
+    Path("deployment.txt").write_text(deployment + "\n")
+    for attempt in range(41):
+        status = json.loads(portal("status?id=" + deployment, "--request", "POST"))
+        require(
+            status["deploymentName"] == name and status["deploymentId"] == deployment,
+            "different staged deployment",
+        )
+        state = status["deploymentState"]
+        print(state, flush=True)
+        if state in ("VALIDATED", "PUBLISHING", "PUBLISHED"):
+            return
+        require(state in ("PENDING", "VALIDATING"), "Central rejected deployment")
+        if attempt < 40:
+            time.sleep(15)
+    raise TimeoutError("Central validation is still pending. Resume with the recorded deployment ID.")
+
+
+def check_manifest(dist):
+    expected = "".join(
+        f"{digest(p).hexdigest()}  {p.name}\n" for p in sorted(dist.iterdir()) if p.name != "SHA256SUMS"
+    )
+    require(expected and (dist / "SHA256SUMS").read_text() == expected, "candidate manifest mismatch")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("registry", choices=["pypi", "npm", "maven"])
+    parser.add_argument("action", choices=["check", "collect", "publish", "verify"])
+    parser.add_argument("--source", type=Path, default=Path("candidates"))
+    args = parser.parse_args()
+    version = workspace_version()
+    dist = Path("dist")
+    if args.action == "collect":
+        versions(ROOT, version)
+        collect(args.registry, args.source, dist, version)
+        return
+    check_tag(args.registry, os.environ["GITHUB_REF_NAME"])
+    if args.action == "check":
+        print(f"version={version}")
+        return
+    check_manifest(dist)
+    pending = missing(args.registry, dist, version)
+    if args.action == "verify":
+        for _ in range(12):
+            if not pending:
+                return
+            time.sleep(10)
+            pending = missing(args.registry, dist, version)
+        require(not pending, f"missing packages {pending}")
+    elif args.registry == "pypi":
+        Path("upload").mkdir()
+        for path in pending:
+            shutil.copyfile(path, Path("upload") / path.name)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"pending={len(pending)}", file=output)
+    elif args.registry == "npm":
+        publish_npm(pending, version)
+    elif pending:
+        stage_maven(dist, version)
+
+
+if __name__ == "__main__":
+    main()

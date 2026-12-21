@@ -41,7 +41,8 @@
       "aarch64-apple-darwin",
       "x86_64-unknown-linux-musl",
       "aarch64-unknown-linux-musl",
-      "x86_64-pc-windows-msvc"
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc"
     ]
   },
   "optionalDependencies": {
@@ -49,6 +50,9 @@
     "@sparkles-rdf/engine-linux-arm64-gnu": "workspace:*",
     "@sparkles-rdf/engine-linux-x64-musl": "workspace:*",
     "@sparkles-rdf/engine-linux-arm64-musl": "workspace:*",
-    "@sparkles-rdf/engine-darwin-arm64": "workspace:*"
+    "@sparkles-rdf/engine-darwin-arm64": "workspace:*",
+    "@sparkles-rdf/engine-darwin-x64": "workspace:*",
+    "@sparkles-rdf/engine-win32-x64-msvc": "workspace:*",
+    "@sparkles-rdf/engine-win32-arm64-msvc": "workspace:*"
   }
 }

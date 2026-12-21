@@ -1,22 +1,4 @@
-# Wheels and the source distribution of the Python bindings (crates/sparkles-py, the
-# `sparkles-rdf` distribution). Each job builds an abi3 wheel with maturin-action, installs
-# it, runs the pytest suite against the installation (scripts/py-wheel-test.sh), and
-# uploads it as an artifact. The publish job runs only for a `py-v*` tag, and only when
-# the repository variable PYPI_PUBLISH is "true" and PyPI trusted publishing is set up for
-# the `pypi` environment (docs/DEVELOPMENT.md). Until then the workflow builds and tests,
-# and publishes nothing.
-#
-# Wheels are built for Linux on x86_64 and arm64 (manylinux and musllinux) and for macOS
-# on Apple silicon. The jobs run on standard GitHub-hosted runners with build
-# dependencies cached in GitHub Actions.
-# Branch builds of the Linux x86_64 native use the runner that SPARKLES_RUNNER_LARGE
-# names and the other Linux x86_64 jobs the one SPARKLES_RUNNER names, when they are set.
-# Tags, publishing and fork pull requests always use GitHub's runners.
-#
-# mbx builds in local mode with no remote cache. The Linux wheels build in maturin's
-# container with mbx's object store in the checkout, and actions/cache carries that store
-# for each commit. Pushes to main save, and other runs only restore. The macOS wheel and
-# the source distribution, which tags and manual runs build, start from an empty store.
+# Tag and manual runs build all native targets. Only stable release pushes can publish.
 name: Python wheels
 
 # Pushes to main and pull requests run when the Python bindings or a crate they build on
@@ -25,8 +7,13 @@ name: Python wheels
 on:
   push:
     branches: [main]
-    tags: ["py-v*"]
+    tags: ['v*', "py-v*"]
     paths: &paths
+      - ".github/actions/binding-tools/**"
+      - "scripts/package_publish.py"
+      - "scripts/server_publish.py"
+      - "scripts/server_preflight.py"
+      - "scripts/server-artifact.py"
       - "crates/sparkles/**"
       - "crates/sparkles-graph/**"
       - "crates/sparkles-alloc/**"
@@ -49,6 +36,7 @@ on:
       - "!crates/sparkles*/tests/**"
       - "crates/sparkles-py/tests/**"
       - "crates/sparkles-core/tests/patch/**"
+      - "testsuite/formats/**"
       - "testsuite/memory/demo21-core.json"
       - "!crates/sparkles*/benches/**"
       - "!crates/sparkles*/examples/**"
@@ -87,11 +75,11 @@ env:
   # Pushes to main and pull requests build the wheels in the dev profile, which compiles
   # far faster than the release profile's thin LTO; tags and manual runs build what would
   # be published.
-  PROFILE_ARG: ${{ github.ref_type == 'branch' && github.event_name != 'workflow_dispatch' && '--profile dev' || '--release' }}
+  PROFILE_ARG: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && '--profile dev' || '--release' }}
 
 jobs:
   linux:
-    timeout-minutes: 45
+    timeout-minutes: 150
     name: Linux ${{ matrix.libc }} ${{ matrix.target }}
     # arm64 builds and tests natively on arm64 runners
     # Pushes to main and pull requests build and test the x86_64 manylinux wheel only. Tags
@@ -102,8 +90,8 @@ jobs:
         target: [x86_64, aarch64]
         libc: [manylinux, musllinux]
         exclude:
-          - target: ${{ github.ref_type == 'branch' && github.event_name != 'workflow_dispatch' && 'aarch64' || 'none' }}
-          - libc: ${{ github.ref_type == 'branch' && github.event_name != 'workflow_dispatch' && 'musllinux' || 'none' }}
+          - target: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'aarch64' || 'none' }}
+          - libc: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'musllinux' || 'none' }}
     env:
       CARGO_HOME: ${{ github.workspace }}/.cache/cargo
       MBX_CACHE_DIR: ${{ github.workspace }}/.cache/mbx
@@ -196,57 +184,42 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
-  macos:
-    timeout-minutes: 45
-    name: macOS arm64
-    # tags and manual runs only
+  desktop:
+    timeout-minutes: 150
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
     env:
-      # the oldest macOS the wheels support (spec P01, §2.4)
       MACOSX_DEPLOYMENT_TARGET: "11.0"
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      PYTHONUTF8: "1"
     steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
       - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with: { cache: false, rustflags: "" }
-      # local mode: no remote cache, and no link cache
-      - uses: jdx/mr-boxington-action@v1.7.3
+        with: {cache: false, rustflags: ''}
+      - uses: ./.github/actions/binding-tools
+      - uses: actions/setup-python@v6
         with:
-          backend: local
-          version: 1.29.1
-          cache-links: false
-      # This build tool invokes Cargo itself.
-      - name: Route build-tool Cargo calls through Boxington
-        shell: bash
-        run: |
-          mbx setup --yes
-          case "$RUNNER_OS" in
-            Linux) printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin" >> "$GITHUB_PATH" ;;
-            macOS) printf '%s\n' "$HOME/Library/Application Support/mbx/bin" >> "$GITHUB_PATH" ;;
-          esac
-      - name: Set up CPython 3.10 and 3.14
-        uses: actions/setup-python@v6
-        with:
-          python-version: |
-            3.10
-            3.14
-      - name: Build the wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          maturin-version: ${{ env.MATURIN_VERSION }}
-          target: aarch64
-          args: ${{ env.PROFILE_ARG }} --locked --manifest-path ${{ env.MANIFEST }} --out dist
-      - name: Test the wheel on CPython 3.10 and 3.14
-        run: scripts/py-wheel-test.sh dist/*.whl python3.10 python3.14
+          python-version: '3.14'
+      - run: |
+          python -m pip install "maturin==$MATURIN_VERSION"
+          maturin build --release --locked --manifest-path "$MANIFEST" --out dist
+          scripts/py-wheel-test.sh dist/*.whl python
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-macos-aarch64
+          name: wheels-${{ matrix.runner }}
           path: dist/*.whl
           if-no-files-found: error
 
   sdist:
-    timeout-minutes: 45
+    timeout-minutes: 150
     name: Source distribution
     # tags and manual runs only
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
@@ -286,44 +259,83 @@ jobs:
         run: scripts/py-wheel-test.sh dist/*.tar.gz python3.14
       - uses: actions/upload-artifact@v4
         with:
-          name: sdist
+          name: wheels-sdist
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  publish:
-    timeout-minutes: 15
-    name: Publish to PyPI
-    needs: [linux, macos, sdist]
-    # a release tag, and publishing switched on for the repository
-    if: startsWith(github.ref, 'refs/tags/py-v') && vars.PYPI_PUBLISH == 'true'
+  collect:
+    needs: [linux, desktop, sdist]
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    environment:
-      name: pypi
-      url: https://pypi.org/p/sparkles-rdf
-    permissions:
-      # PyPI trusted publishing (OpenID Connect): no API token is stored
-      id-token: write
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
-      - name: Check that the tag names the crate's version
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/sparkles-py/Cargo.toml | head -1)
-          if [ "$GITHUB_REF_NAME" != "py-v$version" ]; then
-            echo "tag $GITHUB_REF_NAME does not match the version $version" >&2
-            exit 1
-          fi
+        with: {persist-credentials: false}
       - uses: actions/download-artifact@v4
+        with: {pattern: 'wheels-*', path: candidates}
+      - run: python3 scripts/package_publish.py pypi collect
+      - uses: actions/upload-artifact@v4
+        with: {name: pypi-candidates, path: dist, if-no-files-found: error}
+
+  publish:
+    needs: [collect]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: pypi
+    concurrency: publish-pypi
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with: {fetch-depth: 0, persist-credentials: false}
+      - id: check
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          python3 scripts/package_publish.py pypi check >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with: {name: pypi-candidates, path: dist}
+      - run: (cd dist && sha256sum --check --strict SHA256SUMS)
+      - uses: actions/attest@v4
+        id: provenance
+        with: {subject-path: 'dist/*'}
+      - name: Verify the source of every candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          for file in dist/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/python-wheels.yml" --bundle "$BUNDLE"
+          done
+          cp "$BUNDLE" SHA256SUMS.sigstore.json
+      - uses: actions/upload-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
-      # Trusted publishing when the PYPI_API_TOKEN secret is unset; a PyPI pending
-      # publisher lets the first release create the project without a token. A rerun
-      # skips files that are already on PyPI.
+          name: pypi-provenance-${{ github.run_attempt }}
+          path: |
+            dist/SHA256SUMS
+            SHA256SUMS.sigstore.json
+      - id: plan
+        run: python3 scripts/package_publish.py pypi publish
       - uses: pypa/gh-action-pypi-publish@release/v1
+        if: steps.plan.outputs.pending != '0'
         with:
-          packages-dir: dist
-          password: ${{ secrets.PYPI_API_TOKEN }}
-          skip-existing: true
+          packages-dir: upload/
+          attestations: true
+      - run: python3 scripts/package_publish.py pypi verify
+
+  installed:
+    needs: publish
+    permissions: {contents: read, attestations: read}
+    uses: ./.github/workflows/package-smoke.yml
+    with:
+      registry: pypi
+      version: ${{ needs.publish.outputs.version }}
 
   # Each push to main saves new caches under keys that end in the commit's SHA or a lock
   # hash, and the earlier entries would stay until GitHub's 10 GB repository limit evicts

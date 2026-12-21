@@ -823,8 +823,8 @@ thread_local! {
     /// The source holds the submissions this thread is committing have taken for
     /// publication. The guard is not `Send`, and the publish hook runs on the committing
     /// thread, so the slot lives there.
-    static HELD: std::cell::RefCell<Vec<HoldPublication>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// Allocate the stack on first use to bound the Node addon's ELF TLS segment.
+    static HELD: Box<std::cell::RefCell<Vec<HoldPublication>>> = Box::default();
 }
 
 /// Releases the publication guards a submission pushed into this thread's slot, also

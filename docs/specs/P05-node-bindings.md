@@ -1320,6 +1320,16 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+Dataset algorithm statistics accept a retained snapshot. Transaction statistics
+use the private view through the same Rust handle. The Linux addon keeps its
+2,048-byte TLS ceiling by allocating the job and evidence guard stacks on first
+use. Each such stack costs one extra heap allocation per thread that uses it.
+
+The npm workflow assembles eight native packages for Linux with glibc and musl,
+macOS and Windows on x64 and arm64. It checks the engine's optional dependencies
+and publishes the tested archives with provenance. Hosted publication evidence
+remains under item 58.
+
 The reasoning handle exposes the F17 policy through `querySetting()` and
 `setQuerySetting()`. The result omits the storage version even after reopening.
 Explicit `includeInferred: false` disables the materialized overlay and RDFS on read
@@ -1348,7 +1358,8 @@ wait for engine commit notifications. The vector embedding executor uses a bound
 cannot honor.
 
 Platform package manifests and gated CI cover Linux glibc/musl x64/arm64, macOS
-x64/arm64 and Windows x64 MSVC, testing Node 22/24/26 plus Bun and Deno. Installed
+x64/arm64 and Windows x64/arm64 MSVC. Node 22, 24 and 26 run on all three systems.
+Linux and macOS also run Bun and Deno. Installed
 archive checks exercise runtime loading and strict TypeScript declarations, including
 the typed OpenAPI client. Local execution is on Linux x64 glibc; other native targets
 are configured for CI and have not been executed locally. No npm publication occurred.

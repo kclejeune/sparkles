@@ -42,9 +42,9 @@ jvm = "planned: a typed handle after the Python and Node.js ones"
 node = "Dataset.algorithms.stats"
 
 ["algorithms.stats_of"]
-python = "planned: statistics on transaction and historical snapshot handles"
+python = "Transaction.algorithm_stats"
 jvm = "SparklesAlgorithms.stats"
-node = "planned: statistics on transaction and historical snapshot handles"
+node = "Transaction.algorithmStats"
 
 ["backup.policy.next_runs"]
 python = "preview_schedule"

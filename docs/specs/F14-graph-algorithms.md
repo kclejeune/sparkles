@@ -624,8 +624,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 ## Outcome
 
 The library's `Algorithms::stats_of` accepts the captured snapshot and resolved
-options. The JVM transaction path uses this shared implementation, so it reads the
-transaction's view even when the live head changes.
+options. JVM, Python and Node.js transactions use this shared implementation.
+Python and Node.js also accept a historical selector on the dataset handle.
+Tests distinguish the retained snapshot, live head and private edits and check
+the view after rollback.
 
 Algorithm SERVICE allocations now enter the same query ledger as ordinary query work.
 The ledger admits each projection, workspace and result-buffer increment through the

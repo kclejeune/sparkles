@@ -9,9 +9,18 @@ use sparkles::sparql::algorun::AlgoRequest;
 handle!(PyAlgorithms, "Algorithms");
 handle!(PyProjections, "Projections");
 
-fn parse_request(request: &Bound<'_, PyAny>) -> PyResult<AlgoRequest> {
+pub(crate) fn parse_request(request: &Bound<'_, PyAny>) -> PyResult<AlgoRequest> {
     let v: serde_json::Value = admin::from_py(request, "algorithm request")?;
     AlgoRequest::from_json(v).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+pub(crate) fn stats_to_py<'py>(
+    py: Python<'py>,
+    text: sparkles::sparql::output::OwnedText,
+) -> PyResult<Bound<'py, PyAny>> {
+    let value: serde_json::Value = serde_json::from_str(text.as_str())
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+    admin::to_py(py, &value)
 }
 
 #[pymethods]
@@ -54,19 +63,53 @@ impl PyAlgorithms {
     }
 
     /// The statistics of a run as a dict (nodes, edges, iterations, …).
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(request,*,at=None,include_inferred=None,inference=None,timeout=None,max_memory_bytes=None,cancel=None))]
     fn stats<'py>(
         &self,
         py: Python<'py>,
         request: &Bound<'py, PyAny>,
+        at: Option<Bound<'py, PyAny>>,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
+        timeout: Option<f64>,
+        max_memory_bytes: Option<u64>,
+        cancel: Option<Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let args = crate::dataset::QueryArgs {
+            at,
+            include_inferred,
+            inference,
+            timeout,
+            max_memory_bytes,
+            cancel,
+            ..Default::default()
+        };
         let ds = self.ds(py)?;
         let req = parse_request(request)?;
-        let text = py
-            .detach(|| ds.algorithms().stats(&req, &QueryOptions::default()))
-            .py(py)?;
-        let v: serde_json::Value = serde_json::from_str(text.as_str())
-            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
-        admin::to_py(py, &v)
+        let (mut opts, at) = crate::dataset::query_options(&args)?;
+        crate::dataset::apply_defaults(py, &ds, &mut opts, &args)?;
+        let token = args.cancel.as_ref().and(opts.cancel.clone());
+        let text = crate::interrupt::run_again(py, token, move |flag| {
+            let mut opts = opts.clone();
+            opts.cancel = Some(flag);
+            let snap = match &at {
+                None => ds.snapshot(),
+                Some(at) => {
+                    ds.store()
+                        .snapshot_at(
+                            at,
+                            &sparkles::history::HistoryOptions {
+                                cancel: opts.cancel.clone(),
+                                deadline: opts.deadline,
+                            },
+                        )?
+                        .0
+                }
+            };
+            ds.algorithms().stats_of(snap, &req, &opts)
+        })?;
+        stats_to_py(py, text)
     }
 
     /// Run a request with `write` and write its results to the graph in batched commits.

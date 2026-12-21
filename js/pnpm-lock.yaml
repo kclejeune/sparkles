@@ -66,6 +66,9 @@ importers:
       '@sparkles-rdf/engine-darwin-arm64':
         specifier: workspace:*
         version: link:npm/darwin-arm64
+      '@sparkles-rdf/engine-darwin-x64':
+        specifier: workspace:*
+        version: link:npm/darwin-x64
       '@sparkles-rdf/engine-linux-arm64-gnu':
         specifier: workspace:*
         version: link:npm/linux-arm64-gnu
@@ -78,8 +81,16 @@ importers:
       '@sparkles-rdf/engine-linux-x64-musl':
         specifier: workspace:*
         version: link:npm/linux-x64-musl
+      '@sparkles-rdf/engine-win32-arm64-msvc':
+        specifier: workspace:*
+        version: link:npm/win32-arm64-msvc
+      '@sparkles-rdf/engine-win32-x64-msvc':
+        specifier: workspace:*
+        version: link:npm/win32-x64-msvc
 
   engine/npm/darwin-arm64: {}
+
+  engine/npm/darwin-x64: {}
 
   engine/npm/linux-arm64-gnu: {}
 
@@ -88,6 +99,10 @@ importers:
   engine/npm/linux-x64-gnu: {}
 
   engine/npm/linux-x64-musl: {}
+
+  engine/npm/win32-arm64-msvc: {}
+
+  engine/npm/win32-x64-msvc: {}
 
 packages:
 

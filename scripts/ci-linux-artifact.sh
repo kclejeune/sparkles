@@ -3,7 +3,7 @@
 # gets a read-only checkout, a fresh managed target and one output directory.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-kind=${1:?expected server or jvm}
+kind=${1:?expected server, jvm or node}
 abi=${2:?expected gnu or musl}
 arch=$(uname -m)
 target=$arch-unknown-linux-$abi
@@ -11,6 +11,11 @@ target=$arch-unknown-linux-$abi
 case $kind in
   server) jobs=1 ;;
   jvm) jobs=2 ;;
+  node)
+    # Only the GNU addon uses this builder. Alpine runs ci-node-musl.sh.
+    [ "$abi" = gnu ] || exit 2
+    jobs=2
+    ;;
   *) exit 2 ;;
 esac
 case $target in
@@ -60,6 +65,12 @@ case $kind in
       cp "target/$target/release/sparkles" /out/
     '
     ;;
+  node)
+    mbx sparkles-task -- bash -ec '
+      mbx build --locked --release --manifest-path crates/sparkles-node/Cargo.toml --target-dir target
+      cp target/release/libsparkles_node.so /out/
+    '
+    ;;
   jvm)
     scripts/jvm-native.sh
     dir=release
@@ -70,7 +81,13 @@ case $kind in
   *) exit 2 ;;
 esac
 BUILD
-if [ "$kind" = jvm ]; then
+if [ "$kind" = node ]; then
+  python3 scripts/server-artifact.py audit --arch "$arch" --kind node --binary "$out/libsparkles_node.so"
+  cpu=x64
+  [ "$arch" != aarch64 ] || cpu=arm64
+  mkdir -p js/engine/native
+  cp "$out/libsparkles_node.so" "js/engine/native/sparkles.linux-$cpu-gnu.node"
+elif [ "$kind" = jvm ]; then
   dir=release
   [ "$JVM_PROFILE" != dev ] || dir=debug
   python3 scripts/server-artifact.py audit --arch "$arch" --kind jvm --binary "$out/libsparkles_ffi.so"

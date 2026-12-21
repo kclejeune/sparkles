@@ -51,7 +51,6 @@ def _resolve(tree: ast.Module, name: str) -> None:
 # Keys whose Python binding is deliberately deferred.
 DEFERRED = {
     "store.export_archive",
-    "algorithms.stats_of",
     "settings.service_cache.reset",
     "settings.service_cache.set",
     "settings.service_cache.status",

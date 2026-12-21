@@ -28,6 +28,7 @@ export interface NativeResult {
   takeFirst(): NativeBatch | null;
 }
 export interface NativeTransaction {
+  algorithmStats(request: string, options: string, cancel: NativeCancellation): Promise<string>;
   /**
    * Insert or remove the quads of a request that `TermCache` encoded, answering the number
    * that changed: at once when the write runs on this thread or the transaction's thread

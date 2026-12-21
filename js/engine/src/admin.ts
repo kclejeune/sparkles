@@ -1974,8 +1974,11 @@ export class Administration {
       },
       queryText: (request: Configuration, summary = false, o?: OperationOptions) =>
         call<string>('algo.queryText', { request, summary }, o, false),
-      stats: (request: Configuration, o?: OperationOptions) =>
-        call<Configuration>('algo.stats', { request }, o, false),
+      stats: (
+        request: Configuration,
+        o?: OperationOptions &
+          Pick<QueryOptions, 'at' | 'includeInferred' | 'inference' | 'maxMemoryBytes'>,
+      ) => call<Configuration>('algo.stats', { request }, o, false),
       runWrite: (request: Configuration, options: UpdateOptions & { author?: string } = {}) =>
         call<Configuration>('algo.runWrite', { request, author: options.author }, options, true),
     };

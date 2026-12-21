@@ -2081,6 +2081,43 @@ impl Drop for NativeTransaction {
 
 #[napi]
 impl NativeTransaction {
+    /// Use the same worker and write-view inference policy as transaction queries.
+    #[napi]
+    pub async fn algorithm_stats(
+        &self,
+        request: String,
+        options: String,
+        cancel: &Cancellation,
+    ) -> napi::Result<String> {
+        let worker = self.inner.clone();
+        let v = parse(&options)?;
+        let deadline = operation_deadline(&v).map_err(err)?;
+        let dataset = self
+            .dataset
+            .upgrade()
+            .ok_or_else(|| invalid("the dataset is closed"))?;
+        let flag = cancel.flag.clone();
+        blocking(move || {
+            let worker = worker.lock();
+            worker
+                .as_ref()
+                .ok_or_else(|| EngineError::invalid("transaction ended"))?
+                .run(move |tx| {
+                    let opts = read_options(&dataset.ds, &v, flag, true, deadline)?;
+                    let req = sparkles::sparql::algorun::AlgoRequest::from_json(
+                        serde_json::from_str(&request)
+                            .map_err(|e| EngineError::invalid(e.to_string()))?,
+                    )?;
+                    let text = dataset
+                        .ds
+                        .algorithms()
+                        .stats_of(tx.snapshot(), &req, &opts)?;
+                    Ok(text.as_str().to_owned())
+                })
+        })
+        .await
+    }
+
     /// Insert (or remove) the quads of a request in the binary form of `input.rs`, and
     /// answer the number that changed.
     ///

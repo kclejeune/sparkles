@@ -40,6 +40,13 @@ void count;
 const snapshot = await local.snapshots.create('typed');
 const seq: bigint = snapshot.snapshot.seq;
 void seq;
+const algorithm = { algorithm: 'wcc', projection: { predicates: ['urn:p'] } };
+await local.algorithms.stats(algorithm, { at: seq });
+await local.transaction(async (tx) => {
+  await tx.algorithmStats(algorithm, { maxMemoryBytes: 1024 });
+  // @ts-expect-error A write transaction always reads its private snapshot.
+  await tx.algorithmStats(algorithm, { at: seq });
+});
 await local.branches.create('draft');
 const branch: Dataset = await local.branches.open('draft');
 await branch.close();

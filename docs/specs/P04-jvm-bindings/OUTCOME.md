@@ -22,6 +22,12 @@ The recorded dates and measurements below describe their original delivery stage
 
 ## Outcome
 
+The release matrix includes x64 and arm64 on glibc Linux, macOS and Windows.
+Gradle stages six native classifiers, the aggregate natives jar, SDK and Fuseki
+bundle. The collector checks the native digests across jars. A standalone Gradle
+consumer exercises the staged bundle on Java 17 and 21 before a signed,
+user-managed Central deployment. Item 58 retains public installation evidence.
+
 The JVM algorithm handle exposes projection list, get, put and delete, query text, query execution, statistics and write-back. Write-back uses batched commits and can retain earlier batches after a later failure. Further algorithm surfaces and acceptance remain under roadmap item 8.
 
 **Delivered.** The initial implementation landed on 2026-10-03 on Linux x86_64.
@@ -520,7 +526,7 @@ no permit.
   With [X08](../X08-disk-spill-and-server-memory.md), the cache gauges become catalog-wide,
   as on the server.
 * **Release work** (item 58), designed in [X12](../X12-release-engineering.md):
-  * *Maven Central.* `jvm-bindings.yml` has a publish job for `jvm-v*` tags behind the
+  * *Maven Central.* `jvm-bindings.yml` has a publish job for `v*` and `jvm-v*` tags behind the
     repository variable `MAVEN_PUBLISH`, which uploads through the Central Portal's staging
     API and leaves the deployment for a person to release. Switching it on needs the
     namespace, signing keys and X12's checklist.

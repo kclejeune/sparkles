@@ -284,6 +284,12 @@ resolves to a name claim with `close()` and async disposal. Closing its catalog
 releases the claim. `catalog.backupFiles()` lists legacy catalog backup-file paths without
 reading file contents.
 
+For graph algorithm statistics, `await ds.algorithms.stats(request, { at })`
+selects a retained snapshot. Pin an in-memory commit with `ds.snapshots.create`
+before advancing the head. `await tx.algorithmStats(request)` uses the transaction
+view and includes uncommitted updates. Both calls support `signal`, `timeout`,
+`maxMemoryBytes`, `includeInferred` and `inference`.
+
 ## Platforms and development
 
 The concurrent streaming test runs in a fresh Node process. It consumes every
@@ -293,7 +299,7 @@ external memory in bytes. Set `SPARKLES_NODE_STREAM_MS=10000` for a ten-second s
 collection. It does not measure the engine's full memory use.
 
 The package targets Node.js 22.12 or later on Linux with glibc or musl
-on x64 and arm64, macOS on x64 and arm64, and Windows on x64. Bun and Deno
+on x64 and arm64, macOS on x64 and arm64, and Windows on x64 and arm64. Bun and Deno
 use their Node-API compatibility layers. Deno needs local `node_modules`
 and permission to read the addon and call FFI.
 

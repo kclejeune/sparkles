@@ -816,9 +816,9 @@ and runs the pytest suite against the installation (`scripts/py-wheel-test.sh`).
 #### Release workflow
 
 `.github/workflows/python-wheels.yml` runs on pushes to `main` and pull requests that
-touch the bindings or a crate they build on, on `py-v*` tags and by hand. Tags and manual
+touch the bindings or a crate they build on, on `v*` and `py-v*` tags and by hand. Tags and manual
 runs build abi3 wheels with maturin-action for manylinux 2.28 and musllinux 1.2 on x86_64
-and aarch64 and for macOS on Apple silicon, and the source distribution. Pushes and pull
+and aarch64, macOS and Windows on both architectures, and a source distribution. Pushes and pull
 requests build only the x86_64 manylinux wheel, in the dev profile. The arm64 wheels build
 on arm64 runners, so their tests run natively. Each job installs what it built with `py-wheel-test.sh` and
 runs the tests on CPython 3.10 and 3.14 where the runner has both. The musllinux
@@ -1621,46 +1621,60 @@ device where the root is on device mapper.
 
 ## Releases
 
-Each binding has its own release tag and workflow. A tag that starts with `py-v` runs
-`python-wheels.yml` and publishes the `sparkles-rdf` distribution to PyPI. A `node-v`
-tag runs `node-packages.yml` and publishes the `@sparkles-rdf` packages to npm. A
-`jvm-v` tag runs `jvm-bindings.yml` and publishes `sparkles-jena`,
-`sparkles-jena-natives` and `sparkles-jena-all` to Maven Central under the group in
-`jvm/gradle.properties`. The version after the prefix must equal the version in
-`crates/sparkles-py/Cargo.toml`, the `js/*/package.json` files or
-`jvm/gradle.properties`, and each workflow checks that before it publishes. The build
-and test jobs run first, and the publish job runs only when they all pass.
+### Language packages
 
-Nothing is published until a repository variable switches it on. Set `PYPI_PUBLISH`,
-`NPM_PUBLISH` or `MAVEN_PUBLISH` to `true` under the repository's Actions variables.
-Each publish job also runs in a GitHub environment, `pypi`, `npm` or `maven`, and
-adding required reviewers to an environment makes every release wait for approval.
+A stable `vX.Y.Z` tag starts the Python, JVM and Node.js workflows alongside the
+server release. A manual run builds and tests candidates without publishing.
+Publication requires a tag push on the history of `main`, matching workspace,
+chart and package versions, and one changelog entry with Format and Compatibility
+sections. The `py-vX.Y.Z`, `jvm-vX.Y.Z` and `node-vX.Y.Z` tags can retry one
+registry at the same commit as the canonical tag. Prefer rerunning failed jobs
+so the original tested archives remain available.
 
-**PyPI.** Add a pending trusted publisher for the project `sparkles-rdf` on PyPI, with
-this repository, the workflow `python-wheels.yml` and the environment `pypi`. The first
-release then creates the project, and no token is stored. As a fallback, an API token
-in the `PYPI_API_TOKEN` secret of the `pypi` environment is used instead.
+Each registry has a separate GitHub environment. Restrict its deployment tags and
+configure required reviewers before enabling the corresponding repository variable.
+The publisher verifies SHA-256 checksums and GitHub attestations tied to the source
+commit and workflow. It retains the manifest and Sigstore bundle. It checks the
+whole registry version before writing. Matching files are skipped and a conflict
+stops the release. A rebuilt archive with different bytes needs investigation.
 
-**npm.** Create the `sparkles-rdf` organization on npmjs.com. npm accepts trusted
-publishers only for packages that already exist, so the first release needs an
-automation token with publish rights to the organization in the `NPM_TOKEN` secret of
-the `npm` environment. After it, add this repository, the workflow `node-packages.yml`
-and the environment `npm` as the trusted publisher of each of the ten packages, and
-delete the secret. Every release carries a provenance statement either way. A rerun
-skips the packages that are already published.
+For PyPI, configure a pending trusted publisher for `sparkles-rdf` with
+`python-wheels.yml` and the `pypi` environment. Set `PYPI_PUBLISH=true`.
+The workflow uploads the missing abi3 wheels and source distribution with
+trusted publishing and PEP 740 attestations.
 
-**Maven Central.** Sign in to the Central Portal (central.sonatype.com) with GitHub,
-which verifies the `io.github.kclejeune` namespace. A namespace under your own domain is
-verified with a DNS TXT record instead. Generate a Portal user token and store its
-username and password in the `MAVEN_USERNAME` and `MAVEN_PASSWORD` secrets of the
-`maven` environment. Create a signing key with `gpg --quick-generate-key`, publish its
-public key to `keys.openpgp.org`, and store the ASCII-armored private key
-(`gpg --armor --export-secret-keys <id>`) and its passphrase in `MAVEN_SIGNING_KEY` and
-`MAVEN_SIGNING_PASSWORD`. The job deploys the signed artifacts through the Portal's
-OSSRH Staging API and then moves them into the Portal. By default they wait there
-until someone presses Publish. Set the variable `MAVEN_PUBLISHING_TYPE` to `automatic`
-to release them as soon as they validate. Artifacts on Maven Central can never be
-changed or deleted, so check a deployment in the Portal before you release it.
+For npm, reserve the `sparkles-rdf` organization and set `NPM_PUBLISH=true`.
+Bootstrap new packages with a narrowly scoped `NPM_TOKEN` in the `npm`
+environment. Configure `node-packages.yml` and that environment as trusted
+publisher for all eleven packages, then remove the token. The eight native
+packages precede the engine. The publisher checks SHA-512 integrity and
+requests provenance for each upload. A backfill uses a version-specific tag
+when `latest` already points to a newer release.
+
+For Maven Central, verify the `io.github.kclejeune` namespace and set
+`MAVEN_PUBLISH=true`. Store the Portal token in `MAVEN_USERNAME` and
+`MAVEN_PASSWORD` in the `maven` environment. Publish the signing key's public
+part and set `MAVEN_SIGNING_KEY` to the armored private key and
+`MAVEN_SIGNING_PASSWORD` to its passphrase. Java 17 and 21 run the staged
+Fuseki bundle before the publisher signs the SDK, native libraries, classifiers,
+bundle and metadata. The Central Portal validates a single user-managed deployment.
+Check its contents before releasing it in the Portal.
+
+A retry within the same run reads the saved Central deployment ID. After an
+uncertain upload, check the Portal before retrying. Set `MAVEN_DEPLOYMENT_ID`
+in the environment to resume that deployment, then clear it. The deployment name
+must match the version and manifest digest. A partial public release blocks a
+new upload. Allow Central to finish propagating before running the check again.
+
+`package-smoke.yml` checks public packages on release, weekly and on demand.
+Select a registry and version to verify a manual Central release. PyPI and npm
+also invoke it immediately after publishing. Each runner verifies the downloaded
+archive against its release commit and publishing workflow before loading it.
+The npm check compares the integrity hashes of the packages selected during
+installation with the attested tarballs, including the native addon.
+The smoke programs insert ten triples and check SELECT and ASK on Linux, macOS
+and Windows on both architectures. Alpine exercises the Python and Node.js
+musl builds. Hosted publication and installation evidence remains outstanding.
 
 ### Server artifact candidates
 

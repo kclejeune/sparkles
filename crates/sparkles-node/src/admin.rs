@@ -896,13 +896,11 @@ fn run_admin(
         "algo.stats" => {
             #[cfg(feature = "failpoints")]
             let probe = algo_stats_probe::Probe::install(ctl)?;
-            let result = ds.algorithms().stats(
+            let opts = read_options(ds, v, ctl.cancel.flag(), false, ctl.deadline)?;
+            let result = ds.algorithms().stats_of(
+                query_snapshot(ds, v, &opts)?,
                 &sparkles::sparql::algorun::AlgoRequest::from_json(a["request"].clone())?,
-                &sparkles::sparql::QueryOptions {
-                    cancel: Some(ctl.cancel.flag()),
-                    deadline: ctl.deadline,
-                    ..Default::default()
-                },
+                &opts,
             );
             #[cfg(feature = "failpoints")]
             if let Some(probe) = probe {

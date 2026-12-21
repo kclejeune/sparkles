@@ -49,6 +49,12 @@ enum Req {
         Option<bool>,
         crate::inference::Overrides,
     ),
+    AlgorithmStats(
+        Box<sparkles::sparql::algorun::AlgoRequest>,
+        Box<QueryOptions>,
+        Option<bool>,
+        crate::inference::Overrides,
+    ),
     Update(String, Box<QueryOptions>),
     Commit,
     Rollback,
@@ -58,6 +64,7 @@ enum Resp {
     Count(u64),
     Applied(u64, u64, BTreeMap<String, String>),
     Quads(Vec<Quad>),
+    AlgorithmStats(sparkles::sparql::output::OwnedText),
     Query(Box<QueryResult>),
     Update(Box<UpdateStats>),
     Done,
@@ -395,6 +402,43 @@ impl PyTransaction {
         Ok(matches!(self.call(py, req, None)?, Resp::Quads(q) if !q.is_empty()))
     }
 
+    /// Run an algorithm on the transaction's private snapshot.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(request,*,include_inferred=None,inference=None,timeout=None,max_memory_bytes=None,cancel=None))]
+    fn algorithm_stats<'py>(
+        &self,
+        py: Python<'py>,
+        request: &Bound<'py, PyAny>,
+        include_inferred: Option<bool>,
+        inference: Option<Bound<'py, PyAny>>,
+        timeout: Option<f64>,
+        max_memory_bytes: Option<u64>,
+        cancel: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let args = crate::dataset::QueryArgs {
+            include_inferred,
+            inference,
+            timeout,
+            max_memory_bytes,
+            cancel,
+            ..Default::default()
+        };
+        let req = crate::algorithms::parse_request(request)?;
+        let (mut opts, _) = query_options(&args)?;
+        crate::dataset::apply_base(&mut opts, &self.defaults, &args)?;
+        let flag = opts.cancel.clone().unwrap_or_default();
+        let request = Req::AlgorithmStats(
+            Box::new(req),
+            Box::new(opts),
+            include_inferred,
+            args.overrides()?,
+        );
+        match self.call(py, request, Some(&flag))? {
+            Resp::AlgorithmStats(text) => crate::algorithms::stats_to_py(py, text),
+            _ => Err(new_err(py, "SparklesError", "unexpected answer")),
+        }
+    }
+
     /// Run a SPARQL query that sees this transaction's changes: `QuerySolutions` for
     /// SELECT, `bool` for ASK, `QueryTriples` for CONSTRUCT and DESCRIBE.
     #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, describe = None, aggregate_errors = None))]
@@ -632,6 +676,8 @@ fn run(
                     .map(Resp::Quads),
                 Req::Query(q, mut opts, include, inference) => inference.apply_write(&ds, include, &mut opts)
                     .and_then(|_| tx.query_with(&q, &opts)).map(|r| Resp::Query(Box::new(r))),
+                Req::AlgorithmStats(request, mut opts, include, inference) => inference.apply_write(&ds, include, &mut opts)
+                    .and_then(|_| ds.algorithms().stats_of(tx.snapshot(), &request, &opts)).map(Resp::AlgorithmStats),
                 Req::Update(u, opts) => {
                     let r = tx.update_with(&u, &opts);
                     // a syntax error changes nothing; any other failure may have

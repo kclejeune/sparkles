@@ -6,7 +6,7 @@
 > package. It covers datasets, loading, SPARQL, terms, quad access, transactions, dumps,
 > compaction, reasoning and SHACL and ShEx validation, with type stubs, a pytest suite,
 > `mise run py:test` and `py:build`, and a flake check. Phase 2, listed in §9, shipped
-> except for publishing itself, PyPy and free-threaded wheels, and async wrappers. The
+> except for publication and the PyPy and free-threaded wheels. The
 > [Outcome](#outcome) lists what it added.
 >
 > **User docs:** [Usage: Python](../USAGE.md#python) ·
@@ -700,11 +700,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
-The synchronous Python API and the initial `sparkles.aio` query, cursor and transaction
-surface are available. [Async datasets and cursors](#async-datasets-and-cursors) describes
-their delivered scope and acceptance. Reusable plans, the remaining per-call and memory
-work, further async administration and bulk coverage, and release/platform delivery
-remain under items 32, 33, 40 and 58.
+The synchronous and async APIs cover queries, cursors, transactions, bulk I/O and
+administration. [Async datasets and cursors](#async-datasets-and-cursors) describes
+their scope. Reusable plans, per-call overhead and memory work remain under items
+32, 33 and 40. Item 58 still requires public registry evidence.
 
 **Delivered.** Phase 1 landed on 2026-10-02 (`fa56e12`) as specified in §2 to §8:
 
@@ -859,8 +858,8 @@ machine, a parse into the plugin takes about as long, iterating every triple tak
 about four times as long, `g.value` lookups about three times, and a SPARQL join with
 grouping is 40 to 80 times faster.
 
-**Not built.** Publishing itself, PyPy and free-threaded wheels, and async wrappers. The
-macOS, Windows and aarch64 wheels have not been built outside the workflow.
+Phase 2 left publication, PyPy and free-threaded wheels and async wrappers for
+later work. At that point only the workflow built macOS, Windows and aarch64 wheels.
 
 ### Later additions
 
@@ -1310,8 +1309,7 @@ without the `shacl` feature raises `UnsupportedError`.
     shared mutable state without a lock, and with the concurrency tests run under the
     free-threaded interpreter.
   * *Async wrappers.* The initial `sparkles.aio` query, bounded cursor and transaction
-    surface is available. Further administration and bulk operations require their own
-    bounded control contracts and remain under item 58.
+    surface now includes [administration and bulk operations](#async-datasets-and-cursors).
 
 ### Async wrapper contract
 
@@ -1396,9 +1394,18 @@ Python 3.10 typing checks also pass. Further interpreter and platform release ac
 remains under item 58.
 
 The [usage guide](../USAGE.md#async-datasets-and-cursors) explains configuration,
-early-close behavior and cancellation. Async administration and bulk methods remain
-outside this initial surface. No artifact publication or full item 58 completion is
-included in this delivery.
+early-close behavior and cancellation. The async worker also runs file iteration,
+patches, stored query updates, mappings, algorithms, projection management,
+memory clones and named catalog backups. An async catalog lookup owns an
+independent handle. Clone results keep their own worker after the source closes.
+Algorithm statistics use the shared snapshot handle in both API variants.
+
+The X16 Phase 1 tests load multiple files on a supported archived dataset, apply
+a patch, compact, branch, clone and reopen it. Two older archives fail before
+writes and retain their original manifests. A format 4 index, a headerless log
+and future format or reader requirements are also refused without repair. The
+release workflow collects eight abi3 wheels and the source distribution.
+PyPy and free-threaded wheels remain outside v1.
 
 ### File objects through the loader (item 438)
 

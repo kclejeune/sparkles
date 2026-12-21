@@ -803,7 +803,24 @@ export class Dataset extends Queryable implements QueryAdministration {
       );
     if (options.ifHead !== undefined && op !== 'applyPatch')
       throw new UnsupportedError('ifHead is unsupported for this administration operation');
-    if (op === 'explain' || op === 'graph.groups' || op === 'graphql.execute') {
+    if (op === 'algo.stats') {
+      supportedOptions(op, options, [
+        'timeout',
+        'signal',
+        'onProgress',
+        'at',
+        'includeInferred',
+        'inference',
+        'maxMemoryBytes',
+      ]);
+      const { at } = options as QueryOptions;
+      if (
+        at !== undefined &&
+        !['number', 'bigint', 'string'].includes(typeof at) &&
+        !(at instanceof Date)
+      )
+        throw new InvalidInputError('at must be a commit, date or snapshot reference');
+    } else if (op === 'explain' || op === 'graph.groups' || op === 'graphql.execute') {
       supportedOptions(op, options, [
         'timeout',
         'signal',
@@ -2310,6 +2327,26 @@ export class Transaction extends Queryable {
         this.handle.update(text, wireOptions(options), cancel),
       ),
     );
+  }
+  /** Algorithm statistics including this transaction's uncommitted writes. */
+  async algorithmStats(
+    request: Configuration,
+    options: Pick<
+      QueryOptions,
+      'signal' | 'timeout' | 'includeInferred' | 'inference' | 'maxMemoryBytes'
+    > = {},
+  ): Promise<Configuration> {
+    supportedOptions('Transaction algorithmStats', options, [
+      'signal',
+      'timeout',
+      'includeInferred',
+      'inference',
+      'maxMemoryBytes',
+    ]);
+    const text = await this.call(options, (cancel) =>
+      this.handle.algorithmStats(JSON.stringify(request), wireOptions(options), cancel),
+    );
+    return adminResult(JSON.parse(text)) as Configuration;
   }
   async addBatch(quads: RDF.Quad[]) {
     return this.addAll(quads);
