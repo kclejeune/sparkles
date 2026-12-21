@@ -1388,22 +1388,24 @@ impl StagedResponse {
         framing: Framing<'_>,
         max_timeout_secs: f64,
     ) -> Bytes {
-        match self.encode_frame(framing) {
+        let frame = self.encode_frame(framing);
+        let (delivery, carries_live_result) = match &self {
+            Self::Resource { result, .. } => (result.delivery.as_ref(), true),
+            Self::Tool { result, .. } => (
+                result.delivery.as_ref(),
+                matches!(result.inner.kind, RetainedCallKind::Structured(_)),
+            ),
+            _ => (None, false),
+        };
+        if let Some(delivery) = delivery {
+            if frame.is_ok() && carries_live_result {
+                delivery.encoded();
+            } else {
+                delivery.refused();
+            }
+        }
+        match frame {
             Ok(bytes) => {
-                // A fallback error frame must leave the live page retryable and
-                // must never publish a watch whose URI was refused.
-                let delivery = match &self {
-                    Self::Resource { result, .. } => result.delivery.as_ref(),
-                    Self::Tool { result, .. }
-                        if matches!(result.inner.kind, RetainedCallKind::Structured(_)) =>
-                    {
-                        result.delivery.as_ref()
-                    }
-                    _ => None,
-                };
-                if let Some(delivery) = delivery {
-                    delivery.encoded();
-                }
                 let trim_prep = self.trim_preparation();
                 drop(self);
                 trim_prep.trim_grant();

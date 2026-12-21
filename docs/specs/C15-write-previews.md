@@ -369,7 +369,9 @@ Because the dry run holds the writer lock as long as the write would, other writ
 for it as they would wait for the write. A head that changes after the dry run makes its
 preview stale. A client that wants the write to happen only if nothing changed in
 between sends the write with `If-Match` and the entity tag of the head the preview names.
-For SPARQL Update this requires the [reviewed representation](#reviewed-updates).
+Raw and form SPARQL updates check a supplied `If-Match`. The
+[reviewed representation](#reviewed-updates) also checks the dataset owner and
+pins the branch name through publication.
 
 ### 4.2 What a dry run leaves unchanged
 

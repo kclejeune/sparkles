@@ -95,7 +95,11 @@ async fn server_with(per: usize, kind: DbType, pool: Option<u64>) -> Server {
             None,
         )])
         .unwrap();
-    ds.store.compact().unwrap();
+    // Small-pool tests exercise the projection over the live delta. Compaction
+    // itself needs a 128 MiB bulk builder before the projection can run.
+    if pool.is_none() {
+        ds.store.compact().unwrap();
+    }
     state.set_phase(Phase::Ready);
     let app = router(state.clone());
     let s = Server {

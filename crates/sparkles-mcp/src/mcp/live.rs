@@ -29,7 +29,9 @@ pub(super) struct Watch {
     _permit: sparkles_runtime::server_memory::transfer::Subscriber,
     live: LiveQuery,
     pending: VecDeque<QueuedEvent>,
-    reading: bool,
+    // Allocate a channel only if another stdio read arrives before settlement.
+    // Dropping the sender wakes every reader waiting for this page.
+    reading: Option<std::cell::OnceCell<tokio::sync::watch::Sender<()>>>,
     generation: u64,
 }
 
@@ -57,13 +59,16 @@ impl Delivery {
         let delivery = self.clone();
         slot.arm_cancel_hook(move || delivery.cancelled.store(true, Ordering::Release));
     }
-}
 
-impl Drop for Delivery {
-    fn drop(&mut self) {
-        let success =
-            self.encoded.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire);
-        match self.action.get_mut().take() {
+    // A transport may retain its hook for the fallback frame. Release the
+    // undeliverable watch or page before the client sees the encoding error.
+    pub(super) fn refused(&self) {
+        self.finish(false);
+    }
+
+    fn finish(&self, success: bool) {
+        let action = self.action.lock().take();
+        match action {
             Some(Action::Created(uri)) if !success => {
                 self.watches.lock().remove(&uri);
             }
@@ -71,7 +76,7 @@ impl Drop for Delivery {
                 let entry = self.watches.lock().get(&uri).cloned();
                 if let Some(entry) = entry {
                     let mut watch = entry.lock();
-                    watch.reading = false;
+                    let reading = watch.reading.take();
                     if success {
                         watch.pending.drain(..count);
                         if watch.pending.is_empty() && watch.live.is_closed() {
@@ -81,10 +86,20 @@ impl Drop for Delivery {
                         // Another notification lets the client retry this page.
                         watch.generation += 1;
                     }
+                    drop(watch);
+                    drop(reading);
                 }
             }
             _ => {}
         }
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.finish(
+            self.encoded.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire),
+        );
     }
 }
 
@@ -168,7 +183,7 @@ impl Tools<'_> {
             _permit: permit,
             live,
             pending: VecDeque::new(),
-            reading: false,
+            reading: None,
             generation: 0,
         };
         self.server
@@ -267,6 +282,17 @@ impl std::io::Write for Limited<'_> {
 }
 
 impl McpServer {
+    pub(super) fn pending_live_read(&self, uri: &str) -> Option<tokio::sync::watch::Receiver<()>> {
+        let entry = self.live.lock().get(uri)?.clone();
+        let watch = entry.lock();
+        let reading = watch.reading.as_ref()?;
+        Some(
+            reading
+                .get_or_init(|| tokio::sync::watch::Sender::new(()))
+                .subscribe(),
+        )
+    }
+
     pub(super) fn live_resource(
         &self,
         uri: &str,
@@ -296,7 +322,7 @@ impl McpServer {
             self.live.lock().remove(uri);
             return None;
         }
-        if w.reading {
+        if w.reading.is_some() {
             // Do not let a concurrent reader advance past an uncommitted page.
             return (!read).then(|| (w.generation, String::new()));
         }
@@ -357,7 +383,7 @@ impl McpServer {
         }
         if read {
             if let Some(delivery) = &self.delivery {
-                w.reading = true;
+                w.reading = Some(Default::default());
                 *delivery.action.lock() = Some(Action::Read(uri.to_owned(), consumed));
             } else {
                 w.pending.drain(..consumed);

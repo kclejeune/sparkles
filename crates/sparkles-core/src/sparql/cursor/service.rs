@@ -33,20 +33,16 @@
 //! the time a consumer keeps the cursor waiting, so a slow consumer can expire a remote
 //! transfer that an eager run would finish.
 //!
-//! For non-`SILENT` SERVICE, the parser buffers a JSON response whose results come before
-//! its head's variables, so the strict policy refuses one by name and a permissive cursor
-//! reads it under a charge for the buffered answer (see `svcread`). For `SILENT` SERVICE,
-//! the whole answer is already buffered under a charge, so late-head JSON is accepted
-//! under full byte metering.
+//! Both cursor policies charge late-head JSON through replay. The reader validates
+//! the complete response and puts the head first so the parser can stream solutions.
 use super::{Buffer, CursorOptions, FallbackPolicy, PendingBuffer, QueryCursor, merge};
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::sparql::ctx::{Ctx, OwnedCharge};
 use crate::sparql::enhancer::CacheMode;
 use crate::sparql::exec::{
-    self, LocalCall, RemoteAnswer, ServiceSolution, check_service_endpoint,
-    fill_cached_service_row, fill_service_solution_row, map_service_columns, service_cache_spec,
-    service_endpoint_url,
+    LocalCall, RemoteAnswer, ServiceSolution, check_service_endpoint, fill_cached_service_row,
+    fill_service_solution_row, map_service_columns, service_cache_spec, service_endpoint_url,
 };
 use crate::sparql::plan::{Kind, Node, PathEnd};
 use crate::sparql::svccache::{Parts, Rows, ServiceKey, Slice};
@@ -61,7 +57,7 @@ pub(super) fn eligible(node: &Node) -> bool {
     matches!(node.kind, Kind::Service { .. }) && node.children.is_empty()
 }
 
-/// Fixed runtime plan explanation when a permissive SERVICE reader discovers a JSON
+/// Fixed runtime plan explanation when a SERVICE reader discovers a JSON
 /// response whose results precede its head variables.
 pub(super) const BUFFERED_REASON: &str =
     "SERVICE JSON results precede head variables and are buffered before output";
@@ -397,12 +393,7 @@ impl Service {
                 .ok()
                 .map(|t| t.of(parts, slice));
         }
-        let meter = exec::Meter {
-            ctx,
-            strict: !self.silent
-                && self.fallback.at_pull(ctx) == FallbackPolicy::RejectMaterialization,
-        };
-        let answer = RemoteAnswer::open(ctx, &url, &self.query, Some(meter))?;
+        let answer = RemoteAnswer::open(ctx, &url, &self.query)?;
         self.buffered_before_output = answer.buffered_before_output();
         self.source = Some(Source::Remote {
             answer: Box::new(answer),

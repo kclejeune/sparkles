@@ -423,6 +423,23 @@ impl ServerHandler for Adapter {
             Some((_, crate::mcp::context::Kind::Live, _))
         )
         .then(|| server.track_delivery(cancel.clone()));
+        // A stdio client can read the newline and ask for the next page before
+        // the writer drops the previous delivery hook. Wait without holding a
+        // watch lock, then resolve the URI and check access again as usual.
+        if delivery.is_some()
+            && self.transport == Transport::Stdio
+            && let Some(mut pending) = server.pending_live_read(&request.uri)
+            && let Some(deadline) = prep.as_ref().and_then(|p| p.control().deadline)
+        {
+            tokio::select! {
+                biased;
+                () = ctx.ct.cancelled() => return Err(McpError::internal_error("live read cancelled", None)),
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    return Err(context_error(ContextError::Tool(server.call_error(&call, sparkles::Error::Timeout))));
+                }
+                _ = pending.changed() => {}
+            }
+        }
         let work = server.read_resource(&request.uri, call);
         tokio::pin!(work);
         let read = tokio::select! {

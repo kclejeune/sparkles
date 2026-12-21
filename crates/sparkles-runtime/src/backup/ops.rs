@@ -766,7 +766,8 @@ mod capture_tests {
             dir.path(),
             Default::default(),
             Duration::from_secs(30),
-            Some(16 << 20),
+            // Memory and linked members need a 128 MiB builder during capture.
+            Some(144 << 20),
         )
         .unwrap();
         let b = BackupState::new(dir.path(), None, 2).unwrap();

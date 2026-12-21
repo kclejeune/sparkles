@@ -38,13 +38,13 @@
 //!   `SERVICE` request so full `OutboundPolicy` (DNS/IP) checks and `SERVICE SILENT`
 //!   unit-solution semantics match ordinary `SERVICE` execution.
 //! - **Cursor & work accounting parity:** Streaming cursor execution preserves
-//!   `cursor/service.rs` strict late-head JSON refusal, `svcread` byte metering, and
+//!   `cursor/service.rs` late-head JSON replay, `svcread` byte metering, and
 //!   `LocalEndpoints` `call_cursor` memory-parent accounting. Staged remote rows are
 //!   charged by actual column capacity and counted once in `ctx.rows_produced`.
 
 use super::ctx::{Charge, Ctx, TermKind};
 use super::cursor::{CursorOptions, FallbackPolicy};
-use super::exec::{LocalCall, Meter, RemoteAnswer, ServiceSolution};
+use super::exec::{LocalCall, RemoteAnswer, ServiceSolution};
 use super::expr::Expr;
 use super::plan::{Kind, Node, PathEnd, join_est};
 use super::table::{Table, VarId};
@@ -1225,7 +1225,7 @@ pub(super) fn execute(
 }
 
 /// Fetch one remote or local `SERVICE` query on the streaming cursor path, preserving
-/// `cursor/service.rs`'s strict late-head JSON refusal, `svcread` metering, and
+/// `cursor/service.rs`'s late-head JSON replay, `svcread` metering, and
 /// `LocalEndpoints` `call_cursor` memory-parent accounting.
 fn fetch_cursor_table(
     ctx: &Arc<Ctx>,
@@ -1235,8 +1235,6 @@ fn fetch_cursor_table(
     fallback: FallbackPolicy,
     remote_charge: &Charge<'_>,
 ) -> Result<(Table, usize)> {
-    let http_strict =
-        !spec.silent && fallback.at_pull(ctx) == FallbackPolicy::RejectMaterialization;
     let service_var_names: Vec<String> =
         spec.service_vars.iter().map(|v| ctx.var_name(*v)).collect();
     let mut remote = Table::new(spec.service_vars.clone());
@@ -1304,11 +1302,7 @@ fn fetch_cursor_table(
             return Ok(());
         }
 
-        let meter = Meter {
-            ctx,
-            strict: http_strict,
-        };
-        let mut answer = RemoteAnswer::open(ctx, &spec.endpoint, query, Some(meter))?;
+        let mut answer = RemoteAnswer::open(ctx, &spec.endpoint, query)?;
         let _entered = answer.span.clone().entered();
         while let Some(solution) = answer.next_solution() {
             let solution = solution?;
@@ -1341,7 +1335,7 @@ fn fetch_cursor_table(
 }
 
 /// Execute a [`BoundServiceSpec`] from the streaming cursor (`cursor/whole.rs`), preserving
-/// strict cursor `SERVICE` safeguards (`RemoteAnswer` metering / late-head refusal and
+/// strict cursor `SERVICE` safeguards (`RemoteAnswer` metering and late-head replay and
 /// `LocalEndpoints` `call_cursor` memory-parent accounting).
 pub(super) fn execute_cursor(
     ctx: &Arc<Ctx>,

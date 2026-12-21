@@ -7,7 +7,7 @@
 //! top-level `results` or `boolean` member, to tell the two orders apart before
 //! sparesults sees a byte. When results arrive first, keep the charged raw
 //! bindings until the head is known and replay with the head first. This lets
-//! sparesults decode one solution at a time. Strict cursor admission is in exec.
+//! sparesults decode one solution at a time for both cursor policies.
 //!
 //! The charge comes from byte counts alone, reserved in [`Metered::read`] before the
 //! parser has the bytes, so it is in place before the parser builds anything from them.
@@ -1277,6 +1277,11 @@ fn read_late_json_inner(
                     bytes[comma..end].rotate_left(1);
                     bytes[first..end].rotate_right(end - comma);
                     ctx.check().map_err(io::Error::other)?;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected a SPARQL JSON head with variables",
+                    ));
                 }
                 return Ok((bytes, incomplete_retries));
             }
@@ -1316,6 +1321,13 @@ fn read_late_json_inner(
                         in_head = false;
                     }
                     JsonEvent::ObjectKey(key) if prev_depth == 1 => {
+                        // The probe has already consumed the first results key.
+                        if key == "results" {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "duplicate SPARQL JSON results",
+                            ));
+                        }
                         in_head = key.as_ref() == "head";
                         if in_head {
                             if head_separator.is_some() {
@@ -1543,6 +1555,8 @@ mod tests {
         ctx.attach_owner();
 
         let bad_cases = [
+            br#"{"results":{"bindings":[]}}"#.as_slice(),
+            br#"{"results":{"bindings":[]},"head":{"vars":[]},"results":{"bindings":[]}}"#.as_slice(),
             br#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:s"}}]},"head":{"vars":["s"]"#.as_slice(),
             br#"{"results":{"bindings":[{"s":{"type":"uri","value":"urn:s"}}]},"head":{"vars":["s"]}} trailing"#.as_slice(),
             br#"{"results":{"bindings":[]},"head":{"vars":["s"],"links":123}}"#.as_slice(),

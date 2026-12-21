@@ -343,13 +343,14 @@ fn assert_cursor_operator_spans(spans: &[SpanData]) {
 /// runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_in_place_cursor_has_operator_spans() {
-    // a server memory pool, under which automatic execution admits cursors
+    // Automatic execution admits cursors under a server pool. Leave room for
+    // the bulk builder that compacts the fixture before tracing the query.
     let s = server_with(|dir| {
         AppState::with_memory(
             dir,
             StoreOptions::default(),
             Duration::from_secs(30),
-            Some(64 << 20),
+            Some(192 << 20),
         )
         .unwrap()
     });

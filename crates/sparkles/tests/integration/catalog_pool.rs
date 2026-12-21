@@ -9,10 +9,10 @@ const MB: u64 = 1 << 20;
 /// A million rows of three columns.
 const CROSS: &str = "SELECT ?a ?b ?x ?y WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y } ORDER BY ?x ?y";
 
-fn catalog() -> (Catalog, Dataset) {
+fn catalog(pool_bytes: u64) -> (Catalog, Dataset) {
     let cat = Catalog::memory(CatalogOptions {
         memory: MemoryOptions {
-            pool_bytes: Some(MB),
+            pool_bytes: Some(pool_bytes),
             ..Default::default()
         },
         ..Default::default()
@@ -40,10 +40,14 @@ fn server_memory(r: Result<sparkles::sparql::QueryResult, Error>) -> bool {
 
 #[test]
 fn memory_clones_use_the_catalog_pool() {
-    let (cat, a) = catalog();
+    // Allow the clone's generation build, then leave one MiB for queries.
+    let (cat, a) = catalog(129 * MB);
     let b = cat
         .clone_dataset("a", "b", &CloneRequest::default(), &Default::default())
         .unwrap();
+    let pool = cat.pool().unwrap();
+    assert_eq!(pool.granted(), 0);
+    let _held = pool.work_parent().reserve(128 * MB).unwrap();
     assert!(server_memory(a.query_with(CROSS, &Default::default())));
     match b.query_with(CROSS, &Default::default()) {
         Err(Error::BudgetExceeded(x)) => assert_eq!(x.kind, BudgetKind::ServerMemory),
@@ -97,7 +101,7 @@ fn memory_clones_get_their_own_cache_namespace() {
 
 #[test]
 fn transaction_updates_use_the_dataset_pool() {
-    let (_cat, a) = catalog();
+    let (_cat, a) = catalog(MB);
     let u = "DELETE { ?a <urn:none> ?b } WHERE { SELECT ?a ?b WHERE { ?a <urn:p> ?x . ?b <urn:p> ?y } ORDER BY ?x ?y }";
     let direct = a.update_with(u, &Default::default());
     assert!(
