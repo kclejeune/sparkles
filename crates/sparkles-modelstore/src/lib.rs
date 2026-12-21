@@ -516,12 +516,9 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
         .map_err(|e| Error::Invalid(format!("{}: {e}", dir.join(MANIFEST).display())))
 }
 
-/// The default selection of a Hub repository's files: what a sentence-transformers or
-/// Transformers model needs to run from safetensors. That is the JSON files at the root
-/// (configuration, tokenizer, modules), the safetensors weights (one file or shards),
-/// a SentencePiece `tokenizer.model`, and the `config.json` of each numbered module
-/// directory such as `1_Pooling`. ONNX, OpenVINO, PyTorch pickles, READMEs and other
-/// formats are skipped. A caller that needs other files lists them explicitly.
+/// Moved to `sparkles_embed::sentence_transformers_files`. Kept temporarily until
+/// downstream callers migrate out of `sparkles-modelstore`.
+#[deprecated(note = "moved to sparkles_embed::sentence_transformers_files")]
 pub fn sentence_transformers_files(path: &str) -> bool {
     let (dir, file) = match path.rsplit_once('/') {
         Some((d, f)) => (Some(d), f),

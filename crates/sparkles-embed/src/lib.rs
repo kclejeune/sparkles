@@ -39,7 +39,7 @@ use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 
 pub use pooling::Pooling;
-pub use snapshot::{Arch, SnapshotConfig, hub_select};
+pub use snapshot::{Arch, SnapshotConfig, hub_select, sentence_transformers_files};
 
 use model::{Loaded, Settings};
 
@@ -147,10 +147,18 @@ impl std::fmt::Debug for Release {
     }
 }
 
+/// Default inference pool thread count derived from available CPU parallelism,
+/// clamped to `1..=4`.
+pub fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 4).clamp(1, 4))
+        .unwrap_or(1)
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options {
-            threads: 2,
+            threads: default_threads(),
             idle_unload: Some(Duration::from_secs(600)),
             max_queued: 4096,
             micro_batch: 16,

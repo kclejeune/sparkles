@@ -105,10 +105,37 @@ fn as_u32(v: Option<&Value>) -> Option<u32> {
     }
 }
 
+/// The default selection of a Hub repository's files: what a sentence-transformers or
+/// Transformers model needs to run from safetensors. That is the JSON files at the root
+/// (configuration, tokenizer, modules), the safetensors weights (one file or shards),
+/// a SentencePiece `tokenizer.model`, and the `config.json` of each numbered module
+/// directory such as `1_Pooling`. ONNX, OpenVINO, PyTorch pickles, READMEs and other
+/// formats are skipped. A caller that needs other files lists them explicitly.
+pub fn sentence_transformers_files(path: &str) -> bool {
+    let (dir, file) = match path.rsplit_once('/') {
+        Some((d, f)) => (Some(d), f),
+        None => (None, path),
+    };
+    match dir {
+        None => {
+            file.ends_with(".json") && !file.starts_with("onnx")
+                || file == "model.safetensors"
+                || (file.starts_with("model-") && file.ends_with(".safetensors"))
+                || file == "tokenizer.model"
+        }
+        Some(d) => {
+            !d.contains('/')
+                && d.split_once('_')
+                    .is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+                && file == "config.json"
+        }
+    }
+}
+
 /// The files of a Hub repository an embedding model needs
-/// ([`sparkles_modelstore::sentence_transformers_files`]).
+/// ([`sentence_transformers_files`]).
 pub fn hub_select(path: &str) -> bool {
-    sparkles_modelstore::sentence_transformers_files(path)
+    sentence_transformers_files(path)
 }
 
 impl SnapshotConfig {
