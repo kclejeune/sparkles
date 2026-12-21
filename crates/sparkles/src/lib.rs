@@ -4,10 +4,14 @@
 //! and the [`querybuilder`] are defined here.
 
 pub use sparkles_core::{
-    access, algo, annotations, branch, builder, check, codec, commit, disk, duration, error,
-    explain, formats, fsutil, geo, guard, history, holds, id, index, io, ioacct, jena_formats,
-    managed, migrate, nesting, outbound, patch, patterns, preview, rank, replication, sparql,
-    spill, store, stored, syntaxes, task, text, threads, trix, validation, vector, vocab, xsd,
+    access, algo, annotations, branch, commit, error, explain, geo, guard, history, holds, managed,
+    outbound, patch, patterns, preview, rank, replication, sparql, store, stored, syntaxes, task,
+    text, trix, validation, vector, vocab, xsd,
+};
+#[doc(hidden)]
+pub use sparkles_core::{
+    builder, check, codec, disk, duration, formats, fsutil, id, index, io, ioacct, jena_formats,
+    migrate, nesting, spill, threads,
 };
 pub use sparkles_incremental as incr;
 pub use sparkles_mapping::{mapping, stored_mappings, tabular};
@@ -21,6 +25,7 @@ pub mod cloning;
 pub mod cursor;
 pub mod dataset;
 pub mod embed;
+pub mod error_class;
 pub mod evidence;
 #[cfg(feature = "fmt")]
 pub mod fmt;
@@ -58,6 +63,7 @@ pub use dataset::{
     ConstructedDataset, ConstructedGraph, ConstructedQuadIter, Dataset, DatasetOptions, GraphView,
     QuadIter, Solution, Solutions, SolutionsIter, Transaction,
 };
+pub use error_class::{ErrorCategory, ErrorExt};
 #[cfg(feature = "backup")]
 pub use handles::Backups;
 #[cfg(feature = "graphql")]

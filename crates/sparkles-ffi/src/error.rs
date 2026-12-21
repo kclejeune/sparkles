@@ -27,6 +27,8 @@ pub enum ErrorKind {
     Poisoned,
     StorageFull,
     Io,
+    /// a backup repository failure
+    Backup,
     /// the database directory is locked by another process
     Locked,
     /// a write transaction was aborted by an earlier failure, or has ended
@@ -87,92 +89,44 @@ impl From<Malformed> for FfiError {
 
 impl From<sparkles::Error> for FfiError {
     fn from(e: sparkles::Error) -> FfiError {
-        use sparkles::Error as E;
+        use sparkles::{Error as E, ErrorCategory as C, ErrorExt};
         let message = e.to_string();
         let code = Some(e.code().to_string());
-        let kind = match &e {
-            E::Io(_) => ErrorKind::Io,
-            E::SparqlSyntax(_) => ErrorKind::SparqlSyntax,
-            E::RdfParse(_) => ErrorKind::RdfParse,
-            E::Timeout => ErrorKind::Timeout,
-            E::Cancelled => ErrorKind::Cancelled,
-            E::BudgetExceeded(b) => {
-                return FfiError::Engine {
-                    kind: ErrorKind::BudgetExceeded,
-                    detail: message,
-                    code,
-                    budget: Some(b.kind.as_str().to_string()),
-                    limit: Some(b.limit),
-                    requested: Some(b.requested),
-                };
-            }
-            E::Unsupported(_) => ErrorKind::Unsupported,
-            // a strict classification that would leave axioms out, as an OWL API
-            // reasoner throws on what it does not support
-            E::Component(c) if c.component == "classifier" => ErrorKind::Unsupported,
-            E::Locked { .. } => ErrorKind::Locked,
-            E::Invalid(_) => ErrorKind::Invalid,
-            E::Corrupt(_) => ErrorKind::Corrupt,
-            E::Service(_) => ErrorKind::Service,
-            E::Poisoned => ErrorKind::Poisoned,
-            E::TextUnavailable(_) => ErrorKind::Unsupported,
-            E::NotFound(_) => ErrorKind::NotFound,
-            E::HistoryGone(_) => ErrorKind::HistoryGone,
-            E::HistoryUnsupported(_) => ErrorKind::HistoryUnsupported,
-            E::Conflict(_) => ErrorKind::Conflict,
-            E::Rejected(_) => ErrorKind::Rejected,
-            E::GuardMissing(_) => ErrorKind::GuardMissing,
-            E::GateFailed(_) => ErrorKind::Rejected,
-            E::GateMissing(_) => ErrorKind::GuardMissing,
-            E::NotPermitted(_) => ErrorKind::NotPermitted,
-            E::StorageFull(_) => ErrorKind::StorageFull,
-            E::PreconditionFailed(_) => ErrorKind::PreconditionFailed,
-            E::WriterBusy => ErrorKind::WriterBusy,
-            E::Branch(b) => match b.kind {
-                sparkles::branch::BranchErrorKind::Invalid => ErrorKind::Invalid,
-                sparkles::branch::BranchErrorKind::Forbidden => ErrorKind::NotPermitted,
-                sparkles::branch::BranchErrorKind::NotFound
-                | sparkles::branch::BranchErrorKind::Gone => ErrorKind::NotFound,
-                sparkles::branch::BranchErrorKind::Conflict => ErrorKind::Conflict,
-                sparkles::branch::BranchErrorKind::Unsupported => ErrorKind::Unsupported,
-            },
-            E::Patch(p) => match p.kind {
-                sparkles::patch::PatchErrorKind::Syntax => ErrorKind::RdfParse,
-                sparkles::patch::PatchErrorKind::Term => ErrorKind::Invalid,
-                sparkles::patch::PatchErrorKind::PrevMismatch => ErrorKind::Conflict,
-            },
-            E::Managed(m) => {
-                use sparkles::managed::ManagedErrorKind as K;
-                match m.kind {
-                    K::UnsupportedProfile => ErrorKind::Unsupported,
-                    K::Unavailable | K::HoldsUnavailable => ErrorKind::Corrupt,
-                    K::EvidenceUnavailable => ErrorKind::NotFound,
-                    K::IncompleteEvidence
-                    | K::UnanchoredEvidence
-                    | K::SpanMismatch
-                    | K::OriginNotReproduced => ErrorKind::Invalid,
-                    K::Protected
-                    | K::HoldConflict
-                    | K::HoldsLimit
-                    | K::ImmutableRecordConflict
-                    | K::HeadChanged
-                    | K::IdempotencyConflict
-                    | K::AuthorityChanged
-                    | K::PolicyChanged
-                    | K::TargetChanged
-                    | K::DecisionSuperseded
-                    | K::TargetWithdrawn
-                    | K::EvidenceConflict
-                    | K::ProjectionUnavailable
-                    | K::IdentityConflict
-                    | K::ConfigurationHistoryInactive
-                    | K::LeaseLost
-                    | K::PublicationConflict
-                    | K::JobsOverloaded
-                    | K::JobsRecovering
-                    | K::EvidenceSettingsDrift => ErrorKind::Conflict,
-                }
-            }
+        if let E::BudgetExceeded(b) = &e {
+            return FfiError::Engine {
+                kind: ErrorKind::BudgetExceeded,
+                detail: message,
+                code,
+                budget: Some(b.kind.as_str().to_string()),
+                limit: Some(b.limit),
+                requested: Some(b.requested),
+            };
+        }
+        let kind = match e.category() {
+            C::Io => ErrorKind::Io,
+            C::SparqlSyntax => ErrorKind::SparqlSyntax,
+            C::RdfSyntax => ErrorKind::RdfParse,
+            C::Timeout => ErrorKind::Timeout,
+            C::Cancelled => ErrorKind::Cancelled,
+            C::BudgetExceeded => ErrorKind::BudgetExceeded,
+            C::Unsupported => ErrorKind::Unsupported,
+            C::HistoryUnsupported => ErrorKind::HistoryUnsupported,
+            C::Invalid => ErrorKind::Invalid,
+            C::Conflict => ErrorKind::Conflict,
+            C::WriterBusy => ErrorKind::WriterBusy,
+            C::PreconditionFailed => ErrorKind::PreconditionFailed,
+            C::WriteRejected => ErrorKind::Rejected,
+            C::GuardMissing => ErrorKind::GuardMissing,
+            C::NotFound => ErrorKind::NotFound,
+            C::HistoryGone => ErrorKind::HistoryGone,
+            C::NotPermitted => ErrorKind::NotPermitted,
+            C::Service => ErrorKind::Service,
+            C::Corrupt => ErrorKind::Corrupt,
+            C::Poisoned => ErrorKind::Poisoned,
+            C::StorageFull => ErrorKind::StorageFull,
+            C::Locked => ErrorKind::Locked,
+            C::Backup => ErrorKind::Backup,
+            C::Internal => ErrorKind::Other,
             _ => ErrorKind::Other,
         };
         FfiError::Engine {
@@ -206,5 +160,33 @@ mod tests {
             }));
             assert_eq!(FfiError::from(error).kind(), ErrorKind::HistoryGone);
         }
+    }
+
+    #[test]
+    fn backup_text_history_and_patch_map_via_canonical_category() {
+        let backup = sparkles::Error::Component(Box::new(sparkles::error::ComponentError::new(
+            "backup",
+            "repository-locked",
+            "locked",
+        )));
+        assert_eq!(FfiError::from(backup).kind(), ErrorKind::Backup);
+        assert_eq!(
+            FfiError::from(sparkles::Error::TextUnavailable("stale".into())).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            FfiError::from(sparkles::Error::HistoryUnsupported("none".into())).kind(),
+            ErrorKind::HistoryUnsupported
+        );
+        let patch = sparkles::Error::Patch(Box::new(sparkles::patch::PatchError {
+            kind: sparkles::patch::PatchErrorKind::PrevMismatch,
+            message: "prev mismatch".into(),
+            row: None,
+            line: Some(1),
+            column: None,
+            offset: None,
+            mismatch: None,
+        }));
+        assert_eq!(FfiError::from(patch).kind(), ErrorKind::Conflict);
     }
 }

@@ -26,9 +26,10 @@ pub fn new_err(py: Python<'_>, class: &str, msg: impl Into<String>) -> PyErr {
 
 /// `sparkles::Error` as the exception of §5 of the spec.
 pub fn engine(py: Python<'_>, e: sparkles::Error) -> PyErr {
-    use sparkles::Error as E;
+    use sparkles::{Error as E, ErrorCategory as C, ErrorExt};
     let msg = e.to_string();
     let code = e.code().to_owned();
+    let retryable = e.is_retryable();
     // Manchester text that does not read is invalid input, with the reason, the span in
     // UTF-16 code units and the candidates of an ambiguous name as attributes
     #[cfg(feature = "ontology")]
@@ -51,103 +52,47 @@ pub fn engine(py: Python<'_>, e: sparkles::Error) -> PyErr {
         }
         return err;
     }
-    if matches!(&e, E::Component(c) if c.component == "backup") {
-        let err = new_err(py, "BackupError", msg);
-        let _ = err.value(py).setattr("code", code);
+    if let E::BudgetExceeded(b) = e {
+        let err = new_err(py, "BudgetExceededError", msg);
+        let v = err.value(py);
+        let _ = v.setattr("code", code);
+        let _ = v.setattr("kind", b.kind.as_str());
+        let _ = v.setattr("retryable", retryable);
+        let _ = v.setattr("limit", b.limit);
+        let _ = v.setattr("requested", b.requested);
         return err;
     }
-    let busy = matches!(e, E::WriterBusy);
-    let class = match e {
-        E::Component(ref c) if c.component == "memory" => {
+    let class = match &e {
+        E::Component(c) if c.component == "memory" => {
             sparkles_mcp::mcp::embedded::error_class(c)
         }
-        E::Io(io) => return PyErr::from(io),
-        E::SparqlSyntax(_) => "SparqlSyntaxError",
-        E::RdfParse(_) => "RdfSyntaxError",
-        E::Timeout => "QueryTimeoutError",
-        E::Cancelled => "CancelledError",
-        E::BudgetExceeded(b) => {
-            let err = new_err(py, "BudgetExceededError", msg);
-            let v = err.value(py);
-            let _ = v.setattr("code", code);
-            let _ = v.setattr("kind", b.kind.as_str());
-            let _ = v.setattr(
-                "retryable",
-                b.kind == sparkles::BudgetKind::ServerMemory && b.requested <= b.limit,
-            );
-            let _ = v.setattr("limit", b.limit);
-            let _ = v.setattr("requested", b.requested);
-            return err;
-        }
-        E::Unsupported(_) => "UnsupportedError",
-        E::Locked { .. } => "DatasetLockedError",
-        E::Invalid(_) => "InvalidInputError",
-        E::Corrupt(_) | E::Poisoned | E::StorageFull(_) => "StorageError",
-        E::Service(_) => "ServiceError",
-        E::NotFound(_) | E::HistoryGone(_) => "NotFoundError",
-        E::HistoryUnsupported(_) => "UnsupportedError",
-        E::Conflict(_) | E::PreconditionFailed(_) | E::WriterBusy => "ConflictError",
-        E::Rejected(_) | E::GuardMissing(_) | E::GateFailed(_) | E::GateMissing(_) => {
-            "WriteRejectedError"
-        }
-        E::NotPermitted(_) => "PermissionDeniedError",
-        E::Branch(ref b) => match b.kind {
-            sparkles::branch::BranchErrorKind::Invalid => "InvalidInputError",
-            sparkles::branch::BranchErrorKind::Forbidden => "PermissionDeniedError",
-            sparkles::branch::BranchErrorKind::NotFound
-            | sparkles::branch::BranchErrorKind::Gone => "NotFoundError",
-            sparkles::branch::BranchErrorKind::Conflict => "ConflictError",
-            sparkles::branch::BranchErrorKind::Unsupported => "UnsupportedError",
+        E::Io(_) => match e {
+            E::Io(io) => return PyErr::from(io),
+            _ => unreachable!(),
         },
-        E::Patch(ref p) => match p.kind {
-            sparkles::patch::PatchErrorKind::Syntax => "RdfSyntaxError",
-            sparkles::patch::PatchErrorKind::Term => "InvalidInputError",
-            sparkles::patch::PatchErrorKind::PrevMismatch => "ConflictError",
-        },
-        E::Managed(ref m) => {
-            use sparkles::managed::ManagedErrorKind as K;
-            match m.kind {
-                K::UnsupportedProfile => "UnsupportedError",
-                K::Unavailable | K::HoldsUnavailable => "StorageError",
-                K::EvidenceUnavailable => "NotFoundError",
-                K::IncompleteEvidence
-                | K::UnanchoredEvidence
-                | K::SpanMismatch
-                | K::OriginNotReproduced => "InvalidInputError",
-                K::Protected
-                | K::HoldConflict
-                | K::HoldsLimit
-                | K::ImmutableRecordConflict
-                | K::HeadChanged
-                | K::IdempotencyConflict
-                | K::AuthorityChanged
-                | K::PolicyChanged
-                | K::TargetChanged
-                | K::DecisionSuperseded
-                | K::TargetWithdrawn
-                | K::EvidenceConflict
-                | K::ProjectionUnavailable
-                | K::IdentityConflict
-                | K::ConfigurationHistoryInactive
-                | K::LeaseLost
-                | K::PublicationConflict
-                | K::JobsOverloaded
-                | K::JobsRecovering
-                | K::EvidenceSettingsDrift => "ConflictError",
-            }
-        }
-        _ => match code.as_str() {
-            "not-found" | "no-such-graph" | "no-such-branch" => "NotFoundError",
-            "conflict" | "precondition-failed" | "superseded" => "ConflictError",
-            "timeout" => "QueryTimeoutError",
-            "cancelled" => "CancelledError",
-            "invalid" | "invalid-schema" | "invalid-name" => "InvalidInputError",
-            "unsupported" | "classification-incomplete" => "UnsupportedError",
+        _ => match e.category() {
+            C::Io => unreachable!(),
+            C::SparqlSyntax => "SparqlSyntaxError",
+            C::RdfSyntax => "RdfSyntaxError",
+            C::Timeout => "QueryTimeoutError",
+            C::Cancelled => "CancelledError",
+            C::BudgetExceeded => "BudgetExceededError",
+            C::Unsupported | C::HistoryUnsupported => "UnsupportedError",
+            C::Invalid => "InvalidInputError",
+            C::Conflict | C::PreconditionFailed | C::WriterBusy => "ConflictError",
+            C::WriteRejected | C::GuardMissing => "WriteRejectedError",
+            C::NotFound | C::HistoryGone => "NotFoundError",
+            C::NotPermitted => "PermissionDeniedError",
+            C::Service => "ServiceError",
+            C::Corrupt | C::Poisoned | C::StorageFull => "StorageError",
+            C::Locked => "DatasetLockedError",
+            C::Backup => "BackupError",
+            C::Internal => "SparklesError",
             _ => "SparklesError",
         },
     };
     let err = new_err(py, class, msg);
-    let _ = err.value(py).setattr("retryable", busy);
+    let _ = err.value(py).setattr("retryable", retryable);
     let _ = err.value(py).setattr("code", code);
     err
 }
