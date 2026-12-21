@@ -38,7 +38,36 @@ The branch selector applies to the graph, map and facets. Changing branches
 clears the comparison and selection. Date facets spanning at most two calendar
 years show distinct entity counts by month.
 
-Sparkles renders resource neighbourhoods, vector neighbours, `text:query` hits, and nearby features in Explore using sigma.js WebGL and ForceAtlas2 (`L` list view; Cytoscape fallback without WebGL; [spec](../specs/U06-large-graph-rendering.md), [USAGE.md](../USAGE.md#the-explore-overview)). The canvas holds 100,000 nodes under a 5,000-node draw budget (WebGL past 1,000 visible nodes), groups >25 fan-out predicates into paged nodes, and filters locally via **Filters** (`Shift+G`).
+Explore shows resource neighbourhoods, vector neighbours, `text:query` hits and
+nearby features. Press `L` to switch between the graph and the list of drawn nodes.
+
+### Filter and expand a neighbourhood
+
+Open **Filters** (`Shift+G`) to choose which nodes and edges appear on the canvas.
+In this example, clearing `c:student` hides the group of students enrolled in
+Logic 101. **Reset** restores the group without reloading the course.
+
+![The Filters panel shows five of six nodes and four of five edges with the student predicate unchecked.](../images/explore-filters.png)
+
+When more than 25 neighbours share a predicate in one direction, Explore
+draws a dashed group node. Select **1,000 via c:student** to see the
+students in pages of 100. Selecting **c:Graduate** narrows the list to
+250 students. **Draw** adds one student to the graph.
+
+![The group panel beside Logic 101 lists the first 100 of 250 graduate students and offers Draw this page.](../images/explore-group.png)
+
+Clear the class selection and choose **Draw this page** on each of the ten
+pages. The graph now has 1,006 nodes, including the course and the group.
+The toolbar shows **WebGL** once the graph exceeds 1,000 visible nodes.
+
+![The WebGL graph shows Logic 101 and its students with 1,006 nodes and 1,005 edges.](../images/explore-webgl.png)
+
+Explore holds up to 100,000 nodes and draws up to 5,000 by default.
+Large graphs use sigma.js and the ForceAtlas2 layout. Without WebGL,
+Explore uses Cytoscape and limits the drawing to 1,000 nodes.
+[Graph rendering](../specs/U06-large-graph-rendering.md) · [Explore overview](../USAGE.md#the-explore-overview)
+
+### Inspect the graph
 
 - Paths (`Shift+P`) find one, all, or `k` shortest paths with length, direction, predicate, hub, and reifier-weight filters ([spec](../specs/U09-path-finder.md), [USAGE.md](../USAGE.md#finding-paths-in-explore)).
 - Lenses (`Shift+L`) map degree, class colour, dashed inferred edges, or cancellable PageRank, betweenness, k-core, triangles, WCC, Louvain, Leiden, and GraphRAG communities ([spec](../specs/U10-canvas-lenses.md), [USAGE.md](../USAGE.md#algorithm-lenses)).
@@ -55,6 +84,28 @@ A SHACL guard preview checks the selected node even when other findings remain.
 [Reviewed updates](../API.md#reviewed-updates-and-uploads) bind a fix to one graph,
 the dataset, branch UUID and head. Replacing a branch invalidates a review even
 when the new branch has the same commit number.
+
+## Workbench trees
+
+In **Workbench → Ontology**, the **Tree** tab pairs each selection with its
+axioms in the **Frame** pane. In the university ontology, the asserted
+**Classes** tree places **Professor** under **Employee**. The frame also
+shows the restriction `teaches some Course`.
+
+![The expanded class tree shows the path from Agent through Person and Employee to Professor.](../images/ontology-editor.png)
+
+Switch to **Object properties** and expand **member of**, then **works for**.
+The frame for **head of** identifies **works for** as its superproperty
+and **Department** as its range.
+
+![The object property tree shows head of beneath works for, with Functional checked in the frame.](../images/ontology-properties.png)
+
+Switch to **Individuals** and expand **Professor**. Select **Ada Lovelace**
+to see the assertion that she teaches **Logic 101**. The
+[ontology editor guide](ontology-workbench.md#ontology-editor) explains
+how to compare asserted and inferred hierarchies.
+
+![The individuals tree groups Ada Lovelace under Professor and her frame lists Logic 101 under object property assertions.](../images/ontology-individuals.png)
 
 ## Maps
 
