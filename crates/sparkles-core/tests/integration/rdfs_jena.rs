@@ -3,7 +3,8 @@
 //! `tests/rdfs` holds TriG data and suites of a schema and queries. The queries cover
 //! every pattern shape Jena's `MatchRDFS` tells apart, and the suites the schemas whose
 //! answers differ by Jena's rules: a full schema, one without a class hierarchy, and one
-//! of subproperties only. `expected.json` holds Jena 6.2's answers, which
+//! of subproperties only. `expected.json` holds Jena 6.2 answers and the additional
+//! path and graph answers from Jena 5.6, which
 //! `scripts/rdfs-jena-expected.sh` regenerates. Answers are compared as sets: Jena returns
 //! some derived triples more than once, Sparkles once per graph.
 
@@ -114,21 +115,33 @@ fn suite(name: &str, failures: &mut Vec<String>) -> usize {
             }
             continue;
         }
-        let ours: Rows = r
-            .rows()
-            .unwrap()
-            .into_iter()
-            .map(|row| {
-                let mut v: Vec<(String, String)> = r
-                    .variables()
-                    .iter()
-                    .zip(row.values())
-                    .filter_map(|(k, t)| Some((k.clone(), t.as_ref()?.to_string())))
-                    .collect();
-                v.sort();
-                v
-            })
-            .collect();
+        let ours: Rows = if matches!(r.kind, QueryKind::Describe | QueryKind::Construct) {
+            r.triples()
+                .iter()
+                .map(|t| {
+                    vec![
+                        ("o".into(), t.object.to_string()),
+                        ("p".into(), t.predicate.to_string()),
+                        ("s".into(), t.subject.to_string()),
+                    ]
+                })
+                .collect()
+        } else {
+            r.rows()
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    let mut v: Vec<(String, String)> = r
+                        .variables()
+                        .iter()
+                        .zip(row.values())
+                        .filter_map(|(k, t)| Some((k.clone(), t.as_ref()?.to_string())))
+                        .collect();
+                    v.sort();
+                    v
+                })
+                .collect()
+        };
         let theirs = jena_rows(jena);
         if ours != theirs {
             failures.push(format!(
@@ -284,4 +297,147 @@ fn many_subclasses() {
     assert_eq!(count("SELECT ?x { GRAPH ?g { ?x a ex:Top } }"), 0);
     // each instance: its stored class and ex:Top, once for i0
     assert_eq!(count("SELECT ?x ?t { ?x a ?t }"), 40);
+}
+
+#[test]
+fn symmetric_description_includes_incoming_superproperties_and_derived_instances() {
+    use sparkles_core::sparql::describe::{DescribeMode, DescribeOptions};
+    let opts = QueryOptions {
+        rdfs: Some(Arc::new(RdfsOnRead::fixed(schema("full")))),
+        describe: DescribeOptions {
+            mode: DescribeMode::Scbd,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = store();
+    let result = query(
+        store.snapshot(),
+        &format!("{PREFIXES} DESCRIBE ex:beth ex:Animal ex:Thing ex:Agent"),
+        &opts,
+    )
+    .unwrap();
+    for (subject, predicate, object) in [
+        ("ann", "hasParent", "beth"),
+        ("tom", "type", "Animal"),
+        ("tom", "type", "Thing"),
+        ("ann", "type", "Agent"),
+    ] {
+        assert!(
+            result.triples().iter().any(|t| t.subject.to_string()
+                == format!("<http://example.org/{subject}>")
+                && t.predicate.as_str().ends_with(predicate)
+                && t.object.to_string() == format!("<http://example.org/{object}>")),
+            "{subject} {predicate} {object}: {:?}",
+            result.triples()
+        );
+    }
+}
+
+#[test]
+fn virtual_type_path_plans_many_domain_branches_on_the_default_stack() {
+    let store = Store::in_memory(StoreOptions::default());
+    store
+        .load(&[Source::from_bytes(
+            b"<urn:first> <urn:p00000> <urn:o> .\n<urn:last> <urn:p16383> <urn:o> .".to_vec(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let domains: Vec<_> = (0..16384)
+        .map(|i| {
+            oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked(format!("urn:p{i:05}")),
+                oxrdf::vocab::rdfs::DOMAIN,
+                oxrdf::NamedNode::new_unchecked("urn:Class"),
+            )
+        })
+        .collect();
+    let opts = QueryOptions {
+        rdfs: Some(Arc::new(RdfsOnRead::fixed(RdfsSchema::from_triples(
+            &domains,
+        )))),
+        ..Default::default()
+    };
+    let result = query(store.snapshot(), "SELECT ?x { ?x a+ <urn:Class> }", &opts).unwrap();
+    let subjects: BTreeSet<_> = result
+        .rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.values()[0].as_ref().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        subjects,
+        BTreeSet::from(["<urn:first>".into(), "<urn:last>".into()])
+    );
+}
+
+#[test]
+fn virtual_path_tables_respect_planning_memory() {
+    let store = store();
+    for (path, predicate) in [
+        ("a+", oxrdf::vocab::rdfs::SUB_CLASS_OF),
+        ("(!ex:ignored)+", oxrdf::vocab::rdfs::SUB_PROPERTY_OF),
+    ] {
+        let q = format!("{PREFIXES} SELECT * {{ ?x {path} ?y }}");
+        let mut schema = vec![oxrdf::Triple::new(
+            oxrdf::NamedNode::new_unchecked("urn:C"),
+            oxrdf::vocab::rdfs::SUB_CLASS_OF,
+            oxrdf::NamedNode::new_unchecked("urn:D"),
+        )];
+        let run = |schema: &[oxrdf::Triple]| {
+            query(
+                store.snapshot(),
+                &q,
+                &QueryOptions {
+                    rdfs: Some(Arc::new(RdfsOnRead::fixed(RdfsSchema::from_triples(
+                        schema,
+                    )))),
+                    max_memory_bytes: Some(512 * 1024),
+                    ..Default::default()
+                },
+            )
+        };
+        run(&schema).unwrap();
+        schema.extend((0..4096).map(|i| {
+            oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked(format!("urn:child:{i}")),
+                predicate,
+                oxrdf::NamedNode::new_unchecked("urn:parent"),
+            )
+        }));
+        assert!(
+            matches!(run(&schema), Err(sparkles_core::Error::BudgetExceeded(b))
+            if b.kind == sparkles_core::BudgetKind::Memory),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn describe_range_ignores_unrelated_incoming_edges_under_the_row_limit() {
+    let store = store();
+    let mut data = String::from("<urn:owner> <http://example.org/owns> <urn:hub> .\n");
+    for i in 0..200 {
+        data.push_str(&format!("<urn:s{i}> <urn:unrelated> <urn:hub> .\n"));
+    }
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let opts = QueryOptions {
+        rdfs: Some(Arc::new(RdfsOnRead::fixed(schema("full")))),
+        max_rows: Some(20),
+        ..Default::default()
+    };
+    let result = query(store.snapshot(), "DESCRIBE <urn:hub>", &opts).unwrap();
+    assert!(
+        result
+            .triples()
+            .iter()
+            .any(|t| t.object.to_string() == "<http://example.org/Pet>")
+    );
 }

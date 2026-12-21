@@ -456,6 +456,18 @@ export function comparisonProof(
   });
 }
 
+export function supportError(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 408 || error.code === 'timeout')
+      return 'The server ran out of time while checking the justification. ' + error.message;
+    if (error.budget?.kind === 'memory')
+      return `The justification needs ${error.budget.requested} bytes. The server allows ${error.budget.limit} bytes.`;
+    if (error.message.includes('byte budget'))
+      return 'The server refused the justification. ' + error.message;
+  }
+  return error instanceof Error ? error.message : 'No verified support is available.';
+}
+
 export async function explainKeptClause(clause: KeptClause, signal: AbortSignal) {
   const { view, source, part, about, iri } = clause;
   const changed = () => new Error('The selected clause or its reasoning source changed.');
@@ -534,7 +546,6 @@ export async function explainKeptClause(clause: KeptClause, signal: AbortSignal)
         page.items.length !== 1 ||
         (page.items[0] as ClassificationName).iri !== iri) ||
     !Array.isArray(justification) ||
-    justification.length > 256 ||
     justification.some((a) => typeof a !== 'string')
   )
     throw changed();

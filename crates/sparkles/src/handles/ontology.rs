@@ -178,7 +178,7 @@ impl OntologyRequest {
             data_graphs: self.graphs(),
             ontology_graphs: Vec::new(),
             imports: self.imports,
-            location_mapping: Default::default(),
+            ..Default::default()
         }
     }
 }
@@ -3564,6 +3564,28 @@ impl Ontologies {
         assertions: bool,
         opts: &QueryOptions,
     ) -> Result<OntologyDiff> {
+        self.diff_from(req, (self, from, opts), to, assertions, opts)
+    }
+
+    /// Compare a revision on another branch of the same open dataset to this
+    /// branch. Each side has its own caller policy. Both must admit the graphs
+    /// involved, including imports resolved on either side.
+    pub fn diff_from(
+        &self,
+        req: &OntologyRequest,
+        source: (&Ontologies, &At, &QueryOptions),
+        to: &At,
+        assertions: bool,
+        opts: &QueryOptions,
+    ) -> Result<OntologyDiff> {
+        let (before, from, before_opts) = source;
+        let same_policy = std::ptr::eq(opts, before_opts);
+        before.refuse_pinned("a diff reads two states of the history")?;
+        if !self.ds.store().shares_family_with(before.ds.store()) {
+            return Err(Error::invalid(
+                "ontology diff requires branches of the same dataset",
+            ));
+        }
         req.validate()?;
         self.refuse_pinned("a diff reads two states of the history")?;
         if req.inferences {
@@ -3573,10 +3595,22 @@ impl Ontologies {
         }
         let mut opts = self.anchored(opts)?;
         let store = self.ds.store();
-        let hist = crate::access::Preparation::for_request(&opts)?;
         // both selectors resolve once, and the triple diff reads those two commits, so a
         // commit that lands meanwhile does not mix into the answer
-        let a = store.snapshot_at_controlled(from, &hist)?;
+        let before_store = before.ds.store();
+        let cross = before_store.branch_id() != store.branch_id();
+        let mut before_opts = before.anchored(before_opts)?;
+        before_opts.deadline = opts.deadline.into_iter().chain(before_opts.deadline).min();
+        opts.deadline = before_opts.deadline;
+        opts.max_memory_bytes = opts
+            .max_memory_bytes
+            .into_iter()
+            .chain(before_opts.max_memory_bytes)
+            .min();
+        before_opts.max_memory_bytes = opts.max_memory_bytes;
+        let hist = crate::access::Preparation::for_request(&opts)?;
+        check(&before_opts)?;
+        let a = before_store.snapshot_at_controlled(from, &hist)?;
         let b = store.snapshot_at_controlled(to, &hist)?;
         opts.max_memory_bytes = opts
             .max_memory_bytes
@@ -3584,7 +3618,10 @@ impl Ontologies {
         let mut req = req.clone();
         req.at = None;
         // the graphs a read of either state covers: the requested ones and their imports
-        let mut covered: Vec<GraphRef> = self.graphs_at(&a, &req, &opts)?;
+        before_opts.max_memory_bytes = before_opts
+            .max_memory_bytes
+            .map(|cap| cap.saturating_sub(hist.used()));
+        let mut covered: Vec<GraphRef> = before.graphs_at(&a, &req, &before_opts)?;
         for g in self.graphs_at(&b, &req, &opts)? {
             if !covered.contains(&g) {
                 covered.push(g);
@@ -3594,22 +3631,53 @@ impl Ontologies {
             GraphRef::Default => oxrdf::GraphName::DefaultGraph,
             GraphRef::Named(n) => oxrdf::GraphName::NamedNode(oxrdf::NamedNode::new_unchecked(n)),
         };
-        let triples = store.diff_controlled(
-            &At::Commit(a.commit),
-            &At::Commit(b.commit),
-            &crate::store::DiffOptions {
-                max_quads: DIFF_MAX_QUADS,
-                cancel: opts.cancel.clone(),
-                cancellation: opts.cancellation.clone(),
-                deadline: opts.deadline,
-                graphs: opts.graphs.clone(),
-                // one graph is selected in the store's diff, which then holds only its
-                // changes; several are filtered below
-                graph: (covered.len() == 1).then(|| graph_name(&covered[0])),
-                ..Default::default()
-            },
-            &hist,
-        )?;
+        let diff_opts = crate::store::DiffOptions {
+            max_quads: DIFF_MAX_QUADS,
+            cancel: opts.cancel.clone(),
+            cancellation: opts.cancellation.clone(),
+            deadline: opts.deadline,
+            graphs: opts.graphs.clone(),
+            graph: (covered.len() == 1).then(|| graph_name(&covered[0])),
+            ..Default::default()
+        };
+        let comparison_memory;
+        let triples = if cross || !same_policy {
+            let (left, av, left_used) = read_view(&a, &mut before_opts)?;
+            opts.max_memory_bytes = opts
+                .max_memory_bytes
+                .map(|cap| cap.saturating_sub(left_used));
+            let (right, bv, _) = read_view(&b, &mut opts)?;
+            for policy in [&left, &right].into_iter().flatten() {
+                for g in req.graphs().iter().chain(&covered) {
+                    if !match g {
+                        GraphRef::Default => policy.readable(None),
+                        GraphRef::Named(iri) => policy.allows_read_iri(iri),
+                    } {
+                        return Err(Error::NotFound("no such ontology graph".into()));
+                    }
+                }
+            }
+            comparison_memory =
+                std::cell::RefCell::new(crate::reasoning::memory::Memory::query(&opts));
+            crate::store::Diff::between_views(
+                (&av, before_store.resolve(&At::Commit(a.commit))?),
+                (&bv, store.resolve(&At::Commit(b.commit))?),
+                covered.iter().map(graph_name),
+                &crate::store::DiffOptions {
+                    // Each snapshot already carries its own triple protections.
+                    graphs: None,
+                    ..diff_opts
+                },
+                &|bytes| comparison_memory.borrow_mut().grow(bytes),
+            )?
+        } else {
+            store.diff_controlled(
+                &At::Commit(a.commit),
+                &At::Commit(b.commit),
+                &diff_opts,
+                &hist,
+            )?
+        };
         let mut out = OntologyDiff {
             from: a.commit,
             to: b.commit,
@@ -3618,8 +3686,6 @@ impl Ontologies {
             changed_quads: 0,
             method: triples.method,
         };
-        let graphs_of =
-            |snap: &Arc<Snapshot>| -> Result<Opened> { self.open_at(snap, &req, &opts) };
         let changed_in = |o: &Opened, g: &oxrdf::GraphName| {
             o.graphs.iter().any(|r| match (r, g) {
                 (GraphRef::Default, oxrdf::GraphName::DefaultGraph) => true,
@@ -3636,8 +3702,8 @@ impl Ontologies {
         if out.changed_quads == 0 {
             return Ok(out);
         }
-        let oa = graphs_of(&a)?;
-        let ob = graphs_of(&b)?;
+        let oa = before.open_at(&a, &req, &before_opts)?;
+        let ob = self.open_at(&b, &req, &opts)?;
         check(&opts)?;
         let graph = |o: &Opened, ax: &Axiom| -> String {
             o.ontology
@@ -3896,7 +3962,7 @@ pub fn rl_warnings(
             ImportMode::None => ImportMode::None,
             _ => ImportMode::Dataset,
         },
-        location_mapping: inputs.location_mapping.clone(),
+        ..inputs.clone()
     };
     let resolved = sparkles_reasoner::inputs::resolve_readable(snap, &inputs, &|_| true);
     let graph_ids: Vec<Option<Id>> = resolved.graphs.iter().map(|g| g.id(snap)).collect();

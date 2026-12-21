@@ -11,6 +11,8 @@ import {
   countUnionsInAlgebra,
   diffNodeBadge,
   edgeKey,
+  editableReasonInputs,
+  validImportLimit,
   extractQlRewriteInfo,
   formatJustificationError,
   isSameAsPredicate,
@@ -30,6 +32,31 @@ import { OWL_NOTHING, OWL_THING, type Classification } from './ontology';
 import type { GEdge, GNode } from './components/GraphView.svelte';
 
 const EX = 'http://example.org/';
+
+describe('editable reasoning inputs', () => {
+  it('retains exclusions and a zero limit without editing the recorded settings', () => {
+    const recorded = {
+      dataGraphs: ['default'],
+      ontologyGraphs: ['urn:ontology'],
+      imports: 'fetch' as const,
+      skipImports: ['urn:private'],
+      maxImports: 0,
+      locationMapping: [{ name: 'urn:public', altName: 'urn:local' }],
+    };
+    const draft = editableReasonInputs(recorded);
+    expect(draft).toEqual(recorded);
+    draft.skipImports?.push('urn:other');
+    expect(recorded.skipImports).toEqual(['urn:private']);
+  });
+
+  it('uses the server default for older records and validates the inclusive bounds', () => {
+    expect(
+      editableReasonInputs({ dataGraphs: ['default'], ontologyGraphs: [], imports: 'none' }),
+    ).toMatchObject({ maxImports: 100, skipImports: [] });
+    for (const v of [0, 100, 1000]) expect(validImportLimit(v)).toBe(true);
+    for (const v of [undefined, NaN, -1, 1.5, 1001]) expect(validImportLimit(v)).toBe(false);
+  });
+});
 
 describe('clusterUnsatisfiableClasses', () => {
   it('separates root unsatisfiable classes from propagated downstream subclasses', () => {

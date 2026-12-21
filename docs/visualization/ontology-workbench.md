@@ -40,10 +40,14 @@ its axioms without changing the graph header. **Refactor** previews rename,
 merge, deprecation, deletion or a move to a named graph. The preview and
 commit use the same graph, operation and revision tag.
 
-**Semantic diff** compares two retained commits on one branch. A change
+**Semantic diff** compares two retained commits. Each side has its own
+branch selector and starts on the current branch. The comparison requires
+read access to the ontology graphs on both branches. A change
 outside the classifier's coverage can have an unknown effect. **Classification**
 offers the native classifier and an [operator-installed DL adapter](../API.md#ontology-review-and-refactoring).
 **Justification** requests a checked support for a functional or JSON axiom.
+Frames and Review display the full support the server returns and explain
+when a byte limit or timeout prevents verification.
 **Schema diagram** shows a selected entity, declared relationships and observed
 instance counts at the same revision. Selecting another node changes the focus.
 

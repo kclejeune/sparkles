@@ -6249,3 +6249,54 @@ async fn semantic_diff_recognizes_an_empty_subclass_of_a_new_class() {
         "{j}"
     );
 }
+
+#[tokio::test]
+async fn semantic_diff_separates_equal_commit_numbers_on_two_branches() {
+    let s = persistent();
+    let main = s._state.get("h").unwrap();
+    main.dataset
+        .create_branch("review", &Default::default())
+        .unwrap();
+    let mut commits = Vec::new();
+    for (branch, class) in [("main", "First"), ("review", "Second")] {
+        let response = post(
+            &s.app,
+            &format!("/$/ontology/h/axioms?branch={branch}"),
+            json!({"add":[sub(&format!("http://ex.org/{class}"),json!("http://ex.org/Person"))]}),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+        commits.push(
+            get(&s.app, &format!("/$/ontology/h?branch={branch}"))
+                .await
+                .json()["commit"]
+                .as_u64()
+                .unwrap(),
+        );
+    }
+    for (from_branch, to_branch, removed, added, a, b) in [
+        ("main", "review", "First", "Second", commits[0], commits[1]),
+        ("review", "main", "Second", "First", commits[1], commits[0]),
+    ] {
+        let r = get(&s.app, &format!("/$/ontology/h/diff?fromBranch={from_branch}&toBranch={to_branch}&from={a}&to={b}&semantic=true&assertions=true")).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let j = r.json();
+        assert_eq!(j["fromBranch"], from_branch);
+        assert_eq!(j["toBranch"], to_branch);
+        assert_eq!(j["from"], a);
+        assert_eq!(j["to"], b);
+        for (side, class) in [("added", added), ("removed", removed)] {
+            assert!(
+                j[side].as_array().unwrap().iter().any(|v| v["manchester"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(class))
+                    && v["effect"] == "effectual"),
+                "{j}"
+            );
+            assert!(
+                j["hierarchy"][side]["edges"].to_string().contains(class),
+                "{j}"
+            );
+        }
+    }
+}

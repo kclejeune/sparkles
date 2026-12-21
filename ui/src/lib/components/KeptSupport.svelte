@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { explainKeptClause, type KeptClause } from '$lib/classification-read';
+  import { explainKeptClause, supportError, type KeptClause } from '$lib/classification-read';
   let { clause }: { clause: KeptClause } = $props();
   let support = $state<string[] | null>(null);
   let error = $state('');
@@ -12,7 +12,7 @@
         if (!abort.signal.aborted) support = rows;
       })
       .catch((e) => {
-        if (!abort.signal.aborted) error = e.message || 'No verified support is available.';
+        if (!abort.signal.aborted) error = supportError(e);
       });
     return () => abort.abort();
   });

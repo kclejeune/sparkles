@@ -40,3 +40,16 @@ path-sequence-type	SELECT ?x ?c { ?x a/rdfs:subClassOf ?c }
 path-inverse	SELECT ?x ?y { ?y ^ex:hasParent ?x }
 path-alternative	SELECT ?x ?y { ?x ex:hasParent|ex:owns ?y }
 path-negated	SELECT ?s ?o { ?s !rdf:type ?o }
+path-type-plus	ASK { ex:tom rdf:type+ ex:Animal }
+path-type-range	ASK { ex:tom rdf:type? ex:Thing }
+path-type-domain	ASK { ex:ann rdf:type* ex:Agent }
+path-type-inverse	ASK { ex:Pet (^rdf:type)+ ex:tom }
+path-type-sequence	ASK { ex:ann (ex:owns/rdf:type)+ ex:Animal }
+path-negated-plus	ASK { ex:ann (!ex:hasMother)+ ex:beth }
+path-negated-type	ASK { ex:tom (!ex:owns)+ ex:Animal }
+path-graph-hidden	ASK { GRAPH ex:g2 { ex:felix rdf:type+ ex:Pet } }
+path-graph-visible	ASK { GRAPH ex:g1 { ex:felix rdf:type+ ex:Pet } }
+path-graph-variable	SELECT ?g WHERE { GRAPH ?g { ex:felix rdf:type+ ex:Pet } }
+describe-tom	DESCRIBE ex:tom
+describe-ann	DESCRIBE ex:ann
+graph-store	CONSTRUCT { ?s ?p ?o } WHERE { GRAPH ex:g1 { ?s ?p ?o } }

@@ -85,6 +85,8 @@ export type Diagram = {
 type Side = { edges: Edge[]; truncated: boolean };
 type Change = { manchester: string; effect: 'effectual' | 'ineffectual' | 'unknown' };
 export type SemanticDiff = {
+  fromBranch: string;
+  toBranch: string;
   from: number;
   to: number;
   added: Change[];

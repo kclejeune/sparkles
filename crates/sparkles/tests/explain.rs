@@ -2178,7 +2178,7 @@ fn why_not_consistency_keeps_placeholders_visible_to_named_only_programs() {
     use sparkles::reasoning::reasoner::{GraphRef, ImportMode, Inputs, Profile};
     let ds = Dataset::memory();
     ds.load_str("@prefix ex: <http://ex.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> . ex:hr {ex:alice a ex:Cat . ex:Cat owl:disjointWith ex:Result .}",RdfFormat::TriG).unwrap();
-    ds.reasoning().run(&sparkles::reasoning::ReasonRequest { profile:Profile::Rules("[r: (?x <http://ex.org/p> ?y) -> (?x <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/Result>)]".into()),inputs:Inputs {data_graphs:vec![GraphRef::Named("http://ex.org/hr".into())],ontology_graphs:Vec::new(),imports:ImportMode::None,location_mapping:Default::default()},..Default::default() }).unwrap();
+    ds.reasoning().run(&sparkles::reasoning::ReasonRequest { profile:Profile::Rules("[r: (?x <http://ex.org/p> ?y) -> (?x <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/Result>)]".into()),inputs:Inputs {data_graphs:vec![GraphRef::Named("http://ex.org/hr".into())],ontology_graphs:Vec::new(),imports:ImportMode::None,..Default::default()},..Default::default() }).unwrap();
     let head = ds.store().snapshot().commit;
     let mut request = ExplainRequest::new([ex("alice"), ty(), ex("Result")]);
     request.mode = ExplainMode::WhyNot;

@@ -148,6 +148,55 @@ pub struct Diff {
 }
 
 impl Diff {
+    /// Compare two already authorized snapshot views, including views of different
+    /// branches. The caller supplies masked snapshots and the distinct graph
+    /// names authorized in both views. Each graph bounds its scan before any
+    /// translation cache, sort buffer or changed row is admitted.
+    pub fn between_views(
+        from: (&Snapshot, Resolved),
+        to: (&Snapshot, Resolved),
+        graphs: impl IntoIterator<Item = GraphName>,
+        opts: &DiffOptions,
+        admit: &dyn Fn(u64) -> Result<()>,
+    ) -> Result<Self> {
+        let mut map = FxHashMap::default();
+        let mut compared = 0u64;
+        for graph in graphs {
+            opts.check()?;
+            let selected = DiffOptions {
+                graph: Some(graph),
+                ..opts.clone()
+            };
+            let mut net = Net {
+                admission: Some(admit),
+                map,
+                opts: &selected,
+                readable: FxHashMap::default(),
+            };
+            compared = compared.saturating_add(compare_states(from.0, to.0, &mut net)?);
+            map = net.map;
+            opts.over(map.len() as u64)?;
+        }
+        admit(map.len().saturating_mul(size_of::<(QuadKey, DiffOp)>()) as u64)?;
+        let mut changes: Vec<_> = map
+            .into_iter()
+            .map(|(k, added)| (k, if added { DiffOp::Add } else { DiffOp::Remove }))
+            .collect();
+        changes
+            .sort_unstable_by(|x, y| (x.1 == DiffOp::Add, &x.0).cmp(&(y.1 == DiffOp::Add, &y.0)));
+        let added = changes.iter().filter(|c| c.1 == DiffOp::Add).count() as u64;
+        Ok(Self {
+            from: from.1,
+            to: to.1,
+            added,
+            removed: changes.len() as u64 - added,
+            method: DiffMethod::Compare,
+            log_changes: 0,
+            compared,
+            changes,
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.changes.len()
     }
@@ -3000,15 +3049,15 @@ fn compare_deltas(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> 
     for set in sets {
         for k in set.iter() {
             read += 1;
-            if seen.contains(k) {
+            if read & 0xFFFF == 0 {
+                net.opts.check()?;
+            }
+            let q = Perm::Spo.to_quad(k);
+            if gid.is_some_and(|g| q[3] != g) || seen.contains(k) {
                 continue;
             }
             net.grow(128)?;
             seen.insert(*k);
-            let q = Perm::Spo.to_quad(k);
-            if gid.is_some_and(|g| q[3] != g) {
-                continue;
-            }
             let (pa, pb) = (a.contains(&q)?, b.contains(&q)?);
             if pa != pb {
                 net.toggle(keys.quad(&q)?, pb)?;

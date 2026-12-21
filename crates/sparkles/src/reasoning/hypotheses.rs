@@ -183,7 +183,7 @@ pub fn check_consistency(
             data_graphs,
             ontology_graphs: Vec::new(),
             imports: sparkles_reasoner::ImportMode::None,
-            location_mapping: Default::default(),
+            ..Default::default()
         };
         let request_share = options.max_memory.map(|bytes| {
             (bytes.saturating_sub(graphs_bytes.saturating_add(names_bytes)) / 8) as u64

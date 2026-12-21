@@ -1665,18 +1665,48 @@ pub(super) async fn diff(
             .filter(|n| (1..=MAX_LIMIT).contains(n))
             .ok_or_else(|| bad(format!("limit must be an integer from 1 to {MAX_LIMIT}")))?,
     };
-    let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Diff);
+    let here = ds.branch_name().to_string();
+    let main = ds.main().unwrap_or_else(|| ds.clone());
+    let side = |key| -> ApiResult<_> {
+        let branch = params.get(key).unwrap_or(&here);
+        let qualified = sparkles_runtime::auth::on_branch(&name, branch);
+        if branch.contains('@') || p.level_at(&qualified, Endpoint::Diff).is_none() {
+            return Err(err_code(
+                StatusCode::NOT_FOUND,
+                "no-such-branch",
+                "no such branch",
+            ));
+        }
+        let selected = if branch == here {
+            ds.clone()
+        } else {
+            st.branch_dataset(&main, branch)?
+        };
+        let opts = CallerContext::for_caller(&st, &selected, &p).options_on(
+            &params,
+            &qualified,
+            Endpoint::Diff,
+        );
+        Ok((selected, opts, branch.to_owned()))
+    };
+    let (source, source_opts, from_branch) = side("fromBranch")?;
+    let (ds, opts, to_branch) = side("toBranch")?;
     let semantic = params.get("semantic").is_some_and(truthy);
     if semantic && (text || entity.is_some()) {
         return Err(bad("semantic diff requires JSON without an entity filter"));
     }
     blocking(move || {
-        let opts = ds.dataset.ontology().anchored(&opts)?;
-        let mut d = ds
-            .dataset
-            .ontology()
-            .diff(&req, &from, &to, assertions, &opts)
-            .map_err(ontology_error)?;
+        let handle = ds.dataset.ontology();
+        let before = source.dataset.ontology();
+        let opts = handle.anchored(&opts)?;
+        let mut source_opts = before.anchored(&source_opts)?;
+        source_opts.deadline = opts.deadline;
+        let mut d = if from_branch == to_branch {
+            handle.diff(&req, &from, &to, assertions, &opts)
+        } else {
+            handle.diff_from(&req, (&before, &from, &source_opts), &to, assertions, &opts)
+        }
+        .map_err(ontology_error)?;
         if let Some(iri) = &entity {
             d.added.retain(|c| c.axiom.mentions(iri));
             d.removed.retain(|c| c.axiom.mentions(iri));
@@ -1690,16 +1720,35 @@ pub(super) async fn diff(
                 .into_response()
         } else {
             let mut j = diff_body(&ds.name, &d, &req, assertions, limit, &r);
+            j["fromBranch"] = json!(from_branch);
+            j["toBranch"] = json!(to_branch);
             if semantic {
-                ds.dataset
-                    .ontology()
-                    .semantic_diff(&req, &mut j, &d, limit, &opts)?;
+                handle.semantic_diff_from(
+                    (&before, &source_opts),
+                    &req,
+                    &mut j,
+                    &d,
+                    limit,
+                    &opts,
+                )?;
             }
             if let Some(iri) = &entity {
                 j["entity"] = json!(iri);
             }
             Json(j).into_response()
         };
+        for (branch, selected) in [(&from_branch, &source), (&to_branch, &ds)] {
+            if selected
+                .store
+                .branch_identity()
+                .is_none_or(|(name, _)| name != *branch)
+            {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "branch changed during comparison",
+                ));
+            }
+        }
         Ok(with_commit(resp, &ds, d.to))
     })
     .await

@@ -10,6 +10,15 @@
 - Server and CLI HTTP clients, including OTLP HTTP and S3, use bundled Mozilla
   roots when the default Linux trust store is absent or empty. Explicit CA paths
   disable the fallback even when they are broken.
+- RDFS on read covers repeated type and negated paths, Graph Store exports
+  and DESCRIBE. Materialization accepts Jena ontology policies, skipped
+  imports and a configurable traversal limit. The dataset panel preserves
+  both import settings. Graph Store checks read access and export licences
+  for the schema graph.
+- Ontology review compares classified commits across branches under both
+  sets of grants. A head update preserves the selected commits.
+- Workbench frames display supports beyond 256 axioms and report server
+  byte limits and timeouts.
 - The server sizes automatic caches and query memory from Linux cgroup v1
   and v2 headroom and reports current headroom alongside startup sizing.
 - Version 1 deployments accept server limits and locks. Text administration

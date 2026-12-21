@@ -784,7 +784,7 @@ fn analyze_with_cache_limit(
             data_graphs: selected,
             ontology_graphs: Vec::new(),
             imports: ImportMode::None,
-            location_mapping: Default::default(),
+            ..Default::default()
         },
         max_memory: share,
         memory_parent: pool.as_ref().map(|p| p.work_parent()),

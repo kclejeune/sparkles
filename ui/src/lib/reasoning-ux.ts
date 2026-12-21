@@ -10,6 +10,7 @@ import type {
   OwlQlStatus,
   PlanNode,
   ReasoningStatus,
+  ReasonInputs,
   SparklesResult,
   Term,
 } from './api';
@@ -17,6 +18,22 @@ import { errorMessage } from './api';
 import type { Classification, TaxonomyNode } from './ontology';
 import { OWL_NOTHING, OWL_THING } from './ontology';
 import type { GEdge, GNode } from './components/GraphView.svelte';
+
+/** Start from the recorded policy, including a deliberate zero import limit. */
+export function editableReasonInputs(recorded?: ReasonInputs): ReasonInputs {
+  return {
+    dataGraphs: [...(recorded?.dataGraphs ?? ['default'])],
+    ontologyGraphs: [...(recorded?.ontologyGraphs ?? [])],
+    imports: recorded?.imports ?? 'dataset',
+    locationMapping: recorded?.locationMapping,
+    skipImports: [...(recorded?.skipImports ?? [])],
+    maxImports: recorded?.maxImports ?? 100,
+  };
+}
+
+export function validImportLimit(limit: number | undefined): boolean {
+  return limit !== undefined && Number.isInteger(limit) && limit >= 0 && limit <= 1000;
+}
 
 export const OWL_SAME_AS = 'http://www.w3.org/2002/07/owl#sameAs';
 export const RDFS_SUBCLASS_OF = 'http://www.w3.org/2000/01/rdf-schema#subClassOf';

@@ -700,7 +700,19 @@ describe('pinned frame justifications', () => {
       offset: '2',
       justify: 'urn:A',
     });
+    const large = Array.from({ length: 300 }, (_, i) => `SubClassOf(<urn:A${i}> <urn:B>)`);
+    server(() => response({ ...answer, justification: large }));
+    expect(await explainKeptClause(clause, signal)).toEqual(large);
+    const { supportError } = await import('./classification-read');
+    for (const [status, error, expected] of [
+      [400, 'justification exceeds the 1 MiB byte budget', '1 MiB byte budget'],
+      [408, 'deadline exceeded', 'ran out of time'],
+    ] as const) {
+      server(() => response({ error }, status));
+      expect(await explainKeptClause(clause, signal).catch(supportError)).toContain(expected);
+    }
     for (const changed of [
+      { justification: [...large, null] },
       { commit: 8 },
       { result: { ...source, sourceFingerprint: 'different' } },
       { result: { ...source, resultId: 'replacement' } },

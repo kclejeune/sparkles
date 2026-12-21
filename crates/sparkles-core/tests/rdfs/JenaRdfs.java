@@ -38,6 +38,11 @@ public class JenaRdfs {
                 try (QueryExecution qe = QueryExecutionFactory.create(PREFIXES + f[1], ds)) {
                     if (qe.getQuery().isAskType()) {
                         ResultSetFormatter.outputAsJSON(b, qe.execAsk());
+                    } else if (qe.getQuery().isDescribeType() || qe.getQuery().isConstructType()) {
+                        var graph = qe.getQuery().isDescribeType() ? qe.execDescribe() : qe.execConstruct();
+                        try (var rows = QueryExecutionFactory.create("SELECT * { ?s ?p ?o }", graph)) {
+                            ResultSetFormatter.outputAsJSON(b, rows.execSelect());
+                        }
                     } else {
                         ResultSetFormatter.outputAsJSON(b, qe.execSelect());
                     }

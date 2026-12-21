@@ -26717,8 +26717,19 @@
                 },
                 "type": "array"
               },
+              "maxImports": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
               "ontologyGraphs": {
                 "description": "`default` or graph IRIs.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "skipImports": {
                 "items": {
                   "type": "string"
                 },
@@ -27163,10 +27174,20 @@
             },
             "type": "array"
           },
+          "maxImports": {
+            "description": "Maximum distinct imports to follow. Defaults to 100.",
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "maxInferred": {
             "description": "The derived triples the run may produce before it fails, at most the server's `--reason-max-inferred`, which is also the default.",
             "minimum": 1,
             "type": "integer"
+          },
+          "ontPolicy": {
+            "description": "Inline Jena ontology document policy in RDF/XML or Turtle.",
+            "type": "string"
           },
           "ontologyGraphs": {
             "description": "`default` or graph IRIs.",
@@ -27207,6 +27228,13 @@
           "rules": {
             "description": "The rules of the `rules` profile, in Jena's rule syntax.",
             "type": "string"
+          },
+          "skipImports": {
+            "description": "Import IRIs excluded before mapping, watching or fetching.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "threads": {
             "description": "Threads the run evaluates rules on, at most those of the server's reasoning pool.",
@@ -27348,7 +27376,24 @@
                 },
                 "type": "array"
               },
+              "maxImports": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
               "ontologyGraphs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "policyWarnings": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "skipImports": {
                 "items": {
                   "type": "string"
                 },
@@ -56855,6 +56900,22 @@
             }
           },
           {
+            "description": "Branch containing from. Defaults to the request branch. Both branches must allow diff reads of the selected graphs.",
+            "in": "query",
+            "name": "fromBranch",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Branch containing to. Defaults to the request branch.",
+            "in": "query",
+            "name": "toBranch",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "description": "Classify both revisions and include hierarchy changes, Manchester text and clause effects in JSON. Unsupported effects are unknown.",
             "in": "query",
             "name": "semantic",
@@ -75633,6 +75694,14 @@
             }
           },
           {
+            "description": "Set false to omit RDFS on read, including DESCRIBE results.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.",
             "in": "query",
             "name": "provenance",
@@ -75800,6 +75869,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "Set false to read stored triples without the RDFS closure.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
           },
           {
             "$ref": "#/components/parameters/gspGraph"
@@ -75983,6 +76060,14 @@
             "name": "threads",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "description": "Set false to omit RDFS on read, including DESCRIBE results.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -77772,6 +77857,14 @@
             "$ref": "#/components/parameters/gspDefault"
           },
           {
+            "description": "Set false to read stored triples without the RDFS closure.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "$ref": "#/components/parameters/format"
           },
           {
@@ -77872,6 +77965,14 @@
           },
           {
             "$ref": "#/components/parameters/gspDefault"
+          },
+          {
+            "description": "Set false to read stored triples without the RDFS closure.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
           },
           {
             "$ref": "#/components/parameters/format"
@@ -78986,6 +79087,14 @@
             "$ref": "#/components/parameters/gspDefault"
           },
           {
+            "description": "Set false to read stored triples without the RDFS closure.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "$ref": "#/components/parameters/format"
           },
           {
@@ -79086,6 +79195,14 @@
           },
           {
             "$ref": "#/components/parameters/gspDefault"
+          },
+          {
+            "description": "Set false to read stored triples without the RDFS closure.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
           },
           {
             "$ref": "#/components/parameters/format"
@@ -82198,6 +82315,14 @@
             }
           },
           {
+            "description": "Set false to omit RDFS on read, including DESCRIBE results.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.",
             "in": "query",
             "name": "provenance",
@@ -82354,6 +82479,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "Set false to omit RDFS on read, including DESCRIBE results.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
           },
           {
             "description": "Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.",
@@ -83187,6 +83320,14 @@
             }
           },
           {
+            "description": "Set false to omit RDFS on read, including DESCRIBE results.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.",
             "in": "query",
             "name": "provenance",
@@ -83343,6 +83484,14 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "Set false to omit RDFS on read, including DESCRIBE results.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
           },
           {
             "description": "Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.",
@@ -85508,6 +85657,14 @@
             "$ref": "#/components/parameters/graph"
           },
           {
+            "description": "Set false to read stored triples without the RDFS closure.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "$ref": "#/components/parameters/format"
           },
           {
@@ -85605,6 +85762,14 @@
           },
           {
             "$ref": "#/components/parameters/graph"
+          },
+          {
+            "description": "Set false to read stored triples without the RDFS closure.",
+            "in": "query",
+            "name": "rdfs",
+            "schema": {
+              "type": "boolean"
+            }
           },
           {
             "$ref": "#/components/parameters/format"

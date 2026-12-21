@@ -924,3 +924,93 @@ fn a_strict_closure_reports_an_unreadable_imports_scan() {
     let (lenient, _) = resolve_closure(&damaged, &inputs, &all, &t);
     assert_eq!(names(&lenient), ["urn:a"]);
 }
+
+#[test]
+fn ontology_policy_normalizes_mappings_skips_and_processing() {
+    let mut inputs = Inputs::default();
+    inputs.apply_ont_policy(br##"<?xml version="1.0"?>
+    <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+      xmlns:dm="http://jena.hpl.hp.com/schemas/2003/03/ont-manager#"
+      xmlns:lm="http://jena.hpl.hp.com/2004/08/location-mapping#">
+      <dm:OntologySpec><dm:publicURI rdf:resource="urn:a"/><dm:altURL rdf:resource="urn:copy"/></dm:OntologySpec>
+      <dm:DocumentManagerPolicy><dm:processImports>false</dm:processImports><dm:cacheModels>true</dm:cacheModels></dm:DocumentManagerPolicy>
+      <rdf:Description><lm:prefix>urn:source:</lm:prefix><lm:altPrefix>urn:local:</lm:altPrefix></rdf:Description>
+      <dm:OntologySpec><dm:publicURI rdf:resource="urn:incomplete"/></dm:OntologySpec>
+    </rdf:RDF>"##,RdfFormat::RdfXml).unwrap();
+    assert_eq!(inputs.imports, ImportMode::None);
+    assert_eq!(inputs.location_mapping.map("urn:a"), "urn:copy");
+    assert_eq!(
+        inputs.location_mapping.map("urn:source:abc"),
+        "urn:local:abc"
+    );
+    assert_eq!(inputs.policy_warnings.len(), 2);
+    let doc = br#"@prefix dm: <http://jena.hpl.hp.com/schemas/2003/03/ont-manager#> .
+        [] dm:processImports true ; dm:ignoreImport <urn:skip> .
+        [] dm:publicURI <urn:a> ; dm:altURL <urn:other> ."#;
+    inputs.apply_ont_policy(doc, RdfFormat::Turtle).unwrap();
+    assert_eq!(inputs.imports, ImportMode::Dataset);
+    assert_eq!(inputs.location_mapping.map("urn:a"), "urn:copy");
+    assert!(inputs.skip_imports.contains("urn:skip"));
+    assert_eq!(
+        serde_json::from_value::<Inputs>(serde_json::to_value(&inputs).unwrap()).unwrap(),
+        inputs
+    );
+    let old: Inputs = serde_json::from_str("{}").unwrap();
+    assert_eq!(old, Inputs::default());
+    assert_eq!(old.max_imports, 100);
+}
+
+#[test]
+fn anonymous_policy_mapping_warnings_are_stable_across_reruns() {
+    let policy = br#"@prefix dm: <http://jena.hpl.hp.com/schemas/2003/03/ont-manager#> .
+        [] dm:publicURI <urn:missing> .
+        [] dm:publicURI <urn:complete> ; dm:altURL <urn:copy> .
+        <urn:named> dm:altURL <urn:orphan> ."#;
+    let mut inputs = Inputs::default();
+    for _ in 0..2 {
+        inputs.apply_ont_policy(policy, RdfFormat::Turtle).unwrap();
+        assert_eq!(inputs.location_mapping.map("urn:complete"), "urn:copy");
+        assert_eq!(
+            inputs.policy_warnings,
+            [
+                "ontPolicy ignored <urn:named>: expected absolute publicURI and altURL",
+                "ontPolicy ignored an anonymous mapping entry: expected absolute publicURI and altURL",
+            ]
+        );
+    }
+}
+
+#[test]
+fn skipped_imports_take_no_slots_and_neither_iri_nor_location_is_watched() {
+    let store = Store::in_memory(StoreOptions::default());
+    update(
+        &store,
+        "INSERT DATA { <urn:o> owl:imports <urn:a>, <urn:b> . GRAPH <urn:b> { <urn:b> owl:imports <urn:c> } }",
+    );
+    let mut inputs = Inputs {
+        max_imports: 1,
+        skip_imports: ["urn:a".to_string()].into(),
+        ..Default::default()
+    };
+    inputs
+        .location_mapping
+        .names
+        .insert("urn:a".into(), "urn:mapped".into());
+    let r = sparkles_reasoner::inputs::resolve(&store.snapshot(), &inputs);
+    assert_eq!(
+        r.watched(),
+        [GraphRef::Default, GraphRef::Named("urn:b".into())]
+    );
+    assert_eq!(r.imports.len(), 1);
+    assert!(r.warnings.iter().any(|w| w.contains("more than 1 imports")));
+    inputs.max_imports = 2;
+    let r = sparkles_reasoner::inputs::resolve(&store.snapshot(), &inputs);
+    assert_eq!(r.imports.len(), 2);
+    assert!(r.watched().contains(&GraphRef::Named("urn:c".into())));
+    inputs.max_imports = 0;
+    assert!(
+        sparkles_reasoner::inputs::resolve(&store.snapshot(), &inputs)
+            .imports
+            .is_empty()
+    );
+}

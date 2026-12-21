@@ -816,6 +816,28 @@ async fn graph_downloads_and_server_dumps_apply_the_licence_policy() {
         let default = send(&s.app, req("GET", "/ds/data?default", None)).await;
         assert_eq!(default.status, StatusCode::OK);
         assert!(!default.headers.contains_key(WARNING_HEADER));
+        #[cfg(feature = "reasoning")]
+        {
+            // The schema contributes even to an export of the default graph.
+            s.st.get("ds")
+                .unwrap()
+                .dataset
+                .reasoning()
+                .rdfs()
+                .set(sparkles::reasoning::rdfs::NewSchema::Graph(
+                    "http://ex/vocab/g".into(),
+                ))
+                .unwrap();
+            let inferred = send(&s.app, req("GET", "/ds/data?default", None)).await;
+            if policy == license::Policy::Warn {
+                assert_eq!(inferred.headers[WARNING_HEADER], WARNING_CODE);
+            } else {
+                assert_eq!(inferred.status, StatusCode::FORBIDDEN);
+            }
+            let stored = send(&s.app, req("GET", "/ds/data?default&rdfs=false", None)).await;
+            assert_eq!(stored.status, StatusCode::OK);
+            assert!(!stored.headers.contains_key(WARNING_HEADER));
+        }
         let mut request = req("GET", "/ds/data", None);
         request
             .headers_mut()

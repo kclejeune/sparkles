@@ -647,6 +647,13 @@ classified revision diffs and diagram data through the [ontology API](../API.md#
 The [Review tab](../visualization/ontology-workbench.md#ontology-review) previews
 document additions and submits the graph refactoring shown in its dry run
 under the same commit tag. It reads observed profiles at the diagram revision.
+The `diff_from` handle and the `fromBranch` and `toBranch` parameters compare
+commits on different branches of one dataset. Each side resolves and
+classifies its own commit under its own grants. Both policies must admit
+the selected and imported graphs. Item 1762 makes the server's byte and
+time budgets govern frame supports in the Workbench.
+The [external classification test](F24-owl-classification/SPEC.md#outcome)
+verified both reads and publication with Konclude.
 Named hierarchy changes have entailment verdicts. Other changes can remain unknown. The [Wave G roadmap](../ROADMAP.md#wave-g-evidence-gated-breadth-and-distributed-operation)
 assigns locality extraction, semantic SSSOM certification and coverage-aware
 first-order or SMT export to items 1731, 1733 and 1734.

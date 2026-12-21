@@ -111,6 +111,9 @@ Long writes return a cancellable task when the caller can read the whole branch.
 
 When `Portrait` is a subclass of `Painting`, [RDFS inference](reasoning/README.md#reasoning)
 includes portraits in a query for paintings without duplicating asserted triples.
+[RDFS on read](API.md#rdfs-on-read) covers repeated paths, DESCRIBE and Graph Store
+reads. [Import policies](API.md#input-graphs-and-imports) map ontology locations,
+skip individual imports and bound traversal.
 Materialization supports an opt-in separate derived-fact layer alongside default
 graph storage, canonical `owl:sameAs` representatives across materialization and
 demand, and incremental equality maintenance. An explanation traces a derived
@@ -203,9 +206,11 @@ edit class axioms in the [ontology editor](visualization/ontology-workbench.md#o
 or curate labels and mappings in the [SKOS editor](visualization/ontology-workbench.md#thesaurus-editor).
 Review a proposed merge through a [change request](API.md#change-requests).
 The [Review tab](visualization/ontology-workbench.md#ontology-review) converts
-Manchester documents, previews refactorings and compares classified revisions.
-It displays observed counts on a read-only schema diagram and offers external
-DL classification and checked native explanations. Editors use branch grants
+Manchester documents, previews refactorings and compares classified revisions
+across branches. It displays observed counts on a read-only schema diagram and offers external
+DL classification and checked native explanations.
+Frames display checked supports within the server's byte and time budgets.
+Editors use branch grants
 and reserve catalog IRIs on main. Browse searches retained revisions and
 reports the freshness of materialized inferences.
 

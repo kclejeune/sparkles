@@ -705,7 +705,7 @@ Fetches follow the rules of `LOAD`. That means the outbound policy (`--outbound-
 the response ceiling and timeouts, content negotiation and compressed bodies, and for
 `file:` URLs `serve --load-dir`. The fetches of one run share one request budget
 (`--outbound-request-max-mb`, `--outbound-request-timeout`), and a run follows at most
-100 imports. A run fetches before it takes the writer lock, each document in its own
+100 imports by default, up to a ceiling of 1,000. A run fetches before it takes the writer lock, each document in its own
 commit, and then reads the dataset as usual. A later run finds the copy in the dataset
 and does not fetch it again, so the inferences do not depend on the network and a run
 can be repeated. `refreshImports` replaces the copies that an earlier run fetched, each
@@ -802,9 +802,14 @@ wrapped with the schema. It applies to SELECT, ASK, CONSTRUCT and DESCRIBE patte
 `EXISTS`, subqueries and update `WHERE` clauses. A property path link `p` becomes
 `p|q…` for the subproperties `q`. Sequences, alternatives and inverses that contain
 `rdf:type` or a negated property set are split into triple patterns. Inside `*`, `+` and
-`?`, an `rdf:type` link and a negated property set match stored triples only.
+`?`, type links and negated property sets follow virtual edges in the active graph.
+The path operator may hold these edges under the query budget.
 
-Graph Store reads, DESCRIBE's descriptions, the reasoner, schema reports, SHACL and
+Graph Store reads and DESCRIBE include the consequences of visible data by
+default. Graph Store uses a schema graph only when the caller can read it
+and includes it in the export licence check. The request parameter
+`rdfs=false` selects stored triples.
+The reasoner, schema reports, SHACL and
 full-text search read stored triples. Updates write to the stored graphs, as in Jena.
 
 **Configuration.** RDFS on read is a dataset setting. `PUT /$/rdfs/{ds}` sets it with
@@ -818,8 +823,8 @@ subclass, subproperty, domain and range predicates to the same IDs and a bounded
 the delta finds no changed triple of those predicates in the graph. Such a state reuses
 the schema, as [Memory and caches](../USAGE.md#memory-and-caches) describes. Schema terms
 that are blank nodes cannot be constants of the rewritten query, so they are left out
-with a warning. Everyone who may query the dataset sees the
-consequences of the schema, whatever graphs they may read.
+with a warning. SPARQL queries see the consequences of the schema even when the
+caller cannot read the schema graph.
 
 **Testing.** Fixtures run the same queries over the same data and schema in Jena 6.2
 (`sparql --desc` with a `ja:DatasetRDFS` assembler) and in Sparkles, and compare the
@@ -1141,11 +1146,16 @@ The [C19 lock](C19-layered-settings.md#outcome) on `queryReasoning` protects
 the saved query-time policy. The server exposes no individual C19 locks for
 materialization inputs or the RDFS schema.
 The Python bindings expose `inputs` on `reasoning.run` and the `reasoning.rdfs`
-setting. Inside `*`, `+` and `?`, an `rdf:type` link and a negated property set match
-stored triples only, and Graph Store reads and DESCRIBE's descriptions show stored
-triples. Diagnostics still include the inferences by default only when the default graph
-is checked. Jena's ontology document manager also reads an `ont-policy.rdf`, can skip
-imports by IRI and caches models in memory, and Sparkles has none of these.
+setting. Diagnostics include the inferences by default only when the default
+graph is checked.
+
+Item 53 extended RDFS reads to repeated type and negated paths, Graph Store
+exports and DESCRIBE. The Jena fixtures compare path endpoints, descriptions
+and the graph export pattern. HTTP tests cover graph selection and opt-out.
+Materialization accepts `skipImports`, `maxImports` and inline `ontPolicy`.
+The CLI reads `--ont-policy FILE`. The normalized mappings, import mode,
+warnings and limits survive reruns. Skipped imports add no watched graphs.
+Fetched documents remain in the dataset for later runs.
 
 ### Scope changes
 
@@ -1194,32 +1204,5 @@ and in the items below. The design above and the earlier Outcome stay as they we
   findings and unsatisfiable classes, and, with [F13](F13-incremental-views-and-provenance.md)'s
   per-fact provenance (item 17), protections and `reviewedOnly` that keep the inferred
   triples a caller's visible facts support.
-- **Item 53 covers the remaining RDFS-on-read surfaces and import policy.**
-  The dataset panel exposes the fields accepted by the current server.
-  1. *RDFS-on-read surfaces.* Inside `*`, `+` and `?`, `rdf:type` links and negated
-     property sets match stored triples only, because `rdfs.rs` rewrites a path's links
-     only by their subproperties (`links`, `path_changes`). The fix gives the path
-     evaluator a virtual link: for `rdf:type` it enumerates a node's `MatchRDFS` types
-     (stored types, domains, ranges and their superclasses) from the schema and the
-     node's triples, and for a negated property set it enumerates the node's triples plus
-     the subproperty and type triples one rule step adds, as the `s ?p o` row of the
-     §11.5 table does. Graph Store reads and DESCRIBE's descriptions read stored triples
-     today. Jena's RDFS dataset wrapper answers its finds through `MatchRDFS`, so a
-     Graph Store `GET` and DESCRIBE over it include the closure. Sparkles follows that
-     for datasets with RDFS on read: a Graph Store `GET` becomes the rewritten
-     `CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }` for the graph, DESCRIBE's pattern for the
-     resource is rewritten the same way, and `rdfs=false` on either request reads stored
-     triples. The Jena fixtures of §11.5 gain these requests. Diagnostics keep their rule
-     of including inferences by default only when the default graph is checked.
-  2. *Import-policy controls.* Jena's ontology document manager reads an
-     `ont-policy.rdf`, can skip imports by IRI and caches models. The input options gain
-     `skipImports: [IRI]`, which drops those imports and their graph names from the
-     watched graphs, and `maxImports`, which replaces the fixed `MAX_IMPORTS` of 100 in
-     `crates/sparkles-reasoner/src/inputs.rs` up to a server ceiling. `sparkles infer
-     --ont-policy FILE` and the request field `ontPolicy` read an `ont-policy.rdf`: its
-     `publicURI` and `altURL` pairs become exact location-mapping entries, its prefix
-     entries prefix rewrites, and its switch for processing imports the `imports` mode.
-     Entries Sparkles cannot use are listed as warnings. Jena's in-memory model cache
-     needs no counterpart, because fetched imports are kept as graphs of the dataset and
-     a later run does not fetch them again. G08's converter maps a configuration's policy
-     file to these fields.
+- Item 53 delivered the read and import controls described in the Outcome.
+  G08 covers conversion of a configuration's policy file to these fields.

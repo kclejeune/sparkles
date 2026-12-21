@@ -28,8 +28,17 @@ use std::sync::Arc;
 /// `owl:imports`
 pub const OWL_IMPORTS: &str = "http://www.w3.org/2002/07/owl#imports";
 
-/// The most imports one run follows (and fetches).
+/// Default number of distinct imports one run follows and fetches.
 pub const MAX_IMPORTS: usize = 100;
+/// Hard limit for a materialization, including refreshes.
+pub const IMPORT_CEILING: usize = 1000;
+
+fn default_max_imports() -> usize {
+    MAX_IMPORTS
+}
+fn default_limit(limit: &usize) -> bool {
+    *limit == MAX_IMPORTS
+}
 
 /// A graph of the dataset: the default graph or a named graph. Its text form is `default`
 /// or the graph's IRI.
@@ -687,6 +696,12 @@ pub struct Inputs {
     pub imports: ImportMode,
     #[serde(default, skip_serializing_if = "LocationMapping::is_empty")]
     pub location_mapping: LocationMapping,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub skip_imports: BTreeSet<String>,
+    #[serde(default = "default_max_imports", skip_serializing_if = "default_limit")]
+    pub max_imports: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_warnings: Vec<String>,
 }
 
 fn default_data() -> Vec<GraphRef> {
@@ -700,11 +715,134 @@ impl Default for Inputs {
             ontology_graphs: Vec::new(),
             imports: ImportMode::Dataset,
             location_mapping: LocationMapping::default(),
+            skip_imports: BTreeSet::new(),
+            max_imports: MAX_IMPORTS,
+            policy_warnings: Vec::new(),
         }
     }
 }
 
 impl Inputs {
+    /// Apply a Jena ontology document manager policy. Only the supplied RDF is
+    /// parsed. No policy URL is opened and the policy cannot enable network access.
+    /// Explicit location mappings take precedence over the policy.
+    pub fn apply_ont_policy(
+        &mut self,
+        bytes: &[u8],
+        format: sparkles_core::io::RdfFormat,
+    ) -> anyhow::Result<()> {
+        const OM: &str = "http://jena.hpl.hp.com/schemas/2003/03/ont-manager#";
+        const LM: &str = "http://jena.hpl.hp.com/2004/08/location-mapping#";
+        let (quads, _) = sparkles_core::io::parse_to_vec(&sparkles_core::io::Source::from_bytes(
+            bytes.to_vec(),
+            format,
+            None,
+        ))
+        .context("parsing ontPolicy")?;
+        let mut entries: BTreeMap<String, BTreeMap<&str, String>> = BTreeMap::new();
+        let mut process = None;
+        let mut warnings = BTreeSet::new();
+        for q in &quads {
+            let p = q.predicate.as_str();
+            if p == oxrdf::vocab::rdf::TYPE.as_str() {
+                continue;
+            }
+            let Some(key) = p.strip_prefix(OM).or_else(|| p.strip_prefix(LM)) else {
+                warnings.insert(format!("ontPolicy ignored unsupported property <{p}>"));
+                continue;
+            };
+            if key == "mapping" {
+                continue;
+            }
+            let value = match &q.object {
+                Term::NamedNode(n) => n.as_str(),
+                Term::Literal(l) => l.value(),
+                _ => {
+                    warnings.insert(format!("ontPolicy ignored unusable {key}"));
+                    continue;
+                }
+            };
+            match key {
+                "processImports" => {
+                    let enabled = match value {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => anyhow::bail!("ontPolicy processImports requires a boolean"),
+                    };
+                    if process.replace(enabled).is_some_and(|v| v != enabled) {
+                        anyhow::bail!("ontPolicy has conflicting processImports settings");
+                    }
+                }
+                "ignoreImport" => {
+                    self.skip_imports.insert(value.to_owned());
+                }
+                "publicURI" | "altURL" | "prefix" | "altPrefix" | "name" | "altName" => {
+                    let key = match key {
+                        "name" => "publicURI",
+                        "altName" => "altURL",
+                        _ => key,
+                    };
+                    if entries
+                        .entry(q.subject.to_string())
+                        .or_default()
+                        .insert(key, value.to_owned())
+                        .is_some_and(|old| old != value)
+                    {
+                        anyhow::bail!("ontPolicy has conflicting {key} values");
+                    }
+                }
+                _ => {
+                    warnings.insert(format!("ontPolicy ignored unsupported property <{p}>"));
+                }
+            }
+        }
+        let mut map = LocationMapping::default();
+        for (node, row) in entries {
+            for (key, alt, dest) in [
+                ("publicURI", "altURL", &mut map.names),
+                ("prefix", "altPrefix", &mut map.prefixes),
+            ] {
+                match (row.get(key), row.get(alt)) {
+                    (None, None) => (),
+                    (Some(n), Some(a))
+                        if oxrdf::NamedNodeRef::new(n).is_ok()
+                            && oxrdf::NamedNodeRef::new(a).is_ok() =>
+                    {
+                        if dest
+                            .insert(n.clone(), a.clone())
+                            .is_some_and(|old| old != *a)
+                        {
+                            anyhow::bail!("ontPolicy has conflicting mappings for {n}");
+                        }
+                    }
+                    _ => {
+                        // Keep blank nodes distinct while grouping the mapping
+                        // triples, but omit parser-generated IDs from diagnostics.
+                        let subject = if node.starts_with("_:") {
+                            "an anonymous mapping entry"
+                        } else {
+                            &node
+                        };
+                        warnings.insert(format!(
+                            "ontPolicy ignored {subject}: expected absolute {key} and {alt}"
+                        ));
+                    }
+                }
+            }
+        }
+        map.names.append(&mut self.location_mapping.names);
+        map.prefixes.append(&mut self.location_mapping.prefixes);
+        self.location_mapping = map;
+        match process {
+            Some(false) => self.imports = ImportMode::None,
+            Some(true) if self.imports != ImportMode::Fetch => self.imports = ImportMode::Dataset,
+            _ => (),
+        }
+        warnings.extend(std::mem::take(&mut self.policy_warnings));
+        self.policy_warnings = warnings.into_iter().collect();
+        Ok(())
+    }
+
     /// The configured graphs, data graphs first, each once.
     pub fn configured(&self) -> Vec<GraphRef> {
         let mut out: Vec<GraphRef> = Vec::new();
@@ -718,6 +856,12 @@ impl Inputs {
 
     /// An error for a configuration that reads no graph or reads the inferred graph.
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.max_imports > IMPORT_CEILING {
+            anyhow::bail!("maxImports exceeds the ceiling of {IMPORT_CEILING}");
+        }
+        for iri in &self.skip_imports {
+            oxrdf::NamedNodeRef::new(iri).context("skipImports requires absolute IRIs")?;
+        }
         let all = self.configured();
         if all.is_empty() {
             anyhow::bail!("no input graph: name a data graph or an ontology graph");
@@ -1160,6 +1304,12 @@ fn resolve_inputs_controlled_inner(
     };
     let allows_named = |iri: &str| iri != INFERRED_GRAPH && allows(Some(iri));
     ctrl.check()?;
+    let limit = inputs.max_imports.min(IMPORT_CEILING);
+    if let Some(warnings) = warnings.as_deref_mut() {
+        for warning in &inputs.policy_warnings {
+            push_warning(warnings, format_args!("{warning}"), &ctrl)?;
+        }
+    }
     let mut unresolved = false;
     let mut state_held = Held::new(budget);
     let mut graphs_held = Held::new(budget);
@@ -1253,6 +1403,9 @@ fn resolve_inputs_controlled_inner(
                     }
                 };
                 last_iri = Some(obj_id);
+                if inputs.skip_imports.contains(&iri) {
+                    return Ok(());
+                }
                 let mapped = inputs.location_mapping.map_controlled(&iri, &ctrl)?;
                 if iri == INFERRED_GRAPH
                     || mapped
@@ -1272,12 +1425,12 @@ fn resolve_inputs_controlled_inner(
                     }
                     return Ok(());
                 }
-                if count >= MAX_IMPORTS {
+                if count >= limit {
                     if let Some(warnings) = warnings.as_deref_mut() {
                         push_warning(
                             warnings,
                             format_args!(
-                                "more than {MAX_IMPORTS} imports: <{iri}> and later ones were not followed"
+                                "more than {limit} imports: <{iri}> and later ones were not followed"
                             ),
                             &ctrl,
                         )?;
@@ -1611,6 +1764,11 @@ fn closure(
         graphs: inputs.configured(),
         ..Default::default()
     };
+    let limit = inputs.max_imports.min(IMPORT_CEILING);
+    for warning in &inputs.policy_warnings {
+        admit(64 + warning.len())?;
+        r.warnings.push(warning.clone());
+    }
     let mut edges: Vec<ImportEdge> = Vec::new();
     for g in &r.graphs {
         check()?;
@@ -1646,6 +1804,9 @@ fn closure(
         };
         for iri in imports {
             check()?;
+            if inputs.skip_imports.contains(&iri) {
+                continue;
+            }
             admit(384 + 4 * from.as_str().len() + 8 * iri.len())?;
             if let Some((graphs, via)) = seen.get(&iri) {
                 admit(graphs.iter().map(|g| 48 + g.len()).sum())?;
@@ -1660,9 +1821,9 @@ fn closure(
             }
             // an import past the bound keeps its edge, unresolved, and the warning says
             // why it was not followed
-            if !stopped && r.imports.len() >= MAX_IMPORTS {
+            if !stopped && r.imports.len() >= limit {
                 warnings.push(format!(
-                    "more than {MAX_IMPORTS} imports: <{iri}> and later ones were not followed"
+                    "more than {limit} imports: <{iri}> and later ones were not followed"
                 ));
                 stopped = true;
             }
@@ -1972,7 +2133,10 @@ pub fn fetch_imports_classified(
     let mut attempted: BTreeSet<String> = BTreeSet::new();
     // `Ok(true)`: a new attempt (whatever its outcome)
     let mut load = |iri: &str, location: &str, replace: bool, out: &mut Fetched| {
-        if attempted.contains(iri) {
+        if inputs.skip_imports.contains(iri)
+            || attempted.contains(iri)
+            || attempted.len() >= inputs.max_imports.min(IMPORT_CEILING)
+        {
             return Ok(false);
         }
         held.try_grow(iri.len().saturating_mul(3) + 256)

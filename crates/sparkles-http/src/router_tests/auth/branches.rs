@@ -1613,3 +1613,40 @@ branches = ["dev"]
     release.send(()).unwrap();
     assert!(done.await.unwrap());
 }
+
+#[cfg(feature = "ontology")]
+#[tokio::test]
+async fn semantic_diff_requires_branch_and_graph_access_on_both_sides() {
+    let s = br_server(&format!(
+        r#"
+[[users]]
+name = "split"
+password = "{}"
+[[users.grants]]
+dataset = "br"
+level = "read"
+branches = ["dev"]
+graphs = ["http://ex/g"]
+[[users.grants]]
+dataset = "br"
+level = "read"
+branches = ["main"]
+graphs = ["http://ex/secret"]
+"#,
+        user_pw("split")
+    ));
+    create_branches(&s.app, &["dev"]).await;
+    for (a, b) in [("main", "dev"), ("dev", "main")] {
+        let url = format!(
+            "/$/ontology/br/diff?branch=dev&semantic=true&fromBranch={a}&toBranch={b}&from=0&graph=http://ex/g"
+        );
+        for (user, expected) in [
+            ("devs", StatusCode::NOT_FOUND),
+            ("split", StatusCode::NOT_FOUND),
+            ("graphy", StatusCode::OK),
+        ] {
+            let r = get_as(&s.app, &url, Some(&super::b(user))).await;
+            assert_eq!(r.status, expected, "{user} {url}: {}", r.text());
+        }
+    }
+}

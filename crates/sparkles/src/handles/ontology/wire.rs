@@ -3736,12 +3736,26 @@ impl super::Ontologies {
         limit: usize,
         opts: &QueryOptions,
     ) -> Result<()> {
-        let classify = |commit| {
+        self.semantic_diff_from((self, opts), req, body, diff, limit, opts)
+    }
+
+    /// Render a branch comparison with the same two handles and access policies
+    /// used for the asserted diff. Commit numbers are local to their branches.
+    pub fn semantic_diff_from(
+        &self,
+        source: (&super::Ontologies, &QueryOptions),
+        req: &OntologyRequest,
+        body: &mut J,
+        diff: &OntologyDiff,
+        limit: usize,
+        opts: &QueryOptions,
+    ) -> Result<()> {
+        let classify = |handle: &super::Ontologies, opts: &QueryOptions, commit| {
             let at = OntologyRequest {
                 at: Some(At::Commit(commit)),
                 ..req.clone()
             };
-            self.classify(
+            handle.classify(
                 &at,
                 &ClassifyRequest {
                     assertions: body["assertions"] == true,
@@ -3750,16 +3764,23 @@ impl super::Ontologies {
                 opts,
             )
         };
-        let before = classify(diff.from)?;
-        let after = classify(diff.to)?;
+        let before = classify(source.0, source.1, diff.from)?;
+        let after = classify(self, opts, diff.to)?;
         let mut hierarchy = json!({});
-        for (side, changes, own, other) in [
-            ("added", &diff.added, &after, &before),
-            ("removed", &diff.removed, &before, &after),
+        for (side, changes, own, other, handle, opts) in [
+            ("added", &diff.added, &after, &before, self, opts),
+            (
+                "removed",
+                &diff.removed,
+                &before,
+                &after,
+                source.0,
+                source.1,
+            ),
         ] {
             let mine = &own.classification.taxonomy;
             let theirs = &other.classification.taxonomy;
-            let vocab = self.vocabulary_admitted(&own.opened, opts)?;
+            let vocab = handle.vocabulary_admitted(&own.opened, opts)?;
             let m = sparkles_owl::manchester::Renderer::of_vocabulary(&vocab);
             for (index, change) in changes.iter().take(limit).enumerate() {
                 super::check(opts)?;

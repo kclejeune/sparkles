@@ -1434,3 +1434,59 @@ async fn change_feed_streams_share_pages_only_within_a_view() {
     assert!(data(gra)["commit"].get("quads").is_none(), "{gra}");
     assert!(data(gfull)["commit"]["quads"].is_u64(), "{gfull}");
 }
+
+#[cfg(feature = "reasoning")]
+#[tokio::test]
+async fn rdfs_graph_reads_never_derive_from_a_hidden_data_graph() {
+    use sparkles::reasoning::rdfs::NewSchema;
+    let s = build_with_dataset(
+        users(),
+        "graphs",
+        DbType::Persistent,
+        r#"
+        <urn:owns> <http://www.w3.org/2000/01/rdf-schema#range> <urn:Pet> .
+        <http://ex/a/1> { <urn:alex> <urn:owns> <urn:visible> . }
+        <http://ex/b/1> { <urn:alex> <urn:owns> <urn:secret> . }
+    "#,
+        oxrdfio::RdfFormat::TriG,
+    );
+    s.state
+        .get("graphs")
+        .unwrap()
+        .dataset
+        .reasoning()
+        .rdfs()
+        .set(NewSchema::Graph("default".into()))
+        .unwrap();
+    let q = "SELECT ?g { GRAPH ?g { ?x a+ <urn:Pet> } }";
+    assert_eq!(column(&s.app, "gra", q).await.unwrap(), ["http://ex/a/1"]);
+    let graph = "/graphs/get?graph=http%3A%2F%2Fex%2Fa%2F1";
+    let describe = "/graphs/sparql?query=DESCRIBE%20%3Curn%3Avisible%3E%20%3Curn%3Asecret%3E";
+    // SPARQL uses the dataset schema. A graph export also requires
+    // permission to read that schema, here held only by grad.
+    for (path, accept, user, inferred) in [
+        ("/graphs/data", "application/n-quads", "gra", false),
+        (graph, "application/n-triples", "gra", false),
+        (graph, "application/n-triples", "grad", true),
+        (describe, "application/n-triples", "gra", true),
+    ] {
+        let r = call(
+            &s.app,
+            "GET",
+            path,
+            &[("authorization", &b(user)), ("accept", accept)],
+            "",
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
+        assert!(r.text().contains("<urn:visible>"), "{path}: {}", r.text());
+        assert_eq!(
+            r.text().contains("<urn:Pet>"),
+            inferred,
+            "{user} {path}: {}",
+            r.text()
+        );
+        assert!(!r.text().contains("secret"), "{path}: {}", r.text());
+        assert!(!r.text().contains("range>"), "{path}: {}", r.text());
+    }
+}

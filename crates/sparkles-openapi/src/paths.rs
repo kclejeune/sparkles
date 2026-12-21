@@ -97,7 +97,7 @@ pub(super) fn commit_headers() -> J {
 
 /// The parameters of a SPARQL query beyond `query`.
 fn query_params(o: Op) -> Op {
-    o.q_str("provenance","Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.").params(&[
+    o.q_bool("rdfs", "Set false to omit RDFS on read, including DESCRIBE results.").q_str("provenance","Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON.").params(&[
         "defaultGraphUri",
         "namedGraphUri",
         "format",
@@ -403,6 +403,7 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
             .doc("Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.")
             .see("per-dataset-sparql-protocol-fuseki-compatible")
             .pipe(selector)
+            .q_bool("rdfs", "Set false to read stored triples without the RDFS closure.")
             .params(&[
                 "format",
                 "at",
@@ -565,6 +566,10 @@ fn protocol(p: &mut Paths) {
             "Read the dataset's headers",
         )
         .see("per-dataset-sparql-protocol-fuseki-compatible")
+        .q_bool(
+            "rdfs",
+            "Set false to read stored triples without the RDFS closure.",
+        )
         .params(&[
             "gspGraph",
             "gspDefault",
