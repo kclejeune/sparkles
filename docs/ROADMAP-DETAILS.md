@@ -249,8 +249,7 @@ Wave F closes bindings and MCP parity, server/protocol gaps,
 Ontology/Thesaurus Workbench and Web UI workflows, container headroom and v1 API
 compatibility, release packaging, the installed-artifact restore gate (with
 Demos 2.1 and 2.4 and Cell 12) and final documentation. The F5 web controls
-cover the inference settings exposed by the server. The remaining RDFS reads
-and import policy extensions belong to C08 item 53.
+cover the inference settings exposed by the server.
 
 | Workstream | Items and goal | Primary module ownership | Dependencies | Conflict group |
 |---|---|---|---|---|
@@ -1705,7 +1704,6 @@ These items are smaller or narrower. Each has a design sketch in the linked spec
 | 1078 | **A smaller server candidate store.** The server candidate build saves no Boxington store, because its store of about 3.4 GB pushed the CI test build's caches out of GitHub's 10 GB repository cache. Without it the build step takes about 35 min on GitHub's runner instead of about 22 min. Measure a store of the dependencies alone, or one under a lower `MBX_GC_MAX_SIZE`, and keep it if the repository cache still holds every workflow's newest entries with room for one push. | [DEVELOPMENT.md](DEVELOPMENT.md#server-artifact-candidates) | S |
 | 51 | **ARQ.** Parallel LATERAL, user DESCRIBE handlers, and the remaining client options and builder methods. Sparkles does not evaluate `shortest(…)`, and ARQ does not either. | [G06](specs/G06-arq-query-extensions.md#roadmap-follow-ups-2026-10-12) | M |
 | 52 | **History (v1 core in `F2`, tail in Wave G).** For v1 (`F2`), deliver pin rebasing, snapshot text-index restore from backup and concurrent indexed snapshot builds while RDF commits continue. Per-quad periods, change feeds per graph, reconstruction of expired states and history of settings follow in Wave G. | [F06](specs/F06-snapshots-and-point-in-time.md#roadmap-follow-ups-2026-10-12) | M |
-| 53 | **RDFS reads and import policy.** Extend path, Graph Store and DESCRIBE reads and the server import policy as described in C08. The dataset panel configures the available graph and import settings. | [C08](specs/C08-inference-freshness.md#roadmap-follow-ups-2026-10-12) | S–M |
 | 55 | **Completions and OpenAPI.** Dynamic and Nushell completions, and an OpenAPI "try it" page with named schemas. This follow-up is outside the completion of formatting, linting and command-line tools. | [X03](specs/X03-openapi-and-completions.md#roadmap-follow-ups-2026-10-12) | S–M |
 | 74 | **RDF Patch.** Patches with several transactions applied as several commits, blank-node identity across datasets, and patch logs. | [F10](specs/F10-replication.md#roadmap-follow-ups-2026-10-12) | M |
 | 76 | **Jena integration completion.** Extend assembler bodies beyond the shared endpoint vocabulary to dataset wrappers and settings, verify direct Graph Store naming per dataset, JVM metrics and batched fallback graph patterns. Expand the standalone HTTP harness to its full accepted cases, and record decisions for optional JVM module, allocator and transaction extensions. | [G08](specs/G08-fuseki-configuration.md#roadmap-follow-ups-2026-10-12), [P04](specs/P04-jvm-bindings/OUTCOME.md#remaining-integration-contract) | M |

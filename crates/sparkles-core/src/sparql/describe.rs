@@ -488,7 +488,9 @@ fn resources(ctx: &Ctx, t: &Table, seen: &mut FxHashSet<Id>) -> Vec<Id> {
     for col in &t.cols {
         for id in col {
             if !id.is_undef()
-                && (ctx.description.is_some() || id.tag() != Tag::Local)
+                // A class supplied only by the schema can still have incoming
+                // instances in a symmetric description.
+                && (ctx.description.is_some() || ctx.rdfs.is_some() || id.tag() != Tag::Local)
                 && matches!(ctx.kind(*id), TermKind::Iri | TermKind::BNode)
                 && seen.insert(*id)
             {
@@ -940,6 +942,76 @@ impl<'a> Describer<'a> {
         })
     }
 
+    /// Expand only stored premises, keeping the graph on each consequence.
+    /// Blank-node traversal and reification then use the ordinary source checks.
+    fn expand_rdfs(
+        &self,
+        it: &Item,
+        schema: &super::rdfs::RdfsSchema,
+        quads: &mut Quads<'a>,
+    ) -> Result<()> {
+        let visible = |g: Id| match it.src {
+            Some(src) => self.accepts(src, g.0),
+            None => self.sources(g.0).next().is_some(),
+        };
+        let append = |quads: &mut Quads<'a>, q| -> Result<()> {
+            let size = quads.values.len().saturating_add(1);
+            self.ctx.check_rows(size)?;
+            quads
+                ._charge
+                .resize((size as u64).saturating_mul(128).saturating_add(1024))?;
+            quads.values.push(q);
+            Ok(())
+        };
+        let stored = quads.len();
+        for i in 0..stored {
+            let [s, p, o, g] = quads[i];
+            if !visible(g) {
+                continue;
+            }
+            match it.dir {
+                Dir::Out => schema
+                    .describe_edge(self.ctx, p, o, false, |p, o| append(quads, [s, p, o, g]))?,
+                Dir::In => {
+                    schema.describe_predicates(self.ctx, p, |p| append(quads, [s, p, o, g]))?
+                }
+            }
+        }
+        match it.dir {
+            Dir::Out if schema.has_ranges() => {
+                for [_, p, _, g] in self.quads(Perm::Osp, &[it.node.0])? {
+                    if visible(g) {
+                        schema.describe_edge(self.ctx, p, it.node, true, |p, o| {
+                            append(quads, [it.node, p, o, g])
+                        })?;
+                    }
+                }
+            }
+            Dir::In => schema.describe_instances(self.ctx, it.node, |p, obj, range| {
+                let prefix = [p.0, obj.map_or(0, |id| id.0)];
+                let ty = self
+                    .ctx
+                    .intern_iri_checked(oxrdf::vocab::rdf::TYPE.as_str())?;
+                for [s, _, o, g] in
+                    self.quads(Perm::Pos, &prefix[..if obj.is_some() { 2 } else { 1 }])?
+                {
+                    let subject = if range { o } else { s };
+                    if visible(g)
+                        && matches!(self.ctx.kind(subject), TermKind::Iri | TermKind::BNode)
+                    {
+                        append(quads, [subject, ty, it.node, g])?;
+                        schema.describe_predicates(self.ctx, ty, |sup| {
+                            append(quads, [subject, sup, it.node, g])
+                        })?;
+                    }
+                }
+                Ok(())
+            })?,
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn run(&mut self) -> Result<()> {
         while let Some(it) = self.queue.pop() {
             if self.truncated {
@@ -961,7 +1033,10 @@ impl<'a> Describer<'a> {
                 Dir::Out => Perm::Spo,
                 Dir::In => Perm::Osp,
             };
-            let quads = self.quads(perm, &[it.node.0])?;
+            let mut quads = self.quads(perm, &[it.node.0])?;
+            if let Some(schema) = self.ctx.rdfs.as_deref() {
+                self.expand_rdfs(&it, schema, &mut quads)?;
+            }
             self.hoisted_rdf11 = None;
             self.hoist_evicted = false;
             let mut hoist_rdf11 = it.dir == Dir::Out

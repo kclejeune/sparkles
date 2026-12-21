@@ -276,3 +276,70 @@ async fn false_excludes_inferred_triples_from_the_default_union() {
         }
     }
 }
+
+#[tokio::test]
+async fn rdfs_graph_store_and_describe_use_the_selected_graph_and_distinct_tags() {
+    let s = server();
+    let ds = s.state.get("ds").unwrap();
+    ds.dataset
+        .load_str_into(
+            "<urn:x> a <http://example.org/Student> .",
+            sparkles::io::RdfFormat::Turtle,
+            "urn:school",
+        )
+        .unwrap();
+    ds.dataset
+        .reasoning()
+        .rdfs()
+        .set(NewSchema::Graph("default".into()))
+        .unwrap();
+    let before = ds.store.head_commit().seq;
+    for (path, subject) in [
+        ("/ds/data?default", "http://example.org/alice"),
+        ("/ds/data?graph=urn:school", "urn:x"),
+        ("/ds/data?graph=union", "urn:x"),
+        ("/ds/data?", "urn:x"),
+        ("/ds/sparql?query=DESCRIBE%20%3Curn%3Ax%3E", "urn:x"),
+    ] {
+        let mut tags = Vec::new();
+        for enabled in [true, false] {
+            let accept = if path == "/ds/data?" {
+                "application/n-quads"
+            } else {
+                "application/n-triples"
+            };
+            let (r, h) = send_h(
+                &s.app,
+                Request::get(format!("{path}&rdfs={enabled}"))
+                    .header(header::ACCEPT, accept)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
+            assert_eq!(
+                r.text()
+                    .lines()
+                    .any(|line| line.starts_with(&format!("<{subject}> "))
+                        && line.contains("<http://example.org/Person>")),
+                enabled,
+                "{path}: {}",
+                r.text()
+            );
+            if path.starts_with("/ds/data") {
+                tags.push(h[header::ETAG].clone());
+                if path.contains("school") {
+                    assert!(!r.text().contains("alice"));
+                }
+                if path == "/ds/data?" && enabled {
+                    assert!(r.text().lines().any(|line| line.starts_with("<urn:x> ")
+                        && line.contains("Person> <urn:school>")));
+                }
+            }
+        }
+        if !tags.is_empty() {
+            assert_ne!(tags[0], tags[1]);
+        }
+    }
+    assert_eq!(ds.store.head_commit().seq, before);
+}

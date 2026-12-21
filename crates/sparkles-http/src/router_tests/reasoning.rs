@@ -2909,3 +2909,50 @@ async fn demand_construct_and_lens_membership_use_the_same_profile() {
         assert_eq!(facets.json()["size"], expected, "{}", facets.text());
     }
 }
+
+#[tokio::test]
+async fn ontology_policy_resolves_imports_and_keeps_skips_on_rerun() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = open(dir.path(), None, false);
+    st.create("t", DbType::Persistent).unwrap();
+    load(
+        &st,
+        "t",
+        "<urn:o> owl:imports ex:skip, ex:onto . ex:x a ex:C .",
+    );
+    let app = router(st.clone());
+    update(&app,"t","INSERT DATA { GRAPH ex:mapped { ex:C <http://www.w3.org/2000/01/rdf-schema#subClassOf> ex:B } }").await;
+    let body = serde_json::json!({
+        "profile":"rdfs", "skipImports":["http://ex.org/skip"], "maxImports":1,
+        "ontPolicy":"@prefix dm: <http://jena.hpl.hp.com/schemas/2003/03/ont-manager#> .
+        [] dm:publicURI <http://ex.org/onto> ; dm:altURL <http://ex.org/mapped> .
+        [] dm:processImports true ; dm:cacheModels false ."
+    });
+    for payload in [body, serde_json::json!({"rerun":true})] {
+        let r = post_json(&app, "/$/reason/t", &payload.to_string()).await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        wait_tasks(&st).await;
+        let s = get_json(&app, "/$/reason/t").await;
+        assert_eq!(s["inputs"]["maxImports"], 1, "{s}");
+        assert_eq!(s["inputs"]["skipImports"][0], "http://ex.org/skip");
+        assert_eq!(
+            s["watchedGraphs"],
+            serde_json::json!(["default", "http://ex.org/mapped"]),
+            "{s}"
+        );
+        assert!(s["warnings"].to_string().contains("cacheModels"), "{s}");
+        assert_eq!(b_instances(&app, "t").await.0, ["http://ex.org/x"]);
+    }
+    update(&app, "t", "INSERT DATA { GRAPH ex:skip { ex:y a ex:C } }").await;
+    assert_eq!(get_json(&app, "/$/reason/t").await["stale"], false);
+    for bad in [
+        r#"{"maxImports":1001}"#,
+        r#"{"maxImports":-1}"#,
+        r#"{"skipImports":["relative"]}"#,
+        r#"{"ontPolicy":42}"#,
+        r#"{"ontPolicy":"/etc/file.rdf"}"#,
+    ] {
+        let r = post_json(&app, "/$/reason/t", bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad} {}", r.text());
+    }
+}

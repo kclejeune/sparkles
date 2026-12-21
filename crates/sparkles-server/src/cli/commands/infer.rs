@@ -32,9 +32,9 @@ pub struct InferCommandArgs {
 #[derive(Subcommand)]
 pub enum InferCmd {
     /// Materialize inferences, optionally checking for inconsistencies afterward
-    Run(InferRunArgs),
+    Run(Box<InferRunArgs>),
     /// Compute derived counts or stream derived N-Triples without writing to the database
-    Export(InferExportArgs),
+    Export(Box<InferExportArgs>),
 }
 
 #[derive(clap::Args)]
@@ -267,6 +267,9 @@ pub struct InferRunArgs {
     /// the imports
     #[arg(long, value_name = "FILE")]
     pub location_mapping: Option<PathBuf>,
+    /// Read Jena ontology document policy RDF, including import mappings and processImports
+    #[arg(long, value_name = "FILE")]
+    pub ont_policy: Option<PathBuf>,
     /// Load again the imports that earlier runs fetched
     #[arg(long)]
     pub refresh_imports: bool,
@@ -307,10 +310,10 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         export,
     } = *args;
     if let Some(InferCmd::Export(export_args)) = cmd {
-        return export_cli(export_args, opts);
+        return export_cli(*export_args, opts);
     }
     let (explicit_run, run) = match cmd {
-        Some(InferCmd::Run(args)) => (true, args),
+        Some(InferCmd::Run(args)) => (true, *args),
         Some(InferCmd::Export(_)) => unreachable!("handled above"),
         None => (false, run),
     };
@@ -337,12 +340,24 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         ontology_graphs,
         imports,
         location_mapping,
+        ont_policy,
         refresh_imports,
         threads,
         max_inferred,
         outbound,
     } = run;
     let loc = loc.context("--loc is required")?;
+    if ont_policy.is_some()
+        && (count_only
+            || export.is_some()
+            || diff.is_some()
+            || why.is_some()
+            || why_not.is_some()
+            || status
+            || clear)
+    {
+        bail!("--ont-policy applies to a materialization or --query-only");
+    }
     if count_only || export.is_some() {
         return export_cli(
             InferExportArgs {
@@ -482,6 +497,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                 &ontology_graphs,
                 imports.as_deref(),
                 location_mapping.as_deref(),
+                ont_policy.as_deref(),
             )? {
                 i.validate()?;
                 s.inputs = Some(serde_json::to_value(&i)?);
@@ -536,6 +552,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             &ontology_graphs,
             imports.as_deref(),
             location_mapping.as_deref(),
+            ont_policy.as_deref(),
         )? {
             Some(i) => i,
             None => match &previous {
@@ -769,11 +786,13 @@ fn cli_inputs(
     ontology_graphs: &[String],
     imports: Option<&str>,
     location_mapping: Option<&std::path::Path>,
+    ont_policy: Option<&std::path::Path>,
 ) -> Result<Option<sparkles_reasoner::Inputs>> {
     if data_graphs.is_empty()
         && ontology_graphs.is_empty()
         && imports.is_none()
         && location_mapping.is_none()
+        && ont_policy.is_none()
     {
         return Ok(None);
     }
@@ -796,6 +815,11 @@ fn cli_inputs(
             .with_context(|| format!("{}: unknown RDF format", f.display()))?;
         i.location_mapping =
             sparkles_reasoner::LocationMapping::from_jena(&std::fs::read(f)?, format)?;
+    }
+    if let Some(file) = ont_policy {
+        let (format, _) =
+            sparkles::io::format_for_path(file).context("unknown ontology policy format")?;
+        i.apply_ont_policy(&std::fs::read(file)?, format)?;
     }
     Ok(Some(i))
 }
@@ -1252,6 +1276,7 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
         &ontology_graphs,
         imports.as_deref(),
         location_mapping.as_deref(),
+        None,
     )? {
         Some(i) => i,
         None => match &previous {
@@ -1427,6 +1452,25 @@ mod infer_cli_tests {
     use crate::{Cli, Cmd, THREAD_STACK};
     use clap::{Parser, error::ErrorKind};
 
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn infer_reads_ontology_policy_rdf_xml() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("ont-policy.rdf");
+        std::fs::write(
+            &policy,
+            r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+            xmlns:dm="http://jena.hpl.hp.com/schemas/2003/03/ont-manager#">
+            <rdf:Description><dm:processImports>false</dm:processImports></rdf:Description>
+        </rdf:RDF>"#,
+        )
+        .unwrap();
+        let i = cli_inputs(&[], &[], None, None, Some(&policy))
+            .unwrap()
+            .unwrap();
+        assert_eq!(i.imports, sparkles_reasoner::ImportMode::None);
+    }
+
     #[test]
     fn legacy_and_explicit_infer_parsing() {
         std::thread::Builder::new()
@@ -1435,6 +1479,8 @@ mod infer_cli_tests {
                 let legacy = Cli::try_parse_from([
                     "sparkles",
                     "infer",
+                    "--ont-policy",
+                    "ont-policy.rdf",
                     "--log-format",
                     "json",
                     "--loc",
@@ -1448,6 +1494,7 @@ mod infer_cli_tests {
                 };
                 assert_eq!(args.run.loc, Some(PathBuf::from("run")));
                 assert!(args.run.check);
+                assert_eq!(args.run.ont_policy, Some(PathBuf::from("ont-policy.rdf")));
 
                 let explicit = Cli::try_parse_from([
                     "sparkles",

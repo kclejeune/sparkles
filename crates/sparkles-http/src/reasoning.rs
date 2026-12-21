@@ -20,6 +20,7 @@ pub(super) async fn reason(
     let bad = |m: String| err(StatusCode::BAD_REQUEST, m);
     // the input graphs the request names, if any
     let mut asked_inputs: Option<sparkles_reasoner::Inputs> = None;
+    let mut policy = None;
     let storage_of = |s: &str| match s {
         "graph" => Ok(sparkles_reasoner::Storage::Graph),
         "layer" => Ok(sparkles_reasoner::Storage::Layer),
@@ -74,10 +75,25 @@ pub(super) async fn reason(
             storage = Some(storage_of(value.as_str().unwrap_or(""))?);
         }
         let mut i = serde_json::Map::new();
-        for k in ["dataGraphs", "ontologyGraphs", "imports", "locationMapping"] {
+        for k in [
+            "dataGraphs",
+            "ontologyGraphs",
+            "imports",
+            "locationMapping",
+            "skipImports",
+            "maxImports",
+        ] {
             if !v[k].is_null() {
                 i.insert(k.into(), v[k].clone());
             }
+        }
+        if let Some(value) = v.get("ontPolicy") {
+            policy = Some(
+                value
+                    .as_str()
+                    .ok_or_else(|| bad("ontPolicy requires inline RDF text".into()))?
+                    .to_owned(),
+            );
         }
         if !i.is_empty() {
             asked_inputs = Some(
@@ -134,7 +150,13 @@ pub(super) async fn reason(
             storage = Some(storage_of(s)?);
         }
         let (data, onto) = (p.all("dataGraph"), p.all("ontologyGraph"));
-        if !data.is_empty() || !onto.is_empty() || p.get("imports").is_some() {
+        policy = p.get("ontPolicy").map(str::to_owned);
+        if !data.is_empty()
+            || !onto.is_empty()
+            || p.get("imports").is_some()
+            || p.get("skipImports").is_some()
+            || p.get("maxImports").is_some()
+        {
             let graphs = |v: Vec<String>| {
                 v.iter()
                     .map(|g| sparkles_reasoner::GraphRef::parse(g))
@@ -147,6 +169,12 @@ pub(super) async fn reason(
             i.ontology_graphs = graphs(onto).map_err(bad)?;
             if let Some(m) = p.get("imports") {
                 i.imports = m.parse().map_err(bad)?;
+            }
+            i.skip_imports = p.all("skipImports").into_iter().collect();
+            if let Some(n) = p.get("maxImports") {
+                i.max_imports = n
+                    .parse()
+                    .map_err(|_| bad("maxImports requires a non-negative integer".into()))?;
             }
             asked_inputs = Some(i);
         }
@@ -192,11 +220,29 @@ pub(super) async fn reason(
     } else {
         None
     };
-    let inputs = match (&recorded, asked_inputs) {
+    let mut inputs = match (&recorded, asked_inputs) {
         (Some((_, _, _, i)), None) => i.clone(),
         (_, Some(i)) => i,
         (None, None) => Default::default(),
     };
+    if let Some(policy) = policy {
+        inputs = blocking(move || {
+            let xml = policy.trim_start_matches(['\u{feff}', ' ', '\n', '\t', '\r']);
+            let format = if xml.starts_with("<?xml")
+                || xml.starts_with("<rdf:RDF")
+                || xml.contains("xmlns:rdf=")
+            {
+                oxrdfio::RdfFormat::RdfXml
+            } else {
+                oxrdfio::RdfFormat::Turtle
+            };
+            inputs
+                .apply_ont_policy(policy.as_bytes(), format)
+                .map_err(|e| bad(format!("{e:#}")))?;
+            Ok(inputs)
+        })
+        .await?;
+    }
     inputs.validate().map_err(|e| bad(format!("{e:#}")))?;
     let extras = match &recorded {
         Some((_, _, e, _)) => e.clone(),

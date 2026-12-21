@@ -104,6 +104,9 @@ pub fn request_options(st: &AppState, ds: &Dataset, params: &Params) -> QueryOpt
         .with_reasoning(&view)
         .budgets(&server_budgets(st, Some(timeout_param(st, params))));
     let opts = request.options_mut();
+    if params.get("rdfs").is_some_and(|v| !truthy(v)) {
+        opts.rdfs = None;
+    }
     // the grant the request was admitted with, if the server has a memory pool
     opts.grant = crate::server_memory::current_grant();
     opts.max_ontology_triples = Some(st.limits.max_ontology_triples);

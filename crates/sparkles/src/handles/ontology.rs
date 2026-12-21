@@ -178,7 +178,7 @@ impl OntologyRequest {
             data_graphs: self.graphs(),
             ontology_graphs: Vec::new(),
             imports: self.imports,
-            location_mapping: Default::default(),
+            ..Default::default()
         }
     }
 }
@@ -3896,7 +3896,7 @@ pub fn rl_warnings(
             ImportMode::None => ImportMode::None,
             _ => ImportMode::Dataset,
         },
-        location_mapping: inputs.location_mapping.clone(),
+        ..inputs.clone()
     };
     let resolved = sparkles_reasoner::inputs::resolve_readable(snap, &inputs, &|_| true);
     let graph_ids: Vec<Option<Id>> = resolved.graphs.iter().map(|g| g.id(snap)).collect();

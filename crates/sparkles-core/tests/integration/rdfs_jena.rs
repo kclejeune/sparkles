@@ -3,7 +3,8 @@
 //! `tests/rdfs` holds TriG data and suites of a schema and queries. The queries cover
 //! every pattern shape Jena's `MatchRDFS` tells apart, and the suites the schemas whose
 //! answers differ by Jena's rules: a full schema, one without a class hierarchy, and one
-//! of subproperties only. `expected.json` holds Jena 6.2's answers, which
+//! of subproperties only. `expected.json` holds Jena 6.2 answers and the additional
+//! path and graph answers from Jena 5.6, which
 //! `scripts/rdfs-jena-expected.sh` regenerates. Answers are compared as sets: Jena returns
 //! some derived triples more than once, Sparkles once per graph.
 
@@ -114,21 +115,33 @@ fn suite(name: &str, failures: &mut Vec<String>) -> usize {
             }
             continue;
         }
-        let ours: Rows = r
-            .rows()
-            .unwrap()
-            .into_iter()
-            .map(|row| {
-                let mut v: Vec<(String, String)> = r
-                    .variables()
-                    .iter()
-                    .zip(row.values())
-                    .filter_map(|(k, t)| Some((k.clone(), t.as_ref()?.to_string())))
-                    .collect();
-                v.sort();
-                v
-            })
-            .collect();
+        let ours: Rows = if matches!(r.kind, QueryKind::Describe | QueryKind::Construct) {
+            r.triples()
+                .iter()
+                .map(|t| {
+                    vec![
+                        ("o".into(), t.object.to_string()),
+                        ("p".into(), t.predicate.to_string()),
+                        ("s".into(), t.subject.to_string()),
+                    ]
+                })
+                .collect()
+        } else {
+            r.rows()
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    let mut v: Vec<(String, String)> = r
+                        .variables()
+                        .iter()
+                        .zip(row.values())
+                        .filter_map(|(k, t)| Some((k.clone(), t.as_ref()?.to_string())))
+                        .collect();
+                    v.sort();
+                    v
+                })
+                .collect()
+        };
         let theirs = jena_rows(jena);
         if ours != theirs {
             failures.push(format!(
@@ -284,4 +297,39 @@ fn many_subclasses() {
     assert_eq!(count("SELECT ?x { GRAPH ?g { ?x a ex:Top } }"), 0);
     // each instance: its stored class and ex:Top, once for i0
     assert_eq!(count("SELECT ?x ?t { ?x a ?t }"), 40);
+}
+
+#[test]
+fn symmetric_description_includes_incoming_superproperties_and_derived_instances() {
+    use sparkles_core::sparql::describe::{DescribeMode, DescribeOptions};
+    let opts = QueryOptions {
+        rdfs: Some(Arc::new(RdfsOnRead::fixed(schema("full")))),
+        describe: DescribeOptions {
+            mode: DescribeMode::Scbd,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = store();
+    let result = query(
+        store.snapshot(),
+        &format!("{PREFIXES} DESCRIBE ex:beth ex:Animal ex:Thing ex:Agent"),
+        &opts,
+    )
+    .unwrap();
+    for (subject, predicate, object) in [
+        ("ann", "hasParent", "beth"),
+        ("tom", "type", "Animal"),
+        ("tom", "type", "Thing"),
+        ("ann", "type", "Agent"),
+    ] {
+        assert!(
+            result.triples().iter().any(|t| t.subject.to_string()
+                == format!("<http://example.org/{subject}>")
+                && t.predicate.as_str().ends_with(predicate)
+                && t.object.to_string() == format!("<http://example.org/{object}>")),
+            "{subject} {predicate} {object}: {:?}",
+            result.triples()
+        );
+    }
 }

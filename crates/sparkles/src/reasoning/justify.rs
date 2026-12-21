@@ -716,7 +716,7 @@ impl InputsForProbe {
             data_graphs: selected,
             ontology_graphs: Vec::new(),
             imports: ImportMode::None,
-            location_mapping: Default::default(),
+            ..Default::default()
         }
     }
 }
@@ -1208,7 +1208,7 @@ pub fn diagnose(
                 data_graphs: graphs,
                 ontology_graphs: Vec::new(),
                 imports: ImportMode::None,
-                location_mapping: Default::default(),
+                ..Default::default()
             },
         }
     };

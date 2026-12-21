@@ -105,6 +105,7 @@ async fn graph_body(
     what: Export,
     fmt: OutFormat,
     view: Option<Arc<sparkles::access::GraphAccess>>,
+    opts: sparkles::sparql::QueryOptions,
 ) -> ApiResult<(axum::body::Body, Option<(u64, u64)>, Option<StreamAbort>)> {
     let quads = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counted = quads.clone();
@@ -113,6 +114,32 @@ async fn graph_body(
     let prefixes = sparkles_runtime::settings::prefixes::bound(&st, &ds);
     let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| -> sparkles::Result<()> {
         let mut s = GraphOut::new(fmt, prefixes, w);
+        if opts.rdfs.is_some() {
+            // The graph cursor runs the same per-graph rewrite as a SPARQL
+            // CONSTRUCT. Keep named and default bindings disjoint in a quad export.
+            let query = match what {
+                Export::Dataset => {
+                    "CONSTRUCT { ?s ?p ?o . GRAPH ?g { ?x ?y ?z } } WHERE {
+                    { ?s ?p ?o } UNION { GRAPH ?g { ?x ?y ?z } }
+                }"
+                }
+                _ => "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
+            };
+            let mut cursor =
+                sparkles::sparql::graph_cursor(Arc::new(snap), query, &opts, &Default::default())?;
+            while let Some(batch) = cursor.next_batch()? {
+                for q in batch.quads() {
+                    if matches!(what, Export::Dataset) {
+                        s.quad(q)?;
+                    } else {
+                        s.triple(q.clone().into())?;
+                    }
+                }
+                counted.fetch_add(batch.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            s.finish()?;
+            return Ok(());
+        }
         let (perm, prefix) = match what {
             Export::Graph(g) => (Perm::Gspo, vec![g.0]),
             Export::Dataset => (Perm::Gspo, Vec::new()),
@@ -291,7 +318,18 @@ pub(super) async fn gsp_on(
                 None => history::accept_datetime(&headers)?,
                 Some(_) => None,
             };
-            let opts = query_options(&st, &ds, &params);
+            let mut opts = query_options(&st, &ds, &params);
+            // The GSP target alone selects the graph. Never inherit a merged
+            // default, inferred overlay or SPARQL protocol dataset parameters.
+            opts.default_graph_extra.clear();
+            opts.named_graph_uris.clear();
+            opts.default_graph_uris = match &target {
+                Target::Named(iri) => vec![iri.clone()],
+                Target::Union => vec![sparkles::sparql::ctx::UNION_GRAPH_IRI.to_owned()],
+                _ => Vec::new(),
+            };
+            opts.union_default_graph = Some(false);
+            opts.graphs = view.clone();
             let hidden = |v: &Option<Arc<sparkles::access::GraphAccess>>, t: &Target| match (v, t) {
                 (Some(v), Target::Default) => !v.read.default_graph(),
                 (Some(v), Target::Named(iri)) => !v.read.allows_iri(iri),
@@ -313,7 +351,7 @@ pub(super) async fn gsp_on(
             }
             let policy = export::requested_policy(st.license_policy, &headers);
             let (cancel, _cancel_guard) = cancel_on_drop();
-            let (snap, what, resolved, view, warning) = blocking({
+            let (snap, what, resolved, view, warning, opts) = blocking({
                 let st = st.clone();
                 let ds = ds.clone();
                 let read_view = view.clone();
@@ -331,6 +369,7 @@ pub(super) async fn gsp_on(
                     let view = read_view.clone();
                     // protections of triples: the graph as the caller sees it, and a
                     // graph whose every quad is hidden answers like a missing one
+                    let original = snap.clone();
                     let snap = match &read_view {
                         Some(v) => v.masked(&snap)?,
                         None => snap,
@@ -359,12 +398,25 @@ pub(super) async fn gsp_on(
                             Versions::Current
                         },
                     };
-                    let selected = match &what {
+                    // The schema graph is also an input to this export.
+                    let schema_graph = match opts.rdfs.as_deref().map(|r| &r.source) {
+                        Some(sparkles::sparql::rdfs::SchemaSource::Graph(name)) => name
+                            .as_deref()
+                            .map_or(Some(Id::DEFAULT_GRAPH), |iri| snap.lookup_iri(iri))
+                            .filter(|&g| view.as_ref().is_none_or(|v| v.readable_id(&snap, g))),
+                        _ => None,
+                    };
+                    let mut graphs = Vec::new();
+                    let selected = match what {
                         Export::Graph(target) => {
-                            export::GraphSelection::Only(std::slice::from_ref(target))
+                            graphs.push(target);
+                            graphs.extend(schema_graph);
+                            export::GraphSelection::Only(&graphs)
                         }
-                        Export::Union => export::GraphSelection::Named,
-                        Export::Dataset => export::GraphSelection::All,
+                        Export::Union if schema_graph != Some(Id::DEFAULT_GRAPH) => {
+                            export::GraphSelection::Named
+                        }
+                        _ => export::GraphSelection::All,
                     };
                     let target_graphs =
                         export::selection_graph_count(&snap, view.as_deref(), selected)?;
@@ -385,7 +437,9 @@ pub(super) async fn gsp_on(
                     )?;
                     let warning = export::http(policy, blocked, "graph-store")?;
                     drop(includes);
-                    Ok((snap, what, resolved, view, warning))
+                    // The cursor binds and masks the same original snapshot.
+                    let snap = if opts.rdfs.is_some() { original } else { snap };
+                    Ok((snap, what, resolved, view, warning, opts))
                 }
             })
             .await?;
@@ -396,14 +450,26 @@ pub(super) async fn gsp_on(
                 ..Default::default()
             };
             let id = ds.store.dataset_id();
-            let tag = conditional::etag(id, seq, fmt.file_extension());
+            let tag = if opts.rdfs.is_some() {
+                use std::hash::{Hash, Hasher};
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                super::graph::rdfs_key(opts.rdfs.as_deref()).hash(&mut hash);
+                conditional::etag(
+                    id,
+                    seq,
+                    &format!("{}.rdfs-{:016x}", fmt.file_extension(), hash.finish()),
+                )
+            } else {
+                conditional::etag(id, seq, fmt.file_extension())
+            };
             let negotiated = format_param(&params).is_none();
             let resp = match conditional::check_read(&headers, id, seq, &tag)? {
                 conditional::ReadOutcome::NotModified => conditional::not_modified(&tag),
                 conditional::ReadOutcome::Send if head => ct.into_response(),
                 conditional::ReadOutcome::Send => {
                     let (body, whole, abort) =
-                        graph_body(st.clone(), ds.clone(), snap, what, fmt, view.clone()).await?;
+                        graph_body(st.clone(), ds.clone(), snap, what, fmt, view.clone(), opts)
+                            .await?;
                     if let Some((bytes, quads)) = whole {
                         report.response_bytes = Some(bytes);
                         report.rows = Some(quads);

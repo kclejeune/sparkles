@@ -260,6 +260,7 @@ pub fn validate(reason: &ArgMatches) -> clap::error::Result<()> {
             | "ontology_graphs"
             | "imports"
             | "location_mapping"
+            | "ont_policy"
             | "refresh_imports"
             | "max_inferred" => !owl,
             _ if flag.starts_with("outbound_")

@@ -12950,8 +12950,10 @@ export interface components {
                     altPrefix: string;
                     prefix: string;
                 })[];
+                maxImports?: number;
                 /** @description `default` or graph IRIs. */
                 ontologyGraphs?: string[];
+                skipImports?: string[];
             };
             /** @enum {string} */
             profile?: "auto" | "rdfs" | "rdfs-simple" | "owl-rl" | "owl-ql" | "rules";
@@ -13069,8 +13071,15 @@ export interface components {
                 altPrefix: string;
                 prefix: string;
             })[];
+            /**
+             * @description Maximum distinct imports to follow.
+             * @default 100
+             */
+            maxImports: number;
             /** @description The derived triples the run may produce before it fails, at most the server's `--reason-max-inferred`, which is also the default. */
             maxInferred?: number;
+            /** @description Inline Jena ontology document policy in RDF/XML or Turtle. */
+            ontPolicy?: string;
             /** @description `default` or graph IRIs. */
             ontologyGraphs?: string[];
             /**
@@ -13096,6 +13105,8 @@ export interface components {
             rerun?: boolean;
             /** @description The rules of the `rules` profile, in Jena's rule syntax. */
             rules?: string;
+            /** @description Import IRIs excluded before mapping, watching or fetching. */
+            skipImports?: string[];
             /** @description Threads the run evaluates rules on, at most those of the server's reasoning pool. */
             threads?: number;
             /**
@@ -13140,7 +13151,10 @@ export interface components {
                 locationMapping?: {
                     [key: string]: string;
                 }[];
+                maxImports?: number;
                 ontologyGraphs?: string[];
+                policyWarnings?: string[];
+                skipImports?: string[];
             };
             /** @description Exact count of validated OWL axioms outside OWL 2 RL. */
             outsideRlAxioms?: number;
@@ -32373,6 +32387,8 @@ export interface operations {
             query?: {
                 /** @description The query. Leave it out for the service description. */
                 query?: string;
+                /** @description Set false to omit RDFS on read, including DESCRIBE results. */
+                rdfs?: boolean;
                 /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
                 provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
@@ -32593,6 +32609,8 @@ export interface operations {
                 maxInferred?: number;
                 /** @description HTTP uses the server reasoning pool. */
                 threads?: number;
+                /** @description Set false to omit RDFS on read, including DESCRIBE results. */
+                rdfs?: boolean;
                 /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
                 provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
@@ -32858,6 +32876,8 @@ export interface operations {
     datasetHead: {
         parameters: {
             query?: {
+                /** @description Set false to read stored triples without the RDFS closure. */
+                rdfs?: boolean;
                 /** @description The graph IRI. `default` and `union` name the default graph and the union of the named graphs. */
                 graph?: components["parameters"]["gspGraph"];
                 /** @description Name the default graph (`?default`, no value needed). */
@@ -33247,6 +33267,8 @@ export interface operations {
                 graph?: components["parameters"]["gspGraph"];
                 /** @description Name the default graph (`?default`, no value needed). */
                 default?: components["parameters"]["gspDefault"];
+                /** @description Set false to read stored triples without the RDFS closure. */
+                rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
@@ -33597,6 +33619,8 @@ export interface operations {
                 graph?: components["parameters"]["gspGraph"];
                 /** @description Name the default graph (`?default`, no value needed). */
                 default?: components["parameters"]["gspDefault"];
+                /** @description Set false to read stored triples without the RDFS closure. */
+                rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
@@ -33882,6 +33906,8 @@ export interface operations {
                 graph?: components["parameters"]["gspGraph"];
                 /** @description Name the default graph (`?default`, no value needed). */
                 default?: components["parameters"]["gspDefault"];
+                /** @description Set false to read stored triples without the RDFS closure. */
+                rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
@@ -33944,6 +33970,8 @@ export interface operations {
                 graph?: components["parameters"]["gspGraph"];
                 /** @description Name the default graph (`?default`, no value needed). */
                 default?: components["parameters"]["gspDefault"];
+                /** @description Set false to read stored triples without the RDFS closure. */
+                rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
@@ -35164,6 +35192,8 @@ export interface operations {
             query?: {
                 /** @description The query. Leave it out for the service description. */
                 query?: string;
+                /** @description Set false to omit RDFS on read, including DESCRIBE results. */
+                rdfs?: boolean;
                 /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
                 provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
@@ -35254,6 +35284,8 @@ export interface operations {
     queryPost: {
         parameters: {
             query?: {
+                /** @description Set false to omit RDFS on read, including DESCRIBE results. */
+                rdfs?: boolean;
                 /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
                 provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
@@ -35585,6 +35617,8 @@ export interface operations {
             query?: {
                 /** @description The query. Leave it out for the service description. */
                 query?: string;
+                /** @description Set false to omit RDFS on read, including DESCRIBE results. */
+                rdfs?: boolean;
                 /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
                 provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
@@ -35675,6 +35709,8 @@ export interface operations {
     sparqlQueryPost: {
         parameters: {
             query?: {
+                /** @description Set false to omit RDFS on read, including DESCRIBE results. */
+                rdfs?: boolean;
                 /** @description Use why for witness sets on an unordered incremental SELECT over stored data in SPARQL JSON. */
                 provenance?: string;
                 /** @description The graphs of the default graph (SPARQL Protocol). */
@@ -36355,6 +36391,8 @@ export interface operations {
     directGraphGet: {
         parameters: {
             query?: {
+                /** @description Set false to read stored triples without the RDFS closure. */
+                rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
@@ -36697,6 +36735,8 @@ export interface operations {
     directGraphHead: {
         parameters: {
             query?: {
+                /** @description Set false to read stored triples without the RDFS closure. */
+                rdfs?: boolean;
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
                 /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */

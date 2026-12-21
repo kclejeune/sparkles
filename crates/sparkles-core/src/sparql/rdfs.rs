@@ -940,6 +940,215 @@ pub(super) fn initial_bindings<'a>(
     })
 }
 
+/// Repeated links use the bound-subject MatchRDFS shape, even when the
+/// traversal runs backwards. Build the relation inside the active graph so
+/// the ordinary path operator can walk it in either direction.
+pub(super) fn virtual_type(ctx: &Ctx, n: &NamedNode) -> bool {
+    n.as_ref() == TYPE
+        && ctx.rdfs.as_ref().is_some_and(|s| !s.only_properties())
+        && ctx
+            .extensions
+            .as_ref()
+            .is_none_or(|r| r.property(n.as_str()).is_none())
+}
+
+pub(super) fn virtual_link(
+    ctx: &Ctx,
+    path: &PropertyPathExpression,
+    a: Variable,
+    b: Variable,
+) -> Option<GraphPattern> {
+    let schema = ctx.rdfs.as_deref().filter(|s| !s.is_empty())?;
+    if let PropertyPathExpression::NamedNode(n) = path
+        && !virtual_type(ctx, n)
+    {
+        return None;
+    }
+    let rw = Rewriter {
+        s: schema,
+        n: Cell::new(0),
+        calls: ctx.extensions.as_deref(),
+        used_vars: ctx.var_names.read().iter().cloned().collect(),
+    };
+    let s = TermPattern::Variable(a.clone());
+    let o = TermPattern::Variable(b.clone());
+    let distinct = |branches, variables| GraphPattern::Distinct {
+        inner: Box::new(GraphPattern::Project {
+            inner: Box::new(union(branches)),
+            variables,
+        }),
+    };
+    match path {
+        PropertyPathExpression::NamedNode(_) => {
+            Some(distinct(rw.types(&s, &o, true, true, false), vec![a, b]))
+        }
+        PropertyPathExpression::NegatedPropertySet(excluded) => {
+            let p = rw.fresh();
+            let edges = distinct(
+                rw.any_predicate(&s, &p, &o, true),
+                vec![a.clone(), p.clone(), b.clone()],
+            );
+            Some(GraphPattern::Project {
+                inner: Box::new(GraphPattern::Filter {
+                    expr: Expression::Not(Box::new(Expression::In(
+                        Box::new(Expression::Variable(p)),
+                        excluded
+                            .iter()
+                            .cloned()
+                            .map(Expression::NamedNode)
+                            .collect(),
+                    ))),
+                    inner: Box::new(edges),
+                }),
+                variables: vec![a, b],
+            })
+        }
+        _ => None,
+    }
+}
+
+impl RdfsSchema {
+    /// Superproperties of a stored edge in a symmetric description.
+    pub(super) fn describe_predicates(
+        &self,
+        ctx: &Ctx,
+        p: Id,
+        mut emit: impl FnMut(Id) -> Result<()>,
+    ) -> Result<()> {
+        let Some(Term::NamedNode(n)) = ctx.term_checked(p)? else {
+            return Ok(());
+        };
+        let registered = |n: &NamedNode| {
+            ctx.extensions
+                .as_ref()
+                .is_some_and(|r| r.property(n.as_str()).is_some())
+        };
+        if !registered(&n) {
+            for sup in self
+                .sup_prop
+                .get(&n)
+                .into_iter()
+                .flatten()
+                .filter(|n| !registered(n))
+            {
+                ctx.check()?;
+                emit(ctx.intern_iri_checked(sup.as_str())?)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Indexed scans for the subjects of derived types pointing at a class.
+    /// The range rule takes its subject from the object of the premise.
+    pub(super) fn describe_instances(
+        &self,
+        ctx: &Ctx,
+        node: Id,
+        mut scan: impl FnMut(Id, Option<Id>, bool) -> Result<()>,
+    ) -> Result<()> {
+        let Some(Term::NamedNode(class)) = ctx.term_checked(node)? else {
+            return Ok(());
+        };
+        let registered = |n: &NamedNode| {
+            ctx.extensions
+                .as_ref()
+                .is_some_and(|r| r.property(n.as_str()).is_some())
+        };
+        if registered(&TYPE.into_owned()) {
+            return Ok(());
+        }
+        for sub in self.sub_class.get(&class).into_iter().flatten() {
+            ctx.check()?;
+            scan(
+                ctx.intern_iri_checked(TYPE.as_str())?,
+                Some(ctx.intern_iri_checked(sub.as_str())?),
+                false,
+            )?;
+        }
+        for (map, range) in [(&self.domain, false), (&self.range, true)] {
+            for (p, classes) in map {
+                ctx.check()?;
+                if !registered(p)
+                    && classes.iter().any(|c| {
+                        c == &class
+                            || self
+                                .sup_class
+                                .get(c)
+                                .is_some_and(|sup| sup.contains(&class))
+                    })
+                {
+                    scan(ctx.intern_iri_checked(p.as_str())?, None, range)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Derived outgoing triples of a single resource. The caller supplies only
+    /// stored edges in the requested graph and retains the source of each edge.
+    pub(super) fn describe_edge(
+        &self,
+        ctx: &Ctx,
+        p: Id,
+        o: Id,
+        incoming: bool,
+        mut emit: impl FnMut(Id, Id) -> Result<()>,
+    ) -> Result<()> {
+        let Some(Term::NamedNode(property)) = ctx.term_checked(p)? else {
+            return Ok(());
+        };
+        let registered = |n: &NamedNode| {
+            ctx.extensions
+                .as_ref()
+                .is_some_and(|r| r.property(n.as_str()).is_some())
+        };
+        if registered(&property) {
+            return Ok(());
+        }
+        if !incoming && self.has_classes() {
+            for sup in self
+                .sup_prop
+                .get(&property)
+                .into_iter()
+                .flatten()
+                .filter(|n| !registered(n))
+            {
+                ctx.check()?;
+                emit(ctx.intern_iri_checked(sup.as_str())?, o)?;
+            }
+        }
+        if registered(&TYPE.into_owned()) {
+            return Ok(());
+        }
+        let mut ty = |class: &NamedNode| {
+            ctx.check()?;
+            emit(
+                ctx.intern_iri_checked(TYPE.as_str())?,
+                ctx.intern_iri_checked(class.as_str())?,
+            )
+        };
+        if !incoming
+            && property.as_ref() == TYPE
+            && let Some(Term::NamedNode(c)) = ctx.term_checked(o)?
+        {
+            for sup in self.sup_class.get(&c).into_iter().flatten() {
+                ty(sup)?;
+            }
+        }
+        let map = if incoming { &self.range } else { &self.domain };
+        for c in map.get(&property).into_iter().flatten() {
+            for sup in self.sup_inc(c) {
+                ty(sup)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_ranges(&self) -> bool {
+        !self.range.is_empty()
+    }
+}
+
 /// The query pattern with RDFS on read applied, when the context has a schema.
 /// `initial_bindings` names are reserved so freshly generated variables never collide with
 /// externally bound variables.
@@ -1434,7 +1643,7 @@ impl Rewriter<'_> {
                 }
             }
             NamedNodePattern::Variable(pv) => {
-                let b = self.any_predicate(&s, pv, &o);
+                let b = self.any_predicate(&s, pv, &o, !is_var(&s));
                 if b.len() == 1 && matches!(&b[0], GraphPattern::Bgp { .. }) {
                     return None;
                 }
@@ -1565,7 +1774,13 @@ impl Rewriter<'_> {
 
     /// Answers of `s ?p o`, by Jena's shapes: a constant subject, a constant object, or
     /// neither.
-    fn any_predicate(&self, s: &TermPattern, pv: &Variable, o: &TermPattern) -> Vec<GraphPattern> {
+    fn any_predicate(
+        &self,
+        s: &TermPattern,
+        pv: &Variable,
+        o: &TermPattern,
+        subject_bound: bool,
+    ) -> Vec<GraphPattern> {
         let p = TermPattern::Variable(pv.clone());
         let mut b = vec![GraphPattern::Bgp {
             patterns: vec![TriplePattern {
@@ -1574,7 +1789,6 @@ impl Rewriter<'_> {
                 object: o.clone(),
             }],
         }];
-        let subject_bound = !is_var(s);
         // superproperties of stored predicates (from a constant subject, Jena applies
         // them only when the schema has a class hierarchy)
         if !subject_bound || self.s.has_classes() {

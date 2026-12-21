@@ -111,6 +111,9 @@ Long writes return a cancellable task when the caller can read the whole branch.
 
 When `Portrait` is a subclass of `Painting`, [RDFS inference](reasoning/README.md#reasoning)
 includes portraits in a query for paintings without duplicating asserted triples.
+[RDFS on read](API.md#rdfs-on-read) covers repeated paths, DESCRIBE and Graph Store
+reads. [Import policies](API.md#input-graphs-and-imports) map ontology locations,
+skip individual imports and bound traversal.
 Materialization supports an opt-in separate derived-fact layer alongside default
 graph storage, canonical `owl:sameAs` representatives across materialization and
 demand, and incremental equality maintenance. An explanation traces a derived

@@ -827,7 +827,7 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | POST   | `/$/backups/{ds}`            | Fuseki's alias of `/$/backup/{ds}` when the request has no JSON body. A JSON body (an `application/json` content type, or a body that is a JSON object) makes it a backup into a repository instead; see [Backup routes](#backup-routes). |
 | GET/POST | `/$/backups-list`          | Fuseki's list of the N-Quads backups in `<data>/backups`: `{ "backups": [string] }`, file names sorted. A caller without `server-admin` sees the files of the datasets it administers. |
 | GET/POST | `/$/validate/query`, `/$/validate/update`, `/$/validate/iri`, `/$/validate/data`, `/$/validate/langtag` | Fuseki's validators. See [Validators](#validators). |
-| POST   | `/$/reason/{ds}`             | Materializes inferences. The JSON body is `{ "profile": "auto" \| "rdfs" \| "rdfs-simple" \| "owl-rl" \| "rules", "promotionCeiling"?: "rdfs-simple" \| "rdfs" \| "owl-rl" \| "unbounded", "rules"?: string, "vocabularies"?: ["geosparql"], "geoDefaultGeometry"?: boolean, "threads"?: number, "maxInferred"?: number }`. `profile: "auto"` inspects the input graphs and selects `rdfs-simple`, `rdfs` or `owl-rl`, and `promotionCeiling` (also a form field) caps upward profile promotion without blocking demotion. `threads`, also a form field or a query parameter, caps the threads the run evaluates rules on below the server's reasoning pool (`serve --reason-threads`). The run waits until that many of the pool's threads are free. `maxInferred`, also a form field or a query parameter, lowers the number of derived triples the run may produce below the server's limit (`serve --reason-max-inferred`, 50 million by default). A value above the server's limit is refused with `400`, and a run that passes its limit fails its task and commits nothing. The failed task's `detail` is then `{ "code": "inferred-limit", "maxInferred": number }`, and its message names the rule that produced the most candidates. A form takes `vocabulary` (repeated) and `geoDefaultGeometry`. See [Query rewrite and RDFS entailment](#query-rewrite-spatialequals-and-rdfs-entailment). The body can also name the input graphs with `dataGraphs`, `ontologyGraphs`, `imports`, `locationMapping` and `refreshImports`, and a form with `dataGraph`, `ontologyGraph` and `imports` ([input graphs and imports](#input-graphs-and-imports)). `{ "rerun": true }` or `?rerun=true` re-runs the recorded profile selector (`auto` or explicit), promotion ceiling, rules, extras and input graphs, and returns `409` when nothing is recorded. A run updates the previous materialization incrementally when it can, and `{ "full": true }` or `?full=true` asks for a full one ([incremental runs](#reasoning-status-and-diagnostics)). `400` for an unknown profile, promotion ceiling or vocabulary, a malformed input graph, or the inferred graph as an input. Returns a cancellable `Task` whose `detail` says how the run went. |
+| POST   | `/$/reason/{ds}`             | Materializes inferences. The JSON body is `{ "profile": "auto" \| "rdfs" \| "rdfs-simple" \| "owl-rl" \| "rules", "promotionCeiling"?: "rdfs-simple" \| "rdfs" \| "owl-rl" \| "unbounded", "rules"?: string, "vocabularies"?: ["geosparql"], "geoDefaultGeometry"?: boolean, "threads"?: number, "maxInferred"?: number }`. `profile: "auto"` inspects the input graphs and selects `rdfs-simple`, `rdfs` or `owl-rl`, and `promotionCeiling` (also a form field) caps upward profile promotion without blocking demotion. `threads`, also a form field or a query parameter, caps the threads the run evaluates rules on below the server's reasoning pool (`serve --reason-threads`). The run waits until that many of the pool's threads are free. `maxInferred`, also a form field or a query parameter, lowers the number of derived triples the run may produce below the server's limit (`serve --reason-max-inferred`, 50 million by default). A value above the server's limit is refused with `400`, and a run that passes its limit fails its task and commits nothing. The failed task's `detail` is then `{ "code": "inferred-limit", "maxInferred": number }`, and its message names the rule that produced the most candidates. A form takes `vocabulary` (repeated) and `geoDefaultGeometry`. See [Query rewrite and RDFS entailment](#query-rewrite-spatialequals-and-rdfs-entailment). The body can also name the input graphs with `dataGraphs`, `ontologyGraphs`, `imports`, `locationMapping`, `skipImports`, `maxImports`, `ontPolicy` and `refreshImports`, and a form with `dataGraph`, `ontologyGraph` and `imports` ([input graphs and imports](#input-graphs-and-imports)). `{ "rerun": true }` or `?rerun=true` re-runs the recorded profile selector (`auto` or explicit), promotion ceiling, rules, extras and input graphs, and returns `409` when nothing is recorded. A run updates the previous materialization incrementally when it can, and `{ "full": true }` or `?full=true` asks for a full one ([incremental runs](#reasoning-status-and-diagnostics)). `400` for an unknown profile, promotion ceiling or vocabulary, a malformed input graph, or the inferred graph as an input. Returns a cancellable `Task` whose `detail` says how the run went. |
 | GET    | `/$/reason/{ds}`             | `ReasoningStatus`, or `{ "reasoning": null, "head": number }`. See [Reasoning status and diagnostics](#reasoning-status-and-diagnostics). |
 | PUT    | `/$/reason/{ds}/auto`        | *Extension.* Sets the dataset's own automatic re-runs with `{ "enabled": boolean, "debounceSeconds"?: number, "maxDelaySeconds"?: number, "promotionCeiling"?: "rdfs-simple" \| "rdfs" \| "owl-rl" \| "unbounded" }`. `promotionCeiling` caps upward profile promotion on scheduled re-runs when the recorded profile is `auto`. Returns the `ReasoningStatus`. `409` when nothing is recorded, `403` on a read-only server. |
 | DELETE | `/$/reason/{ds}/auto`        | *Extension.* Removes the dataset's own setting, so the server's `--auto-reason` applies again. Returns the `ReasoningStatus`. |
@@ -10386,6 +10386,9 @@ type ReasoningStatus = {
     ontologyGraphs?: string[];
     imports: "none" | "dataset" | "fetch";
     locationMapping?: ({ name: string; altName: string } | { prefix: string; altPrefix: string })[];
+    skipImports?: string[];
+    maxImports?: number;
+    policyWarnings?: string[];
   };
   inputGraphs?: string[];      // the graphs read, the resolved imports included
   watchedGraphs?: string[];    // the graphs whose changes make the inferences stale
@@ -10648,7 +10651,19 @@ The request can name other graphs:
 | `ontologyGraphs` | `[]` | Graphs that hold the ontology. They are read the same way. |
 | `imports` | `"dataset"` | `none` ignores `owl:imports`, `dataset` follows them to graphs of the dataset, and `fetch` also loads the missing ones. |
 | `locationMapping` | none | `[{ "name": IRI, "altName": IRI }, { "prefix": IRI, "altPrefix": IRI }]`, as in Jena's location-mapping files. |
+| `skipImports` | `[]` | The run skips these import IRIs before mapping and leaves their locations out of the watched graphs. |
+| `maxImports` | `100` | The run follows at most this many distinct imports. The server accepts integers from 0 to 1,000. |
+| `ontPolicy` | none | The request supplies Jena ontology policy RDF inline as RDF/XML or Turtle. |
 | `refreshImports` | `false` | Loads again the imports that earlier runs fetched. |
+
+The CLI reads the policy from `sparkles infer --ont-policy FILE`. The HTTP
+field contains RDF text and never names a server file. Pairs of `publicURI`
+and `altURL` supply exact mappings. Location mapper prefixes supply prefix
+rewrites. Explicit mappings take precedence. The policy's `ignoreImport`
+adds to the skip list. A false `processImports` disables traversal and a
+true value permits dataset lookup. Only an explicit fetch mode allows
+network access. The run reports unsupported entries as warnings and keeps
+the normalized policy for reruns.
 
 The rules read the union of the triples of these graphs. A blank node in two graphs is
 one node, as in the union default graph. A derived triple that no input graph holds goes
@@ -10663,8 +10678,7 @@ graph `I`, or else the named graph `L`. With `imports: "fetch"`, a run first loa
 missing import whose location is an `http`, `https` or `file` URL with
 `LOAD <L> INTO GRAPH <I>`, in its own commit. The fetches follow the rules of `LOAD`: the
 outbound policy and its timeouts and response ceiling (`--outbound-*`), and
-`--load-dir` for files. They share one request budget, and a run follows at most 100
-imports. Later runs find the copy in graph `I` and fetch nothing, so the inferences do
+`--load-dir` for files. They share one request budget, and `maxImports` bounds traversal and refreshes. Later runs find the copy in graph `I` and fetch nothing, so the inferences do
 not depend on the network. A refused destination or a spent budget fails the run, and
 any other failed fetch is a warning. An import that does not resolve is a warning too.
 Its graph names stay watched, so loading the graph later makes the inferences stale.
@@ -10983,8 +10997,12 @@ with the inferences, and each graph is closed on its own. It covers SELECT, ASK,
 CONSTRUCT and DESCRIBE patterns, `EXISTS`, subqueries, update `WHERE` clauses and the MCP
 tools. A path link `p` becomes `p` or one of its subproperties. Sequences, alternatives
 and inverses that contain `rdf:type` or a negated property set are split into triple
-patterns, and inside `*`, `+` and `?` an `rdf:type` link or a negated property set
-matches stored triples only. Graph Store reads, DESCRIBE's descriptions, the reasoner,
+patterns. Inside `*`, `+` and `?`, type links include superclass, domain and
+range consequences. Negated sets exclude predicates after expansion. The path
+operator can retain the resulting edges within the query budget. Graph Store
+reads close each selected graph separately. DESCRIBE keeps the source graph
+of each supporting triple. The request parameter `rdfs=false` disables the
+rewrite for SPARQL and Graph Store reads. The reasoner,
 schema reports, SHACL and ShEx read stored triples. Updates write to the stored graphs,
 as in Jena. Schema terms that are blank nodes cannot be constants of the rewritten query,
 so they are left out and counted in `skipped`. Everyone who may query the dataset sees

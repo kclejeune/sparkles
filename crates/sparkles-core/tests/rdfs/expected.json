@@ -665,6 +665,229 @@
         ]
       }
     },
+    "describe-ann": {
+      "head": {
+        "vars": [
+          "s",
+          "p",
+          "o"
+        ]
+      },
+      "results": {
+        "bindings": [
+          {
+            "o": {
+              "datatype": "http://www.w3.org/2001/XMLSchema#integer",
+              "type": "literal",
+              "value": "42"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://example.org/age"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/ann"
+            }
+          },
+          {
+            "o": {
+              "type": "literal",
+              "value": "a toy"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://example.org/owns"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/ann"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Agent"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/ann"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Person"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/ann"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/tom"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://example.org/owns"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/ann"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/beth"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://example.org/hasRelative"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/ann"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/beth"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://example.org/hasParent"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/ann"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/beth"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://example.org/hasMother"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/ann"
+            }
+          }
+        ]
+      }
+    },
+    "describe-tom": {
+      "head": {
+        "vars": [
+          "s",
+          "p",
+          "o"
+        ]
+      },
+      "results": {
+        "bindings": [
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Thing"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/tom"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Pet"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/tom"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Mammal"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/tom"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Cat"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/tom"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Animal"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/tom"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Kitten"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/tom"
+            }
+          }
+        ]
+      }
+    },
     "exists": {
       "head": {
         "vars": [
@@ -933,6 +1156,131 @@
         ]
       }
     },
+    "graph-store": {
+      "head": {
+        "vars": [
+          "s",
+          "p",
+          "o"
+        ]
+      },
+      "results": {
+        "bindings": [
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Thing"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/felix"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Pet"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/felix"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Mammal"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/felix"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Animal"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/felix"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Cat"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/felix"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Agent"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/bob"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/Person"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/bob"
+            }
+          },
+          {
+            "o": {
+              "type": "uri",
+              "value": "http://example.org/felix"
+            },
+            "p": {
+              "type": "uri",
+              "value": "http://example.org/owns"
+            },
+            "s": {
+              "type": "uri",
+              "value": "http://example.org/bob"
+            }
+          }
+        ]
+      }
+    },
     "graph-union": {
       "head": {
         "vars": [
@@ -1098,6 +1446,31 @@
         ]
       }
     },
+    "path-graph-hidden": {
+      "boolean": false,
+      "head": {}
+    },
+    "path-graph-variable": {
+      "head": {
+        "vars": [
+          "g"
+        ]
+      },
+      "results": {
+        "bindings": [
+          {
+            "g": {
+              "type": "uri",
+              "value": "http://example.org/g1"
+            }
+          }
+        ]
+      }
+    },
+    "path-graph-visible": {
+      "boolean": true,
+      "head": {}
+    },
     "path-inverse": {
       "head": {
         "vars": [
@@ -1213,6 +1586,14 @@
         ]
       }
     },
+    "path-negated-plus": {
+      "boolean": true,
+      "head": {}
+    },
+    "path-negated-type": {
+      "boolean": true,
+      "head": {}
+    },
     "path-plus": {
       "head": {
         "vars": [
@@ -1256,6 +1637,26 @@
           }
         ]
       }
+    },
+    "path-type-domain": {
+      "boolean": true,
+      "head": {}
+    },
+    "path-type-inverse": {
+      "boolean": true,
+      "head": {}
+    },
+    "path-type-plus": {
+      "boolean": true,
+      "head": {}
+    },
+    "path-type-range": {
+      "boolean": true,
+      "head": {}
+    },
+    "path-type-sequence": {
+      "boolean": true,
+      "head": {}
     },
     "property-no-subproperties": {
       "head": {
