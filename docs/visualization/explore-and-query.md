@@ -39,7 +39,7 @@ clears the comparison and selection. Date facets spanning at most two calendar
 years show distinct entity counts by month.
 
 Explore shows resource neighbourhoods, vector neighbours, `text:query` hits and
-nearby features. Press `L` to switch between the graph and the list of drawn nodes.
+nearby features. Select **List** to switch between the graph and the list of drawn nodes.
 
 ### Filter and expand a neighbourhood
 
@@ -60,9 +60,9 @@ Clear the class selection and choose **Draw this page** on each of the ten
 pages. The graph now has 1,006 nodes, including the course and the group.
 The toolbar shows **WebGL** once the graph exceeds 1,000 visible nodes.
 
-![The WebGL graph shows Logic 101 and its students with 1,006 nodes and 1,005 edges.](../images/explore-webgl.png)
+![The WebGL graph shows the course and its 1,000 students fanned around it with 1,006 nodes and 1,005 edges.](../images/explore-webgl.png)
 
-Explore holds up to 100,000 nodes and draws up to 5,000 by default.
+Explore stops expanding resources once it holds more than 100,000 nodes and draws up to 5,000 by default.
 Large graphs use sigma.js and the ForceAtlas2 layout. Without WebGL,
 Explore uses Cytoscape and limits the drawing to 1,000 nodes.
 [Graph rendering](../specs/U06-large-graph-rendering.md) · [Explore overview](../USAGE.md#the-explore-overview)
@@ -100,7 +100,7 @@ and **Department** as its range.
 
 ![The object property tree shows head of beneath works for, with Functional checked in the frame.](../images/ontology-properties.png)
 
-Switch to **Individuals** and expand **Professor**. Select **Ada Lovelace**
+Switch to **Individuals** and expand the classes. Select **Ada Lovelace**
 to see the assertion that she teaches **Logic 101**. The
 [ontology editor guide](ontology-workbench.md#ontology-editor) explains
 how to compare asserted and inferred hierarchies.
