@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
+  import { supportError } from '$lib/classification-read';
   import * as api from '$lib/api';
   import type { AxiomJson, Selection } from '$lib/ontology';
   import {
@@ -120,7 +121,8 @@
         if (!signal.aborted) result = answer;
       }
     } catch (e) {
-      if (!signal.aborted) problem = api.errorMessage(e);
+      if (!signal.aborted)
+        problem = tool === 'Justification' ? supportError(e) : api.errorMessage(e);
     } finally {
       if (!signal.aborted) busy = false;
     }

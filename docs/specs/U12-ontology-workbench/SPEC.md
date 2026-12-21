@@ -225,7 +225,9 @@ Refactoring pins rename, merge, deprecate, delete and move requests to the
 dry run's graph and tag. Refused previews retain their validation report
 and proposed changes. Moves accept a named graph or the default graph.
 Semantic comparison lists effectual, ineffectual
-and unknown changes between commits of one branch. The diagram pages the
+and unknown changes between commits of one branch. Item 1762
+removed the frame reader's 256-axiom cutoff. Frames and Review display
+the server's byte and time budget refusals. The diagram pages the
 relationships around one entity and reads observed counts at the diagram
 commit. Classification selects the native engine or an installed DL adapter.
 Arbitrary axiom goals request a checked support within the native fragment.

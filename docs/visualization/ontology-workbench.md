@@ -44,6 +44,8 @@ commit use the same graph, operation and revision tag.
 outside the classifier's coverage can have an unknown effect. **Classification**
 offers the native classifier and an [operator-installed DL adapter](../API.md#ontology-review-and-refactoring).
 **Justification** requests a checked support for a functional or JSON axiom.
+Frames and Review display the full support the server returns and explain
+when a byte limit or timeout prevents verification.
 **Schema diagram** shows a selected entity, declared relationships and observed
 instance counts at the same revision. Selecting another node changes the focus.
 

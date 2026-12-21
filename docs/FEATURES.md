@@ -204,6 +204,7 @@ or curate labels and mappings in the [SKOS editor](visualization/ontology-workbe
 Review a proposed merge through a [change request](API.md#change-requests).
 The [Review tab](visualization/ontology-workbench.md#ontology-review) converts
 Manchester documents, previews refactorings and compares classified revisions.
+Frames display checked supports within the server's byte and time budgets.
 It displays observed counts on a read-only schema diagram and offers external
 DL classification and checked native explanations. Editors use branch grants
 and reserve catalog IRIs on main. Browse searches retained revisions and

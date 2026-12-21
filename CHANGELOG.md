@@ -4,6 +4,9 @@
 
 ### Wave F
 
+- Workbench frames display supports beyond 256 axioms and report server
+  byte limits and timeouts.
+
 - The server sizes automatic caches and query memory from Linux cgroup v1
   and v2 headroom and reports current headroom alongside startup sizing.
 - Version 1 deployments accept server limits and locks. Text administration

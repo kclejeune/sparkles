@@ -647,6 +647,8 @@ classified revision diffs and diagram data through the [ontology API](../API.md#
 The [Review tab](../visualization/ontology-workbench.md#ontology-review) previews
 document additions and submits the graph refactoring shown in its dry run
 under the same commit tag. It reads observed profiles at the diagram revision.
+Item 1762 makes the server's byte and time budgets govern frame supports in
+the Workbench.
 Named hierarchy changes have entailment verdicts. Other changes can remain unknown. The [Wave G roadmap](../ROADMAP.md#wave-g-evidence-gated-breadth-and-distributed-operation)
 assigns locality extraction, semantic SSSOM certification and coverage-aware
 first-order or SMT export to items 1731, 1733 and 1734.
