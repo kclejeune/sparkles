@@ -3000,33 +3000,82 @@ mod tests {
         assert_eq!(n, 3000);
     }
 
+    // Two tests waiting for a second sink at once could occupy both workers.
+    // Take this lock on the test thread before dispatching any chunks.
+    static OVERLAP_TEST: Mutex<()> = Mutex::new(());
+
+    #[derive(Default)]
+    struct StreamSinks {
+        started: Mutex<usize>,
+        second: Condvar,
+        finished: Mutex<Vec<Vec<String>>>,
+    }
+
+    struct StreamSink<'a>(&'a StreamSinks, Vec<String>);
+
+    impl QuadSink for StreamSink<'_> {
+        fn quad(&mut self, q: Quad) -> Result<()> {
+            let Self(sinks, batch) = self;
+            if batch.is_empty() {
+                let parallel = rayon::current_num_threads() > 1;
+                assert_eq!(rayon::current_thread_index().is_some(), parallel);
+                let mut started = sinks.started.lock();
+                *started += 1;
+                // Hold the first sink in use until a different sink parses a quad.
+                // A serialized parser must fail promptly instead of hanging the suite.
+                if *started == 2 {
+                    sinks.second.notify_one();
+                } else if parallel && *started == 1 {
+                    sinks.second.wait_while_for(
+                        &mut started,
+                        |n| *n < 2,
+                        std::time::Duration::from_secs(10),
+                    );
+                    if *started < 2 {
+                        return Err(Error::invalid("no second stream sink parsed a quad"));
+                    }
+                }
+            }
+            batch.push(q.to_string());
+            Ok(())
+        }
+
+        fn finish(self) -> Result<()> {
+            self.0.finished.lock().push(self.1);
+            Ok(())
+        }
+    }
+
+    impl StreamSinks {
+        fn into_batches(self) -> Vec<Vec<String>> {
+            let batches = self.finished.into_inner();
+            assert!(batches.iter().all(|batch| !batch.is_empty()));
+            assert_eq!(batches.len(), self.started.into_inner());
+            if rayon::current_num_threads() > 1 {
+                assert!((2..=4).contains(&batches.len()), "{} sinks", batches.len());
+            } else {
+                assert_eq!(batches.len(), 1);
+            }
+            batches
+        }
+    }
+
     #[test]
     fn a_line_based_reader_source_is_parsed_in_parallel_blocks() {
-        // larger than a parallel chunk, so a block is split between sinks
+        let _guard = OVERLAP_TEST.lock();
         let line = "<http://e/s> <http://e/p> \"a literal of some length to fill a block\" .\n";
-        let nt = line.repeat((2 * PARALLEL_MIN_CHUNK) / line.len() + 1000);
-        let src = Source::from_reader(trickle(nt.into_bytes()), RdfFormat::NTriples, None);
-        let (out, finished) = (Mutex::new(Vec::new()), Mutex::new(0));
-        struct Count<'a>(&'a Mutex<Vec<String>>, usize, &'a Mutex<usize>);
-        impl QuadSink for Count<'_> {
-            fn quad(&mut self, _: Quad) -> Result<()> {
-                self.1 += 1;
-                Ok(())
-            }
-            fn finish(self) -> Result<()> {
-                *self.2.lock() += 1;
-                self.0.lock().push(self.1.to_string());
-                Ok(())
-            }
-        }
-        parse_source(&src, 4, || Count(&out, 0, &finished)).unwrap();
-        let counts: Vec<usize> = out
-            .into_inner()
-            .iter()
-            .map(|c| c.parse().unwrap())
-            .collect();
-        assert!(counts.len() > 1, "one sink took every quad: {counts:?}");
-        assert!(counts.iter().all(|&c| c > 0), "{counts:?}");
+        let lines = 2 * STREAM_CHUNK_BYTES / line.len() + 1000;
+        let src = Source::from_reader(
+            trickle(line.repeat(lines).into_bytes()),
+            RdfFormat::NTriples,
+            None,
+        );
+        let sinks = StreamSinks::default();
+        parse_source(&src, 4, || StreamSink(&sinks, Vec::new())).unwrap();
+        assert_eq!(
+            sinks.into_batches().iter().map(Vec::len).sum::<usize>(),
+            lines
+        );
     }
 
     #[test]
@@ -3171,22 +3220,16 @@ mod tests {
                 let mut reader = trickle(bytes);
                 reader.piece = 137;
                 let src = Source::from_reader(reader, format, None);
-                let (out, finished) = (Mutex::new(Vec::new()), Mutex::new(0));
                 let parser = source_parser(&src.as_source_ref()).unwrap();
-                // A worker can return its sink before the next chunk starts. Check
-                // dispatch directly, even when every chunk reuses the same sink.
-                // A single-thread pool deliberately parses inline.
-                let parallel = rayon::current_num_threads() > 1;
+                let _guard = OVERLAP_TEST.lock();
+                let sinks = StreamSinks::default();
                 parse_stream(&src.as_source_ref(), parser, 4, 2048, 8192, || {
-                    assert_eq!(rayon::current_thread_index().is_some(), parallel);
-                    Collect(&out, Vec::new(), &finished)
+                    StreamSink(&sinks, Vec::new())
                 })
                 .unwrap();
-                let mut got = out.into_inner();
+                let mut got: Vec<_> = sinks.into_batches().into_iter().flatten().collect();
                 got.sort();
                 assert_eq!(got, want, "{format} compressed={compressed}");
-                let sinks = finished.into_inner();
-                assert!((1..=4).contains(&sinks), "{format} used {sinks} sinks");
             }
         }
     }
