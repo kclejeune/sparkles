@@ -52,7 +52,9 @@ fn stats(
 ) -> FfiResult<Vec<u8>> {
     op.control.check()?;
     let req = request(bytes)?;
-    let text = ds.algorithms().stats_of(snap, &req, &options(ds, opts, op))?;
+    let text = ds
+        .algorithms()
+        .stats_of(snap, &req, &options(ds, opts, op))?;
     let value: serde_json::Value = serde_json::from_str(text.as_str())
         .map_err(|e| FfiError::new(ErrorKind::Invalid, e.to_string()))?;
     encode(&value)

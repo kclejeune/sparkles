@@ -981,12 +981,21 @@ description = "API docs for the library crates"
 run = "mbx doc --workspace --no-deps --exclude sparkles-server"
 
 [tasks."api:check"]
-description = "Check the API baseline inventory, HTTP compatibility and comparator fixtures without compiling Rust"
-sources = ["scripts/api-compat.py", "scripts/api-compat-tests/**", "docs/api-compatibility.toml", "docs/api-breaks.toml", "docs/openapi*.json", "testsuite/api/**", "CHANGELOG.md", "Cargo.toml", "crates/sparkles-server/Cargo.toml"]
+description = "Check HTTP, CLI baselines, Rust facade exports and binding parity without compiling Rust"
+sources = [
+  "scripts/api-compat.py", "scripts/api-compat-tests/**", "scripts/check-python-parity.py",
+  "scripts/binding_sources.py", "js/engine/src/**/*.ts", "jvm/sparkles-jena/src/main/kotlin/**/*.kt",
+  "crates/sparkles/src/lib.rs", "crates/sparkles-client/src/lib.rs",
+  "crates/sparkles/bindings.toml", "crates/sparkles/tests/integration/parity.rs",
+  "crates/sparkles-py/tests/test_parity.py", "crates/sparkles-py/python/sparkles/_sparkles.pyi",
+  "docs/api-compatibility.toml", "docs/api-breaks.toml", "docs/openapi*.json", "testsuite/api/**",
+  "CHANGELOG.md", "Cargo.toml", "crates/sparkles-server/Cargo.toml",
+]
 outputs = []
 run = [
   "python3 -m unittest discover -s scripts/api-compat-tests",
   "python3 scripts/api-compat.py --check-manifest",
+  "python3 scripts/check-python-parity.py",
 ]
 
 [tasks.openapi]

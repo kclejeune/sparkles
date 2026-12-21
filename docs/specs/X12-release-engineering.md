@@ -1,6 +1,6 @@
 # X12: Distribution and format compatibility
 
-> **Status:** implemented in part. Server distribution workflows cover Phases 1 and 2. Phase 3 and Phase 4a are implemented.
+> **Status:** implemented in part. Server distribution workflows cover Phases 1 and 2. Phase 3 and the source checks of Phase 4 are implemented.
 >
 > **Phases:** Phase 3 shipped: the on-disk format policy with older-format fixtures,
 > in-place upgrades and `sparkles migrate`. Phase 1 is one release workflow for every
@@ -8,8 +8,8 @@
 > with checksums and provenance attestations, and published container images. Phase 2
 > widens the platform matrix to Windows, Intel macOS, musl for the JVM, and PyPy and
 > free-threaded CPython wheels. Phase 4 is the HTTP, CLI and library compatibility
-> policy with its checks. Phase 4a supplies the policy and HTTP and standard CLI
-> development-baseline guards. Library, remaining surface and deprecation checks remain.
+> policy with its checks. Binding build reports and release comparisons remain
+> under item 60. Deprecation signals and MCP and metrics checks follow in Wave G.
 >
 > **User docs:** [USAGE: Upgrading databases](../USAGE.md#upgrading-databases) and
 > [DEVELOPMENT: Changing an on-disk format](../DEVELOPMENT.md#changing-an-on-disk-format).
@@ -146,9 +146,11 @@ becomes `ghcr.io/kclejeune/sparkles`.
 
 ### 2.4 Version reporting
 
-`sparkles --version` prints the version, the commit, the target triple and the cargo
-features, for example `sparkles 0.4.0 (3f1c9a2e1b04 x86_64-unknown-linux-gnu; features:
-default, embed-local, backup-encryption)`. `GET /$/server` adds `commit`, `target` and
+`sparkles --version` prints `sparkles` and the package version on one line for
+installed-artifact checks. `sparkles --version --verbose` adds the commit,
+target triple, Cargo features, profile, allocator, available parallelism and
+format versions. `sparkles version --format json` returns the same information
+as JSON. `GET /$/server` adds `commit`, `target` and
 `formats`, the last being the reader and writer versions of §4.1, so an operator can see
 which databases a running server opens. The Python, JVM and Node packages expose the
 same object (`sparkles.build_info()`, `Sparkles.buildInfo()`, `buildInfo()`).
@@ -946,6 +948,34 @@ bootstrap source, full file digest, JSON pointer and expected schema digest in t
 compatibility inventory. Current descriptions must use the valid media-type layout.
 Changed old bytes, another malformed location or extra old schema annotations do not
 qualify for the rule. The historical baseline itself remains byte-preserved.
+
+### Phase 4b. Core API compatibility and build reporting
+
+The v1 core of item 60 adds a second unpublished baseline from
+`513dc1c377067b6dead335db34b4037f1c0ae22a`. The [development checks](../DEVELOPMENT.md#implemented-compatibility-checks)
+retain the original HTTP and CLI comparisons. Five paired HTTP exceptions
+now have separate TOML entries, each with its original reason. The newer
+baseline protects operations and command lines added since Phase 4a,
+including the current default profile with ontology support.
+
+The same source pins the public exports and feature gates of `sparkles` and
+`sparkles-client`, the P06 operation mappings and the mapped Python, Node and
+Kotlin declarations. The compiler checks core call and return types. The CLI
+capture and its parser supplement have independently pinned digests. Exact
+development exceptions name the baseline and the affected surface.
+
+Section 2.4's build details appear in [verbose and JSON reports](../USAGE.md#inspect-a-build).
+The one-line version stays compatible with installed-artifact checks.
+The reports use the format registry from Phase 3. The server exposes the
+commit and target to callers who receive the version and formats. Anonymous
+callers with authentication enabled receive none of those fields.
+
+Item 60 retains the Python `build_info()` and JVM and Node `buildInfo()` calls
+in §2.4. First publication by items 58 and 59 supplies the artifacts for
+item 60's `release-install` checks, `cargo semver-checks` against published
+crates, comparisons with the last release's `.pyi` and `.d.ts` files and JVM
+binary compatibility checks against the published JAR. Extended deprecation
+signals and metric and MCP compatibility checks follow in Wave G.
 
 ### Roadmap follow-ups
 

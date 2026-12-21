@@ -106,6 +106,8 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
     ];
     put_obj! { put, "ServerInfo" => {
         "version": string() => "Left out for anonymous callers when auth is on.",
+        "commit": string() => "Source revision or `unknown`. Omitted for anonymous callers.",
+        "target": string() => "Build target triple. Omitted for anonymous callers.",
         *"startedAt": date_time(),
         *"uptimeSeconds": num(),
         *"readOnly": boolean(),

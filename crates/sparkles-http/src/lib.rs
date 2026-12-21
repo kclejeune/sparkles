@@ -25,6 +25,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+/// Build identity supplied by the application mounting the server endpoint.
+#[derive(Clone, Copy)]
+pub struct BuildInfo {
+    pub commit: &'static str,
+    pub target: &'static str,
+}
+
 mod aggerrors;
 pub mod algo;
 pub mod branches;
@@ -259,6 +266,18 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
+    router_with_build(
+        state,
+        extra,
+        BuildInfo {
+            commit: "unknown",
+            target: "unknown",
+        },
+    )
+}
+
+/// Mount the application build metadata only on the server information route.
+pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildInfo) -> Router {
     #[cfg(feature = "ontology")]
     ontology::warm_search(&state);
     sparkles_runtime::obs::register_algo_view_metrics(algo_view_metrics);
@@ -318,7 +337,10 @@ pub fn router_with_extra(state: Arc<AppState>, extra: ExtraRoutes) -> Router {
             get(sparkles_runtime::openapi::serve_yaml),
         )
         .merge(sparkles_runtime::auth::routes(mcp_mounted))
-        .route("/$/server", get(server_info).post(server_info))
+        .route(
+            "/$/server",
+            get(server_info).post(server_info).layer(Extension(build)),
+        )
         .route("/$/server/memory", get(server_memory))
         .route("/$/metrics", get(sparkles_runtime::obs::metrics_endpoint))
         .route("/$/ready", get(sparkles_runtime::obs::ready_endpoint))

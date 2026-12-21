@@ -4415,6 +4415,15 @@ each evaluation child.
 
 ### Compatibility
 
+`sparkles --version` keeps its one-line output. `sparkles version --verbose`
+and `sparkles version --format json` report the build and supported file
+versions. The server information response includes the commit and target
+for callers who can see the version.
+
+The API checks protect the current HTTP and CLI contracts alongside the
+earlier development baseline. They also check Rust facade exports, library
+operation mappings and mapped Python, Node and JVM signatures.
+
 DESCRIBE status can return `query:NAME` for a registered handler. Clients that
 match a closed set of modes must accept those names. The Rust `DescribeMode`
 now owns a handler name and no longer implements `Copy`. RDF upload and Graph
@@ -4427,7 +4436,9 @@ the new handler or bulk preview limit, or use the defaults.
 
 The local forms of `branch relink` and `clone` still take `--loc`. Remote relink
 takes `--server` with `--dataset`, and archive import takes `--from-archive`.
-The CLI contract now makes `--loc` conditional for both commands.
+The CLI contract now makes `--loc` conditional for both commands. The
+`queries` subcommands also retain `--loc` for local use and accept a server
+and dataset for remote use.
 
 A disabled full-text or spatial index can report `state` and `degradedIndexes`
 when its settings cannot be read. Both status responses keep `enabled` as the

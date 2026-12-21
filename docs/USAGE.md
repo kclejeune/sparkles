@@ -985,6 +985,20 @@ Use one target per invocation. The command lists show alternatives. Replace
 - [Inspect an ontology](#inspect-and-classify-an-ontology), [materialize inferences](#materialize-and-check-inferences), [validate](#validating-with-shacl-and-shex) or [configure a write guard](#managing-the-write-time-guard).
 - [Build search indexes](#build-and-inspect-search-indexes), [index vectors](#build-a-vector-index) or [set quotas](#manage-disk-and-server-settings).
 
+### Inspect a build
+
+`sparkles --version`, `sparkles -V` and `sparkles version` print the package version
+on one line. `sparkles version --verbose` and `sparkles --version --verbose` also
+show the Git commit, target triple, build profile, server features, allocator and
+available parallelism. The format list gives the reader and writer versions for
+each file kind and the version range for each settings file.
+
+`sparkles version --format json`, `sparkles --version --format json` and
+`sparkles -V --format json` print the build details and the complete
+`formats` registry used by [migration checks](#upgrading-databases). It needs
+no database. A source archive without Git metadata reports `unknown` for
+`commit` unless the builder sets `SPARKLES_BUILD_COMMIT` to the full commit ID.
+
 ### Load and query RDF
 
 In an empty directory, load a sample Turtle file into a local store (see [getting started](GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui) for the HTTP workflow).

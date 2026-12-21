@@ -178,7 +178,7 @@ mise run lint:features  # clippy -D warnings over feature combinations (opt-in)
 mise run test:features  # stripped-server compatibility matrix (opt-in)
 mise run lint:shell     # formatting and ShellCheck for maintained shell scripts (in ci)
 mise run lint:doc-paths # cited source paths and public entry-page doc links (in ci)
-mise run api:check      # HTTP API compatibility inventory and fixtures (in ci)
+mise run api:check      # HTTP, CLI and library compatibility inventory and fixtures
 mise run client:types:check # verify Rust client OpenAPI models are current (client:types regenerates)
 mise run fmt:wasm       # clippy and node runtime tests for the formatter's wasm32 build (in ci)
 mise run fmt:fuzz       # fuzz the formatter with cargo-fuzz (needs nightly; not in ci)
@@ -945,8 +945,8 @@ The generator follows the selected models' references and records a digest of th
 schemas in its output. Unsupported schema shapes fail generation. Response models
 keep unknown object members, open JSON maps and extensible strings for enums.
 The additive methods preserve the existing JSON methods and `call_json`. Their
-public models and method signatures are part of the Rust client API to assess under
-release engineering's remaining library compatibility work.
+public models and method signatures belong to the Rust client API covered by
+the published-crate checks in [item 60](ROADMAP-DETAILS.md#tier-1-now).
 
 ## Benchmark scripts
 
@@ -2100,6 +2100,7 @@ mbx test -p sparkles-server --no-default-features --test cli_docs scenarios::
 
 | Command | Captured outcomes |
 |---|---|
+| `version` | The concise, verbose and JSON reports return 0 on stdout. An unsupported format returns 2 with a diagnostic on stderr. |
 | `query` | Results go to stdout and optional timing goes to stderr. Empty SELECT and false ASK succeed with status 0. A remote response can leave partial data on stdout and return 1 with a stderr diagnostic. |
 | `update` | Local commits and no-change receipts go to stderr with status 0. A local validation refusal returns 3. Successful remote response bodies go to stdout, and a remote write refusal returns 1 with a stderr diagnostic. |
 | `check --format json` | A completed report goes to stdout with status 0 for clean, 2 for warnings only or 1 for errors. A failure to open the target returns 1 and prints a diagnostic on stderr. |
@@ -2114,10 +2115,35 @@ a fictitious published 0.1.0 API. CI checks baseline immutability against its ex
 base revision. Initial trust requires the fixed approved bootstrap source and digest,
 that source in the current history, and a trusted base on the same ancestor chain.
 Shallow or missing history fails proof. The checker never fetches missing Git objects. Missing files, bad versions and an unavailable source commit fail.
-They do not become successful comparisons. The cheap task compares HTTP only.
-The standard CLI comparison requires the generated tree from the Rust test.
+The second development baseline at `513dc1c37706` protects additions since
+the original bootstrap. The checker reads that commit's HTTP description,
+Rust facade exports, parity mappings, binding names and binding sources from Git.
+The checker pins the path and digest of the compressed standard CLI capture
+and the digest of its parser supplement. It checks
+the original CLI exceptions against it. The Rust tests compare the live
+command tree to both captures. An exception against the older baseline
+cannot waive a change to the newer one.
 
-The checker rejects removed operations, statuses, content types, parameters and members,
+The source check reads the public modules and reexports in the two Rust
+facade roots and rejects new feature requirements for an existing export.
+It matches each OpenAPI operation ID to the literal P06 macros
+in `crates/sparkles/tests/integration/parity.rs` and protects each library key
+and concrete language name in `crates/sparkles/bindings.toml`. A planned
+binding may gain a name. Removing a shipped name or marking it as planned
+fails. The checker follows Python handle properties to compare the mapped
+stub signatures and checks the exemptions in the native parity test. Optional
+parameters may extend a Python signature if existing calls remain valid.
+
+Rust tests compile the mapped calls under their features and check core
+embedded and client signatures with borrowed, owned and generic inputs.
+The Python suite resolves the mapped names on the native extension. The
+source checker follows Node getters, nested administration objects and
+Kotlin return types to their declaring types. It compares explicit source
+signatures. Inferred types and binary compatibility need the release checks.
+Repository tests require the binding sources. Only packaged standalone
+crates omit the source check.
+
+The checker rejects removed schema names, operations, statuses, content types, parameters and members,
 newly required inputs, narrowed input types or enums, widened response types or enums, and
 removed documented response values or guarantees. Optional input and response-member
 additions pass. Local references, array items, nullable types and combined object schemas
@@ -2138,14 +2164,17 @@ and literal values:
 * Ambiguous reference-shaped structures under unknown keywords, dynamic references,
   schema resource identifiers and other schema dialects fail explicitly rather than
   passing silently.
-* The CLI contract records positional argument identities and indices, so swapping two
-  equally shaped arguments fails the check. Existing protocol, response and authorization
-  tests remain required alongside schema comparison.
+* The CLI contract records positional identities, indices, numeric types, delimiters
+  and parsing flags. The parser supplement stores defaults by argument name and
+  overrides by command path. Process and parser tests cover status codes, the
+  port range and conditional local and remote target requirements.
 
 ### Reviewing differences and capturing baselines
 
 `docs/api-breaks.toml` accepts exact diagnostic identities with a baseline, target
-version, reason and Compatibility changelog anchor; wildcards, stale entries and
+version, reason and Compatibility changelog anchor. The baseline
+`bootstrap-513dc1c37706` accepts HTTP, CLI, Rust and binding entries.
+Each baseline requires its own review. Wildcards, stale entries and
 unmatched diagnostics fail. Bootstrap changes use the `development` disposition and
 `unreleased-compatibility` anchor (forbidden against a released baseline). A pre-1.0 minor
 break may use `break` with its release heading; a proven break cannot be relabeled
@@ -2162,8 +2191,9 @@ profile). Review the source diff and captured file before installing it into the
 inventory, and hold the managed-target lease if a capture launches compiled binaries
 outside `mbx test`.
 
-Current enforcement covers the HTTP and standard CLI development baselines and the
-CLI scenarios above. Rust and binding release comparisons, wider CLI output and status
-coverage, MCP and metrics guards, deprecation headers and installed-artifact checks
-remain open in [ROADMAP.md](ROADMAP.md) under item 60. Items 58 and 59 cover publication
-and additional platforms.
+Item 60 owns the Python `build_info()` and JVM and Node `buildInfo()` reports.
+First publication by items 58 and 59 supplies its baselines for
+`cargo semver-checks`, released `.pyi` and `.d.ts` comparisons, JVM binary
+compatibility and the `release-install` checks. Item 60 retains deprecation
+signals and MCP and metrics compatibility checks in
+[Wave G](ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation).
