@@ -1649,6 +1649,9 @@ graphs = ["http://ex/secret"]
             assert_eq!(r.status, expected, "{user} {url}: {}", r.text());
         }
     }
+}
+
+#[tokio::test]
 async fn archive_import_requires_admin_on_destination_main() {
     let s = br_server(&format!(
         r#"
