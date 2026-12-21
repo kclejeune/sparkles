@@ -21,7 +21,7 @@ use oxrdf::vocab::rdf;
 use oxrdf::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple, Variable};
 use oxrdfio::{RdfFormat, RdfSerializer};
 use spargebra::term::GroundTerm;
-use sparkles_core::error::{Budget, BudgetKind, Error, Result};
+use sparkles_core::error::{Error, Result};
 use sparkles_core::sparql::QueryOptions;
 use std::borrow::Cow;
 use std::cell::Cell as StdCell;
@@ -72,7 +72,7 @@ impl Default for Limits {
 
 /// A timeout or cancellation check, called periodically across conversion, template
 /// batches, and post-EOF key validation.
-pub type Check = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+pub use crate::io::Check;
 
 #[derive(Clone)]
 pub struct Options {
@@ -2252,30 +2252,6 @@ fn pick_table<'a>(m: &'a Metadata, opts: &Options) -> Result<(usize, &'a TableDe
 
 // ----------------------------------------------------------------------- output ----
 
-/// A writer that fails past a byte limit.
-struct Counting<W> {
-    inner: W,
-    n: u64,
-    limit: Option<u64>,
-}
-
-impl<W: Write> Write for Counting<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.n += buf.len() as u64;
-        if let Some(l) = self.limit
-            && self.n > l
-        {
-            return Err(std::io::Error::other(OUTPUT_LIMIT));
-        }
-        self.inner.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-const OUTPUT_LIMIT: &str = "sparkles: output limit";
-
 /// The prefixes worth declaring in Turtle output of `mapping`.
 pub fn prefixes(mapping: &Mapping) -> Vec<(String, String)> {
     let mut out = vec![
@@ -2321,22 +2297,8 @@ pub fn write(
         RdfSerializer::from_format(format),
         prefixes(&opts.mapping),
     );
-    let mut w = ser.for_writer(Counting {
-        inner: out,
-        n: 0,
-        limit,
-    });
-    let map_io = |e: std::io::Error| -> Error {
-        if e.to_string() == OUTPUT_LIMIT {
-            Error::BudgetExceeded(Budget {
-                kind: BudgetKind::DecompressedBytes,
-                limit: limit.unwrap_or(0),
-                requested: limit.unwrap_or(0) + 1,
-            })
-        } else {
-            Error::Io(e)
-        }
-    };
+    let mut w = ser.for_writer(crate::io::Counting::new(out, limit));
+    let map_io = |e: std::io::Error| crate::io::map_output_io_error(limit, e);
     let quads = format.supports_datasets();
     let stats = convert(input, opts, &mut |t: &Triple| {
         if quads && let Some(g) = graph {
@@ -2359,30 +2321,15 @@ pub fn to_ntriples_file(
     opts: &Options,
     dir: Option<&Path>,
 ) -> Result<(tempfile::TempPath, Stats)> {
-    let mut b = tempfile::Builder::new();
-    b.prefix("sparkles-csv-").suffix(".nt");
-    let f = match dir {
-        Some(d) => b.tempfile_in(d)?,
-        None => b.tempfile()?,
-    };
-    let (file, path) = f.into_parts();
-    let stats = write(
-        input,
-        opts,
-        std::io::BufWriter::with_capacity(1 << 20, file),
-        RdfFormat::NTriples,
-        None,
-    )?;
+    let (writer, path) = crate::io::create_temp_file("sparkles-csv-", ".nt", dir)?;
+    let stats = write(input, opts, writer, RdfFormat::NTriples, None)?;
     Ok((path, stats))
 }
 
 /// An N-Triples file written by [`to_ntriples_file`] as a loader source, named `name`
 /// in messages and loaded into `graph`.
 pub fn source(path: &Path, graph: Option<NamedNode>, name: &str) -> sparkles_core::io::Source {
-    let mut s = sparkles_core::io::Source::from_bytes(Vec::new(), RdfFormat::NTriples, graph);
-    s.data = sparkles_core::io::SourceData::File(path.to_path_buf());
-    s.name = name.to_string();
-    s
+    crate::io::rdf_source(path, RdfFormat::NTriples, graph, name)
 }
 
 /// The CSVW metadata of the default mapping for a table: its header, the namespace and

@@ -2,6 +2,7 @@
 
 use super::*;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 const CUSTOMERS: &str = "id,name,country\n1,Ann,NO\n2,Bob,\n";
 const ORDERS: &str = "id,customer,total,placed\n10,1,99.50,2026-01-02\n11,1,5.00,2026-02-03\n12,2,12.00,2026-02-04\n";

@@ -1,6 +1,7 @@
 //! The acceptance examples of spec C05 and the malformed inputs it names.
 
 use super::*;
+use sparkles_core::error::BudgetKind;
 use std::io::Cursor;
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
