@@ -8,7 +8,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 pub(super) const MIB: usize = 1 << 20;
-const MAX_BYTES: usize = 2816 * MIB;
+const BASE_BYTES: usize = 2816 * MIB;
+const SMALL_HOST_CAP: u64 = 4096 << 20;
+const AUTO_MAX_BYTES: u64 = 16 << 30;
 
 pub(super) fn exceeded(limit: usize, requested: usize) -> Error {
     Error::BudgetExceeded(Budget {
@@ -23,6 +25,10 @@ pub(super) struct BuildPlan {
     pub bytes: usize,
     pub entries: usize,
     pub key_bytes: usize,
+    pub batch_quads: usize,
+    pub batch_key_bytes: usize,
+    pub sort_mem_quads: usize,
+    pub hot_key_bytes: usize,
     pub workers: usize,
     pub flush_group: usize,
     pub remappers: usize,
@@ -36,10 +42,23 @@ impl BuildPlan {
     }
 
     pub fn for_capacity(opts: &mut BuildOptions, capacity: Option<u64>) -> Result<Self> {
-        // Leave 3/16 of physical or cgroup capacity alone. Allow another
-        // 512 MiB for stacks, libraries and allocator retention on large hosts.
-        let target = capacity.unwrap_or(u64::MAX).min(4096 << 20) * 13 / 16;
-        let bytes = (target - (target / 4).min(512 << 20)) as usize;
+        let bytes = if let Some(budget) = opts.memory_budget {
+            usize::try_from(budget).unwrap_or(usize::MAX)
+        } else if let Some(cap) = capacity {
+            if cap <= SMALL_HOST_CAP {
+                // Leave 3/16 of physical or cgroup capacity alone. Allow another
+                // 512 MiB for stacks, libraries and allocator retention on small hosts.
+                let target = cap * 13 / 16;
+                (target - (target / 4).min(512 << 20)) as usize
+            } else {
+                // On hosts above 4 GiB, scale up to 50% of physical/cgroup RAM
+                // (capped at 16 GiB automatically; explicit `memory_budget` can override).
+                let scaled = (cap / 2).clamp(BASE_BYTES as u64, AUTO_MAX_BYTES);
+                usize::try_from(scaled).unwrap_or(usize::MAX)
+            }
+        } else {
+            BASE_BYTES
+        };
         Self::for_bytes(opts, bytes)
     }
 
@@ -57,10 +76,42 @@ impl BuildPlan {
             _ => 1 << 20,
         };
         let key_bytes = entries * 32;
+        let share = |mib: usize| bytes / (BASE_BYTES / MIB) * mib;
+        let max_sort_quads = (share(1792) / 32).max(1);
+        let max_hot_bytes = share(256);
+        #[cfg(test)]
+        let sort_mem_quads = opts
+            .sort_mem_quads
+            .unwrap_or(max_sort_quads)
+            .clamp(1, max_sort_quads);
+        #[cfg(not(test))]
+        let sort_mem_quads = max_sort_quads;
+        #[cfg(test)]
+        let batch_quads = opts
+            .batch_quads
+            .unwrap_or(entries)
+            .clamp(1, entries.min(sort_mem_quads));
+        #[cfg(not(test))]
+        let batch_quads = entries.min(sort_mem_quads).max(1);
+        #[cfg(test)]
+        let batch_key_bytes = opts.batch_key_bytes.unwrap_or(key_bytes).min(key_bytes);
+        #[cfg(not(test))]
+        let batch_key_bytes = key_bytes;
+        #[cfg(test)]
+        let hot_key_bytes = opts
+            .hot_key_bytes
+            .unwrap_or(max_hot_bytes)
+            .min(max_hot_bytes);
+        #[cfg(not(test))]
+        let hot_key_bytes = max_hot_bytes;
         let plan = Self {
             bytes,
             entries,
             key_bytes,
+            batch_quads,
+            batch_key_bytes,
+            sort_mem_quads,
+            hot_key_bytes,
             workers,
             flush_group: (bytes / (112 * MIB) / workers).clamp(1, 4),
             remappers: (bytes / (224 * MIB)).clamp(1, 12),
@@ -68,21 +119,17 @@ impl BuildPlan {
             orders: (bytes / (640 * MIB)).clamp(1, 4),
         };
         opts.threads = workers;
-        opts.sort_mem_quads = opts.sort_mem_quads.clamp(1, plan.share(1792) / 32);
-        opts.batch_quads = opts.batch_quads.clamp(1, entries.min(opts.sort_mem_quads));
-        opts.batch_key_bytes = opts.batch_key_bytes.min(key_bytes);
-        opts.hot_key_bytes = opts.hot_key_bytes.min(plan.share(256));
         Ok(plan)
     }
 
     /// Captured source keys can outlive parsing through generation publication.
     pub fn change_tap_bytes(self) -> usize {
-        self.share(128)
+        self.share(128).min(128 * MIB)
     }
 
     /// Phase allocation in proportion to a 2816 MiB build.
     pub fn share(self, mib: usize) -> usize {
-        self.bytes / (MAX_BYTES / MIB) * mib
+        self.bytes / (BASE_BYTES / MIB) * mib
     }
 }
 
@@ -524,35 +571,43 @@ mod tests {
 
     #[test]
     fn phase_limits_scale_and_respect_smaller_options() {
-        for capacity in [None, Some(4 << 30), Some(12 << 30)] {
+        for (capacity, expected_bytes) in [
+            (None, 2816 * MIB),
+            (Some(4 << 30), 2816 * MIB),
+            (Some(12 << 30), 6144 * MIB),
+            (Some(64 << 30), 16 * 1024 * MIB),
+        ] {
             let mut opts = BuildOptions {
                 threads: 20,
                 ..Default::default()
             };
             let p = BuildPlan::for_capacity(&mut opts, capacity).unwrap();
-            assert_eq!(p.bytes, 2816 * MIB);
+            assert_eq!(p.bytes, expected_bytes, "{capacity:?}");
             assert_eq!(opts.threads, 12);
-            assert_eq!(p.workers * p.flush_group, 24);
-            assert_eq!(opts.sort_mem_quads, 58_720_256);
-            assert_eq!(opts.hot_key_bytes, 256 * MIB);
             assert!(
                 p.workers * (120 * MIB + p.flush_group * 8 * MIB)
                     + p.share(512 + 320 + 96 + 128)
                     + p.change_tap_bytes()
-                    <= p.bytes
+                    <= p.bytes,
+                "{capacity:?}: {p:?}"
             );
+            assert!(p.change_tap_bytes() <= 128 * MIB);
         }
+        // Explicit memory_budget overrides host capacity detection.
+        let mut explicit = BuildOptions::default().with_memory_budget(512 << 20);
+        let p = BuildPlan::for_capacity(&mut explicit, Some(64 << 30)).unwrap();
+        assert_eq!(p.bytes, 512 * MIB);
         let mut opts = BuildOptions {
             threads: 32,
-            sort_mem_quads: 33,
-            hot_key_bytes: 0,
+            sort_mem_quads: Some(33),
+            hot_key_bytes: Some(0),
             ..Default::default()
         };
         let p = BuildPlan::for_capacity(&mut opts, Some(256 << 20)).unwrap();
         assert_eq!(p.bytes, 156 * MIB);
         assert_eq!((p.workers, p.orders, p.remappers, p.fan_in), (1, 1, 1, 2));
         assert_eq!(
-            (opts.batch_quads, opts.sort_mem_quads, opts.hot_key_bytes),
+            (p.batch_quads, p.sort_mem_quads, p.hot_key_bytes),
             (33, 33, 0)
         );
         assert!(matches!(

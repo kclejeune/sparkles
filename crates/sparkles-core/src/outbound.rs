@@ -65,12 +65,12 @@ pub const BLOCK_PRIVATE_BY_DEFAULT: bool = true;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default total time of a request, until the end of the response body.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-/// Default ceiling on a response body.
-pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 256 << 20;
+/// Default ceiling on a response body (32 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 32 << 20;
 /// Default number of redirects followed.
 pub const DEFAULT_MAX_REDIRECTS: usize = 5;
 /// Default bytes all the outbound requests of one SPARQL request may receive: four
-/// full-size responses.
+/// full-size responses (128 MiB).
 pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 4 * DEFAULT_MAX_RESPONSE_BYTES;
 /// Inputs per request of a bulk SERVICE without a size, as in Jena.
 pub const DEFAULT_SERVICE_BULK_SIZE: usize = 10;
@@ -329,6 +329,32 @@ pub fn check_pem_bundle(pem: &[u8]) -> Result<usize, String> {
         Ok(c) if c.is_empty() => Err("it holds no PEM certificate".into()),
         Ok(c) => Ok(c.len()),
         Err(_) => Err("it is not a PEM certificate or bundle".into()),
+    }
+}
+
+impl OutboundPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_allow_private(mut self, allow: bool) -> Self {
+        self.allow_private = allow;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_max_response_bytes(mut self, bytes: u64) -> Self {
+        self.max_response_bytes = bytes;
+        self
+    }
+
+    pub fn with_max_request_bytes(mut self, bytes: u64) -> Self {
+        self.max_request_bytes = bytes;
+        self
     }
 }
 

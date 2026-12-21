@@ -83,9 +83,7 @@ impl Pool {
         let current = fs::read_to_string("/proc/self/maps").map_or(0, |s| s.lines().count() as u64);
         let address = limit("Max address space").unwrap_or((usize::MAX as u64).min(1 << 47));
         let vm = kib("/proc/self/status", "VmSize:").unwrap_or(0);
-        let ram = kib("/proc/meminfo", "MemTotal:")
-            .unwrap_or(8 << 30)
-            .min(number("/sys/fs/cgroup/memory.max").unwrap_or(u64::MAX));
+        let ram = crate::builder::memory::capacity().unwrap_or(8 << 30);
         Self {
             entries: HashMap::new(),
             warm: VecDeque::new(),

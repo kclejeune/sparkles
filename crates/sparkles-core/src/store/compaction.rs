@@ -5704,7 +5704,7 @@ mod tests {
             StoreOptions {
                 bulk_threshold: 0,
                 build: crate::builder::BuildOptions {
-                    sort_mem_quads: 1,
+                    sort_mem_quads: Some(1),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -5757,7 +5757,7 @@ mod tests {
         let priv_store = Store::private_memory(
             StoreOptions {
                 build: crate::builder::BuildOptions {
-                    sort_mem_quads: 1,
+                    sort_mem_quads: Some(1),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -6221,7 +6221,7 @@ mod tests {
         let opts = StoreOptions {
             bulk_threshold: 0,
             build: crate::builder::BuildOptions {
-                sort_mem_quads: 1,
+                sort_mem_quads: Some(1),
                 ..Default::default()
             },
             ..Default::default()

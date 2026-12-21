@@ -253,8 +253,8 @@ mod tests {
                 src.parse_mode = mode;
                 let mut opts = BuildOptions {
                     threads: 4,
-                    batch_quads: 512,
-                    sort_mem_quads: 4096,
+                    batch_quads: Some(512),
+                    sort_mem_quads: Some(4096),
                     ..Default::default()
                 };
                 let plan = BuildPlan::for_capacity(&mut opts, None).unwrap();
@@ -623,7 +623,7 @@ mod tests {
         let store = crate::store::Store::in_memory(crate::store::StoreOptions {
             build: BuildOptions {
                 threads: 4,
-                batch_quads: 128,
+                batch_quads: Some(128),
                 ..Default::default()
             },
             ..Default::default()

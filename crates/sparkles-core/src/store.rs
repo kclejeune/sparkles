@@ -3164,15 +3164,35 @@ pub const MAX_PREFIX_NAME_BYTES: usize = 256;
 /// Longest prefix IRI, in bytes.
 pub const MAX_PREFIX_IRI_BYTES: usize = 4096;
 
-impl Default for StoreOptions {
-    fn default() -> Self {
+impl StoreOptions {
+    /// Default options scaled to the current host or cgroup memory capacity.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Default options scaled to `capacity` (physical or cgroup RAM in bytes).
+    ///
+    /// Keeps default core caches within 25% of `capacity` (capped at the large-host
+    /// profile) and caps `geo_budget_bytes` at half of `capacity` (up to 4 GiB), while
+    /// allowing explicit field or builder overrides.
+    pub fn for_capacity(capacity: Option<u64>) -> Self {
+        const FALLBACK_CAPACITY: u64 = 512 << 20;
+        const MIB: u64 = 1 << 20;
+        let caches = caches::CacheSizes::for_capacity(capacity);
+        let half = capacity.unwrap_or(FALLBACK_CAPACITY) / 2;
+        let geo_raw = half.min(4 << 30);
+        let geo_budget_bytes = if geo_raw >= MIB {
+            geo_raw / MIB * MIB
+        } else {
+            geo_raw
+        };
         StoreOptions {
             segment_tier: None,
             replay_progress: None,
-            cache_bytes: 1 << 30,
-            result_cache_bytes: 256 << 20,
+            cache_bytes: caches.blocks,
+            result_cache_bytes: caches.results,
             result_cache_min_ms: 1.0,
-            service_cache_bytes: 64 << 20,
+            service_cache_bytes: caches.service,
             service_cache_ttl: crate::sparql::svccache::DEFAULT_TTL,
             service_cache_disk_bytes: 256 << 20,
             service_cache_files: true,
@@ -3181,7 +3201,7 @@ impl Default for StoreOptions {
             build: BuildOptions::default(),
             bulk_threshold: 250_000,
             memory_commit_ring: 65_536,
-            history_cache_bytes: 512 << 20,
+            history_cache_bytes: caches.history,
             shared: None,
             history_max_generations: 8,
             max_snapshots: 256,
@@ -3190,7 +3210,7 @@ impl Default for StoreOptions {
             max_memory_bytes: None,
             max_disk_bytes: None,
             max_prefixes: DEFAULT_MAX_PREFIXES,
-            geo_budget_bytes: 4 << 30,
+            geo_budget_bytes,
             geo_op_vertices: 2_000_000,
             geo_query_rewrite: true,
             geo_files: true,
@@ -3207,6 +3227,57 @@ impl Default for StoreOptions {
             max_branch_depth: crate::branch::DEFAULT_MAX_BRANCH_DEPTH,
             replication_hold_ttl_ms: 3_600_000,
         }
+    }
+
+    pub fn with_cache_bytes(mut self, bytes: u64) -> Self {
+        self.cache_bytes = bytes;
+        self
+    }
+
+    pub fn with_result_cache_bytes(mut self, bytes: u64) -> Self {
+        self.result_cache_bytes = bytes;
+        self
+    }
+
+    pub fn with_service_cache_bytes(mut self, bytes: u64) -> Self {
+        self.service_cache_bytes = bytes;
+        self
+    }
+
+    pub fn with_history_cache_bytes(mut self, bytes: u64) -> Self {
+        self.history_cache_bytes = bytes;
+        self
+    }
+
+    pub fn with_geo_budget_bytes(mut self, bytes: u64) -> Self {
+        self.geo_budget_bytes = bytes;
+        self
+    }
+
+    pub fn with_build(mut self, build: BuildOptions) -> Self {
+        self.build = build;
+        self
+    }
+
+    pub fn with_shared(mut self, shared: caches::CacheScope) -> Self {
+        self.shared = Some(shared);
+        self
+    }
+
+    pub fn with_union_default_graph(mut self, union: bool) -> Self {
+        self.union_default_graph = union;
+        self
+    }
+
+    pub fn with_bulk_threshold(mut self, quads: u64) -> Self {
+        self.bulk_threshold = quads;
+        self
+    }
+}
+
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self::for_capacity(crate::builder::memory::capacity())
     }
 }
 
