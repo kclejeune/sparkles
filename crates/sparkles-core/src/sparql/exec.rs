@@ -2208,22 +2208,25 @@ pub(super) fn apply_kernel<'ctx>(
             endpoint,
             query,
             silent,
-            cache,
-            key,
             ..
-        } => match service(ctx, endpoint, query, &n.vars, *cache, key.as_deref()) {
-            Ok(t) => t,
-            // SILENT hides failures of the remote service, not a refusal or a spent
-            // budget
-            Err(
-                e @ (Error::Cancelled
-                | Error::Timeout
-                | Error::NotPermitted(_)
-                | Error::BudgetExceeded(_)),
-            ) => return Err(e),
-            Err(_) if *silent => Table::unit(),
-            Err(e) => return Err(e),
-        },
+        } => {
+            if let Some(shared) = ctx.shared() {
+                let (table, credit) = super::cursor::collect_service_eager(ctx, &shared, n)?;
+                output_fast = Some(credit);
+                table
+            } else {
+                match service_unshared(ctx, endpoint, query, &n.vars) {
+                    Ok((table, credit)) => {
+                        output_fast = Some(credit);
+                        table
+                    }
+                    Err(e) if *silent && !super::cursor::is_non_suppressible_service_error(&e) => {
+                        Table::unit()
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         Kind::BoundService(spec) => {
             let l = child(0, infos)?;
             let (t, st) = super::bound_service::execute(ctx, spec, &l, &n.vars)?;
@@ -17043,76 +17046,16 @@ pub(super) fn fill_service_solution_row<S: AsRef<str>>(
     }
 }
 
-fn service(
-    ctx: &Ctx,
+fn service_unshared<'ctx>(
+    ctx: &'ctx Ctx,
     endpoint: &PathEnd,
     query: &str,
     vars: &[VarId],
-    cache: super::enhancer::CacheMode,
-    cache_key: Option<&super::svccache::ServiceKey>,
-) -> Result<Table> {
-    use super::enhancer::CacheMode;
+) -> Result<(Table, super::ctx::Charge<'ctx>)> {
     let id = check_service_endpoint(ctx, endpoint)?;
     let endpoint_credit = ctx.charge(0)?;
     let url = service_endpoint_url(ctx.term_checked_into(id, &endpoint_credit)?)?;
-    let store = &ctx.snap.results.service;
-    // an in-process call reads the current data, so its answer is never cached
-    if matches!(cache, CacheMode::Default | CacheMode::Clear)
-        && ctx.use_cache
-        && store.enabled()
-        && !is_local(ctx, url.as_str())
-    {
-        // the whole result under one key: a SERVICE without `loop` has one input, and
-        // the key leaves out the request's outermost slice, which bounds the entry
-        let (text, slice) = service_cache_spec(query, cache_key);
-        let key_credit = ctx.charge(0)?;
-        let mut key_reserved = 0usize;
-        let key = super::svccache::try_key(&ctx.service_scope, url.as_str(), text, &[], |need| {
-            if need > key_reserved {
-                key_credit.add((need - key_reserved) as u64)?;
-                key_reserved = need;
-            }
-            Ok::<_, Error>(())
-        })?;
-        let hit = if cache == CacheMode::Default {
-            store.get_admitted(&key, slice, &|n| key_credit.add(n))?
-        } else {
-            store.remove(&key);
-            None
-        };
-        // what a lookup decoded or copied, and the rows a request fetched, stay charged
-        // until the table of them is made
-        let fetched = ctx.charge(0)?;
-        let rows = match hit {
-            Some(rows) => {
-                drop(key);
-                rows
-            }
-            None => {
-                let rows = std::sync::Arc::new(super::enhancer::fetch_rows_charged(
-                    ctx, &url, query, &fetched,
-                )?);
-                let parts = super::svccache::Parts::of(&ctx.service_scope, url.as_str(), text);
-                store.put(key, parts, slice, rows.clone());
-                rows
-            }
-        };
-        let mut t = Materialized::empty_fast(ctx, vars, &[])?;
-        if !rows.rows.is_empty() {
-            ctx.check_rows(rows.rows.len())?;
-            t.reserve_rows(ctx, rows.rows.len())?;
-            let cols = map_service_columns(vars.iter().map(|v| ctx.var_name(*v)), &rows.vars);
-            let mut bnodes = FxHashMap::default();
-            let mut row = vec![Id::UNDEF; vars.len()];
-            for r in &rows.rows {
-                fill_cached_service_row(ctx, &cols, r, &mut bnodes, &mut row);
-                ctx.check()?;
-                t.table.push_row(&row);
-            }
-        }
-        drop((key_credit, fetched));
-        return Ok(t.table);
-    }
+    drop(endpoint_credit);
     let mut t = Materialized::empty_fast(ctx, vars, &[])?;
     // the endpoint's blank nodes are its own: new ones here, one per label of the result
     let mut bnodes = FxHashMap::default();
@@ -17136,7 +17079,7 @@ fn service(
         Ok(())
     })?;
     ctx.check()?;
-    Ok(t.table)
+    t.into_fast_parts()
 }
 
 /// Whether `url` names a query endpoint of this process (see [`super::LocalEndpoints`]).

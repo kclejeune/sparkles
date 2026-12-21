@@ -38,7 +38,7 @@
 use super::{Buffer, CursorOptions, FallbackPolicy, PendingBuffer, QueryCursor, merge};
 use crate::error::{Error, Result};
 use crate::id::Id;
-use crate::sparql::ctx::{Ctx, OwnedCharge};
+use crate::sparql::ctx::{Charge, Ctx, OwnedCharge};
 use crate::sparql::enhancer::CacheMode;
 use crate::sparql::exec::{
     LocalCall, RemoteAnswer, ServiceSolution, check_service_endpoint, fill_cached_service_row,
@@ -46,7 +46,7 @@ use crate::sparql::exec::{
 };
 use crate::sparql::plan::{Kind, Node, PathEnd};
 use crate::sparql::svccache::{Parts, Rows, ServiceKey, Slice};
-use crate::sparql::table::VarId;
+use crate::sparql::table::{Materialized, Table, VarId};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -101,6 +101,9 @@ pub(super) struct Service {
     names: Vec<String>,
     /// the policy an in-process call runs under
     fallback: FallbackPolicy,
+    /// whether the caller always drains to EOF (eager collection), so a cached copy is
+    /// kept through LIMIT rather than dropped early to avoid waiting on the response tail
+    drain_to_eof: bool,
     opened: bool,
     /// whether the opened remote answer had to buffer its solution sequence before
     /// yielding its first row; retained after the source is released
@@ -287,12 +290,59 @@ impl Service {
             vars: node.vars.clone(),
             names: node.vars.iter().map(|v| ctx.var_name(*v)).collect(),
             fallback,
+            drain_to_eof: false,
             opened: false,
             buffered_before_output: false,
             source: None,
             buffered: PendingBuffer::default(),
             bnodes: FxHashMap::default(),
         }
+    }
+
+    /// Drain a `SERVICE` leaf into an eagerly materialized, memory-charged table using
+    /// the unified streaming reader (preserving identical caching, late-head JSON replay,
+    /// local-endpoint cursor execution, and `SILENT` error classification).
+    pub(crate) fn collect_eager<'ctx>(
+        ctx: &'ctx Ctx,
+        shared: &Arc<Ctx>,
+        node: &Node,
+    ) -> Result<(Table, Charge<'ctx>)> {
+        let mut svc = Self::new(ctx, node, FallbackPolicy::AllowMaterialization);
+        svc.drain_to_eof = true;
+        let options = CursorOptions::default();
+        let mut out: Option<Materialized<'ctx>> = None;
+        let mut chunk = 64usize;
+        while let Some(batch) = svc.next(
+            shared,
+            &options,
+            chunk
+                .min(4096)
+                .min(ctx.rows_within_budget(node.vars.len()).max(1)),
+        )? {
+            ctx.check()?;
+            let dst = match &mut out {
+                Some(table) => table,
+                None => out.insert(Materialized::empty_fast(ctx, &node.vars, &[])?),
+            };
+            let new_len = dst
+                .table
+                .len
+                .checked_add(batch.table.len)
+                .ok_or_else(|| Error::invalid("SERVICE row count overflow"))?;
+            ctx.check_rows(new_len)?;
+            dst.reserve_rows(ctx, new_len)?;
+            for (dst_col, src_col) in dst.table.cols.iter_mut().zip(&batch.table.cols) {
+                dst_col.extend_from_slice(src_col);
+            }
+            dst.table.len = new_len;
+            chunk = chunk.saturating_mul(2).min(4096);
+        }
+        ctx.check()?;
+        let out = match out {
+            Some(table) => table,
+            None => Materialized::empty_fast(ctx, &node.vars, &[])?,
+        };
+        out.into_fast_parts()
     }
 
     /// Whether this reader buffers its full answer before emitting its first row
@@ -366,9 +416,22 @@ impl Service {
             // the whole result under one key: a SERVICE without `loop` has one input, and
             // the key leaves out the request's outermost slice, which bounds the entry
             let (text, slice) = service_cache_spec(&self.query, self.key.as_ref());
-            let key = crate::sparql::svccache::key(&ctx.service_scope, url.as_str(), text, &[]);
-            let parts = Parts::of(&ctx.service_scope, url.as_str(), text);
             let lookup = ctx.charge(0)?;
+            let mut key_reserved = 0usize;
+            let key = crate::sparql::svccache::try_key(
+                &ctx.service_scope,
+                url.as_str(),
+                text,
+                &[],
+                |need| {
+                    if need > key_reserved {
+                        lookup.add((need - key_reserved) as u64)?;
+                        key_reserved = need;
+                    }
+                    Ok::<_, Error>(())
+                },
+            )?;
+            let parts = Parts::of(&ctx.service_scope, url.as_str(), text);
             let hit = if self.cache == CacheMode::Default {
                 store.get_admitted(&key, slice, &|n| lookup.add(n))?
             } else {
@@ -392,7 +455,11 @@ impl Service {
                 .ok()
                 .map(|t| t.of(parts, slice));
         }
-        let answer = RemoteAnswer::open(ctx, &url, &self.query)?;
+        let answer = if self.drain_to_eof {
+            RemoteAnswer::open_within(ctx, &url, &self.query, None, None)?
+        } else {
+            RemoteAnswer::open(ctx, &url, &self.query)?
+        };
         self.buffered_before_output = answer.buffered_before_output();
         self.source = Some(Source::Remote {
             answer: Box::new(answer),
@@ -559,7 +626,8 @@ impl Service {
                     // query returns promptly even when the endpoint stalls after the
                     // last demanded row. The response is cached only when EOF has
                     // already been observed (the loop breaks naturally).
-                    if silent_prior.is_none()
+                    if !self.drain_to_eof
+                        && silent_prior.is_none()
                         && tee
                             .as_ref()
                             .is_some_and(|t| t.slice.limit == Some(t.rows.rows.len()))
@@ -739,6 +807,7 @@ mod tests {
             vars: vec![var],
             names: vec![ctx.var_name(var)],
             fallback: FallbackPolicy::RejectMaterialization,
+            drain_to_eof: false,
             opened: true,
             buffered_before_output: false,
             source: Some(source),
@@ -982,6 +1051,54 @@ mod tests {
         assert!(!is_non_suppressible(&other_component));
     }
 
+    #[test]
+    fn eager_silent_service_propagates_unconfigured_and_suppresses_endpoint_errors() {
+        #[derive(Debug)]
+        struct FailingEndpoint {
+            kind: &'static str,
+        }
+        impl crate::sparql::LocalEndpoints for FailingEndpoint {
+            fn resolve(&self, iri: &str) -> Option<Result<crate::sparql::LocalTarget>> {
+                if iri != "http://local.example/sparql" {
+                    return None;
+                }
+                let err = match self.kind {
+                    "unconfigured" => crate::sparql::extensions::unconfigured(),
+                    "parent_refused" => Error::Component(Box::new(
+                        crate::error::ComponentError::new("query-memory", "ownership", "overflow")
+                            .with_source(sparkles_budget::ParentRefused::Overflow),
+                    )),
+                    _ => Error::Service("remote endpoint unavailable".into()),
+                };
+                Some(Err(err))
+            }
+        }
+
+        let store = Store::in_memory(StoreOptions::default());
+        let query = "SELECT ?s WHERE { SERVICE SILENT <http://local.example/sparql> { ?s ?p ?o } }";
+
+        // Non-suppressible errors propagate in eager mode just as in streaming cursor mode.
+        for kind in ["unconfigured", "parent_refused"] {
+            let mut opts = crate::sparql::QueryOptions::default().with_allow_service(true);
+            opts.local_endpoints = Some(Arc::new(FailingEndpoint { kind }));
+            let err = match crate::sparql::query(store.snapshot(), query, &opts) {
+                Err(err) => err,
+                Ok(_) => panic!("eager SERVICE SILENT must propagate {kind}"),
+            };
+            assert!(
+                is_non_suppressible(&err),
+                "eager SERVICE SILENT must propagate {kind}, got {err:?}"
+            );
+        }
+
+        // Ordinary endpoint errors still suppress into a single empty solution.
+        let mut opts = crate::sparql::QueryOptions::default().with_allow_service(true);
+        opts.local_endpoints = Some(Arc::new(FailingEndpoint { kind: "service" }));
+        let res = crate::sparql::query(store.snapshot(), query, &opts).unwrap();
+        assert_eq!(res.table().len(), 1);
+        assert!(res.row(0).unwrap().values().iter().all(Option::is_none));
+    }
+
     /// If copying out of `Service::buffered` fails (e.g. tight memory budget), `Service::next`
     /// releases `self.buffered` so its charge is not leaked.
     #[test]
@@ -1004,6 +1121,7 @@ mod tests {
             vars: vec![var],
             names: vec![ctx.var_name(var)],
             fallback: FallbackPolicy::RejectMaterialization,
+            drain_to_eof: false,
             opened: true,
             buffered_before_output: false,
             source: None,
@@ -1277,70 +1395,34 @@ mod tests {
             ctx
         };
 
-        // 1. Pre-warmed decode envelope with tight remaining headroom (< checked_decode_bytes(len)):
-        //    - Cursor `Service::open` reuses the `Ctx::term` decode envelope with 0 extra bytes
-        //      and reaches `local_endpoints.resolve`.
-        //    - Eager `exec::service` requires `term_checked_into(id, &endpoint_credit)` and
-        //      refuses with Memory BudgetExceeded before reaching `local_endpoints.resolve`.
-        {
-            let probe = ProbeEndpoint::new(long_iri.clone());
-            let ctx = make_ctx(1 << 20, probe.clone());
-            assert!(ctx.term(endpoint_id).is_some(), "warm decode envelope");
-            let hold =
-                OwnedCharge::new(&ctx, ctx.memory_remaining().saturating_sub(1_024)).unwrap();
-            let err = crate::sparql::cursor::collect_table(&ctx, &node).err();
-            assert!(
-                matches!(
-                    err,
-                    Some(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory
-                ),
-                "eager SERVICE must refuse oversized endpoint decode under tight headroom, got {err:?}"
-            );
-            assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
-            drop(hold);
-        }
-        {
+        // Both eager (`collect_table`) and cursor (`Service::next`) now share `Service::open`,
+        // which reuses the already-charged `Ctx::term` decode envelope without double-charging
+        // or retaining extra endpoint credit across `local_endpoints.resolve`.
+        for eager in [true, false] {
             let probe = ProbeEndpoint::new(long_iri.clone());
             let ctx = make_ctx(1 << 20, probe.clone());
             assert!(ctx.term(endpoint_id).is_some(), "warm decode envelope");
             let hold =
                 OwnedCharge::new(&ctx, ctx.memory_remaining().saturating_sub(1_024)).unwrap();
             let live_before = ctx.memory().live.load(Ordering::Relaxed);
-            let mut svc = Service::new(&ctx, &node, FallbackPolicy::RejectMaterialization);
-            let err = svc.next(&ctx, &CursorOptions::default(), 16).err();
+            let err = if eager {
+                crate::sparql::cursor::collect_table(&ctx, &node).err()
+            } else {
+                let mut svc = Service::new(&ctx, &node, FallbackPolicy::RejectMaterialization);
+                svc.next(&ctx, &CursorOptions::default(), 16).err()
+            };
             assert!(
                 matches!(&err, Some(Error::Service(m)) if m.contains("sentinel: reached resolve")),
-                "cursor Service::open must reuse decode envelope and reach resolve, got {err:?}"
+                "unified Service::open (eager={eager}) must reuse decode envelope and reach resolve, got {err:?}"
             );
             assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(probe.min_live.load(Ordering::SeqCst), live_before);
             assert_eq!(
                 probe.max_live.load(Ordering::SeqCst),
                 live_before,
-                "cursor Service::open must not retain endpoint credit across resolve"
+                "unified Service::open (eager={eager}) must not retain extra endpoint credit across resolve"
             );
             drop(hold);
-        }
-
-        // 2. Generous budget: eager `exec::service` keeps `endpoint_credit` alive across
-        //    `is_local` and `fetch`, then releases it on return.
-        {
-            let probe = ProbeEndpoint::new(long_iri.clone());
-            let ctx = make_ctx(1 << 20, probe.clone());
-            assert!(ctx.term(endpoint_id).is_some(), "warm decode envelope");
-            let baseline = ctx.memory().live.load(Ordering::Relaxed);
-            let err = crate::sparql::cursor::collect_table(&ctx, &node).err();
-            assert!(
-                matches!(&err, Some(Error::Service(m)) if m.contains("sentinel: reached resolve")),
-                "eager SERVICE must reach resolve under generous budget, got {err:?}"
-            );
-            assert!(probe.calls.load(Ordering::SeqCst) >= 1);
-            assert!(
-                probe.min_live.load(Ordering::SeqCst) >= baseline + long_iri.len() as u64,
-                "eager SERVICE must keep endpoint_credit live across resolve (min_live={}, baseline={})",
-                probe.min_live.load(Ordering::SeqCst),
-                baseline
-            );
-            assert_eq!(ctx.memory().live.load(Ordering::Relaxed), baseline);
         }
     }
 }

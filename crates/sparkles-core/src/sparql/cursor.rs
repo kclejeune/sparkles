@@ -44,6 +44,14 @@ mod propertyfn;
 mod ripple;
 mod seeded;
 mod service;
+pub(super) use service::is_non_suppressible as is_non_suppressible_service_error;
+pub(super) fn collect_service_eager<'ctx>(
+    ctx: &'ctx Ctx,
+    shared: &Arc<Ctx>,
+    node: &Node,
+) -> Result<(Table, super::ctx::Charge<'ctx>)> {
+    service::Service::collect_eager(ctx, shared, node)
+}
 mod spatial;
 mod text;
 mod topk;

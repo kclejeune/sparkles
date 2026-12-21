@@ -7406,9 +7406,6 @@ impl OwnedCharge {
         }
         Ok(())
     }
-    pub(crate) fn check(&self) -> Result<()> {
-        self.ctx.check()
-    }
     /// Adopt the actual predecoded payload guard; the existing cursor ledger is
     /// required and checked before the source is consumed.
     pub(super) fn adopt_charge(&mut self, source: &mut Option<Charge<'_>>) -> Result<()> {
@@ -7435,6 +7432,9 @@ impl OwnedCharge {
     }
     pub(super) fn into_parts(self) -> (Arc<Ctx>, QueryMemoryLease) {
         (self.ctx, self.lease)
+    }
+    pub(super) fn from_parts(ctx: Arc<Ctx>, lease: QueryMemoryLease) -> Self {
+        Self { ctx, lease }
     }
 }
 
