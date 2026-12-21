@@ -186,11 +186,6 @@ impl HolderBlocks {
     }
 
     #[inline]
-    pub fn block_count(&self) -> usize {
-        self.r3_len.len()
-    }
-
-    #[inline]
     pub fn id_of(&self, holder: Ex) -> u32 {
         self.block_id.get(holder as usize).copied().unwrap_or(0)
     }
@@ -5708,25 +5703,7 @@ pub fn normalize(
     limit: Option<usize>,
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<bool>, Halt> {
-    let taken = normalize_inner(axioms, it, ax, limit, stop)?;
-    if super::saturate::horn_trace() {
-        let mut matched = 0;
-        let mut accepted = 0;
-        for (k, &ok) in axioms.iter().zip(&taken) {
-            if let AxiomKind::DisjointClasses(cs) = k
-                && taxon_pair(cs, stop)?.is_some()
-            {
-                matched += 1;
-                accepted += usize::from(ok);
-            }
-        }
-        eprintln!(
-            "HORNTRACE-C0 axioms={} matched={matched} taken={accepted} excluded={}",
-            axioms.len(),
-            matched - accepted
-        );
-    }
-    Ok(taken)
+    normalize_inner(axioms, it, ax, limit, stop)
 }
 
 fn normalize_inner(

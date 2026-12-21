@@ -6986,19 +6986,13 @@ fn ground_body_with(
     Some(false)
 }
 
-/// Row 1231's diagnostic, which `SPARKLES_ROOTED_MARKER_DIAG=1` turns on: after a rooted
-/// run saturates, the run reports on stderr how often a context that is registered with the
-/// root for a constant of a conditional ground trigger lies outside the successors of the
-/// trigger's holder, so that the trigger's marker never reaches it.
+/// Whether row 1231's rooted marker diagnostic is enabled (test-only hook).
 pub(super) fn marker_diag() -> bool {
     #[cfg(test)]
     if let Some(on) = MARKER_DIAG_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("SPARKLES_ROOTED_MARKER_DIAG").is_some_and(|v| v == "1" || v == "2")
-    })
+    false
 }
 
 #[cfg(test)]
@@ -7019,11 +7013,9 @@ pub(super) fn with_marker_diag_override<R>(on: bool, f: impl FnOnce() -> R) -> R
     f()
 }
 
-/// Whether row 1231's diagnostic also prints each pair, which `SPARKLES_ROOTED_MARKER_DIAG=2`
-/// turns on.
+/// Whether row 1231's diagnostic prints each pair.
 fn marker_detail() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_MARKER_DIAG").is_some_and(|v| v == "2"))
+    false
 }
 
 /// The diagnostic tier used by differential tests of the old decline.

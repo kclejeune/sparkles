@@ -859,13 +859,8 @@ pub struct Limits {
     /// the estimated bytes the classifier's index and contexts may hold, and with them the
     /// state of the modules' pass of an admitted run ([`AdmittedClassification::cover`])
     pub max_memory: Option<usize>,
-    /// the estimated bytes a Horn saturation attempt may hold before it stops and retries
-    /// with deferred states or falls back to OWL 2 EL. `None` uses the automatic default
-    /// `max(1 GiB, 64 * allowance_base)` capped at 2 GiB. After releasing a
-    /// fallback larger than this cap, certified bounds can use its space
-    /// plus 1 GiB, up to 4 GiB in the same session. Always intersected with
-    /// [`max_memory`](Limits::max_memory) when both are set; leaves Tier D's allowance
-    /// independent.
+    /// Internal Horn retry memory ceiling before falling back to OWL 2 EL.
+    #[doc(hidden)]
     pub horn_memory: Option<usize>,
     /// polled during the run: true stops it as cancelled
     pub cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -889,76 +884,30 @@ pub struct Limits {
     /// consistency unknown instead, for a caller that reads only the taxonomy, such as
     /// ROBOT's commands. On by default.
     pub coverage: bool,
-    /// the most axioms the modules' pass may look at, past which the classes it has not
-    /// decided are incomplete ([`Stats::coverage_over`]); by default
-    /// [`COVERAGE_WORK_PER_AXIOM`] for each axiom of the input
+    /// Internal modules-pass axiom work ceiling.
+    #[doc(hidden)]
     pub coverage_work: Option<usize>,
-    /// leave the modules' pass to the caller, which calls [`Classification::cover`] (or
-    /// [`AdmittedClassification::cover`] via [`Saturation::classify_admitted`] /
-    /// [`Classifier::classify_admitted`] to keep memory admission bound to this run's cap
-    /// and pool grant) after the run with the axioms it did not give the run as well
+    /// Internal hook deferring the modules pass to the caller (`Classification::cover`).
+    #[doc(hidden)]
     pub cover_later: bool,
     /// the expansion strategy of Tier D's Succ rule
     pub expansion: Expansion,
-    /// the most conclusions, kept or redundant, that a run of Tier D with counting derives
-    /// before the run starts again without counting, and that a rooted run without
-    /// counting derives before the run starts again without the rooted rules. `None`
-    /// takes [`DL_WORK_BOUND`] for a run that counts and the larger of
-    /// [`ROOTED_WORK_BOUND`] and 32 conclusions per visible named class for a rooted run
-    /// without counting. When a full rooted run uses the deterministic driver and the
-    /// caller sets a memory limit, its default can grow to one conclusion per 256 bytes,
-    /// up to 4,194,304. Root derivations and a growing clause backlog can stop the
-    /// extension early. Allocation admission still checks the actual byte estimates. Counting
-    /// also charges the restrictions that its Pred rule reads. Without counting,
-    /// Pred charges successor clauses replayed for a new maximal literal.
-    /// Each scan charges 16 candidates per conclusion even if none match. A run
-    /// of Tier D with neither has the bound of
-    /// [`dl_attempt_work`](Limits::dl_attempt_work), and so does the run that starts
-    /// again without counting and without the rooted rules after a run that counted passed
-    /// it, which takes the attempt policy of a run without counting: that bound, the limit
-    /// on the width of a product on one thread and the driver without steps. It still
-    /// shares the caller's deadline, sets [`Stats::dl_counting_over`] beside the flags of
-    /// its own outcome, keeps the memory peak of the run that counted and keeps no
-    /// contexts for a later run. An unrooted counting run with kept contexts includes
-    /// work carried since the last full run. If it crosses the bound, it retries in full
-    /// with counting before falling back. A kept run can finish at a bound that a full
-    /// run crosses because the two schedules can derive different amounts of work.
-    /// A rooted run that starts again keeps the rooted bound.
+    /// Internal Tier D counting/rooted conclusion ceiling.
+    #[doc(hidden)]
     pub dl_work: Option<usize>,
-    /// Try the checked finite-model and ground-refutation solver on counted palettes.
-    pub hybrid: bool,
-    /// Try to certify the answer with Horn lower and upper bounds
-    /// ([`Stats::bounds_certified`]). Eligible cold runs can try these before
-    /// Tier D. Runs that fall back with axioms left out can also try them.
-    /// Enabled by default except in unit tests that inspect the fallback.
+    /// Internal PAGOdA Horn-bounds certification toggle.
+    #[doc(hidden)]
     pub bounds: bool,
-    /// the most conclusions, kept or redundant, that a run of Tier D without counting and
-    /// without the rooted rules derives before it ends and the Horn rules answer, which
-    /// leave the disjunctive axioms out and report them, as they do when the run passes
-    /// its memory budget, with [`Stats::dl_attempt_over`] set (roadmap item 990). `None`
-    /// takes 384 conclusions for each class of the signature, and at least 2,097,152.
-    /// `Some(0)` takes no bound. A run that keeps the contexts of the last run (roadmap
-    /// item 753) counts the conclusions of the runs since the last one that started
-    /// again with its own, and a run that passes the bound starts again in full, whose
-    /// answer is the one the caller gets. A run that starts again over the same axioms
-    /// can derive more than that sum, so a kept run can answer in full where such a run
-    /// falls back (F24, "Incremental native DL classification"). Bounded eager
-    /// attempts saturate on one thread so that scheduling cannot decide whether a
-    /// shared successor triggers a replay before the work limit. Cautious attempts
-    /// retain the parallel driver and can fall back on one schedule near the limit
-    /// while answering in full on another.
+    /// Internal Tier D uncounted/unrooted conclusion ceiling.
+    #[doc(hidden)]
     pub dl_attempt_work: Option<usize>,
-    /// the most choices of one product, the premises it combines, that a run of Tier D
-    /// on one thread without counting and without the rooted rules makes before it ends
-    /// as past [`dl_attempt_work`](Limits::dl_attempt_work) (roadmap item 1011). `None`
-    /// takes 1,048,576, far above what the attempts that finish make on one thread, and
-    /// `Some(0)` takes no limit. A run on more threads has no such limit, since there the
-    /// width of a product depends on the schedule, so a run on one thread can fall back to
-    /// the Horn rules where a run on several answers in full. A kept run that passes it
-    /// starts again in full, as past the bound, and a kept run whose products stay within
-    /// it can answer in full where a run that starts again passes it.
+    /// Internal Tier D single-thread product-width ceiling.
+    #[doc(hidden)]
     pub dl_attempt_width: Option<usize>,
     // Differential controls are private to the classifier tests.
+    /// Try the checked finite-model and ground-refutation solver on counted palettes.
+    #[cfg(test)]
+    pub(crate) hybrid: bool,
     #[cfg(test)]
     pub(crate) counting: bool,
     /// Disable module routing in tests that exercise the ordinary Tier D contexts.
@@ -996,6 +945,17 @@ pub struct Limits {
 }
 
 impl Limits {
+    fn hybrid(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.hybrid
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
     fn counting(&self) -> bool {
         #[cfg(test)]
         {
@@ -1119,10 +1079,11 @@ impl Default for Limits {
             cover_later: false,
             expansion: Expansion::default(),
             dl_work: None,
-            hybrid: true,
             bounds: !cfg!(test),
             dl_attempt_work: None,
             dl_attempt_width: None,
+            #[cfg(test)]
+            hybrid: true,
             #[cfg(test)]
             counting: true,
             #[cfg(test)]
@@ -6347,13 +6308,6 @@ enum DeclineCause {
     Other,
 }
 
-/// Whether data attempts report their decisions on standard error,
-/// `SPARKLES_TIERD_DATA_DIAG=1`.
-fn tierd_data_diag() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_TIERD_DATA_DIAG").is_some_and(|v| v == "1"))
-}
-
 impl Saturation {
     pub fn new() -> Saturation {
         Saturation {
@@ -10761,7 +10715,7 @@ impl Saturation {
         let mut hybrid_work = 0;
         let mut hybrid_evidence = HybridEvidence::default();
         if !shapes.has_swrl
-            && limits.hybrid
+            && limits.hybrid()
             && shapes.palette
             && shapes.counted
             && with_taxonomy
@@ -13903,13 +13857,6 @@ impl Saturation {
         // Probe a second pass with every data component on the checker when data
         // blocked Tier D or would leave an axiom out. The attempt checks all of its
         // coverage before building the index.
-        if tierd_data_diag() && self.dl_data == DataMode::Probe {
-            eprintln!(
-                "tierd-data: tier decision {tier_d}, {} candidates, rooted {rooted}, reduction {}",
-                candidates.len(),
-                reduction.is_some()
-            );
-        }
         if (!tier_d || data_candidates) && has_data {
             // the refusal, and whether it read what the interner holds
             let (refused, read_interner) = if !rooted_data && !self.disj_allowed_data(&ax) {
@@ -13937,13 +13884,6 @@ impl Saturation {
             } else {
                 (None, false)
             };
-            if tierd_data_diag() {
-                eprintln!(
-                    "tierd-data: probe of {} candidates: {}",
-                    candidates.len(),
-                    refused.unwrap_or("asks for an attempt")
-                );
-            }
             // A kept run's interner may hold what an earlier normalization outside OWL 2 EL
             // interned, such as the data nodes of the Horn rules, which a fresh run's EL
             // part does not hold and which can only add reasons to refuse. A refusal that
@@ -13970,9 +13910,6 @@ impl Saturation {
                             )
                             .map_err(halt)?)))
             {
-                if tierd_data_diag() {
-                    eprintln!("tierd-data: the probe starts again over a new interner");
-                }
                 self.dl_data_next = Some(DataMode::Probe);
                 return self.declined_build(limits);
             }
@@ -14860,9 +14797,6 @@ impl Saturation {
 
     /// [`Saturation::decline_data`] with its cause.
     fn decline_data_for(&mut self, why: String, cause: DeclineCause) {
-        if tierd_data_diag() {
-            eprintln!("tierd-data: attempt declines: {why}");
-        }
         self.dl_data_next = Some(DataMode::Off);
         self.dl_data_why = Some(why);
         self.dl_data_cause = cause;
@@ -14909,19 +14843,7 @@ impl Saturation {
         #[cfg(not(test))]
         let (all_body, cap) = (false, dl_data::CAP);
         match dl_data::wire(&mut self.interner, ax, all_body, cap, base_extra) {
-            dl_data::Wired::Added {
-                comps,
-                scalar,
-                heads,
-                body,
-                clauses,
-                atoms,
-            } => {
-                if tierd_data_diag() {
-                    eprintln!(
-                        "tierd-data: {clauses} clauses from {comps} components, {scalar} by the scalar route, at most {heads} heads and {body} body atoms in one"
-                    );
-                }
+            dl_data::Wired::Added { atoms, .. } => {
                 self.dl_data_atoms = Some(atoms);
                 Ok(())
             }
@@ -15468,9 +15390,6 @@ impl Saturation {
             let out = match out {
                 Ok(out) => out,
                 Err(e) => {
-                    if tierd_data_diag() && self.dl_data != DataMode::Probe {
-                        eprintln!("tierd-data: the {:?} pass stops: {e:?}", self.dl_data);
-                    }
                     self.dl_data = DataMode::Probe;
                     self.dl_data_next = None;
                     return Err(e);
@@ -17582,12 +17501,6 @@ impl Saturation {
                     .dl_work
                     .unwrap_or(DL_WORK_BOUND.saturating_mul(self.settling_factor()))
                     .max(1);
-                if ix.dl.as_ref().is_some_and(|dx| dx.theory.is_some()) && tierd_data_diag() {
-                    eprintln!(
-                        "tierd-data: counting with work limit {bound}, rooted {}",
-                        self.dl_rooted
-                    );
-                }
                 #[cfg(test)]
                 let bound = self.record_dl_work_phase(threads, bound);
                 #[cfg(test)]
@@ -17969,7 +17882,6 @@ impl Saturation {
         };
         #[cfg(test)]
         admission_test::hit(admission_test::Point::SaturationStart);
-        let _trace_p1 = saturate::trace_scope("phase1");
         let (sat_totals, sat_stop) = saturate::saturate_counted_tracked(
             &ix,
             &self.ctx,
@@ -18214,7 +18126,6 @@ impl Saturation {
                 } else {
                     None
                 };
-                let _trace_p2 = saturate::trace_scope("phase2_dl_tests");
                 let (more, stop) = saturate::saturate_counted_tracked(
                     &ix,
                     &self.ctx,
@@ -19188,7 +19099,6 @@ impl Saturation {
                 } else {
                     None
                 };
-                let _trace_p2_real = saturate::trace_scope("phase2_real_keys");
                 let (more, stop) = saturate::saturate_counted_tracked(
                     &ix,
                     &self.ctx,

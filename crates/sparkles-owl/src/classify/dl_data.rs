@@ -2955,16 +2955,6 @@ pub fn wire(
             Outcome::Clauses(cs) => {
                 if on_scalar {
                     scalar += 1;
-                    if super::tierd_data_diag() {
-                        let property = scalar_role.expect("a scalar component's role");
-                        eprintln!(
-                            "tierd-data: scalar component <{}> wired {} clauses from {} heads and {} body atoms",
-                            property.as_str(),
-                            cs.len(),
-                            heads.len(),
-                            body.len(),
-                        );
-                    }
                 }
                 found.push(cs);
             }
@@ -3040,9 +3030,6 @@ pub fn wire(
                     && let Node::DtAtom(id) = it.nodes[b as usize]
                     && denied[id as usize]
                 {
-                    if super::tierd_data_diag() {
-                        eprintln!("tierd-data: an asserted atom has a singleton denial");
-                    }
                     if ax.subs.len() == ax.subs.capacity() {
                         if !m.grow((ax.subs.len() + 1) * size_of::<(Ex, Ex)>()) {
                             return latch(&mut it.dt_run, &m);
@@ -3139,12 +3126,6 @@ pub fn wire(
         // expressions as individual premises at their original ranks.
         if !Theory::prefixes(&it.nodes, &mut posting, || m.tick()) {
             return latch(&mut it.dt_run, &m);
-        }
-        if super::tierd_data_diag() {
-            eprintln!(
-                "tierd-data: {} of {comps} components use local Hyper",
-                output.len()
-            );
         }
         ax.dl.as_mut().unwrap().theory = Some(Arc::new(Theory {
             jobs: output,

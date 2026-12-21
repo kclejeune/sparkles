@@ -61,16 +61,9 @@ const MIN_ROWS: usize = 8;
 /// takes the plain posting, which visits the same rows.
 pub(super) const PRESENT: usize = 16;
 
-/// The mode of the process: [`DEFAULT`], or the bits of the diagnostic variable
-/// `SPARKLES_DL_ABSORB`, which the measurements of one build use to compare the arms.
+/// The default guarded-dispatch mode used by non-test classification runs.
 pub(super) fn process_mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        std::env::var("SPARKLES_DL_ABSORB")
-            .ok()
-            .and_then(|v| v.parse::<u8>().ok())
-            .map_or(DEFAULT, |bits| bits & (LOCAL | GROUND | ROLE | FORCE))
-    })
+    DEFAULT
 }
 
 /// Whether two lists of at most [`PRESENT`] groups hold the same groups in any order,

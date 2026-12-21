@@ -483,7 +483,7 @@ pub(crate) fn evaluate_robot(
                     row,
                     *l_idx,
                     split.as_deref(),
-                    limits.max_split_values_per_cell,
+                    limits.max_split_values_per_cell(),
                 ) {
                     None => {}
                     Some((_, true)) => row_pass1_ok[row_i] = false,
@@ -497,7 +497,7 @@ pub(crate) fn evaluate_robot(
                     row,
                     *t_idx,
                     split.as_deref(),
-                    limits.max_split_values_per_cell,
+                    limits.max_split_values_per_cell(),
                 ) {
                     None => {}
                     Some((_, true)) => row_pass1_ok[row_i] = false,
@@ -516,7 +516,7 @@ pub(crate) fn evaluate_robot(
                     row,
                     *ti_idx,
                     split.as_deref(),
-                    limits.max_split_values_per_cell,
+                    limits.max_split_values_per_cell(),
                 ) {
                     None => {}
                     Some((_, true)) => row_pass1_ok[row_i] = false,
@@ -576,7 +576,7 @@ pub(crate) fn evaluate_robot(
                     row,
                     *t_idx,
                     split.as_deref(),
-                    limits.max_split_values_per_cell,
+                    limits.max_split_values_per_cell(),
                 ) else {
                     continue;
                 };
@@ -694,7 +694,7 @@ pub(crate) fn evaluate_robot(
                     row,
                     col.col_index,
                     col.split.as_deref(),
-                    limits.max_split_values_per_cell,
+                    limits.max_split_values_per_cell(),
                 ) else {
                     if !matches!(col.kind, DirectiveKind::AxiomAnnotation { .. }) {
                         last_col_target = LastColTarget::None;
@@ -709,7 +709,7 @@ pub(crate) fn evaluate_robot(
                         "expansion-limit",
                         format!(
                             "cell split in column '{col_str}' exceeds the limit of {} values",
-                            limits.max_split_values_per_cell
+                            limits.max_split_values_per_cell()
                         ),
                         &mut row_has_error,
                     );
@@ -805,7 +805,7 @@ pub(crate) fn evaluate_robot(
                             .unwrap_or(0),
                     };
                     if existing_max.saturating_add(built_anns.len())
-                        > limits.max_annotations_per_axiom
+                        > limits.max_annotations_per_axiom()
                     {
                         record_row_error(
                             emitter,
@@ -814,7 +814,7 @@ pub(crate) fn evaluate_robot(
                             "annotation-limit",
                             format!(
                                 "axiom annotations on this row exceed the limit of {} per axiom",
-                                limits.max_annotations_per_axiom
+                                limits.max_annotations_per_axiom()
                             ),
                             &mut row_has_error,
                         );
@@ -846,7 +846,7 @@ pub(crate) fn evaluate_robot(
                         match expand_class_expr_cell(
                             tmpl,
                             val,
-                            limits.max_expanded_bytes_per_template,
+                            limits.max_expanded_bytes_per_template(),
                             &ctx,
                             emitter,
                             row.line,
@@ -964,7 +964,7 @@ pub(crate) fn evaluate_robot(
                             let ce = match expand_class_expr_cell(
                                 tmpl,
                                 val,
-                                limits.max_expanded_bytes_per_template,
+                                limits.max_expanded_bytes_per_template(),
                                 &ctx,
                                 emitter,
                                 row.line,
@@ -1009,7 +1009,7 @@ pub(crate) fn evaluate_robot(
                             let expanded = match expand_percent_bounded(
                                 tmpl,
                                 val,
-                                limits.max_expanded_bytes_per_template,
+                                limits.max_expanded_bytes_per_template(),
                                 emitter,
                                 row.line,
                                 col_str,
