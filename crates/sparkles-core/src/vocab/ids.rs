@@ -146,6 +146,7 @@ impl VocabIds {
             parts: None,
         }
     }
+    #[inline]
     pub(crate) fn rank(&self, id: Id) -> Option<VocabRank> {
         if id.tag() != Tag::Vocab {
             return None;
@@ -154,6 +155,11 @@ impl VocabIds {
         let Some(g) = self.shift else {
             return (n < self.len).then_some(VocabRank(n));
         };
+        self.label_rank(n, g)
+    }
+
+    // Keep the partition search out of the dense dictionary's inner loops.
+    fn label_rank(&self, n: u64, g: u8) -> Option<VocabRank> {
         let parts = self.parts.as_deref().unwrap_or_default();
         if parts.is_empty() {
             return (n != 0 && n.is_multiple_of(1 << g) && n >> g <= self.len)
