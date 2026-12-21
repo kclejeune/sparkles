@@ -257,3 +257,18 @@ fn ontology_limits_and_budget_refusals_are_described() {
             .any(|b| b == "ontology-size")
     );
 }
+
+#[test]
+fn reason_requests_can_omit_the_import_limit() {
+    let request = &checked_in_doc()["components"]["schemas"]["ReasonRequest"];
+    assert!(
+        request["required"]
+            .as_array()
+            .is_none_or(|fields| !fields.iter().any(|f| f == "maxImports"))
+    );
+    let limit = &request["properties"]["maxImports"];
+    assert_eq!(limit["minimum"], 0);
+    assert_eq!(limit["maximum"], 1000);
+    // The TypeScript generator treats a property with a schema default as required.
+    assert!(limit.get("default").is_none());
+}

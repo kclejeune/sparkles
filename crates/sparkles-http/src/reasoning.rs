@@ -87,7 +87,7 @@ pub(super) async fn reason(
                 i.insert(k.into(), v[k].clone());
             }
         }
-        if let Some(value) = v.get("ontPolicy") {
+        if let Some(value) = v.get("ontPolicy").filter(|v| !v.is_null()) {
             policy = Some(
                 value
                     .as_str()

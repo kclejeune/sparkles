@@ -7,6 +7,7 @@
   import type { PrefixMap } from '$lib/rdf';
   import { poll, type PollRetry } from '$lib/poll';
   import { taskActive, taskFeed } from '$lib/tasks.svelte';
+  import { validImportLimit } from '$lib/reasoning-ux';
   import InferenceSettings from './InferenceSettings.svelte';
   import DiagnosticsPanel from './DiagnosticsPanel.svelte';
   import Icon from './Icon.svelte';
@@ -284,7 +285,11 @@
       <span class="spacer"></span>
       <button
         class="btn primary"
-        disabled={busy || readOnly || inputs?.invalid || (profile === 'rules' && !rules.trim())}
+        disabled={busy ||
+          readOnly ||
+          inputs?.invalid ||
+          (inputs && !validImportLimit(inputs.maxImports)) ||
+          (profile === 'rules' && !rules.trim())}
         onclick={() => onstart('Reasoning', () => api.reason(target, profile, rules, inputs))}
       >
         <Icon name="wand" size={14} /> Materialize inferences

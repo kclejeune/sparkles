@@ -34,7 +34,7 @@ fn reasoning(put: &mut dyn FnMut(&str, J)) {
         "imports": imports(),
         "locationMapping": location_mapping(),
         "skipImports": strings() => "Import IRIs excluded before mapping, watching or fetching.",
-        "maxImports": int_range(0, 1000).default_val(100) => "Maximum distinct imports to follow.",
+        "maxImports": int_range(0, 1000) => "Maximum distinct imports to follow. Defaults to 100.",
         "ontPolicy": string() => "Inline Jena ontology document policy in RDF/XML or Turtle.",
         "refreshImports": boolean() => "Load again the imports that earlier runs fetched.",
         "threads": int1() => "Threads the run evaluates rules on, at most those of the server's reasoning pool.",

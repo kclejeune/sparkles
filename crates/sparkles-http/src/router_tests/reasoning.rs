@@ -2928,7 +2928,11 @@ async fn ontology_policy_resolves_imports_and_keeps_skips_on_rerun() {
         [] dm:publicURI <http://ex.org/onto> ; dm:altURL <http://ex.org/mapped> .
         [] dm:processImports true ; dm:cacheModels false ."
     });
-    for payload in [body, serde_json::json!({"rerun":true})] {
+    for payload in [
+        body.clone(),
+        serde_json::json!({"rerun":true, "ontPolicy":body["ontPolicy"]}),
+        serde_json::json!({"rerun":true, "ontPolicy":null}),
+    ] {
         let r = post_json(&app, "/$/reason/t", &payload.to_string()).await;
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
         wait_tasks(&st).await;
@@ -2940,7 +2944,11 @@ async fn ontology_policy_resolves_imports_and_keeps_skips_on_rerun() {
             serde_json::json!(["default", "http://ex.org/mapped"]),
             "{s}"
         );
-        assert!(s["warnings"].to_string().contains("cacheModels"), "{s}");
+        assert_eq!(
+            s["warnings"].to_string().matches("cacheModels").count(),
+            1,
+            "{s}"
+        );
         assert_eq!(b_instances(&app, "t").await.0, ["http://ex.org/x"]);
     }
     update(&app, "t", "INSERT DATA { GRAPH ex:skip { ex:y a ex:C } }").await;

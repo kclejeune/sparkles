@@ -398,14 +398,20 @@ pub(super) async fn gsp_on(
                             Versions::Current
                         },
                     };
-                    // The schema graph is also an input to this export.
-                    let schema_graph = match opts.rdfs.as_deref().map(|r| &r.source) {
-                        Some(sparkles::sparql::rdfs::SchemaSource::Graph(name)) => name
+                    // A graph-backed schema is an export input. Use it only when
+                    // it belongs to the caller's view and include it in coverage.
+                    let mut schema_graph = None;
+                    if let Some(sparkles::sparql::rdfs::SchemaSource::Graph(name)) =
+                        opts.rdfs.as_deref().map(|r| &r.source)
+                    {
+                        schema_graph = name
                             .as_deref()
                             .map_or(Some(Id::DEFAULT_GRAPH), |iri| snap.lookup_iri(iri))
-                            .filter(|&g| view.as_ref().is_none_or(|v| v.readable_id(&snap, g))),
-                        _ => None,
-                    };
+                            .filter(|&g| view.as_ref().is_none_or(|v| v.readable_id(&snap, g)));
+                        if schema_graph.is_none() {
+                            opts.rdfs = None;
+                        }
+                    }
                     let mut graphs = Vec::new();
                     let selected = match what {
                         Export::Graph(target) => {

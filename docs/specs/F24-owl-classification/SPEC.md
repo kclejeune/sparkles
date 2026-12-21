@@ -85,7 +85,7 @@ selects native or external classification at the displayed commit. External
 runs return a taxonomy without publishing it. A functional or JSON axiom
 can request one checked native support. The semantic diff displays the
 classifier's verdict for each changed axiom and flags incomplete hierarchy
-comparisons. The external adapter round trip passed on Wally with Konclude
+comparisons. The external adapter round trip passed on Linux with Konclude
 0.7.0 build 1138 and Bubblewrap. A temporary adapter translated functional
 syntax input and the classified OWL/XML hierarchy. The HTTP test checked
 consistency, the Professor to Person relationship and a write receipt for

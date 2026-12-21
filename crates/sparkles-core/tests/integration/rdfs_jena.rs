@@ -333,3 +333,73 @@ fn symmetric_description_includes_incoming_superproperties_and_derived_instances
         );
     }
 }
+
+#[test]
+fn virtual_path_tables_respect_planning_memory() {
+    let store = store();
+    for (path, predicate) in [
+        ("a+", oxrdf::vocab::rdfs::SUB_CLASS_OF),
+        ("(!ex:ignored)+", oxrdf::vocab::rdfs::SUB_PROPERTY_OF),
+    ] {
+        let q = format!("{PREFIXES} SELECT * {{ ?x {path} ?y }}");
+        let mut schema = vec![oxrdf::Triple::new(
+            oxrdf::NamedNode::new_unchecked("urn:C"),
+            oxrdf::vocab::rdfs::SUB_CLASS_OF,
+            oxrdf::NamedNode::new_unchecked("urn:D"),
+        )];
+        let run = |schema: &[oxrdf::Triple]| {
+            query(
+                store.snapshot(),
+                &q,
+                &QueryOptions {
+                    rdfs: Some(Arc::new(RdfsOnRead::fixed(RdfsSchema::from_triples(
+                        schema,
+                    )))),
+                    max_memory_bytes: Some(512 * 1024),
+                    ..Default::default()
+                },
+            )
+        };
+        run(&schema).unwrap();
+        schema.extend((0..4096).map(|i| {
+            oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked(format!("urn:child:{i}")),
+                predicate,
+                oxrdf::NamedNode::new_unchecked("urn:parent"),
+            )
+        }));
+        assert!(
+            matches!(run(&schema), Err(sparkles_core::Error::BudgetExceeded(b))
+            if b.kind == sparkles_core::BudgetKind::Memory),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn describe_range_ignores_unrelated_incoming_edges_under_the_row_limit() {
+    let store = store();
+    let mut data = String::from("<urn:owner> <http://example.org/owns> <urn:hub> .\n");
+    for i in 0..200 {
+        data.push_str(&format!("<urn:s{i}> <urn:unrelated> <urn:hub> .\n"));
+    }
+    store
+        .load(&[Source::from_bytes(
+            data.into_bytes(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let opts = QueryOptions {
+        rdfs: Some(Arc::new(RdfsOnRead::fixed(schema("full")))),
+        max_rows: Some(20),
+        ..Default::default()
+    };
+    let result = query(store.snapshot(), "DESCRIBE <urn:hub>", &opts).unwrap();
+    assert!(
+        result
+            .triples()
+            .iter()
+            .any(|t| t.object.to_string() == "<http://example.org/Pet>")
+    );
+}

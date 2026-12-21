@@ -3390,12 +3390,12 @@ impl<'a> Planner<'a> {
         if self.ctx.rdfs.is_some()
             && matches!(path, PP::NegatedPropertySet(_) | PP::NamedNode(_))
             && let (PT::V(a), PT::V(b)) = (s, o)
-            && let Some(edge) = super::rdfs::virtual_link(
+            && let Some((edge, _charge)) = super::rdfs::virtual_link(
                 self.ctx,
                 path,
                 oxrdf::Variable::new_unchecked(self.ctx.var_name(a)),
                 oxrdf::Variable::new_unchecked(self.ctx.var_name(b)),
-            )
+            )?
         {
             items.push(Item::Node(self.plan(&edge, g, Vec::new())?))?;
             return Ok(());

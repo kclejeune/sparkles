@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import * as api from '$lib/api';
+  import { editableReasonInputs, validImportLimit } from '$lib/reasoning-ux';
   let {
     target,
     graphs,
@@ -80,15 +81,10 @@
     void readSchema();
   });
   onDestroy(() => ctl.abort());
+  let skipped = $state('');
   function configure(enabled: boolean) {
-    inputs = enabled
-      ? {
-          dataGraphs: status?.inputs?.dataGraphs ?? ['default'],
-          ontologyGraphs: status?.inputs?.ontologyGraphs ?? [],
-          imports: status?.inputs?.imports ?? 'dataset',
-          locationMapping: status?.inputs?.locationMapping,
-        }
-      : undefined;
+    inputs = enabled ? editableReasonInputs(status?.inputs) : undefined;
+    skipped = inputs?.skipImports?.join('\n') ?? '';
     mapping = inputs?.locationMapping ? JSON.stringify(inputs.locationMapping, null, 2) : '';
     mappingError = '';
   }
@@ -144,6 +140,34 @@
             value="fetch">Fetch</option
           ></select
         ></label
+      >
+      <label
+        >Maximum imports<input
+          class="input"
+          type="number"
+          required
+          min="0"
+          max="1000"
+          step="1"
+          bind:value={inputs.maxImports}
+        /></label
+      >
+      {#if !validImportLimit(inputs.maxImports)}
+        <p role="alert">Enter a whole number from 0 to 1000.</p>
+      {/if}
+      <label
+        >Skip imports (one IRI per line)<textarea
+          class="input mono"
+          rows="3"
+          value={skipped}
+          oninput={(e) => {
+            skipped = e.currentTarget.value;
+            if (inputs)
+              inputs.skipImports = skipped
+                .split('\n')
+                .map((iri) => iri.trim())
+                .filter(Boolean);
+          }}></textarea></label
       >
       <label
         >Location mapping file (JSON)<input

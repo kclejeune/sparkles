@@ -166,6 +166,29 @@ test('Similar hands slash to its active search field', async ({ page }) => {
 
 test('inference settings submit a schema graph and bounded import choices', async ({ page }) => {
   let enabled = false;
+  await page.route('**/$/reason/uni', (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    return route.fulfill({
+      json: {
+        profile: 'rdfs',
+        inferred: 0,
+        head: 1,
+        commit: 1,
+        stale: false,
+        commitsSince: 0,
+        at: '2026-01-01T00:00:00Z',
+        auto: { enabled: false },
+        warnings: [],
+        inputs: {
+          dataGraphs: ['default'],
+          ontologyGraphs: [],
+          imports: 'dataset',
+          skipImports: ['urn:private'],
+          maxImports: 0,
+        },
+      },
+    });
+  });
   await page.route('**/$/rdfs/uni', (route) => {
     if (route.request().method() === 'PUT') {
       expect(route.request().postDataJSON()).toEqual({ graph: 'default' });
@@ -193,6 +216,14 @@ test('inference settings submit a schema graph and bounded import choices', asyn
   await page.getByRole('combobox', { name: 'Imports', exact: true }).selectOption('none');
   const mapping = page.getByLabel('Location mappings', { exact: true });
   const run = page.getByRole('button', { name: 'Materialize inferences' });
+  const limit = page.getByLabel('Maximum imports');
+  const skip = page.getByLabel('Skip imports');
+  await expect(limit).toHaveValue('0');
+  await expect(skip).toHaveValue('urn:private');
+  await limit.fill('1001');
+  await expect(run).toBeDisabled();
+  await limit.fill('7');
+  await skip.fill('urn:private\n  urn:other  \n');
   await mapping.fill('{');
   await expect(run).toBeDisabled();
   await mapping.fill('[]');
@@ -202,6 +233,8 @@ test('inference settings submit a schema graph and bounded import choices', asyn
   await run.click();
   expect((await sent).postDataJSON()).toMatchObject({
     imports: 'none',
+    skipImports: ['urn:private', 'urn:other'],
+    maxImports: 7,
     locationMapping: [],
     dataGraphs: ['default'],
     ontologyGraphs: [],

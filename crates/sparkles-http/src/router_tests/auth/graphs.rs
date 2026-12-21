@@ -1460,27 +1460,32 @@ async fn rdfs_graph_reads_never_derive_from_a_hidden_data_graph() {
         .unwrap();
     let q = "SELECT ?g { GRAPH ?g { ?x a+ <urn:Pet> } }";
     assert_eq!(column(&s.app, "gra", q).await.unwrap(), ["http://ex/a/1"]);
-    for (path, accept) in [
-        ("/graphs/data", "application/n-quads"),
-        (
-            "/graphs/get?graph=http%3A%2F%2Fex%2Fa%2F1",
-            "application/n-triples",
-        ),
-        (
-            "/graphs/sparql?query=DESCRIBE%20%3Curn%3Avisible%3E%20%3Curn%3Asecret%3E",
-            "application/n-triples",
-        ),
+    let graph = "/graphs/get?graph=http%3A%2F%2Fex%2Fa%2F1";
+    let describe = "/graphs/sparql?query=DESCRIBE%20%3Curn%3Avisible%3E%20%3Curn%3Asecret%3E";
+    // SPARQL uses the dataset schema. A graph export also requires
+    // permission to read that schema, here held only by grad.
+    for (path, accept, user, inferred) in [
+        ("/graphs/data", "application/n-quads", "gra", false),
+        (graph, "application/n-triples", "gra", false),
+        (graph, "application/n-triples", "grad", true),
+        (describe, "application/n-triples", "gra", true),
     ] {
         let r = call(
             &s.app,
             "GET",
             path,
-            &[("authorization", &b("gra")), ("accept", accept)],
+            &[("authorization", &b(user)), ("accept", accept)],
             "",
         )
         .await;
         assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
-        assert!(r.text().contains("<urn:Pet>"), "{path}: {}", r.text());
+        assert!(r.text().contains("<urn:visible>"), "{path}: {}", r.text());
+        assert_eq!(
+            r.text().contains("<urn:Pet>"),
+            inferred,
+            "{user} {path}: {}",
+            r.text()
+        );
         assert!(!r.text().contains("secret"), "{path}: {}", r.text());
         assert!(!r.text().contains("range>"), "{path}: {}", r.text());
     }

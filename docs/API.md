@@ -11007,13 +11007,15 @@ and inverses that contain `rdf:type` or a negated property set are split into tr
 patterns. Inside `*`, `+` and `?`, type links include superclass, domain and
 range consequences. Negated sets exclude predicates after expansion. The path
 operator can retain the resulting edges within the query budget. Graph Store
-reads close each selected graph separately. DESCRIBE keeps the source graph
+reads close each selected graph separately. A graph-backed schema contributes
+only when the caller can read it. The export licence check covers that graph
+as well as the selected data. DESCRIBE keeps the source graph
 of each supporting triple. The request parameter `rdfs=false` disables the
 rewrite for SPARQL and Graph Store reads. The reasoner,
 schema reports, SHACL and ShEx read stored triples. Updates write to the stored graphs,
 as in Jena. Schema terms that are blank nodes cannot be constants of the rewritten query,
-so they are left out and counted in `skipped`. Everyone who may query the dataset sees
-the consequences of the schema, whatever graphs they may read.
+so they are left out and counted in `skipped`. SPARQL queries see the consequences of the schema
+even when the caller cannot read the schema graph.
 
 A property that the application registered as a property function
 ([USAGE.md](USAGE.md#registered-property-functions)) is a call, so the rewrite never

@@ -42,7 +42,7 @@ mod explain;
 pub use explain::{AssertedResolver, SchemaLeaves, WorkspaceResolver};
 
 use super::cache::{Atom, Footprint, Graphs, Pin};
-use super::ctx::Ctx;
+use super::ctx::{Charge, Ctx};
 use crate::error::Result;
 use crate::id::Id;
 use crate::index::Perm;
@@ -157,7 +157,7 @@ impl RdfsSchema {
             (&self.range, rdfs::RANGE),
         ] {
             for [a, b] in pairs(m) {
-                out.push(Triple::new(a, p.into_owned(), b));
+                out.push(Triple::new(a.clone(), p.into_owned(), b.clone()));
             }
         }
         out
@@ -201,6 +201,7 @@ impl RdfsSchema {
 
     /// The classes a domain or range set gives a resource: the classes and their
     /// superclasses.
+    #[cfg(test)]
     fn closed(&self, classes: &Set) -> Set {
         classes
             .iter()
@@ -208,22 +209,10 @@ impl RdfsSchema {
             .cloned()
             .collect()
     }
-
-    /// (class, strict superclass) pairs.
-    fn class_pairs(&self) -> Vec<[NamedNode; 2]> {
-        pairs(&self.sup_class)
-    }
-
-    /// (property, strict superproperty) pairs.
-    fn property_pairs(&self) -> Vec<[NamedNode; 2]> {
-        pairs(&self.sup_prop)
-    }
 }
 
-fn pairs(m: &Map) -> Vec<[NamedNode; 2]> {
-    m.iter()
-        .flat_map(|(a, bs)| bs.iter().map(move |b| [a.clone(), b.clone()]))
-        .collect()
+fn pairs(m: &Map) -> impl Iterator<Item = [&NamedNode; 2]> {
+    m.iter().flat_map(|(a, bs)| bs.iter().map(move |b| [a, b]))
 }
 
 /// The transitive closure of direct edges `a → b` as (strict successors, strict
@@ -952,23 +941,36 @@ pub(super) fn virtual_type(ctx: &Ctx, n: &NamedNode) -> bool {
             .is_none_or(|r| r.property(n.as_str()).is_none())
 }
 
-pub(super) fn virtual_link(
-    ctx: &Ctx,
+pub(super) fn virtual_link<'a>(
+    ctx: &'a Ctx,
     path: &PropertyPathExpression,
     a: Variable,
     b: Variable,
-) -> Option<GraphPattern> {
-    let schema = ctx.rdfs.as_deref().filter(|s| !s.is_empty())?;
+) -> Result<Option<(GraphPattern, Charge<'a>)>> {
+    let Some(schema) = ctx.rdfs.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
     if let PropertyPathExpression::NamedNode(n) = path
         && !virtual_type(ctx, n)
     {
-        return None;
+        return Ok(None);
+    }
+    // Keep the rewrite charged until the planner has consumed the algebra.
+    let charge = ctx.charge(1024)?;
+    let admit = |bytes: usize| {
+        ctx.check()?;
+        charge.add(bytes as u64)
+    };
+    let mut used_vars = HashSet::new();
+    for name in ctx.var_names.read().iter() {
+        admit(96 + name.len())?;
+        used_vars.insert(name.clone());
     }
     let rw = Rewriter {
         s: schema,
         n: Cell::new(0),
         calls: ctx.extensions.as_deref(),
-        used_vars: ctx.var_names.read().iter().cloned().collect(),
+        used_vars,
     };
     let s = TermPattern::Variable(a.clone());
     let o = TermPattern::Variable(b.clone());
@@ -978,33 +980,35 @@ pub(super) fn virtual_link(
             variables,
         }),
     };
-    match path {
+    let edge = match path {
         PropertyPathExpression::NamedNode(_) => {
-            Some(distinct(rw.types(&s, &o, true, true, false), vec![a, b]))
+            distinct(rw.types(&s, &o, true, true, false, &admit)?, vec![a, b])
         }
         PropertyPathExpression::NegatedPropertySet(excluded) => {
             let p = rw.fresh();
             let edges = distinct(
-                rw.any_predicate(&s, &p, &o, true),
+                rw.any_predicate(&s, &p, &o, true, &admit)?,
                 vec![a.clone(), p.clone(), b.clone()],
             );
-            Some(GraphPattern::Project {
+            let mut exclusions = Vec::new();
+            for n in excluded {
+                admit(2 * size_of::<Expression>() + n.as_str().len())?;
+                exclusions.push(Expression::NamedNode(n.clone()));
+            }
+            GraphPattern::Project {
                 inner: Box::new(GraphPattern::Filter {
                     expr: Expression::Not(Box::new(Expression::In(
                         Box::new(Expression::Variable(p)),
-                        excluded
-                            .iter()
-                            .cloned()
-                            .map(Expression::NamedNode)
-                            .collect(),
+                        exclusions,
                     ))),
                     inner: Box::new(edges),
                 }),
                 variables: vec![a, b],
-            })
+            }
         }
-        _ => None,
-    }
+        _ => return Ok(None),
+    };
+    Ok(Some((edge, charge)))
 }
 
 impl RdfsSchema {
@@ -1144,8 +1148,18 @@ impl RdfsSchema {
         Ok(())
     }
 
-    pub(super) fn has_ranges(&self) -> bool {
-        !self.range.is_empty()
+    pub(super) fn describe_ranges(
+        &self,
+        ctx: &Ctx,
+        mut visit: impl FnMut(Id) -> Result<()>,
+    ) -> Result<()> {
+        for p in self.range.keys() {
+            ctx.check()?;
+            if let Some(id) = ctx.snap.lookup_iri(p.as_str()) {
+                visit(id)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1237,13 +1251,6 @@ impl Rewriter<'_> {
     fn has_subproperties(&self, p: &NamedNode) -> bool {
         RdfsSchema::get(&self.s.sub_prop, p.as_ref())
             .is_some_and(|subs| subs.iter().any(|q| !self.call(q)))
-    }
-
-    /// The pairs of a property and a superproperty, without registered properties.
-    fn property_pairs(&self) -> Vec<[NamedNode; 2]> {
-        let mut pairs = self.s.property_pairs();
-        pairs.retain(|[a, b]| !self.call(a) && !self.call(b));
-        pairs
     }
 
     fn fresh(&self) -> Variable {
@@ -1599,11 +1606,10 @@ impl Rewriter<'_> {
         let o = distinct(o);
         let branches = match &p {
             NamedNodePattern::NamedNode(pn) if pn.as_ref() == TYPE => {
-                let b = if is_var(&s) && is_var(&o) {
-                    self.types(&s, &o, true, false, true)
-                } else {
-                    self.types(&s, &o, true, true, false)
-                };
+                let both = is_var(&s) && is_var(&o);
+                let b = self
+                    .types(&s, &o, true, !both, both, &|_| Ok(()))
+                    .expect("unlimited rewrite");
                 if b.len() == 1 && matches!(&b[0], GraphPattern::Bgp { .. }) {
                     return None;
                 }
@@ -1643,7 +1649,9 @@ impl Rewriter<'_> {
                 }
             }
             NamedNodePattern::Variable(pv) => {
-                let b = self.any_predicate(&s, pv, &o, !is_var(&s));
+                let b = self
+                    .any_predicate(&s, pv, &o, !is_var(&s), &|_| Ok(()))
+                    .expect("unlimited rewrite");
                 if b.len() == 1 && matches!(&b[0], GraphPattern::Bgp { .. }) {
                     return None;
                 }
@@ -1672,7 +1680,8 @@ impl Rewriter<'_> {
         stored: bool,
         literal_range: bool,
         subproperties: bool,
-    ) -> Vec<GraphPattern> {
+        admit: &dyn Fn(usize) -> Result<()>,
+    ) -> Result<Vec<GraphPattern>> {
         let ty = TYPE.into_owned();
         let mut b = Vec::new();
         let merged_stored = stored
@@ -1683,7 +1692,7 @@ impl Rewriter<'_> {
             b.push(tp(s, &ty, o));
         }
         if self.s.only_properties() {
-            return b;
+            return Ok(b);
         }
         // superclasses of stored types
         match o {
@@ -1711,19 +1720,31 @@ impl Rewriter<'_> {
             },
             TermPattern::Variable(_) => {
                 let c = TermPattern::Variable(self.fresh());
-                let rows = self.s.class_pairs();
-                if let Some(g) =
-                    with_table(tp(s, &ty, &c), &[&c, o], rows.into_iter().map(Vec::from))
+                if let Table::Values(v) =
+                    schema_table([&c, o], pairs(&self.s.sup_class), |_| true, admit)?
                 {
-                    b.push(g);
+                    b.push(join(tp(s, &ty, &c), v));
                 }
             }
             _ => {}
         }
+        let classes_for = |p: &NamedNode, classes: &Set| {
+            admit(0)?;
+            if self.call(p) {
+                return Ok(Table::Empty);
+            }
+            // The triple pattern, fresh variable and surrounding union branch.
+            admit(1024 + p.as_str().len())?;
+            schema_table(
+                [o],
+                classes.iter().flat_map(|c| self.s.sup_inc(c)).map(|c| [c]),
+                |_| true,
+                admit,
+            )
+        };
         // domains: s p ?y
-        for (p, classes) in self.s.domain.iter().filter(|(p, _)| !self.call(p)) {
-            let k = self.s.closed(classes);
-            match table(&[o], k.into_iter().map(|c| vec![c])) {
+        for (p, classes) in &self.s.domain {
+            match classes_for(p, classes)? {
                 Table::Empty => {}
                 Table::Unit => {
                     let y = TermPattern::Variable(self.fresh());
@@ -1738,9 +1759,8 @@ impl Rewriter<'_> {
         // ranges: ?y p s
         let literal_s = matches!(s, TermPattern::Literal(_));
         if literal_range || !literal_s {
-            for (p, classes) in self.s.range.iter().filter(|(p, _)| !self.call(p)) {
-                let k = self.s.closed(classes);
-                let tab = table(&[o], k.into_iter().map(|c| vec![c]));
+            for (p, classes) in &self.s.range {
+                let tab = classes_for(p, classes)?;
                 if matches!(tab, Table::Empty) {
                     continue;
                 }
@@ -1769,7 +1789,7 @@ impl Rewriter<'_> {
                 }
             }
         }
-        b
+        Ok(b)
     }
 
     /// Answers of `s ?p o`, by Jena's shapes: a constant subject, a constant object, or
@@ -1780,7 +1800,8 @@ impl Rewriter<'_> {
         pv: &Variable,
         o: &TermPattern,
         subject_bound: bool,
-    ) -> Vec<GraphPattern> {
+        admit: &dyn Fn(usize) -> Result<()>,
+    ) -> Result<Vec<GraphPattern>> {
         let p = TermPattern::Variable(pv.clone());
         let mut b = vec![GraphPattern::Bgp {
             patterns: vec![TriplePattern {
@@ -1800,13 +1821,13 @@ impl Rewriter<'_> {
                     object: o.clone(),
                 }],
             };
-            let rows = self.property_pairs();
-            if let Some(g) = with_table(
-                pat,
-                &[&TermPattern::Variable(q), &p],
-                rows.into_iter().map(Vec::from),
-            ) {
-                b.push(g);
+            if let Table::Values(v) = schema_table(
+                [&TermPattern::Variable(q), &p],
+                pairs(&self.s.sup_prop),
+                |[a, b]| !self.call(a) && !self.call(b),
+                admit,
+            )? {
+                b.push(join(pat, v));
             }
         }
         // derived types, under rdf:type (and, unless the subject is a constant, its
@@ -1822,7 +1843,7 @@ impl Rewriter<'_> {
         let types = if self.call(&TYPE.into_owned()) {
             Vec::new()
         } else {
-            self.types(s, o, false, literal_range, subproperties)
+            self.types(s, o, false, literal_range, subproperties, admit)?
         };
         let mut preds = vec![TYPE.into_owned()];
         if !subject_bound {
@@ -1835,6 +1856,7 @@ impl Rewriter<'_> {
             );
         }
         for t in types {
+            admit(256)?;
             let g = if preds.len() == 1 {
                 GraphPattern::Extend {
                     inner: Box::new(t),
@@ -1849,7 +1871,7 @@ impl Rewriter<'_> {
             };
             b.push(g);
         }
-        b
+        Ok(b)
     }
 
     /// Whether a path's answers can change: at the top (`top`), through its links and
@@ -2450,6 +2472,54 @@ fn with_table(
         Table::Unit => Some(pattern),
         Table::Values(v) => Some(join(pattern, v)),
     }
+}
+
+/// Consume schema rows by reference. The virtual link has distinct variable
+/// columns, so deduplicate borrowed rows before cloning terms into VALUES.
+/// The ordinary rewrite can also have constants, which need table's unification.
+fn schema_table<'a, const N: usize>(
+    cols: [&TermPattern; N],
+    rows: impl Iterator<Item = [&'a NamedNode; N]>,
+    keep: impl Fn([&NamedNode; N]) -> bool,
+    admit: &dyn Fn(usize) -> Result<()>,
+) -> Result<Table> {
+    let mut variables = Vec::new();
+    for col in cols {
+        let TermPattern::Variable(v) = col else {
+            return Ok(table(
+                &cols,
+                rows.filter(|r| keep(*r))
+                    .map(|row| row.into_iter().cloned().collect()),
+            ));
+        };
+        variables.push(v.clone());
+    }
+    let mut unique = BTreeSet::new();
+    for row in rows {
+        admit(0)?;
+        if keep(row) && !unique.contains(&row) {
+            // B-tree storage plus the binding vector and its cells. Both
+            // collections coexist while the sorted rows are converted.
+            admit(96 + size_of::<Vec<Option<GroundTerm>>>() + N * size_of::<Option<GroundTerm>>())?;
+            unique.insert(row);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(Table::Empty);
+    }
+    let mut bindings = Vec::with_capacity(unique.len());
+    for row in unique {
+        admit(row.iter().map(|n| n.as_str().len()).sum())?;
+        bindings.push(
+            row.into_iter()
+                .map(|n| Some(GroundTerm::NamedNode(n.clone())))
+                .collect(),
+        );
+    }
+    Ok(Table::Values(GraphPattern::Values {
+        variables,
+        bindings,
+    }))
 }
 
 fn table(cols: &[&TermPattern], rows: impl Iterator<Item = Vec<NamedNode>>) -> Table {

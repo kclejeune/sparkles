@@ -3657,25 +3657,15 @@ impl Ontologies {
                     }
                 }
             }
-            // Only these exact graph names count toward the comparison budget.
-            // An asterisk in an imported graph IRI is a literal here.
-            use crate::access::{GraphAccess, GraphRule, Graphs};
-            let mut rule = GraphRule::default();
-            for g in &covered {
-                match g {
-                    GraphRef::Default => rule.default_graph = true,
-                    GraphRef::Named(iri) => rule.iris.push(iri.clone()),
-                }
-            }
-            rule.iris.sort_unstable();
-            let selection = GraphAccess::graphs(Graphs::Only(rule), Graphs::none());
             comparison_memory =
                 std::cell::RefCell::new(crate::reasoning::memory::Memory::query(&opts));
             crate::store::Diff::between_views(
                 (&av, before_store.resolve(&At::Commit(a.commit))?),
                 (&bv, store.resolve(&At::Commit(b.commit))?),
+                covered.iter().map(graph_name),
                 &crate::store::DiffOptions {
-                    graphs: Some(Arc::new(selection)),
+                    // Each snapshot already carries its own triple protections.
+                    graphs: None,
                     ..diff_opts
                 },
                 &|bytes| comparison_memory.borrow_mut().grow(bytes),

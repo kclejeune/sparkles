@@ -4798,3 +4798,43 @@ fn diffs_across_branches_require_both_policies_even_for_a_one_sided_import() {
             .is_err()
     );
 }
+
+#[test]
+fn diffs_across_branches_admit_only_the_selected_graphs() {
+    let (_dir, ds) = on_disk("GRAPH :first { :A a owl:Class } GRAPH :second { :B a owl:Class }");
+    ds.create_branch("draft", &Default::default()).unwrap();
+    let draft = ds.branch("draft").unwrap();
+    let unrelated: String = (0..5000).map(|i| format!(":s{i} :p :o . ")).collect();
+    ds.update(&format!(
+        "{PREFIXES} INSERT DATA {{ GRAPH :hidden {{ {unrelated} }} }}"
+    ))
+    .unwrap();
+    draft
+        .update(&format!(
+            "{PREFIXES} INSERT DATA {{ GRAPH :second {{ :Added a owl:Class }} }}"
+        ))
+        .unwrap();
+    let req = OntologyRequest {
+        graphs: vec![GraphRef::Named(ex("first")), GraphRef::Named(ex("second"))],
+        ..Default::default()
+    };
+    for graphs in [None, Some(only(&[&ex("first"), &ex("second")]))] {
+        let opts = QueryOptions {
+            graphs,
+            max_memory_bytes: Some(512 * 1024),
+            ..Default::default()
+        };
+        let diff = draft
+            .ontology()
+            .diff_from(
+                &req,
+                (&ds.ontology(), &At::Head, &opts),
+                &At::Head,
+                false,
+                &opts,
+            )
+            .unwrap();
+        assert!(rendered(&diff.added).iter().any(|a| a.contains("Added")));
+        assert!(diff.removed.is_empty());
+    }
+}

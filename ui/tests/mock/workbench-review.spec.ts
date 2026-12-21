@@ -342,3 +342,44 @@ test('refused previews retain their evidence and never allow apply', async ({ pa
   await expect(page.getByText(/Missing preferred label/)).toBeVisible();
   await expect(page.getByText('Apply refactoring')).toBeDisabled();
 });
+
+test('a live head update keeps both semantic diff revisions selected', async ({ page }) => {
+  let head = 20;
+  await page.route('**/$/ontology/uni?*', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), commit: head } });
+  });
+  await page.route('**/$/branches/uni', (route) =>
+    route.fulfill({
+      json: {
+        branches: [
+          { name: 'main', head },
+          { name: 'comparison', head: 42 },
+        ],
+      },
+    }),
+  );
+  let advance!: () => void;
+  const updated = new Promise<void>((resolve) => {
+    advance = resolve;
+  });
+  await page.route('**/uni/changes?*', async (route) => {
+    await updated;
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: 'event: commit\ndata: {"seq":21}\n\n',
+    });
+  });
+  await page.goto('/ui/workbench/ontology?ds=uni&tab=review');
+  await page.getByLabel('Review tool').selectOption('Semantic diff');
+  await page.getByLabel('From branch').selectOption('comparison');
+  await page.getByLabel('From commit').fill('17');
+  await page.getByLabel('To commit').fill('12');
+  head = 21;
+  advance();
+  await expect(page.getByLabel('To commit')).toHaveAttribute('max', '21');
+  await expect(page.getByLabel('From branch')).toHaveValue('comparison');
+  await expect(page.getByLabel('From commit')).toHaveValue('17');
+  await expect(page.getByLabel('To branch')).toHaveValue('main');
+  await expect(page.getByLabel('To commit')).toHaveValue('12');
+});

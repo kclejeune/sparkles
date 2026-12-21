@@ -27175,8 +27175,7 @@
             "type": "array"
           },
           "maxImports": {
-            "default": 100,
-            "description": "Maximum distinct imports to follow.",
+            "description": "Maximum distinct imports to follow. Defaults to 100.",
             "maximum": 1000,
             "minimum": 0,
             "type": "integer"

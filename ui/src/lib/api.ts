@@ -958,6 +958,8 @@ export type ReasonInputs = {
   ontologyGraphs: string[];
   imports: 'none' | 'dataset' | 'fetch';
   locationMapping?: unknown[];
+  skipImports?: string[];
+  maxImports?: number;
   invalid?: boolean;
 };
 export const reason = (ds: string, profile: ReasonProfile, rules?: string, inputs?: ReasonInputs) =>

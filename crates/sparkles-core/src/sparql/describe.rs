@@ -978,15 +978,16 @@ impl<'a> Describer<'a> {
             }
         }
         match it.dir {
-            Dir::Out if schema.has_ranges() => {
-                for [_, p, _, g] in self.quads(Perm::Osp, &[it.node.0])? {
+            Dir::Out => schema.describe_ranges(self.ctx, |p| {
+                for [_, _, _, g] in self.quads(Perm::Pos, &[p.0, it.node.0])? {
                     if visible(g) {
                         schema.describe_edge(self.ctx, p, it.node, true, |p, o| {
                             append(quads, [it.node, p, o, g])
                         })?;
                     }
                 }
-            }
+                Ok(())
+            })?,
             Dir::In => schema.describe_instances(self.ctx, it.node, |p, obj, range| {
                 let prefix = [p.0, obj.map_or(0, |id| id.0)];
                 let ty = self
@@ -1007,7 +1008,6 @@ impl<'a> Describer<'a> {
                 }
                 Ok(())
             })?,
-            _ => {}
         }
         Ok(())
     }

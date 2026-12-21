@@ -831,7 +831,8 @@ impl Inputs {
             Some(true) if self.imports != ImportMode::Fetch => self.imports = ImportMode::Dataset,
             _ => (),
         }
-        self.policy_warnings.extend(warnings);
+        warnings.extend(std::mem::take(&mut self.policy_warnings));
+        self.policy_warnings = warnings.into_iter().collect();
         Ok(())
     }
 

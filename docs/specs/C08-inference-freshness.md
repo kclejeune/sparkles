@@ -806,7 +806,9 @@ wrapped with the schema. It applies to SELECT, ASK, CONSTRUCT and DESCRIBE patte
 The path operator may hold these edges under the query budget.
 
 Graph Store reads and DESCRIBE include the consequences of visible data by
-default. The request parameter `rdfs=false` selects stored triples.
+default. Graph Store uses a schema graph only when the caller can read it
+and includes it in the export licence check. The request parameter
+`rdfs=false` selects stored triples.
 The reasoner, schema reports, SHACL and
 full-text search read stored triples. Updates write to the stored graphs, as in Jena.
 
@@ -821,8 +823,8 @@ subclass, subproperty, domain and range predicates to the same IDs and a bounded
 the delta finds no changed triple of those predicates in the graph. Such a state reuses
 the schema, as [Memory and caches](../USAGE.md#memory-and-caches) describes. Schema terms
 that are blank nodes cannot be constants of the rewritten query, so they are left out
-with a warning. Everyone who may query the dataset sees the
-consequences of the schema, whatever graphs they may read.
+with a warning. SPARQL queries see the consequences of the schema even when the
+caller cannot read the schema graph.
 
 **Testing.** Fixtures run the same queries over the same data and schema in Jena 6.2
 (`sparql --desc` with a `ja:DatasetRDFS` assembler) and in Sparkles, and compare the

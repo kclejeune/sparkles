@@ -62,8 +62,9 @@
     const abort = new AbortController();
     branches = [];
     fromBranch = toBranch = current.branch;
-    from = Math.max(0, commit - 1);
-    to = commit;
+    const initialHead = untrack(() => commit);
+    from = Math.max(0, initialHead - 1);
+    to = initialHead;
     void api.branches(current.name, abort.signal).then(
       (list) => {
         if (!abort.signal.aborted) branches = list.branches.filter((b) => !b.broken);

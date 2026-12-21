@@ -13071,11 +13071,8 @@ export interface components {
                 altPrefix: string;
                 prefix: string;
             })[];
-            /**
-             * @description Maximum distinct imports to follow.
-             * @default 100
-             */
-            maxImports: number;
+            /** @description Maximum distinct imports to follow. Defaults to 100. */
+            maxImports?: number;
             /** @description The derived triples the run may produce before it fails, at most the server's `--reason-max-inferred`, which is also the default. */
             maxInferred?: number;
             /** @description Inline Jena ontology document policy in RDF/XML or Turtle. */
