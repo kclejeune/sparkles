@@ -257,7 +257,7 @@ cover the inference settings exposed by the server.
 | **F4** | Workbench and Browse share ranked entity search and branch grants. Remaining work covers [quiet Intel startup and preview measurements](benchmarks/recovery/README.md#quiet-intel-measurements) (`657`, `707`, `736`). | `ui/src/routes/workbench/`, `ui/src/routes/browse/`, `crates/sparkles-http/src/ontology/`, `crates/sparkles-owl/src/manchester/`, `crates/sparkles-owl/src/transform/` | `E9` | `CG-UI-WORKBENCH`, `CG-OWL-CLASSIFY` |
 | **F6** | Item `60` covers HTTP and CLI contracts, Rust and binding source checks and verbose build reports. Release comparisons depend on first publication in `F7`. | `crates/sparkles-server/src/`, `crates/sparkles-openapi/src/`, `scripts/` | `F1`, `F2`, `E2`, `E6` | `CG-HTTP-API`, `CG-CI-SCRIPTS` |
 | **F7** | Verify the seven server archives, image indexes and OCI chart on hosted runners and publish the first attested release (`59`). Verify public PyPI, Maven Central and npm installations on hosted runners (`58`). | `.github/workflows/`, `Dockerfile`, `deploy/`, `nix/`, `js/package.json`, `jvm/build.gradle.kts`, `crates/sparkles-py/` | `D9`, `E11`, `E12`, `F1`, `F6` | `CG-CI-SCRIPTS`, `CG-BINDINGS` |
-| **F8** | The [functional gate](benchmarks/recovery/README.md) covers catalog restore and Demos 2.1 and 2.4. Resolve standalone branch recovery with jobs enabled and qualify Cell 12 on quiet Intel hardware. | `testsuite/`, `scripts/`, `docs/benchmarks/` | `F7`, `E4`, `E10`, `E11`, `E12`, `F4` | `CG-RELEASE-GATE` |
+| **F8** | Rerun [catalog recovery and Demo 2.1](#catalog-recovery-check) on installed F7 releases after 58 and 59. Complete [Demo 2.4](#demo-24-public-health-outbreak-surveillance-wave-f-f8) and qualify Cell 12 and 657, 707 and 736 on quiet Intel hardware. | `testsuite/`, `scripts/`, `docs/benchmarks/` | `F7`, `E4`, `E10`, `E11`, `E12`, `F4` | `CG-RELEASE-GATE` |
 | **F9** | `742` and **v1 Docs & Release Refresh** — Refresh `docs/CAPABILITIES.md`, `docs/FEATURES.md`, `docs/ROADMAP.md`, `docs/ROADMAP-DETAILS.md`, `CHANGELOG.md`, `docs/BENCHMARKS.md`, feature guides, spec Outcomes and pinned UI screenshots (`742`). | `docs/`, `CHANGELOG.md`, `README.md` | `F8` | `CG-DOCS` |
 
 ### Wave G. Evidence-gated breadth and distributed operation
@@ -524,7 +524,7 @@ Use existing authorized F14 projections for engine Graphalytics runs (`F2`) and 
 pinned edge manifest for any post-release read-only property-graph comparison.
 Item 1334 owns the optional server export and Wave G property-graph integration.
 
-### Catalog recovery on installed artifacts
+### Catalog recovery check
 
 The [restore check](benchmarks/recovery/README.md#catalog-recovery) measures
 replay depth, recovery time, recovery point loss and elapsed time to authorized
@@ -532,10 +532,17 @@ reads and writes. It verifies pinned C25 evidence, paused C26 runs and delivery,
 text, spatial and vector indexes and changed grants. Each review branch has a
 standalone backup and an RDF Patch against its retained fork.
 
-F8 still needs a standalone branch restore when main already has job settings.
-The branch inherits those settings but has no control checkpoint. The
-`--capture-after-jobs` probe must restore that branch without copying main's
-external effects or weakening manifest validation.
+Standalone captures exclude main's jobs and control state. The local replay
+checks both capture orders and reconstructs named branches with fresh identities.
+[Whole-catalog branch recovery](specs/F09-branches-and-merges.md#branch-aware-backups)
+remains separate.
+
+After items 58 and 59 publish the F7 artifacts, rerun `restore.py` in both
+modes, `demo21.py` and `demo24.py` against the installed releases with the
+[functional driver](benchmarks/recovery/README.md#functional-replay).
+Item 452 also requires the remaining [Demo 2.4 checks](#demo-24-public-health-outbreak-surveillance-wave-f-f8).
+Run [Cell 12 embedded and server startup and items 657, 707 and 736](benchmarks/recovery/README.md#quiet-intel-measurements)
+on a quiet Intel host. Local smoke runs do not qualify these measurements.
 
 ### Demo 2.1 Agent Memory & Reviewed Ontology Evolution (Wave E, `E4`)
 
@@ -581,7 +588,14 @@ remain in Wave G.
 The [functional replay](benchmarks/recovery/README.md#application-replays) uses
 a small synthetic fixture. It checks the original reporting cutoff, reviewed
 definition changes and withdrawals. Demotion hides the maintained analysis.
-Reauthorization permits a fresh run at the same commit.
+A withdrawal while the analyst lacks permission invalidates the result.
+The scheduler reconciles it after reauthorization without a new submission.
+Automatic recomputation on a permission change alone remains open when the
+inputs stay current.
+
+The local replay uses a vocabulary fixture, application suppression and templated
+answers. The [F8 release gate](#catalog-recovery-check) still requires the full
+fixture, disclosure tests and incremental ELK comparison.
 
 Use synthetic Synthea FHIR case records and fictional county polygons alongside
 published aggregate counts and pinned MONDO or IDO. Replay a late correction and a case
@@ -1129,7 +1143,7 @@ spec sections.
 | 1244 | **Small costs of the closure operators in demand programs.** It holds one line per accepted small cost. On `forge`, `owl-rl` uncached demand `q6` of `5ef06e3f` was 2.5 to 3.6% slower than `5f3f69c2` in 29 of 30 rounds at about 1.6 s. On `forge`, `owl-rl` uncached demand `q5` of `5ef06e3f` was 4 to 8% slower than `5f3f69c2` in 27 of 30 rounds at about 35 ms. Count instructions for both queries, and if the sort of a session's exported facts causes the cost, sort only the tables that are cached or reused, by the next F23 Phase 2 change or Wave D reasoning integration (2026-12-31), whichever comes first. | [F23](specs/F23-reasoner-core/PLAN.md#phase-2-closure-operators-in-demand-programs-item-521s-first-half), [measurements](benchmarks/reasoning/RESULTS.md#query-time-closure-operators-on-owl2bench) | S |
 | 445 | **First-call cost of a Python file-object load.** A one-triple load from a file object in a new process measured 6.4 ms on atlas, against 2.7 ms for the previous binding's transaction. Find where the 4 ms go, such as the start of the signal watcher and of the request's thread, and remove the fixed cost. | [Loading results](benchmarks/loading/RESULTS.md#python-file-objects) | S |
 | 1 | **Benchmark refresh.** Qualify Cells 1, 2, 4, 5, 6 and [12](benchmarks/recovery/README.md#quiet-intel-measurements) on the post-`453` executor and regenerate the v1 tables. Remaining X06 batches and comparator reruns follow in Wave G. | [X06](specs/X06-benchmark-coverage.md), [F16](specs/F16-materialization-at-scale.md), [X08](specs/X08-disk-spill-and-server-memory.md#33-the-default-and-small-profiles) §3.3 | M |
-| 452 | **Benchmark coverage.** Qualify Cells 1, 2, 4, 5, 6 and 12 alongside the [application replays](benchmarks/recovery/README.md#application-replays). Other cells and demos follow in Wave G. | [X06](specs/X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream) | XL |
+| 452 | **Benchmark coverage.** Use X06 and X14 to qualify Cells 1, 2, 4, 5, 6 and 12, [Demo 2.1 and installed F7 recovery](#catalog-recovery-check) and [Demo 2.4](#demo-24-public-health-outbreak-surveillance-wave-f-f8). Other cells and demos follow in Wave G. | [X06](specs/X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream) | XL |
 | 791 | **An OWL 2 RL reference engine.** Konclude, HermiT and ELK do not materialize OWL 2 RL. Nemo, an open-source Rust Datalog engine, is the reference, with the OWL 2 RL/RDF rules written as a Nemo program, and its closures equal Sparkles' triple for triple on LUBM, OWL2Bench and the W3C OWL 2 RL test cases. `mise run bench:rl-reference` times full materialization on one and all threads, incremental insertion and deletion and peak memory. [Full materialization times and memory](benchmarks/reasoning/RESULTS.md#against-nemo) on a benchmark worker are published for LUBM(10), LUBM(100) and OWL2Bench(1) and (5) under the `owl-rl` and `rdfs` profiles, and Sparkles is ahead of Nemo on every row. The remaining work runs the same measurement on the benchmark host, adds OWL2Bench(2) to (4) and the incremental runs, and records each loss as its own item. | [X06](specs/X06-benchmark-coverage.md#owl-2-rl-reference-engine), [Reasoning methodology](benchmarks/reasoning/README.md#the-owl-2-rl-reference) | S |
 | 872 | **Incremental insertion at OWL2Bench 5.** An insertion of the benchmark's change at five universities takes 619 s against 84 s at four, about seven times as long for 1.7 times the data, close to Nemo's full run of 757 s and twelve times Sparkles' own full run on 20 threads, with the closure equal to Nemo's. Profile the insertion at scales 4 and 5 and find the step whose cost grows faster than the data. | [Reasoning](reasoning/README.md#reasoning-and-validation) | M |
 | 792 | **OWL 2 DL consistency and realization against Konclude.** The DL comparisons measure classification only. Add the consistency and realization tasks of the ORE 2015 DL sample against Konclude and HermiT, with the same answer check and timing as classification, now that item 692 takes Horn ontologies with individuals and once phases 6 and 7 of item 603 take the others. Konclude 0.7.0-1138 writes only `owl:Thing` for 1,817 individuals of `ore_ont_10929` that have an asserted class, and the converter of `konclude.py` rejects an input with anonymous individuals, so the comparison needs a rule for both. | [X06](specs/X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream), [F24](specs/F24-owl-classification/SPEC.md#outcome) | M |

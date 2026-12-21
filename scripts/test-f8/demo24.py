@@ -5,6 +5,7 @@ import hashlib
 import json
 import secrets
 import tempfile
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
@@ -84,7 +85,8 @@ def ingest(app, data, url, token, requests):
     }
     load = "/$/sources/cases/load"
     head = app.history("cases")["head"]
-    app.http("POST", load, recipe, expect=(403,))
+    refusal = app.http("POST", load, recipe, expect=(403,))
+    assert refusal["code"] == "license-unaccepted" and not requests
     app.http("POST", "/$/resources/surveillance/acceptance")
     refusal = app.http("POST", load, recipe, expect=(403,))
     assert refusal["code"] == "source-credential-required" and not requests
@@ -101,12 +103,23 @@ def ingest(app, data, url, token, requests):
     commit = app.history("cases")["head"]
     assert commit == head + 1
     manifest = app.http("GET", f"/$/sources/cases/manifests/{commit}")
-    assert (
-        sha in str(manifest) and token not in str(manifest) and token not in str(result)
-    )
+    check_manifest(app, manifest, url)
+    assert token not in str(manifest) and token not in str(result)
     assert result["manifest"] == manifest
     bearer.unlink()
     return commit, manifest
+
+
+def check_manifest(app, manifest, url):
+    assert manifest["datasetId"] == app.history("cases")["datasetId"]
+    pin = {"resource": "surveillance", "version": "1"}
+    (input_spec,) = manifest["recipe"]["inputs"]
+    assert input_spec["graph"] == GRAPH and input_spec["source"] == pin
+    (file,) = manifest["plan"]["files"]
+    body = source_bytes()
+    assert file["graph"] == GRAPH and file["source"] == pin
+    assert file["url"] == url and file["byteSize"] == len(body)
+    assert file["sha256"] == hashlib.sha256(body).hexdigest()
 
 
 def discovery(app):
@@ -135,6 +148,19 @@ def discovery(app):
         assert IDO in str(public) and "urn:Restricted" not in str(public), public
 
 
+def check_proposal(app, receipt, suffix):
+    rows = app.query(
+        "cases",
+        f"""SELECT ?proposal WHERE {{
+        GRAPH <urn:sparkles-vocabulary-locks:definition> {{
+          <{receipt["id"]}> <urn:sparkles:vocabularyLockProposal> ?proposal
+        }} }}""",
+        suffix,
+    )["results"]["bindings"]
+    (row,) = rows
+    assert json.loads(row["proposal"]["value"]) == receipt["proposal"]
+
+
 def reviewed_definition(app):
     resources = "/$/resources"
     app.http(
@@ -156,9 +182,22 @@ def reviewed_definition(app):
     main = "/$/branches/cases/main"
     app.http("PATCH", main, {"protected": True})
     app.http("POST", "/$/branches/cases", {"name": "review"})
-    proposal = app.http("POST", base + "2/lock/propose/cases?branch=review", lock)[
-        "proposal"
-    ]
+    proposed = app.http("POST", base + "2/lock/propose/cases?branch=review", lock)
+    proposal = proposed["proposal"]
+    assert (
+        proposed["branch"] == "review"
+        and proposed["graph"] == "urn:sparkles-vocabulary-locks:definition"
+    )
+    for field, diff, version in [("base", "removed", "1"), ("proposed", "added", "2")]:
+        root = proposal[field]["root"]
+        (ido,) = proposal[field]["imports"]
+        assert root["pin"] == {"resource": "definition", "version": version}
+        assert ido["pin"] == {"resource": "ido", "version": version}
+        assert proposal[diff] == [root, ido]
+    check_proposal(app, proposed, "?branch=review")
+    assert not app.query(
+        "cases", "ASK { GRAPH <urn:sparkles-vocabulary-locks:definition> { ?s ?p ?o } }"
+    )["boolean"]
     assert proposal["base"] == lock and proposal["proposed"] == app.http(
         "GET", base + "2/lock"
     )
@@ -188,6 +227,7 @@ def reviewed_definition(app):
         receipt["status"] == "merged"
         and receipt["commit"] == app.history("cases")["head"]
     )
+    check_proposal(app, proposed, "")
     app.http("PATCH", main, {"protected": False})
     classification = app.http(
         "POST",
@@ -279,7 +319,7 @@ def current(app, expected, last=None):
         int(row["n"]["value"]) == expected
         and int(row["c"]["value"]) == manifest["commit"]
     ), rows
-    return manifest["run"]
+    return manifest, int(row["n"]["value"])
 
 
 def reporting_day(app):
@@ -446,6 +486,12 @@ def publish(app, aggregates):
 
 def replay(app, source, token, requests):
     data = app.root / "catalog"
+    checked_counts = []
+
+    def observe(expected, previous=None):
+        manifest, count = current(app, expected, previous)
+        checked_counts.append(count)
+        return manifest
 
     def policy(level):
         app.grants(
@@ -479,12 +525,14 @@ def replay(app, source, token, requests):
         )
         app.compact("cases")
     with app.serve(data, *FLAGS):
-        assert app.http("GET", f"/$/sources/cases/manifests/{commit}") == manifest
+        retained = app.http("GET", f"/$/sources/cases/manifests/{commit}")
+        check_manifest(app, retained, source)
+        assert retained == manifest
         stored = "/$/queries/cases/incidence"
         app.http("PUT", stored, {"query": county_query(1)})
         rule = reporting_day(app)
         define_analysis(app)
-        first = current(app, 5)
+        first = observe(5)["run"]
         cutoff = app.history("cases")["head"]
         assert publish(app, counts(app, 1, (3, 2))) == "Alder 3"
         app.update(
@@ -492,16 +540,16 @@ def replay(app, source, token, requests):
             f"""DELETE WHERE {{ GRAPH <urn:cases> {{ <urn:case-3> <urn:point> ?p }} }};
             INSERT DATA {{ GRAPH <urn:cases> {{ <urn:case-3> <urn:point> "POINT (11 1)"^^<{WKT}> }} }}""",
         )
-        corrected = current(app, 5, first)
+        corrected = observe(5, first)["run"]
         assert publish(app, counts(app, 1, (2, 3))) == "Birch 3"
         reviewed_definition(app)
         app.http(
             "PUT", stored, {"query": county_query(2)}, headers={"If-Match": '"v1"'}
         )
-        revised = current(app, 6, corrected)
+        revised = observe(6, corrected)["run"]
         assert publish(app, counts(app, 2, (3, 3))) == "Alder 3, Birch 3"
         app.update("cases", "DELETE WHERE { GRAPH <urn:cases> { <urn:case-4> ?p ?o } }")
-        withdrawn = current(app, 5, revised)
+        withdrawn = observe(5, revised)["run"]
         assert publish(app, counts(app, 2, (3, 2))) == "Alder 3"
         check_cutoff(app, cutoff, *rule)
         counts(app, 1, (3, 2), cutoff)
@@ -510,19 +558,27 @@ def replay(app, source, token, requests):
         app.http("GET", RUN + "/" + withdrawn, user="analyst", expect=(404,))
         assert app.http("GET", RUN, user="analyst")["runs"] == []
         submit(app, "blocked", expect=(403, 404))
-        unchanged = app.history("cases")["head"]
+        # Invalidate the automatic target while its owner lacks authority.
+        # Leave two scheduler ticks for a faulty worker to publish.
+        app.update("cases", "DELETE WHERE { GRAPH <urn:cases> { <urn:case-5> ?p ?o } }")
+        invalidated = app.history("cases")["head"]
+        time.sleep(2.1)
+        assert app.http("GET", RUN, user="analyst")["runs"] == []
+    regrant_ms = time.time_ns() // 1_000_000
     policy("admin")
     with app.serve(data, *FLAGS):
-        submit(app, "regrant")
-        renewed = current(app, 5, withdrawn)
-        assert app.history("cases")["head"] == unchanged
-        app.update("cases", "DELETE WHERE { GRAPH <urn:cases> { <urn:case-5> ?p ?o } }")
-        current(app, 4, renewed)
+        # The first successor has to be evaluated after reauthorization.
+        # No new submission or RDF edit may help the reconciler.
+        renewed = observe(4, withdrawn)
+        assert renewed["evaluatedMs"] >= regrant_ms, renewed
+        assert renewed["commit"] == invalidated
         assert publish(app, counts(app, 2, (3, 1))) == "Alder 3"
-        assert app.http("GET", f"/$/sources/cases/manifests/{commit}") == manifest
+        retained = app.http("GET", f"/$/sources/cases/manifests/{commit}")
+        check_manifest(app, retained, source)
+        assert retained == manifest
     return {
         "demo": "2.4",
-        "checked_counts": [5, 5, 6, 5, 5, 4],
+        "checked_counts": checked_counts,
         "ranges": requests,
         "source_sha256": hashlib.sha256(source_bytes()).hexdigest(),
     }

@@ -15,6 +15,10 @@ from local import Installation, digest, receiver, until
 
 DATASETS = ("north", "south")
 BRANCH = "?branch=review"
+DELIVERIES = "/$/jobs/north/deliveries"
+BRANCH_CONTENTS = """SELECT ?s ?p ?o ?g WHERE {
+    { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } }
+} ORDER BY ?g ?s ?p ?o"""
 SEARCH = (
     (
         "text",
@@ -186,10 +190,12 @@ def paused(app, runs, before):
     for run in runs:
         assert app.http("GET", jobs + "/" + run)["state"] == "paused"
     app.http("POST", jobs + "/claim", {}, expect=(204,))
-    (event,) = app.http("GET", jobs + "/deliveries")
+    deliveries = app.http("GET", jobs + "/deliveries")
+    (event,) = deliveries
     assert event["state"] == "paused", event
     for field in ("id", "payloadDigest", "attempts"):
         assert event[field] == before[field], event
+    return len(deliveries)
 
 
 def verify_policy(app, ds):
@@ -221,6 +227,25 @@ def evidence(app, ds, seq, records):
     ]
 
 
+def branch_contents(app, ds, records):
+    rows = app.query(ds, BRANCH_CONTENTS, BRANCH)["results"]["bindings"]
+    assert any(
+        row["s"]["value"] == f"urn:{ds}" and row["p"]["value"] == "urn:label"
+        for row in rows
+    )
+    assert any(
+        row["s"]["value"] == "urn:review" and row["o"]["value"] == ds for row in rows
+    )
+    assert not any(row["s"]["value"] == "urn:phase" for row in rows)
+    for record in records:
+        assert any(
+            row["s"]["value"] == record["iri"]
+            and row.get("g", {}).get("value") == record["graph"]
+            for row in rows
+        )
+    return rows
+
+
 def capture_branches(app, source, repo, cuts):
     for ds, (seq, _, _) in cuts.items():
         app.cli(
@@ -238,6 +263,10 @@ def capture_branches(app, source, repo, cuts):
         manifest = json.loads(app.cli("backup", "show", ds, "--repo", repo, "--json"))
         assert manifest["commit"]["seq"] == seq + 1
         assert manifest["dataset"]["branch"]["name"] == "review"
+        assert not {"jobs.json", "control.bin"} & {
+            entry["path"] for entry in manifest["files"]
+        }
+        app.cli("backup", "verify", ds, "--repo", repo, "--level", "restore")
 
 
 def recover(app, endpoint, events, capture_after_jobs):
@@ -253,6 +282,7 @@ def recover(app, endpoint, events, capture_after_jobs):
     with app.serve(source, "--outbound-allow-private"):
         pins = {ds: seed(app, ds) for ds in DATASETS}
         cuts = {}
+        contents = {}
         minted = app.http(
             "POST",
             "/$/auth/tokens",
@@ -265,15 +295,14 @@ def recover(app, endpoint, events, capture_after_jobs):
                 ds, "INSERT DATA { <urn:desk> <urn:tested> true }", user="reader"
             )
             cuts[ds] = (*pins[ds], app.history(ds))
-    # The review heads are now frozen. A branch has no C26 control store,
-    # so archive it before enabling the main-only delivery policy.
+            contents[ds] = branch_contents(app, ds, pins[ds][1])
+    # Exercise both capture orders against the same frozen review heads.
     if not capture_after_jobs:
         capture_branches(app, source, repo, cuts)
     policy("read")
     with app.serve(source, "--outbound-allow-private"):
         for ds in DATASETS:
             verify_policy(app, ds)
-        runs, delivery = enqueue(app, endpoint)
         # Format 3 retains main only. Save the review commit as RDF Patch
         # relative to its named fork while the source is quiescent.
         for ds, (seq, _, _) in cuts.items():
@@ -283,6 +312,10 @@ def recover(app, endpoint, events, capture_after_jobs):
                 "GET", f"/{ds}/diff?branch=review&from={seq}&to={seq + 1}&format=patch"
             )
             (app.root / f"{ds}.patch").write_bytes(patch)
+        runs, first = enqueue(app, endpoint)
+        (delivery,) = app.http("GET", DELIVERIES)
+        assert delivery == first and delivery["attempts"] == 1
+        assert 0 < delivery["nextEligibleMs"] - time.time_ns() // 1_000_000 <= 10000
     assert events == [delivery["id"]], events
     app.cli(
         "backup",
@@ -332,9 +365,9 @@ def recover(app, endpoint, events, capture_after_jobs):
             copy,
             "--results",
             "json",
-            f'ASK {{ <urn:review> <urn:region> "{ds}" . FILTER NOT EXISTS {{ <urn:phase> ?p ?o }} }}',
+            BRANCH_CONTENTS,
         )
-        assert json.loads(answer)["boolean"]
+        assert json.loads(answer)["results"]["bindings"] == contents[ds], ds
     metrics["standalone_checked_ms"] = elapsed()
     with app.serve(target, "--outbound-allow-private"):
         for ds in DATASETS:
@@ -378,11 +411,23 @@ def recover(app, endpoint, events, capture_after_jobs):
             searches(app, ds)
             info["searchable_ms"] = elapsed()
             evidence(app, ds, seq, records)
-        paused(app, runs, delivery)
-        metrics["rpo_seconds_at_quiescent_cut"] = 0
+        metrics["paused_deliveries"] = paused(app, runs, delivery)
+        lost = sum(d["rpo_lost_commits"] for d in metrics["datasets"].values())
+        # A stopped cut loses no time if every acknowledged commit survived.
+        # A nonzero commit gap alone cannot establish its duration.
+        metrics["rpo_seconds_at_quiescent_cut"] = 0 if lost == 0 else None
         metrics["rto_ms"] = elapsed()
+    assert events == [delivery["id"]], events
+    # Restore the worker configuration without releasing any queued work.
+    # Give the worker a full scheduling tick beyond the original retry deadline.
+    shutil.copy2(
+        target / "restore-paused/notifications.json", target / "notifications.json"
+    )
     with app.serve(target, "--outbound-allow-private"):
         paused(app, runs, delivery)
+        time.sleep(max(0, delivery["nextEligibleMs"] / 1000 - time.time()) + 1.25)
+        paused(app, runs, delivery)
+        assert events == [delivery["id"]], events
         for ds in DATASETS:
             verify_policy(app, ds)
             assert app.query(ds, "ASK { <urn:after> <urn:ok> true }", user="reader")[
@@ -392,7 +437,21 @@ def recover(app, endpoint, events, capture_after_jobs):
             assert app.query(ds, review, BRANCH, user="reader")["boolean"]
             assert not app.query(ds, review)["boolean"]
             assert not app.query(ds, "ASK { <urn:phase> ?p ?o }", BRANCH)["boolean"]
-    assert events == [delivery["id"]], events
+        app.http("POST", DELIVERIES + "/" + delivery["id"], {"discard": False})
+        (sent,) = until(
+            lambda: app.http("GET", DELIVERIES),
+            lambda deliveries: deliveries[0]["state"] == "delivered",
+        )
+        assert (
+            sent["id"] == delivery["id"]
+            and sent["payloadDigest"] == delivery["payloadDigest"]
+        )
+        assert sent["attempts"] == delivery["attempts"] + 1
+        for run in runs:
+            assert app.http("GET", "/$/jobs/north/" + run)["state"] == "paused"
+    assert events == [delivery["id"], delivery["id"]], events
+    metrics["released_retries"] = sent["attempts"] - delivery["attempts"]
+    metrics["paused_runs"] = len(runs)
     return metrics
 
 
@@ -411,8 +470,11 @@ def main():
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
             events.append(self.headers.get("webhook-id"))
-            self.send_response(503)
-            self.send_header("Retry-After", "3600")
+            if len(events) == 1:
+                self.send_response(503)
+                self.send_header("Retry-After", "4")
+            else:
+                self.send_response(204)
             self.end_headers()
 
     with tempfile.TemporaryDirectory() as root, receiver(Sink) as endpoint:
@@ -425,8 +487,7 @@ def main():
             qualification="functional",
             sha256=digest(app.binary),
             webhook_attempts=len(events),
-            paused_runs=2,
-            paused_deliveries=1,
+            capture_after_jobs=args.capture_after_jobs,
         )
         print(json.dumps(result, indent=2))
 

@@ -106,15 +106,26 @@ def workbench(app, data, ontology, search, rounds):
                 samples = []
                 for _ in range(2):
                     before = time.monotonic_ns()
-                    hits = app.http("GET", path, timeout=600)["results"]
-                    samples.append(elapsed(before))
+                    response = app.http("GET", path, timeout=600)
+                    samples.append(
+                        {
+                            "ms": elapsed(before),
+                            "index": response["index"],
+                            "commit": response["commit"],
+                        }
+                    )
+                    assert response["commit"] == head, samples
+                    assert response["index"] in ("built", "updated", "current"), samples
+                    if len(samples) == 2:
+                        assert response["index"] == "current", samples
+                    hits = response["results"]
                     assert hits, path
                     iris = [hit["iri"] for hit in hits]
                     if expected is None:
                         expected = iris
                     assert iris == expected, (path, iris, expected)
                 row["branches"][branch] = {
-                    "search_ms": samples,
+                    "search": samples,
                     "first": hits[0]["iri"],
                 }
             row["after_search"] = server_memory(app.pid)

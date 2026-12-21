@@ -60,6 +60,11 @@ class Selection(unittest.TestCase):
         self.assertEqual(s["packages"], "none")
         self.assertEqual(s["screen"][0], False, s["screen"])
 
+    def test_shared_test_server_runs_quickstart_without_the_screen(self):
+        s = self.sel(["scripts/sparkles_test_server.py"])
+        self.assertIn("test:quickstart", s["ci"])
+        self.assertFalse(s["screen"][0], s["screen"])
+
     def test_the_rust_tasks_follow_the_chosen_packages(self):
         ci = self.ci(["crates/sparkles-office/src/lib.rs"], ["sparkles-office", "sparkles-server"])
         for t in ["lint", "test", "licenses:check", "test:quickstart"]:

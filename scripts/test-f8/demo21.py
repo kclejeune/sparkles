@@ -60,7 +60,7 @@ def replay(app):
             ),
             (dataset + "-ts", ["node", HARNESS / "clients/ts_walkthrough.mjs"]),
         ]:
-            subprocess.run(
+            result = subprocess.run(
                 [
                     *command,
                     "--live",
@@ -73,7 +73,17 @@ def replay(app):
                 env=env,
                 check=True,
                 timeout=120,
+                stdout=subprocess.PIPE,
+                text=True,
             )
+            print(result.stdout, end="")
+            # The general walkthrough permits a disabled MCP endpoint. This
+            # gate requires its JSON-RPC and all three template assertions.
+            if name == dataset:
+                assert (
+                    "[PASS] Stateless MCP /$/mcp advertises C33 data-change resource templates."
+                    in result.stdout
+                )
 
 
 def main():

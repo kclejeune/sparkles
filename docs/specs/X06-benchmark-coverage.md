@@ -653,10 +653,11 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
-The [installed-artifact checks](../benchmarks/recovery/README.md) pair the
-Demo 2.1 replay with a synthetic Demo 2.4 and a two-dataset recovery test.
-Cell 12 has separate Python and server drivers. Quiet Intel samples and the
-comparator runs remain open under items 1 and 452.
+The [functional checks](../benchmarks/recovery/README.md) pair the Demo 2.1
+replay with a synthetic Demo 2.4 and a two-dataset recovery test. The installed
+F7 release runs and [remaining Demo 2.4 checks](../ROADMAP-DETAILS.md#demo-24-public-health-outbreak-surveillance-wave-f-f8)
+remain open. Cell 12 has separate Python and server drivers. Quiet Intel samples
+and the comparator runs remain open under items 1 and 452.
 
 Phase 1's tooling is built. The first batch of the standard refresh ran on the reference
 host on 2026-10-18 and 2026-10-19, and BENCHMARKS.md has its synthetic, SP²Bench and LUBM
