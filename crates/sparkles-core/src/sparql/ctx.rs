@@ -1652,9 +1652,6 @@ enum ResourceRefusal {
     /// decides how to run at its first pull, such as an in-process SERVICE call inside
     /// an EXISTS. It fails the query, as the same refusal does outside an expression.
     Refused(String),
-    /// The strict cursor policy's refusal of a SERVICE response it cannot stream, such as
-    /// one that gives its results before its head. It keeps its SERVICE error.
-    ServiceRefused(String),
     UnconfiguredExtension,
     DegradedIndex(crate::store::AuxiliaryIndex),
     Corrupt(String),
@@ -1664,14 +1661,9 @@ enum ResourceRefusal {
 }
 
 impl ResourceRefusal {
-    /// The refusal `error` records, if any. A SERVICE refusal is recognised by its fixed
-    /// beginning, which no endpoint controls (see [`super::cursor::LATE_HEAD`]), and only
-    /// under a strict cursor, the only policy that makes it.
-    fn from_error(error: &Error, strict: bool) -> Option<Self> {
+    /// The refusal `error` records, if any.
+    fn from_error(error: &Error) -> Option<Self> {
         match error {
-            Error::Service(message) if strict && message.starts_with(super::cursor::LATE_HEAD) => {
-                Some(Self::ServiceRefused(message.clone()))
-            }
             Error::BudgetExceeded(budget) => Some(Self::Budget(*budget)),
             Error::Cancelled => Some(Self::Cancelled),
             Error::Timeout => Some(Self::Timeout),
@@ -1706,7 +1698,6 @@ impl ResourceRefusal {
             Self::Timeout => Error::Timeout,
             Self::NotPermitted(message) => Error::NotPermitted(message),
             Self::Refused(message) => Error::Unsupported(message),
-            Self::ServiceRefused(message) => Error::Service(message),
             Self::UnconfiguredExtension => super::extensions::unconfigured(),
             Self::DegradedIndex(index) => crate::store::DegradedIndex::error(index),
             Self::Corrupt(message) => Error::Corrupt(message),
@@ -2777,8 +2768,7 @@ impl Ctx {
         if is_memory_refusal(error) && self.note_optional_refusal() {
             return;
         }
-        let strict = self.strict_cursor.load(Ordering::Relaxed);
-        if let Some(refusal) = ResourceRefusal::from_error(error, strict) {
+        if let Some(refusal) = ResourceRefusal::from_error(error) {
             let failure = &self.memory_failure;
             failure.failure.lock().get_or_insert(refusal);
             failure.failed.store(true, Ordering::Release);

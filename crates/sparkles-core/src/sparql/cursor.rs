@@ -64,12 +64,6 @@ pub enum FallbackPolicy {
 /// other errors into values, as an EXISTS in an expression does, can tell it apart.
 pub(crate) const REFUSAL: &str = "cursor requires materialization at ";
 
-/// How the strict policy's refusal of a SERVICE response that gives its results before
-/// the variables of its head begins. Every other SERVICE error begins with words of its
-/// own or with the endpoint's URL, which the query names, and puts what an endpoint sent
-/// after them, so an endpoint cannot make its failure read as this refusal.
-pub(crate) const LATE_HEAD: &str = "a strict cursor cannot stream a SERVICE response whose results come before the variables of its head: ";
-
 impl FallbackPolicy {
     /// The policy for work an operator decides on at its first pull: the strict one when
     /// either the operator's or its query's cursor is strict. An EXISTS pattern's

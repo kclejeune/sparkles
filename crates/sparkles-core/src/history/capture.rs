@@ -8,6 +8,7 @@ use serde::ser::SerializeSeq;
 /// Pure receiving-owned history transformation for the closed import producer.
 /// Preserve selectors, retention, schedules and every original provenance tag;
 /// only native pin bindings become imported. No pin acquires native history.
+#[cfg(test)]
 pub(crate) fn reidentified(
     bytes: &[u8],
     old: uuid::Uuid,

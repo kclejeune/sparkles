@@ -2,68 +2,11 @@
 //! Observation never changes admission or the allocator used by production.
 use crate::access::Preparation;
 use std::cell::Cell;
-use std::marker::PhantomData;
-use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 thread_local! {
     // Allocation, real retained counter, value before physical free, event count.
     pub(crate) static DEALLOCATION: Cell<(usize, usize, u64, usize)> = const { Cell::new((0, 0, 0, 0)) };
-}
-
-/// The real Preparation outlives its raw counter borrow, and the watch cannot
-/// move to another thread. Drop clears TLS before releasing that real owner.
-pub(crate) struct Watch {
-    preparation: Preparation,
-    _thread: PhantomData<Rc<()>>,
-}
-impl Watch {
-    pub(crate) fn new(preparation: &Preparation) -> Self {
-        DEALLOCATION.with(|watch| {
-            assert_eq!(
-                watch.get().1,
-                0,
-                "one selected allocation watch per test thread"
-            )
-        });
-        let preparation = preparation.clone();
-        DEALLOCATION.with(|watch| {
-            watch.set((
-                0,
-                preparation.test_used_counter() as *const _ as usize,
-                0,
-                0,
-            ))
-        });
-        Self {
-            preparation,
-            _thread: PhantomData,
-        }
-    }
-    pub(crate) fn arm(&self, pointer: *const u8) {
-        assert!(!pointer.is_null());
-        DEALLOCATION.with(|watch| {
-            let (old, counter, _, count) = watch.get();
-            assert_eq!(old, 0);
-            assert_eq!(count, 0);
-            assert_eq!(
-                counter,
-                self.preparation.test_used_counter() as *const _ as usize
-            );
-            watch.set((pointer as usize, counter, 0, 0));
-        });
-    }
-    pub(crate) fn observed(&self) -> (u64, usize) {
-        DEALLOCATION.with(|watch| {
-            let (_, _, used, count) = watch.get();
-            (used, count)
-        })
-    }
-}
-impl Drop for Watch {
-    fn drop(&mut self) {
-        DEALLOCATION.with(|watch| watch.set((0, 0, 0, 0)));
-    }
 }
 
 thread_local! {

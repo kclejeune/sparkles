@@ -72,12 +72,11 @@ const SILENT_CHUNK_MAX: usize = 4096;
 
 /// Errors that `SILENT` SERVICE must propagate rather than suppress into an empty row,
 /// matching [`crate::sparql::ctx::Ctx`] sticky refusal classification plus `NotPermitted`.
-fn is_non_suppressible(err: &Error, strict: bool) -> bool {
+pub(crate) fn is_non_suppressible(err: &Error) -> bool {
     matches!(
         err,
         Error::Cancelled | Error::Timeout | Error::NotPermitted(_) | Error::BudgetExceeded(_)
     ) || matches!(err, Error::Unsupported(m) if m.starts_with(super::REFUSAL))
-        || matches!(err, Error::Service(m) if strict && m.starts_with(super::LATE_HEAD))
         || crate::sparql::extensions::is_unconfigured(err)
         || matches!(
             err,
@@ -431,8 +430,7 @@ impl Service {
         self.buffered.clear();
         self.bnodes.clear();
         ctx.check()?;
-        let strict = self.fallback.at_pull(ctx) == FallbackPolicy::RejectMaterialization;
-        if is_non_suppressible(&err, strict) {
+        if is_non_suppressible(&err) {
             return Err(err);
         }
         ctx.check_output_rows(1)?;
@@ -961,31 +959,27 @@ mod tests {
 
     #[test]
     fn is_non_suppressible_matches_strict_and_resource_refusals() {
-        let late_head = Error::Service(format!("{}<http://ep/sparql>", super::super::LATE_HEAD));
-        assert!(is_non_suppressible(&late_head, true));
-        assert!(!is_non_suppressible(&late_head, false));
+        let refusal = Error::Unsupported(format!("{}TestOp", super::super::REFUSAL));
+        assert!(is_non_suppressible(&refusal));
 
         let ordinary = Error::Service("<http://ep/sparql>: 500".into());
-        assert!(!is_non_suppressible(&ordinary, true));
-        assert!(!is_non_suppressible(&ordinary, false));
+        assert!(!is_non_suppressible(&ordinary));
 
         let unconfigured = crate::sparql::extensions::unconfigured();
-        assert!(is_non_suppressible(&unconfigured, true));
-        assert!(is_non_suppressible(&unconfigured, false));
+        assert!(is_non_suppressible(&unconfigured));
 
         let parent_refused = Error::Component(Box::new(
             crate::error::ComponentError::new("query-memory", "ownership", "overflow")
                 .with_source(sparkles_budget::ParentRefused::Overflow),
         ));
-        assert!(is_non_suppressible(&parent_refused, true));
-        assert!(is_non_suppressible(&parent_refused, false));
+        assert!(is_non_suppressible(&parent_refused));
 
         let other_component = Error::Component(Box::new(crate::error::ComponentError::new(
             "service",
             "other",
             "transient",
         )));
-        assert!(!is_non_suppressible(&other_component, true));
+        assert!(!is_non_suppressible(&other_component));
     }
 
     /// If copying out of `Service::buffered` fails (e.g. tight memory budget), `Service::next`
