@@ -127,6 +127,66 @@ fn archive_prefix_declarations_are_refused_under_a_tight_pool() {
 }
 
 #[test]
+fn archive_blank_node_frontier_cannot_roll_into_another_ordinal() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = source(dir.path());
+    src.create_branch("first", &Default::default()).unwrap();
+    src.create_branch("second", &Default::default()).unwrap();
+    let second = src.branch("second").unwrap();
+    upd(&second, "INSERT DATA { <urn:existing> <urn:p> [] }");
+    let boundary = 2u64 << 43;
+    let existing = "SELECT ?o { <urn:existing> <urn:p> ?o }";
+    assert_eq!(select(&second, existing), [format!("_:b{boundary:x}")]);
+    let mut archive = Vec::new();
+    second
+        .export_archive(&mut archive, &Default::default())
+        .unwrap();
+    let dst = dir.path().join("copy");
+    let import = |next: u64| {
+        let wire = edited_archive(
+            &archive,
+            |h| {
+                h["nextOrdinal"] = 3.into();
+                h["nextBnode"] = next.into();
+            },
+            &[],
+        );
+        Store::import_archive(
+            wire.as_slice(),
+            &dst,
+            &Default::default(),
+            &Default::default(),
+        )
+    };
+    let err = import(boundary - 1).unwrap_err();
+    assert!(err.to_string().contains("blank node"), "{err}");
+    assert!(!dst.exists());
+
+    // Even a frontier with one safe increment left must stop at exhaustion.
+    import(boundary - 2).unwrap();
+    let copy = Store::open(&dst, Default::default()).unwrap();
+    upd(&copy, "INSERT DATA { <urn:fresh> <urn:p> [] }");
+    drop(copy);
+    let copy = Store::open(&dst, Default::default()).unwrap();
+    let before = dump(&copy);
+    assert!(
+        update(
+            &copy,
+            "INSERT DATA { <urn:overflow> <urn:p> [] }",
+            &Default::default()
+        )
+        .is_err()
+    );
+    let mut txn = copy.write();
+    let id = txn.new_bnode();
+    assert!(!txn.bnode_allocated(id));
+    let err = txn.commit().unwrap_err();
+    assert!(err.to_string().contains("blank node"), "{err}");
+    assert_eq!(dump(&copy), before);
+    assert_eq!(select(&copy, existing), [format!("_:b{boundary:x}")]);
+}
+
+#[test]
 fn branch_archive_validates_the_active_blank_node_frontier() {
     let dir = tempfile::tempdir().unwrap();
     let src = source(dir.path());

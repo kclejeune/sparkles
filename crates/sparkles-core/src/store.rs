@@ -13198,18 +13198,15 @@ impl WriteTxn<'_> {
             }
             Term::Triple(_) => {
                 crate::nesting::check_triple_term(t)?;
-                let mut next = self.guard.next_bnode;
                 let mut key = Vec::new();
                 id::write_term_key_with(t, &mut key, &mut |b| {
                     if let Some(id) = labels.get(b.as_str()) {
                         return id.payload();
                     }
-                    let id = Id::bnode(next);
-                    next += 1;
+                    let id = self.new_bnode();
                     labels.insert(b.as_str().to_string(), id);
                     id.payload()
                 });
-                self.guard.next_bnode = next;
                 self.intern_key(&key)
             }
             t => self.intern(t),
@@ -13278,9 +13275,15 @@ impl WriteTxn<'_> {
         self.base.generation.dvocab.find(key).map(Id::delta)
     }
 
+    /// Allocate a stored blank node. Exhausting this branch's range aborts the
+    /// transaction and returns a query-local placeholder that cannot be stored.
     pub fn new_bnode(&mut self) -> Id {
         let id = self.guard.next_bnode;
-        self.guard.next_bnode += 1;
+        let Some(next) = crate::branch::advance_bnode(id) else {
+            self.abort(&Error::invalid("blank node range exhausted"));
+            return Id::bnode(Id::LOCAL_BNODE_BIT);
+        };
+        self.guard.next_bnode = next;
         Id::bnode(id)
     }
 

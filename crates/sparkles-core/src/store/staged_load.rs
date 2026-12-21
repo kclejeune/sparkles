@@ -428,11 +428,11 @@ impl StageEncoder {
                 return id.payload();
             }
             let n = self.next_bnode;
-            if n >= Id::LOCAL_BNODE_BIT {
+            let Some(next) = crate::branch::advance_bnode(n) else {
                 overflow = true;
                 return 0;
-            }
-            self.next_bnode += 1;
+            };
+            self.next_bnode = next;
             labels.insert(label.to_owned(), Id::bnode(n));
             n
         };

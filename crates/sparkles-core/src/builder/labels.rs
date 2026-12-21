@@ -34,9 +34,11 @@ struct Shard {
 }
 
 fn allocate(next: &AtomicU64) -> Result<u64> {
-    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-        (n < crate::id::Id::LOCAL_BNODE_BIT).then(|| n + 1)
-    })
+    next.try_update(
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        crate::branch::advance_bnode,
+    )
     .map_err(|_| Error::invalid("bulk blank node id overflow"))
 }
 
@@ -233,10 +235,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blank_node_ids_stop_before_query_local_payloads() {
-        let next = AtomicU64::new(crate::id::Id::LOCAL_BNODE_BIT - 1);
-        assert_eq!(allocate(&next).unwrap(), crate::id::Id::LOCAL_BNODE_BIT - 1);
-        assert!(allocate(&next).is_err());
+    fn blank_node_ids_stop_before_other_ordinals_and_query_local_payloads() {
+        for boundary in [
+            crate::branch::bnode_range_start(2),
+            crate::id::Id::LOCAL_BNODE_BIT,
+        ] {
+            let next = AtomicU64::new(boundary - 2);
+            assert_eq!(allocate(&next).unwrap(), boundary - 2);
+            assert!(allocate(&next).is_err());
+            assert_eq!(next.load(Ordering::Relaxed), boundary - 1);
+        }
     }
 
     #[test]

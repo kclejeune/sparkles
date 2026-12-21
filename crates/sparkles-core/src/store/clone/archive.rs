@@ -251,6 +251,9 @@ impl Store {
         {
             return Err(Error::invalid("invalid archive metadata"));
         }
+        if crate::branch::advance_bnode(h.next_bnode).is_none() {
+            return Err(Error::invalid("archive blank node range exhausted"));
+        }
         let views: Vec<_> = h
             .views
             .into_iter()
