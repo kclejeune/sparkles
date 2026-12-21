@@ -64,6 +64,8 @@ pub struct QueryArgs<'py> {
     /// How the query's aggregates treat errors: `"jena"`, `"sparkles"` or `"spec"`
     /// (`None`: the dataset's setting).
     pub aggregate_errors: Option<String>,
+    /// Bypass the query result cache when `True`.
+    pub no_cache: bool,
 }
 
 /// The DESCRIBE options of a query: `base` (the dataset's setting) with the `describe`
@@ -137,6 +139,7 @@ pub fn query_options(args: &QueryArgs<'_>) -> PyResult<(QueryOptions, Option<At>
             .collect(),
         cancel: Some(interrupt::flag(args.cancel.as_ref())?),
         cancellation: interrupt::additional(args.cancel.as_ref())?,
+        no_cache: args.no_cache,
         ..Default::default()
     };
     sparkles::Budgets {
@@ -446,6 +449,7 @@ pub fn query_args<'py>(
     at: Option<Bound<'py, PyAny>>,
     describe: Option<Bound<'py, PyAny>>,
     aggregate_errors: Option<String>,
+    no_cache: bool,
 ) -> QueryArgs<'py> {
     QueryArgs {
         base_iri,
@@ -463,6 +467,7 @@ pub fn query_args<'py>(
         at,
         describe,
         aggregate_errors,
+        no_cache,
     }
 }
 
@@ -728,7 +733,7 @@ impl PyDataset {
 
     /// Run a SPARQL query: `QuerySolutions` for SELECT, `bool` for ASK, `QueryTriples`
     /// for CONSTRUCT and DESCRIBE.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false))]
     #[allow(clippy::too_many_arguments)]
     fn query<'py>(
         &self,
@@ -749,6 +754,7 @@ impl PyDataset {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
             base_iri,
@@ -766,12 +772,13 @@ impl PyDataset {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         self.run_query(py, query, args, None)
     }
 
     /// Run a SELECT query.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false))]
     #[allow(clippy::too_many_arguments)]
     fn select<'py>(
         &self,
@@ -792,6 +799,7 @@ impl PyDataset {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
             base_iri,
@@ -809,12 +817,13 @@ impl PyDataset {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         self.run_query(py, query, args, Some(&[QueryKind::Select]))
     }
 
     /// Open a fallible SELECT iterator over bounded engine batches.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn select_cursor<'py>(
         &self,
@@ -835,6 +844,7 @@ impl PyDataset {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
         batch_rows: usize,
         batch_bytes: usize,
         allow_materialization: bool,
@@ -855,6 +865,7 @@ impl PyDataset {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         let ds = self.ds_for_write(py)?;
         let (mut opts, at) = query_options(&args)?;
@@ -888,7 +899,7 @@ impl PyDataset {
     }
 
     /// Open a fallible CONSTRUCT / DESCRIBE iterator over bounded engine batches.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn graph_cursor<'py>(
         &self,
@@ -909,6 +920,7 @@ impl PyDataset {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
         batch_rows: usize,
         batch_bytes: usize,
         allow_materialization: bool,
@@ -929,6 +941,7 @@ impl PyDataset {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         let ds = self.ds_for_write(py)?;
         let (mut opts, at) = query_options(&args)?;
@@ -962,7 +975,7 @@ impl PyDataset {
     }
 
     /// Run an ASK query.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false))]
     #[allow(clippy::too_many_arguments)]
     fn ask<'py>(
         &self,
@@ -983,6 +996,7 @@ impl PyDataset {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
             base_iri,
@@ -1000,12 +1014,13 @@ impl PyDataset {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         self.run_query(py, query, args, Some(&[QueryKind::Ask]))
     }
 
     /// Run a CONSTRUCT or DESCRIBE query.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false))]
     #[allow(clippy::too_many_arguments)]
     fn construct<'py>(
         &self,
@@ -1026,6 +1041,7 @@ impl PyDataset {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
             base_iri,
@@ -1043,6 +1059,7 @@ impl PyDataset {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         self.run_query(
             py,

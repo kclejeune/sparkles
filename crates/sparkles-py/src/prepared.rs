@@ -186,7 +186,7 @@ impl PyPreparedQuery {
             .collect()
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false))]
     #[allow(clippy::too_many_arguments)]
     fn query<'py>(
         &self,
@@ -204,6 +204,7 @@ impl PyPreparedQuery {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
             self.base_iri.clone(),
@@ -221,11 +222,12 @@ impl PyPreparedQuery {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         self.run_prepared(py, args, None)
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false))]
     #[allow(clippy::too_many_arguments)]
     fn select<'py>(
         &self,
@@ -243,6 +245,7 @@ impl PyPreparedQuery {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
             self.base_iri.clone(),
@@ -260,11 +263,12 @@ impl PyPreparedQuery {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         self.run_prepared(py, args, Some(&[QueryKind::Select]))
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false))]
     #[allow(clippy::too_many_arguments)]
     fn ask<'py>(
         &self,
@@ -282,6 +286,7 @@ impl PyPreparedQuery {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
     ) -> PyResult<bool> {
         let args = query_args(
             self.base_iri.clone(),
@@ -299,12 +304,13 @@ impl PyPreparedQuery {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         self.run_prepared(py, args, Some(&[QueryKind::Ask]))?
             .extract()
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false))]
     #[allow(clippy::too_many_arguments)]
     fn construct<'py>(
         &self,
@@ -322,6 +328,7 @@ impl PyPreparedQuery {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
             self.base_iri.clone(),
@@ -339,11 +346,12 @@ impl PyPreparedQuery {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         self.run_prepared(py, args, Some(&[QueryKind::Construct, QueryKind::Describe]))
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn select_cursor<'py>(
         &self,
@@ -361,6 +369,7 @@ impl PyPreparedQuery {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
         batch_rows: usize,
         batch_bytes: usize,
         allow_materialization: bool,
@@ -381,6 +390,7 @@ impl PyPreparedQuery {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         let ds = self.owner.borrow(py).ds(py)?;
         let (mut opts, at) = query_options(&args)?;
@@ -414,7 +424,7 @@ impl PyPreparedQuery {
         crate::query_cursor::PyQueryCursor::new(cursor, cancel, batch_bytes).py(py)
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn graph_cursor<'py>(
         &self,
@@ -432,6 +442,7 @@ impl PyPreparedQuery {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
         batch_rows: usize,
         batch_bytes: usize,
         allow_materialization: bool,
@@ -452,6 +463,7 @@ impl PyPreparedQuery {
             at,
             describe,
             aggregate_errors,
+            no_cache,
         );
         let ds = self.owner.borrow(py).ds(py)?;
         let (mut opts, at) = query_options(&args)?;
@@ -488,7 +500,7 @@ impl PyPreparedQuery {
         crate::query_cursor::PyGraphCursor::new(cursor, cancel, batch_bytes).py(py)
     }
 
-    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
+    #[pyo3(signature = (bindings = None, *, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, at = None, describe = None, aggregate_errors = None, no_cache = false, batch_rows = 4096, batch_bytes = 1048576, allow_materialization = true))]
     #[allow(clippy::too_many_arguments)]
     fn cursor<'py>(
         &self,
@@ -506,6 +518,7 @@ impl PyPreparedQuery {
         at: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
         batch_rows: usize,
         batch_bytes: usize,
         allow_materialization: bool,
@@ -527,6 +540,7 @@ impl PyPreparedQuery {
                     at,
                     describe,
                     aggregate_errors,
+                    no_cache,
                     batch_rows,
                     batch_bytes,
                     allow_materialization,
@@ -549,6 +563,7 @@ impl PyPreparedQuery {
                     at,
                     describe,
                     aggregate_errors,
+                    no_cache,
                     batch_rows,
                     batch_bytes,
                     allow_materialization,

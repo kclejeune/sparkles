@@ -441,7 +441,7 @@ impl PyTransaction {
 
     /// Run a SPARQL query that sees this transaction's changes: `QuerySolutions` for
     /// SELECT, `bool` for ASK, `QueryTriples` for CONSTRUCT and DESCRIBE.
-    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, describe = None, aggregate_errors = None))]
+    #[pyo3(signature = (query, *, base_iri = None, prefixes = None, bindings = None, default_graph = None, named_graphs = None, include_inferred = None, inference = None, timeout = None, max_rows = None, max_memory_bytes = None, max_rows_produced = None, cancel = None, describe = None, aggregate_errors = None, no_cache = false))]
     #[allow(clippy::too_many_arguments)]
     fn query<'py>(
         &self,
@@ -461,6 +461,7 @@ impl PyTransaction {
         cancel: Option<Bound<'py, PyAny>>,
         describe: Option<Bound<'py, PyAny>>,
         aggregate_errors: Option<String>,
+        no_cache: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let args = query_args(
             base_iri,
@@ -478,6 +479,7 @@ impl PyTransaction {
             None,
             describe,
             aggregate_errors,
+            no_cache,
         );
         self.run_query(py, query, args, None)
     }
