@@ -6,7 +6,12 @@ async fn put(s: &Server, path: &str, body: &str, expected: StatusCode) -> J {
     assert_eq!(r.status, expected, "{path}: {}", r.text());
     let doc = r.json();
     if expected.is_success() {
-        let task = doc.get("task").unwrap_or(&doc);
+        // Text and spatial return a task directly. A vector response wraps it.
+        let task = if expected == StatusCode::ACCEPTED {
+            &doc
+        } else {
+            &doc["task"]
+        };
         let t = tasks::wait_done(&s.state, task["id"].as_str().unwrap()).await;
         assert_eq!(
             t.state,
