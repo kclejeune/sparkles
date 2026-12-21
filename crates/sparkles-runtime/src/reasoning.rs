@@ -613,6 +613,7 @@ struct Work {
 
 struct Pending {
     open_id: u64,
+    #[cfg(feature = "reasoning")]
     conflicts: u8,
     head: u64,
     /// when `head` last changed
@@ -992,6 +993,7 @@ mod rename_tests {
             "wiki".into(),
             Pending {
                 open_id: 1,
+                #[cfg(feature = "reasoning")]
                 conflicts: 0,
                 head: 3,
                 changed: since,

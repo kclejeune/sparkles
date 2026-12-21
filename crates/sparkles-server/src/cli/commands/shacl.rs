@@ -296,7 +296,7 @@ mod shacl_cli_tests {
                     "json",
                 ])
                 .unwrap();
-                assert!(explicit.no_validate);
+                assert!(explicit.store.no_validate);
                 assert!(matches!(explicit.log_format, LogFormat::Json));
                 let Cmd::Shacl(ShaclCommandArgs {
                     cmd: Some(ShaclCmd::Validate(args)),

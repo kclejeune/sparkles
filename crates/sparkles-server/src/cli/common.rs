@@ -1,7 +1,9 @@
 //! Shared CLI helpers: store options, write-time validation opening/reporting, remote
 //! dataset naming, and memory-profile flag parsing.
 
+#[cfg(test)]
 use super::Cli;
+use super::StoreArgs;
 use super::commands::branch;
 use crate::{auth, server_memory, write_validation};
 use anyhow::{Context, Result, bail};
@@ -37,7 +39,7 @@ pub(crate) fn report_index_overrides(
     }
 }
 
-pub(crate) fn cache_flags(cli: &Cli) -> server_memory::CacheFlags {
+pub(crate) fn cache_flags(cli: &StoreArgs) -> server_memory::CacheFlags {
     server_memory::CacheFlags {
         memory_profile: cli.memory_profile,
         cache_mb: cli.cache_mb,
@@ -49,7 +51,7 @@ pub(crate) fn cache_flags(cli: &Cli) -> server_memory::CacheFlags {
     }
 }
 
-pub(crate) fn store_opts(cli: &Cli) -> StoreOptions {
+pub(crate) fn store_opts(cli: &StoreArgs) -> StoreOptions {
     let flags = cache_flags(cli);
     #[cfg(feature = "reasoning")]
     sparkles_reasoner::tables::set_capacity(server_memory::derived_table_cache_bytes(&flags));
@@ -438,6 +440,7 @@ pub(crate) fn prepare_index_base(ds: &sparkles::Dataset) -> Result<()> {
 }
 
 /// The store of an existing database directory, as [`open_dataset`] opens it.
+#[cfg(feature = "text")]
 pub(crate) fn open_store(loc: &Path, opts: StoreOptions) -> Result<sparkles::store::Store> {
     require_database(loc)?;
     Ok(sparkles::store::Store::open_existing(loc, opts, None)?)
@@ -545,12 +548,12 @@ mod group_options_tests {
             .stack_size(THREAD_STACK)
             .spawn(|| {
                 let default = Cli::try_parse_from(["sparkles", "serve"]).unwrap();
-                assert!(!default.no_group_commit);
+                assert!(!default.store.no_group_commit);
                 let off = Cli::try_parse_from(["sparkles", "--no-group-commit", "serve"]).unwrap();
-                assert!(off.no_group_commit);
+                assert!(off.store.no_group_commit);
                 let after =
                     Cli::try_parse_from(["sparkles", "serve", "--no-group-commit"]).unwrap();
-                assert!(after.no_group_commit);
+                assert!(after.store.no_group_commit);
                 // the experimental opt-in is gone, now that grouping is the default
                 assert!(
                     Cli::try_parse_from(["sparkles", "--experimental-group-commit", "serve"])
@@ -607,7 +610,7 @@ mod server_memory_cli_tests {
         v.push("serve");
         // a large host, where the default profile keeps its built-in sizes
         server_memory::cache_sizes_for(
-            &cache_flags(&Cli::try_parse_from(v).unwrap()),
+            &cache_flags(&Cli::try_parse_from(v).unwrap().store),
             Some(64 << 30),
         )
     }
@@ -645,7 +648,7 @@ mod server_memory_cli_tests {
                             .unwrap();
                     assert_eq!(
                         server_memory::derived_table_cache_bytes_for(
-                            &cache_flags(&cli),
+                            &cache_flags(&cli.store),
                             Some(64 << 30)
                         ),
                         bytes
@@ -655,7 +658,7 @@ mod server_memory_cli_tests {
                     Cli::try_parse_from(["sparkles", "serve", "--derived-table-cache-mb", "0"])
                         .unwrap();
                 assert_eq!(
-                    server_memory::derived_table_cache_bytes(&cache_flags(&cli)),
+                    server_memory::derived_table_cache_bytes(&cache_flags(&cli.store)),
                     0
                 );
                 let maximum = (u64::MAX >> 20).to_string();
@@ -667,7 +670,7 @@ mod server_memory_cli_tests {
                 ])
                 .unwrap();
                 assert_eq!(
-                    server_memory::derived_table_cache_bytes(&cache_flags(&cli)),
+                    server_memory::derived_table_cache_bytes(&cache_flags(&cli.store)),
                     (u64::MAX >> 20) << 20
                 );
                 for bad in [

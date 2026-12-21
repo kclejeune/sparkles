@@ -214,6 +214,29 @@ pub(crate) struct Cli {
     /// See `config commands` for the installed commands and their requirements.
     #[arg(long, global = true)]
     non_interactive: bool,
+    #[command(flatten)]
+    pub(crate) store: StoreArgs,
+    /// Log format on stderr: text, or json (one object per line)
+    #[arg(long, global = true, value_enum, default_value_t = common::LogFormat::Text)]
+    pub(crate) log_format: common::LogFormat,
+    /// GeoSPARQL: projected CRSs to support beyond the built-in ones, as a JSON file
+    /// mapping CRS IRIs to proj4 definitions:
+    /// {"<IRI>": {"proj4": "+proj=…", "axis": "en" | "ne"}}
+    #[arg(long, global = true, env = "SPARKLES_GEO_CRS", value_name = "FILE")]
+    pub(crate) geo_crs: Option<PathBuf>,
+    /// The branch to work on, for query, update, load, dump, log, diff, snapshot,
+    /// compact, stats, clone and backup create (default: main)
+    #[arg(long, global = true, value_name = "NAME")]
+    pub(crate) branch: Option<String>,
+    #[command(subcommand)]
+    pub(crate) cmd: Cmd,
+}
+
+// Keep clap's builder for the global store flags off the stack while it
+// builds the subcommands. The debug build of `serve` alone uses over 1 MiB.
+#[derive(clap::Args)]
+#[group(skip)]
+pub(crate) struct StoreArgs {
     /// Defaults for the cache sizes (and, with `serve`, the query memory limits): `default`
     /// or `small` for constrained hosts. A flag given on the command line overrides it.
     /// The `default` caches shrink, down to the `small` sizes, when they would take more
@@ -338,20 +361,6 @@ pub(crate) struct Cli {
     /// same
     #[arg(long, global = true, hide = true)]
     pub(crate) no_group_commit: bool,
-    /// Log format on stderr: text, or json (one object per line)
-    #[arg(long, global = true, value_enum, default_value_t = common::LogFormat::Text)]
-    pub(crate) log_format: common::LogFormat,
-    /// GeoSPARQL: projected CRSs to support beyond the built-in ones, as a JSON file
-    /// mapping CRS IRIs to proj4 definitions:
-    /// {"<IRI>": {"proj4": "+proj=…", "axis": "en" | "ne"}}
-    #[arg(long, global = true, env = "SPARKLES_GEO_CRS", value_name = "FILE")]
-    pub(crate) geo_crs: Option<PathBuf>,
-    /// The branch to work on, for query, update, load, dump, log, diff, snapshot,
-    /// compact, stats, clone and backup create (default: main)
-    #[arg(long, global = true, value_name = "NAME")]
-    pub(crate) branch: Option<String>,
-    #[command(subcommand)]
-    pub(crate) cmd: Cmd,
 }
 
 #[allow(clippy::large_enum_variant)]

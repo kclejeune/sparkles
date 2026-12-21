@@ -141,7 +141,7 @@ fn run() -> Result<ExitCode> {
         }
     } else {
         // Serve applies its resolved value before previewing declared settings.
-        settings::prefixes::set_max(cli.max_prefixes);
+        settings::prefixes::set_max(cli.store.max_prefixes);
     }
     // Resolve the facade before checking branch support or selecting a handler.
     #[cfg(feature = "reasoning")]
@@ -155,7 +155,7 @@ fn run() -> Result<ExitCode> {
         cli
     };
     let update_target = match &cli.cmd {
-        Cmd::Update(args) => Some(args.resolve(cli.branch.as_deref(), cli.commit_digests)?),
+        Cmd::Update(args) => Some(args.resolve(cli.branch.as_deref(), cli.store.commit_digests)?),
         _ => None,
     };
     commands::branch::set_branch(cli.branch.clone());
@@ -251,13 +251,13 @@ fn run() -> Result<ExitCode> {
     if let Some(path) = &cli.geo_crs {
         geo::register_crs_file(path)?;
     }
-    let opts = store_opts(&cli);
+    let opts = store_opts(&cli.store);
     if let Cmd::Update(args) = cli.cmd {
         return args.run(
             update_target.expect("the update target was resolved"),
             opts,
-            cli.no_validate,
-            cli.aggregate_errors.as_deref(),
+            cli.store.no_validate,
+            cli.store.aggregate_errors.as_deref(),
         );
     }
     run_command(
@@ -279,16 +279,16 @@ fn run_command(
     #[cfg(any(feature = "shacl", feature = "shex"))] settings_server_explicit: bool,
     #[cfg(feature = "auth")] remote_query_flags: cli::target::RemoteQueryFlags,
 ) -> Result<()> {
-    let flags = cache_flags(&cli);
-    let no_validate = cli.no_validate;
+    let flags = cache_flags(&cli.store);
+    let no_validate = cli.store.no_validate;
     match cli.cmd {
         Cmd::Serve(args) => commands::serve::run(
             *args,
             commands::serve::ServeContext {
-                memory_profile: cli.memory_profile,
+                memory_profile: cli.store.memory_profile,
                 cache_sizes: server_memory::cache_sizes(&flags),
                 derived_table_cache_bytes: server_memory::derived_table_cache_bytes(&flags),
-                aggregate_errors_explicit: cli.aggregate_errors.is_some(),
+                aggregate_errors_explicit: cli.store.aggregate_errors.is_some(),
                 opts,
                 otel_guard,
                 _marker: std::marker::PhantomData,
@@ -328,14 +328,18 @@ fn run_command(
         Cmd::Config(args) => commands::config::run(args),
         Cmd::Csv(args) => commands::csv::run(args),
         Cmd::Map(args) => commands::map::run(args, opts),
-        Cmd::Load(args) => {
-            commands::load::run(args, opts, no_validate, cli.vocab_codec, cli.no_patterns)
-        }
+        Cmd::Load(args) => commands::load::run(
+            args,
+            opts,
+            no_validate,
+            cli.store.vocab_codec,
+            cli.store.no_patterns,
+        ),
         Cmd::Query(args) => commands::query::run(
             args,
             opts,
             cli.branch.as_deref(),
-            cli.aggregate_errors.as_deref(),
+            cli.store.aggregate_errors.as_deref(),
             #[cfg(feature = "auth")]
             remote_query_flags,
         ),
@@ -382,7 +386,9 @@ fn run_command(
         Cmd::Ping(args) => commands::ping::run(args),
         Cmd::VocabIndex(args) => commands::vocab_index::run(args, opts),
         Cmd::DescribeSettings(args) => commands::describe::run(args, opts),
-        Cmd::Compact(args) => commands::compact::run(args, opts, cli.vocab_codec, cli.no_patterns),
+        Cmd::Compact(args) => {
+            commands::compact::run(args, opts, cli.store.vocab_codec, cli.store.no_patterns)
+        }
         #[cfg(feature = "backup")]
         Cmd::Repo { cmd } => commands::backup::run_repo(cmd),
         Cmd::Replication(cmd) => replication::cli::run(cmd),
